@@ -1,11 +1,15 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import {
+	APIError,
+	BASE_ERROR_CODES,
+	BetterAuthError,
+} from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
 import { sessionMiddleware } from "../../../api";
-import type { SymmetricDecryptOptions } from "../../../crypto";
-import { symmetricDecrypt } from "../../../crypto";
+import { symmetricDecrypt, symmetricEncrypt } from "../../../crypto";
 import { shouldRequirePassword } from "../../../utils/password";
 import { PACKAGE_VERSION } from "../../../version";
 import type { BackupCodeOptions } from "../backup-codes";
@@ -64,19 +68,97 @@ export type TOTPOptions = {
 	 */
 	allowPasswordless?: boolean | undefined;
 	/**
+	 * How the TOTP secret is stored in the database.
+	 *
+	 * - `"encrypted"`: encrypt it with the built-in cipher and the auth secret.
+	 * - `{ encrypt, decrypt }`: encrypt it with your own functions, for example
+	 *   to use a KMS or a FIPS 140-3 validated module.
+	 *
+	 * There is no plain or hashed mode, because the secret must stay readable
+	 * to verify codes. Secrets stored before you set custom functions are not
+	 * re-encrypted, so `decrypt` must also read values the built-in cipher
+	 * wrote, until every user has enrolled again.
+	 *
+	 * @default "encrypted"
+	 */
+	storeSecret?:
+		| (
+				| "encrypted"
+				| {
+						encrypt: (secret: string) => Promise<string>;
+						decrypt: (storedSecret: string) => Promise<string>;
+				  }
+		  )
+		| undefined;
+	/**
 	 * Disable totp
 	 */
 	disable?: boolean | undefined;
 };
 
+type TOTPSecretCipher = {
+	encrypt: (secret: string) => Promise<string>;
+	decrypt: (storedSecret: string) => Promise<string>;
+};
+
+/**
+ * Returns the custom cipher from `storeSecret`, or `null` for the built-in one.
+ * Throws when the option has neither form, so a typo or a missing `decrypt`
+ * fails at startup instead of writing secrets the app cannot read back.
+ */
+function resolveTOTPSecretCipher(
+	storeSecret: TOTPOptions["storeSecret"],
+): TOTPSecretCipher | null {
+	if (storeSecret === undefined || storeSecret === "encrypted") {
+		return null;
+	}
+	if (
+		typeof storeSecret !== "object" ||
+		storeSecret === null ||
+		typeof storeSecret.encrypt !== "function" ||
+		typeof storeSecret.decrypt !== "function"
+	) {
+		throw new BetterAuthError(
+			'two-factor `totpOptions.storeSecret` must be "encrypted" or an object with both `encrypt` and `decrypt` functions.',
+		);
+	}
+	return storeSecret;
+}
+
+/**
+ * Encrypts a new TOTP secret for the `twoFactor.secret` column, using
+ * `totpOptions.storeSecret` when it is set.
+ */
+export async function encodeTOTPSecret(
+	ctx: GenericEndpointContext,
+	secret: string,
+	options?: Pick<TOTPOptions, "storeSecret"> | undefined,
+): Promise<string> {
+	const cipher = resolveTOTPSecretCipher(options?.storeSecret);
+	if (cipher) {
+		return cipher.encrypt(secret);
+	}
+	return symmetricEncrypt({ key: ctx.context.secretConfig, data: secret });
+}
+
 const BASE32_PREFIX = "base32:";
 
 /**
- * Secrets imported from other providers are stored as `base32:<secret>`.
- * Generated secrets never contain `:`, so they are used as-is.
+ * Decrypts a stored TOTP secret. Secrets imported from other providers are
+ * stored as `base32:<secret>` under either cipher. Generated secrets never
+ * contain `:`, so they are used as-is.
  */
-async function decryptTOTPSecret(options: SymmetricDecryptOptions) {
-	const secret = await symmetricDecrypt(options);
+async function decryptTOTPSecret(
+	ctx: GenericEndpointContext,
+	storedSecret: string,
+	cipher: TOTPSecretCipher | null,
+) {
+	const secret = cipher
+		? await cipher.decrypt(storedSecret)
+		: await symmetricDecrypt({
+				key: ctx.context.secretConfig,
+				data: storedSecret,
+			});
 	if (!secret.startsWith(BASE32_PREFIX)) {
 		return secret;
 	}
@@ -121,6 +203,7 @@ export function resolveTOTPOptions(options?: TOTPOptions | undefined): {
 
 export const totp2fa = (options?: TOTPOptions | undefined) => {
 	const otpOptions = resolveTOTPOptions(options);
+	const secretCipher = resolveTOTPSecretCipher(options?.storeSecret);
 	const passwordSchema = z.string().meta({
 		description: "User password",
 	});
@@ -233,10 +316,11 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					TWO_FACTOR_ERROR_CODES.TOTP_NOT_ENABLED,
 				);
 			}
-			const secret = await decryptTOTPSecret({
-				key: ctx.context.secretConfig,
-				data: twoFactor.secret,
-			});
+			const secret = await decryptTOTPSecret(
+				ctx,
+				twoFactor.secret,
+				secretCipher,
+			);
 			const requirePassword = await shouldRequirePassword(
 				ctx,
 				user.id,
@@ -332,10 +416,11 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 			let status: boolean;
 			let usesSHA1 = false;
 			try {
-				const decrypted = await decryptTOTPSecret({
-					key: ctx.context.secretConfig,
-					data: twoFactor.secret,
-				});
+				const decrypted = await decryptTOTPSecret(
+					ctx,
+					twoFactor.secret,
+					secretCipher,
+				);
 				const steps = await findTOTPSteps(
 					createOTP(decrypted, otpOptions),
 					ctx.body.code,
