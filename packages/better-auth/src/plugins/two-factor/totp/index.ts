@@ -316,11 +316,6 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					TWO_FACTOR_ERROR_CODES.TOTP_NOT_ENABLED,
 				);
 			}
-			const secret = await decryptTOTPSecret(
-				ctx,
-				twoFactor.secret,
-				secretCipher,
-			);
 			const requirePassword = await shouldRequirePassword(
 				ctx,
 				user.id,
@@ -332,6 +327,13 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 				}
 				await ctx.context.password.checkPassword(user.id, ctx);
 			}
+			// Decrypt only after the password check, so a rejected request never
+			// reaches a custom `storeSecret` cipher such as a KMS call.
+			const secret = await decryptTOTPSecret(
+				ctx,
+				twoFactor.secret,
+				secretCipher,
+			);
 			const totpURI = createOTP(secret, otpOptions).url(
 				options?.issuer || ctx.context.appName,
 				user.email,
