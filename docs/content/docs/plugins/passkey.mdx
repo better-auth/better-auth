@@ -129,6 +129,24 @@ When `createSession` is `true`, successful verification sets the session cookie 
 
 With `registration.requireSession: false`, a registration started with a session must be verified with that same active session. A registration started without a session uses `resolveUser`.
 
+### Stable user handle
+
+By default, every registration uses a new random WebAuthn user handle. Password managers identify an account by its user handle, so when a user removes a passkey and adds a new one, the password manager saves it as a separate entry.
+
+Return a stable handle per user with `registration.getUserHandle`, so a new passkey replaces the old one:
+
+```ts title="auth.ts"
+passkey({
+  registration: {
+    getUserHandle: ({ user }) => user.id,
+  },
+})
+```
+
+The handle is UTF-8 encoded and must be 1 to 64 bytes. It must not contain personal information, such as an email or username, because authenticators store it and may reveal it. Use an opaque value like the user ID.
+
+The handle applies to new passkeys only. Passkeys registered before you set it keep their random handle.
+
 ## Usage
 
 ### Add/Register a passkey
