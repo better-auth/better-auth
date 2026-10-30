@@ -4,7 +4,10 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
-import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
+import type {
+	ClientAssertionGetter,
+	ClientAssertionSigningAlgorithm,
+} from "@better-auth/core/oauth2";
 import {
 	authorizationCodeRequest,
 	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
@@ -1461,6 +1464,7 @@ async function handleOIDCCallback(
 			privateKeyPem?: string;
 			kid?: string;
 			algorithm?: string;
+			clientAssertion?: ClientAssertionGetter;
 		};
 		let resolved: PrivateKeyResult | undefined;
 
@@ -1482,7 +1486,12 @@ async function handleOIDCCallback(
 			});
 		}
 
-		if (!resolved || (!resolved.privateKeyJwk && !resolved.privateKeyPem)) {
+		if (
+			!resolved ||
+			(!resolved.clientAssertion &&
+				!resolved.privateKeyJwk &&
+				!resolved.privateKeyPem)
+		) {
 			return redirectOIDCError("invalid_provider", "no_private_key_available");
 		}
 
@@ -1497,12 +1506,14 @@ async function handleOIDCCallback(
 
 		tokenEndpointAuth = {
 			method: "private_key_jwt",
-			getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
-				privateKeyJwk: resolved.privateKeyJwk,
-				privateKeyPem: resolved.privateKeyPem,
-				kid: config.privateKeyId ?? resolved.kid,
-				algorithm,
-			}),
+			getClientAssertion:
+				resolved.clientAssertion ??
+				createPrivateKeyJwtClientAssertionGetter({
+					privateKeyJwk: resolved.privateKeyJwk,
+					privateKeyPem: resolved.privateKeyPem,
+					kid: config.privateKeyId ?? resolved.kid,
+					algorithm,
+				}),
 		};
 	}
 
