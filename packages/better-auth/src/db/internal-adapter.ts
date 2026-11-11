@@ -752,13 +752,13 @@ export const createInternalAdapter = (
 		listSessions: async <T extends Record<string, any> = Record<string, any>>(
 			userId: string,
 			options?: { onlyActiveSessions?: boolean | undefined } | undefined,
-		): Promise<(T & Session)[]> => {
+		): Promise<(Omit<T, keyof Session> & Session)[]> => {
 			if (databaseSessionFallbackEnabled) {
 				// The database holds every session, including ones whose cached copy
 				// failed to write, so list from it. Expired rows are skipped, as the
 				// cached list does.
 				const sessions = await (await getCurrentAdapter(adapter)).findMany<
-					T & Session
+					Omit<T, keyof Session> & Session
 				>({
 					model: "session",
 					where: [
@@ -781,7 +781,7 @@ export const createInternalAdapter = (
 				const now = Date.now();
 
 				const seenTokens = new Set<string>();
-				const sessions: (T & Session)[] = [];
+				const sessions: (Omit<T, keyof Session> & Session)[] = [];
 
 				for (const { token, expiresAt } of list) {
 					if (
@@ -796,7 +796,7 @@ export const createInternalAdapter = (
 					if (!data) continue;
 
 					const cached = safeJSONParse<
-						CachedSession & { session: T & Session }
+						CachedSession & { session: Omit<T, keyof Session> & Session }
 					>(data);
 					if (
 						!cached?.session ||
@@ -816,7 +816,7 @@ export const createInternalAdapter = (
 			}
 
 			const sessions = await (await getCurrentAdapter(adapter)).findMany<
-				T & Session
+				Omit<T, keyof Session> & Session
 			>({
 				model: "session",
 				where: [
