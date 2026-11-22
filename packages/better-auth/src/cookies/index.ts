@@ -9,9 +9,7 @@ import type {
 import { env, isProduction } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { base64Url } from "@better-auth/utils/base64";
-import { binary } from "@better-auth/utils/binary";
 import { createHMAC } from "@better-auth/utils/hmac";
 import type { CookieOptions } from "better-call";
 import type { JSONWebKeySet, JWTPayload } from "jose";
@@ -29,7 +27,7 @@ import { getDate } from "../utils/date";
 import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
 import { isDynamicBaseURLConfig } from "../utils/url";
-import { parseCompactCookieCache, parseCookieCachePayload } from "./cache";
+import { decodeCompactCookieCache, parseCookieCachePayload } from "./cache";
 import {
 	parseCookies,
 	SECURE_COOKIE_PREFIX,
@@ -282,19 +280,8 @@ export async function setCookieCache(
 }
 
 async function verifyCompactCookieCache(value: string, secret: string) {
-	const text = binary.decode(base64Url.decode(value));
-	const parsed = parseCompactCookieCache(safeJSONParse(text));
+	const parsed = decodeCompactCookieCache(value);
 	if (!parsed) {
-		return null;
-	}
-	// The signature covers the payload as serialized after parsing, so only
-	// text that serializes back unchanged carries the values that were signed.
-	const serialized = JSON.stringify({
-		session: parsed.session,
-		expiresAt: parsed.expiresAt,
-		signature: parsed.signature,
-	});
-	if (serialized !== text) {
 		return null;
 	}
 
