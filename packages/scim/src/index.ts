@@ -3,7 +3,10 @@ import type { BetterAuthPlugin, Status } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
 import { statusCodes } from "better-call";
 import { normalizeSCIMUserEntraCompatibilityRequestBody } from "./active-normalization";
-import { canonicalizeSCIMResourceAttributeNames } from "./attribute-names";
+import {
+	canonicalizeSCIMResourceAttributeNames,
+	canonicalizeSCIMSearchRequestAttributeNames,
+} from "./attribute-names";
 import type { SCIMOptions } from "./configuration";
 import {
 	areValidSCIMScopes,
@@ -483,7 +486,11 @@ function createSCIMPlugin(options: SCIMOptions) {
 						const isGroupRoute =
 							routePath === "/scim/v2/Groups" ||
 							routePath === "/scim/v2/Groups/:groupId";
-						if (!isUserRoute && !isGroupRoute) return;
+						const isCollectionSearch =
+							method === "POST" &&
+							(routePath === "/scim/v2/Users/.search" ||
+								routePath === "/scim/v2/Groups/.search");
+						if (!isUserRoute && !isGroupRoute && !isCollectionSearch) return;
 
 						const httpRequest = ctx.request;
 						const readFromHttpRequest =
@@ -520,7 +527,10 @@ function createSCIMPlugin(options: SCIMOptions) {
 						}
 
 						let normalizedBody = rawBody;
-						if (method === "PATCH") {
+						if (isCollectionSearch) {
+							normalizedBody =
+								canonicalizeSCIMSearchRequestAttributeNames(normalizedBody);
+						} else if (method === "PATCH") {
 							if (isGroupRoute) {
 								const groupNormalization = normalizeMicrosoftEntraGroupSchema(
 									normalizedBody,
