@@ -801,6 +801,38 @@ describe("index generation for columns added to existing tables", () => {
 		expect(sql).toBe(";");
 	});
 
+	it("should not warn about its own SQLite array columns on a subsequent run", async () => {
+		const warnings: string[] = [];
+		const config: BetterAuthOptions = {
+			database: new DatabaseSync(":memory:"),
+			logger: {
+				log: (level, message) => {
+					if (level === "warn") warnings.push(message);
+				},
+			},
+			user: {
+				additionalFields: {
+					tags: {
+						type: "string[]",
+						required: false,
+					},
+					scores: {
+						type: "number[]",
+						required: false,
+					},
+				},
+			},
+		};
+
+		const initial = await getMigrations(config);
+		await initial.runMigrations();
+
+		const second = await getMigrations(config);
+		expect(second.toBeCreated.length).toBe(0);
+		expect(second.toBeAdded.length).toBe(0);
+		expect(warnings).toEqual([]);
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10025
 	 */
@@ -970,6 +1002,24 @@ describe("matchType", () => {
 
 	it("should still accept the spelled-out bigint name", () => {
 		expect(matchType("bigint", "number", "postgres")).toBe(true);
+	});
+
+	it.each([
+		["sqlite", "TEXT"],
+		["mssql", "varchar"],
+		["mysql", "json"],
+		["postgres", "jsonb"],
+	] as const)(
+		"should accept the %s column type migrations create for array fields",
+		(dbType, columnDataType) => {
+			expect(matchType(columnDataType, "string[]", dbType)).toBe(true);
+			expect(matchType(columnDataType, "number[]", dbType)).toBe(true);
+		},
+	);
+
+	it("should still reject a scalar column for an array field", () => {
+		expect(matchType("INTEGER", "string[]", "sqlite")).toBe(false);
+		expect(matchType("text", "number[]", "postgres")).toBe(false);
 	});
 });
 

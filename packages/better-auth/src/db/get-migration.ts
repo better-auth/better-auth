@@ -550,10 +550,16 @@ export function matchType(
 	function normalize(type: string) {
 		return type.toLowerCase().split("(")[0]!.trim();
 	}
-	if (fieldType === "string[]" || fieldType === "number[]") {
-		return columnDataType.toLowerCase().includes("json");
-	}
 	const types = map[dbType];
+	if (fieldType === "string[]" || fieldType === "number[]") {
+		// Array fields are created with the same column type as `json` fields,
+		// which is not a JSON type on every dialect (`text` on SQLite).
+		const column = normalize(columnDataType);
+		return (
+			columnDataType.toLowerCase().includes("json") ||
+			types.json.some((t) => t.toLowerCase() === column)
+		);
+	}
 	const expected = Array.isArray(fieldType)
 		? types["string"].map((t) => t.toLowerCase())
 		: types[fieldType].map((t) => t.toLowerCase());
