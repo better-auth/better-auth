@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { generateRandomString } from "../../crypto";
 import { createOrFindVerification } from "../../db/verification";
+import { hasAttemptsBesideValue } from "../../db/verification-attempt";
 import { getDate } from "../../utils/date";
 import {
 	encodeOTP,
@@ -35,6 +36,7 @@ export async function tryReuseOTP(
 	const [storedOtpValue, attempts] = splitAtLastColon(existing.value);
 	const allowedAttempts = opts.allowedAttempts || 3;
 	if (attempts && parseInt(attempts) >= allowedAttempts) return null;
+	if (await hasAttemptsBesideValue(ctx, existing)) return null;
 
 	const plainOtp = await revealStoredOTP(ctx, opts.storeOTP, storedOtpValue);
 	if (!plainOtp) return null;
