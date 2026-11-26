@@ -1602,6 +1602,21 @@ export const createAdapterFactory =
 				}));
 				assertUniqueIncrementManyIds(rows, idField);
 				const sorted = sortIncrementManyRows(rows, idField);
+				// Wrap before transforming `set`. Re-entering after
+				// `transformInput` would run onUpdate, field `transform.input`,
+				// and `customTransformInput` twice and discard the first
+				// results. The transaction-scoped adapter has
+				// `transaction: false`, so the inner call executes.
+				if (typeof config.transaction === "function" && sorted.length > 1) {
+					return adapter.transaction((trx) =>
+						trx.incrementMany<T>({
+							model: inputModel,
+							increment: unsafeIncrement,
+							set: unsafeSet,
+							rows: unsafeRows,
+						}),
+					);
+				}
 				debugLog(
 					{ method: "incrementMany" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 3)}`,
@@ -1642,20 +1657,6 @@ export const createAdapterFactory =
 							assignmentBinds: incrementManyAssignmentBinds(increment, set),
 						})
 					: [sorted];
-				const wrapInTransaction =
-					typeof config.transaction === "function" &&
-					(chunks.length > 1 ||
-						(!adapterInstance.incrementMany && sorted.length > 1));
-				if (wrapInTransaction) {
-					return adapter.transaction((trx) =>
-						trx.incrementMany<T>({
-							model: inputModel,
-							increment: unsafeIncrement,
-							set: unsafeSet,
-							rows: unsafeRows,
-						}),
-					);
-				}
 				const results: Record<string, unknown>[] = [];
 				for (const chunk of chunks) {
 					const res = await withSpan(
