@@ -314,18 +314,31 @@ describe.for(["memory", "database"] as const)(
 			{ disableTestUser: true },
 		);
 		const ip = storage === "memory" ? "203.0.113.117" : "203.0.113.118";
+		const start = Date.now();
+		const getSessionAt = async (offset: number) => {
+			vi.setSystemTime(start + offset);
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					headers: { "x-forwarded-for": ip },
+				}),
+			);
+			return res.status;
+		};
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
 
 		it("limits with the default window", async () => {
 			const statuses: number[] = [];
 			for (let i = 0; i < 3; i++) {
-				const res = await auth.handler(
-					new Request("http://localhost:3000/api/auth/get-session", {
-						headers: { "x-forwarded-for": ip },
-					}),
-				);
-				statuses.push(res.status);
+				statuses.push(await getSessionAt(0));
 			}
 			expect(statuses).toEqual([200, 200, 429]);
+
+			// The default window is 10s.
+			expect(await getSessionAt(9_999)).toBe(429);
+			expect(await getSessionAt(10_000)).toBe(200);
 		});
 	},
 );
