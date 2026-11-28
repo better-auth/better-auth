@@ -2151,7 +2151,7 @@ describe("internal adapter test", async () => {
 		 * @see https://better-auth.com/docs/concepts/database#database-hooks
 		 */
 		it.for([{ transaction: false }, { transaction: true }])(
-			"shows an update.after hook the updated value in both stores (transaction: $transaction)",
+			"shows an update.after hook the updated value with both stores enabled (transaction: $transaction)",
 			async ({ transaction }) => {
 				const { storage } = createMockStorage();
 				const seen: (string | undefined)[] = [];
@@ -2225,6 +2225,48 @@ describe("internal adapter test", async () => {
 				dataMap.get("verification:throwing-after") ?? "",
 			);
 			expect(cached?.value).toBe("replacement");
+		});
+
+		it("keeps a value another send stores while an update is in flight (both)", async () => {
+			const { storage } = createMockStorage();
+			let replaceDuringUpdate: (() => Promise<unknown>) | undefined;
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				verification: { storeInDatabase: true },
+				secondaryStorage: {
+					...storage,
+					// The cache write reads this entry after the database update.
+					async get(key) {
+						const replace = replaceDuringUpdate;
+						replaceDuringUpdate = undefined;
+						await replace?.();
+						return storage.get(key);
+					},
+				},
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: "in-flight",
+				value: "first",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			replaceDuringUpdate = async () => {
+				await ctx.internalAdapter.deleteVerificationByIdentifier("in-flight");
+				await ctx.internalAdapter.createVerificationValue({
+					identifier: "in-flight",
+					value: "second",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+			};
+
+			await ctx.internalAdapter.updateVerificationByIdentifier("in-flight", {
+				expiresAt: new Date(Date.now() + 120_000),
+			});
+
+			const found =
+				await ctx.internalAdapter.findVerificationValue("in-flight");
+			expect(found?.value).toBe("second");
 		});
 
 		it.for([
