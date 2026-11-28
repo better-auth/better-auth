@@ -1,3 +1,4 @@
+import type { BetterAuthOptions } from "@better-auth/core";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
@@ -31,7 +32,7 @@ const options = {
 			},
 		},
 	],
-} as const;
+} satisfies BetterAuthOptions;
 
 type Raw = {
 	meta: string | null;

@@ -1,3 +1,4 @@
+import type { BetterAuthOptions } from "@better-auth/core";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter/relations-v2";
 import Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
@@ -31,7 +32,7 @@ const options = {
 			},
 		},
 	],
-} as const;
+} satisfies BetterAuthOptions;
 
 type Raw = {
 	meta: string | null;
@@ -140,7 +141,7 @@ jsonColumnSuite("mysql", async () => {
 		tags: json("tags"),
 		legacyMeta: mysqlText("legacy_meta"),
 	});
-	const db = drizzleMysql({ client: pool, mode: "default" });
+	const db = drizzleMysql({ client: pool });
 	return {
 		adapter: drizzleAdapter(db, { provider: "mysql", schema: { probe } })(
 			options,
