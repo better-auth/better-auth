@@ -42,6 +42,7 @@ import {
 	buildRelationKeysByModel,
 	getOneToOneRelationKey,
 } from "./join-relation-key";
+import { fromDriverJSON, toDriverJSON } from "./json-columns";
 import {
 	insensitiveEq,
 	insensitiveIlike,
@@ -1232,15 +1233,17 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			usePlural: config.usePlural ?? false,
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "pg" ? true : false,
-			supportsJSON:
-				config.provider === "pg" // even though mysql also supports it, mysql requires to pass stringified json anyway.
-					? true
-					: false,
-			supportsArrays: config.provider === "pg" ? true : false,
+			// The transforms below serialize JSON per column on SQLite and MySQL.
+			supportsJSON: true,
+			supportsArrays: true,
 			customTransformInput: ({ data, fieldAttributes, model, field }) => {
-				if (fieldAttributes.type !== "date") return data;
 				const schema = config.schema || db._.fullSchema;
-				return toDriverDate(data, schema?.[model]?.[field], config.provider);
+				const column = schema?.[model]?.[field];
+				if (fieldAttributes.type === "date") {
+					return toDriverDate(data, column, config.provider);
+				}
+				if (config.provider === "pg") return data;
+				return toDriverJSON(data, fieldAttributes.type, column);
 			},
 			customTransformOutput: ({ data, fieldAttributes }) => {
 				// not all providers support dates
@@ -1251,7 +1254,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					}
 					return fromDriverDate(data);
 				}
-				return data;
+				if (config.provider === "pg") return data;
+				return fromDriverJSON(data, fieldAttributes.type);
 			},
 			transaction:
 				(config.transaction ?? false)
