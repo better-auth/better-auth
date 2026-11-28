@@ -342,14 +342,13 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 
 									if (username) {
 										if (!skipValidation) {
-											const currentUserId =
-												context?.context?.session?.user?.id ||
-												("id" in user ? (user.id as string) : null);
+											const targetUserId =
+												context?.context.session?.user.id ?? user.id;
 											await validateUsername(
 												username,
 												displayUsername,
 												await getCurrentAdapter(ctx.adapter),
-												currentUserId,
+												targetUserId,
 											);
 										}
 
