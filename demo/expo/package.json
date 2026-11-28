@@ -27,7 +27,7 @@
     "@types/better-sqlite3": "^7.6.13",
     "babel-plugin-transform-import-meta": "^2.3.3",
     "better-auth": "link:../../packages/better-auth",
-    "better-sqlite3": "^12.6.2",
+    "better-sqlite3": "^13.2.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "expo": "~55.0.32",
