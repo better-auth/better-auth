@@ -298,6 +298,38 @@ describe.for(["memory", "database"] as const)(
 	},
 );
 
+describe.for(["memory", "database"] as const)(
+	"%s rate-limit with an invalid rule window",
+	async (storage) => {
+		const { auth } = await getTestInstance(
+			{
+				rateLimit: {
+					enabled: true,
+					storage,
+					customRules: {
+						"/get-session": () => ({ window: Number.NaN, max: 2 }),
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ip = storage === "memory" ? "203.0.113.117" : "203.0.113.118";
+
+		it("limits with the default window", async () => {
+			const statuses: number[] = [];
+			for (let i = 0; i < 3; i++) {
+				const res = await auth.handler(
+					new Request("http://localhost:3000/api/auth/get-session", {
+						headers: { "x-forwarded-for": ip },
+					}),
+				);
+				statuses.push(res.status);
+			}
+			expect(statuses).toEqual([200, 200, 429]);
+		});
+	},
+);
+
 /**
  * @see https://github.com/better-auth/better-auth/issues/11660
  */
@@ -339,6 +371,15 @@ describe("database rate-limit sweep frequency", async () => {
 		expect(deleteMany).toHaveBeenCalledOnce();
 
 		await getSessionAt(80_000);
+		expect(deleteMany).toHaveBeenCalledTimes(2);
+	});
+
+	it("retries at the next reset after a failed sweep", async () => {
+		const deleteMany = vi
+			.spyOn(ctx.adapter, "deleteMany")
+			.mockRejectedValueOnce(new Error("database unavailable"));
+		await getSessionAt(140_000);
+		await getSessionAt(150_000);
 		expect(deleteMany).toHaveBeenCalledTimes(2);
 	});
 });
@@ -394,11 +435,11 @@ describe("database rate-limit pruning", async () => {
 		expect(res.status).toBe(429);
 	});
 
-	it("deletes rows whose window has ended", async () => {
+	it("deletes rows a sweep interval after their window ends", async () => {
 		await requestAt(1_000_000, "/ok", "203.0.113.122");
 		await requestAt(1_000_000, "/ok", "203.0.113.123");
 
-		await requestAt(1_011_000, "/ok", "203.0.113.123");
+		await requestAt(1_071_000, "/ok", "203.0.113.123");
 		expect(await countRows()).toBe(1);
 	});
 
@@ -418,6 +459,28 @@ describe("database rate-limit pruning", async () => {
 
 		const res = await requestAt(2_001_000, "/get-session", ip);
 		expect(res.status).toBe(429);
+	});
+
+	it("keeps rows the previous version still uses until the longest window passes", async () => {
+		const legacyKey = createRateLimitKey("203.0.113.125", "/get-session");
+		await requestAt(3_000_000, "/ok", "203.0.113.126");
+		await ctx.adapter.create({
+			model: "rateLimit",
+			data: { key: legacyKey, count: 1, lastRequest: start + 3_000_000 },
+		});
+		const findLegacyRow = () =>
+			ctx.adapter.findOne({
+				model: "rateLimit",
+				where: [{ field: "key", value: legacyKey }],
+			});
+
+		const deleteMany = vi.spyOn(ctx.adapter, "deleteMany");
+		await requestAt(3_011_000, "/ok", "203.0.113.126");
+		expect(deleteMany).toHaveBeenCalledOnce();
+		expect(await findLegacyRow()).not.toBeNull();
+
+		await requestAt(3_080_000, "/ok", "203.0.113.126");
+		expect(await findLegacyRow()).toBeNull();
 	});
 });
 

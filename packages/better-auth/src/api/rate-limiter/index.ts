@@ -57,18 +57,18 @@ function decideConsume(
 	allowed: boolean;
 	retryAfter: number | null;
 } {
-	const windowInMs = rule.window * 1000;
+	const windowEnd = now + Math.ceil(rule.window * 1000);
 	if (!data) {
 		return {
-			next: { key: "", count: 1, lastRequest: now },
+			next: { key: "", count: 1, lastRequest: windowEnd },
 			update: false,
 			allowed: true,
 			retryAfter: null,
 		};
 	}
-	if (now - data.lastRequest >= windowInMs) {
+	if (now >= data.lastRequest) {
 		return {
-			next: { ...data, count: 1, lastRequest: now },
+			next: { ...data, count: 1, lastRequest: windowEnd },
 			update: true,
 			allowed: true,
 			retryAfter: null,
@@ -79,7 +79,7 @@ function decideConsume(
 			next: data,
 			update: true,
 			allowed: false,
-			retryAfter: getRetryAfter(data.lastRequest + windowInMs),
+			retryAfter: getRetryAfter(data.lastRequest),
 		};
 	}
 	return {
@@ -137,7 +137,7 @@ function createDatabaseStorageWrapper(
 	): Promise<{ allowed: boolean; retryAfter: number | null }> => {
 		const windowEnd = await readWindowEnd(key);
 		const now = Date.now();
-		const nextWindowEnd = now + rule.window * 1000;
+		const nextWindowEnd = now + Math.ceil(rule.window * 1000);
 
 		// Fresh key: open the window only by creating the row. An update here
 		// would reset the count for a key a concurrent request already opened,
@@ -229,10 +229,20 @@ function createDatabaseStorageWrapper(
 			db
 				.deleteMany({
 					model,
-					where: [{ field: "lastRequest", operator: "lt", value: now }],
+					where: [
+						{
+							field: "lastRequest",
+							operator: "lt",
+							// Unprefixed rows from a previous version hold the last request time.
+							value: now - sweepIntervalInMs,
+						},
+					],
 				})
 				.then(() => undefined)
-				.catch((e) => ctx.logger.error("Error pruning rate limit rows", e)),
+				.catch((e) => {
+					lastSweepAt.delete(db);
+					ctx.logger.error("Error pruning rate limit rows", e);
+				}),
 		);
 	};
 
@@ -297,8 +307,6 @@ function getRateLimitStorage(
 			},
 		};
 	} else if (storage === "memory") {
-		const ttlFor = (window: number) =>
-			window ?? ctx.options.rateLimit?.window ?? 10;
 		return {
 			// Single-threaded JS makes this read-decide-write atomic: no other
 			// request runs between the `memory.get` and the `memory.set` below.
@@ -311,7 +319,7 @@ function getRateLimitStorage(
 				if (decision.allowed) {
 					memory.set(key, {
 						data: { ...decision.next, key },
-						expiresAt: decision.next.lastRequest + ttlFor(rule.window) * 1000,
+						expiresAt: decision.next.lastRequest,
 					});
 				}
 				return {
@@ -403,6 +411,9 @@ async function resolveRateLimitConfig(req: Request, ctx: AuthContext) {
 		}
 	}
 
+	if (!Number.isFinite(currentWindow) || currentWindow <= 0) {
+		currentWindow = ctx.rateLimit.window;
+	}
 	return { key, currentWindow, currentMax };
 }
 
