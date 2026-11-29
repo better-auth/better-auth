@@ -1021,6 +1021,17 @@ describe("matchType", () => {
 		expect(matchType("INTEGER", "string[]", "sqlite")).toBe(false);
 		expect(matchType("text", "number[]", "postgres")).toBe(false);
 	});
+
+	it("cannot tell a string column from an array column where they share a type", () => {
+		// SQLite and MSSQL store `string`, `json` and array fields in the same
+		// column type, so a `string` -> `string[]` change is not detectable,
+		// as a `string` -> `json` change already is not.
+		expect(matchType("TEXT", "string", "sqlite")).toBe(true);
+		expect(matchType("TEXT", "json", "sqlite")).toBe(true);
+		expect(matchType("TEXT", "string[]", "sqlite")).toBe(true);
+		expect(matchType("varchar", "number[]", "mssql")).toBe(true);
+		expect(matchType("text", "string[]", "postgres")).toBe(false);
+	});
 });
 
 /**
