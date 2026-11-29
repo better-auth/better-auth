@@ -1519,6 +1519,122 @@ describe("oauth token - refresh_token", async () => {
 		expect(newTokens.data?.scope).toBe(newScopes.join(" "));
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13011
+	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-6
+	 */
+	it("preserves the original refresh token scope across narrowed refresh rotations (RFC 6749 §6)", async ({
+		expect,
+	}) => {
+		const publicRedirectUri = `${rpBaseUrl}/api/auth/callback/public-narrow`;
+		const publicClient = await authorizationServer.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				token_endpoint_auth_method: "none",
+				grant_types: ["authorization_code", "refresh_token"],
+				redirect_uris: [publicRedirectUri],
+				scope: "openid profile offline_access",
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		expect(publicClient.client_id).toBeDefined();
+
+		const codeVerifier = generateRandomString(32);
+		const authUrl = await createAuthorizationURL({
+			id: providerId,
+			options: {
+				clientId: publicClient.client_id,
+				clientSecret: "",
+				redirectURI: publicRedirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: generateRandomString(32),
+			scopes: ["openid", "profile", "offline_access"],
+			codeVerifier,
+		});
+
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			method: "GET",
+			headers,
+			onError(ctx) {
+				callbackRedirectUrl = ctx.response.headers.get("Location") || "";
+			},
+		});
+		const code = new URL(callbackRedirectUrl).searchParams.get("code")!;
+		expect(code).toBeTruthy();
+
+		const initial = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				code,
+				redirect_uri: publicRedirectUri,
+				client_id: publicClient.client_id,
+				code_verifier: codeVerifier,
+			}),
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+		});
+		expect(initial.error).toBeNull();
+		expect(initial.data?.scope).toBe("openid profile offline_access");
+		const rt1 = initial.data!.refresh_token!;
+		expect(rt1).toBeDefined();
+
+		// Narrow the access token scope on refresh (omitting offline_access & profile)
+		const narrowed = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: rt1,
+				client_id: publicClient.client_id,
+				scope: "openid",
+			}),
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+		});
+		expect(narrowed.error).toBeNull();
+		expect(narrowed.data?.scope).toBe("openid");
+		const rt2 = narrowed.data!.refresh_token!;
+		expect(rt2).toBeDefined();
+		expect(rt2).not.toBe(rt1);
+
+		// Refreshing RT2 with no scope parameter restores the original grant scopes
+		// and still rotates the refresh token
+		const restored = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: rt2,
+				client_id: publicClient.client_id,
+			}),
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+		});
+		expect(restored.error).toBeNull();
+		expect(restored.data?.scope).toBe("openid profile offline_access");
+		const rt3 = restored.data!.refresh_token!;
+		expect(rt3).toBeDefined();
+		expect(rt3).not.toBe(rt2);
+
+		// Refreshing RT3 explicitly requesting the original scopes also succeeds
+		const explicitOriginal = await client.$fetch<OAuthTokenResponse>(
+			"/oauth2/token",
+			{
+				method: "POST",
+				body: new URLSearchParams({
+					grant_type: "refresh_token",
+					refresh_token: rt3,
+					client_id: publicClient.client_id,
+					scope: "openid profile offline_access",
+				}),
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+			},
+		);
+		expect(explicitOriginal.error).toBeNull();
+		expect(explicitOriginal.data?.scope).toBe("openid profile offline_access");
+		expect(explicitOriginal.data?.refresh_token).toBeDefined();
+	});
+
 	it("should not refresh token with more scopes", async () => {
 		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
 			throw Error("beforeAll not run properly");
@@ -2062,16 +2178,20 @@ describe("oauth token - refresh_token", async () => {
 		 */
 		describe("refresh token without offline_access", () => {
 			/**
-			 * Narrowing the scope on a refresh persists the narrowed scope on the
-			 * rotated token, which leaves a session-bound refresh token without
-			 * offline_access.
+			 * Strips `offline_access` from the stored refresh token row for `sessionId`
+			 * to exercise session-bound refresh tokens without `offline_access`.
 			 */
-			async function narrow(refreshToken: string) {
-				const narrowed = await refresh(refreshToken, {
-					scope: "openid profile",
+			async function dropOfflineAccess(
+				sessionId: string,
+				refreshToken: string,
+			) {
+				const context = await authorizationServer.$context;
+				await context.adapter.updateMany({
+					model: "oauthRefreshToken",
+					where: [{ field: "sessionId", value: sessionId }],
+					update: { scopes: ["openid", "profile"] },
 				});
-				expect(narrowed.error).toBeNull();
-				return narrowed.data!.refresh_token!;
+				return refreshToken;
 			}
 
 			function introspectRefreshToken(token: string) {
@@ -2115,22 +2235,29 @@ describe("oauth token - refresh_token", async () => {
 
 			it("rejects the refresh once its session expired", async () => {
 				const { sessionId, tokens } = await signInAndAuthorize();
-				const narrowedRefreshToken = await narrow(tokens.refresh_token!);
+				const sessionBoundRefreshToken = await dropOfflineAccess(
+					sessionId,
+					tokens.refresh_token!,
+				);
 				await expireSession(sessionId);
 
-				const refreshed = await refresh(narrowedRefreshToken, {
+				const refreshed = await refresh(sessionBoundRefreshToken, {
 					opaque: true,
 				});
 				expect(refreshed.error).toMatchObject({ error: "invalid_grant" });
 
-				const introspection =
-					await introspectRefreshToken(narrowedRefreshToken);
+				const introspection = await introspectRefreshToken(
+					sessionBoundRefreshToken,
+				);
 				expect(introspection.data).toMatchObject({ active: false });
 			});
 
 			it("rejects the refresh once deleting its session cleared the link", async () => {
 				const { sessionId, tokens } = await signInAndAuthorize();
-				const narrowedRefreshToken = await narrow(tokens.refresh_token!);
+				const sessionBoundRefreshToken = await dropOfflineAccess(
+					sessionId,
+					tokens.refresh_token!,
+				);
 				// A database that enforces the foreign key sets sessionId to null
 				// when the session row is deleted.
 				const context = await authorizationServer.$context;
@@ -2144,23 +2271,27 @@ describe("oauth token - refresh_token", async () => {
 					where: [{ field: "id", value: sessionId }],
 				});
 
-				const refreshed = await refresh(narrowedRefreshToken, {
+				const refreshed = await refresh(sessionBoundRefreshToken, {
 					opaque: true,
 				});
 				expect(refreshed.error).toMatchObject({ error: "invalid_grant" });
 
-				const introspection =
-					await introspectRefreshToken(narrowedRefreshToken);
+				const introspection = await introspectRefreshToken(
+					sessionBoundRefreshToken,
+				);
 				expect(introspection.data).toMatchObject({ active: false });
 			});
 
 			it("rejects a refresh that read the token before sign-out ended the session", async () => {
-				const { headers, tokens } = await signInAndAuthorize();
-				const narrowedRefreshToken = await narrow(tokens.refresh_token!);
+				const { headers, sessionId, tokens } = await signInAndAuthorize();
+				const sessionBoundRefreshToken = await dropOfflineAccess(
+					sessionId,
+					tokens.refresh_token!,
+				);
 
 				const lookup = await holdNextSessionLookup();
 				try {
-					const refreshing = refresh(narrowedRefreshToken);
+					const refreshing = refresh(sessionBoundRefreshToken);
 					// A refresh that fails before the lookup must not hang the test.
 					await Promise.race([lookup.reached, refreshing]);
 					await authorizationServer.api.signOut({ headers });
@@ -2176,12 +2307,13 @@ describe("oauth token - refresh_token", async () => {
 			it("keeps the client's offline grants after it presents the token following sign-out", async () => {
 				const offline = await signInAndAuthorize();
 				const signedOut = await signInAndAuthorize();
-				const narrowedRefreshToken = await narrow(
+				const sessionBoundRefreshToken = await dropOfflineAccess(
+					signedOut.sessionId,
 					signedOut.tokens.refresh_token!,
 				);
 				await authorizationServer.api.signOut({ headers: signedOut.headers });
 
-				const refreshed = await refresh(narrowedRefreshToken);
+				const refreshed = await refresh(sessionBoundRefreshToken);
 				expect(refreshed.error).toMatchObject({
 					error: "invalid_grant",
 					error_description: "invalid refresh token",
@@ -2194,7 +2326,8 @@ describe("oauth token - refresh_token", async () => {
 			it("keeps the client's offline grants when a revoked token is presented after its session expired", async () => {
 				const offline = await signInAndAuthorize();
 				const signedOut = await signInAndAuthorize();
-				const narrowedRefreshToken = await narrow(
+				const sessionBoundRefreshToken = await dropOfflineAccess(
+					signedOut.sessionId,
 					signedOut.tokens.refresh_token!,
 				);
 				// The session expires in place, so the row keeps its sessionId.
@@ -2206,28 +2339,30 @@ describe("oauth token - refresh_token", async () => {
 				});
 				await expireSession(signedOut.sessionId);
 
-				const refreshed = await refresh(narrowedRefreshToken);
+				const refreshed = await refresh(sessionBoundRefreshToken);
 				expect(refreshed.error).toMatchObject({ error: "invalid_grant" });
 
 				const offlineRefresh = await refresh(offline.tokens.refresh_token!);
 				expect(offlineRefresh.error).toBeNull();
 			});
 
-			it("refuses to narrow away offline_access once the session ended, keeping the presented token", async () => {
+			it("allows narrowing the access token scope once the session ended while preserving offline_access on the rotated refresh token", async () => {
 				const { sessionId, tokens } = await signInAndAuthorize();
 				await expireSession(sessionId);
 
 				const narrowed = await refresh(tokens.refresh_token!, {
 					scope: "openid profile",
 				});
-				expect(narrowed.error).toMatchObject({ error: "invalid_grant" });
+				expect(narrowed.error).toBeNull();
+				expect(narrowed.data?.scope).toBe("openid profile");
+				expect(decodeJwt(narrowed.data!.access_token!).sid).toBeUndefined();
 
-				const refreshed = await refresh(tokens.refresh_token!);
+				const refreshed = await refresh(narrowed.data!.refresh_token!);
 				expect(refreshed.error).toBeNull();
 				expect(refreshed.data?.scope).toContain("offline_access");
 			});
 
-			it("refuses a refresh whose resource policy drops offline_access once the session ended, keeping the presented token", async () => {
+			it("allows a refresh whose resource policy filters offline_access from the access token once the session ended while preserving offline_access on the rotated refresh token", async () => {
 				const { sessionId, tokens } = await signInAndAuthorize();
 				await expireSession(sessionId);
 				const context = await authorizationServer.$context;
@@ -2238,15 +2373,20 @@ describe("oauth token - refresh_token", async () => {
 						update: { allowedScopes },
 					});
 
+				let rotatedRefreshToken: string | undefined;
 				await setAllowedScopes(["openid", "profile"]);
 				try {
 					const filtered = await refresh(tokens.refresh_token!);
-					expect(filtered.error).toMatchObject({ error: "invalid_grant" });
+					expect(filtered.error).toBeNull();
+					expect(filtered.data?.scope).toBe("openid profile");
+					expect(decodeJwt(filtered.data!.access_token!).sid).toBeUndefined();
+					rotatedRefreshToken = filtered.data?.refresh_token;
 				} finally {
 					await setAllowedScopes(null);
 				}
 
-				const refreshed = await refresh(tokens.refresh_token!);
+				expect(rotatedRefreshToken).toBeDefined();
+				const refreshed = await refresh(rotatedRefreshToken!);
 				expect(refreshed.error).toBeNull();
 				expect(refreshed.data?.scope).toContain("offline_access");
 			});
