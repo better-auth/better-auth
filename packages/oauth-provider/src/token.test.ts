@@ -1579,15 +1579,15 @@ describe("oauth token - refresh_token", async () => {
 		});
 		expect(initial.error).toBeNull();
 		expect(initial.data?.scope).toBe("openid profile offline_access");
-		const rt1 = initial.data!.refresh_token!;
-		expect(rt1).toBeDefined();
+		const firstRefreshToken = initial.data!.refresh_token!;
+		expect(firstRefreshToken).toBeDefined();
 
 		// Narrow the access token scope on refresh (omitting offline_access & profile)
 		const narrowed = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
 			method: "POST",
 			body: new URLSearchParams({
 				grant_type: "refresh_token",
-				refresh_token: rt1,
+				refresh_token: firstRefreshToken,
 				client_id: publicClient.client_id,
 				scope: "openid",
 			}),
@@ -1595,35 +1595,35 @@ describe("oauth token - refresh_token", async () => {
 		});
 		expect(narrowed.error).toBeNull();
 		expect(narrowed.data?.scope).toBe("openid");
-		const rt2 = narrowed.data!.refresh_token!;
-		expect(rt2).toBeDefined();
-		expect(rt2).not.toBe(rt1);
+		const secondRefreshToken = narrowed.data!.refresh_token!;
+		expect(secondRefreshToken).toBeDefined();
+		expect(secondRefreshToken).not.toBe(firstRefreshToken);
 
-		// Refreshing RT2 with no scope parameter restores the original grant scopes
-		// and still rotates the refresh token
+		// Refreshing secondRefreshToken with no scope parameter restores the original
+		// grant scopes and still rotates the refresh token
 		const restored = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
 			method: "POST",
 			body: new URLSearchParams({
 				grant_type: "refresh_token",
-				refresh_token: rt2,
+				refresh_token: secondRefreshToken,
 				client_id: publicClient.client_id,
 			}),
 			headers: { "content-type": "application/x-www-form-urlencoded" },
 		});
 		expect(restored.error).toBeNull();
 		expect(restored.data?.scope).toBe("openid profile offline_access");
-		const rt3 = restored.data!.refresh_token!;
-		expect(rt3).toBeDefined();
-		expect(rt3).not.toBe(rt2);
+		const thirdRefreshToken = restored.data!.refresh_token!;
+		expect(thirdRefreshToken).toBeDefined();
+		expect(thirdRefreshToken).not.toBe(secondRefreshToken);
 
-		// Refreshing RT3 explicitly requesting the original scopes also succeeds
+		// Refreshing thirdRefreshToken explicitly requesting the original scopes also succeeds
 		const explicitOriginal = await client.$fetch<OAuthTokenResponse>(
 			"/oauth2/token",
 			{
 				method: "POST",
 				body: new URLSearchParams({
 					grant_type: "refresh_token",
-					refresh_token: rt3,
+					refresh_token: thirdRefreshToken,
 					client_id: publicClient.client_id,
 					scope: "openid profile offline_access",
 				}),
