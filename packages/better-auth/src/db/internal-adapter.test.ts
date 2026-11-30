@@ -3012,10 +3012,11 @@ describe("internal adapter test", async () => {
 
 		/**
 		 * Secondary-only verification is omitted from the adapter schema.
-		 * Prisma looks that model up while encoding the reservation id, so
-		 * the refuse must run first or the documented error is replaced.
+		 * Encoding the reservation id looks that model up on adapters that
+		 * resolve it from the logical schema, so the refuse must run first
+		 * or the documented error is replaced.
 		 */
-		it("fails closed with the documented error when Prisma omits secondary-only verification", async () => {
+		it("fails closed with the documented error when the adapter schema omits secondary-only verification", async () => {
 			const ctx = await init({
 				database: prismaAdapter({ $transaction: vi.fn() } as never, {
 					provider: "sqlite",
@@ -3025,8 +3026,8 @@ describe("internal adapter test", async () => {
 
 			await expect(
 				ctx.internalAdapter.reserveVerificationValue({
-					identifier: "reserve:prisma-secondary-only",
-					value: "jti-prisma",
+					identifier: "reserve:schema-omits-verification",
+					value: "jti-secondary",
 					expiresAt: new Date(Date.now() + 60_000),
 				}),
 			).rejects.toThrow(/requires database-backed verification storage/);
