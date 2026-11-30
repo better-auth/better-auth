@@ -19,6 +19,7 @@ import {
 	onTestFinished,
 	vi,
 } from "vitest";
+import { prismaAdapter } from "../adapters/prisma-adapter";
 import { betterAuth } from "../auth/full";
 import { init } from "../context/init";
 import { getTestInstance } from "../test-utils/test-instance";
@@ -3004,6 +3005,28 @@ describe("internal adapter test", async () => {
 				adapter.reserveVerificationValue({
 					identifier: "reserve:secondary-only",
 					value: "jti-secondary",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toThrow(/requires database-backed verification storage/);
+		});
+
+		/**
+		 * Secondary-only verification is omitted from the adapter schema.
+		 * Prisma looks that model up while encoding the reservation id, so
+		 * the refuse must run first or the documented error is replaced.
+		 */
+		it("fails closed with the documented error when Prisma omits secondary-only verification", async () => {
+			const ctx = await init({
+				database: prismaAdapter({ $transaction: vi.fn() } as never, {
+					provider: "sqlite",
+				}),
+				secondaryStorage: createStringSecondaryStorage(new Map()),
+			});
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:prisma-secondary-only",
+					value: "jti-prisma",
 					expiresAt: new Date(Date.now() + 60_000),
 				}),
 			).rejects.toThrow(/requires database-backed verification storage/);
