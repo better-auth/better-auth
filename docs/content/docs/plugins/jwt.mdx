@@ -483,7 +483,7 @@ The fully-specified identifier for EdDSA with the Ed25519 curve, defined in [RFC
 * No additional properties (the curve is always `Ed25519`)
 
 <Callout>
-  Stored keys keep the algorithm they were created with. On an existing deployment, switching `alg` from `EdDSA` to `Ed25519` takes effect once a key with the new algorithm is created, such as at the next key rotation.
+  Keys stored with an `alg` keep the algorithm they were created with. On an existing deployment, switching `alg` from `EdDSA` to `Ed25519` takes effect once a key with the new algorithm is created, such as at the next key rotation. Keys stored without an `alg` (created before the `alg` column existed) use the configured `alg`, so for them the switch takes effect immediately, and tokens they already signed as `EdDSA` no longer verify.
 </Callout>
 
 #### ES256

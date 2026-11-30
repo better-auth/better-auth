@@ -810,7 +810,14 @@ describe("resource admin CRUD — signingAlgorithm validation (bug #10)", () => 
 	it("accepts every supported JWS asymmetric algorithm", async () => {
 		const instance = await boot();
 		const headers = await signedInHeaders(instance);
-		const algs = ["EdDSA", "ES256", "ES512", "PS256", "RS256"] as const;
+		const algs = [
+			"EdDSA",
+			"Ed25519",
+			"ES256",
+			"ES512",
+			"PS256",
+			"RS256",
+		] as const;
 		for (const alg of algs) {
 			const id = `https://api.example.com/alg-${alg.toLowerCase()}`;
 			await expect(
