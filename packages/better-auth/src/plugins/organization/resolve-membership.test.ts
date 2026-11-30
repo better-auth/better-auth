@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { organization } from ".";
+import { ORGANIZATION_ERROR_CODES } from "./error-codes";
 import type { ResolveMembership } from "./types";
 
 const STAFF_EMAIL = "staff@test.com";
@@ -97,9 +98,6 @@ describe("resolveMembership", () => {
 		expect(invitation.organizationId).toBe(org.id);
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/discussions/7381
-	 */
 	describe("inviter of an invitation", () => {
 		async function inviteFromStaff(ctx: Awaited<ReturnType<typeof setup>>) {
 			const { auth, client, signInWithUser, staff, org } = ctx;
@@ -419,7 +417,12 @@ describe("resolveMembership", () => {
 					},
 					headers: staff,
 				}),
-			).rejects.toMatchObject({ status: "BAD_REQUEST" });
+			).rejects.toMatchObject({
+				body: {
+					code: ORGANIZATION_ERROR_CODES
+						.YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER.code,
+				},
+			});
 		});
 
 		it("counts owners beyond the adapter's default page of members", async () => {
