@@ -119,7 +119,7 @@ export const auth = betterAuth({
 });
 ```
 
-Use this when your indexes are created by migrations or other tooling, or when your application creates adapters often, for example one per request or per tenant. Each new adapter starts the builds again, so these builds and their errors would otherwise run alongside your requests.
+Use this when your indexes are created by migrations or other tooling, or when your application creates adapters often, for example one per request or per tenant. With the default `createIndexes: true`, each new adapter starts the builds again, so these builds and their errors run alongside your requests.
 
 With `createIndexes: false`, create the same indexes yourself before you rely on them. Without the unique index on `user.email`, concurrent requests can create two users with the same email.
 
