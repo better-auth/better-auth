@@ -2498,8 +2498,6 @@ describe("phone-number verification rows", () => {
 	/**
 	 * Prisma looks up `verification` while encoding a derived id, even though
 	 * secondary-only storage omits that model from the adapter schema.
-	 *
-	 * @see https://github.com/better-auth/better-auth/pull/12893
 	 */
 	it("sends otp with prisma when verification is only in secondary storage", async () => {
 		const number = "+15550000007";
