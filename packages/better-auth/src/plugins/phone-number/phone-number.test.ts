@@ -2496,9 +2496,9 @@ describe("phone-number verification rows", () => {
 	});
 
 	/**
-	 * Derived-id encoding must not look up `verification` when secondary-only
-	 * storage omits that model from the adapter schema. Prisma is used here
-	 * because it currently performs that lookup.
+	 * Secondary-only verification is omitted from the adapter schema and must
+	 * not derive an id that looks that model up. Prisma is used here because
+	 * it currently performs that lookup.
 	 */
 	it("sends otp when the adapter schema omits secondary-only verification", async () => {
 		const number = "+15550000007";

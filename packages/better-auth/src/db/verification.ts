@@ -15,10 +15,12 @@ import {
 
 /**
  * Creates a verification value, or returns the one a concurrent request stored
- * first. With the default or `"uuid"` id strategy, the id is derived from the
- * stored `identifier`, so the primary key keeps one row per identifier even
- * though the schema does not make `identifier` unique. Resolves to `null` when
- * a `verification.create.before` hook vetoes the create.
+ * first. When verification is stored in the database, the default or `"uuid"`
+ * id strategy derives the id from the stored `identifier`, so the primary key
+ * keeps one row per identifier even though the schema does not make
+ * `identifier` unique. Secondary-only storage is keyed by identifier and does
+ * not use a derived id. Resolves to `null` when a `verification.create.before`
+ * hook vetoes the create.
  */
 export async function createOrFindVerification(
 	ctx: GenericEndpointContext,
@@ -46,6 +48,12 @@ async function deriveVerificationId(
 	const generateId = options.advanced?.database?.generateId;
 	// Custom and database-generated ids live in columns whose type is unknown here.
 	if (generateId !== undefined && generateId !== "uuid") return undefined;
+	// Derived ids exist so a database unique primary key can stand in for
+	// identifier uniqueness. Secondary-only verification is omitted from the
+	// adapter schema and keyed by identifier, so there is no column to encode for.
+	if (options.secondaryStorage && !options.verification?.storeInDatabase) {
+		return undefined;
+	}
 	const storedIdentifier = await processIdentifier(
 		identifier,
 		getStorageOption(identifier, options.verification?.storeIdentifier),
@@ -54,20 +62,10 @@ async function deriveVerificationId(
 		new TextEncoder().encode(`verification:${storedIdentifier}`),
 	);
 	// 24 bytes encode to 32 characters, within the `varchar(36)` id column.
-	// Secondary-only verification is omitted from the adapter schema, so the
-	// derived id must not look that model up on the adapter.
-	const storeInDatabase =
-		!options.secondaryStorage || options.verification?.storeInDatabase;
-	return encodeDeterministicId(
-		new Uint8Array(digest).slice(0, 24),
-		options,
-		storeInDatabase
-			? {
-					adapter: ctx.context.adapter,
-					model: "verification",
-				}
-			: undefined,
-	);
+	return encodeDeterministicId(new Uint8Array(digest).slice(0, 24), options, {
+		adapter: ctx.context.adapter,
+		model: "verification",
+	});
 }
 
 /**
