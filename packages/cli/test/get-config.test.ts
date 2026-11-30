@@ -1059,6 +1059,56 @@ describe("getConfig", async () => {
 		expect(config?.emailAndPassword?.enabled).toBe(true);
 	});
 
+	it("should load configs whose CommonJS dependency requires server-only", async () => {
+		await fs.writeFile(
+			path.join(tmpDir, "tsconfig.json"),
+			`{
+				"compilerOptions": {}
+			}`,
+		);
+		const serverOnlyDir = path.join(tmpDir, "node_modules", "server-only");
+		await fs.mkdir(serverOnlyDir, { recursive: true });
+		await fs.writeFile(
+			path.join(serverOnlyDir, "package.json"),
+			JSON.stringify({ name: "server-only", main: "index.js" }),
+		);
+		await fs.writeFile(
+			path.join(serverOnlyDir, "index.js"),
+			`throw new Error("This module cannot be imported from a Client Component module. It should only be used from a Server Component.");`,
+		);
+		// A workspace package built to CommonJS, as auth.ts might import
+		const sharedDir = path.join(tmpDir, "node_modules", "shared-auth");
+		await fs.mkdir(sharedDir, { recursive: true });
+		await fs.writeFile(
+			path.join(sharedDir, "package.json"),
+			JSON.stringify({ name: "shared-auth", main: "index.cjs" }),
+		);
+		await fs.writeFile(
+			path.join(sharedDir, "index.cjs"),
+			`require("server-only");
+			 module.exports = { emailAndPassword: { enabled: true } };`,
+		);
+
+		await fs.writeFile(
+			path.join(tmpDir, "auth.ts"),
+			`import { betterAuth } from "better-auth";
+			 import shared from "shared-auth";
+
+			 export const auth = betterAuth({
+					emailAndPassword: shared.emailAndPassword,
+			 });`,
+		);
+
+		const config = await getConfig({
+			cwd: tmpDir,
+			configPath: "auth.ts",
+			shouldThrowOnError: true,
+		});
+
+		expect(config).not.toBe(null);
+		expect(config?.emailAndPassword?.enabled).toBe(true);
+	});
+
 	it("should load configs importing cloudflare class and proxy exports", async () => {
 		await fs.writeFile(
 			path.join(tmpDir, "tsconfig.json"),
