@@ -476,6 +476,16 @@ jwt({
   * Available options: `Ed25519`, `Ed448`
   * Default: `Ed25519`
 
+#### Ed25519
+
+The fully-specified identifier for EdDSA with the Ed25519 curve, defined in [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html), which deprecates the polymorphic `EdDSA`. Tokens are signed with `"alg": "Ed25519"` in their header, and the JWKS publishes the key with `alg: "Ed25519"`. Use it when your verifiers reject the deprecated `EdDSA` value.
+
+* No additional properties (the curve is always `Ed25519`)
+
+<Callout>
+  Stored keys keep the algorithm they were created with. On an existing deployment, switching `alg` from `EdDSA` to `Ed25519` takes effect once a key with the new algorithm is created, such as at the next key rotation.
+</Callout>
+
 #### ES256
 
 * No additional properties

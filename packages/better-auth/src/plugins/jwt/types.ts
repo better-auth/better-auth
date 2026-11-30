@@ -237,6 +237,17 @@ export type JWKOptions =
 			crv?: "Ed25519" | undefined;
 	  }
 	| {
+			/**
+			 * Fully-specified Ed25519 identifier (RFC 9864), which replaces the
+			 * deprecated polymorphic `EdDSA`. Tokens are signed with
+			 * `alg: "Ed25519"` in their header.
+			 *
+			 * @see https://www.rfc-editor.org/rfc/rfc9864.html
+			 */
+			alg: "Ed25519";
+			crv?: never | undefined; // The curve is implied by the alg
+	  }
+	| {
 			alg: "ES256"; // ECDSA with P-256 curve
 			crv?: never | undefined; // Only one valid option, no need for crv
 	  }

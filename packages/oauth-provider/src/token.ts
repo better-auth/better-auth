@@ -421,7 +421,9 @@ async function computeOidcHash(
 	signingAlg: string,
 ): Promise<string> {
 	let hashAlg: string;
-	if (signingAlg === "EdDSA") {
+	// Ed25519 signatures use SHA-512 internally, so OIDC hashes for both the
+	// polymorphic `EdDSA` and the fully-specified `Ed25519` (RFC 9864) use it.
+	if (signingAlg === "EdDSA" || signingAlg === "Ed25519") {
 		hashAlg = "SHA-512";
 	} else if (signingAlg.endsWith("384")) {
 		hashAlg = "SHA-384";

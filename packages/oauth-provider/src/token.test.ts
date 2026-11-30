@@ -6200,6 +6200,111 @@ describe("at_hash in id tokens", async () => {
 		expect(decoded.at_hash).toBe(expectedAtHash);
 	});
 
+	/**
+	 * The fully-specified Ed25519 alg (RFC 9864) is the same signature scheme
+	 * as EdDSA with Ed25519, so at_hash also uses SHA-512.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/11348
+	 */
+	it("at_hash should use SHA-512 for the Ed25519 algorithm", async ({
+		expect,
+	}) => {
+		const {
+			auth: edAuth,
+			signInWithTestUser: edSignIn,
+			customFetchImpl: edFetch,
+		} = await getTestInstance({
+			baseURL: authServerBaseUrl,
+			plugins: [
+				jwt({
+					jwt: { issuer: authServerBaseUrl },
+					jwks: { keyPairConfig: { alg: "Ed25519" } },
+				}),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+				}),
+			],
+		});
+		const { headers: edHeaders } = await edSignIn();
+		const edClient = createAuthClient({
+			plugins: [oauthProviderClient()],
+			baseURL: authServerBaseUrl,
+			fetchOptions: { customFetchImpl: edFetch, headers: edHeaders },
+		});
+		const edOauthClient = await edAuth.api.adminCreateOAuthClient({
+			headers: edHeaders,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+
+		const metadata = await edAuth.api.getOpenIdConfig();
+		expect(metadata.id_token_signing_alg_values_supported).toEqual(["Ed25519"]);
+
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: providerId,
+			options: {
+				clientId: edOauthClient!.client_id!,
+				clientSecret: edOauthClient!.client_secret!,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state,
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let callbackUrl = "";
+		await edClient.$fetch(url.toString(), {
+			onError(context) {
+				callbackUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		const code = new URL(callbackUrl).searchParams.get("code")!;
+		const { body, headers: reqHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: edOauthClient!.client_id!,
+				clientSecret: edOauthClient!.client_secret!,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await edClient.$fetch<{
+			access_token?: string;
+			id_token?: string;
+		}>("/oauth2/token", {
+			method: "POST",
+			body,
+			headers: reqHeaders,
+		});
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.id_token).toBeDefined();
+
+		const jwks = await edAuth.api.getJwks();
+		const idToken = await jwtVerify(
+			tokens.data!.id_token!,
+			createLocalJWKSet(jwks),
+			{ algorithms: ["Ed25519"] },
+		);
+		const digest = new Uint8Array(
+			await crypto.subtle.digest(
+				"SHA-512",
+				new TextEncoder().encode(tokens.data!.access_token!),
+			),
+		);
+		const expectedAtHash = base64url.encode(digest.slice(0, digest.length / 2));
+
+		expect(idToken.protectedHeader.alg).toBe("Ed25519");
+		expect(idToken.payload.at_hash).toBe(expectedAtHash);
+	});
+
 	it("at_hash should not be present without openid scope", async ({
 		expect,
 	}) => {
