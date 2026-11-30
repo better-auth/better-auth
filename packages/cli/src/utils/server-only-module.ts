@@ -1,6 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * `server-only` (used by Next.js and other React Server Components setups)
@@ -13,27 +11,18 @@ import path from "node:path";
  * guard has nothing to protect here. The import is aliased to an empty module,
  * which is what the package itself resolves to under `react-server`.
  *
- * The stub is a real file rather than a `data:` URL so that a CommonJS
- * dependency of the config can `require("server-only")` too.
+ * The stub is a file shipped with the CLI rather than a `data:` URL so that a
+ * CommonJS dependency of the config can `require("server-only")` too. It sits
+ * next to this module in `src` and next to the bundle in `dist`.
  *
  * @see https://www.npmjs.com/package/server-only
  */
-let serverOnlyStubPath: string | undefined;
-
-function getServerOnlyStubPath() {
-	if (!serverOnlyStubPath) {
-		const dir = mkdtempSync(path.join(os.tmpdir(), "better-auth-cli-"));
-		serverOnlyStubPath = path.join(dir, "server-only.cjs");
-		writeFileSync(serverOnlyStubPath, "module.exports = {};\n");
-		process.once("exit", () => {
-			rmSync(dir, { recursive: true, force: true });
-		});
-	}
-	return serverOnlyStubPath;
-}
+const SERVER_ONLY_STUB_PATH = fileURLToPath(
+	new URL("./server-only-stub.cjs", import.meta.url),
+);
 
 export function addServerOnlyModule(aliases: Record<string, string>) {
 	if (!aliases["server-only"]) {
-		aliases["server-only"] = getServerOnlyStubPath();
+		aliases["server-only"] = SERVER_ONLY_STUB_PATH;
 	}
 }
