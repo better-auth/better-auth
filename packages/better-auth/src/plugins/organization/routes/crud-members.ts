@@ -610,9 +610,6 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 
 			const isSettingCreatorRole = roleToSet.includes(creatorRole);
 
-			const memberIsUpdatingThemselves =
-				toBeUpdatedMember.userId === session.user.id;
-
 			if (
 				(isUpdatingCreator && !updaterIsCreator) ||
 				(isSettingCreatorRole && !updaterIsCreator)
@@ -623,7 +620,7 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 				);
 			}
 
-			if (isUpdatingCreator && memberIsUpdatingThemselves) {
+			if (isUpdatingCreator && !isSettingCreatorRole) {
 				const members = await ctx.context.adapter.findMany<Member>({
 					model: "member",
 					where: [
@@ -631,12 +628,14 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 							field: "organizationId",
 							value: organizationId,
 						},
+						// narrowed so that owners past the default page are counted
+						{ field: "role", value: creatorRole, operator: "contains" },
 					],
 				});
 				const owners = members.filter((member: Member) =>
 					parseRoleList(member.role).includes(creatorRole),
 				);
-				if (owners.length <= 1 && !isSettingCreatorRole) {
+				if (owners.length <= 1) {
 					throw APIError.from(
 						"BAD_REQUEST",
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER,

@@ -405,6 +405,51 @@ describe("resolveMembership", () => {
 		});
 	});
 
+	describe("demoting a stored owner", () => {
+		it("keeps the last-owner guard for a resolved owner without a row", async () => {
+			const { auth, staff, org, ownerMember } = await setup(
+				forStaff({ role: "owner" }),
+			);
+			await expect(
+				auth.api.updateMemberRole({
+					body: {
+						organizationId: org.id,
+						memberId: ownerMember.id,
+						role: "member",
+					},
+					headers: staff,
+				}),
+			).rejects.toMatchObject({ status: "BAD_REQUEST" });
+		});
+
+		it("counts owners beyond the adapter's default page of members", async () => {
+			const { auth, owner, staffUser, org } = await setup();
+			const { adapter } = await auth.$context;
+			const addRow = (role: string) =>
+				adapter.create<Record<string, unknown>, { id: string }>({
+					model: "member",
+					data: {
+						organizationId: org.id,
+						userId: staffUser.id,
+						role,
+						createdAt: new Date(),
+					},
+				});
+			for (let i = 0; i < 100; i++) await addRow("member");
+			const secondOwner = await addRow("owner");
+
+			const updated = await auth.api.updateMemberRole({
+				body: {
+					organizationId: org.id,
+					memberId: secondOwner.id,
+					role: "member",
+				},
+				headers: owner,
+			});
+			expect(updated.role).toBe("member");
+		});
+	});
+
 	it("refuses a real member when the resolver returns null", async () => {
 		const { auth, owner } = await setup(() => null);
 		await expect(
