@@ -584,14 +584,8 @@ export function verifyApiKey({
 					});
 				}
 
-				return ctx.json({
-					valid: false,
-					error: {
-						message: ERROR_CODES.INVALID_API_KEY,
-						code: "INVALID_API_KEY" as const,
-					},
-					key: null,
-				});
+				// Adapter/DB failures must not look like an invalid key (401).
+				throw error;
 			}
 
 			const { key: _, ...returningApiKey } = apiKey ?? {
