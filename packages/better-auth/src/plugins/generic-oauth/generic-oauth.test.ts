@@ -3130,6 +3130,69 @@ describe("oauth2", async () => {
 		expect(callbackURL).not.toContain("state_mismatch");
 	});
 
+	it("should count the cookie name against the size limit", async () => {
+		const { customFetchImpl, cookieSetter } = await getTestInstance({
+			plugins: [
+				genericOAuth({
+					config: [
+						{
+							providerId: "test-cookie-long-prefix",
+							discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+							clientId: clientId,
+							clientSecret: clientSecret,
+							pkce: true,
+						},
+					],
+				}),
+			],
+			account: {
+				storeStateStrategy: "cookie",
+			},
+			advanced: {
+				cookiePrefix: "p".repeat(600),
+			},
+		});
+
+		const headers = new Headers();
+		const authClient = createAuthClient({
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				customFetchImpl,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+
+		const startSignIn = async () => {
+			const res = await authClient.signIn.social({
+				provider: "test-cookie-long-prefix",
+				callbackURL: `http://localhost:3000/dashboard?padding=${"x".repeat(600)}`,
+				fetchOptions: {
+					headers,
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			return res.data?.url ?? "";
+		};
+
+		await startSignIn();
+		await startSignIn();
+		const newestURL = await startSignIn();
+
+		const stateCookie = headers
+			.get("cookie")
+			?.split("; ")
+			.find((entry) => entry.includes(".oauth_state="));
+		expect(stateCookie?.length ?? 0).toBeLessThan(4096);
+
+		const { callbackURL } = await simulateOAuthFlow(
+			newestURL,
+			headers,
+			customFetchImpl,
+		);
+
+		expect(callbackURL).not.toContain("state_mismatch");
+	});
+
 	it("should reject a single cookie-backed flow that cannot fit in a cookie", async () => {
 		const { customFetchImpl, cookieSetter } = await getTestInstance({
 			plugins: [

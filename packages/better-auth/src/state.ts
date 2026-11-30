@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
 import { getAuthStateVerificationIdentifier } from "@better-auth/core/utils/state";
+import { serializeCookie } from "better-call";
 import * as z from "zod";
 import { expireCookie } from "./cookies";
 import {
@@ -58,10 +59,10 @@ const MAX_PENDING_STATES = 5;
 
 /**
  * Browsers keep about 4KB per cookie including its name and attributes, and
- * silently drop anything larger. This budgets the encrypted value, leaving room
- * for the name and for `Path`, `SameSite`, `Secure` and `Max-Age`.
+ * silently drop anything larger. Measured on the serialized `Set-Cookie` value,
+ * so a long cookie prefix or domain counts against it.
  */
-const MAX_STATE_COOKIE_LENGTH = 3800;
+const MAX_STATE_COOKIE_LENGTH = 4096;
 
 /** Cookies written before multi-flow support hold one state rather than a list. */
 const stateCookieSchema = z.union([z.array(stateDataSchema), stateDataSchema]);
@@ -167,9 +168,14 @@ export async function generateGenericState(
 
 		// Drop the oldest pending flows until the cookie fits. This flow is the one
 		// the caller is about to be redirected into, so it is never dropped.
+		// serializeCookie mutates options (e.g. forces `secure`), so copy them.
+		const cookieLength = (value: string) =>
+			serializeCookie(stateCookie.name, value, { ...stateCookie.attributes })
+				.length;
+
 		let encryptedData = await encryptStates(nextStates);
 		while (
-			encryptedData.length > MAX_STATE_COOKIE_LENGTH &&
+			cookieLength(encryptedData) > MAX_STATE_COOKIE_LENGTH &&
 			nextStates.length > 1
 		) {
 			nextStates.shift();
@@ -179,9 +185,9 @@ export async function generateGenericState(
 		// Trimming cannot help once a single flow is too large on its own. The
 		// browser would drop the cookie and the callback would fail with a
 		// `state_mismatch` that names nothing, so fail where the cause is visible.
-		if (encryptedData.length > MAX_STATE_COOKIE_LENGTH) {
+		if (cookieLength(encryptedData) > MAX_STATE_COOKIE_LENGTH) {
 			throw new StateError(
-				`OAuth state is ${encryptedData.length} bytes, larger than a browser will store in a cookie. Shorten callbackURL, errorCallbackURL or any additional state data.`,
+				`OAuth state cookie is ${cookieLength(encryptedData)} bytes, larger than a browser will store in a cookie. Shorten callbackURL, errorCallbackURL or any additional state data.`,
 				{ code: "state_generation_error" },
 			);
 		}
