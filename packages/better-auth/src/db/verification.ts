@@ -54,10 +54,20 @@ async function deriveVerificationId(
 		new TextEncoder().encode(`verification:${storedIdentifier}`),
 	);
 	// 24 bytes encode to 32 characters, within the `varchar(36)` id column.
-	return encodeDeterministicId(new Uint8Array(digest).slice(0, 24), options, {
-		adapter: ctx.context.adapter,
-		model: "verification",
-	});
+	// Secondary-only verification is omitted from the adapter schema, so Prisma
+	// must not look up `verification` to decide ObjectId encoding.
+	const storeInDatabase =
+		!options.secondaryStorage || options.verification?.storeInDatabase;
+	return encodeDeterministicId(
+		new Uint8Array(digest).slice(0, 24),
+		options,
+		storeInDatabase
+			? {
+					adapter: ctx.context.adapter,
+					model: "verification",
+				}
+			: undefined,
+	);
 }
 
 /**
