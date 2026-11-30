@@ -107,6 +107,22 @@ If the adapter cannot create a field index, it logs an error that names the inde
 
 After a network error or a replica set election, the adapter tries again on a later request.
 
+#### Managing indexes yourself
+
+Set `createIndexes: false` to stop the adapter from creating indexes:
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  database: mongodbAdapter(db, {
+    createIndexes: false,
+  }),
+});
+```
+
+Use this when your indexes are created by migrations or other tooling, or when your application creates adapters often, for example one per request or per tenant. Each new adapter starts the builds again, so these builds and their errors would otherwise run alongside your requests.
+
+With `createIndexes: false`, create the same indexes yourself before you rely on them. Without the unique index on `user.email`, concurrent requests can create two users with the same email.
+
 ## Joins
 
 Database joins are useful when Better-Auth needs to fetch related data from multiple tables in a single query.
