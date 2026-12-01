@@ -303,6 +303,8 @@ describe("info command", () => {
 
 		const output = JSON.parse(stdout);
 
+		// A failed load is reported here instead of a non-zero exit code.
+		expect(output.betterAuth.error).toBeUndefined();
 		expect(output.betterAuth.config.baseURL).toBe("https://example.com");
 		expect(output.betterAuth.config.emailAndPassword).toEqual({
 			enabled: true,
