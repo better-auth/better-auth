@@ -213,6 +213,7 @@ async function buildDesiredGrants(
 		activeSCIMUsers: SCIMUser[];
 		memberships?: readonly SCIMGroupMember[];
 		groupById?: ReadonlyMap<string, SCIMGroup>;
+		roleExistenceByKey?: Map<string, boolean>;
 	},
 ) {
 	const roleProjection = options.projection?.roles;
@@ -246,7 +247,8 @@ async function buildDesiredGrants(
 			source: SCIMAuthorizationSource;
 		}
 	>();
-	const roleExistenceByKey = new Map<string, boolean>();
+	const roleExistenceByKey =
+		input.roleExistenceByKey ?? new Map<string, boolean>();
 
 	for (const membership of memberships) {
 		const scimUser = scimUserById.get(membership.scimUserId);
@@ -340,6 +342,7 @@ async function reconcileProjectionUserState(
 		memberships?: readonly SCIMGroupMember[];
 		groupById?: ReadonlyMap<string, SCIMGroup>;
 		existingGrants?: readonly SCIMProjectionGrant[];
+		roleExistenceByKey?: Map<string, boolean>;
 	},
 ): Promise<void> {
 	const projection = options.projection;
@@ -352,6 +355,7 @@ async function reconcileProjectionUserState(
 		activeSCIMUsers,
 		memberships: input.memberships,
 		groupById: input.groupById,
+		roleExistenceByKey: input.roleExistenceByKey,
 	});
 	const existingGrants =
 		input.existingGrants ??
@@ -540,6 +544,7 @@ async function reconcileSCIMUserBatch(
 		existingGrantsByUserId.set(grant.userId, userGrants);
 	}
 	const groupById = new Map(groups.map((group) => [group.id, group]));
+	const roleExistenceByKey = new Map<string, boolean>();
 
 	for (const userId of userIds) {
 		const userSCIMUsers = scimUsersByUserId.get(userId) ?? [];
@@ -556,6 +561,7 @@ async function reconcileSCIMUserBatch(
 			memberships: userMemberships,
 			groupById,
 			existingGrants: existingGrantsByUserId.get(userId) ?? [],
+			roleExistenceByKey,
 		});
 	}
 }
