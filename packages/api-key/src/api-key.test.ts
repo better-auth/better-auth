@@ -5582,10 +5582,17 @@ describe("api key custom storage errors", async () => {
 
 		failReads = true;
 		logs.length = 0;
-		const result = await auth.api.verifyApiKey({ body: { key: created!.key } });
+		await expect(
+			auth.api.verifyApiKey({ body: { key: created!.key } }),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal server error",
+			},
+		});
 		failReads = false;
 
-		expect(result.valid).toBe(false);
 		const output = logs.join("\n");
 		expect(output).toContain("Failed to validate API key:");
 		expect(output).toContain("LOADING Redis is loading");
