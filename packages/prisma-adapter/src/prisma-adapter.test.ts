@@ -442,17 +442,17 @@ describe("prisma-adapter", () => {
 			expect.objectContaining({ take: 100 }),
 		);
 
-		await adapter.findMany({ model: "user", limit: 0 });
-		expect(findMany.mock.calls[1]![0]).toEqual(
-			expect.objectContaining({ take: 0 }),
-		);
+		await expect(
+			adapter.findMany({ model: "user", limit: 0 }),
+		).resolves.toEqual([]);
+		expect(findMany).toHaveBeenCalledTimes(1);
 
 		await adapter.findAll({ model: "user" });
-		expect(findMany.mock.calls[2]![0]).not.toHaveProperty("take");
+		expect(findMany.mock.calls[1]![0]).not.toHaveProperty("take");
 
 		await adapter.findAll({ model: "user", offset: 2 });
-		expect(findMany.mock.calls[3]![0]).not.toHaveProperty("take");
-		expect(findMany.mock.calls[3]![0]).toEqual(
+		expect(findMany.mock.calls[2]![0]).not.toHaveProperty("take");
+		expect(findMany.mock.calls[2]![0]).toEqual(
 			expect.objectContaining({ skip: 2 }),
 		);
 	});
