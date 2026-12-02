@@ -727,7 +727,11 @@ export const mongodbAdapter = (
 								joinConfig.limit ??
 								options.advanced?.database?.defaultFindManyLimit ??
 								100;
-							if (shouldLimit && limit > 0) {
+							if (shouldLimit && limit === 0) {
+								pipeline.push({
+									$addFields: { [joinedModel]: [] },
+								});
+							} else if (shouldLimit && limit > 0) {
 								// Use pipeline syntax to support limit
 								// Construct the field reference string for the foreign field
 								const foreignFieldRef = `$${foreignFieldName}`;
@@ -850,7 +854,11 @@ export const mongodbAdapter = (
 								joinConfig.limit ??
 								options.advanced?.database?.defaultFindManyLimit ??
 								100;
-							if (shouldLimit && limit > 0) {
+							if (shouldLimit && limit === 0) {
+								pipeline.push({
+									$addFields: { [joinedModel]: [] },
+								});
+							} else if (shouldLimit && limit > 0) {
 								// Use pipeline syntax to support limit
 								// Construct the field reference string for the foreign field
 								const foreignFieldRef = `$${foreignFieldName}`;

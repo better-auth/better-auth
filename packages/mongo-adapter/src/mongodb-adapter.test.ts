@@ -40,6 +40,36 @@ describe("mongodb-adapter", () => {
 		expect(aggregate).not.toHaveBeenCalled();
 	});
 
+	it("returns an empty relation for join.limit 0", async () => {
+		const pipelines: Record<string, unknown>[][] = [];
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: (pipeline: Record<string, unknown>[]) => {
+					pipelines.push(pipeline);
+					return { toArray: async () => [] };
+				},
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db)({
+			advanced: { database: { joins: true } },
+		});
+		await adapter.findMany({
+			model: "user",
+			join: { session: { limit: 0 } },
+		});
+		expect(pipelines[0]).toEqual(
+			expect.arrayContaining([{ $addFields: { session: [] } }]),
+		);
+		expect(
+			pipelines[0]?.some((stage) => {
+				const lookup = stage.$lookup as
+					| { pipeline?: Record<string, unknown>[] }
+					| undefined;
+				return lookup?.pipeline?.some((step) => Object.hasOwn(step, "$limit"));
+			}),
+		).toBe(false);
+	});
+
 	it("still sends $limit for a negative numeric cap", async () => {
 		// A negative number must not be treated as unbounded. MongoDB will
 		// reject `$limit: -1`; that is preferred to returning every row.
