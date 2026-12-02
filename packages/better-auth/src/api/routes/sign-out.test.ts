@@ -1,3 +1,4 @@
+import type { SecondaryStorage } from "@better-auth/core/db";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
@@ -305,13 +306,18 @@ describe("provider sign-out with the account cookie", () => {
 	const clientId = "sign-out-client";
 
 	const startServer = (
-		options: { stateless?: boolean; encryptOAuthTokens?: boolean } = {},
+		options: {
+			stateless?: boolean;
+			encryptOAuthTokens?: boolean;
+			secondaryStorage?: SecondaryStorage;
+		} = {},
 	) =>
 		getTestInstance(
 			{
 				baseURL,
 				secret: "stable-secret-across-restarts-for-sign-out",
 				...(options.stateless ? { database: undefined } : {}),
+				secondaryStorage: options.secondaryStorage,
 				account: {
 					storeStateStrategy: "cookie",
 					storeAccountCookie: true,
@@ -475,4 +481,54 @@ describe("provider sign-out with the account cookie", () => {
 
 		expect(data).toEqual({ success: true });
 	});
+
+	it.for([{ revoked: false }, { revoked: true }])(
+		"uses the account cookie only while secondary storage has the session (revoked: $revoked)",
+		async ({ revoked }) => {
+			const issued = await useKeycloak();
+			const store = new Map<string, string>();
+			const secondaryStorage: SecondaryStorage = {
+				get: (key) => store.get(key) ?? null,
+				set: (key, value) => {
+					store.set(key, value);
+				},
+				delete: (key) => {
+					store.delete(key);
+				},
+				getAndDelete: (key) => {
+					const value = store.get(key) ?? null;
+					store.delete(key);
+					return value;
+				},
+				increment: (key) => {
+					const count = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(count));
+					return count;
+				},
+			};
+			const original = await startServer({
+				stateless: true,
+				secondaryStorage,
+			});
+			const { headers, idToken } = await signIn(original, issued);
+			if (revoked) {
+				const session = await original.auth.api.getSession({ headers });
+				assert(session, "expected a session");
+				const context = await original.auth.$context;
+				await context.internalAdapter.deleteSession(session.session.token);
+			}
+			// The fresh instance shares the session store but not the accounts.
+			const restarted = await startServer({
+				stateless: true,
+				secondaryStorage,
+			});
+
+			const { data } = await signOut(restarted, headers);
+
+			const idTokenHint = data?.url
+				? new URL(data.url).searchParams.get("id_token_hint")
+				: null;
+			expect(idTokenHint).toBe(revoked ? null : idToken);
+		},
+	);
 });

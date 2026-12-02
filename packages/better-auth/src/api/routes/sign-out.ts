@@ -1,6 +1,9 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
 import * as z from "zod";
-import { shouldBindAccountCookieToSessionUser } from "../../context/store-capabilities";
+import {
+	hasServerSessionStore,
+	shouldBindAccountCookieToSessionUser,
+} from "../../context/store-capabilities";
 import { deleteSessionCookie, getAccountCookie } from "../../cookies";
 import { decryptOAuthToken } from "../../oauth2/utils";
 
@@ -119,9 +122,12 @@ export const signOut = createAuthEndpoint(
 					)
 					.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
 				// Without a database, only the account cookie survives a restart.
+				// A session store that lost the session means it was revoked.
 				if (
 					logoutAccounts.length === 0 &&
-					sessionCookieToken &&
+					(currentSession ||
+						(sessionCookieToken &&
+							!hasServerSessionStore(ctx.context.options))) &&
 					ctx.context.options.account?.storeAccountCookie &&
 					!shouldBindAccountCookieToSessionUser(ctx.context.options)
 				) {
