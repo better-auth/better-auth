@@ -509,7 +509,7 @@ Whether the database supports arrays. Defaults to `false`, in which case array f
 
 Whether your `findMany` can run without a row cap. Defaults to `false`.
 
-Callers use public `findAll` to load every matching row. You do not need this flag for that to work, and you should not add `findAll` to your custom adapter: the factory counts matching rows and calls your `findMany` with that total as `limit` (up to two database calls).
+Callers use public `findAll` to load every matching row. You do not need this flag for that to work, and you should not add `findAll` to your custom adapter: the factory counts matching rows and calls your `findMany` with that total as `limit` (up to two database calls). Those two calls are not a single snapshot.
 
 Set this to `true` only if omitted `limit` means no cap in your `findMany` implementation. The factory then skips the count and omits `limit`, and TypeScript types `limit` as optional on your `findMany`. If your database requires `LIMIT` whenever `OFFSET` is set, apply that dialect's unbounded form when `limit` is omitted and `offset` is present. Keep applying a numeric `limit` when it is present, including `0`.
 
