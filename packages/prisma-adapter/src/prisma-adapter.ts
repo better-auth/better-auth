@@ -519,6 +519,9 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					join,
 				}) {
 					// this is just "JoinOption" type because we disabled join transformation in adapter config
+					if (limit === 0) {
+						return [];
+					}
 					const whereClause = convertWhereClause({
 						model: modelKey,
 						where,
