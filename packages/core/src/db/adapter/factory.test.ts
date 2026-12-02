@@ -139,6 +139,73 @@ describe("createAdapterFactory fallback join", () => {
 		);
 		expect(consoleError).not.toHaveBeenCalled();
 	});
+
+	/**
+	 * A transaction adapter, or a Drizzle instance on a single pg client, runs
+	 * every query on one connection, so the per-row lookups must not overlap.
+	 * @see https://github.com/better-auth/better-auth/issues/13055
+	 */
+	function sessionsWithSlowUserLookup(sessions: Record<string, unknown>[]) {
+		let inFlight = 0;
+		let maxInFlight = 0;
+		const adapter = createCustomAdapter({
+			findMany: async <T>() => sessions as T[],
+			findOne: async <T>({
+				where,
+			}: Parameters<CustomAdapter["findOne"]>[0]) => {
+				inFlight += 1;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				inFlight -= 1;
+				return { id: where[0]?.value, name: `user ${where[0]?.value}` } as T;
+			},
+		});
+		return { adapter, maxInFlight: () => maxInFlight };
+	}
+
+	it("resolves fallback joins one row at a time in findMany", async () => {
+		const { adapter, maxInFlight } = sessionsWithSlowUserLookup([
+			{ id: "session-1", userId: "user-1" },
+			{ id: "session-2", userId: "user-2" },
+		]);
+		const sessions = await createAdapterFactory<BetterAuthOptions>({
+			config: { adapterId: "test-adapter" },
+			adapter: () => adapter,
+		})({}).findMany<{ user: { id: string } }>({
+			model: "session",
+			join: { user: true },
+		});
+
+		expect(sessions.map((session) => session.user?.id)).toEqual([
+			"user-1",
+			"user-2",
+		]);
+		expect(maxInFlight()).toBe(1);
+	});
+
+	it("resolves fallback joins one row at a time when native joins omit the joined key", async () => {
+		const { adapter, maxInFlight } = sessionsWithSlowUserLookup([
+			{ id: "session-1", userId: "user-1" },
+			{ id: "session-2", userId: "user-2" },
+		]);
+		const sessions = await createAdapterFactory<BetterAuthOptions>({
+			config: { adapterId: "test-adapter" },
+			adapter: () => adapter,
+		})({
+			advanced: { database: { joins: true } },
+		}).findMany<{
+			user: { id: string };
+		}>({
+			model: "session",
+			join: { user: true },
+		});
+
+		expect(sessions.map((session) => session.user?.id)).toEqual([
+			"user-1",
+			"user-2",
+		]);
+		expect(maxInFlight()).toBe(1);
+	});
 });
 
 describe("createAdapterFactory atomic primitives", () => {

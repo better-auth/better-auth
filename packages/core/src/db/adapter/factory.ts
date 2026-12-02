@@ -1277,11 +1277,15 @@ export const createAdapterFactory =
 
 				let transformed = res as any;
 				if (!config.disableTransformOutput) {
-					transformed = await Promise.all(
-						res.map(async (r: Record<string, any>) => {
-							return await transformOutput(r, modelKey, undefined, join);
-						}),
-					);
+					// One row at a time: a fallback join queries per row, and on a
+					// transaction adapter or a single-client driver those queries share
+					// one connection, where they must not overlap.
+					transformed = [];
+					for (const r of res as Record<string, any>[]) {
+						transformed.push(
+							await transformOutput(r, modelKey, undefined, join),
+						);
+					}
 				}
 
 				debugLog(
