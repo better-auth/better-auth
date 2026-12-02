@@ -7,7 +7,6 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
-import type { DBFieldAttribute } from "@better-auth/core/db";
 import { accountSchema, userSchema } from "@better-auth/core/db";
 import { defu } from "defu";
 import * as z from "zod";
@@ -121,6 +120,12 @@ const passthroughPayloadSchema = z.looseObject({
 		refreshTokenExpiresAt: z.coerce.date().nullish(),
 	}),
 	accountFields: z.record(z.string(), z.unknown()).nullish(),
+	dateKeys: z
+		.object({
+			userInfo: z.array(z.string()).optional(),
+			accountFields: z.array(z.string()).optional(),
+		})
+		.optional(),
 	profile: z.record(z.string(), z.unknown()).optional(),
 	scopes: z.array(z.string()).optional(),
 	state: z.string().min(1),
@@ -134,19 +139,24 @@ const passthroughPayloadSchema = z.looseObject({
 type PassthroughPayload = z.infer<typeof passthroughPayloadSchema>;
 
 /**
- * JSON turns dates into strings, so only the fields this server declares as dates are revived.
+ * JSON turns dates into strings, so production lists the keys that held a
+ * `Date` and the preview revives exactly those. Strings stay strings.
  */
-const reviveDateFields = <T extends Record<string, unknown>>(
+const dateKeysOf = (data: Record<string, unknown> | null | undefined) =>
+	Object.entries(data ?? {})
+		.filter(([, value]) => value instanceof Date)
+		.map(([key]) => key);
+
+const reviveDates = <T extends Record<string, unknown>>(
 	data: T,
-	fields: Record<string, DBFieldAttribute> = {},
+	keys: string[] = [],
 ): T => ({
 	...data,
 	...Object.fromEntries(
-		Object.entries(data).flatMap(([key, value]) =>
-			fields[key]?.type === "date" && typeof value === "string"
-				? [[key, new Date(value)]]
-				: [],
-		),
+		keys.flatMap((key) => {
+			const value = data[key];
+			return typeof value === "string" ? [[key, new Date(value)]] : [];
+		}),
 	),
 });
 
@@ -280,19 +290,16 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 			if (!stateData) {
 				throw redirectOnError(ctx, errorURL, "state_mismatch");
 			}
-			const userInfo = reviveDateFields(
+			const userInfo = reviveDates(
 				payload.userInfo,
-				ctx.context.tables.user?.fields,
+				payload.dateKeys?.userInfo,
 			);
 			let accountFields: Record<string, unknown> | undefined;
 			try {
 				accountFields = parseOAuthAccountFields(
 					ctx,
 					payload.accountFields &&
-						reviveDateFields(
-							payload.accountFields,
-							ctx.context.tables.account?.fields,
-						),
+						reviveDates(payload.accountFields, payload.dateKeys?.accountFields),
 				);
 			} catch (e) {
 				redirectOnAccountFieldsError(ctx, errorURL, e);
@@ -615,6 +622,10 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 								name: userInfo.name || "",
 							},
 							accountFields,
+							dateKeys: {
+								userInfo: dateKeysOf(userInfo),
+								accountFields: dateKeysOf(accountFields),
+							},
 							profile: providerProfile,
 							scopes: tokens.scopes,
 							account: {
