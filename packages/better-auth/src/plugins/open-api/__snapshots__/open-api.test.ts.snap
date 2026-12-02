@@ -4616,6 +4616,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           {
             "bearerAuth": [],
           },
+          {},
         ],
         "tags": [
           "Default",
