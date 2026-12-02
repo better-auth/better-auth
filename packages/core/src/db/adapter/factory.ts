@@ -1277,13 +1277,21 @@ export const createAdapterFactory =
 
 				let transformed = res as any;
 				if (!config.disableTransformOutput) {
-					// One row at a time: a fallback join queries per row, and on a
-					// transaction adapter or a single-client driver those queries share
-					// one connection, where they must not overlap.
-					transformed = [];
-					for (const r of res as Record<string, any>[]) {
-						transformed.push(
-							await transformOutput(r, modelKey, undefined, join),
+					const rows = res as Record<string, any>[];
+					if (join && Object.keys(join).length > 0) {
+						// One row at a time: a join may fall back to a query per row (even
+						// with `joins: true`, when the adapter omits the joined key), and on
+						// a transaction adapter or a single-client driver those queries
+						// share one connection, where they must not overlap.
+						transformed = [];
+						for (const r of rows) {
+							transformed.push(
+								await transformOutput(r, modelKey, undefined, join),
+							);
+						}
+					} else {
+						transformed = await Promise.all(
+							rows.map((r) => transformOutput(r, modelKey, undefined, join)),
 						);
 					}
 				}

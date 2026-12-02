@@ -206,6 +206,43 @@ describe("createAdapterFactory fallback join", () => {
 		]);
 		expect(maxInFlight()).toBe(1);
 	});
+
+	it("still transforms rows concurrently when findMany requests no join", async () => {
+		let inFlight = 0;
+		let maxInFlight = 0;
+		const users = await createAdapterFactory<BetterAuthOptions>({
+			config: { adapterId: "test-adapter" },
+			adapter: () =>
+				createCustomAdapter({
+					findMany: async <T>() =>
+						[
+							{ id: "user-1", nickname: "a" },
+							{ id: "user-2", nickname: "b" },
+						] as T[],
+				}),
+		})({
+			user: {
+				additionalFields: {
+					nickname: {
+						type: "string",
+						required: false,
+						transform: {
+							output: async (value) => {
+								inFlight += 1;
+								maxInFlight = Math.max(maxInFlight, inFlight);
+								await new Promise((resolve) => setTimeout(resolve, 5));
+								inFlight -= 1;
+								return value;
+							},
+						},
+					},
+				},
+			},
+		}).findMany<{ nickname: string }>({ model: "user" });
+
+		expect(users.map((user) => user.nickname)).toEqual(["a", "b"]);
+		expect(maxInFlight).toBe(2);
+	});
 });
 
 describe("createAdapterFactory atomic primitives", () => {
