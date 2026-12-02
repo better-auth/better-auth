@@ -474,6 +474,7 @@ export const kyselyAdapter = (
 
 				// Group rows by main model ID
 				const groupedByMainId = new Map<string, any>();
+				const seenJoinIds = new Map<string, Set<string>>();
 
 				for (const currentRow of rows) {
 					// Separate main model columns from joined columns
@@ -529,6 +530,9 @@ export const kyselyAdapter = (
 						// Initialize joined models based on uniqueness
 						for (const [joinModel, joinAttr] of Object.entries(joinConfig)) {
 							entry[joinModel] = joinAttr.relation === "one-to-one" ? null : [];
+							if (joinAttr.relation !== "one-to-one") {
+								seenJoinIds.set(`${mainId}-${joinModel}`, new Set());
+							}
 						}
 
 						groupedByMainId.set(mainId, entry);
@@ -570,17 +574,17 @@ export const kyselyAdapter = (
 									field: "id",
 								});
 								const joinedId = joinedObj[idFieldName];
+								const seenIds = seenJoinIds.get(`${mainId}-${joinModel}`)!;
 
 								// Only deduplicate if we have an id field
 								if (joinedId) {
-									const exists = entry[joinModelName].some(
-										(item: any) => item[idFieldName] === joinedId,
-									);
+									const seenKey = String(joinedId);
 									if (
-										!exists &&
+										!seenIds.has(seenKey) &&
 										(typeof limit !== "number" ||
 											entry[joinModelName].length < limit)
 									) {
+										seenIds.add(seenKey);
 										entry[joinModelName].push(joinedObj);
 									}
 								} else if (
