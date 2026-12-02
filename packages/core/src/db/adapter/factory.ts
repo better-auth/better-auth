@@ -672,6 +672,7 @@ export const createAdapterFactory = (<Options extends BetterAuthOptions>({
 			baseModel: string,
 			unsanitizedJoin: JoinOption | undefined,
 			select: string[] | undefined,
+			unboundedRelatedRows = false,
 		): { join: JoinConfig; select: string[] | undefined } | undefined => {
 			if (!unsanitizedJoin) return undefined;
 			if (Object.keys(unsanitizedJoin).length === 0) return undefined;
@@ -763,12 +764,13 @@ export const createAdapterFactory = (<Options extends BetterAuthOptions>({
 				const isUnique =
 					to === "id" ? true : (foreignKeyAttributes.unique ?? false);
 
-				let limit: number =
-					options.advanced?.database?.defaultFindManyLimit ?? 100;
+				let limit: number | undefined;
 				if (isUnique) {
 					limit = 1;
 				} else if (typeof join === "object" && typeof join.limit === "number") {
 					limit = join.limit;
+				} else if (!unboundedRelatedRows) {
+					limit = options.advanced?.database?.defaultFindManyLimit ?? 100;
 				}
 
 				transformedJoin[getModelName(model)] = {
@@ -777,7 +779,7 @@ export const createAdapterFactory = (<Options extends BetterAuthOptions>({
 						from,
 						to,
 					},
-					limit,
+					...(typeof limit === "number" ? { limit } : {}),
 					relation: isUnique ? "one-to-one" : "one-to-many",
 				};
 			}
@@ -842,24 +844,56 @@ export const createAdapterFactory = (<Options extends BetterAuthOptions>({
 							}),
 					);
 				} else {
-					const limit =
-						joinConfig.limit ??
-						options.advanced?.database?.defaultFindManyLimit ??
-						100;
-					result = await withSpan(
-						`db findMany ${modelName}`,
-						{
-							[ATTR_DB_OPERATION_NAME]: "findMany",
-							[ATTR_DB_COLLECTION_NAME]: modelName,
-						},
-						() =>
-							adapterInstance.findMany<Record<string, any>>({
-								model: modelName,
-								modelKey,
-								where: where,
-								limit,
-							}),
-					);
+					let limit = joinConfig.limit;
+					if (limit === undefined && !config.supportsUnboundedFindMany) {
+						const total = await withSpan(
+							`db count ${modelName}`,
+							{
+								[ATTR_DB_OPERATION_NAME]: "count",
+								[ATTR_DB_COLLECTION_NAME]: modelName,
+							},
+							() =>
+								adapterInstance.count({
+									model: modelName,
+									modelKey,
+									where,
+								}),
+						);
+						if (total === 0) {
+							result = [];
+						} else {
+							limit = total;
+							result = await withSpan(
+								`db findMany ${modelName}`,
+								{
+									[ATTR_DB_OPERATION_NAME]: "findMany",
+									[ATTR_DB_COLLECTION_NAME]: modelName,
+								},
+								() =>
+									adapterInstance.findMany<Record<string, any>>({
+										model: modelName,
+										modelKey,
+										where: where,
+										limit,
+									}),
+							);
+						}
+					} else {
+						result = await withSpan(
+							`db findMany ${modelName}`,
+							{
+								[ATTR_DB_OPERATION_NAME]: "findMany",
+								[ATTR_DB_COLLECTION_NAME]: modelName,
+							},
+							() =>
+								adapterInstance.findMany<Record<string, any>>({
+									model: modelName,
+									modelKey,
+									where: where,
+									...(typeof limit === "number" ? { limit } : {}),
+								}),
+						);
+					}
 				}
 			} catch (error) {
 				logger.error(`Failed to query fallback join for model ${modelName}:`, {
@@ -925,7 +959,12 @@ export const createAdapterFactory = (<Options extends BetterAuthOptions>({
 			let join: JoinConfig | undefined;
 			let passJoinToAdapter = true;
 			if (!config.disableTransformJoin) {
-				const result = transformJoinClause(modelKey, unsafeJoin, select);
+				const result = transformJoinClause(
+					modelKey,
+					unsafeJoin,
+					select,
+					unsafeLimit === null,
+				);
 				if (result) {
 					join = result.join;
 					select = result.select;

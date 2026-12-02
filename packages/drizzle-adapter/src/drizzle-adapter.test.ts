@@ -9,7 +9,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import type { DB } from "./drizzle-adapter";
 import { drizzleAdapter } from "./drizzle-adapter";
-import { findManyPaging } from "./find-many-paging";
+import { drizzleJoinRelation, findManyPaging } from "./find-many-paging";
 import { drizzleAdapter as drizzleRelationsV2Adapter } from "./relations-v2";
 
 describe("drizzle-adapter", () => {
@@ -750,6 +750,18 @@ describe("drizzle-adapter", () => {
 				limit: 5,
 				offset: 2,
 			});
+		});
+	});
+
+	describe("drizzleJoinRelation", () => {
+		it("loads every related row when the join is unique or unbounded", () => {
+			expect(drizzleJoinRelation(true, 5)).toBe(true);
+			expect(drizzleJoinRelation(false, undefined)).toBe(true);
+		});
+
+		it("passes a numeric join cap through", () => {
+			expect(drizzleJoinRelation(false, 5)).toEqual({ limit: 5 });
+			expect(drizzleJoinRelation(false, 0)).toEqual({ limit: 0 });
 		});
 	});
 

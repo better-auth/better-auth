@@ -539,7 +539,7 @@ export const kyselyAdapter = (
 					// Add joined records to the entry
 					for (const [joinModel, joinAttr] of Object.entries(joinConfig)) {
 						const isUnique = joinAttr.relation === "one-to-one";
-						const limit = joinAttr.limit ?? 100;
+						const limit = joinAttr.limit;
 
 						const joinedObj = joinedModelFields[joinModel];
 
@@ -557,7 +557,10 @@ export const kyselyAdapter = (
 							const joinModelName = joinModel;
 							if (Array.isArray(entry[joinModelName]) && hasData) {
 								// Check if we've reached the limit before processing
-								if (entry[joinModelName].length >= limit) {
+								if (
+									typeof limit === "number" &&
+									entry[joinModelName].length >= limit
+								) {
 									continue;
 								}
 
@@ -573,14 +576,18 @@ export const kyselyAdapter = (
 									const exists = entry[joinModelName].some(
 										(item: any) => item[idFieldName] === joinedId,
 									);
-									if (!exists && entry[joinModelName].length < limit) {
+									if (
+										!exists &&
+										(typeof limit !== "number" ||
+											entry[joinModelName].length < limit)
+									) {
 										entry[joinModelName].push(joinedObj);
 									}
-								} else {
-									// If no id field, still add the object if it has data and limit not reached
-									if (entry[joinModelName].length < limit) {
-										entry[joinModelName].push(joinedObj);
-									}
+								} else if (
+									typeof limit !== "number" ||
+									entry[joinModelName].length < limit
+								) {
+									entry[joinModelName].push(joinedObj);
 								}
 							}
 						}
@@ -595,8 +602,11 @@ export const kyselyAdapter = (
 						if (joinAttr.relation !== "one-to-one") {
 							const joinModelName = joinModel;
 							if (Array.isArray(entry[joinModelName])) {
-								const limit = joinAttr.limit ?? 100;
-								if (entry[joinModelName].length > limit) {
+								const limit = joinAttr.limit;
+								if (
+									typeof limit === "number" &&
+									entry[joinModelName].length > limit
+								) {
 									entry[joinModelName] = entry[joinModelName].slice(0, limit);
 								}
 							}

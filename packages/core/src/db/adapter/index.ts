@@ -392,8 +392,10 @@ export type JoinConfig = {
 		 * Limit the number of rows to return.
 		 *
 		 * If the relation has `unique` constraint, then this option will be ignored and limit will be set to 1.
+		 * On `findMany`, omitted `limit` becomes `defaultFindManyLimit` (default `100`).
+		 * On `findAll`, omitted `limit` means every matching related row.
 		 *
-		 * @default 100
+		 * @default 100 on `findMany`
 		 */
 		limit?: number;
 		/**
@@ -459,8 +461,8 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 	 *
 	 * Same filters as `findMany` except there is no `limit`. Use this only
 	 * from server code you control; it can return a large result set.
-	 * Joined one-to-many relations still use each join's own limit
-	 * (`defaultFindManyLimit` unless the join sets `limit`).
+	 * Joined one-to-many relations are also unbounded unless the join sets
+	 * `limit`.
 	 */
 	findAll: <T>(data: {
 		model: string;

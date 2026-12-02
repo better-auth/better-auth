@@ -419,11 +419,11 @@ export const memoryAdapter = (
 							} else {
 								// For non-unique relationships, store array with limit
 								const seenSet = seenIds.get(`${baseId}-${joinModel}`)!;
-								const limit = joinAttr.limit ?? 100;
+								const limit = joinAttr.limit;
 								let count = 0;
 
 								for (const matchingRecord of matchingRecords) {
-									if (count >= limit) break;
+									if (typeof limit === "number" && count >= limit) break;
 									if (!seenSet.has(matchingRecord.id)) {
 										nestedEntry[joinModelName].push(matchingRecord);
 										seenSet.add(matchingRecord.id);

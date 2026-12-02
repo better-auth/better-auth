@@ -134,7 +134,10 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							joinAttr.modelKey ?? joinModel,
 							schema,
 						);
-						if (joinAttr.relation === "one-to-one") {
+						if (
+							joinAttr.relation === "one-to-one" ||
+							typeof joinAttr.limit !== "number"
+						) {
 							result[key] = true;
 						} else {
 							result[key] = { take: joinAttr.limit };
