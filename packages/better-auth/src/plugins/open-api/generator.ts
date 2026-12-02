@@ -78,11 +78,13 @@ type OpenAPIRequestBody = {
 	};
 };
 
+export type OpenAPISecurityRequirement = Record<string, string[]>;
+
 type OpenAPIOperation = {
 	tags?: string[];
 	operationId?: string;
 	description?: string;
-	security?: [{ bearerAuth: string[] }];
+	security?: OpenAPISecurityRequirement[];
 	parameters?: OpenAPIParameter[];
 	requestBody?: OpenAPIRequestBody;
 	responses?: Record<string, OpenAPIResponse>;
@@ -889,11 +891,58 @@ function cloneOpenAPIValue<T>(value: T): T {
 	return value;
 }
 
+const PUBLIC_PATHS = new Set([
+	"/sign-in/email",
+	"/sign-in/social",
+	"/sign-up/email",
+	"/callback/:id",
+	"/ok",
+	"/error",
+	"/request-password-reset",
+	"/reset-password",
+	"/reset-password/:token",
+	"/verify-email",
+	"/send-verification-email",
+]);
+
+const OPTIONAL_AUTH_PATHS = new Set(["/get-session"]);
+
+function getOperationSecurity(
+	path: string,
+	options: EndpointOptions,
+	sessionSecurity: OpenAPISecurityRequirement[],
+): OpenAPISecurityRequirement[] {
+	const explicitSecurity = (
+		options.metadata?.openapi as
+			| { security?: OpenAPISecurityRequirement[] }
+			| undefined
+	)?.security;
+	if (explicitSecurity !== undefined) {
+		return cloneOpenAPIValue(explicitSecurity);
+	}
+	if (PUBLIC_PATHS.has(path)) {
+		return [];
+	}
+	if (OPTIONAL_AUTH_PATHS.has(path)) {
+		return [...cloneOpenAPIValue(sessionSecurity), {}];
+	}
+	return cloneOpenAPIValue(sessionSecurity);
+}
+
 export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 	const baseEndpoints = getEndpoints(ctx, {
 		...options,
 		plugins: [],
 	});
+
+	const hasBearerPlugin =
+		options.plugins !== undefined
+			? options.plugins.some((plugin) => plugin.id === "bearer")
+			: Boolean(ctx.hasPlugin?.("bearer"));
+
+	const sessionSecurity: OpenAPISecurityRequirement[] = hasBearerPlugin
+		? [{ apiKeyCookie: [] }, { bearerAuth: [] }]
+		: [{ apiKeyCookie: [] }];
 
 	const tables = getAuthTables({
 		...options,
@@ -966,11 +1015,7 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 						method,
 						usedOperationIds,
 					),
-					security: [
-						{
-							bearerAuth: [],
-						},
-					],
+					security: getOperationSecurity(value.path, options, sessionSecurity),
 					parameters: cloneOpenAPIValue(parameters),
 					responses: cloneOpenAPIValue(
 						getResponse(options.metadata?.openapi?.responses),
@@ -996,11 +1041,7 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 						method,
 						usedOperationIds,
 					),
-					security: [
-						{
-							bearerAuth: [],
-						},
-					],
+					security: getOperationSecurity(value.path, options, sessionSecurity),
 					parameters: cloneOpenAPIValue(parameters),
 					...(body
 						? { requestBody: cloneOpenAPIValue(body) }
@@ -1072,11 +1113,11 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 							method,
 							usedOperationIds,
 						),
-						security: [
-							{
-								bearerAuth: [],
-							},
-						],
+						security: getOperationSecurity(
+							value.path,
+							options,
+							sessionSecurity,
+						),
 						parameters: cloneOpenAPIValue(parameters),
 						responses: cloneOpenAPIValue(
 							getResponse(options.metadata?.openapi?.responses),
@@ -1099,11 +1140,11 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 							method,
 							usedOperationIds,
 						),
-						security: [
-							{
-								bearerAuth: [],
-							},
-						],
+						security: getOperationSecurity(
+							value.path,
+							options,
+							sessionSecurity,
+						),
 						parameters: cloneOpenAPIValue(parameters),
 						requestBody: cloneOpenAPIValue(getRequestBody(options)),
 						responses: cloneOpenAPIValue(
@@ -1114,6 +1155,16 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 			}
 		});
 	}
+
+	const includeBearerSecurityScheme =
+		hasBearerPlugin ||
+		Object.values(paths).some((pathItem) =>
+			(["get", "post", "put", "patch", "delete"] as const).some((method) =>
+				pathItem[method]?.security?.some((requirement) =>
+					Object.prototype.hasOwnProperty.call(requirement, "bearerAuth"),
+				),
+			),
+		);
 
 	const res = {
 		openapi: "3.1.1",
@@ -1126,24 +1177,23 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 			...components,
 			securitySchemes: {
 				apiKeyCookie: {
-					type: "apiKey",
-					in: "cookie",
-					name: "apiKeyCookie",
+					type: "apiKey" as const,
+					in: "cookie" as const,
+					name: ctx.authCookies.sessionToken.name,
 					description: "API Key authentication via cookie",
 				},
-				bearerAuth: {
-					type: "http",
-					scheme: "bearer",
-					description: "Bearer token authentication",
-				},
+				...(includeBearerSecurityScheme
+					? {
+							bearerAuth: {
+								type: "http" as const,
+								scheme: "bearer" as const,
+								description: "Bearer token authentication",
+							},
+						}
+					: {}),
 			},
 		},
-		security: [
-			{
-				apiKeyCookie: [],
-				bearerAuth: [],
-			},
-		],
+		security: cloneOpenAPIValue(sessionSecurity),
 		servers: [
 			{
 				url: ctx.baseURL,
