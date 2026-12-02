@@ -454,6 +454,9 @@ describe("createAdapterFactory findMany limit", () => {
 						params: Parameters<CustomAdapter["findMany"]>[0],
 					) => {
 						onFindMany(params);
+						if (params.limit === 0) {
+							return [] as T[];
+						}
 						return [{ id: "row" }] as T[];
 					},
 				}),
@@ -502,7 +505,9 @@ describe("createAdapterFactory findMany limit", () => {
 				seen = params;
 			},
 		});
-		await adapter.findMany({ model: "user", limit: 0 });
+		await expect(
+			adapter.findMany({ model: "user", limit: 0 }),
+		).resolves.toEqual([]);
 		expect(seen).toMatchObject({ limit: 0 });
 		expect(seen && "limit" in seen).toBe(true);
 	});
@@ -630,19 +635,41 @@ describe("createAdapterFactory findMany limit", () => {
 	it("loads every related row through fallback joins on findAll", async () => {
 		const findManyCalls: Parameters<CustomAdapter["findMany"]>[0][] = [];
 		let sessionCountCalls = 0;
-		const adapter = createLimitAdapter({
-			onFindMany: (params) => {
-				findManyCalls.push(params);
+		const sessions = [
+			{ id: "s1", userId: "u1" },
+			{ id: "s2", userId: "u1" },
+			{ id: "s3", userId: "u1" },
+			{ id: "s4", userId: "u1" },
+		];
+		const adapter = createAdapterFactory({
+			config: {
+				adapterId: "test-adapter",
+				adapterName: "Test Adapter",
 			},
-			onCount: (params) => {
-				if (params.model === "session") {
-					sessionCountCalls++;
-					return 4;
-				}
-				return 1;
-			},
-		});
-		await adapter.findAll({
+			adapter: () =>
+				createCustomAdapter({
+					count: async (params) => {
+						if (params.model === "session") {
+							sessionCountCalls++;
+							return sessions.length;
+						}
+						return 1;
+					},
+					findMany: async <T>(
+						params: Parameters<CustomAdapter["findMany"]>[0],
+					) => {
+						findManyCalls.push(params);
+						if (params.model === "session") {
+							return sessions as T[];
+						}
+						return [{ id: "u1" }] as T[];
+					},
+				}),
+		})({});
+		const result = await adapter.findAll<{
+			id: string;
+			session: { id: string; userId: string }[];
+		}>({
 			model: "user",
 			join: { session: true },
 		});
@@ -651,6 +678,9 @@ describe("createAdapterFactory findMany limit", () => {
 		);
 		expect(sessionCountCalls).toBe(1);
 		expect(sessionCall).toMatchObject({ limit: 4 });
+		expect(result).toHaveLength(1);
+		expect(result[0]?.id).toBe("u1");
+		expect(result[0]?.session).toEqual(sessions);
 	});
 
 	it("types findMany limit as required unless the adapter is unbounded", () => {
