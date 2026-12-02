@@ -932,6 +932,7 @@ const PUBLIC_PATHS = new Set([
 	"/siwe/nonce",
 	"/siwe/get-nonce",
 	"/siwe/verify",
+	"/device",
 	"/device/code",
 	"/device/token",
 	"/one-time-token/verify",
@@ -1257,8 +1258,9 @@ export async function generator(ctx: AuthContext, options: BetterAuthOptions) {
 										scopes: Object.fromEntries(
 											Array.from(oauth2ScopeSet).map((scope) => [
 												scope,
-												OAUTH2_SCOPE_DESCRIPTIONS[scope] ??
-													`Access to ${scope}`,
+												(Object.hasOwn(OAUTH2_SCOPE_DESCRIPTIONS, scope)
+													? OAUTH2_SCOPE_DESCRIPTIONS[scope]
+													: undefined) ?? `Access to ${scope}`,
 											]),
 										),
 									},
