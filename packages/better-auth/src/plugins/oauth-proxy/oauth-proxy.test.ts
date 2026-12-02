@@ -2643,23 +2643,23 @@ describe("oauth-proxy mapped user fields", () => {
 		options,
 		previewOptions,
 		google = {},
+		previewGoogle = {},
 		disableTestUser = true,
 	}: {
 		options: PairOptions;
 		previewOptions?: PairOptions;
 		google?: Partial<GoogleOptions>;
+		previewGoogle?: Partial<GoogleOptions>;
 		disableTestUser?: boolean;
 	}) {
-		const socialProviders = {
-			google: {
-				clientId: "test",
-				clientSecret: "test",
-				mapProfileToUser: () => ({
-					department: "engineering",
-					role: "admin",
-				}),
-				...google,
-			},
+		const providerOptions = {
+			clientId: "test",
+			clientSecret: "test",
+			mapProfileToUser: () => ({
+				department: "engineering",
+				role: "admin",
+			}),
+			...google,
 		};
 		const preview = await getTestInstance(
 			{
@@ -2673,7 +2673,7 @@ describe("oauth-proxy mapped user fields", () => {
 						secret: proxySecret,
 					}),
 				],
-				socialProviders,
+				socialProviders: { google: { ...providerOptions, ...previewGoogle } },
 			},
 			{ disableTestUser },
 		);
@@ -2683,7 +2683,7 @@ describe("oauth-proxy mapped user fields", () => {
 				baseURL: "http://localhost:3000",
 				secret: "production-main-secret",
 				plugins: [oAuthProxy({ secret: proxySecret })],
-				socialProviders,
+				socialProviders: { google: providerOptions },
 			},
 			{ disableTestUser: true },
 		);
@@ -2841,6 +2841,29 @@ describe("oauth-proxy mapped user fields", () => {
 			expect.anything(),
 		);
 		expect(user).toMatchObject({ joinedAt });
+	});
+
+	it("passes a mapped date string to the field validator as a string", async () => {
+		const joinedAt = "2026-11-12T12:00:00.000Z";
+		const { signInThroughProxy } = await createProxyPair({
+			options: {
+				user: {
+					additionalFields: {
+						joinedAt: {
+							type: "date",
+							required: false,
+							validator: { input: z.iso.datetime() },
+						},
+					},
+				},
+			},
+			google: { mapProfileToUser: () => ({ joinedAt }) },
+		});
+
+		const { finalRedirect, user } = await signInThroughProxy();
+
+		expect(finalRedirect).toBe("/dashboard");
+		expect(user).toMatchObject({ joinedAt: new Date(joinedAt) });
 	});
 
 	it("applies fields from mapProfileToUser on a proxied link with updateUserInfoOnLink", async () => {
@@ -3015,28 +3038,68 @@ describe("oauth-proxy mapped user fields", () => {
 		expect(user).toBeUndefined();
 	});
 
-	it("updates a returning user from mapProfileToUser with overrideUserInfoOnSignIn", async () => {
-		let department = "engineering";
+	it("passes a date string from getAccountFields to the field validator as a string", async () => {
+		const linkedAt = "2026-11-12T12:00:00.000Z";
 		const { signInThroughProxy } = await createProxyPair({
 			options: {
-				user: {
+				account: {
 					additionalFields: {
-						department: { type: "string", required: false },
+						linkedAt: {
+							type: "date",
+							required: false,
+							validator: { input: z.iso.datetime() },
+						},
 					},
 				},
 			},
-			google: {
-				overrideUserInfoOnSignIn: true,
-				mapProfileToUser: () => ({ department }),
-			},
+			google: { getAccountFields: () => ({ linkedAt }) },
 		});
-		const first = await signInThroughProxy();
-		expect(first.user).toMatchObject({ department: "engineering" });
 
-		department = "product";
-		const second = await signInThroughProxy();
+		const { finalRedirect, accounts } = await signInThroughProxy();
 
-		expect(second.finalRedirect).toBe("/dashboard");
-		expect(second.user).toMatchObject({ department: "product" });
+		expect(finalRedirect).toBe("/dashboard");
+		expect(accounts[0]).toMatchObject({ linkedAt: new Date(linkedAt) });
 	});
+
+	it.for([
+		{
+			when: "only the preview enables it",
+			preview: true,
+			production: false,
+			department: "product",
+		},
+		{
+			when: "only production enables it",
+			preview: false,
+			production: true,
+			department: "engineering",
+		},
+	])(
+		"follows the preview overrideUserInfoOnSignIn when $when",
+		async ({ preview, production, department: expected }) => {
+			let department = "engineering";
+			const { signInThroughProxy } = await createProxyPair({
+				options: {
+					user: {
+						additionalFields: {
+							department: { type: "string", required: false },
+						},
+					},
+				},
+				google: {
+					overrideUserInfoOnSignIn: production,
+					mapProfileToUser: () => ({ department }),
+				},
+				previewGoogle: { overrideUserInfoOnSignIn: preview },
+			});
+			const first = await signInThroughProxy();
+			expect(first.user).toMatchObject({ department: "engineering" });
+
+			department = "product";
+			const second = await signInThroughProxy();
+
+			expect(second.finalRedirect).toBe("/dashboard");
+			expect(second.user).toMatchObject({ department: expected });
+		},
+	);
 });
