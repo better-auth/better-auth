@@ -93,5 +93,52 @@ describe.runIf(isMysqlAvailable || Boolean(process.env.CI))(
 			expect(await internalAdapter.reserveVerificationValue(data)).toBe(true);
 			expect(await internalAdapter.reserveVerificationValue(data)).toBe(false);
 		});
+
+		it("reserves identifiers that differ only in case", async () => {
+			const { auth } = await getTestInstance(undefined, { testWith: "mysql" });
+			const { internalAdapter } = await auth.$context;
+			const data = {
+				identifier: "reserve:mysql:Case",
+				value: "used",
+				expiresAt: new Date(Date.now() + 60_000),
+			};
+
+			expect(await internalAdapter.reserveVerificationValue(data)).toBe(true);
+			expect(
+				await internalAdapter.reserveVerificationValue({
+					...data,
+					identifier: "reserve:mysql:case",
+				}),
+			).toBe(true);
+		});
+
+		it("finds an exact marker next to a case variant", async () => {
+			const { auth } = await getTestInstance(undefined, { testWith: "mysql" });
+			const { adapter, internalAdapter } = await auth.$context;
+			const expiresAt = new Date(Date.now() + 60_000);
+			for (const [id, identifier] of [
+				["0-case-variant", "reserve:mysql:Exact"],
+				["1-legacy-id", "reserve:mysql:exact"],
+			]) {
+				await adapter.create({
+					model: "verification",
+					data: {
+						id,
+						identifier,
+						value: "used",
+						expiresAt,
+					},
+					forceAllowId: true,
+				});
+			}
+
+			expect(
+				await internalAdapter.reserveVerificationValue({
+					identifier: "reserve:mysql:exact",
+					value: "replayed",
+					expiresAt,
+				}),
+			).toBe(false);
+		});
 	},
 );
