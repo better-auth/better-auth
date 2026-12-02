@@ -442,8 +442,9 @@ export type BetterAuthAdvancedOptions = {
 				 * when using the `findMany` adapter method without a `limit`.
 				 *
 				 * Use `findAll` to skip this default and return every matching
-				 * row. Call `findAll` only from server code you control; it can
-				 * return a large result set.
+				 * row, including joined one-to-many relations unless a join
+				 * sets `limit`. Call `findAll` only from server code you
+				 * control; it can return a large result set.
 				 *
 				 * @default 100
 				 */

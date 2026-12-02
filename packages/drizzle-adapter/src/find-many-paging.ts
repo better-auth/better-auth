@@ -33,3 +33,19 @@ export function findManyPaging(
 	}
 	return paging;
 }
+
+/**
+ * Drizzle relational `with` entry for a join.
+ *
+ * Unique relations and omitted `limit` load every matching related row.
+ * A numeric `limit`, including `0`, is a hard cap.
+ */
+export function drizzleJoinRelation(
+	isUnique: boolean,
+	limit: number | undefined,
+): true | { limit: number } {
+	if (isUnique || typeof limit !== "number") {
+		return true;
+	}
+	return { limit };
+}

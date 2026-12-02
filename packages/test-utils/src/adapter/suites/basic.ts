@@ -1914,6 +1914,55 @@ export const getNormalTestSuiteTests = (
 			});
 			expect(all.length).toEqual(10);
 		},
+		"findAll - returns every joined one-to-many row": async () => {
+			const user = await adapter.create<User>({
+				model: "user",
+				data: { ...(await generate("user")) },
+				forceAllowId: true,
+			});
+			for (let i = 0; i < 101; i++) {
+				await adapter.create<Session>({
+					model: "session",
+					data: { ...(await generate("session")), userId: user.id },
+					forceAllowId: true,
+				});
+			}
+			const capped = await adapter.findMany<User & { session: Session[] }>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				join: { session: true },
+			});
+			expect(capped).toHaveLength(1);
+			expect(capped[0]?.session).toHaveLength(100);
+			const unbounded = await adapter.findAll<User & { session: Session[] }>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				join: { session: true },
+			});
+			expect(unbounded).toHaveLength(1);
+			expect(unbounded[0]?.session).toHaveLength(101);
+		},
+		"findAll - honors an explicit join limit": async () => {
+			const user = await adapter.create<User>({
+				model: "user",
+				data: { ...(await generate("user")) },
+				forceAllowId: true,
+			});
+			for (let i = 0; i < 5; i++) {
+				await adapter.create<Session>({
+					model: "session",
+					data: { ...(await generate("session")), userId: user.id },
+					forceAllowId: true,
+				});
+			}
+			const result = await adapter.findAll<User & { session: Session[] }>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				join: { session: { limit: 2 } },
+			});
+			expect(result).toHaveLength(1);
+			expect(result[0]?.session).toHaveLength(2);
+		},
 		"findMany - should find many models with offset": async () => {
 			// Note: The returned rows are ordered in no particular order
 			// This is because databases return rows in whatever order is fastest for the query.

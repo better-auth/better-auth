@@ -34,7 +34,7 @@ import {
 	sql,
 } from "drizzle-orm";
 import { fromDriverDate, toDriverDate } from "../date-columns";
-import { findManyPaging } from "../find-many-paging";
+import { drizzleJoinRelation, findManyPaging } from "../find-many-paging";
 import type { RelationKeysByModel } from "../join-relation-key";
 import {
 	buildRelationKeysByModel,
@@ -757,10 +757,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							includes = {};
 							const joinEntries = Object.entries(join);
 							for (const [joinModel, joinAttr] of joinEntries) {
-								const limit =
-									joinAttr.limit ??
-									options.advanced?.database?.defaultFindManyLimit ??
-									100;
 								const isUnique = joinAttr.relation === "one-to-one";
 								const relationKey = getJoinRelationKey(
 									model,
@@ -770,7 +766,10 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 									relationKeys,
 									isUnique,
 								);
-								includes[relationKey] = isUnique ? true : { limit };
+								includes[relationKey] = drizzleJoinRelation(
+									isUnique,
+									joinAttr.limit,
+								);
 								if (relationKey !== joinModel) {
 									renamedJoinResults.push({
 										key: relationKey,
@@ -865,10 +864,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							const joinEntries = Object.entries(join);
 							for (const [joinModel, joinAttr] of joinEntries) {
 								const isUnique = joinAttr.relation === "one-to-one";
-								const limit =
-									joinAttr.limit ??
-									options.advanced?.database?.defaultFindManyLimit ??
-									100;
 								const relationKey = getJoinRelationKey(
 									model,
 									joinModel,
@@ -877,7 +872,10 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 									relationKeys,
 									isUnique,
 								);
-								includes[relationKey] = isUnique ? true : { limit };
+								includes[relationKey] = drizzleJoinRelation(
+									isUnique,
+									joinAttr.limit,
+								);
 								if (relationKey !== joinModel) {
 									renamedJoinResults.push({
 										key: relationKey,
