@@ -3607,13 +3607,13 @@ describe("totpOptions.algorithm", () => {
 				},
 			});
 			const expectedCode = await createOTP(rawSecret, {
-				algorithm,
+				hash: algorithm,
 			}).totp();
 			expect(generated.code).toBe(expectedCode);
 
 			// Code generated with SHA-1 must be rejected when SHA-256/SHA-512 is configured
 			const sha1Code = await createOTP(rawSecret, {
-				algorithm: "SHA-1",
+				hash: "SHA-1",
 			}).totp();
 			if (sha1Code !== expectedCode) {
 				await expect(

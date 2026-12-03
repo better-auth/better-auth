@@ -1,7 +1,6 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
-import type { OTPAlgorithm } from "@better-auth/utils/otp";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
 import { sessionMiddleware } from "../../../api";
@@ -25,6 +24,10 @@ import {
 	verifyTwoFactor,
 } from "../verify-two-factor";
 
+export type TOTPAlgorithm = NonNullable<
+	NonNullable<Parameters<typeof createOTP>[1]>["hash"]
+>;
+
 export type TOTPOptions = {
 	/**
 	 * Issuer
@@ -45,7 +48,7 @@ export type TOTPOptions = {
 	 * Hash algorithm for HMAC-based TOTP generation (RFC 6238).
 	 * @default "SHA-1"
 	 */
-	algorithm?: OTPAlgorithm | undefined;
+	algorithm?: TOTPAlgorithm | undefined;
 	/**
 	 * Backup codes configuration
 	 */
@@ -104,12 +107,12 @@ const verifyTOTPBodySchema = z.object({
 export function resolveTOTPOptions(options?: TOTPOptions | undefined): {
 	digits: 6 | 8;
 	period: number;
-	algorithm: OTPAlgorithm;
+	hash: TOTPAlgorithm;
 } {
 	return {
 		digits: options?.digits || 6,
 		period: options?.period || 30,
-		algorithm: options?.algorithm || "SHA-1",
+		hash: options?.algorithm || "SHA-1",
 	};
 }
 
