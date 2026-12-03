@@ -30,7 +30,7 @@ You can also set `BETTER_AUTH_SECRETS=2:<secret>,1:<secret>`. Keep your original
 
 ## Password hashing
 
-Better Auth hashes passwords with `scrypt`. To meet a different policy, such as `Argon2id` or a FIPS-validated module, supply your own `hash` and `verify`:
+Better Auth hashes passwords with `scrypt`. It isn't weakened by these advances, so you don't need to replace it. If a compliance policy or migration requires a different algorithm, such as `Argon2id` or a FIPS-validated module, supply your own `hash` and `verify`:
 
 ```ts title="auth.ts"
 import { hashPassword, verifyPassword } from "./my-crypto";
