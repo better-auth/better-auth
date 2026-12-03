@@ -26,7 +26,7 @@ export const auth = betterAuth({
 });
 ```
 
-You can also set `BETTER_AUTH_SECRETS=2:<secret>,1:<secret>`. See [Secret Rotation](/docs/reference/security#secret-rotation).
+You can also set `BETTER_AUTH_SECRETS=2:<secret>,1:<secret>`. Keep your original `BETTER_AUTH_SECRET` (or `secret`) set as well. Data encrypted before you adopted `secrets` can only be decrypted with it. See [Secret Rotation](/docs/reference/security#secret-rotation).
 
 ## Password hashing
 
@@ -62,11 +62,11 @@ export const auth = betterAuth({
 
 ## JWT plugin
 
-The [JWT plugin](/docs/plugins/jwt) signs tokens with keys published through JWKS. None of the built-in signing algorithms are post-quantum yet. Use `jwt.sign` with a provider that supports `ML-DSA` if you need one. You can:
+The [JWT plugin](/docs/plugins/jwt) signs tokens with keys published through JWKS. None of the supported signing algorithms are post-quantum yet. You can:
 
 * **Choose the algorithm.** `keyPairConfig` sets the default: `EdDSA`, `ES256`, `ES512`, `PS256` or `RS256`. `keyPairConfigs` creates keys for extra algorithms, so you can add a new one alongside the old one.
 * **Keep private keys encrypted.** Private keys are encrypted in the database by default. Leave `disablePrivateKeyEncryption` off.
-* **Sign outside Better Auth.** With `jwt.sign` and `jwks.remoteUrl`, a KMS or HSM holds the keys and signs the tokens, so private keys never touch your database. This is also how you can use an algorithm Better Auth doesn't ship.
+* **Sign outside Better Auth.** With `jwt.sign` and `jwks.remoteUrl`, a KMS or HSM holds the keys and signs the tokens, so private keys never touch your database. Set `keyPairConfig.alg` to the algorithm your KMS signs with. It must be one of the algorithms above.
 
 ```ts title="auth.ts"
 jwt({
@@ -79,7 +79,10 @@ jwt({
 
 ```ts title="auth.ts"
 jwt({
-  jwks: { remoteUrl: "https://kms.example.com/.well-known/jwks.json" },
+  jwks: {
+    remoteUrl: "https://kms.example.com/.well-known/jwks.json",
+    keyPairConfig: { alg: "ES256" },
+  },
   jwt: {
     sign: (payload, header) => kms.sign(payload, header),
   },
@@ -116,13 +119,13 @@ export const auth = betterAuth({
 
 Several plugins let you store secrets with built-in encryption or hashing, or with your own functions:
 
-| Plugin                                         | Option                               | Choices                                                                                       |
-| ---------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------- |
-| [Two-factor](/docs/plugins/2fa)                | `backupCodeOptions.storeBackupCodes` | `"plain"`, `"encrypted"`, or your own `{ encrypt, decrypt }`                                  |
-| [Email OTP](/docs/plugins/email-otp)           | `storeOTP`                           | `"plain"`, `"hashed"`, `"encrypted"`, your own `{ hash }`, or your own `{ encrypt, decrypt }` |
-| [OAuth Provider](/docs/plugins/oauth-provider) | `storeClientSecret`                  | `"hashed"`, `"encrypted"`, your own `{ hash, verify }`, or your own `{ encrypt, decrypt }`    |
-| [OAuth Provider](/docs/plugins/oauth-provider) | `storeTokens`                        | `"hashed"` or your own `{ hash }`                                                             |
-| [OAuth Provider](/docs/plugins/oauth-provider) | `formatRefreshToken`                 | Your own `{ encrypt, decrypt }`, for example JWE refresh tokens                               |
+| Plugin                                         | Option                               | Choices                                                                                                                            |
+| ---------------------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| [Two-factor](/docs/plugins/2fa)                | `backupCodeOptions.storeBackupCodes` | `"plain"`, `"encrypted"`, or your own `{ encrypt, decrypt }`                                                                       |
+| [Email OTP](/docs/plugins/email-otp)           | `storeOTP`                           | `"plain"`, `"hashed"`, `"encrypted"`, your own `{ hash }`, or your own `{ encrypt, decrypt }`                                      |
+| [OAuth Provider](/docs/plugins/oauth-provider) | `storeClientSecret`                  | `"hashed"` or your own `{ hash, verify }`. With `disableJwtPlugin: true`, `"encrypted"` or your own `{ encrypt, decrypt }` instead |
+| [OAuth Provider](/docs/plugins/oauth-provider) | `storeTokens`                        | `"hashed"` or your own `{ hash }`                                                                                                  |
+| [OAuth Provider](/docs/plugins/oauth-provider) | `formatRefreshToken`                 | Your own `{ encrypt, decrypt }`, for example JWE refresh tokens                                                                    |
 
 For example, to encrypt two-factor backup codes with your KMS:
 
