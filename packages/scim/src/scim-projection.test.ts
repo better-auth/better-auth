@@ -1750,6 +1750,37 @@ describe("SCIM projection batch reconciliation", () => {
 			"SCIM projection reconciliation requires projection.reconcileUser or projection.reconcileUserBatch to be configured.",
 		);
 	});
+
+	it("rejects live User creation when projection has roles but no reconcile hook", async () => {
+		const data = createEmptyProjectionData();
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				roles: {
+					map: () => [],
+					exists: () => true,
+				},
+			} as unknown as SCIMProjection,
+		});
+
+		await expect(
+			auth.api.createSCIMUser({
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "roles-only@example.com",
+				},
+				headers: WORKFORCE_HEADERS,
+			}),
+		).rejects.toThrow(
+			"SCIM projection reconciliation requires projection.reconcileUser or projection.reconcileUserBatch to be configured.",
+		);
+
+		expect(data.user).toEqual([]);
+		expect(data.account).toEqual([]);
+		expect(data.scimSubject).toEqual([]);
+		expect(data.scimUser).toEqual([]);
+		expect(data.scimProjectionGrant).toEqual([]);
+	});
 });
 
 describe("SCIM identity batch reconciliation", () => {
@@ -1826,7 +1857,19 @@ describe("SCIM identity batch reconciliation", () => {
 
 		expect(perUserCalls).toEqual([]);
 		expect(batchCalls).toHaveLength(1);
-		expect(batchCalls[0]).toHaveLength(3);
+		expect(
+			[...(batchCalls[0] ?? [])].sort((left, right) =>
+				left.userId.localeCompare(right.userId),
+			),
+		).toEqual(
+			[...data.scimUser]
+				.sort((left, right) => left.userId.localeCompare(right.userId))
+				.map((row) => ({
+					userId: row.userId,
+					active: false,
+					sources: [],
+				})),
+		);
 	});
 
 	it("rolls back User creation when identity.reconcileUserBatch throws", async () => {
