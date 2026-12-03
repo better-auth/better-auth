@@ -433,6 +433,7 @@ async function applyProjectionReconcile(
 	states: readonly SCIMProjectedUserState[],
 	database: DBTransactionAdapter,
 ): Promise<void> {
+	requireProjectionReconcile(projection);
 	if (states.length === 0) return;
 	const reconcileUserBatch = projection.reconcileUserBatch;
 	if (reconcileUserBatch) {
@@ -691,11 +692,17 @@ function hasProjectionReconcile(
 	return Boolean(projection?.reconcileUser || projection?.reconcileUserBatch);
 }
 
-function requireConfiguredProjection(options: SCIMOptions): void {
-	if (hasProjectionReconcile(options.projection)) return;
+function requireProjectionReconcile(
+	projection: SCIMProjection | undefined,
+): void {
+	if (hasProjectionReconcile(projection)) return;
 	throw new BetterAuthError(
 		"SCIM projection reconciliation requires projection.reconcileUser or projection.reconcileUserBatch to be configured.",
 	);
+}
+
+function requireConfiguredProjection(options: SCIMOptions): void {
+	requireProjectionReconcile(options.projection);
 }
 
 export type SCIMProjectionDomainBatch = {
