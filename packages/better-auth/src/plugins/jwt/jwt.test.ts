@@ -1139,7 +1139,7 @@ describe("jwt - keyring past the default findMany limit", async () => {
 		}
 
 		const jwks = await auth.api.getJwks();
-		expect(jwks.keys.length).toBeGreaterThanOrEqual(4);
+		expect(jwks.keys).toHaveLength(4);
 	});
 });
 
