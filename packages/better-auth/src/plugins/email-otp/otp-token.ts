@@ -108,11 +108,13 @@ export async function tryReuseOTP(
 	const plainOtp = await retrieveOTP(ctx, opts, storedOtpValue);
 	if (!plainOtp) return null;
 
-	await ctx.context.internalAdapter.updateVerificationByIdentifier(identifier, {
-		expiresAt: getDate(opts.expiresIn, "sec"),
-	});
-
-	return plainOtp;
+	const extended =
+		await ctx.context.internalAdapter.updateVerificationByIdentifier(
+			identifier,
+			{ expiresAt: getDate(opts.expiresIn, "sec") },
+		);
+	// The code may have been consumed since the read, or the extension vetoed.
+	return extended ? plainOtp : null;
 }
 
 export const defaultOTPGenerator = (options: EmailOTPOptions) =>
@@ -123,7 +125,7 @@ export async function issueOTP(
 	opts: RequiredEmailOTPOptions,
 	identifier: string,
 	data: Parameters<RequiredEmailOTPOptions["generateOTP"]>[0],
-): Promise<string> {
+): Promise<string | null> {
 	const otp = opts.generateOTP(data, ctx) || defaultOTPGenerator(opts);
 	const verification = {
 		value: `${await storeOTP(ctx, opts, otp)}:0`,
@@ -132,14 +134,21 @@ export async function issueOTP(
 	};
 	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
 	const stored = await createOrFindVerification(ctx, verification);
-	if (!stored || stored.value === verification.value) return otp;
+	// A verification.create.before hook can veto the create by returning false.
+	if (!stored) return null;
+	if (stored.value === verification.value) return otp;
 
 	const reused = await tryReuseOTP(ctx, opts, identifier);
 	if (reused) return reused;
-	await ctx.context.internalAdapter.updateVerificationByIdentifier(identifier, {
-		value: verification.value,
-		expiresAt: verification.expiresAt,
-		createdAt: new Date(),
-	});
-	return otp;
+	const replaced =
+		await ctx.context.internalAdapter.updateVerificationByIdentifier(
+			identifier,
+			{
+				value: verification.value,
+				expiresAt: verification.expiresAt,
+				createdAt: new Date(),
+			},
+		);
+	// A verification.update.before hook can veto the replacement by returning false.
+	return replaced ? otp : null;
 }
