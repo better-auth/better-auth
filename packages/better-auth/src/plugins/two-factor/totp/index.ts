@@ -1,6 +1,7 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
+import type { OTPAlgorithm } from "@better-auth/utils/otp";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
 import { sessionMiddleware } from "../../../api";
@@ -40,6 +41,11 @@ export type TOTPOptions = {
 	 * @default 30
 	 */
 	period?: number | undefined;
+	/**
+	 * Hash algorithm for HMAC-based TOTP generation (RFC 6238).
+	 * @default "SHA-1"
+	 */
+	algorithm?: OTPAlgorithm | undefined;
 	/**
 	 * Backup codes configuration
 	 */
@@ -100,6 +106,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 		...options,
 		digits: options?.digits || 6,
 		period: options?.period || 30,
+		algorithm: options?.algorithm || "SHA-1",
 	};
 	const passwordSchema = z.string().meta({
 		description: "User password",
@@ -155,6 +162,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 			const code = await createOTP(ctx.body.secret, {
 				period: opts.period,
 				digits: opts.digits,
+				algorithm: opts.algorithm,
 			}).totp();
 			return { code };
 		},
@@ -234,6 +242,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 			const totpURI = createOTP(secret, {
 				digits: opts.digits,
 				period: opts.period,
+				algorithm: opts.algorithm,
 			}).url(options?.issuer || ctx.context.appName, user.email);
 			return {
 				totpURI,
@@ -321,6 +330,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 				status = await createOTP(decrypted, {
 					period: opts.period,
 					digits: opts.digits,
+					algorithm: opts.algorithm,
 				}).verify(ctx.body.code);
 			} catch (error) {
 				// A server error before the code is checked must not spend the slot.

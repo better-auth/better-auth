@@ -374,6 +374,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 					const totpURI = createOTP(secret, {
 						digits: options?.totpOptions?.digits || 6,
 						period: options?.totpOptions?.period,
+						algorithm: options?.totpOptions?.algorithm,
 					}).url(issuer || options?.issuer || ctx.context.appName, user.email);
 					return ctx.json({
 						method: "totp" as const,

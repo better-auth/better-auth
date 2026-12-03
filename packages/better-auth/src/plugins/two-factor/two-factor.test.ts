@@ -3562,3 +3562,74 @@ describe("trusted device on a custom-gated sign-in path", async () => {
 		).toMatchObject({ value: expect.any(String) });
 	});
 });
+
+describe("totpOptions.algorithm", () => {
+	it.each([
+		{ algorithm: "SHA-256" as const, uriAlgorithm: "SHA256" },
+		{ algorithm: "SHA-512" as const, uriAlgorithm: "SHA512" },
+	])(
+		"should generate, expose in URI, and verify TOTP using $algorithm",
+		async ({ algorithm, uriAlgorithm }) => {
+			const { auth, signInWithTestUser, testUser } = await getTestInstance({
+				secret: DEFAULT_SECRET,
+				plugins: [
+					twoFactor({
+						totpOptions: {
+							algorithm,
+						},
+					}),
+				],
+			});
+
+			const { headers } = await signInWithTestUser();
+			const enabled = await auth.api.enableTwoFactor({
+				body: { password: testUser.password },
+				headers,
+			});
+			expect(enabled.method).toBe("totp");
+			if (enabled.method !== "totp") {
+				throw new Error("Expected TOTP enable response");
+			}
+			const enableUrl = new URL(enabled.totpURI);
+			expect(enableUrl.searchParams.get("algorithm")).toBe(uriAlgorithm);
+
+			const uriRes = await auth.api.getTOTPURI({
+				body: { password: testUser.password },
+				headers,
+			});
+			const fetchedUrl = new URL(uriRes.totpURI);
+			expect(fetchedUrl.searchParams.get("algorithm")).toBe(uriAlgorithm);
+
+			const rawSecret = base32.decode(enableUrl.searchParams.get("secret")!);
+			const generated = await auth.api.generateTOTP({
+				body: {
+					secret: new TextDecoder().decode(rawSecret),
+				},
+			});
+			const expectedCode = await createOTP(rawSecret, {
+				algorithm,
+			}).totp();
+			expect(generated.code).toBe(expectedCode);
+
+			// Code generated with SHA-1 must be rejected when SHA-256/SHA-512 is configured
+			const sha1Code = await createOTP(rawSecret, {
+				algorithm: "SHA-1",
+			}).totp();
+			if (sha1Code !== expectedCode) {
+				await expect(
+					auth.api.verifyTOTP({
+						body: { code: sha1Code },
+						headers,
+					}),
+				).rejects.toThrow();
+			}
+
+			// Valid code for the configured algorithm succeeds
+			const verified = await auth.api.verifyTOTP({
+				body: { code: expectedCode },
+				headers,
+			});
+			expect(verified.token).toBeDefined();
+		},
+	);
+});

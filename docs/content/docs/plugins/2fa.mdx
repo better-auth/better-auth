@@ -323,7 +323,7 @@ const secret = await symmetricEncrypt({
 });
 ```
 
-Remove any spaces from the secret before storing it. Imported secrets must use SHA-1 and the same `digits` and `period` as your TOTP options.
+Remove any spaces from the secret before storing it. Imported secrets must use the same `algorithm`, `digits`, and `period` as your TOTP options.
 
 ### OTP
 
@@ -581,6 +581,11 @@ export const twoFactorTotpOptionsType = {
     description: "The period for totp in seconds.",
     type: "number",
     default: 30,
+  },
+  algorithm: {
+    description: "The HMAC hash algorithm for TOTP generation (RFC 6238).",
+    type: '"SHA-1" | "SHA-256" | "SHA-512"',
+    default: '"SHA-1"',
   },
 }
 
