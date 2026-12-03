@@ -503,6 +503,18 @@ jwt({
 
 * No additional properties
 
+#### ML-DSA-65
+
+Set `jwks.keyPairConfig.alg` to `"ML-DSA-65"` to sign with this post-quantum algorithm. The issuer and JWT verifiers need ML-DSA-65 support in their cryptographic runtimes. Better Auth uses Web Crypto for signing, which supports ML-DSA-65 in Node.js 24.7 and later.
+
+```ts title="auth.ts"
+jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })
+```
+
+The JWKS publishes the public key as an `AKP` JWK. OAuth Provider also supports ML-DSA-65 for resource-specific signing and uses SHAKE256 for the `at_hash` claim of ML-DSA-65 ID tokens. [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) · [OpenID Connect Token Hash Algorithm Implementer's Guide](https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html)
+
+To migrate an existing issuer, add ML-DSA-65 to `jwks.keyPairConfigs` while keeping the current primary algorithm. Issuing a token for an OAuth resource configured with `signingAlgorithm: "ML-DSA-65"` provisions the key on demand. Before switching the primary, make sure existing JWKS rows record their original `alg` and clients can verify both key types. Keep the previous public keys available until their tokens expire.
+
 ### Disable private key encryption
 
 By default, the private key is encrypted using AES256 GCM. You can disable this by setting the `disablePrivateKeyEncryption` option to `true`.

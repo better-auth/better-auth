@@ -136,18 +136,24 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 																kty: {
 																	type: "string",
 																	description:
-																		"Key type (e.g., 'RSA', 'EC', 'OKP')",
+																		"Key type (e.g., 'RSA', 'EC', 'OKP', 'AKP')",
 																},
 																alg: {
 																	type: "string",
 																	description:
-																		"Algorithm intended for use with the key (e.g., 'EdDSA', 'RS256')",
+																		"Algorithm intended for use with the key (e.g., 'EdDSA', 'RS256', 'ML-DSA-65')",
 																},
 																use: {
 																	type: "string",
 																	description:
 																		"Intended use of the public key (e.g., 'sig' for signature)",
 																	enum: ["sig"],
+																	nullable: true,
+																},
+																pub: {
+																	type: "string",
+																	description:
+																		"Raw public key for AKP keys (base64url-encoded)",
 																	nullable: true,
 																},
 																n: {

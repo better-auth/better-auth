@@ -30,6 +30,45 @@ import { createCookieCacheSigner } from "./cookie-cache";
 import type { JWKOptions, Jwk, JwtOptions } from "./types";
 import { generateExportedKeyPair, toExpJWT } from "./utils";
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13065
+ */
+it("signs ML-DSA-65 JWTs and publishes an AKP public key", async ({ skip }) => {
+	const algorithm = "ML-DSA-65";
+	try {
+		await crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]);
+	} catch (error) {
+		if (error instanceof DOMException && error.name === "NotSupportedError") {
+			skip();
+			return;
+		}
+		throw error;
+	}
+
+	const { auth } = await getTestInstance({
+		plugins: [jwt({ jwks: { keyPairConfig: { alg: algorithm } } })],
+	});
+	const { token } = await auth.api.signJWT({
+		body: { payload: { sub: "test-subject" } },
+	});
+	const jwks = await auth.api.getJwks();
+	const { payload, protectedHeader } = await jwtVerify(
+		token,
+		createLocalJWKSet(jwks),
+		{ algorithms: [algorithm] },
+	);
+	expect(payload.sub).toBe("test-subject");
+	expect(jwks.keys).toEqual([
+		expect.objectContaining({
+			alg: algorithm,
+			kid: protectedHeader.kid,
+			kty: "AKP",
+			pub: expect.any(String),
+		}),
+	]);
+	expect(jwks.keys[0]).not.toHaveProperty("priv");
+});
+
 describe("jwt", async () => {
 	// Testing the default behavior
 	const { auth, signInWithTestUser } = await getTestInstance({

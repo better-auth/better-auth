@@ -249,6 +249,9 @@ export type JWKOptions =
 	| {
 			alg: "RS256"; // RSA with SHA-256
 			modulusLength?: number | undefined; // Default to 2048 or higher
+	  }
+	| {
+			alg: "ML-DSA-65";
 	  };
 
 export type JWSAlgorithms = JWKOptions["alg"];

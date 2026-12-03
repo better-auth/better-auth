@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { shake256 } from "@noble/hashes/sha3.js";
 import { APIError } from "better-auth/api";
 import {
 	generateRandomString,
@@ -310,6 +311,14 @@ async function computeOidcHash(
 	token: string,
 	signingAlg: string,
 ): Promise<string> {
+	const input = new TextEncoder().encode(token);
+	if (signingAlg === "ML-DSA-65") {
+		// The OpenID Connect Token Hash Algorithms guide specifies a 64-byte
+		// SHAKE256 output for ML-DSA, then takes its left half.
+		const digest = shake256(input, { dkLen: 64 });
+		return base64url.encode(digest.subarray(0, digest.length / 2));
+	}
+
 	let hashAlg: string;
 	if (signingAlg === "EdDSA") {
 		hashAlg = "SHA-512";
@@ -321,9 +330,7 @@ async function computeOidcHash(
 		hashAlg = "SHA-256";
 	}
 
-	const digest = new Uint8Array(
-		await crypto.subtle.digest(hashAlg, new TextEncoder().encode(token)),
-	);
+	const digest = new Uint8Array(await crypto.subtle.digest(hashAlg, input));
 	return base64url.encode(digest.slice(0, digest.length / 2));
 }
 
