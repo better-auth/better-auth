@@ -24,9 +24,7 @@ import {
 	verifyTwoFactor,
 } from "../verify-two-factor";
 
-export type TOTPAlgorithm = NonNullable<
-	NonNullable<Parameters<typeof createOTP>[1]>["hash"]
->;
+export type TOTPAlgorithm = "SHA-1" | "SHA-256" | "SHA-512";
 
 export type TOTPOptions = {
 	/**
