@@ -375,9 +375,8 @@ describe("listMembers with >100 members", async () => {
 		});
 	}
 
-	// Prisma/Drizzle default findMany to ~100 rows when limit is omitted.
-	// Apply that default after seeding so setup is unaffected, then assert
-	// listMembers still returns every member user.
+	// Apply the default findMany cap after seeding so setup is unaffected,
+	// then assert listMembers still returns every member user via findAll.
 	const originalFindMany = ctx.adapter.findMany.bind(ctx.adapter);
 	ctx.adapter.findMany = async (data) => {
 		return originalFindMany({
