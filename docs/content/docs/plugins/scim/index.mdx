@@ -284,7 +284,7 @@ During SSO, a lifecycle conflict aborts the current authentication attempt and i
 
 ## Handle activation and deletion
 
-Use `identity.reconcileUser` to apply the combined SCIM lifecycle state to your application. The callback receives every source linked to the Better Auth User and an `active` value that is `true` while at least one source remains active.
+Use `identity.reconcileUser` to apply the combined SCIM lifecycle state to your application. The callback receives every source linked to the Better Auth User and an `active` value that is `true` while at least one source remains active. `identity.reconcileUserBatch` is an optional fast path for the same complete state. When both are configured, only the batch callback runs, including for a single user. Each batch call is one work chunk of affected users; leave omitted users unchanged. Throwing from either callback aborts the chunk and rolls back the SCIM transaction. Better Auth still deletes sessions after the hook, per inactive user.
 
 ```ts title="auth.ts"
 scim({
@@ -302,7 +302,7 @@ The callback runs in the same database transaction as the SCIM change. Make it i
 When the final active source is deactivated or deleted, Better Auth deletes the User's sessions. Reactivating a source updates the lifecycle state but does not create a session.
 
 <Callout type="warn">
-  Deleting sessions does not prevent a user from signing in again. Persist the disabled state in `identity.reconcileUser`, then enforce it in your authentication or authorization policy when deactivation must block future sign-in.
+  Deleting sessions does not prevent a user from signing in again. Persist the disabled state in `identity.reconcileUser` or `identity.reconcileUserBatch`, then enforce it in your authentication or authorization policy when deactivation must block future sign-in.
 </Callout>
 
 A directory can create a user again after deactivating or deleting them. Okta, for example, creates the user again when its `userName` lookup finds no match. When the create carries the same `externalId` through the same connection, Better Auth keeps the existing Better Auth User:

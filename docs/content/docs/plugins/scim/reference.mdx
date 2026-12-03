@@ -459,6 +459,17 @@ type reconcileUser = (
 
 Use this callback to store the global enabled or disabled state. The callback runs inside the SCIM transaction.
 
+### `identity.reconcileUserBatch`
+
+```ts
+type reconcileUserBatch = (
+  states: readonly SCIMIdentityState[],
+  context: { database: DBTransactionAdapter },
+) => void | Promise<void>;
+```
+
+Optional fast path for the same complete lifecycle state. When present, this callback is used instead of `identity.reconcileUser`, including chunks of length 1. Each call is one work chunk of affected users, not every linked user. Apply every element as complete desired state for that user and leave omitted users unchanged. Throwing fails the entire chunk and rolls back the SCIM transaction. Better Auth still deletes sessions after the hook, per inactive user.
+
 ## Projection callbacks
 
 ### `projection.roles.map`
@@ -477,6 +488,17 @@ Each grant has a validated `role` and the canonical authorization `source` that 
 
 See [Groups and custom roles](/docs/plugins/scim/groups-and-roles) for a complete example.
 
+### `projection.reconcileUserBatch`
+
+```ts
+type reconcileUserBatch = (
+  states: readonly SCIMProjectedUserState[],
+  context: { database: DBTransactionAdapter },
+) => void | Promise<void>;
+```
+
+Optional fast path for the same complete user state. When present, this callback is used instead of `projection.reconcileUser`, including chunks of length 1. At least one of `reconcileUser` or `reconcileUserBatch` is required when `projection` is set. Each call is one work chunk of affected users, not the provisioning domain. Apply every element as complete desired state for that user and leave omitted users unchanged. Throwing fails the entire chunk and rolls back the SCIM transaction.
+
 ## Trusted server APIs
 
 These methods have no HTTP route and do not appear in OpenAPI output. Call them from trusted server code.
@@ -489,9 +511,9 @@ await auth.api.reconcileSCIMProjection({
 });
 ```
 
-Replays every linked user in the provisioning domain through `projection.reconcileUser`.
+Replays every linked user in the provisioning domain through the configured projection reconcile hook. Replay is paged into work chunks; each chunk invokes the same hook selection as a live SCIM request.
 
-This method requires `projection.reconcileUser` to be configured. It returns `provisioningDomainId`, `reconciledUsers`, and `batches`.
+This method requires `projection.reconcileUser` or `projection.reconcileUserBatch` to be configured. It returns `provisioningDomainId`, `reconciledUsers`, and `batches`.
 
 ### `decommissionSCIMConnection`
 
