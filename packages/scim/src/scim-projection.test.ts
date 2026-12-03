@@ -11,7 +11,10 @@ import { memoryAdapter } from "better-auth/adapters/memory";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import type {
 	SCIMAuthorizationSource,
+	SCIMIdentity,
+	SCIMIdentityState,
 	SCIMProjectedRoleGrant,
+	SCIMProjectedUserState,
 	SCIMProjection,
 } from ".";
 import { scim } from ".";
@@ -97,6 +100,29 @@ it("exposes source-aware projection contracts without persistence details", () =
 	expectTypeOf<Source>().toEqualTypeOf<SCIMAuthorizationSource>();
 	expectTypeOf<Source["type"]>().toEqualTypeOf<"group">();
 	expectTypeOf<SCIMProjectedRoleGrant["source"]>().toEqualTypeOf<Source>();
+
+	const perUser: SCIMProjection = {
+		reconcileUser: () => {},
+	};
+	const batchOnly: SCIMProjection = {
+		reconcileUserBatch: () => {},
+	};
+	const both: SCIMProjection = {
+		reconcileUser: () => {},
+		reconcileUserBatch: () => {},
+	};
+	void perUser;
+	void batchOnly;
+	void both;
+
+	// @ts-expect-error projection must include reconcileUser or reconcileUserBatch
+	const rolesOnly: SCIMProjection = {
+		roles: {
+			map: () => [],
+			exists: () => true,
+		},
+	};
+	void rolesOnly;
 });
 
 type SCIMConnectionBindingRow = {
@@ -1372,5 +1398,502 @@ describe("SCIM role projection", () => {
 		expect(data.scimProjectionGrant).toEqual([]);
 		expect(data.scimSubject[0]?.profileSourceId).toBeNull();
 		expect(data.scimUser).toHaveLength(1);
+	});
+});
+
+const USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User";
+const GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group";
+const WORKFORCE_HEADERS = { authorization: "Bearer test-scim-token" };
+
+function createEmptyProjectionData() {
+	return {
+		user: [] as User[],
+		session: [] as Session[],
+		verification: [] as { id: string }[],
+		account: [] as { id: string }[],
+		scimConnectionBinding: [] as { id: string }[],
+		scimIdentityTombstone: [] as { id: string }[],
+		scimSubject: [] as { id: string; userId: string }[],
+		scimUser: [] as SCIMUserRow[],
+		scimGroup: [] as SCIMGroupRow[],
+		scimGroupMember: [] as SCIMGroupMemberRow[],
+		scimProjectionGrant: [] as ProjectionGrantRow[],
+	};
+}
+
+function createWorkforceAuth(options: {
+	data: ReturnType<typeof createEmptyProjectionData>;
+	projection?: SCIMProjection;
+	identity?: SCIMIdentity;
+}) {
+	return betterAuth({
+		baseURL: "http://localhost:3000",
+		database: memoryAdapter(options.data),
+		plugins: [
+			scim({
+				connections: [
+					{
+						id: "workforce",
+						credentials: [
+							{
+								type: "bearer",
+								id: "test-scim-token",
+								token: "test-scim-token",
+							},
+						],
+						provisioningDomainId: "workspace-acme",
+					},
+				],
+				identity: options.identity,
+				projection: options.projection,
+			}),
+		],
+	});
+}
+
+async function createWorkforceUsers(
+	auth: ReturnType<typeof createWorkforceAuth>,
+	count: number,
+) {
+	const users: Array<{ id: string }> = [];
+	for (let index = 0; index < count; index++) {
+		users.push(
+			await auth.api.createSCIMUser({
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: `user-${index}@example.com`,
+				},
+				headers: WORKFORCE_HEADERS,
+			}),
+		);
+	}
+	return users;
+}
+
+describe("SCIM projection batch reconciliation", () => {
+	it("uses reconcileUserBatch once per Group work chunk and skips reconcileUser", async () => {
+		const data = createEmptyProjectionData();
+		const batchCalls: SCIMProjectedUserState[][] = [];
+		const perUserCalls: SCIMProjectedUserState[] = [];
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				roles: {
+					map: ({ source }: RoleMapInput) =>
+						source.externalId === "finance-admins" ? ["billing-manager"] : [],
+					exists: ({ role }: RoleExistsInput) => role === "billing-manager",
+				},
+				reconcileUser: (state) => {
+					perUserCalls.push(state);
+				},
+				reconcileUserBatch: (states) => {
+					batchCalls.push([...states]);
+				},
+			},
+		});
+		const users = await createWorkforceUsers(auth, 3);
+		batchCalls.length = 0;
+		perUserCalls.length = 0;
+
+		await auth.api.createSCIMGroup({
+			body: {
+				schemas: [GROUP_SCHEMA],
+				externalId: "finance-admins",
+				displayName: "Finance administrators",
+				members: users.map((user) => ({ value: user.id })),
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+
+		expect(perUserCalls).toEqual([]);
+		expect(batchCalls).toHaveLength(1);
+		expect(batchCalls[0]?.map((state) => state.sources[0]?.id)).toEqual(
+			users.map((user) => user.id),
+		);
+		expect(batchCalls[0]?.every((state) => state.grants.length === 1)).toBe(
+			true,
+		);
+	});
+
+	it("falls back to reconcileUser when reconcileUserBatch is omitted", async () => {
+		const data = createEmptyProjectionData();
+		const perUserCalls: string[] = [];
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				reconcileUser: ({ userId }) => {
+					perUserCalls.push(userId);
+				},
+			},
+		});
+		const users = await createWorkforceUsers(auth, 3);
+		perUserCalls.length = 0;
+
+		await auth.api.createSCIMGroup({
+			body: {
+				schemas: [GROUP_SCHEMA],
+				displayName: "Everyone",
+				members: users.map((user) => ({ value: user.id })),
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+
+		expect(perUserCalls).toHaveLength(3);
+	});
+
+	it("uses reconcileUserBatch for a single User create", async () => {
+		const data = createEmptyProjectionData();
+		const batchCalls: SCIMProjectedUserState[][] = [];
+		const perUserCalls: SCIMProjectedUserState[] = [];
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				reconcileUser: (state) => {
+					perUserCalls.push(state);
+				},
+				reconcileUserBatch: (states) => {
+					batchCalls.push([...states]);
+				},
+			},
+		});
+
+		const createdUser = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "ada@example.com",
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+		const userLink = data.scimUser.find((row) => row.id === createdUser.id);
+		if (!userLink) throw new Error("Expected a SCIM User link");
+
+		expect(perUserCalls).toEqual([]);
+		expect(batchCalls).toHaveLength(1);
+		expect(batchCalls[0]).toEqual([
+			{
+				provisioningDomainId: "workspace-acme",
+				userId: userLink.userId,
+				active: true,
+				sources: [
+					{
+						id: createdUser.id,
+						connectionId: "workforce",
+						provisioningDomainId: "workspace-acme",
+						active: true,
+					},
+				],
+				grants: [],
+			},
+		]);
+	});
+
+	it("passes complete sorted state to a batch-only User PATCH", async () => {
+		const data = createEmptyProjectionData();
+		const batchCalls: SCIMProjectedUserState[][] = [];
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				roles: {
+					map: () => ["zeta-role", "alpha-role"],
+					exists: () => true,
+				},
+				reconcileUserBatch: (states) => {
+					batchCalls.push([...states]);
+				},
+			},
+		});
+		const createdUser = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "ada@example.com",
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+		await auth.api.createSCIMGroup({
+			body: {
+				schemas: [GROUP_SCHEMA],
+				externalId: "finance-admins",
+				displayName: "Finance administrators",
+				members: [{ value: createdUser.id }],
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+		const groupedState = batchCalls.at(-1)?.[0];
+		batchCalls.length = 0;
+
+		await auth.api.patchSCIMUser({
+			params: { userId: createdUser.id },
+			body: {
+				schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+				Operations: [
+					{ op: "replace", path: "displayName", value: "Ada Lovelace" },
+				],
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+
+		expect(batchCalls).toHaveLength(1);
+		expect(batchCalls[0]).toHaveLength(1);
+		const state = batchCalls[0]?.[0];
+		expect(state?.sources.map((source) => source.id)).toEqual([createdUser.id]);
+		expect(state?.grants).toHaveLength(2);
+		expect(new Set(state?.grants.map((grant) => grant.role))).toEqual(
+			new Set(["alpha-role", "zeta-role"]),
+		);
+		expect(state?.grants.map((grant) => grant.role)).toEqual(
+			groupedState?.grants.map((grant) => grant.role),
+		);
+		expect(state?.active).toBe(true);
+	});
+
+	it("rolls back User creation when reconcileUserBatch throws", async () => {
+		const data = createEmptyProjectionData();
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				reconcileUserBatch: () => {
+					throw new Error("Application projection failed");
+				},
+			},
+		});
+
+		await expect(
+			auth.api.createSCIMUser({
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "rollback@example.com",
+				},
+				headers: WORKFORCE_HEADERS,
+			}),
+		).rejects.toThrow("SCIM projection reconciliation failed");
+
+		expect(data.user).toEqual([]);
+		expect(data.account).toEqual([]);
+		expect(data.scimSubject).toEqual([]);
+		expect(data.scimUser).toEqual([]);
+		expect(data.scimProjectionGrant).toEqual([]);
+	});
+
+	it("still sends empty grants through reconcileUserBatch so access can be removed", async () => {
+		const data = createEmptyProjectionData();
+		const batchCalls: SCIMProjectedUserState[][] = [];
+		let mappedRoles = ["billing-manager"];
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				roles: {
+					map: () => mappedRoles,
+					exists: () => true,
+				},
+				reconcileUserBatch: (states) => {
+					batchCalls.push([...states]);
+				},
+			},
+		});
+		const createdUser = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "ada@example.com",
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+		await auth.api.createSCIMGroup({
+			body: {
+				schemas: [GROUP_SCHEMA],
+				externalId: "finance-admins",
+				displayName: "Finance administrators",
+				members: [{ value: createdUser.id }],
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+		mappedRoles = [];
+		batchCalls.length = 0;
+
+		const result = await auth.api.reconcileSCIMProjection({
+			body: { provisioningDomainId: "workspace-acme" },
+		});
+
+		expect(result).toEqual({
+			provisioningDomainId: "workspace-acme",
+			reconciledUsers: 1,
+			batches: 1,
+		});
+		expect(batchCalls).toHaveLength(1);
+		expect(batchCalls[0]?.[0]?.grants).toEqual([]);
+	});
+
+	it("requires a projection reconcile hook before domain replay", async () => {
+		const data = createEmptyProjectionData();
+		const missingProjection = createWorkforceAuth({ data });
+		const rolesOnly = createWorkforceAuth({
+			data,
+			projection: {
+				roles: {
+					map: () => [],
+					exists: () => true,
+				},
+			} as unknown as SCIMProjection,
+		});
+
+		await expect(
+			missingProjection.api.reconcileSCIMProjection({
+				body: { provisioningDomainId: "workspace-acme" },
+			}),
+		).rejects.toThrow(
+			"SCIM projection reconciliation requires projection.reconcileUser or projection.reconcileUserBatch to be configured.",
+		);
+		await expect(
+			rolesOnly.api.reconcileSCIMProjection({
+				body: { provisioningDomainId: "workspace-acme" },
+			}),
+		).rejects.toThrow(
+			"SCIM projection reconciliation requires projection.reconcileUser or projection.reconcileUserBatch to be configured.",
+		);
+	});
+});
+
+describe("SCIM identity batch reconciliation", () => {
+	it("uses identity.reconcileUserBatch for a single User create", async () => {
+		const data = createEmptyProjectionData();
+		const batchCalls: SCIMIdentityState[][] = [];
+		const perUserCalls: SCIMIdentityState[] = [];
+		const auth = createWorkforceAuth({
+			data,
+			identity: {
+				reconcileUser: (state) => {
+					perUserCalls.push(state);
+				},
+				reconcileUserBatch: (states) => {
+					batchCalls.push([...states]);
+				},
+			},
+		});
+
+		const createdUser = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "ada@example.com",
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+		const userLink = data.scimUser.find((row) => row.id === createdUser.id);
+		if (!userLink) throw new Error("Expected a SCIM User link");
+
+		expect(perUserCalls).toEqual([]);
+		expect(batchCalls).toHaveLength(1);
+		expect(batchCalls[0]).toEqual([
+			{
+				userId: userLink.userId,
+				active: true,
+				profileSourceId: createdUser.id,
+				sources: [
+					{
+						id: createdUser.id,
+						connectionId: "workforce",
+						provisioningDomainId: "workspace-acme",
+						active: true,
+					},
+				],
+			},
+		]);
+	});
+
+	it("uses identity.reconcileUserBatch once per decommission work chunk", async () => {
+		const data = createEmptyProjectionData();
+		const batchCalls: SCIMIdentityState[][] = [];
+		const perUserCalls: SCIMIdentityState[] = [];
+		const auth = createWorkforceAuth({
+			data,
+			identity: {
+				reconcileUser: (state) => {
+					perUserCalls.push(state);
+				},
+				reconcileUserBatch: (states) => {
+					batchCalls.push([...states]);
+				},
+			},
+			projection: {
+				reconcileUser: () => {},
+			},
+		});
+		await createWorkforceUsers(auth, 3);
+		batchCalls.length = 0;
+		perUserCalls.length = 0;
+
+		await auth.api.decommissionSCIMConnection({
+			body: { connectionId: "workforce" },
+		});
+
+		expect(perUserCalls).toEqual([]);
+		expect(batchCalls).toHaveLength(1);
+		expect(batchCalls[0]).toHaveLength(3);
+	});
+
+	it("rolls back User creation when identity.reconcileUserBatch throws", async () => {
+		const data = createEmptyProjectionData();
+		const auth = createWorkforceAuth({
+			data,
+			identity: {
+				reconcileUserBatch: () => {
+					throw new Error("Application identity failed");
+				},
+			},
+		});
+
+		await expect(
+			auth.api.createSCIMUser({
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "rollback@example.com",
+				},
+				headers: WORKFORCE_HEADERS,
+			}),
+		).rejects.toThrow("SCIM identity reconciliation failed");
+
+		expect(data.user).toEqual([]);
+		expect(data.account).toEqual([]);
+		expect(data.scimSubject).toEqual([]);
+		expect(data.scimUser).toEqual([]);
+	});
+
+	it("deletes sessions after identity.reconcileUserBatch for inactive users", async () => {
+		const data = createEmptyProjectionData();
+		const auth = createWorkforceAuth({
+			data,
+			identity: {
+				reconcileUserBatch: () => {},
+			},
+		});
+		const createdUser = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "ada@example.com",
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+		const userLink = data.scimUser.find((row) => row.id === createdUser.id);
+		if (!userLink) throw new Error("Expected a SCIM User link");
+		const sessionTime = new Date();
+		data.session.push({
+			id: "session",
+			userId: userLink.userId,
+			token: "session-token",
+			expiresAt: new Date(sessionTime.getTime() + 60_000),
+			ipAddress: null,
+			userAgent: null,
+			createdAt: sessionTime,
+			updatedAt: sessionTime,
+		});
+
+		await auth.api.patchSCIMUser({
+			params: { userId: createdUser.id },
+			body: {
+				schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+				Operations: [{ op: "replace", path: "active", value: false }],
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+
+		expect(data.session).toEqual([]);
 	});
 });

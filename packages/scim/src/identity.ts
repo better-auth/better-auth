@@ -9,6 +9,7 @@ import type {
 	User,
 } from "better-auth";
 import type {
+	SCIMIdentity,
 	SCIMIdentityResolution,
 	SCIMIdentityResolutionInput,
 	SCIMIdentitySource,
@@ -466,72 +467,130 @@ export function createSCIMIdentityCoordinator(options: SCIMOptions) {
 			auth: AuthContext;
 			subject: SCIMSubject;
 		}): Promise<SCIMIdentityState> {
-			const scimUsers = await input.database.findMany<SCIMUser>({
-				model: "scimUser",
-				where: [{ field: "userId", value: input.subject.userId }],
-				limit: SCIM_UNBOUNDED_ROW_LIMIT,
+			const state = await reconcileIdentityUserState({
+				database: input.database,
+				subject: input.subject,
 			});
-			const connectionIds = [
-				...new Set(scimUsers.map((scimUser) => scimUser.connectionId)),
-			];
-			const decommissionedConnectionIds =
-				await findDecommissionedSCIMConnectionIds(
-					input.database,
-					connectionIds,
-				);
-			const participatingSCIMUsers = scimUsers.filter(
-				(scimUser) => !decommissionedConnectionIds.has(scimUser.connectionId),
-			);
-			let subject = input.subject;
-			if (
-				subject.profileSourceId &&
-				!participatingSCIMUsers.some(
-					(source) => source.id === subject.profileSourceId,
-				)
-			) {
-				subject = await clearProfileSource(
-					input.database,
-					subject,
-					subject.profileSourceId,
-					new Date(),
-				);
-			}
-			const sources: SCIMIdentitySource[] = participatingSCIMUsers
-				.map((scimUser) => ({
-					id: scimUser.id,
-					connectionId: scimUser.connectionId,
-					provisioningDomainId: scimUser.provisioningDomainId,
-					active: scimUser.active,
-				}))
-				.sort((left, right) => left.id.localeCompare(right.id));
-			const userId = input.subject.userId;
-			const active = sources.some((source) => source.active);
-			const state: SCIMIdentityState = {
-				userId,
-				active,
-				...(subject.profileSourceId
-					? { profileSourceId: subject.profileSourceId }
-					: {}),
-				sources: sources.map((source) => ({ ...source })),
-			};
-			await runSCIMApplicationCallback(
-				() =>
-					options.identity?.reconcileUser?.(state, {
+			const inactiveUserIds = inactiveIdentityUserIds([state]);
+			await applyIdentityReconcile(options.identity, [state], input.database);
+			await deleteInactiveIdentitySessions(input.auth, inactiveUserIds);
+			return state;
+		},
+
+		async reconcileUsers(input: {
+			database: DBTransactionAdapter;
+			auth: AuthContext;
+			subjects: readonly SCIMSubject[];
+		}): Promise<SCIMIdentityState[]> {
+			const states: SCIMIdentityState[] = [];
+			for (const subject of input.subjects) {
+				states.push(
+					await reconcileIdentityUserState({
 						database: input.database,
+						subject,
 					}),
-				"SCIM identity reconciliation failed",
-			);
-			if (!active) {
-				await input.auth.internalAdapter.deleteUserSessions(userId);
+				);
 			}
-			return {
-				userId,
-				active,
-				...(subject.profileSourceId
-					? { profileSourceId: subject.profileSourceId }
-					: {}),
-				sources,
-			};
+			const inactiveUserIds = inactiveIdentityUserIds(states);
+			await applyIdentityReconcile(options.identity, states, input.database);
+			await deleteInactiveIdentitySessions(input.auth, inactiveUserIds);
+			return states;
 		},
 	};
+}
+
+async function reconcileIdentityUserState(input: {
+	database: DBTransactionAdapter;
+	subject: SCIMSubject;
+}): Promise<SCIMIdentityState> {
+	const scimUsers = await input.database.findMany<SCIMUser>({
+		model: "scimUser",
+		where: [{ field: "userId", value: input.subject.userId }],
+		limit: SCIM_UNBOUNDED_ROW_LIMIT,
+	});
+	const connectionIds = [
+		...new Set(scimUsers.map((scimUser) => scimUser.connectionId)),
+	];
+	const decommissionedConnectionIds = await findDecommissionedSCIMConnectionIds(
+		input.database,
+		connectionIds,
+	);
+	const participatingSCIMUsers = scimUsers.filter(
+		(scimUser) => !decommissionedConnectionIds.has(scimUser.connectionId),
+	);
+	let subject = input.subject;
+	if (
+		subject.profileSourceId &&
+		!participatingSCIMUsers.some(
+			(source) => source.id === subject.profileSourceId,
+		)
+	) {
+		subject = await clearProfileSource(
+			input.database,
+			subject,
+			subject.profileSourceId,
+			new Date(),
+		);
+	}
+	const sources: SCIMIdentitySource[] = participatingSCIMUsers
+		.map((scimUser) => ({
+			id: scimUser.id,
+			connectionId: scimUser.connectionId,
+			provisioningDomainId: scimUser.provisioningDomainId,
+			active: scimUser.active,
+		}))
+		.sort((left, right) => left.id.localeCompare(right.id));
+	const userId = input.subject.userId;
+	const active = sources.some((source) => source.active);
+	return {
+		userId,
+		active,
+		...(subject.profileSourceId
+			? { profileSourceId: subject.profileSourceId }
+			: {}),
+		sources: sources.map((source) => ({ ...source })),
+	};
+}
+
+async function applyIdentityReconcile(
+	identity: SCIMIdentity | undefined,
+	states: readonly SCIMIdentityState[],
+	database: DBTransactionAdapter,
+): Promise<void> {
+	if (states.length === 0) return;
+	const reconcileUserBatch = identity?.reconcileUserBatch;
+	if (reconcileUserBatch) {
+		await runSCIMApplicationCallback(
+			() => reconcileUserBatch(states, { database }),
+			"SCIM identity reconciliation failed",
+		);
+		return;
+	}
+	const reconcileUser = identity?.reconcileUser;
+	if (!reconcileUser) return;
+	for (const state of states) {
+		await runSCIMApplicationCallback(
+			() => reconcileUser(state, { database }),
+			"SCIM identity reconciliation failed",
+		);
+	}
+}
+
+function inactiveIdentityUserIds(
+	states: readonly SCIMIdentityState[],
+): readonly string[] {
+	const userIds: string[] = [];
+	for (const state of states) {
+		if (!state.active) userIds.push(state.userId);
+	}
+	return userIds;
+}
+
+async function deleteInactiveIdentitySessions(
+	auth: AuthContext,
+	userIds: readonly string[],
+): Promise<void> {
+	for (const userId of userIds) {
+		await auth.internalAdapter.deleteUserSessions(userId);
+	}
 }
