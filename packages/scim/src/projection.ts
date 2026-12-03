@@ -21,7 +21,7 @@ import type {
 	SCIMSubject,
 	SCIMUser,
 } from "./persistence";
-import { chunkSCIMIds, SCIM_UNBOUNDED_ROW_LIMIT } from "./persistence";
+import { chunkSCIMIds } from "./persistence";
 import { createScopedKey } from "./resource-key";
 import { runSCIMApplicationCallback } from "./scim-error";
 import { assertNativeSCIMTransactions } from "./transaction";
@@ -79,10 +79,9 @@ async function findSCIMGroupMemberships(
 	const memberships: SCIMGroupMember[] = [];
 	for (const chunk of chunkSCIMIds(scimUserIds)) {
 		memberships.push(
-			...(await database.findMany<SCIMGroupMember>({
+			...(await database.findAll<SCIMGroupMember>({
 				model: "scimGroupMember",
 				where: [{ field: "scimUserId", value: chunk, operator: "in" }],
-				limit: SCIM_UNBOUNDED_ROW_LIMIT,
 			})),
 		);
 	}
@@ -348,7 +347,7 @@ async function reconcileProjectionUserState(
 	});
 	const existingGrants =
 		input.existingGrants ??
-		(await database.findMany<SCIMProjectionGrant>({
+		(await database.findAll<SCIMProjectionGrant>({
 			model: "scimProjectionGrant",
 			where: [
 				{
@@ -357,7 +356,6 @@ async function reconcileProjectionUserState(
 				},
 				{ field: "userId", value: input.userId },
 			],
-			limit: SCIM_UNBOUNDED_ROW_LIMIT,
 		}));
 	const desiredGrantByKey = new Map(
 		desiredGrants.map((grant) => [grant.grantKey, grant]),
@@ -467,7 +465,7 @@ async function reconcileSCIMUserBatch(
 	}
 	if (userIds.length === 0) return;
 
-	const provisioningDomainSCIMUsers = await input.database.findMany<SCIMUser>({
+	const provisioningDomainSCIMUsers = await input.database.findAll<SCIMUser>({
 		model: "scimUser",
 		where: [
 			{ field: "userId", value: userIds, operator: "in" },
@@ -476,7 +474,6 @@ async function reconcileSCIMUserBatch(
 				value: input.provisioningDomainId,
 			},
 		],
-		limit: SCIM_UNBOUNDED_ROW_LIMIT,
 	});
 	const connectionIds = [
 		...new Set(
@@ -501,7 +498,7 @@ async function reconcileSCIMUserBatch(
 		...new Set(memberships.map((membership) => membership.groupId)),
 	];
 	const groups = await findSCIMGroups(input.database, groupIds);
-	const existingGrants = await input.database.findMany<SCIMProjectionGrant>({
+	const existingGrants = await input.database.findAll<SCIMProjectionGrant>({
 		model: "scimProjectionGrant",
 		where: [
 			{
@@ -510,7 +507,6 @@ async function reconcileSCIMUserBatch(
 			},
 			{ field: "userId", value: userIds, operator: "in" },
 		],
-		limit: SCIM_UNBOUNDED_ROW_LIMIT,
 	});
 
 	const scimUsersByUserId = new Map<string, SCIMUser[]>();
@@ -592,13 +588,12 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 
 			const provisioningDomainId = subject.provisioningDomainId;
 			if (!provisioningDomainId) return;
-			const scimUsers = await input.database.findMany<SCIMUser>({
+			const scimUsers = await input.database.findAll<SCIMUser>({
 				model: "scimUser",
 				where: [
 					{ field: "userId", value: subject.userId },
 					{ field: "provisioningDomainId", value: provisioningDomainId },
 				],
-				limit: SCIM_UNBOUNDED_ROW_LIMIT,
 			});
 			const connectionIds = [
 				...new Set(scimUsers.map((scimUser) => scimUser.connectionId)),

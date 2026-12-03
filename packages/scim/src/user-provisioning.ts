@@ -39,7 +39,6 @@ import type {
 	SCIMSubject,
 	SCIMUser,
 } from "./persistence";
-import { SCIM_UNBOUNDED_ROW_LIMIT } from "./persistence";
 import type { SCIMProjectionCoordinator } from "./projection";
 import { projectSCIMResourceAttributes } from "./resource-attribute-projection";
 import {
@@ -1304,7 +1303,7 @@ export function deleteSCIMUser(
 					trx,
 					sourceBeforeLocks.userId,
 				);
-				const memberships = await trx.findMany<SCIMGroupMember>({
+				const memberships = await trx.findAll<SCIMGroupMember>({
 					model: "scimGroupMember",
 					where: [
 						{
@@ -1313,7 +1312,6 @@ export function deleteSCIMUser(
 						},
 						{ field: "scimUserId", value: sourceBeforeLocks.id },
 					],
-					limit: SCIM_UNBOUNDED_ROW_LIMIT,
 				});
 				const lockedGroups = await acquireSCIMGroupMutationLocks(
 					trx,
@@ -1341,7 +1339,7 @@ export function deleteSCIMUser(
 						detail: "The SCIM User identity changed concurrently",
 					});
 				}
-				const lockedMemberships = await trx.findMany<SCIMGroupMember>({
+				const lockedMemberships = await trx.findAll<SCIMGroupMember>({
 					model: "scimGroupMember",
 					where: [
 						{
@@ -1350,7 +1348,6 @@ export function deleteSCIMUser(
 						},
 						{ field: "scimUserId", value: currentSource.id },
 					],
-					limit: SCIM_UNBOUNDED_ROW_LIMIT,
 				});
 				if (!areMembershipGroupsLocked(lockedMemberships, lockedGroups)) {
 					throwConcurrentSCIMGroupMutation();
