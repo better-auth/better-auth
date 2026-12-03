@@ -180,7 +180,7 @@ describe("oauth-provider - a stored consent keeps earlier approvals", async () =
 	}
 
 	function findConsentRows(referenceId?: string) {
-		return adapter.findMany<OAuthConsent<Scope[]>>({
+		return adapter.findAll<OAuthConsent<Scope[]>>({
 			model: "oauthConsent",
 			where: [
 				{ field: "clientId", value: oauthClient.client_id },
@@ -223,11 +223,11 @@ describe("oauth-provider - a stored consent keeps earlier approvals", async () =
 	 * A consent with a reference takes one read.
 	 */
 	function holdConsentReads(count: number) {
-		const findMany = adapter.findMany.bind(adapter);
+		const findAll = adapter.findAll.bind(adapter);
 		const held: (() => void)[] = [];
-		const spy = vi.spyOn(adapter, "findMany");
+		const spy = vi.spyOn(adapter, "findAll");
 		spy.mockImplementation(async (args) => {
-			const rows = await findMany(args);
+			const rows = await findAll(args);
 			if (args.model === "oauthConsent" && held.length < count) {
 				await new Promise<void>((resolve) => {
 					held.push(resolve);
@@ -427,7 +427,7 @@ describe("oauth-provider - a stored consent keeps earlier approvals", async () =
 
 		// The other approval reads the duplicate before the declining one
 		// removes it, and reads the oldest row after the decline is written.
-		const findMany = adapter.findMany.bind(adapter);
+		const findAll = adapter.findAll.bind(adapter);
 		let duplicateRead!: () => void;
 		const readDuplicate = new Promise<void>((resolve) => {
 			duplicateRead = resolve;
@@ -437,13 +437,13 @@ describe("oauth-provider - a stored consent keeps earlier approvals", async () =
 			releaseOldest = resolve;
 		});
 		const reads = { duplicate: 0, oldest: 0 };
-		vi.spyOn(adapter, "findMany").mockImplementation(async (args) => {
+		vi.spyOn(adapter, "findAll").mockImplementation(async (args) => {
 			const reference =
 				args.model === "oauthConsent"
 					? args.where?.find(({ field }) => field === "referenceId")?.value
 					: undefined;
 			if (reference === "" && reads.oldest++ === 0) await oldestHeld;
-			const rows = await findMany(args);
+			const rows = await findAll(args);
 			if (reference === null && reads.duplicate++ === 0) duplicateRead();
 			return rows;
 		});
@@ -569,9 +569,9 @@ describe("oauth-provider - a stored consent keeps earlier approvals", async () =
 		},
 	);
 
-	it("reads and narrows every row of a consent past one page of rows", async () => {
+	it("reads and narrows every row of a consent past the default findMany limit", async () => {
 		state.referenceId = "org_a";
-		// More rows than one `findMany` page, with the newest holding `profile`.
+		// More rows than `defaultFindManyLimit`, with the newest holding `profile`.
 		for (let row = 0; row <= 100; row++) {
 			await storeConsentRow(
 				row === 100 ? ["profile"] : ["openid"],
@@ -587,50 +587,6 @@ describe("oauth-provider - a stored consent keeps earlier approvals", async () =
 			{ id: first!.id, update: { scopes: ["openid"] } },
 			{ headers },
 		);
-		expect(updated.error).toBeNull();
-		expect((await findStoredConsent("org_a")).scopes).toEqual(["openid"]);
-		const again = await startAuthorization({ scope: "openid profile" });
-		expect(again.consentQuery).toBeDefined();
-	});
-
-	it("narrows a row that a paged read missed", async () => {
-		state.referenceId = "org_a";
-		// Rows page by ID, so the newest row, holding `profile`, is the only one
-		// on the second page.
-		const ids = Array.from(
-			{ length: 101 },
-			(_, row) => `consent-${String(row).padStart(3, "0")}`,
-		);
-		for (const [row, id] of ids.entries()) {
-			await storeConsentRow(
-				row === 100 ? ["profile"] : ["openid"],
-				new Date(1_000_000 + row * 1000),
-				"org_a",
-				id,
-			);
-		}
-
-		// Another request removes a row of the first page before the narrowing
-		// reads the second, so the newest row moves to the first page and the
-		// read misses it.
-		const findMany = adapter.findMany.bind(adapter);
-		let removed = false;
-		vi.spyOn(adapter, "findMany").mockImplementation(async (args) => {
-			if (args.model === "oauthConsent" && args.offset === 100 && !removed) {
-				removed = true;
-				await adapter.delete({
-					model: "oauthConsent",
-					where: [{ field: "id", value: ids[50]! }],
-				});
-			}
-			return findMany(args);
-		});
-		const updated = await client.oauth2.updateConsent(
-			{ id: ids[0]!, update: { scopes: ["openid"] } },
-			{ headers },
-		);
-
-		expect(removed).toBe(true);
 		expect(updated.error).toBeNull();
 		expect((await findStoredConsent("org_a")).scopes).toEqual(["openid"]);
 		const again = await startAuthorization({ scope: "openid profile" });

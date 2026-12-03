@@ -412,7 +412,7 @@ describe("oauth introspect", async () => {
 			resource: validResource,
 		});
 		const ctx = await auth.$context;
-		const findMany = vi.spyOn(ctx.adapter, "findMany");
+		const findAll = vi.spyOn(ctx.adapter, "findAll");
 		// Shift only Date past the JWKS cache TTL so any entry cached by earlier
 		// introspections is stale and exactly one fresh read is expected.
 		vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 6 * 60 * 1000 });
@@ -434,13 +434,13 @@ describe("oauth introspect", async () => {
 				);
 				expect(introspection.data).toMatchObject({ active: true });
 			}
-			const jwksReads = findMany.mock.calls.filter(
+			const jwksReads = findAll.mock.calls.filter(
 				([args]) => args.model === "jwks",
 			);
 			expect(jwksReads).toHaveLength(1);
 		} finally {
 			vi.useRealTimers();
-			findMany.mockRestore();
+			findAll.mockRestore();
 		}
 	});
 
