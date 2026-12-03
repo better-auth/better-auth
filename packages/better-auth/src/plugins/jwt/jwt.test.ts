@@ -1246,6 +1246,34 @@ describe.runIf(!mlDsaSupported)("jwt - runtimes without ML-DSA", () => {
 	});
 });
 
+describe("jwt - keyring past the default findMany limit", async () => {
+	it("publishes every stored key when defaultFindManyLimit is below the key count", async () => {
+		const { auth } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [jwt()],
+		});
+		await auth.api.getJwks();
+		const ctx = await auth.$context;
+		const [existing] = await ctx.adapter.findAll<Jwk>({ model: "jwks" });
+		expect(existing).toBeDefined();
+		for (let i = 0; i < 3; i++) {
+			await ctx.adapter.create({
+				model: "jwks",
+				data: {
+					publicKey: existing!.publicKey,
+					privateKey: existing!.privateKey,
+					createdAt: new Date(),
+					alg: existing!.alg,
+					crv: existing!.crv,
+				},
+			});
+		}
+
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys.length).toBeGreaterThanOrEqual(4);
+	});
+});
+
 describe("jwt - unresolved issuer and audience", async () => {
 	const warn = vi.fn();
 	const { auth } = await getTestInstance({
