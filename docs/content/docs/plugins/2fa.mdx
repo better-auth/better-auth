@@ -583,7 +583,8 @@ export const twoFactorTotpOptionsType = {
     default: 30,
   },
   algorithm: {
-    description: "The HMAC hash algorithm for TOTP generation (RFC 6238).",
+    description:
+      'The HMAC hash algorithm for TOTP generation (RFC 6238). Changing this applies to all stored TOTP secrets and invalidates existing enrolled authenticator codes (requiring users to re-enroll or use backup codes). Note that some authenticator apps only support "SHA-1".',
     type: '"SHA-1" | "SHA-256" | "SHA-512"',
     default: '"SHA-1"',
   },
