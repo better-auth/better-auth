@@ -26,7 +26,6 @@ import type {
 	SCIMSubject,
 	SCIMUser,
 } from "./persistence";
-import { SCIM_UNBOUNDED_ROW_LIMIT } from "./persistence";
 import { createSCIMUserExternalIdKey } from "./resource-key";
 import { createSCIMError, runSCIMApplicationCallback } from "./scim-error";
 
@@ -466,10 +465,9 @@ export function createSCIMIdentityCoordinator(options: SCIMOptions) {
 			auth: AuthContext;
 			subject: SCIMSubject;
 		}): Promise<SCIMIdentityState> {
-			const scimUsers = await input.database.findMany<SCIMUser>({
+			const scimUsers = await input.database.findAll<SCIMUser>({
 				model: "scimUser",
 				where: [{ field: "userId", value: input.subject.userId }],
-				limit: SCIM_UNBOUNDED_ROW_LIMIT,
 			});
 			const connectionIds = [
 				...new Set(scimUsers.map((scimUser) => scimUser.connectionId)),

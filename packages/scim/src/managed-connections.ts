@@ -12,7 +12,6 @@ import type {
 } from "./configuration";
 import { decommissionSCIMConnection } from "./connection-decommission";
 import type { SCIMIdentityCoordinator } from "./identity";
-import { SCIM_UNBOUNDED_ROW_LIMIT } from "./persistence";
 import type { SCIMProjectionCoordinator } from "./projection";
 import { assertNativeSCIMTransactions } from "./transaction";
 
@@ -221,10 +220,16 @@ interface ResolvedManagedConnectionOptions {
 	lastUsedWriteIntervalSeconds: number;
 }
 
-type ManagedReadDatabase = Pick<DBAdapter, "findMany" | "findOne">;
+type ManagedReadDatabase = Pick<DBAdapter, "findAll" | "findMany" | "findOne">;
 type ManagedTransactionDatabase = Pick<
 	DBTransactionAdapter,
-	"create" | "findMany" | "findOne" | "incrementOne" | "update" | "updateMany"
+	| "create"
+	| "findAll"
+	| "findMany"
+	| "findOne"
+	| "incrementOne"
+	| "update"
+	| "updateMany"
 >;
 
 function createManagedNotFoundError(): APIError {
@@ -381,11 +386,10 @@ async function getManagedConnectionState(
 	connection: SCIMManagedConnection;
 	credentials: SCIMManagedCredential[];
 }> {
-	const credentials = await database.findMany<ManagedCredentialRow>({
+	const credentials = await database.findAll<ManagedCredentialRow>({
 		model: "scimManagedCredential",
 		where: [{ field: "connectionRecordId", value: connection.id }],
 		sortBy: { field: "createdAt", direction: "desc" },
-		limit: SCIM_UNBOUNDED_ROW_LIMIT,
 	});
 	return {
 		connection: toManagedConnection(connection),
@@ -958,7 +962,7 @@ export function createSCIMManagedConnectionEndpoints(
 			async (ctx) => {
 				requireManagedOptions();
 				const database = await getCurrentAdapter(ctx.context.adapter);
-				const connections = await database.findMany<ManagedConnectionRow>({
+				const connections = await database.findAll<ManagedConnectionRow>({
 					model: "scimManagedConnection",
 					where: [
 						{
@@ -967,7 +971,6 @@ export function createSCIMManagedConnectionEndpoints(
 						},
 					],
 					sortBy: { field: "createdAt", direction: "desc" },
-					limit: SCIM_UNBOUNDED_ROW_LIMIT,
 				});
 				return ctx.json({
 					connections: connections.map((connection) =>
