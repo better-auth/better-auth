@@ -29,7 +29,7 @@ export const getJwksAdapter = (
 				return await options.adapter.getJwks(ctx);
 			}
 			const adapter = await getCurrentAdapter(baseAdapter);
-			return await adapter.findMany<Jwk>({
+			return await adapter.findAll<Jwk>({
 				model: "jwks",
 			});
 		},
@@ -46,7 +46,7 @@ export const getJwksAdapter = (
 					.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
 			}
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const keys = await adapter.findMany<Jwk>({
+			const keys = await adapter.findAll<Jwk>({
 				model: "jwks",
 			});
 			return keys
@@ -95,7 +95,7 @@ export const getJwksAdapter = (
 		) => {
 			const candidates = options?.adapter?.getJwks
 				? await options.adapter.getJwks(ctx)
-				: await (await getCurrentAdapter(baseAdapter)).findMany<Jwk>({
+				: await (await getCurrentAdapter(baseAdapter)).findAll<Jwk>({
 						model: "jwks",
 					});
 			if (!candidates) return undefined;
