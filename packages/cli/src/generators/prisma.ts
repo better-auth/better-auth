@@ -175,7 +175,9 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	adapter,
 	options,
 	file,
+	cwd,
 }) => {
+	const projectDir = cwd ?? process.cwd();
 	const provider: "sqlite" | "postgresql" | "mysql" | "mongodb" =
 		adapter.options?.provider || "postgresql";
 	const tables = getAuthTables(options);
@@ -226,11 +228,11 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	if (schemaPrismaExist) {
 		schemaPrisma = await fs.readFile(resolvedFilePath, "utf-8");
 	} else {
-		schemaPrisma = getNewPrisma(provider, process.cwd(), resolvedFilePath);
+		schemaPrisma = getNewPrisma(provider, projectDir, resolvedFilePath);
 	}
 
 	// Update generator and datasource blocks for Prisma v7+ in existing schemas
-	const prismaVersion = getPrismaVersion(process.cwd());
+	const prismaVersion = getPrismaVersion(projectDir);
 	if (prismaVersion && prismaVersion >= 7 && schemaPrismaExist) {
 		schemaPrisma = produceSchema(schemaPrisma, (builder) => {
 			const generator: any = builder.findByType("generator", {
@@ -870,10 +872,11 @@ const getNewPrisma = (
 		const schemaDir = path.dirname(
 			path.resolve(projectDir, schemaFilePath ?? "prisma/schema.prisma"),
 		);
-		const output = path
-			.relative(schemaDir, path.resolve(projectDir, "src/generated/prisma"))
-			.split(path.sep)
-			.join("/");
+		const output =
+			path
+				.relative(schemaDir, path.resolve(projectDir, "src/generated/prisma"))
+				.split(path.sep)
+				.join("/") || ".";
 		return `generator client {
     provider = "${clientProvider}"
     output   = "${output}"

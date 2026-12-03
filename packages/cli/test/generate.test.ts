@@ -2512,9 +2512,14 @@ describe("Prisma v7 compatibility", () => {
 		}
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13070
+	 */
 	it("should resolve the prisma v7 generator output relative to the schema file", async () => {
 		const originalCwd = process.cwd();
-		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-output-"));
+		const tmpDir = fs.realpathSync(
+			fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-output-")),
+		);
 
 		try {
 			fs.writeFileSync(
@@ -2549,6 +2554,56 @@ describe("Prisma v7 compatibility", () => {
 			expect(
 				outputOf((await run(path.join(tmpDir, "prisma/schema.prisma"))).code),
 			).toBe("../src/generated/prisma");
+
+			// schema dir equals the output dir: Prisma rejects an empty output
+			expect(
+				outputOf(
+					(await run(path.join(tmpDir, "src/generated/prisma/schema.prisma")))
+						.code,
+				),
+			).toBe(".");
+		} finally {
+			process.chdir(originalCwd);
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13070
+	 */
+	it("should resolve the prisma v7 output from the passed cwd, not process.cwd()", async () => {
+		const originalCwd = process.cwd();
+		const tmpDir = fs.realpathSync(
+			fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-cwd-")),
+		);
+		// Project dir (has prisma 7 in package.json) differs from process.cwd()
+		const projectDir = path.join(tmpDir, "apps/web");
+		const elsewhere = path.join(tmpDir, "elsewhere");
+		fs.mkdirSync(path.join(projectDir, "prisma"), { recursive: true });
+		fs.mkdirSync(elsewhere, { recursive: true });
+		fs.writeFileSync(
+			path.join(projectDir, "package.json"),
+			JSON.stringify({ dependencies: { prisma: "^7.0.0" } }),
+		);
+		// process.cwd() has no prisma, so a lookup there would pick prisma-client-js
+		fs.writeFileSync(path.join(elsewhere, "package.json"), "{}");
+
+		try {
+			process.chdir(elsewhere);
+			const schema = await generatePrismaSchema({
+				file: path.join(projectDir, "prisma/schema.prisma"),
+				cwd: projectDir,
+				adapter: prismaAdapter(
+					{},
+					{ provider: "postgresql" },
+				)({} as BetterAuthOptions),
+				options: {
+					database: prismaAdapter({}, { provider: "postgresql" }),
+					plugins: [],
+				},
+			});
+			expect(schema.code).toContain('provider = "prisma-client"');
+			expect(schema.code).toContain('output   = "../src/generated/prisma"');
 		} finally {
 			process.chdir(originalCwd);
 			fs.rmSync(tmpDir, { recursive: true });
