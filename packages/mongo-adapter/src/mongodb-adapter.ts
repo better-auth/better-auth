@@ -731,7 +731,7 @@ export const mongodbAdapter = (
 								pipeline.push({
 									$addFields: { [joinedModel]: [] },
 								});
-							} else if (shouldLimit && limit > 0) {
+							} else if (shouldLimit) {
 								// Use pipeline syntax to support limit
 								// Construct the field reference string for the foreign field
 								const foreignFieldRef = `$${foreignFieldName}`;
@@ -858,7 +858,7 @@ export const mongodbAdapter = (
 								pipeline.push({
 									$addFields: { [joinedModel]: [] },
 								});
-							} else if (shouldLimit && limit > 0) {
+							} else if (shouldLimit) {
 								// Use pipeline syntax to support limit
 								// Construct the field reference string for the foreign field
 								const foreignFieldRef = `$${foreignFieldName}`;
