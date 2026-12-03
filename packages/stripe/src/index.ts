@@ -185,15 +185,16 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 					}
 
 					try {
-						const memberCount = await ctx.adapter.count({
-							model: "member",
-							where: [
-								{
-									field: "organizationId",
-									value: data.organization.id,
-								},
-							],
-						});
+						const countMembers = () =>
+							ctx.adapter.count({
+								model: "member",
+								where: [
+									{
+										field: "organizationId",
+										value: data.organization.id,
+									},
+								],
+							});
 
 						const plans = await getPlans(options.subscription);
 						const seatPlans = plans.filter((p) => p.seatPriceId);
@@ -221,31 +222,40 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 						)!;
 						const { seatPriceId } = plan;
 
-						const stripeSub = await client.subscriptions.retrieve(
-							dbSub.stripeSubscriptionId,
-						);
-						if (!isActiveOrTrialing(stripeSub)) return;
+						// Members can change while the Stripe calls are in flight, and a
+						// slower sync would then overwrite a newer quantity. Count after
+						// reading Stripe and count again after writing, so the last write
+						// leaves the current member count.
+						for (let attempt = 0; attempt < 3; attempt++) {
+							const stripeSub = await client.subscriptions.retrieve(
+								dbSub.stripeSubscriptionId,
+							);
+							if (!isActiveOrTrialing(stripeSub)) return;
 
-						const seatItem = stripeSub.items.data.find(
-							(item) => item.price.id === seatPriceId,
-						);
+							const seatItem = stripeSub.items.data.find(
+								(item) => item.price.id === seatPriceId,
+							);
+							const memberCount = await countMembers();
 
-						// Skip if no change needed
-						if (seatItem?.quantity === memberCount) return;
+							// Skip if no change needed
+							if (seatItem?.quantity === memberCount) return;
 
-						const items = seatItem
-							? [{ id: seatItem.id, quantity: memberCount }]
-							: [{ price: seatPriceId, quantity: memberCount }];
+							const items = seatItem
+								? [{ id: seatItem.id, quantity: memberCount }]
+								: [{ price: seatPriceId, quantity: memberCount }];
 
-						await client.subscriptions.update(stripeSub.id, {
-							items,
-							proration_behavior: plan.prorationBehavior ?? "create_prorations",
-						});
-						await ctx.adapter.update({
-							model: "subscription",
-							update: { seats: memberCount },
-							where: [{ field: "id", value: dbSub.id }],
-						});
+							await client.subscriptions.update(stripeSub.id, {
+								items,
+								proration_behavior:
+									plan.prorationBehavior ?? "create_prorations",
+							});
+							await ctx.adapter.update({
+								model: "subscription",
+								update: { seats: memberCount },
+								where: [{ field: "id", value: dbSub.id }],
+							});
+							if ((await countMembers()) === memberCount) return;
+						}
 					} catch (e: any) {
 						ctx.logger.error(`Failed to sync seats to Stripe: ${e.message}`);
 					}
