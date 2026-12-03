@@ -101,13 +101,20 @@ const verifyTOTPBodySchema = z.object({
 		.optional(),
 });
 
-export const totp2fa = (options?: TOTPOptions | undefined) => {
-	const opts = {
-		...options,
+export function resolveTOTPOptions(options?: TOTPOptions | undefined): {
+	digits: 6 | 8;
+	period: number;
+	algorithm: OTPAlgorithm;
+} {
+	return {
 		digits: options?.digits || 6,
 		period: options?.period || 30,
 		algorithm: options?.algorithm || "SHA-1",
 	};
+}
+
+export const totp2fa = (options?: TOTPOptions | undefined) => {
+	const otpOptions = resolveTOTPOptions(options);
 	const passwordSchema = z.string().meta({
 		description: "User password",
 	});
@@ -159,11 +166,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					code: "TOTP_NOT_CONFIGURED",
 				});
 			}
-			const code = await createOTP(ctx.body.secret, {
-				period: opts.period,
-				digits: opts.digits,
-				algorithm: opts.algorithm,
-			}).totp();
+			const code = await createOTP(ctx.body.secret, otpOptions).totp();
 			return { code };
 		},
 	);
@@ -239,11 +242,10 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 				}
 				await ctx.context.password.checkPassword(user.id, ctx);
 			}
-			const totpURI = createOTP(secret, {
-				digits: opts.digits,
-				period: opts.period,
-				algorithm: opts.algorithm,
-			}).url(options?.issuer || ctx.context.appName, user.email);
+			const totpURI = createOTP(secret, otpOptions).url(
+				options?.issuer || ctx.context.appName,
+				user.email,
+			);
 			return {
 				totpURI,
 			};
@@ -327,11 +329,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					key: ctx.context.secretConfig,
 					data: twoFactor.secret,
 				});
-				status = await createOTP(decrypted, {
-					period: opts.period,
-					digits: opts.digits,
-					algorithm: opts.algorithm,
-				}).verify(ctx.body.code);
+				status = await createOTP(decrypted, otpOptions).verify(ctx.body.code);
 			} catch (error) {
 				// A server error before the code is checked must not spend the slot.
 				await attempt?.restore();
