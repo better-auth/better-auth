@@ -19,6 +19,7 @@ import {
 	onTestFinished,
 	vi,
 } from "vitest";
+import { prismaAdapter } from "../adapters/prisma-adapter";
 import { betterAuth } from "../auth/full";
 import { init } from "../context/init";
 import { getTestInstance } from "../test-utils/test-instance";
@@ -500,7 +501,7 @@ describe("internal adapter test", async () => {
 		});
 
 		await internalAdapter.deleteVerificationByIdentifier(
-			verification.identifier,
+			verification!.identifier,
 		);
 		expect(hookVerificationDeleteBefore).toHaveBeenCalledOnce();
 		expect(hookVerificationDeleteAfter).toHaveBeenCalledOnce();
@@ -516,7 +517,7 @@ describe("internal adapter test", async () => {
 		// Remove the DB record so the entity no longer exists
 		await authContext.adapter.deleteMany({
 			model: "verification",
-			where: [{ field: "identifier", value: verification.identifier }],
+			where: [{ field: "identifier", value: verification!.identifier }],
 		});
 
 		const deleteSpy = vi.spyOn(authContext.adapter, "delete");
@@ -532,16 +533,55 @@ describe("internal adapter test", async () => {
 		deleteSpy.mockRestore();
 	});
 
-	it("should delete a missing user without failing when adapter.delete throws for missing rows", async () => {
-		const deleteSpy = vi
-			.spyOn(authContext.adapter, "delete")
-			.mockRejectedValue(new Error("record not found"));
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/12806
+	 */
+	it("deletes a user that a concurrent request removes after the lookup", async () => {
+		const user = await internalAdapter.createUser(
+			{
+				name: "Concurrently Removed",
+				email: "concurrently-removed@email.com",
+			},
+			{ method: "test" },
+		);
+		const session = await internalAdapter.createSession(user.id);
+		let removedConcurrently = false;
+		const userDeletes: unknown[] = [];
+		const transaction = authContext.adapter.transaction.bind(
+			authContext.adapter,
+		);
+		const transactionSpy = vi
+			.spyOn(authContext.adapter, "transaction")
+			.mockImplementation(async (callback) =>
+				transaction(async (trx) => {
+					const findMany = trx.findMany.bind(trx);
+					vi.spyOn(trx, "findMany").mockImplementation(async (args) => {
+						const rows = await findMany(args);
+						if (args.model === "user" && !removedConcurrently) {
+							removedConcurrently = true;
+							await trx.deleteMany({
+								model: "user",
+								where: [{ field: "id", value: user.id }],
+							});
+						}
+						return rows;
+					});
+					// Prisma's delete throws P2025 when the row is already gone.
+					vi.spyOn(trx, "delete").mockImplementation(async (args) => {
+						if (args.model === "user") userDeletes.push(args);
+						throw new Error("record not found");
+					});
+					return callback(trx);
+				}),
+			);
 
-		await expect(
-			internalAdapter.deleteUser("missing-user-id"),
-		).resolves.toBeUndefined();
+		await expect(internalAdapter.deleteUser(user.id)).resolves.toBeUndefined();
+		transactionSpy.mockRestore();
 
-		deleteSpy.mockRestore();
+		expect(removedConcurrently).toBe(true);
+		expect(userDeletes).toHaveLength(0);
+		expect(await internalAdapter.findUserById(user.id)).toBeNull();
+		expect(map.has(session.token)).toBe(false);
 	});
 
 	describe("verification token storage", () => {
@@ -564,7 +604,7 @@ describe("internal adapter test", async () => {
 			});
 
 			// Stored identifier should be hashed (not equal to original)
-			expect(verification.identifier).not.toBe("reset-password:my-token-123");
+			expect(verification!.identifier).not.toBe("reset-password:my-token-123");
 
 			// Should be able to find by original identifier
 			const found = await hashedAdapter.findVerificationValue(
@@ -606,7 +646,7 @@ describe("internal adapter test", async () => {
 				value: "user-1",
 				expiresAt: new Date(Date.now() + 60000),
 			});
-			expect(hashedVerification.identifier).not.toBe(
+			expect(hashedVerification!.identifier).not.toBe(
 				"reset-password:token-abc",
 			);
 
@@ -616,7 +656,7 @@ describe("internal adapter test", async () => {
 				value: "user-2",
 				expiresAt: new Date(Date.now() + 60000),
 			});
-			expect(plainVerification.identifier).toBe("magic-link:token-xyz");
+			expect(plainVerification!.identifier).toBe("magic-link:token-xyz");
 		});
 
 		it("should fallback to plain lookup for old tokens", async () => {
@@ -932,6 +972,45 @@ describe("internal adapter test", async () => {
 		// max 1s clock drift between check and set
 		expect(actualTokenExp! - expectedTokenExp).toBeLessThanOrEqual(1);
 		expect(actualTokenExp! - expectedTokenExp).toBeGreaterThanOrEqual(0);
+	});
+
+	it("keeps the creation time an override passes", async () => {
+		const user = await internalAdapter.createUser(
+			{
+				name: "created-at-override",
+				email: "created-at-override@email.com",
+			},
+			{ method: "test" },
+		);
+		const createdAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+
+		const session = await internalAdapter.createSession(user.id, false, {
+			createdAt,
+		});
+
+		expect(session.createdAt).toEqual(createdAt);
+		const found = await internalAdapter.findSession(session.token);
+		expect(found?.session.createdAt).toEqual(createdAt);
+	});
+
+	it("sets the creation time when an override leaves it undefined", async () => {
+		const user = await internalAdapter.createUser(
+			{
+				name: "created-at-undefined",
+				email: "created-at-undefined@email.com",
+			},
+			{ method: "test" },
+		);
+
+		const session = await internalAdapter.createSession(user.id, false, {
+			createdAt: undefined,
+		});
+
+		const found = await internalAdapter.findSession(session.token);
+		expect(found?.session.createdAt.getTime()).toBeGreaterThan(0);
+		expect(found?.session.createdAt.getTime()).toBe(
+			session.createdAt.getTime(),
+		);
 	});
 
 	it("should delete on secondary storage", async () => {
@@ -1862,8 +1941,10 @@ describe("internal adapter test", async () => {
 				expiresAt: new Date(Date.now() + 60000),
 			});
 
-			expect(dataMap.has(`verification:${verification.identifier}`)).toBe(true);
-			expect(ttlMap.has(`verification:${verification.identifier}`)).toBe(true);
+			expect(dataMap.has(`verification:${verification!.identifier}`)).toBe(
+				true,
+			);
+			expect(ttlMap.has(`verification:${verification!.identifier}`)).toBe(true);
 		});
 
 		it("should find verification from secondary storage", async () => {
@@ -2021,6 +2102,262 @@ describe("internal adapter test", async () => {
 			expect(ttl).toBeDefined();
 			expect(ttl).toBeGreaterThanOrEqual(298);
 			expect(ttl).toBeLessThanOrEqual(300);
+		});
+
+		/**
+		 * @see https://better-auth.com/docs/concepts/database#database-hooks
+		 */
+		it.for([
+			{ mode: "database", secondary: false, storeInDatabase: false },
+			{ mode: "secondary storage", secondary: true, storeInDatabase: false },
+			{ mode: "both", secondary: true, storeInDatabase: true },
+		])(
+			"keeps the stored value when an update.before hook vetoes an update ($mode)",
+			async ({ secondary, storeInDatabase }) => {
+				const { dataMap, storage } = createMockStorage();
+				const veto = vi.fn().mockReturnValue(false);
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: { storeInDatabase },
+					secondaryStorage: secondary ? storage : undefined,
+					databaseHooks: { verification: { update: { before: veto } } },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				await ctx.internalAdapter.createVerificationValue({
+					identifier: "veto-update",
+					value: "stored",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+
+				const updated =
+					await ctx.internalAdapter.updateVerificationByIdentifier(
+						"veto-update",
+						{ value: "replacement" },
+					);
+
+				expect(veto).toHaveBeenCalledTimes(1);
+				expect(updated).toBeNull();
+				const found =
+					await ctx.internalAdapter.findVerificationValue("veto-update");
+				expect(found?.value).toBe("stored");
+				if (storeInDatabase) {
+					dataMap.clear();
+					const fromDatabase =
+						await ctx.internalAdapter.findVerificationValue("veto-update");
+					expect(fromDatabase?.value).toBe("stored");
+				}
+			},
+		);
+
+		/**
+		 * @see https://better-auth.com/docs/concepts/database#database-hooks
+		 */
+		it.for([{ transaction: false }, { transaction: true }])(
+			"shows an update.after hook the updated value in both stores (transaction: $transaction)",
+			async ({ transaction }) => {
+				const { storage } = createMockStorage();
+				const seen: (string | undefined)[] = [];
+				let readVerification: () => Promise<void> = async () => {};
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: { storeInDatabase: true },
+					secondaryStorage: storage,
+					databaseHooks: {
+						verification: { update: { after: () => readVerification() } },
+					},
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				readVerification = async () => {
+					const found =
+						await ctx.internalAdapter.findVerificationValue("after-update");
+					seen.push(found?.value);
+				};
+				await ctx.internalAdapter.createVerificationValue({
+					identifier: "after-update",
+					value: "stored",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				const update = () =>
+					ctx.internalAdapter.updateVerificationByIdentifier("after-update", {
+						value: "replacement",
+					});
+
+				if (transaction) {
+					await runWithTransaction(ctx.adapter, update);
+				} else {
+					await update();
+				}
+
+				expect(seen).toEqual(["replacement"]);
+			},
+		);
+
+		it("updates the secondary storage copy when an update.after hook throws (both)", async () => {
+			const { dataMap, storage } = createMockStorage();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				verification: { storeInDatabase: true },
+				secondaryStorage: storage,
+				databaseHooks: {
+					verification: {
+						update: {
+							async after() {
+								throw new Error("after hook failed");
+							},
+						},
+					},
+				},
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: "throwing-after",
+				value: "stored",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+
+			await expect(
+				ctx.internalAdapter.updateVerificationByIdentifier("throwing-after", {
+					value: "replacement",
+				}),
+			).rejects.toThrow("after hook failed");
+
+			const cached = safeJSONParse<{ value: string }>(
+				dataMap.get("verification:throwing-after") ?? "",
+			);
+			expect(cached?.value).toBe("replacement");
+		});
+
+		it.for([
+			{ mode: "secondary storage", secondary: true },
+			{ mode: "database", secondary: false },
+		])(
+			"does not run update.after hooks when no verification value was updated ($mode)",
+			async ({ secondary }) => {
+				const { storage } = createMockStorage();
+				const after = vi.fn();
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					secondaryStorage: secondary ? storage : undefined,
+					databaseHooks: { verification: { update: { after } } },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+
+				const updated =
+					await ctx.internalAdapter.updateVerificationByIdentifier(
+						"no-such-verification",
+						{ value: "replacement" },
+					);
+
+				expect(updated).toBeNull();
+				expect(after).not.toHaveBeenCalled();
+			},
+		);
+
+		it("does not run user update.after hooks when no user was updated", async () => {
+			const after = vi.fn();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				databaseHooks: { user: { update: { after } } },
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+
+			const updated = await ctx.internalAdapter.updateUser("no-such-user", {
+				name: "renamed",
+			});
+
+			expect(updated).toBeNull();
+			expect(after).not.toHaveBeenCalled();
+		});
+
+		it("runs update.after hooks and rejects when the cache write fails after the database update (both)", async () => {
+			const { storage } = createMockStorage();
+			let failWrites = false;
+			const after = vi.fn();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				verification: { storeInDatabase: true },
+				secondaryStorage: {
+					...storage,
+					set(key, value, ttl) {
+						if (failWrites) throw new Error("cache write failed");
+						return storage.set(key, value, ttl);
+					},
+				},
+				databaseHooks: { verification: { update: { after } } },
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: "cache-write-fails",
+				value: "stored",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			failWrites = true;
+
+			await expect(
+				ctx.internalAdapter.updateVerificationByIdentifier(
+					"cache-write-fails",
+					{ value: "replacement" },
+				),
+			).rejects.toThrow("cache write failed");
+
+			expect(after).toHaveBeenCalledTimes(1);
+			expect(after.mock.calls[0]![0]).toMatchObject({ value: "replacement" });
+		});
+
+		it("does not report an update to a secondary storage value that is gone", async () => {
+			const { storage } = createMockStorage();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				secondaryStorage: storage,
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+
+			const updated = await ctx.internalAdapter.updateVerificationByIdentifier(
+				"missing-update",
+				{ value: "replacement" },
+			);
+
+			expect(updated).toBeNull();
+			expect(
+				await ctx.internalAdapter.findVerificationValue("missing-update"),
+			).toBeNull();
+		});
+
+		it("keeps the secondary storage copy when the database row is gone (both)", async () => {
+			const { storage } = createMockStorage();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				verification: { storeInDatabase: true },
+				secondaryStorage: storage,
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: "gone-from-database",
+				value: "stored",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			await ctx.adapter.deleteMany({
+				model: "verification",
+				where: [{ field: "identifier", value: "gone-from-database" }],
+			});
+
+			const updated = await ctx.internalAdapter.updateVerificationByIdentifier(
+				"gone-from-database",
+				{ value: "replacement" },
+			);
+
+			expect(updated).toBeNull();
+			const cached =
+				await ctx.internalAdapter.findVerificationValue("gone-from-database");
+			expect(cached?.value).toBe("stored");
 		});
 	});
 
@@ -2669,6 +3006,29 @@ describe("internal adapter test", async () => {
 			await expect(
 				adapter.reserveVerificationValue({
 					identifier: "reserve:secondary-only",
+					value: "jti-secondary",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toThrow(/requires database-backed verification storage/);
+		});
+
+		/**
+		 * Secondary-only verification is omitted from the adapter schema.
+		 * Encoding the reservation id looks that model up on adapters that
+		 * resolve it from the logical schema, so the refuse must run first
+		 * or the documented error is replaced.
+		 */
+		it("fails closed with the documented error when the adapter schema omits secondary-only verification", async () => {
+			const ctx = await init({
+				database: prismaAdapter({ $transaction: vi.fn() } as never, {
+					provider: "sqlite",
+				}),
+				secondaryStorage: createStringSecondaryStorage(new Map()),
+			});
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:schema-omits-verification",
 					value: "jti-secondary",
 					expiresAt: new Date(Date.now() + 60_000),
 				}),
