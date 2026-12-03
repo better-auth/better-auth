@@ -1139,15 +1139,12 @@ function consentReferenceValues(referenceId: string | null | undefined) {
 	return referenceId ? [referenceId] : [null, ""];
 }
 
-const CONSENT_PAGE_SIZE = 100;
-
 /**
  * Finds every consent row of a user and client stored for exactly this
  * reference, oldest first. Without a reference, only rows stored without one
  * (missing, null, or empty) match. The schema does not make the user, client,
  * and reference unique, so two first approvals at the same moment can each
- * create a row. It reads a page at a time, because `findMany` would cap the
- * rows at `defaultFindManyLimit`.
+ * create a row.
  */
 async function findConsentRows(
 	ctx: GenericEndpointContext,
@@ -1155,21 +1152,16 @@ async function findConsentRows(
 ): Promise<OAuthConsent<Scope[]>[]> {
 	const rows = new Map<string, OAuthConsent<Scope[]>>();
 	for (const referenceId of consentReferenceValues(key.referenceId)) {
-		for (let offset = 0; ; offset += CONSENT_PAGE_SIZE) {
-			const page = await ctx.context.adapter.findMany<OAuthConsent<Scope[]>>({
-				model: "oauthConsent",
-				where: [
-					{ field: "clientId", value: key.clientId },
-					{ field: "userId", value: key.userId },
-					{ field: "referenceId", value: referenceId },
-				],
-				limit: CONSENT_PAGE_SIZE,
-				offset,
-				sortBy: { field: "id", direction: "asc" },
-			});
-			for (const row of page) rows.set(row.id, row);
-			if (page.length < CONSENT_PAGE_SIZE) break;
-		}
+		const page = await ctx.context.adapter.findAll<OAuthConsent<Scope[]>>({
+			model: "oauthConsent",
+			where: [
+				{ field: "clientId", value: key.clientId },
+				{ field: "userId", value: key.userId },
+				{ field: "referenceId", value: referenceId },
+			],
+			sortBy: { field: "id", direction: "asc" },
+		});
+		for (const row of page) rows.set(row.id, row);
 	}
 	return sortConsentRows([...rows.values()]);
 }
