@@ -508,7 +508,7 @@ type reconcileUserBatch = (
 ) => void | Promise<void>;
 ```
 
-Optional fast path for the same complete user state as `projection.reconcileUser`. When present, this callback is used instead of `projection.reconcileUser`, including chunks of length 1. Writes that exist only on `reconcileUser` do not run. At least one of `reconcileUser` or `reconcileUserBatch` is required when `projection` is set. `roles.map` and `roles.exists` still run per Group membership. One SCIM request can invoke the hook several times. Each call is one bounded work chunk of affected users, not every member of the Group and not the provisioning domain. Apply every element as complete desired state for that user and leave omitted users unchanged. Throwing fails the entire chunk and rolls back the SCIM transaction.
+Optional fast path for the same complete user state as `projection.reconcileUser`. When present, this callback is used instead of `projection.reconcileUser`, including chunks of length 1. Writes that exist only on `reconcileUser` do not run. At least one of `reconcileUser` or `reconcileUserBatch` is required when `projection` is set. Batching only collapses the reconcile write: `roles.map` still runs per Group membership, and `roles.exists` still runs while building each user's grants. One SCIM request can invoke the hook several times. Each call is one bounded work chunk of affected users, not every member of the Group and not the provisioning domain. Apply every element as complete desired state for that user and leave omitted users unchanged. Throwing fails the entire chunk and rolls back the SCIM transaction.
 
 ## Trusted server APIs
 

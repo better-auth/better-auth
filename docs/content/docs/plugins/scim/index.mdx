@@ -304,10 +304,12 @@ The callback runs in the same database transaction as the SCIM change. Make it i
 Each batch call is one bounded work chunk of affected users. Apply every element as the complete desired state for that user. Leave users omitted from this call unchanged. Decommissioning may invoke the hook once per page.
 
 ```ts
-async reconcileUserBatch(states, { database }) {
-  for (const state of states) {
-    await setDirectoryAccessState(database, state.userId, state.active);
-  }
+identity: {
+  async reconcileUserBatch(states, { database }) {
+    for (const state of states) {
+      await setDirectoryAccessState(database, state.userId, state.active);
+    }
+  },
 },
 ```
 
