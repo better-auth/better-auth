@@ -8,6 +8,7 @@ import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { prismaAdapter } from "better-auth/adapters/prisma";
+import { getAdapter } from "better-auth/db/adapter";
 import { organization, twoFactor, username } from "better-auth/plugins";
 import Database from "better-sqlite3";
 import prompts from "prompts";
@@ -2395,6 +2396,74 @@ describe("usePlural schema generation", () => {
 			"./__snapshots__/schema-prisma-use-plural.prisma",
 		);
 	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11052
+ */
+describe("Prisma schema generation for CockroachDB", () => {
+	const options: BetterAuthOptions = {
+		database: prismaAdapter({}, { provider: "cockroachdb" }),
+		advanced: { database: { generateId: "uuid" } },
+	};
+
+	it("uses the configured datasource and generates native UUID keys", async () => {
+		const { code } = await generateSchema({
+			adapter: await getAdapter(options),
+			file: "test.prisma",
+			options,
+		});
+
+		expect(code).toMatch(/datasource db \{\s+provider = "cockroachdb"/);
+		expect(
+			code?.match(
+				/^\s+id[ \t]+String[ \t]+@id @default\(dbgenerated\("pg_catalog\.gen_random_uuid\(\)"\)\) @db\.Uuid$/gm,
+			) ?? [],
+		).toHaveLength(4);
+		expect(
+			code?.match(/^\s+userId[ \t]+String[ \t]+@db\.Uuid$/gm) ?? [],
+		).toHaveLength(2);
+	});
+
+	it.each([
+		{ id: "String @id", foreignKey: "userId String" },
+		{ id: "String @id @db.Uuid", foreignKey: "userId String @db.Uuid" },
+	])(
+		"matches new foreign keys to an existing $id primary key",
+		async ({ id, foreignKey }) => {
+			const tmpDir = fs.mkdtempSync(
+				path.join(os.tmpdir(), "prisma-cockroachdb-"),
+			);
+			try {
+				const file = path.join(tmpDir, "schema.prisma");
+				fs.writeFileSync(
+					file,
+					`datasource db {
+  provider = "cockroachdb"
+  url = env("DATABASE_URL")
+}
+
+model User {
+  id ${id}
+}
+`,
+				);
+
+				const { code } = await generateSchema({
+					adapter: await getAdapter(options),
+					file,
+					options,
+				});
+
+				const foreignKeys = code?.match(/^\s*userId\b.*$/gm);
+				expect(
+					foreignKeys?.map((field) => field.trim().replace(/\s+/g, " ")),
+				).toEqual([foreignKey, foreignKey]);
+			} finally {
+				fs.rmSync(tmpDir, { force: true, recursive: true });
+			}
+		},
+	);
 });
 
 describe("Prisma v7 compatibility", () => {
