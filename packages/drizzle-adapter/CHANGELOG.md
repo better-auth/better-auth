@@ -1,5 +1,7 @@
 # @better-auth/drizzle-adapter
 
+## 1.7.30
+
 ## 1.7.29
 
 ## 1.7.28
