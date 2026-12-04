@@ -227,17 +227,10 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 						return key.expiresAt.getTime() + gracePeriod > now;
 					});
 
-					const keyPairConfig = options?.jwks?.keyPairConfig;
-					const defaultCrv = keyPairConfig
-						? "crv" in keyPairConfig
-							? (keyPairConfig as { crv: string }).crv
-							: undefined
-						: undefined;
 					return ctx.json({
 						keys: keys.map((keySet) => {
 							return {
 								alg: getKeyAlg(keySet, options),
-								crv: keySet.crv ?? defaultCrv,
 								...JSON.parse(keySet.publicKey),
 								kid: keySet.id,
 							};
