@@ -1,5 +1,11 @@
 # @better-auth/oauth-provider
 
+## 1.7.30
+
+### Patch Changes
+
+- [#13091](https://github.com/better-auth/better-auth/pull/13091) [`fd72b12`](https://github.com/better-auth/better-auth/commit/fd72b12a4999e4e69c48b92eab363db6d8bf63d5) Thanks [@bytaesu](https://github.com/bytaesu)! - A rotated DPoP-bound refresh token presented without a valid proof for its key now gets `invalid_dpop_proof` and no longer revokes the user's other refresh tokens for the client.
+
 ## 1.7.29
 
 ### Patch Changes
