@@ -95,11 +95,13 @@ Implement either reconcile callback. When both are configured, only `reconcileUs
 Each batch call is one work chunk of affected users, not the provisioning domain. Apply every element as the complete desired state for that user. Leave users omitted from this call unchanged. Do not remove SCIM-owned access because a user was absent from the array.
 
 ```ts
-async reconcileUserBatch(states, { database }) {
-  for (const state of states) {
-    await replaceSCIMManagedRoles(database, state);
-  }
-}
+projection: {
+  async reconcileUserBatch(states, { database }) {
+    for (const state of states) {
+      await replaceSCIMManagedRoles(database, state);
+    }
+  },
+},
 ```
 
 Each reconcile callback receives the following state for a user:

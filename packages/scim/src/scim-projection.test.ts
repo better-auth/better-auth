@@ -1781,9 +1781,90 @@ describe("SCIM projection batch reconciliation", () => {
 		expect(data.scimUser).toEqual([]);
 		expect(data.scimProjectionGrant).toEqual([]);
 	});
+
+	it("rejects empty Group creation when projection has roles but no reconcile hook", async () => {
+		const data = createEmptyProjectionData();
+		const auth = createWorkforceAuth({
+			data,
+			projection: {
+				roles: {
+					map: () => [],
+					exists: () => true,
+				},
+			} as unknown as SCIMProjection,
+		});
+
+		await expect(
+			auth.api.createSCIMGroup({
+				body: {
+					schemas: [GROUP_SCHEMA],
+					displayName: "roles-only-empty",
+				},
+				headers: WORKFORCE_HEADERS,
+			}),
+		).rejects.toThrow(
+			"SCIM projection reconciliation requires projection.reconcileUser or projection.reconcileUserBatch to be configured.",
+		);
+
+		expect(data.scimGroup).toEqual([]);
+		expect(data.scimGroupMember).toEqual([]);
+	});
+
+	it("preserves the projection object as this for method-style reconcile hooks", async () => {
+		const data = createEmptyProjectionData();
+		const receivers: string[] = [];
+		const projection = {
+			marker: "projection-receiver",
+			reconcileUser(this: { marker: string }) {
+				receivers.push(this.marker);
+			},
+		};
+		const auth = createWorkforceAuth({
+			data,
+			projection,
+		});
+
+		await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "receiver@example.com",
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+
+		expect(receivers).toEqual(["projection-receiver"]);
+	});
 });
 
 describe("SCIM identity batch reconciliation", () => {
+	it("preserves the identity object as this for method-style reconcile hooks", async () => {
+		const data = createEmptyProjectionData();
+		const receivers: string[] = [];
+		const identity = {
+			marker: "identity-receiver",
+			reconcileUser(this: { marker: string }) {
+				receivers.push(this.marker);
+			},
+			reconcileUserBatch(this: { marker: string }) {
+				receivers.push(`batch:${this.marker}`);
+			},
+		};
+		const auth = createWorkforceAuth({
+			data,
+			identity,
+		});
+
+		await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "identity-receiver@example.com",
+			},
+			headers: WORKFORCE_HEADERS,
+		});
+
+		expect(receivers).toEqual(["batch:identity-receiver"]);
+	});
+
 	it("uses identity.reconcileUserBatch for a single User create", async () => {
 		const data = createEmptyProjectionData();
 		const batchCalls: SCIMIdentityState[][] = [];
