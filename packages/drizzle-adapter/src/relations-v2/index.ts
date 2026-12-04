@@ -39,6 +39,7 @@ import {
 	buildRelationKeysByModel,
 	getOneToOneRelationKey,
 } from "../join-relation-key";
+import { fromDriverJSON, toDriverJSON } from "../json-columns";
 import {
 	escapedLike,
 	insensitiveEq,
@@ -1181,16 +1182,22 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			// See: https://github.com/better-auth/better-auth/issues/7440
 			supportsArrays: true,
 			customTransformInput: ({ data, fieldAttributes, model, field }) => {
-				if (fieldAttributes.type !== "date") return data;
 				const table =
 					config.schema?.[model] ??
 					db._?.relations?.[model]?.table ??
 					db._?.fullSchema?.[model];
-				return toDriverDate(data, table?.[field], config.provider);
+				if (fieldAttributes.type === "date") {
+					return toDriverDate(data, table?.[field], config.provider);
+				}
+				if (config.provider === "pg") return data;
+				return toDriverJSON(data, fieldAttributes.type, table?.[field]);
 			},
 			customTransformOutput: ({ data, fieldAttributes }) => {
-				if (fieldAttributes.type !== "date" || data == null) return data;
-				return fromDriverDate(data);
+				if (fieldAttributes.type === "date") {
+					return data == null ? data : fromDriverDate(data);
+				}
+				if (config.provider === "pg") return data;
+				return fromDriverJSON(data, fieldAttributes.type);
 			},
 			transaction:
 				(config.transaction ?? false)
