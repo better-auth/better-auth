@@ -573,6 +573,9 @@ export function verifyApiKey({
 			} catch (error) {
 				ctx.context.logger.error("Failed to validate API key:", error);
 				if (isAPIError(error)) {
+					if (error.statusCode >= 500) {
+						throw error;
+					}
 					return ctx.json({
 						valid: false,
 						error: {
@@ -584,14 +587,14 @@ export function verifyApiKey({
 					});
 				}
 
-				return ctx.json({
-					valid: false,
-					error: {
-						message: ERROR_CODES.INVALID_API_KEY,
-						code: "INVALID_API_KEY" as const,
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					{
+						code: "INTERNAL_SERVER_ERROR",
+						message: "Internal server error",
 					},
-					key: null,
-				});
+					{ cause: error },
+				);
 			}
 
 			const { key: _, ...returningApiKey } = apiKey ?? {
