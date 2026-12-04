@@ -890,6 +890,8 @@ export const auth = betterAuth({
 });
 ```
 
+If the promise returned by `sendInvitationEmail` rejects, the error is logged and not returned to the caller, even when no [`advanced.backgroundTasks`](/docs/reference/options#backgroundtasks) handler is set and the request waits for the send.
+
 ### Send Invitation
 
 To invite users to an organization, you can use the `invite` function provided by the client. The `invite` function takes an object with the following properties:
@@ -972,7 +974,7 @@ export const auth = betterAuth({
 
 ### Cancel Invitation
 
-If a user has sent out an invitation, you can use this method to cancel it.
+If a user has sent out an invitation, you can use this method to cancel it. It fails with `INVITATION_NOT_FOUND` unless the invitation is pending.
 
 If you're looking for how a user can reject an invitation, you can find that in the [reject invitation section](#reject-invitation).
 
@@ -989,7 +991,7 @@ If you're looking for how a user can reject an invitation, you can find that in 
 
 ### Reject Invitation
 
-If this user has received an invitation, but wants to decline it, this method will allow you to do so by rejecting it.
+If this user has received an invitation, but wants to decline it, this method will allow you to do so by rejecting it. It fails with `INVITATION_NOT_FOUND` unless the invitation is pending.
 
 <APIMethod path="/organization/reject-invitation" method="POST" noResult requireSession>
   ```ts
