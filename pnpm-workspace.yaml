@@ -31,6 +31,8 @@ overrides:
   '@prisma/config>effect': ^3.22.1
   # miniflare pins ws to an exact version below the security fix.
   miniflare>ws: ^8.23.0
+  # satori pins fflate to an exact version below the security fix.
+  satori>fflate: ^0.7.5
 
 catalog:
   '@better-auth/utils': 0.5.1
