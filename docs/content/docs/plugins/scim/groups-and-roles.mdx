@@ -90,15 +90,13 @@ Prefer the immutable SCIM `id` in `roles.map`. Use `externalId` only when the di
 
 Implement either reconcile callback. When both are configured, only `reconcileUserBatch` runs, including for a single User create or PATCH. Writes that exist only on `reconcileUser` do not run. Each element is the same complete desired state as `reconcileUser`, not a delta. Throwing from either callback aborts the chunk and rolls back the SCIM transaction. There is no per-user success or failure array.
 
-`projection.reconcileUser` remains the default example. Replace it with `projection.reconcileUserBatch` when your writer should receive several affected users in one plugin callback. Keep `roles`. Batching only collapses the reconcile write: `roles.map` still runs per Group membership, and `roles.exists` still runs while building each user's grants.
+Keep `projection.reconcileUser` when your application writes one user at a time. The plugin already calls it once per affected user on a Group change. Use `projection.reconcileUserBatch` only when your writer can apply a work chunk in one go. If you set the batch hook, it becomes the only reconcile callback, including for a single User create or PATCH. Keep `roles`. Batching only collapses the reconcile write: `roles.map` still runs per Group membership, and `roles.exists` still runs while building each user's grants.
 
 One SCIM request can invoke the batch hook several times. Each call is one bounded work chunk of affected users, not every member of the Group and not the provisioning domain. Apply every element as the complete desired state for that user. Leave users omitted from this call unchanged. Do not remove SCIM-owned access because a user was absent from the array.
 
 ```ts
 async reconcileUserBatch(states, { database }) {
-  for (const state of states) {
-    await replaceSCIMManagedRoles(database, state);
-  }
+  await replaceSCIMManagedRoles(database, states);
 },
 ```
 
