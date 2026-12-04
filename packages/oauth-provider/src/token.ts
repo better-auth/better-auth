@@ -65,7 +65,6 @@ import {
 	getStoredToken,
 	isInvalidJwtError,
 	isPKCERequired,
-	isSessionBoundRefreshToken,
 	normalizeTimestampValue,
 	parseClientMetadata,
 	resolveRefreshTokenSession,
@@ -1289,21 +1288,10 @@ async function createUserTokens(
 		clientAllowsGrant(client, "refresh_token") &&
 		(existingRefreshToken?.scopes?.includes("offline_access") ||
 			scopes.includes("offline_access"));
-	// A refresh that drops `offline_access`, whether the client narrowed the
-	// scope or a resource policy filtered it, asks for a session-bound grant,
-	// which cannot start once the session has ended. Refuse before rotation so
-	// the presented `offline_access` token stays usable.
-	if (
-		isRefreshToken &&
-		existingRefreshToken &&
-		!sessionId &&
-		isSessionBoundRefreshToken(existingRefreshToken, effectiveScopes)
-	) {
-		throw new APIError("BAD_REQUEST", {
-			error_description: "invalid refresh token",
-			error: "invalid_grant",
-		});
-	}
+	// Per RFC 6749 §6, if a new refresh token is issued during a refresh grant,
+	// its scope must stay identical to that of the presented refresh token even
+	// when the access token's scope is narrowed.
+	const refreshScopes = existingRefreshToken?.scopes ?? effectiveScopes;
 	const isJwtAccessToken = audienceClaim && !opts.disableJwtPlugin;
 	const isIdToken = user && effectiveScopes.includes("openid");
 	const metadata = parseClientMetadata(client.metadata);
@@ -1367,7 +1355,7 @@ async function createUserTokens(
 					referenceId,
 					params.authorizationCodeId,
 					client,
-					effectiveScopes,
+					refreshScopes,
 					{
 						iat,
 						exp: refreshTokenExp,
@@ -1449,7 +1437,7 @@ async function createUserTokens(
 						referenceId,
 						params.authorizationCodeId,
 						client,
-						effectiveScopes,
+						refreshScopes,
 						{
 							iat,
 							exp: refreshTokenExp,
