@@ -457,7 +457,23 @@ type reconcileUser = (
 ) => void | Promise<void>;
 ```
 
-Use this callback to store the global enabled or disabled state. The callback runs inside the SCIM transaction.
+Use this callback to store the global enabled or disabled state. The callback runs inside the SCIM transaction. When `identity.reconcileUserBatch` is also configured, only the batch callback runs.
+
+### `identity.reconcileUserBatch`
+
+```ts
+type reconcileUserBatch = (
+  states: readonly {
+    userId: string;
+    active: boolean;
+    profileSourceId?: string;
+    sources: readonly SCIMIdentitySource[];
+  }[],
+  context: { database: DBTransactionAdapter },
+) => void | Promise<void>;
+```
+
+Optional fast path for the same complete lifecycle state as `identity.reconcileUser`. When present, this callback is used instead of `identity.reconcileUser`, including chunks of length 1. Writes that exist only on `reconcileUser` do not run. Identity reconciliation runs for User lifecycle changes and connection decommissioning, not for Group membership. Each call is one bounded work chunk of affected users, not every linked user. Apply every element as complete desired state for that user and leave omitted users unchanged. Decommissioning may invoke the hook once per page. Throwing fails the entire chunk and rolls back the SCIM transaction. Better Auth still deletes sessions after the hook, per inactive user.
 
 ## Projection callbacks
 
@@ -471,11 +487,28 @@ Confirms that a mapped role exists in the target provisioning domain. A rejected
 
 ### `projection.reconcileUser`
 
-Receives the complete desired access state for one Better Auth User in one provisioning domain. The callback runs inside the SCIM transaction and must be idempotent.
+Receives the complete desired access state for one Better Auth User in one provisioning domain. The callback runs inside the SCIM transaction and must be idempotent. When `projection.reconcileUserBatch` is also configured, only the batch callback runs.
 
 Each grant has a validated `role` and the canonical authorization `source` that produced it. A Group source has `type: "group"`, its immutable SCIM `id`, and its current `externalId` and `displayName` when available. Persistence keys and storage column names are not part of this callback contract.
 
 See [Groups and custom roles](/docs/plugins/scim/groups-and-roles) for a complete example.
+
+### `projection.reconcileUserBatch`
+
+```ts
+type reconcileUserBatch = (
+  states: readonly {
+    provisioningDomainId: string;
+    userId: string;
+    active: boolean;
+    sources: readonly SCIMIdentitySource[];
+    grants: readonly SCIMProjectedRoleGrant[];
+  }[],
+  context: { database: DBTransactionAdapter },
+) => void | Promise<void>;
+```
+
+Optional fast path for the same complete user state as `projection.reconcileUser`. When present, this callback is used instead of `projection.reconcileUser`, including chunks of length 1. Writes that exist only on `reconcileUser` do not run. At least one of `reconcileUser` or `reconcileUserBatch` is required when `projection` is set. Batching only collapses the reconcile write: `roles.map` still runs per Group membership, and `roles.exists` still runs while building each user's grants. One SCIM request can invoke the hook several times. Each call is one bounded work chunk of affected users, not every member of the Group and not the provisioning domain. Apply every element as complete desired state for that user and leave omitted users unchanged. Throwing fails the entire chunk and rolls back the SCIM transaction.
 
 ## Trusted server APIs
 
@@ -489,9 +522,9 @@ await auth.api.reconcileSCIMProjection({
 });
 ```
 
-Replays every linked user in the provisioning domain through `projection.reconcileUser`.
+Replays every linked user in the provisioning domain through the configured projection reconcile hook. Replay is paged into work chunks. Each chunk invokes the same hook selection and omitted-user contract as a live SCIM request, and commits in its own transaction. A later chunk failure leaves earlier chunks applied, so the hook must be idempotent. `batches` is the number of committed pages.
 
-This method requires `projection.reconcileUser` to be configured. It returns `provisioningDomainId`, `reconciledUsers`, and `batches`.
+This method requires `projection.reconcileUser` or `projection.reconcileUserBatch` to be configured. It returns `provisioningDomainId`, `reconciledUsers`, and `batches`.
 
 ### `decommissionSCIMConnection`
 

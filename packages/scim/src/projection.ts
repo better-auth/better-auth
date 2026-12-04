@@ -11,6 +11,8 @@ import type {
 	SCIMIdentitySource,
 	SCIMOptions,
 	SCIMProjectedRoleGrant,
+	SCIMProjectedUserState,
+	SCIMProjection,
 } from "./configuration";
 import { findDecommissionedSCIMConnectionIds } from "./connection-state";
 import type { SCIMIdentityCoordinator } from "./identity";
@@ -334,7 +336,7 @@ async function reconcileProjectionUserState(
 		groupById?: ReadonlyMap<string, SCIMGroup>;
 		existingGrants?: readonly SCIMProjectionGrant[];
 	},
-): Promise<void> {
+): Promise<SCIMProjectedUserState | undefined> {
 	const projection = options.projection;
 	const activeSCIMUsers = input.sourcesSCIMUsers.filter(
 		(scimUser) => scimUser.active,
@@ -417,20 +419,38 @@ async function reconcileProjectionUserState(
 			active: scimUser.active,
 		}))
 		.sort((left, right) => left.id.localeCompare(right.id));
-	await runSCIMApplicationCallback(
-		() =>
-			projection.reconcileUser(
-				{
-					provisioningDomainId: input.provisioningDomainId,
-					userId: input.userId,
-					active: activeSCIMUsers.length > 0,
-					sources,
-					grants,
-				},
-				{ database },
-			),
-		"SCIM projection reconciliation failed",
-	);
+	return {
+		provisioningDomainId: input.provisioningDomainId,
+		userId: input.userId,
+		active: activeSCIMUsers.length > 0,
+		sources,
+		grants,
+	};
+}
+
+async function applyProjectionReconcile(
+	projection: SCIMProjection,
+	states: readonly SCIMProjectedUserState[],
+	database: DBTransactionAdapter,
+): Promise<void> {
+	requireProjectionReconcile(projection);
+	if (states.length === 0) return;
+	const reconcileUserBatch = projection.reconcileUserBatch?.bind(projection);
+	if (reconcileUserBatch) {
+		await runSCIMApplicationCallback(
+			() => reconcileUserBatch(states, { database }),
+			"SCIM projection reconciliation failed",
+		);
+		return;
+	}
+	const reconcileUser = projection.reconcileUser?.bind(projection);
+	if (!reconcileUser) return;
+	for (const state of states) {
+		await runSCIMApplicationCallback(
+			() => reconcileUser(state, { database }),
+			"SCIM projection reconciliation failed",
+		);
+	}
 }
 
 async function reconcileSCIMUserBatch(
@@ -534,6 +554,7 @@ async function reconcileSCIMUserBatch(
 	}
 	const groupById = new Map(groups.map((group) => [group.id, group]));
 
+	const states: SCIMProjectedUserState[] = [];
 	for (const userId of userIds) {
 		const userSCIMUsers = scimUsersByUserId.get(userId) ?? [];
 		const userSources = userSCIMUsers.filter(
@@ -542,7 +563,7 @@ async function reconcileSCIMUserBatch(
 		const userMemberships = userSources
 			.filter((scimUser) => scimUser.active)
 			.flatMap((scimUser) => membershipsBySCIMUserId.get(scimUser.id) ?? []);
-		await reconcileProjectionUserState(options, input.database, {
+		const state = await reconcileProjectionUserState(options, input.database, {
 			provisioningDomainId: input.provisioningDomainId,
 			userId,
 			sourcesSCIMUsers: userSources,
@@ -550,6 +571,10 @@ async function reconcileSCIMUserBatch(
 			groupById,
 			existingGrants: existingGrantsByUserId.get(userId) ?? [],
 		});
+		if (state) states.push(state);
+	}
+	if (options.projection) {
+		await applyProjectionReconcile(options.projection, states, input.database);
 	}
 }
 
@@ -576,6 +601,7 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 			scimUserId: string;
 			userId?: string;
 		}) {
+			if (options.projection) requireProjectionReconcile(options.projection);
 			const subject = input.userId
 				? {
 						id: input.scimUserId,
@@ -611,11 +637,22 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 			const sourcesSCIMUsers = scimUsers.filter(
 				(scimUser) => !decommissionedConnectionIds.has(scimUser.connectionId),
 			);
-			await reconcileProjectionUserState(options, input.database, {
-				provisioningDomainId,
-				userId: subject.userId,
-				sourcesSCIMUsers,
-			});
+			const state = await reconcileProjectionUserState(
+				options,
+				input.database,
+				{
+					provisioningDomainId,
+					userId: subject.userId,
+					sourcesSCIMUsers,
+				},
+			);
+			if (state && options.projection) {
+				await applyProjectionReconcile(
+					options.projection,
+					[state],
+					input.database,
+				);
+			}
 		},
 		async reconcileUsers(input: {
 			database: DBTransactionAdapter;
@@ -624,6 +661,7 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 			scimUserIds: readonly string[];
 			subjectLocksAcquired?: boolean;
 		}) {
+			if (options.projection) requireProjectionReconcile(options.projection);
 			const scimUserIds = [...new Set(input.scimUserIds)];
 			if (scimUserIds.length === 0) return;
 			if (!input.subjectLocksAcquired) {
@@ -650,11 +688,23 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 	};
 }
 
-function requireConfiguredProjection(options: SCIMOptions): void {
-	if (options.projection) return;
+function hasProjectionReconcile(
+	projection: SCIMProjection | undefined,
+): boolean {
+	return Boolean(projection?.reconcileUser || projection?.reconcileUserBatch);
+}
+
+function requireProjectionReconcile(
+	projection: SCIMProjection | undefined,
+): void {
+	if (hasProjectionReconcile(projection)) return;
 	throw new BetterAuthError(
-		"SCIM projection reconciliation requires projection.reconcileUser to be configured.",
+		"SCIM projection reconciliation requires projection.reconcileUser or projection.reconcileUserBatch to be configured.",
 	);
+}
+
+function requireConfiguredProjection(options: SCIMOptions): void {
+	requireProjectionReconcile(options.projection);
 }
 
 export type SCIMProjectionDomainBatch = {
@@ -740,15 +790,16 @@ export async function reconcileSCIMProjectionDomainBatch(input: {
 	const aggregateByUserId = new Map(
 		subjects.map((subject) => [subject.userId, subject]),
 	);
+	const orderedSubjects: SCIMSubject[] = [];
 	for (const userId of input.batch.userIds) {
 		const subject = aggregateByUserId.get(userId);
-		if (!subject) continue;
-		await input.identity.reconcileUser({
-			database: input.database,
-			auth: input.auth,
-			subject,
-		});
+		if (subject) orderedSubjects.push(subject);
 	}
+	await input.identity.reconcileUsers({
+		database: input.database,
+		auth: input.auth,
+		subjects: orderedSubjects,
+	});
 }
 
 async function reconcileProjectionDomain(input: {

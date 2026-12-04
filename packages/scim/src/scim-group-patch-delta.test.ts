@@ -656,4 +656,100 @@ describe("SCIM incremental Group PATCH", () => {
 			),
 		).toBe(false);
 	});
+
+	it("rolls back internal adapter writes when Group reconcileUserBatch fails", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as SCIMSubject[],
+			scimUser: [] as SCIMUser[],
+			scimGroup: [] as { id: string }[],
+			scimGroupMember: [] as SCIMGroupMember[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
+		let rejectProjection = false;
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database: memoryAdapter(data),
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+						},
+					],
+					projection: {
+						async reconcileUserBatch(states, context) {
+							if (!rejectProjection) return;
+							const state = states[0];
+							if (!state) return;
+							await context.database.update({
+								model: "user",
+								where: [{ field: "id", value: state.userId }],
+								update: { name: "Projection write that must roll back" },
+							});
+							throw new Error("Application projection failed");
+						},
+					},
+				}),
+			],
+		});
+		const headers = { authorization: "Bearer test-scim-token" };
+		const user = await auth.api.createSCIMUser({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+				userName: "rollback@example.com",
+				displayName: "Before projection failure",
+			},
+			headers,
+		});
+		const group = await auth.api.createSCIMGroup({
+			body: {
+				schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+				displayName: "rollback-group",
+			},
+			headers,
+		});
+		const source = data.scimUser.find((candidate) => candidate.id === user.id);
+		if (!source) throw new Error("Expected the provisioned SCIM User source");
+		rejectProjection = true;
+
+		await expect(
+			auth.api.patchSCIMGroup({
+				params: { groupId: group.id },
+				body: {
+					schemas: [PATCH_OP_SCHEMA],
+					Operations: [
+						{
+							op: "add",
+							path: "members",
+							value: [{ value: user.id }],
+						},
+					],
+				},
+				headers,
+			}),
+		).rejects.toThrow("SCIM projection reconciliation failed");
+
+		expect(
+			data.user.find((candidate) => candidate.id === source.userId)?.name,
+		).toBe("Before projection failure");
+		expect(
+			data.scimGroupMember.some(
+				(membership) =>
+					membership.groupId === group.id && membership.scimUserId === user.id,
+			),
+		).toBe(false);
+	});
 });
