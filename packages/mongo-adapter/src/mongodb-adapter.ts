@@ -117,6 +117,19 @@ export interface MongoDBAdapterConfig {
 	 *   you must explicitly set `transaction: false`.
 	 */
 	transaction?: boolean | undefined;
+	/**
+	 * Whether the adapter creates the indexes the schema declares: field
+	 * indexes when the adapter is created, and table indexes before the first
+	 * operation on each model.
+	 *
+	 * Set it to `false` when indexes are managed outside the adapter, for
+	 * example by migrations, or when adapters are created often, such as per
+	 * request or per tenant, so index builds don't run against live traffic.
+	 * The indexes must then exist before they are relied on.
+	 *
+	 * @default true
+	 */
+	createIndexes?: boolean | undefined;
 }
 
 /** MongoDB server code for an equivalent index that exists under another name. */
@@ -161,6 +174,7 @@ export const mongodbAdapter = (
 	config?: MongoDBAdapterConfig | undefined,
 ) => {
 	let lazyOptions: BetterAuthOptions | null;
+	const createIndexes = config?.createIndexes ?? true;
 	const indexSetupByDefinition = new Map<string, Promise<string>>();
 	const startedFieldIndexes = new Set<string>();
 	const warnedFieldIndexes = new Set<string>();
@@ -379,9 +393,10 @@ export const mongodbAdapter = (
 			// Builds start when the adapter is created, and nothing waits for them.
 			// A build waits for open transactions that touched its collection, so
 			// none starts inside one.
-			const fieldIndexes = session
-				? []
-				: Object.keys(schema).flatMap(getFieldIndexes);
+			const fieldIndexes =
+				session || !createIndexes
+					? []
+					: Object.keys(schema).flatMap(getFieldIndexes);
 			for (const index of fieldIndexes) ensureFieldIndex(index);
 			/** Restarts builds that failed temporarily, on the next operation. */
 			const retryFieldIndexSetup = () => {
@@ -393,6 +408,7 @@ export const mongodbAdapter = (
 			};
 
 			const ensureModelIndexes = async (model: string, modelKey: string) => {
+				if (!createIndexes) return;
 				const indexes = getResolvedModelIndexes(model, modelKey);
 
 				await Promise.all(
