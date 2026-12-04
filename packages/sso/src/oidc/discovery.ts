@@ -15,7 +15,8 @@ import {
 } from "@better-auth/core/utils/host";
 import type { BetterFetchOption } from "@better-fetch/fetch";
 import { betterFetch } from "@better-fetch/fetch";
-import { createRemoteJWKSet, customFetch } from "jose";
+import type { JWKSCacheInput } from "jose";
+import { createRemoteJWKSet, customFetch, jwksCache } from "jose";
 import type { OIDCConfig } from "../types";
 import type {
 	DiscoverOIDCConfigParams,
@@ -418,6 +419,29 @@ export function assertOIDCAuthorizedParty(
 	}
 }
 
+const MAX_JWKS_CACHE_ENTRIES = 100;
+
+/**
+ * Fetched JWKS key sets, keyed by endpoint. jose keeps its cache on the
+ * resolver, so a new resolver per sign-in would refetch the keys every time.
+ * Passing a shared cache object lets jose reuse keys (10 min max age, 30 s
+ * cooldown before refetching for an unknown `kid`).
+ */
+const jwksCaches = new Map<string, JWKSCacheInput>();
+
+function getJWKSCache(jwksEndpoint: string): JWKSCacheInput {
+	let cache = jwksCaches.get(jwksEndpoint);
+	if (!cache) {
+		if (jwksCaches.size >= MAX_JWKS_CACHE_ENTRIES) {
+			const oldest = jwksCaches.keys().next().value;
+			if (oldest !== undefined) jwksCaches.delete(oldest);
+		}
+		cache = {};
+		jwksCaches.set(jwksEndpoint, cache);
+	}
+	return cache;
+}
+
 /**
  * Validate an OIDC ID token using the same endpoint fetch policy as the rest of
  * the SSO OIDC flow.
@@ -432,6 +456,7 @@ export async function validateOIDCIdToken(
 	isTrustedOrigin: (url: string) => boolean,
 ) {
 	const jwks = createRemoteJWKSet(new URL(jwksEndpoint), {
+		[jwksCache]: getJWKSCache(jwksEndpoint),
 		[customFetch]: (url, init) =>
 			fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin),
 	});

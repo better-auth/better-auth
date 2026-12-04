@@ -99,3 +99,91 @@ describe("OIDC ID token claim validation", async () => {
 		);
 	});
 });
+
+describe("OIDC JWKS caching", async () => {
+	const issuer = "https://idp.example.com";
+	const clientId = "workforce-client";
+	const first = await generateKeyPair("RS256");
+	const second = await generateKeyPair("RS256");
+	const firstJwk = {
+		...(await exportJWK(first.publicKey)),
+		alg: "RS256",
+		kid: "k1",
+	};
+	const secondJwk = {
+		...(await exportJWK(second.publicKey)),
+		alg: "RS256",
+		kid: "k2",
+	};
+
+	const sign = (privateKey: CryptoKey, kid: string) =>
+		new SignJWT({})
+			.setProtectedHeader({ alg: "RS256", kid })
+			.setIssuer(issuer)
+			.setAudience(clientId)
+			.setSubject("user-1")
+			.setExpirationTime("5m")
+			.setIssuedAt()
+			.sign(privateKey);
+	const validate = (token: string, endpoint: string) =>
+		validateOIDCIdToken(
+			token,
+			endpoint,
+			{ audience: clientId, issuer },
+			() => true,
+		);
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	it("fetches the JWKS once across consecutive sign-ins", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ keys: [firstJwk] }));
+		vi.stubGlobal("fetch", fetchMock);
+		const endpoint = "https://idp.example.com/jwks-once";
+
+		await validate(await sign(first.privateKey, "k1"), endpoint);
+		await validate(await sign(first.privateKey, "k1"), endpoint);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps separate caches per JWKS endpoint", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ keys: [firstJwk] }));
+		vi.stubGlobal("fetch", fetchMock);
+
+		await validate(
+			await sign(first.privateKey, "k1"),
+			"https://idp.example.com/jwks-a",
+		);
+		await validate(
+			await sign(first.privateKey, "k1"),
+			"https://idp.example.com/jwks-b",
+		);
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("refetches for an unknown kid only after the cooldown", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		let keys = [firstJwk];
+		const fetchMock = vi.fn(async () => Response.json({ keys }));
+		vi.stubGlobal("fetch", fetchMock);
+		const endpoint = "https://idp.example.com/jwks-rotate";
+
+		await validate(await sign(first.privateKey, "k1"), endpoint);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		keys = [firstJwk, secondJwk];
+		const rotated = await sign(second.privateKey, "k2");
+		await expect(validate(rotated, endpoint)).rejects.toThrow();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		vi.setSystemTime(Date.now() + 31_000);
+		await expect(validate(rotated, endpoint)).resolves.toMatchObject({
+			payload: { sub: "user-1" },
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+});
