@@ -2501,8 +2501,109 @@ describe("Prisma v7 compatibility", () => {
 
 			expect(schema.code).toContain('provider = "prisma-client"');
 			expect(schema.code).not.toContain('provider = "prisma-client-js"');
+			// Prisma 7's `prisma-client` generator requires an explicit output
+			// (relative to the schema file, which here sits in the project root)
+			expect(schema.code).toContain('output   = "src/generated/prisma"');
 			// Prisma v7+ should not include url in datasource (configured in prisma.config.ts)
 			expect(schema.code).not.toContain("url");
+		} finally {
+			process.chdir(originalCwd);
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13070
+	 */
+	it("should resolve the prisma v7 generator output relative to the schema file", async () => {
+		const originalCwd = process.cwd();
+		const tmpDir = fs.realpathSync(
+			fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-output-")),
+		);
+
+		try {
+			fs.writeFileSync(
+				path.join(tmpDir, "package.json"),
+				JSON.stringify({ dependencies: { prisma: "^7.0.0" } }),
+			);
+			process.chdir(tmpDir);
+
+			const run = (file?: string) =>
+				generatePrismaSchema({
+					file,
+					adapter: prismaAdapter(
+						{},
+						{ provider: "postgresql" },
+					)({} as BetterAuthOptions),
+					options: {
+						database: prismaAdapter({}, { provider: "postgresql" }),
+						plugins: [],
+					},
+				});
+
+			const outputOf = (code: string | undefined) =>
+				code?.match(/output\s*=\s*"([^"]+)"/)?.[1];
+
+			expect(outputOf((await run()).code)).toBe("../src/generated/prisma");
+			expect(outputOf((await run("db/schema.prisma")).code)).toBe(
+				"../src/generated/prisma",
+			);
+			expect(outputOf((await run("a/b/schema.prisma")).code)).toBe(
+				"../../src/generated/prisma",
+			);
+			expect(
+				outputOf((await run(path.join(tmpDir, "prisma/schema.prisma"))).code),
+			).toBe("../src/generated/prisma");
+
+			// schema dir equals the output dir: Prisma rejects an empty output
+			expect(
+				outputOf(
+					(await run(path.join(tmpDir, "src/generated/prisma/schema.prisma")))
+						.code,
+				),
+			).toBe(".");
+		} finally {
+			process.chdir(originalCwd);
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13070
+	 */
+	it("should resolve the prisma v7 output from the passed cwd, not process.cwd()", async () => {
+		const originalCwd = process.cwd();
+		const tmpDir = fs.realpathSync(
+			fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-cwd-")),
+		);
+		// Project dir (has prisma 7 in package.json) differs from process.cwd()
+		const projectDir = path.join(tmpDir, "apps/web");
+		const elsewhere = path.join(tmpDir, "elsewhere");
+		fs.mkdirSync(path.join(projectDir, "prisma"), { recursive: true });
+		fs.mkdirSync(elsewhere, { recursive: true });
+		fs.writeFileSync(
+			path.join(projectDir, "package.json"),
+			JSON.stringify({ dependencies: { prisma: "^7.0.0" } }),
+		);
+		// process.cwd() has no prisma, so a lookup there would pick prisma-client-js
+		fs.writeFileSync(path.join(elsewhere, "package.json"), "{}");
+
+		try {
+			process.chdir(elsewhere);
+			const schema = await generatePrismaSchema({
+				file: path.join(projectDir, "prisma/schema.prisma"),
+				cwd: projectDir,
+				adapter: prismaAdapter(
+					{},
+					{ provider: "postgresql" },
+				)({} as BetterAuthOptions),
+				options: {
+					database: prismaAdapter({}, { provider: "postgresql" }),
+					plugins: [],
+				},
+			});
+			expect(schema.code).toContain('provider = "prisma-client"');
+			expect(schema.code).toContain('output   = "../src/generated/prisma"');
 		} finally {
 			process.chdir(originalCwd);
 			fs.rmSync(tmpDir, { recursive: true });
@@ -2550,6 +2651,8 @@ describe("Prisma v7 compatibility", () => {
 			// Check that the schema uses prisma-client-js for v5
 			expect(schema.code).toContain('provider = "prisma-client-js"');
 			expect(schema.code).not.toContain('provider = "prisma-client"');
+			// The pre-v7 template is unchanged: no generator output is added
+			expect(schema.code).not.toContain("output");
 		} finally {
 			// Restore original directory
 			process.chdir(originalCwd);
