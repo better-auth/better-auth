@@ -435,7 +435,7 @@ async function applyProjectionReconcile(
 ): Promise<void> {
 	requireProjectionReconcile(projection);
 	if (states.length === 0) return;
-	const reconcileUserBatch = projection.reconcileUserBatch;
+	const reconcileUserBatch = projection.reconcileUserBatch?.bind(projection);
 	if (reconcileUserBatch) {
 		await runSCIMApplicationCallback(
 			() => reconcileUserBatch(states, { database }),
@@ -443,7 +443,7 @@ async function applyProjectionReconcile(
 		);
 		return;
 	}
-	const reconcileUser = projection.reconcileUser;
+	const reconcileUser = projection.reconcileUser?.bind(projection);
 	if (!reconcileUser) return;
 	for (const state of states) {
 		await runSCIMApplicationCallback(
@@ -601,6 +601,7 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 			scimUserId: string;
 			userId?: string;
 		}) {
+			if (options.projection) requireProjectionReconcile(options.projection);
 			const subject = input.userId
 				? {
 						id: input.scimUserId,
@@ -660,6 +661,7 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 			scimUserIds: readonly string[];
 			subjectLocksAcquired?: boolean;
 		}) {
+			if (options.projection) requireProjectionReconcile(options.projection);
 			const scimUserIds = [...new Set(input.scimUserIds)];
 			if (scimUserIds.length === 0) return;
 			if (!input.subjectLocksAcquired) {

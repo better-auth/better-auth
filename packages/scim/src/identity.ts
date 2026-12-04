@@ -557,8 +557,8 @@ async function applyIdentityReconcile(
 	states: readonly SCIMIdentityState[],
 	database: DBTransactionAdapter,
 ): Promise<void> {
-	if (states.length === 0) return;
-	const reconcileUserBatch = identity?.reconcileUserBatch;
+	if (!identity || states.length === 0) return;
+	const reconcileUserBatch = identity.reconcileUserBatch?.bind(identity);
 	if (reconcileUserBatch) {
 		await runSCIMApplicationCallback(
 			() => reconcileUserBatch(states, { database }),
@@ -566,7 +566,7 @@ async function applyIdentityReconcile(
 		);
 		return;
 	}
-	const reconcileUser = identity?.reconcileUser;
+	const reconcileUser = identity.reconcileUser?.bind(identity);
 	if (!reconcileUser) return;
 	for (const state of states) {
 		await runSCIMApplicationCallback(
