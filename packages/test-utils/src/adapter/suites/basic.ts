@@ -602,6 +602,21 @@ export const getNormalTestSuiteTests = (
 			expect(result?.createdAt).toBeInstanceOf(Date);
 			expect(result?.createdAt).toEqual(user.createdAt);
 		},
+		"findOne - should find model with an equal but separate date": async () => {
+			// a `Date` built from the same instant is a different object, so it has to be matched by value
+			const [user] = await insertRandom("user");
+			const result = await adapter.findOne<User>({
+				model: "user",
+				where: [
+					{
+						field: "createdAt",
+						value: new Date(user.createdAt.getTime()),
+						operator: "eq",
+					},
+				],
+			});
+			expect(result).toEqual(user);
+		},
 		"findOne - should perform backwards joins": async () => {
 			const user = await adapter.create<User>({
 				model: "user",
