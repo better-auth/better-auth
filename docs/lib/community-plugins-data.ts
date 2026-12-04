@@ -572,4 +572,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/mailkite.png",
 		},
 	},
+	{
+		name: "@seereal/better-auth",
+		url: "https://github.com/SeeReal-email/integrations/tree/main/better-auth",
+		description:
+			"Blocks disposable, undeliverable and mistyped emails at sign-up, magic link, email OTP and change email using the SeeReal API. Fails open if the API is slow or down.",
+		author: {
+			name: "SeeReal",
+			github: "SeeReal-email",
+			avatar: "https://github.com/SeeReal-email.png",
+		},
+	},
 ];
