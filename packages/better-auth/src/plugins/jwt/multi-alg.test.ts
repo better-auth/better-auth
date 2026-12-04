@@ -496,7 +496,7 @@ describe("pre-1.7 keys keep their own algorithm", () => {
 				jwt({
 					jwks: {
 						disablePrivateKeyEncryption: true,
-						keyPairConfig: { alg: "RS256" },
+						keyPairConfig: { alg: "PS256" },
 					},
 				}),
 			],
@@ -512,14 +512,14 @@ describe("pre-1.7 keys keep their own algorithm", () => {
 			body: { payload: { sub: "u1" } },
 		});
 		expect(decodeProtectedHeader(token)).toMatchObject({
-			alg: "RS256",
+			alg: "PS256",
 			kid: legacy.id,
 		});
 		await expect(
 			auth.api.verifyJWT({ body: { token } }),
 		).resolves.toMatchObject({ payload: { sub: "u1" } });
 		const jwks = await auth.api.getJwks();
-		expect(jwks.keys).toMatchObject([{ kid: legacy.id, alg: "RS256" }]);
+		expect(jwks.keys).toMatchObject([{ kid: legacy.id, alg: "PS256" }]);
 	});
 });
 

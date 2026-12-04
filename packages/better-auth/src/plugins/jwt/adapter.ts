@@ -118,8 +118,8 @@ export const getJwksAdapter = (
 			if (!candidates) return undefined;
 			const now = new Date();
 			return candidates
-				.filter((k) => getKeyAlg(k, options) === alg)
 				.filter((k) => !k.expiresAt || k.expiresAt > now)
+				.filter((k) => getKeyAlg(k, options) === alg)
 				.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
 		},
 		createJwk: async (ctx: GenericEndpointContext, webKey: Omit<Jwk, "id">) => {
