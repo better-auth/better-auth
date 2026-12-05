@@ -119,8 +119,10 @@ export const requestPasswordReset = createAuthEndpoint(
 			const sendResetPasswordNoAccount =
 				ctx.context.options.emailAndPassword.sendResetPasswordNoAccount;
 			if (sendResetPasswordNoAccount) {
-				// Defer so a synchronous throw takes the same path as
-				// sendResetPassword, and does not change the response.
+				// A synchronous throw here would leave the handler, the way
+				// sendResetPassword does. Start the callback in a microtask so
+				// that throw rejects the promise. runInBackgroundOrAwait logs
+				// the rejection, and the response stays the same.
 				await ctx.context.runInBackgroundOrAwait(
 					Promise.resolve().then(() =>
 						sendResetPasswordNoAccount({ email }, ctx.request),

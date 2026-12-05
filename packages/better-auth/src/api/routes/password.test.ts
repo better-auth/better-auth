@@ -421,7 +421,7 @@ describe("forgot password", async () => {
 				async sendResetPassword() {
 					await mockSendEmail();
 				},
-				async sendResetPasswordNoAccount() {
+				sendResetPasswordNoAccount() {
 					throw new Error("mailbox missing");
 				},
 			},
