@@ -116,6 +116,17 @@ export const requestPasswordReset = createAuthEndpoint(
 				"dummy-verification-token",
 			);
 			ctx.context.logger.warn("Reset Password: User not found");
+			const sendResetPasswordNoAccount =
+				ctx.context.options.emailAndPassword.sendResetPasswordNoAccount;
+			if (sendResetPasswordNoAccount) {
+				// Defer so a synchronous throw takes the same path as
+				// sendResetPassword, and does not change the response.
+				await ctx.context.runInBackgroundOrAwait(
+					Promise.resolve().then(() =>
+						sendResetPasswordNoAccount({ email }, ctx.request),
+					),
+				);
+			}
 			return ctx.json({
 				status: true,
 				message:
