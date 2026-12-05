@@ -16,7 +16,13 @@ import {
 import type { BetterFetchOption } from "@better-fetch/fetch";
 import { betterFetch } from "@better-fetch/fetch";
 import type { JWKSCacheInput } from "jose";
-import { createRemoteJWKSet, customFetch, jwksCache } from "jose";
+import {
+	createRemoteJWKSet,
+	customFetch,
+	decodeProtectedHeader,
+	errors,
+	jwksCache,
+} from "jose";
 import type { OIDCConfig } from "../types";
 import type {
 	DiscoverOIDCConfigParams,
@@ -422,24 +428,63 @@ export function assertOIDCAuthorizedParty(
 const MAX_JWKS_CACHE_ENTRIES = 100;
 
 /**
+ * Minimum time between forced key refreshes for one endpoint. Matches jose's
+ * default cooldown for an unknown `kid`, and stops forged tokens from making
+ * every request refetch the provider's keys.
+ */
+const FORCED_REFRESH_COOLDOWN_MS = 30_000;
+
+interface JWKSCacheEntry {
+	cache: JWKSCacheInput;
+	lastForcedRefresh: number;
+}
+
+/**
  * Fetched JWKS key sets, keyed by endpoint. jose keeps its cache on the
  * resolver, so a new resolver per sign-in would refetch the keys every time.
  * Passing a shared cache object lets jose reuse keys (10 min max age, 30 s
  * cooldown before refetching for an unknown `kid`).
+ *
+ * Map order tracks recency, so the entry evicted at the size limit is the least
+ * recently used endpoint.
  */
-const jwksCaches = new Map<string, JWKSCacheInput>();
+const jwksCaches = new Map<string, JWKSCacheEntry>();
 
-function getJWKSCache(jwksEndpoint: string): JWKSCacheInput {
-	let cache = jwksCaches.get(jwksEndpoint);
-	if (!cache) {
+function getJWKSCacheEntry(jwksEndpoint: string): JWKSCacheEntry {
+	let entry = jwksCaches.get(jwksEndpoint);
+	if (entry) {
+		// Re-insert on hit so eviction drops the least recently used endpoint.
+		jwksCaches.delete(jwksEndpoint);
+	} else {
 		if (jwksCaches.size >= MAX_JWKS_CACHE_ENTRIES) {
 			const oldest = jwksCaches.keys().next().value;
 			if (oldest !== undefined) jwksCaches.delete(oldest);
 		}
-		cache = {};
-		jwksCaches.set(jwksEndpoint, cache);
+		entry = { cache: {}, lastForcedRefresh: 0 };
 	}
-	return cache;
+	jwksCaches.set(jwksEndpoint, entry);
+	return entry;
+}
+
+/**
+ * A token without `kid` can match a stale cached key after the provider
+ * rotates keys. jose then fails the signature instead of refetching, so allow
+ * one bounded refresh and retry for that case.
+ */
+function shouldRefreshJWKS(
+	error: unknown,
+	token: string,
+	entry: JWKSCacheEntry,
+): boolean {
+	if (!(error instanceof errors.JWSSignatureVerificationFailed)) return false;
+	if (Date.now() - entry.lastForcedRefresh < FORCED_REFRESH_COOLDOWN_MS) {
+		return false;
+	}
+	try {
+		return decodeProtectedHeader(token).kid === undefined;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -455,16 +500,26 @@ export async function validateOIDCIdToken(
 	},
 	isTrustedOrigin: (url: string) => boolean,
 ) {
-	const jwks = createRemoteJWKSet(new URL(jwksEndpoint), {
-		[jwksCache]: getJWKSCache(jwksEndpoint),
-		[customFetch]: (url, init) =>
-			fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin),
-	});
-	const verified = await verifyIdToken(token, {
-		jwks,
-		audience: options.audience,
-		issuer: options.issuer,
-	});
+	const entry = getJWKSCacheEntry(jwksEndpoint);
+	const verify = () =>
+		verifyIdToken(token, {
+			jwks: createRemoteJWKSet(new URL(jwksEndpoint), {
+				[jwksCache]: entry.cache,
+				[customFetch]: (url, init) =>
+					fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin),
+			}),
+			audience: options.audience,
+			issuer: options.issuer,
+		});
+	let verified: Awaited<ReturnType<typeof verify>>;
+	try {
+		verified = await verify();
+	} catch (error) {
+		if (!shouldRefreshJWKS(error, token, entry)) throw error;
+		entry.lastForcedRefresh = Date.now();
+		entry.cache = {};
+		verified = await verify();
+	}
 	assertOIDCAuthorizedParty(verified.payload, options.audience);
 	return verified;
 }
