@@ -15,6 +15,7 @@ import {
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
 import type {
+	GenericEndpointContext,
 	PrivateKeyJwtSigningAlgorithm,
 	TokenEndpointAuth,
 } from "better-auth";
@@ -1343,6 +1344,17 @@ function getOIDCErrorDescription(error: unknown, fallback: string): string {
 	return fallback;
 }
 
+function redirectToOIDCError(
+	ctx: GenericEndpointContext,
+	errorURL: string,
+	error: string,
+	description?: string,
+): never {
+	const params = new URLSearchParams({ error });
+	if (description) params.set("error_description", description);
+	throw ctx.redirect(appendQueryParams(errorURL, params));
+}
+
 /**
  * Core OIDC callback handler logic, shared between the per-provider and
  * shared callback endpoints. Resolves the provider, exchanges the
@@ -1377,14 +1389,8 @@ async function handleOIDCCallback(
 			stateData.serverContext?.[SSO_PROVIDER_STATE_KEY],
 		);
 	const { callbackURL, errorURL, newUserURL, requestSignUp } = stateData;
-	const redirectOIDCError = (error: string, description?: string): never => {
-		const baseURL = errorURL || callbackURL;
-		const params = new URLSearchParams({ error });
-		if (description) params.set("error_description", description);
-		const redirectURL = appendQueryParams(baseURL, params);
-
-		throw ctx.redirect(redirectURL);
-	};
+	const redirectOIDCError = (error: string, description?: string) =>
+		redirectToOIDCError(ctx, errorURL || callbackURL, error, description);
 	if (!code || error) {
 		return redirectOIDCError(
 			error || "invalid_request",
@@ -1953,17 +1959,28 @@ async function resolveOIDCProvider(
 }
 
 /**
- * Restarts the OAuth flow server-side when a stateless callback arrives for
- * an OIDC provider that opted into IDP-initiated flows. Silently returns
- * otherwise, letting the normal handler produce its error redirect.
+ * For an opted-in provider, forwards a stateless denial to the error page
+ * or restarts authorization with fresh state when a code arrived. Falls
+ * through to normal state validation if the provider has not opted in or
+ * authorization cannot be restarted.
  */
-async function bounceIfIdpInitiated(
-	ctx: any,
+async function handleIdpInitiatedOIDCCallback(
+	ctx: GenericEndpointContext & {
+		query: z.infer<typeof callbackSSOQuerySchema>;
+	},
 	options: SSOOptions | undefined,
 	providerId: string,
 ) {
 	const provider = await resolveOIDCProvider(ctx, options, providerId);
 	if (!provider?.oidcConfig?.allowIdpInitiated) return;
+
+	const { code, error, error_description } = ctx.query;
+	if (!code && error) {
+		const errorURL =
+			ctx.context.options.onAPIError?.errorURL ||
+			`${ctx.context.baseURL}/error`;
+		return redirectToOIDCError(ctx, errorURL, error, error_description);
+	}
 
 	let config = provider.oidcConfig;
 	try {
@@ -2015,8 +2032,9 @@ export const callbackSSO = (options?: SSOOptions) => {
 		callbackSSOEndpointConfig,
 		async (ctx) => {
 			const providerId = ctx.params.providerId;
-			if (ctx.query.state === undefined && ctx.query.code) {
-				await bounceIfIdpInitiated(ctx, options, providerId);
+			const { state, code, error } = ctx.query;
+			if (state === undefined && (code || error)) {
+				await handleIdpInitiatedOIDCCallback(ctx, options, providerId);
 			}
 			return handleOIDCCallback(ctx, options, providerId);
 		},
