@@ -84,16 +84,19 @@ export interface OAuthProxyOptions {
 	secret?: string | SecretConfig | undefined;
 	/**
 	 * Whether to skip verifying the signed OAuth state cookie on the proxy
-	 * completion hand-back.
+	 * completion hand-back when using `storeStateStrategy: "database"` (the default).
 	 *
-	 * Defaults to `true` for backwards compatibility with topologies where
-	 * the hand-back host differs from the host that started sign-in and
-	 * therefore does not receive the state cookie. In that mode the
-	 * hand-back URL acts as a short-lived bearer token (valid for `maxAge`).
+	 * Defaults to `true` for backwards compatibility with database-backed
+	 * topologies where the hand-back host differs from the host that started
+	 * sign-in and therefore does not receive the state cookie. In that mode
+	 * the hand-back URL acts as a short-lived bearer token (valid for `maxAge`).
 	 *
 	 * Set to `false` when the hand-back host is the same origin that started
 	 * sign-in so the signed state cookie is verified on completion, binding
 	 * the hand-back to the browser that initiated the flow.
+	 *
+	 * This option has no effect with `storeStateStrategy: "cookie"`, where
+	 * `parseGenericState` always requires the encrypted `oauth_state` cookie.
 	 *
 	 * @default true
 	 */
