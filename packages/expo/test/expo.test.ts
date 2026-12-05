@@ -152,6 +152,23 @@ describe("expo", async () => {
 		expect(expoWebBrowser.openAuthSessionAsync).not.toHaveBeenCalled();
 	});
 
+	it("should not open the browser for email sign-in with an https callbackURL", async () => {
+		const expoWebBrowser = await import("expo-web-browser");
+		vi.mocked(expoWebBrowser.openAuthSessionAsync).mockClear();
+
+		const signIn = await client.signIn.email({
+			email: testUser.email,
+			password: testUser.password,
+			callbackURL: "https://app.example.com/dashboard",
+		});
+
+		expect(signIn.data).toMatchObject({
+			redirect: true,
+			url: "https://app.example.com/dashboard",
+		});
+		expect(expoWebBrowser.openAuthSessionAsync).not.toHaveBeenCalled();
+	});
+
 	it("should use the scheme to open the browser", async () => {
 		const { data: res } = await client.signIn.social({
 			provider: "google",
