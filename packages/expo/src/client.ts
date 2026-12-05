@@ -380,8 +380,14 @@ export const expoClient = (opts: ExpoClientOptions) => {
 						const isSignInRequest =
 							pathname.endsWith("/sign-in") || pathname.includes("/sign-in/");
 						const isLinkSocialRequest = pathname.endsWith("/link-social");
+						// Email and username sign-in also return `redirect`, with the
+						// callback URL; the authorization proxy only accepts https URLs.
+						const isAuthorizationURL =
+							typeof context.data?.url === "string" &&
+							/^https:\/\//i.test(context.data.url);
 						if (
 							context.data?.redirect &&
+							isAuthorizationURL &&
 							(isSignInRequest || isLinkSocialRequest) &&
 							!context.request?.body.includes("idToken") // id token is used for silent sign-in
 						) {
