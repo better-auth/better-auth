@@ -82,6 +82,22 @@ export interface OAuthProxyOptions {
 	 * the same `secret` value.
 	 */
 	secret?: string | SecretConfig | undefined;
+	/**
+	 * Whether to skip verifying the signed OAuth state cookie on the proxy
+	 * completion hand-back.
+	 *
+	 * Defaults to `true` for backwards compatibility with topologies where
+	 * the hand-back host differs from the host that started sign-in and
+	 * therefore does not receive the state cookie. In that mode the
+	 * hand-back URL acts as a short-lived bearer token (valid for `maxAge`).
+	 *
+	 * Set to `false` when the hand-back host is the same origin that started
+	 * sign-in so the signed state cookie is verified on completion, binding
+	 * the hand-back to the browser that initiated the flow.
+	 *
+	 * @default true
+	 */
+	skipStateCookieCheck?: boolean | undefined;
 }
 
 /**
@@ -132,10 +148,11 @@ type PassthroughPayload = z.infer<typeof passthroughPayloadSchema>;
 const restoreOAuthProxyState = async (
 	ctx: GenericEndpointContext,
 	state: string,
+	skipStateCookieCheck: boolean,
 ) => {
 	try {
 		const stateData = await parseGenericState(ctx, state, {
-			skipStateCookieCheck: true,
+			skipStateCookieCheck,
 		});
 		await setOAuthState(stateData);
 		return stateData;
@@ -164,6 +181,7 @@ const oauthCallbackQuerySchema = z.object({
 
 export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 	const maxAge = opts?.maxAge ?? 60; // Default 60 seconds
+	const skipStateCookieCheck = opts?.skipStateCookieCheck ?? true;
 	const getEncryptionKey = (
 		ctx: GenericEndpointContext,
 		purpose: EncryptionPurpose,
@@ -235,7 +253,11 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 				throw redirectOnError(ctx, errorURL, "payload_expired");
 			}
 
-			const stateData = await restoreOAuthProxyState(ctx, payload.state);
+			const stateData = await restoreOAuthProxyState(
+				ctx,
+				payload.state,
+				skipStateCookieCheck,
+			);
 			if (!stateData) {
 				throw redirectOnError(ctx, errorURL, "state_mismatch");
 			}
