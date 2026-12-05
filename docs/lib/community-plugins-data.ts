@@ -583,4 +583,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/SeeReal-email.png",
 		},
 	},
+	{
+		name: "@xiphub/xipwallet-better-auth",
+		url: "https://www.npmjs.com/package/@xiphub/xipwallet-better-auth",
+		description:
+			"Sign in with XipWallet: the person uses their passkey in XipWallet's pop-up, and their user is found or made by their wallet's address.",
+		author: {
+			name: "XipHub",
+			github: "XipHubHQ",
+			avatar: "https://github.com/XipHubHQ.png",
+		},
+	},
 ];
