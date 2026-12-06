@@ -727,13 +727,14 @@ The passkey plugin now applies `authenticatorSelection.userVerification` to auth
 
 ### Passkeys use SimpleWebAuthn 14
 
-The passkey plugin now depends on SimpleWebAuthn 14, which requires Node.js 22 or newer, or Deno 2.4 or newer. On runtimes that support ML-DSA, registration options list ML-DSA-44 as the preferred algorithm, ahead of the algorithms offered before. Registration verification accepts the same algorithms that registration offers, so it no longer accepts algorithms the plugin never offered. Passkeys that users already registered keep working.
+The passkey plugin now depends on SimpleWebAuthn 14, which requires Node.js 22 or newer, or Deno 2.4 or newer. On runtimes that support ML-DSA, the default registration options list ML-DSA-44 as the preferred algorithm, ahead of the algorithms offered before. Registration verification accepts the same algorithms that registration offers, so it no longer accepts algorithms the plugin never offered. Passkeys that users already registered keep working.
 
 The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come from version 14. `AuthenticatorTransportFuture` no longer exists, and credential `transports` fields are typed as `string[]`.
 
 **What to do:**
 
 - Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
 - Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification

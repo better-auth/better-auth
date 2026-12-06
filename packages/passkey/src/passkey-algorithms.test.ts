@@ -1,4 +1,5 @@
 import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/server";
+import { SettingsService } from "@simplewebauthn/server";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
 import { createAuthenticator } from "../test/webauthn";
@@ -32,10 +33,17 @@ async function registerES512(supportedAlgorithmIDs?: number[]) {
 }
 
 describe("passkey registration algorithms", () => {
-	it("offers the default algorithms and still accepts ES512 by default", async () => {
+	it("prefers ML-DSA-44 when supported and rejects unoffered ES512 by default", async () => {
 		const { offered, registration } = await registerES512();
-		expect(offered).toEqual([-8, -7, -257]);
-		expect(registration.error).toBeNull();
+		expect(offered).toEqual(
+			SettingsService.runtimeSupportsPQC()
+				? [-48, -8, -7, -257]
+				: [-8, -7, -257],
+		);
+		expect(registration.error).toMatchObject({
+			status: 400,
+			code: "FAILED_TO_VERIFY_REGISTRATION",
+		});
 	});
 
 	it("offers the configured algorithms in preference order", async () => {
@@ -44,8 +52,9 @@ describe("passkey registration algorithms", () => {
 		expect(registration.error).toBeNull();
 	});
 
-	it("rejects a credential whose algorithm is excluded", async () => {
-		const { registration } = await registerES512([-8, -7, -257]);
+	it("offers only the configured classical algorithms and rejects excluded credentials", async () => {
+		const { offered, registration } = await registerES512([-8, -7, -257]);
+		expect(offered).toEqual([-8, -7, -257]);
 		expect(registration.error).toMatchObject({
 			status: 400,
 			code: "FAILED_TO_VERIFY_REGISTRATION",
