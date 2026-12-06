@@ -16,6 +16,7 @@ import { emailOTP } from "../email-otp";
 import { magicLink } from "../magic-link";
 import { TWO_FACTOR_ERROR_CODES, twoFactor, twoFactorClient } from ".";
 import type { TwoFactorTable, UserWithTwoFactor } from "./types";
+import { defaultKeyHasher } from "./utils";
 
 describe("two-factor enrollment session authority", () => {
 	it("does not complete TOTP enrollment after the source session is revoked", async () => {
@@ -866,6 +867,55 @@ describe("OTP eligibility after authenticator verification", () => {
 			}),
 		).toThrow("otpOptions.disableWhenTOTPVerified requires TOTP to be enabled");
 	});
+
+	it.each(["delivery", "verification"] as const)(
+		"checks enrollment again before OTP %s",
+		async (operation) => {
+			const hash = vi.fn(defaultKeyHasher);
+			const deliver = vi.fn<(code: string) => void>();
+			const { auth, signInWithTestUser, testUser } = await getTestInstance({
+				plugins: [
+					twoFactor({
+						otpOptions: {
+							disableWhenTOTPVerified: true,
+							storeOTP: { hash },
+							sendOTP: ({ otp }) => deliver(otp),
+						},
+					}),
+				],
+			});
+			const { headers, user } = await signInWithTestUser();
+			await auth.api.enableTwoFactor({
+				headers,
+				body: { password: testUser.password, method: "totp" },
+			});
+			if (operation === "verification") {
+				await auth.api.sendTwoFactorOTP({ headers });
+			}
+
+			const { adapter } = await auth.$context;
+			hash.mockImplementationOnce(async (code) => {
+				await adapter.update({
+					model: "twoFactor",
+					where: [{ field: "userId", value: user.id }],
+					update: { verified: true },
+				});
+				return defaultKeyHasher(code);
+			});
+			const response =
+				operation === "delivery"
+					? await auth.api.sendTwoFactorOTP({ headers, asResponse: true })
+					: await auth.api.verifyTwoFactorOTP({
+							headers,
+							body: { code: deliver.mock.lastCall![0] },
+							asResponse: true,
+						});
+
+			expect(response.status).toBe(403);
+			expect(await response.json()).toMatchObject({ code: "OTP_NOT_ENABLED" });
+			expect(deliver).toHaveBeenCalledTimes(operation === "delivery" ? 0 : 1);
+		},
+	);
 
 	it.each([
 		{ policy: "enabled", disableWhenTOTPVerified: true },

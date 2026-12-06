@@ -256,6 +256,10 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
 				);
 			}
+			// Hashing and storing the code can outlive an enrollment in another session.
+			if (opts.disableWhenTOTPVerified) {
+				await getEnrollmentForOTP(ctx, session.user.id);
+			}
 			const sendOTPResult = options.sendOTP(
 				{ user: session.user as UserWithTwoFactor, otp: code },
 				ctx,
@@ -400,6 +404,10 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 			if (isCodeValid) {
 				if (isSignIn && twoFactor) {
 					await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
+				}
+				// Recheck after code consumption and comparison, before granting access.
+				if (opts.disableWhenTOTPVerified) {
+					await getEnrollmentForOTP(ctx, session.user.id);
 				}
 				// Leave the row consumed: a valid OTP is single-use.
 				if (!session.user.twoFactorEnabled) {
