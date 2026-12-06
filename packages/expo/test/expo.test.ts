@@ -152,6 +152,24 @@ describe("expo", async () => {
 		expect(expoWebBrowser.openAuthSessionAsync).not.toHaveBeenCalled();
 	});
 
+	it("should not throw for a form-encoded email sign-in with a callbackURL", async () => {
+		const expoWebBrowser = await import("expo-web-browser");
+		vi.mocked(expoWebBrowser.openAuthSessionAsync).mockClear();
+
+		const signIn = await client.$fetch("/sign-in/email", {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				email: testUser.email,
+				password: testUser.password,
+				callbackURL: "/dashboard",
+			}).toString(),
+		});
+
+		expect(signIn.error).toBeNull();
+		expect(expoWebBrowser.openAuthSessionAsync).not.toHaveBeenCalled();
+	});
+
 	it("should not open the browser for email sign-in with an https callbackURL", async () => {
 		const expoWebBrowser = await import("expo-web-browser");
 		vi.mocked(expoWebBrowser.openAuthSessionAsync).mockClear();

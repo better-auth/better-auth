@@ -380,21 +380,22 @@ export const expoClient = (opts: ExpoClientOptions) => {
 						const isSignInRequest =
 							pathname.endsWith("/sign-in") || pathname.includes("/sign-in/");
 						const isLinkSocialRequest = pathname.endsWith("/link-social");
+						// Email and username sign-in also return `redirect`, with the
+						// callback URL instead of a provider URL. The authorization proxy
+						// only accepts https provider URLs.
+						const signInURL = context.data?.url;
 						if (
 							context.data?.redirect &&
 							(isSignInRequest || isLinkSocialRequest) &&
-							!context.request?.body.includes("idToken") // id token is used for silent sign-in
+							!context.request?.body.includes("idToken") && // id token is used for silent sign-in
+							typeof signInURL === "string" &&
+							/^https:\/\//i.test(signInURL)
 						) {
-							const callbackURL = JSON.parse(context.request.body)?.callbackURL;
-							// Email and username sign-in also return `redirect`, with the
-							// callback URL instead of a provider URL. The authorization proxy
-							// only accepts https provider URLs.
-							const signInURL = context.data?.url;
-							if (
-								typeof signInURL !== "string" ||
-								!/^https:\/\//i.test(signInURL) ||
-								signInURL === callbackURL
-							) {
+							let callbackURL: string | undefined;
+							try {
+								callbackURL = JSON.parse(context.request.body)?.callbackURL;
+							} catch {}
+							if (signInURL === callbackURL) {
 								return;
 							}
 							const to = callbackURL;
