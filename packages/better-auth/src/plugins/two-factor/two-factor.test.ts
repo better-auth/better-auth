@@ -884,21 +884,31 @@ describe("OTP eligibility after authenticator verification", () => {
 					}),
 				],
 			});
-			const { headers, user } = await signInWithTestUser();
+			const signedIn = await signInWithTestUser();
 			await auth.api.enableTwoFactor({
-				headers,
+				headers: signedIn.headers,
 				body: { password: testUser.password, method: "totp" },
 			});
+			await auth.api.enableTwoFactor({
+				headers: signedIn.headers,
+				body: { password: testUser.password, method: "otp" },
+			});
+			const pending = await auth.api.signInEmail({
+				body: { email: testUser.email, password: testUser.password },
+				asResponse: true,
+			});
+			const headers = convertSetCookieToCookie(pending.headers);
 			if (operation === "verification") {
 				await auth.api.sendTwoFactorOTP({ headers });
 			}
 
 			const { adapter } = await auth.$context;
+			const where = [{ field: "userId", value: signedIn.user.id }];
 			hash.mockImplementationOnce(async (code) => {
 				await adapter.update({
 					model: "twoFactor",
-					where: [{ field: "userId", value: user.id }],
-					update: { verified: true },
+					where,
+					update: { verified: true, failedVerificationCount: 2 },
 				});
 				return defaultKeyHasher(code);
 			});
@@ -913,6 +923,9 @@ describe("OTP eligibility after authenticator verification", () => {
 
 			expect(response.status).toBe(403);
 			expect(await response.json()).toMatchObject({ code: "OTP_NOT_ENABLED" });
+			expect(
+				await adapter.findOne<TwoFactorTable>({ model: "twoFactor", where }),
+			).toMatchObject({ failedVerificationCount: 2 });
 			expect(deliver).toHaveBeenCalledTimes(operation === "delivery" ? 0 : 1);
 		},
 	);

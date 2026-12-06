@@ -402,12 +402,12 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				new TextEncoder().encode(inputValue),
 			);
 			if (isCodeValid) {
-				if (isSignIn && twoFactor) {
-					await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
-				}
-				// Recheck after code consumption and comparison, before granting access.
+				// Recheck after code consumption and comparison, before recording a success.
 				if (opts.disableWhenTOTPVerified) {
 					await getEnrollmentForOTP(ctx, session.user.id);
+				}
+				if (isSignIn && twoFactor) {
+					await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
 				}
 				// Leave the row consumed: a valid OTP is single-use.
 				if (!session.user.twoFactorEnabled) {
