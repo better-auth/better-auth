@@ -1,5 +1,4 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { shake256 } from "@noble/hashes/sha3.js";
 import { APIError } from "better-auth/api";
 import {
 	generateRandomString,
@@ -17,10 +16,11 @@ import {
 	isDpopProofError,
 	verifyDpopProof,
 } from "better-auth/oauth2";
+import type { JwtOptions, ResolvedSigningKey } from "better-auth/plugins";
 import { resolveSigningKey, signJWT, toExpJWT } from "better-auth/plugins";
 import type { Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
-import { base64url, decodeProtectedHeader, SignJWT } from "jose";
+import { decodeProtectedHeader, SignJWT } from "jose";
 import {
 	LEVEL_0_ACR,
 	stripReservedIdTokenClaims,
@@ -37,6 +37,8 @@ import { isUserDelegatedScope } from "./oauthClient/client-credentials";
 import type { ResolvedResourcePolicy } from "./resources";
 import { resolveResourcePolicy } from "./resources";
 import { getSupportedClaims, STANDARD_CLAIM_NAMES } from "./standard-claims";
+import type { TokenHashDigest, TokenHashSigner } from "./token-hash";
+import { computeTokenHash, resolveTokenHashDigest } from "./token-hash";
 import type {
 	Confirmation,
 	OAuthAuthenticatedClient,
@@ -303,44 +305,68 @@ async function createJwtAccessToken(
 	});
 }
 
+const warnedUnlistedTokenHashAlgorithms = new Set<string>();
+
 /**
+ * Computes an ID Token hash claim (`at_hash`, `c_hash`) for the key that signs
+ * the ID Token, per OpenID Connect Token Hash Algorithms 1.0.
+ *
  * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html
  */
 async function computeOidcHash(
+	ctx: GenericEndpointContext,
 	token: string,
-	signingAlg: string,
+	signer: TokenHashSigner,
 ): Promise<string> {
-	const input = new TextEncoder().encode(token);
-	let hashAlg: string;
-	switch (signingAlg) {
-		case "ML-DSA-44":
-		case "ML-DSA-65":
-		case "ML-DSA-87": {
-			const digest = shake256(input, { dkLen: 64 });
-			return base64url.encode(digest.subarray(0, 32));
-		}
-		case "ES384":
-			hashAlg = "SHA-384";
-			break;
-		case "ES512":
-		case "EdDSA":
-			hashAlg = "SHA-512";
-			break;
-		case "ES256":
-		case "HS256":
-		case "PS256":
-		case "RS256":
-			hashAlg = "SHA-256";
-			break;
-		default:
-			throw new APIError("INTERNAL_SERVER_ERROR", {
-				error: "server_error",
-				error_description: `No ID token hash is defined for signing algorithm "${signingAlg}".`,
-			});
+	const digest = resolveTokenHashDigest(signer);
+	if (digest) {
+		return computeTokenHash(token, digest);
 	}
+	if (signer.alg === "EdDSA" || signer.alg === "none") {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error_description:
+				signer.alg === "EdDSA"
+					? `ID token hash claims are defined for EdDSA only with Ed25519 or Ed448 keys, but the signing key's curve is "${signer.curve ?? "unknown"}".`
+					: 'ID token hash claims are not defined for alg "none".',
+			error: "server_error",
+		});
+	}
+	// Unlisted algorithms keep the digest the provider always chose from the
+	// name's suffix, which relying parties of custom signers already rely on.
+	const fallback: TokenHashDigest = signer.alg.endsWith("384")
+		? { name: "SHA-384" }
+		: signer.alg.endsWith("512")
+			? { name: "SHA-512" }
+			: { name: "SHA-256" };
+	if (!warnedUnlistedTokenHashAlgorithms.has(signer.alg)) {
+		warnedUnlistedTokenHashAlgorithms.add(signer.alg);
+		ctx.context.logger.warn(
+			`ID tokens signed with "${signer.alg}" use ${fallback.name} for at_hash because OpenID Connect Token Hash Algorithms 1.0 defines no hash for that algorithm. Relying parties may compute a different value.`,
+		);
+	}
+	return computeTokenHash(token, fallback);
+}
 
-	const digest = new Uint8Array(await crypto.subtle.digest(hashAlg, input));
-	return base64url.encode(digest.subarray(0, digest.length / 2));
+/**
+ * The EdDSA curve of the key that signs ID tokens: read from the resolved key,
+ * whose WebCrypto algorithm is named after its curve, or from `keyPairConfig`
+ * when a custom `jwt.sign` callback signs.
+ */
+function getSigningKeyCurve(
+	resolvedKey: ResolvedSigningKey | null | undefined,
+	jwtPluginOptions: JwtOptions | undefined,
+): string | undefined {
+	if (resolvedKey) {
+		return resolvedKey.privateKey instanceof Uint8Array
+			? undefined
+			: resolvedKey.privateKey.algorithm.name;
+	}
+	const keyPairConfig = jwtPluginOptions?.jwks?.keyPairConfig;
+	if (keyPairConfig?.alg !== "EdDSA") {
+		return undefined;
+	}
+	// The JWT plugin creates Ed25519 keys for EdDSA when `crv` is omitted.
+	return keyPairConfig.crv ?? "Ed25519";
 }
 
 /**
@@ -390,7 +416,10 @@ async function createIdToken(
 		? "HS256"
 		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
 	const atHash = accessToken
-		? await computeOidcHash(accessToken, signingAlg)
+		? await computeOidcHash(ctx, accessToken, {
+				alg: signingAlg,
+				curve: getSigningKeyCurve(resolvedKey, jwtPluginOptions),
+			})
 		: undefined;
 
 	const emitSid = Boolean(
