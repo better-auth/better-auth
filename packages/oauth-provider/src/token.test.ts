@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
@@ -12,10 +13,18 @@ import {
 	createAuthorizationURL,
 	refreshAccessTokenRequest,
 } from "better-auth/oauth2";
+import type { JWKOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { BetterAuthPlugin } from "better-auth/types";
-import { base64url, createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
+import {
+	base64url,
+	createLocalJWKSet,
+	decodeJwt,
+	decodeProtectedHeader,
+	generateKeyPair,
+	jwtVerify,
+} from "jose";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
@@ -6057,14 +6066,18 @@ describe("oauth token - omitted scope with empty registration defaults", async (
 	});
 });
 
-describe("at_hash in id tokens", async () => {
-	const authServerBaseUrl = "http://localhost:3000";
-	const rpBaseUrl = "http://localhost:5000";
-	const validResource = "https://myapi.example.com";
+const authServerBaseUrl = "http://localhost:3000";
+const validResource = "https://myapi.example.com";
+const providerId = "test";
+const redirectUri = `http://localhost:5000/api/auth/oauth2/callback/${providerId}`;
+const state = "123";
+
+async function setupIdTokenHash(keyPairConfig?: JWKOptions) {
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: authServerBaseUrl,
 		plugins: [
 			jwt({
+				jwks: { keyPairConfig },
 				jwt: {
 					issuer: authServerBaseUrl,
 				},
@@ -6088,28 +6101,18 @@ describe("at_hash in id tokens", async () => {
 		},
 	});
 
-	let oauthClient: OAuthClient | null;
-	const providerId = "test";
-	const redirectUri = `${rpBaseUrl}/api/auth/oauth2/callback/${providerId}`;
-	const state = "123";
-
-	beforeAll(async () => {
-		const response = await auth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				redirect_uris: [redirectUri],
-				application_type: "native",
-				skip_consent: true,
-			},
-		});
-		expect(response?.client_id).toBeDefined();
-		expect(response?.client_secret).toBeDefined();
-		oauthClient = response;
+	const oauthClient = await auth.api.adminCreateOAuthClient({
+		headers,
+		body: {
+			redirect_uris: [redirectUri],
+			application_type: "native",
+			skip_consent: true,
+		},
 	});
 
 	async function getTokens(scopes: string[], resource?: string) {
 		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
-			throw Error("beforeAll not run properly");
+			throw Error("Test OAuth client registration failed");
 		}
 
 		const codeVerifier = generateRandomString(32);
@@ -6166,6 +6169,12 @@ describe("at_hash in id tokens", async () => {
 		return tokens.data!;
 	}
 
+	return { auth, getTokens };
+}
+
+describe("at_hash in id tokens", async () => {
+	const { getTokens } = await setupIdTokenHash();
+
 	it("should include at_hash when id token is issued with access token", async ({
 		expect,
 	}) => {
@@ -6199,6 +6208,46 @@ describe("at_hash in id tokens", async () => {
 
 		expect(decoded.at_hash).toBe(expectedAtHash);
 	});
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#name-hash-algorithm-table
+	 */
+	it.for([
+		{ alg: "ES384", digest: "sha384", outputLength: undefined },
+		{ alg: "ML-DSA-44", digest: "shake256", outputLength: 64 },
+		{ alg: "ML-DSA-65", digest: "shake256", outputLength: 64 },
+		{ alg: "ML-DSA-87", digest: "shake256", outputLength: 64 },
+	] as const)(
+		"binds the access token using $alg",
+		async ({ alg, digest, outputLength }, { skip }) => {
+			if (outputLength) {
+				const supported = await generateKeyPair(alg).then(
+					() => true,
+					() => false,
+				);
+				skip(!supported, "Runtime does not support ML-DSA");
+			}
+			const { auth, getTokens } = await setupIdTokenHash({ alg });
+			const tokens = await getTokens(["openid"]);
+			expect(tokens.id_token).toBeDefined();
+			expect(tokens.access_token).toBeDefined();
+			expect(decodeProtectedHeader(tokens.id_token!).alg).toBe(alg);
+
+			const { payload } = await jwtVerify(
+				tokens.id_token!,
+				createLocalJWKSet(await auth.api.getJwks()),
+			);
+			const hash = createHash(
+				digest,
+				outputLength ? { outputLength } : undefined,
+			)
+				.update(tokens.access_token!, "ascii")
+				.digest();
+			expect(payload.at_hash).toBe(
+				base64url.encode(hash.subarray(0, hash.length / 2)),
+			);
+		},
+	);
 
 	it("at_hash should not be present without openid scope", async ({
 		expect,
