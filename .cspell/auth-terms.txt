@@ -44,3 +44,4 @@ TOCTOU
 SSOOIDC
 fapi
 cnsa
+eddsa
