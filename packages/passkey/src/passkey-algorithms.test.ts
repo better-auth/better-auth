@@ -1,16 +1,21 @@
-import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/server";
+import type {
+	PublicKeyCredentialCreationOptionsJSON,
+	PublicKeyCredentialRequestOptionsJSON,
+} from "@simplewebauthn/server";
 import { SettingsService } from "@simplewebauthn/server";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
 import { createAuthenticator } from "../test/webauthn";
 import { passkey } from ".";
 
-async function registerES512(supportedAlgorithmIDs?: number[]) {
-	const { client, cookieSetter, signInWithTestUser } = await getTestInstance({
-		plugins: [passkey({ registration: { supportedAlgorithmIDs } })],
-	});
-	const { headers } = await signInWithTestUser();
-	const origin = "http://localhost:3000";
+const origin = "http://localhost:3000";
+
+async function registerES512(supportedAlgorithmIDs?: readonly number[]) {
+	const { client, cookieSetter, db, signInWithTestUser } =
+		await getTestInstance({
+			plugins: [passkey({ registration: { supportedAlgorithmIDs } })],
+		});
+	const { headers, user } = await signInWithTestUser();
 	headers.set("origin", origin);
 	const options = await client.$fetch<PublicKeyCredentialCreationOptionsJSON>(
 		"/passkey/generate-register-options",
@@ -27,8 +32,11 @@ async function registerES512(supportedAlgorithmIDs?: number[]) {
 		body: { response },
 	});
 	return {
+		authenticator,
+		db,
 		offered: options.data!.pubKeyCredParams.map(({ alg }) => alg),
 		registration,
+		user,
 	};
 }
 
@@ -51,6 +59,52 @@ describe("passkey registration algorithms", () => {
 		expect(offered).toEqual([-257, -36]);
 		expect(registration.error).toBeNull();
 	});
+
+	it.each([
+		{
+			policy: "the default algorithm policy",
+			supportedAlgorithmIDs: undefined,
+		},
+		{ policy: "a narrowed allowlist", supportedAlgorithmIDs: [-8, -7, -257] },
+	])(
+		"signs in with an existing ES512 passkey under $policy",
+		async ({ supportedAlgorithmIDs }) => {
+			const { authenticator, db, registration, user } = await registerES512([
+				-8, -7, -257, -36,
+			]);
+			expect(registration.error).toBeNull();
+
+			const { client, cookieSetter, sessionSetter } = await getTestInstance(
+				{
+					database: () => db,
+					plugins: [passkey({ registration: { supportedAlgorithmIDs } })],
+				},
+				{ disableTestUser: true },
+			);
+			const headers = new Headers({ origin });
+			const options =
+				await client.$fetch<PublicKeyCredentialRequestOptionsJSON>(
+					"/passkey/generate-authenticate-options",
+					{ method: "GET", headers, onResponse: cookieSetter(headers) },
+				);
+			expect(options.error).toBeNull();
+			const response = authenticator.assert(options.data!.challenge, {
+				origin,
+				userVerified: true,
+			});
+			const signIn = await client.$fetch("/passkey/verify-authentication", {
+				method: "POST",
+				headers,
+				body: { response },
+				onSuccess: sessionSetter(headers),
+			});
+			expect(signIn.error).toBeNull();
+
+			const session = await client.getSession({ fetchOptions: { headers } });
+			expect(session.data?.user.id).toBe(user.id);
+			expect(session.data?.session.userId).toBe(user.id);
+		},
+	);
 
 	it.each([
 		["an empty list", []],
