@@ -11,6 +11,7 @@ import type { Session, User } from "@better-auth/core/db";
 import { getSession } from "../../api";
 import {
 	parseSetCookieHeader,
+	splitSetCookieHeader,
 	toCookieOptions,
 } from "../../cookies/cookie-utils";
 import { getSessionQuerySchema } from "../../cookies/session-store";
@@ -106,8 +107,50 @@ export const customSession = <
 						returnHeaders: true,
 					});
 
+					const sessionPayload = response ? await fn(response, ctx) : null;
+
+					const callbackCookies = new Set<string>();
+					const scoped = ctx as GenericEndpointContext & {
+						responseHeaders?: Headers;
+						context?: GenericEndpointContext["context"] & {
+							responseHeaders?: Headers;
+						};
+					};
+					const responseTargets = new Set<Headers>();
+					if (scoped.responseHeaders) {
+						responseTargets.add(scoped.responseHeaders);
+					}
+					if (scoped.context?.responseHeaders) {
+						responseTargets.add(scoped.context.responseHeaders);
+					}
+					for (const target of responseTargets) {
+						const rawCookies =
+							typeof target.getSetCookie === "function"
+								? target.getSetCookie()
+								: splitSetCookieHeader(target.get("set-cookie") || "");
+						for (const cookie of rawCookies) {
+							for (const [name] of parseSetCookieHeader(cookie)) {
+								callbackCookies.add(name);
+							}
+						}
+					}
+
+					const isOverriddenCookie = (name: string): boolean => {
+						if (callbackCookies.has(name)) return true;
+						for (const cbName of callbackCookies) {
+							if (
+								name.startsWith(`${cbName}.`) &&
+								/^\d+$/.test(name.slice(cbName.length + 1))
+							) {
+								return true;
+							}
+						}
+						return false;
+					};
+
 					for (const cookie of headers.getSetCookie()) {
 						for (const [name, attributes] of parseSetCookieHeader(cookie)) {
+							if (isOverriddenCookie(name)) continue;
 							ctx.setCookie(
 								name,
 								attributes.value,
@@ -116,8 +159,6 @@ export const customSession = <
 						}
 					}
 					headers.delete("set-cookie");
-
-					const sessionPayload = response ? await fn(response, ctx) : null;
 
 					headers.forEach((value, name) => ctx.setHeader(name, value));
 

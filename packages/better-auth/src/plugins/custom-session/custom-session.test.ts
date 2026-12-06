@@ -1,3 +1,4 @@
+import { APIError } from "@better-auth/core/error";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createAuthClient } from "../../client";
 import {
@@ -789,5 +790,149 @@ describe("Custom Session Plugin Tests", async () => {
 			user: { email: "multi-filter-first@test.com" },
 			kept: true,
 		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/12998
+	 */
+	it("should not leak inner refresh cookies when customSession throws APIError inside refresh window", async () => {
+		let mode: "ok" | "throw" | "expire-and-throw" = "ok";
+		const {
+			auth: refreshAuth,
+			signInWithTestUser: signInRefresh,
+			customFetchImpl: refreshFetchImpl,
+		} = await getTestInstance({
+			session: {
+				expiresIn: 100,
+				updateAge: 0,
+				cookieCache: {
+					enabled: true,
+					maxAge: 10,
+				},
+			},
+			plugins: [
+				customSession(async ({ user, session }, ctx) => {
+					if (mode === "expire-and-throw") {
+						deleteSessionCookie(ctx);
+						throw new APIError("FORBIDDEN", { message: "denied" });
+					}
+					if (mode === "throw") {
+						throw new APIError("FORBIDDEN", { message: "denied" });
+					}
+					return { user, session };
+				}),
+			],
+		});
+
+		const refreshClient = createAuthClient({
+			baseURL: "http://localhost:3000",
+			plugins: [customSessionClient<typeof refreshAuth>()],
+			fetchOptions: { customFetchImpl: refreshFetchImpl },
+		});
+
+		const { headers } = await signInRefresh();
+
+		mode = "throw";
+		let throwStatus: number | undefined;
+		let throwSetCookies: string[] = [];
+		const throwRes = await refreshClient.getSession({
+			fetchOptions: {
+				headers,
+				onResponse(context) {
+					throwStatus = context.response.status;
+					throwSetCookies = context.response.headers.getSetCookie();
+				},
+			},
+		});
+		expect(throwStatus).toBe(403);
+		expect(throwRes.error?.status).toBe(403);
+		expect(
+			throwSetCookies.some(
+				(c) =>
+					c.startsWith("better-auth.session_token=") ||
+					c.startsWith("better-auth.session_data=") ||
+					c.startsWith("better-auth.session_data."),
+			),
+		).toBe(false);
+
+		mode = "expire-and-throw";
+		let expireStatus: number | undefined;
+		let expireSetCookies: string[] = [];
+		const expireRes = await refreshClient.getSession({
+			fetchOptions: {
+				headers,
+				onResponse(context) {
+					expireStatus = context.response.status;
+					expireSetCookies = context.response.headers.getSetCookie();
+				},
+			},
+		});
+		expect(expireStatus).toBe(403);
+		expect(expireRes.error?.status).toBe(403);
+		expect(
+			expireSetCookies.some((c) => c.includes("better-auth.session_token=;")),
+		).toBe(true);
+		expect(
+			expireSetCookies.some(
+				(c) =>
+					(c.startsWith("better-auth.session_token=") ||
+						c.startsWith("better-auth.session_data=") ||
+						c.startsWith("better-auth.session_data.")) &&
+					!c.includes("=;"),
+			),
+		).toBe(false);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/12998
+	 */
+	it("should omit inner refresh cookies when customSession overwrites them directly via ctx.setCookie", async () => {
+		const { auth: directAuth, signInWithTestUser: signInDirect } =
+			await getTestInstance({
+				session: {
+					expiresIn: 100,
+					updateAge: 0,
+					cookieCache: {
+						enabled: true,
+						maxAge: 10,
+					},
+				},
+				plugins: [
+					customSession(async (_session, ctx) => {
+						ctx.setCookie(ctx.context.authCookies.sessionToken.name, "", {
+							maxAge: 0,
+						});
+						ctx.setCookie(ctx.context.authCookies.sessionData.name, "", {
+							maxAge: 0,
+						});
+						return null;
+					}),
+				],
+			});
+
+		const { headers } = await signInDirect();
+		const res = await directAuth.api.getSession({
+			headers,
+			asResponse: true,
+		});
+		expect(res.status).toBe(200);
+		expect(await res.json()).toBeNull();
+
+		const setCookies = res.headers.getSetCookie();
+		expect(
+			setCookies.some((c) => c.includes("better-auth.session_token=;")),
+		).toBe(true);
+		expect(
+			setCookies.some((c) => c.includes("better-auth.session_data=;")),
+		).toBe(true);
+		expect(
+			setCookies.some(
+				(c) =>
+					(c.startsWith("better-auth.session_token=") ||
+						c.startsWith("better-auth.session_data=") ||
+						c.startsWith("better-auth.session_data.")) &&
+					!c.includes("=;"),
+			),
+		).toBe(false);
 	});
 });
