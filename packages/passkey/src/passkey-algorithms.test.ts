@@ -44,6 +44,16 @@ describe("passkey registration algorithms", () => {
 		expect(registration.error).toBeNull();
 	});
 
+	it.each([
+		["an empty list", []],
+		["an algorithm SimpleWebAuthn cannot verify", [-48, -7]],
+		["a repeated algorithm", [-7, -7]],
+	])("refuses %s when the plugin is created", (_, ids) => {
+		expect(() =>
+			passkey({ registration: { supportedAlgorithmIDs: ids } }),
+		).toThrow("registration.supportedAlgorithmIDs");
+	});
+
 	it("rejects a credential whose algorithm is excluded", async () => {
 		const { registration } = await registerES512([-8, -7, -257]);
 		expect(registration.error).toMatchObject({

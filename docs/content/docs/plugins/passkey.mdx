@@ -503,7 +503,7 @@ passkey({
 });
 ```
 
-By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`). Verification accepts the wider set supported by SimpleWebAuthn. Setting the list explicitly also restricts verification to that list.
+By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`). Verification accepts the wider set supported by SimpleWebAuthn. Setting the list explicitly also restricts verification to that list. Each entry must be an algorithm SimpleWebAuthn can verify, so post-quantum ML-DSA (`-48`, `-49`, `-50`) is not available on this release line. The plugin throws at startup for an empty list, a repeated entry, or an unsupported algorithm.
 
 **authenticatorSelection**: Allows customization of WebAuthn authenticator selection criteria. Leave unspecified for default settings.
 

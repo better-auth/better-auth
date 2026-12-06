@@ -1,4 +1,6 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
+import { BetterAuthError } from "@better-auth/core/error";
+import { supportedCOSEAlgorithmIdentifiers } from "@simplewebauthn/server";
 import { mergeSchema } from "better-auth/db";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import {
@@ -31,7 +33,27 @@ export { PASSKEY_ERROR_CODES } from "./error-codes";
 
 const MAX_AGE_IN_SECONDS = 60 * 5; // 5 minutes
 
+function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
+	if (ids === undefined) return;
+	// With attestation "none", registration only checks the algorithm ID, so an
+	// ID the verifier cannot handle would store passkeys that can never sign in.
+	const unsupported = ids.filter(
+		(id) => !supportedCOSEAlgorithmIdentifiers.includes(id),
+	);
+	if (ids.length === 0 || unsupported.length > 0) {
+		throw new BetterAuthError(
+			`passkey: registration.supportedAlgorithmIDs must list one or more of ${supportedCOSEAlgorithmIdentifiers.join(", ")}${unsupported.length > 0 ? `; unsupported: ${unsupported.join(", ")}` : ""}`,
+		);
+	}
+	if (new Set(ids).size !== ids.length) {
+		throw new BetterAuthError(
+			"passkey: registration.supportedAlgorithmIDs must not repeat an algorithm",
+		);
+	}
+}
+
 export const passkey = (options?: PasskeyOptions | undefined) => {
+	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
 	const opts = {
 		origin: null,
 		...options,
