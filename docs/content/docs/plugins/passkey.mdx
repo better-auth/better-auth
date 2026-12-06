@@ -495,7 +495,7 @@ An origin that `trustedOrigins` returns is trusted beyond passkeys, for example 
 
 Better Auth calls this function on every request, so cache the lookup. If you call the passkey verify endpoints through `auth.api`, pass the browser request's headers, including `Host` and `Origin`. Otherwise `request` is undefined, and the tenant origin is not trusted.
 
-To restrict the algorithms used for new passkeys, set `registration.supportedAlgorithmIDs` to a list of COSE algorithm identifiers, most preferred first. Better Auth offers the algorithms in that order and rejects new credentials that use any other algorithm. Existing passkeys can still sign in.
+To restrict the algorithms used for new passkeys, set `registration.supportedAlgorithmIDs` to a list of COSE algorithm identifiers, most preferred first. Better Auth offers the algorithms in that order and rejects new credentials that use any other algorithm. Existing passkeys can still sign in with any algorithm the server can verify.
 
 ```ts title="auth.ts"
 passkey({
@@ -503,7 +503,9 @@ passkey({
 });
 ```
 
-By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`). On runtimes that support ML-DSA-44 (`-48`), it offers ML-DSA-44 first. Verification accepts the same algorithms that registration offers. The example above opts out of ML-DSA-44. The plugin throws at startup for an empty list, a repeated entry, or an algorithm the verifier does not implement, such as ES256K (`-47`). Explicitly configured ML-DSA algorithms require runtime support.
+By default, registration offers and accepts EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`). On runtimes that support ML-DSA-44 (`-48`), registration also accepts it and offers it first. The example above opts out of ML-DSA-44.
+
+The plugin throws when you configure an empty list, a repeated entry, or an algorithm the verifier does not implement, such as ES256K (`-47`). It also throws if you configure an ML-DSA algorithm on a runtime that lacks ML-DSA support.
 
 **authenticatorSelection**: Allows customization of WebAuthn authenticator selection criteria. Leave unspecified for default settings.
 

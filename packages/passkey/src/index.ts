@@ -1,7 +1,8 @@
-// cspell:ignore COSEALG
+// cspell:ignore COSEALG isPQCCOSEAlg
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
-import { COSEALG } from "@simplewebauthn/server/helpers";
+import { SettingsService } from "@simplewebauthn/server";
+import { COSEALG, cose } from "@simplewebauthn/server/helpers";
 import { mergeSchema } from "better-auth/db";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import {
@@ -64,6 +65,12 @@ function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
 	if (new Set(ids).size !== ids.length) {
 		throw new BetterAuthError(
 			"passkey: registration.supportedAlgorithmIDs must not repeat an algorithm",
+		);
+	}
+	const mlDsaIDs = ids.filter(cose.isPQCCOSEAlg);
+	if (mlDsaIDs.length > 0 && !SettingsService.runtimeSupportsPQC()) {
+		throw new BetterAuthError(
+			`passkey: registration.supportedAlgorithmIDs includes ML-DSA algorithms (${mlDsaIDs.join(", ")}) that this runtime cannot verify. Remove them or use a runtime with ML-DSA support.`,
 		);
 	}
 }

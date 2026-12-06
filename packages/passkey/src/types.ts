@@ -42,11 +42,12 @@ export interface PasskeyRegistrationOptions {
 	/**
 	 * COSE algorithms to offer for new credentials, most preferred first.
 	 * Registration verification accepts only algorithms in this list when set.
+	 * Existing passkeys can still sign in with any algorithm the server can verify.
 	 * By default, registration offers and accepts EdDSA, ES256, and RS256.
 	 * On runtimes that support ML-DSA, ML-DSA-44 is also included and preferred.
 	 * An empty list, duplicate IDs, or algorithms the verifier does not implement
 	 * (such as ES256K) throw when the plugin is created.
-	 * Explicitly configured ML-DSA algorithms require runtime support.
+	 * Configuring ML-DSA also throws at plugin creation if the runtime lacks support.
 	 */
 	supportedAlgorithmIDs?: readonly COSEAlgorithmIdentifier[] | undefined;
 	/**

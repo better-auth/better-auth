@@ -4,7 +4,7 @@ import type {
 } from "@simplewebauthn/server";
 import { SettingsService } from "@simplewebauthn/server";
 import { getTestInstance } from "better-auth/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createAuthenticator } from "../test/webauthn";
 import { passkey } from ".";
 
@@ -59,6 +59,28 @@ describe("passkey registration algorithms", () => {
 		expect(offered).toEqual([-257, -36]);
 		expect(registration.error).toBeNull();
 	});
+
+	it("offers explicitly configured ML-DSA algorithms on a supported runtime", async () => {
+		vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(true);
+		const { offered, registration } = await registerES512([-50, -49, -48, -36]);
+		expect(offered).toEqual([-50, -49, -48, -36]);
+		expect(registration.error).toBeNull();
+	});
+
+	/**
+	 * @see https://github.com/MasterKale/SimpleWebAuthn/blob/01d1a640d5ded4fced0b45a9d806fd0ff44ad244/packages/server/src/services/settingsService.ts
+	 */
+	it.each([-48, -49, -50])(
+		"refuses ML-DSA (%i) when the runtime cannot verify it",
+		(id) => {
+			vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(false);
+			expect(() =>
+				passkey({ registration: { supportedAlgorithmIDs: [-7, id] } }),
+			).toThrow(
+				`registration.supportedAlgorithmIDs includes ML-DSA algorithms (${id}) that this runtime cannot verify`,
+			);
+		},
+	);
 
 	it.each([
 		{
@@ -126,6 +148,7 @@ describe("passkey registration algorithms", () => {
 	});
 
 	it("offers only the configured classical algorithms and rejects excluded credentials", async () => {
+		vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(false);
 		const { offered, registration } = await registerES512([-8, -7, -257]);
 		expect(offered).toEqual([-8, -7, -257]);
 		expect(registration.error).toMatchObject({
