@@ -42,8 +42,8 @@ export interface PasskeyRegistrationOptions {
 	/**
 	 * COSE algorithms to offer for new credentials, most preferred first.
 	 * Registration verification accepts only algorithms in this list when set.
-	 * By default, registration offers EdDSA, ES256, and RS256 and accepts any
-	 * algorithm the bundled SimpleWebAuthn can verify.
+	 * By default, registration offers EdDSA, ES256, and RS256 and uses the
+	 * bundled SimpleWebAuthn registration allowlist. ES384 requires an explicit list.
 	 * An empty list, duplicate IDs, or IDs unsupported by the bundled
 	 * SimpleWebAuthn throw when the plugin is created.
 	 */

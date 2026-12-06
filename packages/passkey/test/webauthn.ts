@@ -48,6 +48,27 @@ export type CeremonyOptions = {
 	userVerified: boolean;
 };
 
+const ecdsaAlgorithms = {
+	ES256: {
+		namedCurve: "P-256",
+		coseAlgorithm: -7,
+		coseCurve: 1,
+		hash: "sha256",
+	},
+	ES384: {
+		namedCurve: "P-384",
+		coseAlgorithm: -35,
+		coseCurve: 2,
+		hash: "sha384",
+	},
+	ES512: {
+		namedCurve: "P-521",
+		coseAlgorithm: -36,
+		coseCurve: 3,
+		hash: "sha512",
+	},
+};
+
 /**
  * A software authenticator for one credential under `rpID`. It produces
  * structurally valid `none` attestations and ECDSA assertions (WebAuthn L3
@@ -55,10 +76,12 @@ export type CeremonyOptions = {
  */
 export async function createAuthenticator(
 	rpID: string,
-	algorithm: "ES256" | "ES512" = "ES256",
+	algorithm: keyof typeof ecdsaAlgorithms = "ES256",
 ) {
+	const { namedCurve, coseAlgorithm, coseCurve, hash } =
+		ecdsaAlgorithms[algorithm];
 	const keyPair = await webcrypto.subtle.generateKey(
-		{ name: "ECDSA", namedCurve: algorithm === "ES512" ? "P-521" : "P-256" },
+		{ name: "ECDSA", namedCurve },
 		true,
 		["sign", "verify"],
 	);
@@ -69,8 +92,8 @@ export async function createAuthenticator(
 	const cosePublicKey = encodeCbor(
 		new Map<number, CborValue>([
 			[1, 2],
-			[3, algorithm === "ES512" ? -36 : -7],
-			[-1, algorithm === "ES512" ? 3 : 1],
+			[3, coseAlgorithm],
+			[-1, coseCurve],
 			[-2, fromBase64Url(jwk.x!)],
 			[-3, fromBase64Url(jwk.y!)],
 		]),
@@ -133,11 +156,7 @@ export async function createAuthenticator(
 			ceremony.origin,
 		);
 		const signed = new Uint8Array([...authData, ...sha256(clientData)]);
-		const signature = sign(
-			algorithm === "ES512" ? "sha512" : "sha256",
-			signed,
-			KeyObject.from(keyPair.privateKey),
-		);
+		const signature = sign(hash, signed, KeyObject.from(keyPair.privateKey));
 		return {
 			id,
 			rawId: id,
