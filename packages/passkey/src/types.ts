@@ -44,8 +44,9 @@ export interface PasskeyRegistrationOptions {
 	 * Registration verification accepts only algorithms in this list when set.
 	 * By default, registration offers and accepts EdDSA, ES256, and RS256.
 	 * On runtimes that support ML-DSA, ML-DSA-44 is also included and preferred.
-	 * An empty list, duplicate IDs, or IDs unrecognized by the bundled
-	 * SimpleWebAuthn throw when the plugin is created.
+	 * An empty list, duplicate IDs, or algorithms the verifier does not implement
+	 * (such as ES256K) throw when the plugin is created.
+	 * Explicitly configured ML-DSA algorithms require runtime support.
 	 */
 	supportedAlgorithmIDs?: readonly COSEAlgorithmIdentifier[] | undefined;
 	/**

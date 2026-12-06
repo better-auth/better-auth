@@ -116,6 +116,15 @@ describe("passkey registration algorithms", () => {
 		).toThrow("registration.supportedAlgorithmIDs");
 	});
 
+	/**
+	 * @see https://github.com/MasterKale/SimpleWebAuthn/blob/01d1a640d5ded4fced0b45a9d806fd0ff44ad244/packages/server/src/helpers/iso/isoCrypto/verifyEC2.ts#L49-L55
+	 */
+	it("refuses ES256K when the plugin is created", () => {
+		expect(() =>
+			passkey({ registration: { supportedAlgorithmIDs: [-47] } }),
+		).toThrow(/registration\.supportedAlgorithmIDs.*unsupported: -47/);
+	});
+
 	it("offers only the configured classical algorithms and rejects excluded credentials", async () => {
 		const { offered, registration } = await registerES512([-8, -7, -257]);
 		expect(offered).toEqual([-8, -7, -257]);

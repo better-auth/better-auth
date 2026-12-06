@@ -1,6 +1,7 @@
+// cspell:ignore COSEALG
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
-import { cose } from "@simplewebauthn/server/helpers";
+import { COSEALG } from "@simplewebauthn/server/helpers";
 import { mergeSchema } from "better-auth/db";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import {
@@ -33,12 +34,31 @@ export { PASSKEY_ERROR_CODES } from "./error-codes";
 
 const MAX_AGE_IN_SECONDS = 60 * 5; // 5 minutes
 
+// SimpleWebAuthn 14 exports COSE IDs but no list of verifiable algorithms.
+// Keep this list aligned with its EC2, OKP, RSA, and AKP signature verifiers.
+const supportedAlgorithmIDs = new Set<number>([
+	COSEALG.EdDSA,
+	COSEALG.ES256,
+	COSEALG.ES384,
+	COSEALG.ES512,
+	COSEALG.PS256,
+	COSEALG.PS384,
+	COSEALG.PS512,
+	COSEALG.RS256,
+	COSEALG.RS384,
+	COSEALG.RS512,
+	COSEALG.RS1,
+	COSEALG.ML_DSA_44,
+	COSEALG.ML_DSA_65,
+	COSEALG.ML_DSA_87,
+]);
+
 function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
 	if (ids === undefined) return;
-	const unknown = ids.filter((id) => !cose.isCOSEAlg(id));
-	if (ids.length === 0 || unknown.length > 0) {
+	const unsupported = ids.filter((id) => !supportedAlgorithmIDs.has(id));
+	if (ids.length === 0 || unsupported.length > 0) {
 		throw new BetterAuthError(
-			`passkey: registration.supportedAlgorithmIDs must list one or more COSE algorithms SimpleWebAuthn supports${unknown.length > 0 ? `; unknown: ${unknown.join(", ")}` : ""}`,
+			`passkey: registration.supportedAlgorithmIDs must list one or more COSE algorithms SimpleWebAuthn can verify${unsupported.length > 0 ? `; unsupported: ${unsupported.join(", ")}` : ""}`,
 		);
 	}
 	if (new Set(ids).size !== ids.length) {
