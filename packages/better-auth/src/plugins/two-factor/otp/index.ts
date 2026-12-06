@@ -30,6 +30,7 @@ export interface OTPOptions {
 	/**
 	 * Stop offering, sending, and accepting delivery-based OTPs for users
 	 * with a verified authenticator, including codes issued before verification.
+	 * Requires TOTP to be enabled on the server.
 	 * @default false
 	 */
 	disableWhenTOTPVerified?: boolean | undefined;

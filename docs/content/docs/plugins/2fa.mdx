@@ -592,7 +592,7 @@ these are options for OTP.
 
 export const twoFactorOtpOptionsType = {
   disableWhenTOTPVerified: {
-    description: "Allow email or SMS codes until the user verifies an authenticator app. After verification, the server stops offering, sending, and accepting these codes, including any sent earlier.",
+    description: "Allow email or SMS codes until the user verifies an authenticator app. After verification, the server stops offering, sending, and accepting these codes, including any sent earlier. This option requires TOTP to be enabled on the server.",
     type: "boolean",
     default: false,
   },

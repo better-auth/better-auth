@@ -6,7 +6,11 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
-import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import {
+	APIError,
+	BASE_ERROR_CODES,
+	BetterAuthError,
+} from "@better-auth/core/error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
@@ -116,6 +120,14 @@ async function readSignInTwoFactorState(
 }
 
 export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
+	if (
+		options?.totpOptions?.disable &&
+		options.otpOptions?.disableWhenTOTPVerified
+	) {
+		throw new BetterAuthError(
+			"otpOptions.disableWhenTOTPVerified requires TOTP to be enabled. Remove totpOptions.disable or turn off the OTP cutoff.",
+		);
+	}
 	const opts = {
 		twoFactorTable: "twoFactor",
 	};

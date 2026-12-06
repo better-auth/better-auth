@@ -858,6 +858,15 @@ describe("OTP-only enablement", async () => {
 });
 
 describe("OTP eligibility after authenticator verification", () => {
+	it("rejects the OTP cutoff when TOTP is disabled", () => {
+		expect(() =>
+			twoFactor({
+				totpOptions: { disable: true },
+				otpOptions: { disableWhenTOTPVerified: true },
+			}),
+		).toThrow("otpOptions.disableWhenTOTPVerified requires TOTP to be enabled");
+	});
+
 	it.each([
 		{ policy: "enabled", disableWhenTOTPVerified: true },
 		{ policy: "default", disableWhenTOTPVerified: undefined },
