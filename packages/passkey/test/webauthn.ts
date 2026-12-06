@@ -1,5 +1,5 @@
 // cspell:ignore cbor
-import { createHash, webcrypto } from "node:crypto";
+import { createHash, KeyObject, sign, webcrypto } from "node:crypto";
 
 type CborValue = number | string | Uint8Array | Map<number | string, CborValue>;
 
@@ -27,20 +27,6 @@ function encodeCbor(value: CborValue): number[] {
 	return [...cborHeader(5, value.size), ...entries];
 }
 
-function derInteger(bytes: Uint8Array) {
-	let start = 0;
-	while (start < bytes.length - 1 && bytes[start] === 0) start++;
-	const body = bytes.subarray(start);
-	const padded = body[0]! & 0x80 ? [0, ...body] : [...body];
-	return [0x02, padded.length, ...padded];
-}
-
-function derSignature(raw: Uint8Array) {
-	const r = derInteger(raw.subarray(0, 32));
-	const s = derInteger(raw.subarray(32));
-	return new Uint8Array([0x30, r.length + s.length, ...r, ...s]);
-}
-
 const toBase64Url = (bytes: Uint8Array | number[]) =>
 	Buffer.from(bytes).toString("base64url");
 const fromBase64Url = (value: string) =>
@@ -64,12 +50,15 @@ export type CeremonyOptions = {
 
 /**
  * A software authenticator for one credential under `rpID`. It produces
- * structurally valid `none` attestations and ES256 assertions (WebAuthn L3
+ * structurally valid `none` attestations and ECDSA assertions (WebAuthn L3
  * 7.1 and 7.2), with a counter that increases on every assertion.
  */
-export async function createAuthenticator(rpID: string) {
+export async function createAuthenticator(
+	rpID: string,
+	algorithm: "ES256" | "ES512" = "ES256",
+) {
 	const keyPair = await webcrypto.subtle.generateKey(
-		{ name: "ECDSA", namedCurve: "P-256" },
+		{ name: "ECDSA", namedCurve: algorithm === "ES512" ? "P-521" : "P-256" },
 		true,
 		["sign", "verify"],
 	);
@@ -80,8 +69,8 @@ export async function createAuthenticator(rpID: string) {
 	const cosePublicKey = encodeCbor(
 		new Map<number, CborValue>([
 			[1, 2],
-			[3, -7],
-			[-1, 1],
+			[3, algorithm === "ES512" ? -36 : -7],
+			[-1, algorithm === "ES512" ? 3 : 1],
 			[-2, fromBase64Url(jwk.x!)],
 			[-3, fromBase64Url(jwk.y!)],
 		]),
@@ -127,7 +116,7 @@ export async function createAuthenticator(rpID: string) {
 		};
 	};
 
-	const assert = async (challenge: string, ceremony: CeremonyOptions) => {
+	const assert = (challenge: string, ceremony: CeremonyOptions) => {
 		counter += 1;
 		const flags = 0x01 | (ceremony.userVerified ? 0x04 : 0x00);
 		const authData = new Uint8Array([
@@ -144,12 +133,10 @@ export async function createAuthenticator(rpID: string) {
 			ceremony.origin,
 		);
 		const signed = new Uint8Array([...authData, ...sha256(clientData)]);
-		const rawSignature = new Uint8Array(
-			await webcrypto.subtle.sign(
-				{ name: "ECDSA", hash: "SHA-256" },
-				keyPair.privateKey,
-				signed,
-			),
+		const signature = sign(
+			algorithm === "ES512" ? "sha512" : "sha256",
+			signed,
+			KeyObject.from(keyPair.privateKey),
 		);
 		return {
 			id,
@@ -158,7 +145,7 @@ export async function createAuthenticator(rpID: string) {
 			response: {
 				clientDataJSON: toBase64Url(clientData),
 				authenticatorData: toBase64Url(authData),
-				signature: toBase64Url(derSignature(rawSignature)),
+				signature: toBase64Url(signature),
 			},
 			clientExtensionResults: {},
 		};
