@@ -495,7 +495,7 @@ An origin that `trustedOrigins` returns is trusted beyond passkeys, for example 
 
 Better Auth calls this function on every request, so cache the lookup. If you call the passkey verify endpoints through `auth.api`, pass the browser request's headers, including `Host` and `Origin`. Otherwise `request` is undefined, and the tenant origin is not trusted.
 
-To restrict the algorithms used for new passkeys, set `registration.supportedAlgorithmIDs` to a list of COSE algorithm identifiers, most preferred first. Better Auth offers the algorithms in that order and rejects new credentials that use any other algorithm. Existing passkeys can still sign in.
+To restrict the algorithms used for new passkeys, set `registration.supportedAlgorithmIDs` to a list of COSE algorithm identifiers, most preferred first. Better Auth offers the algorithms in that order and rejects new credentials that use any other algorithm. Existing passkeys can still sign in with any algorithm the server can verify.
 
 ```ts title="auth.ts"
 passkey({
@@ -503,7 +503,7 @@ passkey({
 });
 ```
 
-By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`). Verification accepts the wider set supported by SimpleWebAuthn. Setting the list explicitly also restricts verification to that list. Each entry must be an algorithm SimpleWebAuthn can verify, so post-quantum ML-DSA (`-48`, `-49`, `-50`) is not available on this release line. The plugin throws at startup for an empty list, a repeated entry, or an unsupported algorithm.
+By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`) and accepts any algorithm SimpleWebAuthn can verify. Post-quantum ML-DSA (`-48`, `-49`, `-50`) is unavailable on this release line. The plugin throws at startup for an empty list, a repeated entry, or an unsupported algorithm.
 
 **authenticatorSelection**: Allows customization of WebAuthn authenticator selection criteria. Leave unspecified for default settings.
 
