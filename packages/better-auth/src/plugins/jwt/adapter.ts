@@ -5,7 +5,7 @@ import type {
 import { getCurrentAdapter } from "@better-auth/core/context";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import type { JWK } from "jose";
-import type { JWSAlgorithms, Jwk, JwtOptions } from "./types";
+import type { JWSAlgorithms, Jwk, JwtOptionsBase } from "./types";
 
 /**
  * Algorithm of the key the plugin generates when `jwks.keyPairConfig` is unset.
@@ -16,7 +16,7 @@ export const DEFAULT_JWK_ALG = "EdDSA";
  * Algorithm for new keys, and for stored RSA keys saved before the `alg`
  * column existed.
  */
-export function getDefaultKeyAlg(options?: JwtOptions | undefined) {
+export function getDefaultKeyAlg(options?: JwtOptionsBase | undefined) {
 	return options?.jwks?.keyPairConfig?.alg ?? DEFAULT_JWK_ALG;
 }
 
@@ -31,7 +31,7 @@ const ALG_BY_CURVE: Record<string, JWSAlgorithms> = {
  * Algorithm a stored key signs with. Rows saved before the `alg` column carry
  * it in the key itself, except RSA keys, which fit both RS256 and PS256.
  */
-export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
+export function getKeyAlg(key: Jwk, options?: JwtOptionsBase | undefined) {
 	if (key.alg) return key.alg;
 	const jwk: JWK = JSON.parse(key.publicKey);
 	if (
@@ -48,7 +48,7 @@ export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 
 export const getJwksAdapter = (
 	baseAdapter: DBAdapter<BetterAuthOptions>,
-	options?: JwtOptions,
+	options?: JwtOptionsBase,
 ) => {
 	return {
 		getAllKeys: async (ctx: GenericEndpointContext) => {

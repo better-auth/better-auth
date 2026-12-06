@@ -4,7 +4,7 @@ import { base64 } from "@better-auth/utils/base64";
 import type { JWTPayload } from "jose";
 import { importJWK, jwtVerify } from "jose";
 import { getJwksAdapter, getKeyAlg } from "./adapter";
-import type { JwtOptions } from "./types";
+import type { JwtOptionsBase } from "./types";
 
 /**
  * Verify a JWT token using the JWKS public keys
@@ -12,7 +12,7 @@ import type { JwtOptions } from "./types";
  */
 export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 	token: string,
-	options?: JwtOptions,
+	options?: JwtOptionsBase,
 ): Promise<(T & Required<Pick<JWTPayload, "sub" | "aud">>) | null> {
 	const ctx = getCurrentAuthEndpointContext();
 	try {

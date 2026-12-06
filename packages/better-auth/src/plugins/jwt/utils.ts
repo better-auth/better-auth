@@ -5,7 +5,7 @@ import { symmetricEncrypt } from "../../crypto";
 import type { TimeString } from "../../utils/time";
 import { sec } from "../../utils/time";
 import { DEFAULT_JWK_ALG, getJwksAdapter } from "./adapter";
-import type { Jwk, JwtOptions } from "./types";
+import type { Jwk, JwtOptionsBase } from "./types";
 
 /**
  * Converts an expirationTime to ISO seconds expiration time (the format of JWT exp)
@@ -30,7 +30,7 @@ export function toExpJWT(
 }
 
 export async function generateExportedKeyPair(
-	options?: JwtOptions | undefined,
+	options?: JwtOptionsBase | undefined,
 ) {
 	const keyPairConfig = options?.jwks?.keyPairConfig;
 	if (keyPairConfig?.alg === "EdDSA" && keyPairConfig.crv === "Ed448") {
@@ -62,7 +62,7 @@ export async function generateExportedKeyPair(
  */
 export async function createJwk(
 	ctx: GenericEndpointContext,
-	options?: JwtOptions | undefined,
+	options?: JwtOptionsBase | undefined,
 ) {
 	const { publicWebKey, privateWebKey, alg, cfg } =
 		await generateExportedKeyPair(options);

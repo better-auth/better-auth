@@ -151,7 +151,7 @@ describe("custom JWT signer", () => {
 				jwt({
 					jwks: {
 						remoteUrl: "https://keys.example.com/jwks",
-						keyPairConfig: { alg: "EdDSA" },
+						keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
 					},
 					jwt: { sign: async () => "signed" },
 				}),

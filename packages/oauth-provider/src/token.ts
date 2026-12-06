@@ -475,8 +475,7 @@ function getSigningKeyCurve(
 	if (keyPairConfig?.alg !== "EdDSA") {
 		return undefined;
 	}
-	// The JWT plugin creates Ed25519 keys for EdDSA when `crv` is omitted.
-	return keyPairConfig.crv ?? "Ed25519";
+	return keyPairConfig.crv;
 }
 
 /**

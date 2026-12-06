@@ -4,7 +4,11 @@ import type { JWTPayload } from "jose";
 import { importJWK, SignJWT } from "jose";
 import { symmetricDecrypt } from "../../crypto";
 import { getDefaultKeyAlg, getJwksAdapter, getKeyAlg } from "./adapter";
-import type { JWSAlgorithms, JwtOptions, ResolvedSigningKey } from "./types";
+import type {
+	JWSAlgorithms,
+	JwtOptionsBase,
+	ResolvedSigningKey,
+} from "./types";
 import { createJwk, toExpJWT } from "./utils";
 
 type JWTPayloadWithOptional = {
@@ -103,7 +107,7 @@ export interface SigningKeyOverrides {
  */
 export async function resolveSigningKey(
 	ctx: GenericEndpointContext,
-	options?: JwtOptions,
+	options?: JwtOptionsBase,
 	overrides?: SigningKeyOverrides,
 ): Promise<ResolvedSigningKey | null> {
 	if (options?.jwt?.sign) {
@@ -244,7 +248,7 @@ export async function resolveSigningKey(
 export async function signJWT(
 	ctx: GenericEndpointContext,
 	config: {
-		options?: JwtOptions | undefined;
+		options?: JwtOptionsBase | undefined;
 		payload: JWTPayloadWithOptional;
 		/** Pre-resolved key from resolveSigningKey. Skips redundant DB lookup. */
 		resolvedKey?: ResolvedSigningKey;
@@ -369,7 +373,7 @@ export async function signJWT(
 
 export async function getJwtToken(
 	ctx: GenericEndpointContext,
-	options?: JwtOptions | undefined,
+	options?: JwtOptionsBase | undefined,
 ) {
 	const payload = !options?.jwt?.definePayload
 		? ctx.context.session!.user

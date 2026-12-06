@@ -612,6 +612,31 @@ describe.for([
 });
 
 describe("jwt - remote signing", async () => {
+	it("requires an explicit curve for custom EdDSA signing", () => {
+		const jwks = {
+			remoteUrl: "https://example.com/.well-known/jwks.json",
+			keyPairConfig: { alg: "EdDSA" },
+		} as const;
+		const options = { jwks, jwt: { sign: () => "signed" } };
+
+		expectTypeOf(options).not.toExtend<JwtOptions>();
+		expectTypeOf({ jwks }).toExtend<JwtOptions>();
+		expectTypeOf({
+			...options,
+			jwks: {
+				...jwks,
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" } as const,
+			},
+		}).toExtend<JwtOptions>();
+		expect(() => jwt({ jwks })).not.toThrow();
+		expectTypeOf({
+			jwks: { keyPairConfig: jwks.keyPairConfig },
+		}).toExtend<JwtOptions>();
+		expect(() => jwt(options as unknown as JwtOptions)).toThrow(
+			"options.jwks.keyPairConfig.crv must be specified for EdDSA when using options.jwt.sign",
+		);
+	});
+
 	it("should fail if sign is defined and remoteUrl is not", async () => {
 		expect(() =>
 			getTestInstance({
@@ -622,7 +647,7 @@ describe("jwt - remote signing", async () => {
 								return "123";
 							},
 						},
-					}),
+					} as unknown as JwtOptions),
 				],
 			}),
 		).toThrowError(

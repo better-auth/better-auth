@@ -6353,7 +6353,7 @@ describe("at_hash with a custom JWT signer", () => {
 		return setupIdTokenHash({
 			jwks: {
 				remoteUrl: `${authServerBaseUrl}/jwks`,
-				keyPairConfig: { alg, crv } as JWKOptions,
+				keyPairConfig: { alg, crv } as Exclude<JWKOptions, { alg: "EdDSA" }>,
 			},
 			jwt: {
 				issuer: authServerBaseUrl,
@@ -6371,7 +6371,6 @@ describe("at_hash with a custom JWT signer", () => {
 		{ alg: "HS384", digest: "sha384" },
 		{ alg: "HS512", digest: "sha512" },
 		{ alg: "ES256K", digest: "sha256" },
-		{ alg: "EdDSA", digest: "sha512" },
 		{ alg: "Ed25519", digest: "sha512" },
 		{ alg: "Ed448", digest: "shake256", outputLength: 114 },
 		{ alg: "SLH-DSA-SHA2-128s", digest: "sha256" },
@@ -6389,43 +6388,52 @@ describe("at_hash with a custom JWT signer", () => {
 		},
 	);
 
-	it("uses SHAKE256 for an ID token signed with a custom Ed448 key", async () => {
-		const { privateKey, publicKey } = generateKeyPairSync("ed448");
-		const { getTokens } = await setupIdTokenHash({
-			jwks: {
-				remoteUrl: `${authServerBaseUrl}/jwks`,
-				keyPairConfig: { alg: "EdDSA", crv: "Ed448" },
-			},
-			jwt: {
-				issuer: authServerBaseUrl,
-				sign: (payload, header) => {
-					const protectedHeader = base64url.encode(
-						JSON.stringify({ ...header, alg: "EdDSA", kid: "ed448" }),
-					);
-					const signingInput = `${protectedHeader}.${base64url.encode(JSON.stringify(payload))}`;
-					const signature = sign(null, Buffer.from(signingInput), privateKey);
-					return `${signingInput}.${base64url.encode(signature)}`;
+	it.for([
+		{ crv: "Ed25519", digest: "sha512", outputLength: undefined },
+		{ crv: "Ed448", digest: "shake256", outputLength: 114 },
+	] as const)(
+		"uses $digest for an ID token signed with a custom $crv key",
+		async ({ crv, digest, outputLength }) => {
+			const { privateKey, publicKey } =
+				crv === "Ed448"
+					? generateKeyPairSync("ed448")
+					: generateKeyPairSync("ed25519");
+			const { getTokens } = await setupIdTokenHash({
+				jwks: {
+					remoteUrl: `${authServerBaseUrl}/jwks`,
+					keyPairConfig: { alg: "EdDSA", crv },
 				},
-			},
-		});
-		const { data, error } = await getTokens(["openid"]);
+				jwt: {
+					issuer: authServerBaseUrl,
+					sign: (payload, header) => {
+						const protectedHeader = base64url.encode(
+							JSON.stringify({ ...header, alg: "EdDSA", kid: crv }),
+						);
+						const signingInput = `${protectedHeader}.${base64url.encode(JSON.stringify(payload))}`;
+						const signature = sign(null, Buffer.from(signingInput), privateKey);
+						return `${signingInput}.${base64url.encode(signature)}`;
+					},
+				},
+			});
+			const { data, error } = await getTokens(["openid"]);
 
-		expect(error).toBeNull();
-		const idToken = data!.id_token!;
-		const [header, payload, signature] = idToken.split(".");
-		expect(decodeProtectedHeader(idToken).alg).toBe("EdDSA");
-		expect(
-			verify(
-				null,
-				Buffer.from(`${header}.${payload}`),
-				publicKey,
-				base64url.decode(signature!),
-			),
-		).toBe(true);
-		expect(decodeJwt(idToken).at_hash).toBe(
-			nodeAtHash(data!.access_token!, "shake256", 114),
-		);
-	});
+			expect(error).toBeNull();
+			const idToken = data!.id_token!;
+			const [header, payload, signature] = idToken.split(".");
+			expect(decodeProtectedHeader(idToken).alg).toBe("EdDSA");
+			expect(
+				verify(
+					null,
+					Buffer.from(`${header}.${payload}`),
+					publicKey,
+					base64url.decode(signature!),
+				),
+			).toBe(true);
+			expect(decodeJwt(idToken).at_hash).toBe(
+				nodeAtHash(data!.access_token!, digest, outputLength),
+			);
+		},
+	);
 
 	it.each([
 		["BP256R1", "sha256", "SHA-256"],

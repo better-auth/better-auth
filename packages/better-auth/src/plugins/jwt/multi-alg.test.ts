@@ -76,7 +76,7 @@ describe("custom jwt.sign callback receives signing overrides", () => {
 		const opts = {
 			jwks: {
 				remoteUrl: "https://example.test/jwks.json",
-				keyPairConfig: { alg: "EdDSA" },
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
 			},
 			jwt: { sign: customSign },
 		} as const;
@@ -117,7 +117,7 @@ describe("custom jwt.sign callback receives signing overrides", () => {
 		const opts = {
 			jwks: {
 				remoteUrl: "https://example.test/jwks.json",
-				keyPairConfig: { alg: "EdDSA" },
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
 			},
 			jwt: { sign: customSign },
 		} as const;
@@ -151,7 +151,7 @@ describe("custom jwt.sign callback receives signing overrides", () => {
 		const opts = {
 			jwks: {
 				remoteUrl: "https://example.test/jwks.json",
-				keyPairConfig: { alg: "EdDSA" },
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
 			},
 			jwt: {
 				// Cast: the legacy signature is assignable to the new optional

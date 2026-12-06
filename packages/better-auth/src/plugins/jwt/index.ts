@@ -18,7 +18,13 @@ import { createJwk } from "./utils";
 import { verifyJWT as verifyJWTHelper } from "./verify";
 
 export { resolveSigningKey, signJWT } from "./sign";
-export type * from "./types";
+export type {
+	JWKOptions,
+	JWSAlgorithms,
+	Jwk,
+	JwtOptions,
+	ResolvedSigningKey,
+} from "./types";
 export { createJwk, generateExportedKeyPair, toExpJWT } from "./utils";
 export { verifyJWT } from "./verify";
 
@@ -56,6 +62,15 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 	}
 
 	const keyPairConfig = options?.jwks?.keyPairConfig;
+	if (
+		options?.jwt?.sign &&
+		keyPairConfig?.alg === "EdDSA" &&
+		!keyPairConfig.crv
+	) {
+		throw new BetterAuthError(
+			"options.jwks.keyPairConfig.crv must be specified for EdDSA when using options.jwt.sign",
+		);
+	}
 	if (
 		keyPairConfig?.alg === "EdDSA" &&
 		keyPairConfig.crv === "Ed448" &&

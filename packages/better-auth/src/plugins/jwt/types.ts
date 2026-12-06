@@ -3,11 +3,13 @@ import type { JWTPayload } from "jose";
 import type { InferOptionSchema, Session, User } from "../../types";
 import type { schema } from "./schema";
 
+type OtherKeyPairConfig = Exclude<JWKOptions, { alg: "EdDSA" }>;
+type EdDSACurve = "Ed25519" | "Ed448";
 type RemoteKeyPairConfig =
-	| Exclude<JWKOptions, { alg: "EdDSA" }>
-	| { alg: "EdDSA"; crv?: "Ed25519" | "Ed448" | undefined };
+	| OtherKeyPairConfig
+	| { alg: "EdDSA"; crv?: EdDSACurve | undefined };
 
-export interface JwtOptions {
+export interface JwtOptionsBase {
 	/**
 	 * Use the JWT plugin's locally managed signing keys for JWT session cookie
 	 * cache values.
@@ -31,7 +33,7 @@ export interface JwtOptions {
 				/**
 				 * Configuration for the primary signing key.
 				 *
-				 * Ed448 describes an external key used by `jwt.sign`.
+				 * A custom EdDSA signer must specify the curve of its signing key.
 				 *
 				 * @default { alg: 'EdDSA', crv: 'Ed25519' }
 				 */
@@ -232,6 +234,16 @@ export interface JwtOptions {
 		) => Promise<Jwk>;
 	};
 }
+
+export type JwtOptions = JwtOptionsBase &
+	(
+		| { jwt?: { sign?: undefined } | undefined }
+		| {
+				jwks: {
+					keyPairConfig: OtherKeyPairConfig | { alg: "EdDSA"; crv: EdDSACurve };
+				};
+		  }
+	);
 
 /**
  * Asymmetric (JWS) Supported.
