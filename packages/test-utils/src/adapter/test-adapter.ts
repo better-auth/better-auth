@@ -194,7 +194,7 @@ export const testAdapter = async ({
 
 	return {
 		execute: () => {
-			describe(adapterDisplayName, async () => {
+			describe(adapterDisplayName, { shuffle: false }, async () => {
 				// Collect statistics from all test suites
 				const allSuiteStats: TestSuiteStats[] = [];
 
