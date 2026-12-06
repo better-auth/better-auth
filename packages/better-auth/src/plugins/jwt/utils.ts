@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { BetterAuthError } from "@better-auth/core/error";
 import { exportJWK, generateKeyPair } from "jose";
 import { symmetricEncrypt } from "../../crypto";
 import type { TimeString } from "../../utils/time";
@@ -31,7 +32,13 @@ export function toExpJWT(
 export async function generateExportedKeyPair(
 	options?: JwtOptions | undefined,
 ) {
-	const { alg, ...cfg } = options?.jwks?.keyPairConfig ?? {
+	const keyPairConfig = options?.jwks?.keyPairConfig;
+	if (keyPairConfig?.alg === "EdDSA" && keyPairConfig.crv === "Ed448") {
+		throw new BetterAuthError(
+			"Ed448 key generation is not supported. Use a custom jwt.sign callback.",
+		);
+	}
+	const { alg, ...cfg } = keyPairConfig ?? {
 		alg: DEFAULT_JWK_ALG,
 		crv: "Ed25519",
 	};

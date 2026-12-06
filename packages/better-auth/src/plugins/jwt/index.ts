@@ -55,6 +55,17 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 		);
 	}
 
+	const keyPairConfig = options?.jwks?.keyPairConfig;
+	if (
+		keyPairConfig?.alg === "EdDSA" &&
+		keyPairConfig.crv === "Ed448" &&
+		!options?.jwt?.sign
+	) {
+		throw new BetterAuthError(
+			'options.jwks.keyPairConfig.crv "Ed448" requires options.jwt.sign',
+		);
+	}
+
 	const jwksPath = options?.jwks?.jwksPath ?? "/jwks";
 	if (
 		typeof jwksPath !== "string" ||

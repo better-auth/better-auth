@@ -632,6 +632,28 @@ describe("jwt - remote signing", async () => {
 });
 
 describe("jwt - remote url", async () => {
+	it("allows Ed448 as custom signing metadata", async () => {
+		const keyPairConfig = { alg: "EdDSA", crv: "Ed448" } as const;
+		const options = {
+			jwks: {
+				remoteUrl: "https://example.com/.well-known/jwks.json",
+				keyPairConfig,
+			},
+			jwt: { sign: () => "signed" },
+		};
+		expectTypeOf(options).toExtend<JwtOptions>();
+		expectTypeOf({ jwks: { keyPairConfig } }).not.toExtend<JwtOptions>();
+		expectTypeOf(keyPairConfig).not.toExtend<JWKOptions>();
+
+		expect(() => jwt(options)).not.toThrow();
+		expect(() => jwt({ jwks: options.jwks })).toThrow(
+			'options.jwks.keyPairConfig.crv "Ed448" requires options.jwt.sign',
+		);
+		await expect(generateExportedKeyPair(options)).rejects.toThrow(
+			"Ed448 key generation is not supported",
+		);
+	});
+
 	it("should require specifying the alg when using remoteUrl", async () => {
 		expect(() =>
 			getTestInstance({

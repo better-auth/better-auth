@@ -14,7 +14,7 @@ export interface JwtOptions {
 	 */
 	sessionCookieCache?: boolean | undefined;
 	jwks?:
-		| {
+		| ({
 				/**
 				 * Disables the /jwks endpoint and uses this endpoint in discovery.
 				 *
@@ -23,14 +23,16 @@ export interface JwtOptions {
 				 */
 				remoteUrl?: string | undefined;
 				/**
-				 * Key pair configuration
-				 * @description A subset of the options available for the generateKeyPair function
+				 * Configuration for the primary signing key.
 				 *
-				 * @see https://github.com/panva/jose/blob/main/src/runtime/node/generate.ts
+				 * Ed448 describes an external key used by `jwt.sign`.
 				 *
 				 * @default { alg: 'EdDSA', crv: 'Ed25519' }
 				 */
-				keyPairConfig?: JWKOptions | undefined;
+				keyPairConfig?:
+					| Exclude<JWKOptions, { alg: "EdDSA" }>
+					| { alg: "EdDSA"; crv?: "Ed25519" | "Ed448" | undefined }
+					| undefined;
 				/**
 				 * Additional key pair configurations to provision so per-resource
 				 * `signingAlgorithm` overrides (see the OAuth provider plugin's
@@ -86,7 +88,7 @@ export interface JwtOptions {
 				 * @example "/.well-known/jwks.json"
 				 */
 				jwksPath?: string | undefined;
-		  }
+		  } & ({ keyPairConfig?: JWKOptions | undefined } | { remoteUrl: string }))
 		| undefined;
 
 	jwt?:

@@ -327,6 +327,8 @@ Implementers:
 * When using remote approach, verify the payload is unchanged after transit. Use integrity validation like CRC32 or SHA256 checks if available.
 * Apply the optional `header` argument to the signed header. It carries the `typ` a token profile requires, such as `at+jwt` for [OAuth provider](/docs/plugins/oauth-provider) access tokens and `logout+jwt` for back-channel logout tokens. The OAuth provider rejects an access token without `typ: at+jwt`, and it logs a warning at startup when `sign` is set as a reminder.
 
+For custom signers that use `alg: "EdDSA"`, set `jwks.keyPairConfig.crv` to match the signing key. The OAuth Provider uses the curve to calculate the ID token's `at_hash` claim, defaulting to Ed25519 when `crv` is omitted. For an Ed448 key, set `jwks.keyPairConfig` to `{ alg: "EdDSA", crv: "Ed448" }` and configure your `jwt.sign` callback to sign with that key.
+
 #### Localized Signing
 
 ```ts title="auth.ts"
