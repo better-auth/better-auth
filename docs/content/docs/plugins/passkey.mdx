@@ -495,7 +495,7 @@ An origin that `trustedOrigins` returns is trusted beyond passkeys, for example 
 
 Better Auth calls this function on every request, so cache the lookup. If you call the passkey verify endpoints through `auth.api`, pass the browser request's headers, including `Host` and `Origin`. Otherwise `request` is undefined, and the tenant origin is not trusted.
 
-To restrict the algorithms used for new passkeys, set `registration.supportedAlgorithmIDs` to a list of COSE algorithm identifiers, most preferred first. Better Auth offers the algorithms in that order and rejects new credentials that use any other algorithm. Existing passkeys can still sign in with any algorithm the server can verify.
+**registration.supportedAlgorithmIDs** sets the COSE algorithm identifiers for new passkeys, most preferred first. Better Auth offers the algorithms in that order and rejects new credentials that use any other algorithm. Existing passkeys can still sign in with any algorithm the server can verify.
 
 ```ts title="auth.ts"
 passkey({
