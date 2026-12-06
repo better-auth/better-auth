@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import type {
 	AuthenticationExtensionsClientInputs,
 	AuthenticationResponseJSON,
+	COSEAlgorithmIdentifier,
 	CredentialDeviceType,
 	RegistrationResponseJSON,
 	VerifiedAuthenticationResponse,
@@ -38,6 +39,11 @@ export type PasskeyExtensionsResolver =
 	  }) => Awaitable<AuthenticationExtensionsClientInputs | undefined>);
 
 export interface PasskeyRegistrationOptions {
+	/**
+	 * COSE algorithms to offer for new credentials, most preferred first.
+	 * Registration verification accepts only algorithms in this list when set.
+	 */
+	supportedAlgorithmIDs?: COSEAlgorithmIdentifier[] | undefined;
 	/**
 	 * Require an authenticated session for passkey registration.
 	 *
