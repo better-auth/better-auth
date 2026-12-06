@@ -1681,6 +1681,8 @@ export const createInternalAdapter = (
 		 * The database path is atomic: the primary key turns the INSERT into the
 		 * first-writer-wins gate, and a duplicate is detected portably by
 		 * re-reading the row rather than matching adapter-specific errors.
+		 * Before inserting, a lookup by exact `identifier` also rejects a marker
+		 * stored under a different id, such as one a previous release derived.
 		 * Secondary-storage-only verification cannot enforce the deterministic
 		 * primary-key gate, so this operation fails closed unless verification is
 		 * backed by the database.
@@ -1718,6 +1720,16 @@ export const createInternalAdapter = (
 				data.identifier,
 				storageOption,
 			);
+
+			// Also finds a marker whose id another release or id strategy derived.
+			// Case-insensitive collations also return other identifiers.
+			const markers = await adapter.findMany<Verification>({
+				model: "verification",
+				where: [{ field: "identifier", value: storedIdentifier }],
+			});
+			if (markers.some((marker) => marker.identifier === storedIdentifier)) {
+				return false;
+			}
 
 			try {
 				await adapter.create({
