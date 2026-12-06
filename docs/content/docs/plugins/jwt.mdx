@@ -528,12 +528,12 @@ ML-DSA needs a runtime whose Web Crypto API supports it:
 
 * Node.js 24.7 or later, built with OpenSSL 3.5 or later. Node.js marks these Web Crypto algorithms as Stability 1.1 (Active development), and Node.js 24 prints an `ExperimentalWarning` when one is used.
 * Bun 1.4.0 or later
-* Deno 2.8.3 or later
+* Deno 2.8.3 or later for ML-DSA JWK import and export. [Deno 2.8.3 release notes](https://github.com/denoland/deno/releases/tag/v2.8.3)
 * Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag
 
 If your runtime lacks support for the configured ML-DSA variant, a server-side call surfaces Web Crypto's `NotSupportedError` when Better Auth generates the key (for example, on the first JWKS request) or imports the private key for signing. Enable ML-DSA support in your runtime before using that variant.
 
-ML-DSA keys and signatures are larger than classical ones:
+ML-DSA keys and signatures are larger than classical ones. The example `/token` sizes depend on the payload, which includes the full session user by default or the claims you return from `definePayload`.
 
 | `alg`       | Public key in the JWKS | Signature | JWT from `/token` |
 | ----------- | ---------------------- | --------- | ----------------- |
