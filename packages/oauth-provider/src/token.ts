@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { shake256 } from "@noble/hashes/sha3.js";
 import { APIError } from "better-auth/api";
 import {
 	generateRandomString,
@@ -303,28 +304,43 @@ async function createJwtAccessToken(
 }
 
 /**
- * Computes an OIDC hash (at_hash, c_hash) per OIDC Core §3.1.3.6.
- * Hashes the token, takes the left half, and base64url-encodes it.
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html
  */
 async function computeOidcHash(
 	token: string,
 	signingAlg: string,
 ): Promise<string> {
+	const input = new TextEncoder().encode(token);
 	let hashAlg: string;
-	if (signingAlg === "EdDSA") {
-		hashAlg = "SHA-512";
-	} else if (signingAlg.endsWith("384")) {
-		hashAlg = "SHA-384";
-	} else if (signingAlg.endsWith("512")) {
-		hashAlg = "SHA-512";
-	} else {
-		hashAlg = "SHA-256";
+	switch (signingAlg) {
+		case "ML-DSA-44":
+		case "ML-DSA-65":
+		case "ML-DSA-87": {
+			const digest = shake256(input, { dkLen: 64 });
+			return base64url.encode(digest.subarray(0, 32));
+		}
+		case "ES384":
+			hashAlg = "SHA-384";
+			break;
+		case "ES512":
+		case "EdDSA":
+			hashAlg = "SHA-512";
+			break;
+		case "ES256":
+		case "HS256":
+		case "PS256":
+		case "RS256":
+			hashAlg = "SHA-256";
+			break;
+		default:
+			throw new APIError("INTERNAL_SERVER_ERROR", {
+				error: "server_error",
+				error_description: `No ID token hash is defined for signing algorithm "${signingAlg}".`,
+			});
 	}
 
-	const digest = new Uint8Array(
-		await crypto.subtle.digest(hashAlg, new TextEncoder().encode(token)),
-	);
-	return base64url.encode(digest.slice(0, digest.length / 2));
+	const digest = new Uint8Array(await crypto.subtle.digest(hashAlg, input));
+	return base64url.encode(digest.subarray(0, digest.length / 2));
 }
 
 /**

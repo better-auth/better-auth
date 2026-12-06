@@ -455,7 +455,7 @@ jwt({
 })
 ```
 
-With an ML-DSA key, each cookie cache value is larger than one 4 KB cookie, so Better Auth splits it across several `session_data` cookies. With `ML-DSA-87` the `Cookie` request header grows to about 7.4 KB, close to the 8 KB per-header limit some proxies apply by default. The `compact` and `jwe` cookie cache strategies keep the cookie small.
+With an ML-DSA key, each cookie cache value is larger than one 4 KB cookie, so Better Auth splits it across several `session_data` cookies. With `ML-DSA-87` the `Cookie` request header grows to about 7.4 KB, close to the 8 KB per-header limit some proxies apply by default. To keep the cookie smaller, leave `sessionCookieCache` off and set `session.cookieCache.strategy` to `"compact"` or `"jwe"`.
 
 ### Algorithm of the Key Pair
 
