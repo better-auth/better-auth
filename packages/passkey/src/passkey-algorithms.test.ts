@@ -10,7 +10,10 @@ import { passkey } from ".";
 
 const origin = "http://localhost:3000";
 
-async function registerES512(supportedAlgorithmIDs?: readonly number[]) {
+async function registerPasskey(
+	algorithm: "ES384" | "ES512",
+	supportedAlgorithmIDs?: readonly number[],
+) {
 	const { client, cookieSetter, db, signInWithTestUser } =
 		await getTestInstance({
 			plugins: [passkey({ registration: { supportedAlgorithmIDs } })],
@@ -21,7 +24,7 @@ async function registerES512(supportedAlgorithmIDs?: readonly number[]) {
 		"/passkey/generate-register-options",
 		{ method: "GET", headers, onResponse: cookieSetter(headers) },
 	);
-	const authenticator = await createAuthenticator("localhost", "ES512");
+	const authenticator = await createAuthenticator("localhost", algorithm);
 	const response = authenticator.register(options.data!.challenge, {
 		origin,
 		userVerified: true,
@@ -42,7 +45,7 @@ async function registerES512(supportedAlgorithmIDs?: readonly number[]) {
 
 describe("passkey registration algorithms", () => {
 	it("prefers ML-DSA-44 when supported and rejects unoffered ES512 by default", async () => {
-		const { offered, registration } = await registerES512();
+		const { offered, registration } = await registerPasskey("ES512");
 		expect(offered).toEqual(
 			SettingsService.runtimeSupportsPQC()
 				? [-48, -8, -7, -257]
@@ -55,14 +58,20 @@ describe("passkey registration algorithms", () => {
 	});
 
 	it("offers the configured algorithms in preference order", async () => {
-		const { offered, registration } = await registerES512([-257, -36]);
+		const { offered, registration } = await registerPasskey(
+			"ES512",
+			[-257, -36],
+		);
 		expect(offered).toEqual([-257, -36]);
 		expect(registration.error).toBeNull();
 	});
 
 	it("offers explicitly configured ML-DSA algorithms on a supported runtime", async () => {
 		vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(true);
-		const { offered, registration } = await registerES512([-50, -49, -48, -36]);
+		const { offered, registration } = await registerPasskey(
+			"ES512",
+			[-50, -49, -48, -36],
+		);
 		expect(offered).toEqual([-50, -49, -48, -36]);
 		expect(registration.error).toBeNull();
 	});
@@ -82,18 +91,32 @@ describe("passkey registration algorithms", () => {
 		},
 	);
 
+	/** @see https://www.rfc-editor.org/rfc/rfc9053.html#section-2.1 */
 	it.each([
 		{
+			algorithm: "ES512",
 			policy: "the default algorithm policy",
+			registrationAlgorithms: [-8, -7, -257, -36],
 			supportedAlgorithmIDs: undefined,
 		},
-		{ policy: "a narrowed allowlist", supportedAlgorithmIDs: [-8, -7, -257] },
-	])(
-		"signs in with an existing ES512 passkey under $policy",
-		async ({ supportedAlgorithmIDs }) => {
-			const { authenticator, db, registration, user } = await registerES512([
-				-8, -7, -257, -36,
-			]);
+		{
+			algorithm: "ES512",
+			policy: "a narrowed allowlist",
+			registrationAlgorithms: [-8, -7, -257, -36],
+			supportedAlgorithmIDs: [-8, -7, -257],
+		},
+		{
+			algorithm: "ES384",
+			policy: "an ES384-only allowlist",
+			registrationAlgorithms: [-35],
+			supportedAlgorithmIDs: [-35],
+		},
+	] as const)(
+		"registers $algorithm and signs in under $policy",
+		async ({ algorithm, registrationAlgorithms, supportedAlgorithmIDs }) => {
+			const { authenticator, db, offered, registration, user } =
+				await registerPasskey(algorithm, registrationAlgorithms);
+			expect(offered).toEqual(registrationAlgorithms);
 			expect(registration.error).toBeNull();
 
 			const { client, cookieSetter, sessionSetter } = await getTestInstance(
@@ -149,7 +172,10 @@ describe("passkey registration algorithms", () => {
 
 	it("offers only the configured classical algorithms and rejects excluded credentials", async () => {
 		vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(false);
-		const { offered, registration } = await registerES512([-8, -7, -257]);
+		const { offered, registration } = await registerPasskey(
+			"ES512",
+			[-8, -7, -257],
+		);
 		expect(offered).toEqual([-8, -7, -257]);
 		expect(registration.error).toMatchObject({
 			status: 400,
