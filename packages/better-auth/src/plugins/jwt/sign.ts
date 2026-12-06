@@ -161,15 +161,15 @@ export async function resolveSigningKey(
 			);
 			const isPrimary = primaryAlg === overrides.signingAlgorithm;
 			if (preconfig || isPrimary) {
-				key = await createJwk(ctx, {
-					...options,
-					jwks: {
-						...options?.jwks,
-						// preconfig wins; otherwise fall back to the plugin's
-						// existing primary config so derived `crv` matches.
-						keyPairConfig: preconfig ?? options?.jwks?.keyPairConfig,
-					},
-				});
+				key = await createJwk(
+					ctx,
+					preconfig
+						? {
+								...options,
+								jwks: { ...options?.jwks, keyPairConfig: preconfig },
+							}
+						: options,
+				);
 			} else {
 				const advertisedExtra =
 					options?.jwks?.keyPairConfigs?.map((c) => c.alg).join(", ") || "none";

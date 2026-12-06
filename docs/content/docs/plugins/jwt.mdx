@@ -327,6 +327,8 @@ Implementers:
 * When using remote approach, verify the payload is unchanged after transit. Use integrity validation like CRC32 or SHA256 checks if available.
 * Apply the optional `header` argument to the signed header. The OAuth provider passes `typ: "at+jwt"` for access tokens, and resource servers that check `typ`, as [RFC 9068 §4](https://datatracker.ietf.org/doc/html/rfc9068#section-4) requires, reject an access token without it. In 1.8, the provider's own endpoints reject it too, and so does `requireMcpAuth` unless you set `jwksUrl`.
 
+For custom signers that use `alg: "EdDSA"`, set `jwks.keyPairConfig.crv` to match the signing key. The OAuth Provider uses the curve to calculate the ID token's `at_hash` claim, defaulting to Ed25519 when `crv` is omitted. For an Ed448 key, set `jwks.keyPairConfig` to `{ alg: "EdDSA", crv: "Ed448" }` and configure your `jwt.sign` callback to sign with that key.
+
 #### Localized Signing
 
 ```ts title="auth.ts"

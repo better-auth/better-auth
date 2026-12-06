@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
@@ -4715,15 +4715,14 @@ describe("at_hash with a custom JWT signer", () => {
 		{ alg: "HS512", digest: "sha512" },
 		{ alg: "ES256K", digest: "sha256" },
 		{ alg: "EdDSA", digest: "sha512" },
-		{ alg: "EdDSA", crv: "Ed448", digest: "shake256", outputLength: 114 },
 		{ alg: "Ed25519", digest: "sha512" },
 		{ alg: "Ed448", digest: "shake256", outputLength: 114 },
 		{ alg: "SLH-DSA-SHA2-128s", digest: "sha256" },
 		{ alg: "SLH-DSA-SHAKE-128s", digest: "shake256", outputLength: 64 },
 	])(
-		"uses the draft digest for $alg $crv",
-		async ({ alg, crv, digest, outputLength }) => {
-			const { getTokens } = await setupCustomSigner(alg, crv);
+		"uses the draft digest for $alg",
+		async ({ alg, digest, outputLength }) => {
+			const { getTokens } = await setupCustomSigner(alg);
 			const { data, error } = await getTokens(["openid"]);
 
 			expect(error).toBeNull();
@@ -4732,6 +4731,44 @@ describe("at_hash with a custom JWT signer", () => {
 			);
 		},
 	);
+
+	it("uses SHAKE256 for an ID token signed with a custom Ed448 key", async () => {
+		const { privateKey, publicKey } = generateKeyPairSync("ed448");
+		const { getTokens } = await setupIdTokenHash({
+			jwks: {
+				remoteUrl: `${authServerBaseUrl}/jwks`,
+				keyPairConfig: { alg: "EdDSA", crv: "Ed448" },
+			},
+			jwt: {
+				issuer: authServerBaseUrl,
+				sign: (payload, header) => {
+					const protectedHeader = base64url.encode(
+						JSON.stringify({ ...header, alg: "EdDSA", kid: "ed448" }),
+					);
+					const signingInput = `${protectedHeader}.${base64url.encode(JSON.stringify(payload))}`;
+					const signature = sign(null, Buffer.from(signingInput), privateKey);
+					return `${signingInput}.${base64url.encode(signature)}`;
+				},
+			},
+		});
+		const { data, error } = await getTokens(["openid"]);
+
+		expect(error).toBeNull();
+		const idToken = data!.id_token!;
+		const [header, payload, signature] = idToken.split(".");
+		expect(decodeProtectedHeader(idToken).alg).toBe("EdDSA");
+		expect(
+			verify(
+				null,
+				Buffer.from(`${header}.${payload}`),
+				publicKey,
+				base64url.decode(signature!),
+			),
+		).toBe(true);
+		expect(decodeJwt(idToken).at_hash).toBe(
+			nodeAtHash(data!.access_token!, "shake256", 114),
+		);
+	});
 
 	it.each([
 		["BP256R1", "sha256", "SHA-256"],
