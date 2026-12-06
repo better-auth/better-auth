@@ -356,7 +356,9 @@ export const generatePasskeyRegistrationOptions = (
 					? ctx.context.options.baseURL
 					: undefined;
 			const options = await generateRegistrationOptions({
-				supportedAlgorithmIDs: opts.registration?.supportedAlgorithmIDs,
+				supportedAlgorithmIDs: opts.registration?.supportedAlgorithmIDs && [
+					...opts.registration.supportedAlgorithmIDs,
+				],
 				rpName: opts.rpName || ctx.context.appName,
 				rpID: getRpID(opts, baseURLString),
 				userID,
@@ -743,7 +745,10 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 				// The verifier throws on a rejected response (origin, user verification),
 				// which is a client error, not a server failure.
 				const verification = await verifyRegistrationResponse({
-					supportedAlgorithmIDs: options.registration?.supportedAlgorithmIDs,
+					supportedAlgorithmIDs: options.registration
+						?.supportedAlgorithmIDs && [
+						...options.registration.supportedAlgorithmIDs,
+					],
 					response: resp,
 					expectedChallenge,
 					expectedOrigin,

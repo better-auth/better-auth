@@ -1,4 +1,6 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
+import { BetterAuthError } from "@better-auth/core/error";
+import { cose } from "@simplewebauthn/server/helpers";
 import { mergeSchema } from "better-auth/db";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import {
@@ -31,7 +33,23 @@ export { PASSKEY_ERROR_CODES } from "./error-codes";
 
 const MAX_AGE_IN_SECONDS = 60 * 5; // 5 minutes
 
+function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
+	if (ids === undefined) return;
+	const unknown = ids.filter((id) => !cose.isCOSEAlg(id));
+	if (ids.length === 0 || unknown.length > 0) {
+		throw new BetterAuthError(
+			`passkey: registration.supportedAlgorithmIDs must list one or more COSE algorithms SimpleWebAuthn supports${unknown.length > 0 ? `; unknown: ${unknown.join(", ")}` : ""}`,
+		);
+	}
+	if (new Set(ids).size !== ids.length) {
+		throw new BetterAuthError(
+			"passkey: registration.supportedAlgorithmIDs must not repeat an algorithm",
+		);
+	}
+}
+
 export const passkey = (options?: PasskeyOptions | undefined) => {
+	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
 	const opts = {
 		origin: null,
 		...options,
