@@ -793,7 +793,7 @@ describe("Custom Session Plugin Tests", async () => {
 	});
 
 	/**
-	 * @see https://github.com/better-auth/better-auth/pull/12998
+	 * @see https://github.com/better-auth/better-auth/issues/12988
 	 */
 	it("should not leak inner refresh cookies when customSession throws APIError inside refresh window", async () => {
 		let mode: "ok" | "throw" | "expire-and-throw" = "ok";
@@ -884,7 +884,7 @@ describe("Custom Session Plugin Tests", async () => {
 	});
 
 	/**
-	 * @see https://github.com/better-auth/better-auth/pull/12998
+	 * @see https://github.com/better-auth/better-auth/issues/12988
 	 */
 	it("should omit inner refresh cookies when customSession overwrites them directly via ctx.setCookie", async () => {
 		const { auth: directAuth, signInWithTestUser: signInDirect } =
