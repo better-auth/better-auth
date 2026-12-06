@@ -8,10 +8,11 @@ import {
 } from "better-auth/crypto";
 import type { DpopReplayStore } from "better-auth/oauth2";
 import { generateCodeChallenge, getConfirmationJkt } from "better-auth/oauth2";
+import type { JwtOptions, ResolvedSigningKey } from "better-auth/plugins";
 import { resolveSigningKey, signJWT, toExpJWT } from "better-auth/plugins";
 import type { Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
-import { base64url, decodeProtectedHeader, SignJWT } from "jose";
+import { decodeProtectedHeader, SignJWT } from "jose";
 import type * as z from "zod";
 import {
 	LEVEL_0_ACR,
@@ -54,6 +55,8 @@ import {
 import type { ResolvedResourcePolicy } from "./resources";
 import { resolveResourcePolicy } from "./resources";
 import { getSupportedClaims, STANDARD_CLAIM_NAMES } from "./standard-claims";
+import type { TokenHashDigest, TokenHashSigner } from "./token-hash";
+import { computeTokenHash, resolveTokenHashDigest } from "./token-hash";
 import {
 	authorizationCodeGrantId,
 	DEFAULT_ACCESS_TOKEN_EXPIRES_IN,
@@ -412,29 +415,68 @@ async function createJwtAccessToken(
 	});
 }
 
+const warnedUnlistedTokenHashAlgorithms = new Set<string>();
+
 /**
- * Computes an OIDC hash (at_hash, c_hash) per OIDC Core §3.1.3.6.
- * Hashes the token, takes the left half, and base64url-encodes it.
+ * Computes an ID Token hash claim (`at_hash`, `c_hash`) for the key that signs
+ * the ID Token, per OpenID Connect Token Hash Algorithms 1.0.
+ *
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html
  */
 async function computeOidcHash(
+	ctx: GenericEndpointContext,
 	token: string,
-	signingAlg: string,
+	signer: TokenHashSigner,
 ): Promise<string> {
-	let hashAlg: string;
-	if (signingAlg === "EdDSA") {
-		hashAlg = "SHA-512";
-	} else if (signingAlg.endsWith("384")) {
-		hashAlg = "SHA-384";
-	} else if (signingAlg.endsWith("512")) {
-		hashAlg = "SHA-512";
-	} else {
-		hashAlg = "SHA-256";
+	const digest = resolveTokenHashDigest(signer);
+	if (digest) {
+		return computeTokenHash(token, digest);
 	}
+	if (signer.alg === "EdDSA" || signer.alg === "none") {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error_description:
+				signer.alg === "EdDSA"
+					? `ID token hash claims are defined for EdDSA only with Ed25519 or Ed448 keys, but the signing key's curve is "${signer.curve ?? "unknown"}".`
+					: 'ID token hash claims are not defined for alg "none".',
+			error: "server_error",
+		});
+	}
+	// Unlisted algorithms keep the digest the provider always chose from the
+	// name's suffix, which relying parties of custom signers already rely on.
+	const fallback: TokenHashDigest = signer.alg.endsWith("384")
+		? { name: "SHA-384" }
+		: signer.alg.endsWith("512")
+			? { name: "SHA-512" }
+			: { name: "SHA-256" };
+	if (!warnedUnlistedTokenHashAlgorithms.has(signer.alg)) {
+		warnedUnlistedTokenHashAlgorithms.add(signer.alg);
+		ctx.context.logger.warn(
+			`ID tokens signed with "${signer.alg}" use ${fallback.name} for at_hash because OpenID Connect Token Hash Algorithms 1.0 defines no hash for that algorithm. Relying parties may compute a different value.`,
+		);
+	}
+	return computeTokenHash(token, fallback);
+}
 
-	const digest = new Uint8Array(
-		await crypto.subtle.digest(hashAlg, new TextEncoder().encode(token)),
-	);
-	return base64url.encode(digest.slice(0, digest.length / 2));
+/**
+ * The EdDSA curve of the key that signs ID tokens: read from the resolved key,
+ * whose WebCrypto algorithm is named after its curve, or from `keyPairConfig`
+ * when a custom `jwt.sign` callback signs.
+ */
+function getSigningKeyCurve(
+	resolvedKey: ResolvedSigningKey | null | undefined,
+	jwtPluginOptions: JwtOptions | undefined,
+): string | undefined {
+	if (resolvedKey) {
+		return resolvedKey.privateKey instanceof Uint8Array
+			? undefined
+			: resolvedKey.privateKey.algorithm.name;
+	}
+	const keyPairConfig = jwtPluginOptions?.jwks?.keyPairConfig;
+	if (keyPairConfig?.alg !== "EdDSA") {
+		return undefined;
+	}
+	// The JWT plugin creates Ed25519 keys for EdDSA when `crv` is omitted.
+	return keyPairConfig.crv ?? "Ed25519";
 }
 
 /**
@@ -487,7 +529,10 @@ async function createIdToken(
 		? "HS256"
 		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
 	const atHash = accessToken
-		? await computeOidcHash(accessToken, signingAlg)
+		? await computeOidcHash(ctx, accessToken, {
+				alg: signingAlg,
+				curve: getSigningKeyCurve(resolvedKey, jwtPluginOptions),
+			})
 		: undefined;
 
 	const emitSid = Boolean(

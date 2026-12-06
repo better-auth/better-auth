@@ -251,7 +251,7 @@ Disables the `/jwks` endpoint and uses this endpoint in any discovery such as OI
 
 Useful if your JWKS are not managed at `/jwks` or if your jwks are signed with a certificate and placed on your CDN.
 
-NOTE: you **MUST** specify which asymmetric algorithm is used for signing.
+When you set `jwks.remoteUrl`, set `jwks.keyPairConfig.alg` to the asymmetric algorithm used for signing.
 
 ```ts title="auth.ts"
 jwt({
@@ -326,6 +326,8 @@ Implementers:
 * If using localized approach, ensure server uses the latest private key when rotated. Depending on deployment, the server may need to be restarted.
 * When using remote approach, verify the payload is unchanged after transit. Use integrity validation like CRC32 or SHA256 checks if available.
 * Apply the optional `header` argument to the signed header. It carries the `typ` a token profile requires, such as `at+jwt` for [OAuth provider](/docs/plugins/oauth-provider) access tokens and `logout+jwt` for back-channel logout tokens. The OAuth provider rejects an access token without `typ: at+jwt`, and it logs a warning at startup when `sign` is set as a reminder.
+
+For custom signers that use `alg: "EdDSA"`, set `jwks.keyPairConfig.crv` to match the signing key. The OAuth Provider uses the curve to calculate the ID token's `at_hash` claim, defaulting to Ed25519 when `crv` is omitted. For an Ed448 key, set `jwks.keyPairConfig` to `{ alg: "EdDSA", crv: "Ed448" }` and configure your `jwt.sign` callback to sign with that key.
 
 #### Localized Signing
 
@@ -454,6 +456,8 @@ jwt({
 })
 ```
 
+With an ML-DSA key, each cookie cache value is larger than one 4 KB cookie, so Better Auth splits it across several `session_data` cookies. With `ML-DSA-87` the `Cookie` request header grows to about 7.4 KB, close to the 8 KB per-header limit some proxies apply by default. To keep the cookie smaller, leave `sessionCookieCache` off and set `session.cookieCache.strategy` to `"compact"` or `"jwe"`.
+
 ### Algorithm of the Key Pair
 
 The algorithm used for the generation of the key pair. The default is **EdDSA** with the **Ed25519** curve. Below are the available options:
@@ -471,16 +475,26 @@ jwt({
 
 #### EdDSA
 
-* **Default Curve**: `Ed25519`
 * **Optional Property**: `crv`
-  * Available options: `Ed25519`, `Ed448`
+  * Available options: `Ed25519`
   * Default: `Ed25519`
 
 #### ES256
 
+* ECDSA with the P-256 curve
 * No additional properties
 
-#### RSA256
+#### ES384
+
+* ECDSA with the P-384 curve
+* No additional properties
+
+#### ES512
+
+* ECDSA with the P-521 curve
+* No additional properties
+
+#### RS256
 
 * **Optional Property**: `modulusLength`
   * Expects a number
@@ -492,15 +506,44 @@ jwt({
   * Expects a number
   * Default: `2048`
 
-#### ECDH-ES
+#### ML-DSA-44, ML-DSA-65, ML-DSA-87
 
-* **Optional Property**: `crv`
-  * Available options: `P-256`, `P-384`, `P-521`
-  * Default: `P-256`
-
-#### ES512
-
+* ML-DSA post-quantum signatures (FIPS 204), published in the JWKS as `AKP` keys (RFC 9964)
 * No additional properties
+
+```ts title="auth.ts"
+jwt({
+  jwks: {
+    keyPairConfig: {
+      alg: "ML-DSA-65"
+    }
+  }
+})
+```
+
+The three parameter sets go from smallest to strongest. Deployments that follow NSA CNSA 2.0 or the Australian ISM should use `ML-DSA-87`.
+
+ML-DSA needs a runtime whose Web Crypto API supports it:
+
+* Node.js 24.7 or later, built with OpenSSL 3.5 or later. Node.js marks these Web Crypto algorithms as Stability 1.1 (Active development), and Node.js 24 prints an `ExperimentalWarning` when one is used.
+* Bun 1.4.0 or later
+* Deno 2.8.3 or later
+* Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag
+
+If your runtime lacks support for the configured ML-DSA variant, a server-side call surfaces Web Crypto's `NotSupportedError` when Better Auth generates the key (for example, on the first JWKS request) or imports the private key for signing. Enable ML-DSA support in your runtime before using that variant.
+
+ML-DSA keys and signatures are larger than classical ones:
+
+| `alg`       | Public key in the JWKS | Signature | JWT from `/token` |
+| ----------- | ---------------------- | --------- | ----------------- |
+| `EdDSA`     | 0.1 KB                 | 0.1 KB    | 0.6 KB            |
+| `ML-DSA-44` | 1.8 KB                 | 3.2 KB    | 3.8 KB            |
+| `ML-DSA-65` | 2.6 KB                 | 4.4 KB    | 4.9 KB            |
+| `ML-DSA-87` | 3.5 KB                 | 6.2 KB    | 6.7 KB            |
+
+<Callout>
+  Some JWKS libraries reject the whole key set when it contains a key type they don't recognize, which also stops them from verifying tokens signed by your other keys. Before you add an ML-DSA key, check that the services verifying your tokens accept `AKP` keys.
+</Callout>
 
 ### Disable private key encryption
 

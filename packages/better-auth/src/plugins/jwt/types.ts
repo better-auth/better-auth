@@ -3,6 +3,10 @@ import type { JWTPayload } from "jose";
 import type { InferOptionSchema, Session, User } from "../../types";
 import type { schema } from "./schema";
 
+type RemoteKeyPairConfig =
+	| Exclude<JWKOptions, { alg: "EdDSA" }>
+	| { alg: "EdDSA"; crv?: "Ed25519" | "Ed448" | undefined };
+
 export interface JwtOptions {
 	/**
 	 * Use the JWT plugin's locally managed signing keys for JWT session cookie
@@ -14,23 +18,24 @@ export interface JwtOptions {
 	 */
 	sessionCookieCache?: boolean | undefined;
 	jwks?:
-		| {
+		| ({
 				/**
 				 * Disables the /jwks endpoint and uses this endpoint in discovery.
 				 *
 				 * Useful if jwks are not managed at /jwks or
 				 * if your jwks are signed with a certificate and placed on your CDN.
+				 *
+				 * Set `keyPairConfig.alg` to the signing algorithm when using a remote URL.
 				 */
 				remoteUrl?: string | undefined;
 				/**
-				 * Key pair configuration
-				 * @description A subset of the options available for the generateKeyPair function
+				 * Configuration for the primary signing key.
 				 *
-				 * @see https://github.com/panva/jose/blob/main/src/runtime/node/generate.ts
+				 * Ed448 describes an external key used by `jwt.sign`.
 				 *
 				 * @default { alg: 'EdDSA', crv: 'Ed25519' }
 				 */
-				keyPairConfig?: JWKOptions | undefined;
+				keyPairConfig?: RemoteKeyPairConfig | undefined;
 				/**
 				 * Additional key pair configurations to provision so per-resource
 				 * `signingAlgorithm` overrides (see the OAuth provider plugin's
@@ -86,7 +91,11 @@ export interface JwtOptions {
 				 * @example "/.well-known/jwks.json"
 				 */
 				jwksPath?: string | undefined;
-		  }
+		  } & (
+				| { remoteUrl?: "" | undefined; keyPairConfig?: JWKOptions | undefined }
+				| { keyPairConfig: JWKOptions }
+				| { remoteUrl: string; keyPairConfig: RemoteKeyPairConfig }
+		  ))
 		| undefined;
 
 	jwt?:
@@ -241,8 +250,16 @@ export type JWKOptions =
 			crv?: never | undefined; // Only one valid option, no need for crv
 	  }
 	| {
+			alg: "ES384"; // ECDSA with P-384 curve
+			crv?: never | undefined; // Only P-384 for ES384
+	  }
+	| {
 			alg: "ES512"; // ECDSA with P-521 curve
 			crv?: never | undefined; // Only P-521 for ES512
+	  }
+	| {
+			alg: "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87"; // ML-DSA (FIPS 204), AKP key
+			crv?: never | undefined; // AKP keys have no curve
 	  }
 	| {
 			alg: "PS256"; // RSA-PSS with SHA-256
@@ -262,7 +279,7 @@ export interface Jwk {
 	createdAt: Date;
 	expiresAt?: Date;
 	alg?: JWSAlgorithms | undefined;
-	crv?: ("Ed25519" | "P-256" | "P-521") | undefined;
+	crv?: ("Ed25519" | "P-256" | "P-384" | "P-521") | undefined;
 }
 
 /**

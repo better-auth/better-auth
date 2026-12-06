@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
@@ -12,10 +13,18 @@ import {
 	createAuthorizationURL,
 	refreshAccessTokenRequest,
 } from "better-auth/oauth2";
+import type { JWKOptions, JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { BetterAuthPlugin } from "better-auth/types";
-import { base64url, createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
+import {
+	base64url,
+	createLocalJWKSet,
+	decodeJwt,
+	decodeProtectedHeader,
+	generateKeyPair,
+	jwtVerify,
+} from "jose";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
@@ -6057,18 +6066,17 @@ describe("oauth token - omitted scope with empty registration defaults", async (
 	});
 });
 
-describe("at_hash in id tokens", async () => {
-	const authServerBaseUrl = "http://localhost:3000";
-	const rpBaseUrl = "http://localhost:5000";
-	const validResource = "https://myapi.example.com";
+const authServerBaseUrl = "http://localhost:3000";
+const validResource = "https://myapi.example.com";
+const providerId = "test";
+const redirectUri = `http://localhost:5000/api/auth/oauth2/callback/${providerId}`;
+const state = "123";
+
+async function setupIdTokenHash(jwtOptions?: JwtOptions) {
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: authServerBaseUrl,
 		plugins: [
-			jwt({
-				jwt: {
-					issuer: authServerBaseUrl,
-				},
-			}),
+			jwt({ jwt: { issuer: authServerBaseUrl }, ...jwtOptions }),
 			oauthProvider({
 				loginPage: "/login",
 				consentPage: "/consent",
@@ -6088,28 +6096,18 @@ describe("at_hash in id tokens", async () => {
 		},
 	});
 
-	let oauthClient: OAuthClient | null;
-	const providerId = "test";
-	const redirectUri = `${rpBaseUrl}/api/auth/oauth2/callback/${providerId}`;
-	const state = "123";
-
-	beforeAll(async () => {
-		const response = await auth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				redirect_uris: [redirectUri],
-				application_type: "native",
-				skip_consent: true,
-			},
-		});
-		expect(response?.client_id).toBeDefined();
-		expect(response?.client_secret).toBeDefined();
-		oauthClient = response;
+	const oauthClient = await auth.api.adminCreateOAuthClient({
+		headers,
+		body: {
+			redirect_uris: [redirectUri],
+			application_type: "native",
+			skip_consent: true,
+		},
 	});
 
 	async function getTokens(scopes: string[], resource?: string) {
 		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
-			throw Error("beforeAll not run properly");
+			throw Error("Test OAuth client registration failed");
 		}
 
 		const codeVerifier = generateRandomString(32);
@@ -6153,27 +6151,38 @@ describe("at_hash in id tokens", async () => {
 			params.set("resource", resource);
 		}
 
-		const tokens = await client.$fetch<{
-			access_token?: string;
-			id_token?: string;
-			[key: string]: unknown;
-		}>("/oauth2/token", {
+		return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
 			method: "POST",
 			body: params.toString(),
 			headers: reqHeaders,
 		});
-
-		return tokens.data!;
 	}
+
+	return { auth, getTokens };
+}
+
+function nodeAtHash(value: string, algorithm: string, outputLength?: number) {
+	const digest = createHash(
+		algorithm,
+		outputLength ? { outputLength } : undefined,
+	)
+		.update(value, "ascii")
+		.digest();
+	return digest.subarray(0, digest.length / 2).toString("base64url");
+}
+
+describe("at_hash in id tokens", async () => {
+	const { getTokens } = await setupIdTokenHash();
 
 	it("should include at_hash when id token is issued with access token", async ({
 		expect,
 	}) => {
-		const tokens = await getTokens(["openid"]);
-		expect(tokens.id_token).toBeDefined();
-		expect(tokens.access_token).toBeDefined();
+		const { data: tokens, error } = await getTokens(["openid"]);
+		expect(error).toBeNull();
+		expect(tokens!.id_token).toBeDefined();
+		expect(tokens!.access_token).toBeDefined();
 
-		const decoded = decodeJwt(tokens.id_token!);
+		const decoded = decodeJwt(tokens!.id_token!);
 		expect(decoded.at_hash).toBeDefined();
 		expect(typeof decoded.at_hash).toBe("string");
 		expect((decoded.at_hash as string).length).toBeGreaterThan(0);
@@ -6186,13 +6195,14 @@ describe("at_hash in id tokens", async () => {
 	it("at_hash should match manual computation for EdDSA", async ({
 		expect,
 	}) => {
-		const tokens = await getTokens(["openid"]);
-		const decoded = decodeJwt(tokens.id_token!);
+		const { data: tokens, error } = await getTokens(["openid"]);
+		expect(error).toBeNull();
+		const decoded = decodeJwt(tokens!.id_token!);
 
 		const digest = new Uint8Array(
 			await crypto.subtle.digest(
 				"SHA-512",
-				new TextEncoder().encode(tokens.access_token!),
+				new TextEncoder().encode(tokens!.access_token!),
 			),
 		);
 		const expectedAtHash = base64url.encode(digest.slice(0, digest.length / 2));
@@ -6200,11 +6210,52 @@ describe("at_hash in id tokens", async () => {
 		expect(decoded.at_hash).toBe(expectedAtHash);
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#name-hash-algorithm-table
+	 */
+	it.for([
+		{ alg: "ES384", digest: "sha384", outputLength: undefined },
+		{ alg: "ML-DSA-44", digest: "shake256", outputLength: 64 },
+		{ alg: "ML-DSA-65", digest: "shake256", outputLength: 64 },
+		{ alg: "ML-DSA-87", digest: "shake256", outputLength: 64 },
+	] as const)(
+		"binds the access token using $alg",
+		async ({ alg, digest, outputLength }, { skip }) => {
+			if (outputLength) {
+				const supported = await generateKeyPair(alg).then(
+					() => true,
+					() => false,
+				);
+				skip(!supported, "Runtime does not support ML-DSA");
+			}
+			const { auth, getTokens } = await setupIdTokenHash({
+				jwks: { keyPairConfig: { alg } },
+			});
+			const { data: tokens, error } = await getTokens(["openid"]);
+			expect(error).toBeNull();
+			expect(tokens!.id_token).toBeDefined();
+			expect(tokens!.access_token).toBeDefined();
+			expect(decodeProtectedHeader(tokens!.id_token!).alg).toBe(alg);
+
+			const { payload } = await jwtVerify(
+				tokens!.id_token!,
+				createLocalJWKSet(await auth.api.getJwks()),
+			);
+			expect(payload.at_hash).toBe(
+				nodeAtHash(tokens!.access_token!, digest, outputLength),
+			);
+		},
+	);
+
 	it("at_hash should not be present without openid scope", async ({
 		expect,
 	}) => {
-		const tokens = await getTokens(["offline_access"], validResource);
-		expect(tokens.id_token).toBeUndefined();
+		const { data: tokens, error } = await getTokens(
+			["offline_access"],
+			validResource,
+		);
+		expect(error).toBeNull();
+		expect(tokens!.id_token).toBeUndefined();
 	});
 
 	it("customIdTokenClaims should not receive accessToken", async ({
@@ -6289,6 +6340,131 @@ describe("at_hash in id tokens", async () => {
 		expect(receivedKeys).toContain("scopes");
 		expect(receivedKeys).toContain("metadata");
 		expect(receivedKeys).not.toContain("accessToken");
+	});
+});
+
+/**
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
+ */
+describe("at_hash with a custom JWT signer", () => {
+	function setupCustomSigner(alg: string, crv?: string) {
+		const encode = (value: object) =>
+			base64url.encode(new TextEncoder().encode(JSON.stringify(value)));
+		return setupIdTokenHash({
+			jwks: {
+				remoteUrl: `${authServerBaseUrl}/jwks`,
+				keyPairConfig: { alg, crv } as JWKOptions,
+			},
+			jwt: {
+				issuer: authServerBaseUrl,
+				sign: async (payload) =>
+					`${encode({ alg, typ: "JWT" })}.${encode(payload)}.signature`,
+			},
+		});
+	}
+
+	it.for([
+		{ alg: "RS384", digest: "sha384" },
+		{ alg: "RS512", digest: "sha512" },
+		{ alg: "PS384", digest: "sha384" },
+		{ alg: "PS512", digest: "sha512" },
+		{ alg: "HS384", digest: "sha384" },
+		{ alg: "HS512", digest: "sha512" },
+		{ alg: "ES256K", digest: "sha256" },
+		{ alg: "EdDSA", digest: "sha512" },
+		{ alg: "Ed25519", digest: "sha512" },
+		{ alg: "Ed448", digest: "shake256", outputLength: 114 },
+		{ alg: "SLH-DSA-SHA2-128s", digest: "sha256" },
+		{ alg: "SLH-DSA-SHAKE-128s", digest: "shake256", outputLength: 64 },
+	])(
+		"uses the draft digest for $alg",
+		async ({ alg, digest, outputLength }) => {
+			const { getTokens } = await setupCustomSigner(alg);
+			const { data, error } = await getTokens(["openid"]);
+
+			expect(error).toBeNull();
+			expect(decodeJwt(data!.id_token!).at_hash).toBe(
+				nodeAtHash(data!.access_token!, digest, outputLength),
+			);
+		},
+	);
+
+	it("uses SHAKE256 for an ID token signed with a custom Ed448 key", async () => {
+		const { privateKey, publicKey } = generateKeyPairSync("ed448");
+		const { getTokens } = await setupIdTokenHash({
+			jwks: {
+				remoteUrl: `${authServerBaseUrl}/jwks`,
+				keyPairConfig: { alg: "EdDSA", crv: "Ed448" },
+			},
+			jwt: {
+				issuer: authServerBaseUrl,
+				sign: (payload, header) => {
+					const protectedHeader = base64url.encode(
+						JSON.stringify({ ...header, alg: "EdDSA", kid: "ed448" }),
+					);
+					const signingInput = `${protectedHeader}.${base64url.encode(JSON.stringify(payload))}`;
+					const signature = sign(null, Buffer.from(signingInput), privateKey);
+					return `${signingInput}.${base64url.encode(signature)}`;
+				},
+			},
+		});
+		const { data, error } = await getTokens(["openid"]);
+
+		expect(error).toBeNull();
+		const idToken = data!.id_token!;
+		const [header, payload, signature] = idToken.split(".");
+		expect(decodeProtectedHeader(idToken).alg).toBe("EdDSA");
+		expect(
+			verify(
+				null,
+				Buffer.from(`${header}.${payload}`),
+				publicKey,
+				base64url.decode(signature!),
+			),
+		).toBe(true);
+		expect(decodeJwt(idToken).at_hash).toBe(
+			nodeAtHash(data!.access_token!, "shake256", 114),
+		);
+	});
+
+	it.each([
+		["BP256R1", "sha256", "SHA-256"],
+		["Private384", "sha384", "SHA-384"],
+		["Private512", "sha512", "SHA-512"],
+	])(
+		"keeps the previous digest for unlisted %s and warns once",
+		async (alg, digest, digestLabel) => {
+			const { auth, getTokens } = await setupCustomSigner(alg);
+			const warn = vi.spyOn((await auth.$context).logger, "warn");
+
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const { data, error } = await getTokens(["openid"]);
+				expect(error).toBeNull();
+				expect(decodeJwt(data!.id_token!).at_hash).toBe(
+					nodeAtHash(data!.access_token!, digest),
+				);
+			}
+			expect(
+				warn.mock.calls.filter(([message]) =>
+					String(message).includes(`"${alg}" use ${digestLabel} for at_hash`),
+				),
+			).toHaveLength(1);
+		},
+	);
+
+	it.for([
+		{ alg: "EdDSA", crv: "X25519", detail: 'curve is "X25519"' },
+		{ alg: "none", detail: 'not defined for alg "none"' },
+	])("returns server_error for $alg $crv", async ({ alg, crv, detail }) => {
+		const { getTokens } = await setupCustomSigner(alg, crv);
+		const { data, error } = await getTokens(["openid"]);
+
+		expect(data).toBeNull();
+		expect(error).toMatchObject({
+			status: 500,
+			error: "server_error",
+			error_description: expect.stringContaining(detail),
+		});
 	});
 });
 

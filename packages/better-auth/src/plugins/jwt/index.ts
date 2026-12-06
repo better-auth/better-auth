@@ -9,7 +9,7 @@ import * as z from "zod";
 import { APIError, sessionMiddleware } from "../../api";
 import { mergeSchema } from "../../db/schema";
 import { PACKAGE_VERSION } from "../../version";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import { createCookieCacheSigner } from "./cookie-cache";
 import { schema } from "./schema";
 import { getJwtToken, signJWT } from "./sign";
@@ -52,6 +52,17 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 	if (options?.jwks?.remoteUrl && !options.jwks?.keyPairConfig?.alg) {
 		throw new BetterAuthError(
 			"options.jwks.keyPairConfig.alg must be specified when options.jwks.remoteUrl is used for OpenID metadata",
+		);
+	}
+
+	const keyPairConfig = options?.jwks?.keyPairConfig;
+	if (
+		keyPairConfig?.alg === "EdDSA" &&
+		keyPairConfig.crv === "Ed448" &&
+		!options?.jwt?.sign
+	) {
+		throw new BetterAuthError(
+			'options.jwks.keyPairConfig.crv "Ed448" requires options.jwt.sign',
 		);
 	}
 
@@ -136,7 +147,7 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 																kty: {
 																	type: "string",
 																	description:
-																		"Key type (e.g., 'RSA', 'EC', 'OKP')",
+																		"Key type (e.g., 'RSA', 'EC', 'OKP', 'AKP')",
 																},
 																alg: {
 																	type: "string",
@@ -178,6 +189,12 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 																	type: "string",
 																	description:
 																		"Y coordinate for elliptic curve keys (base64url-encoded)",
+																	nullable: true,
+																},
+																pub: {
+																	type: "string",
+																	description:
+																		"Public key for AKP keys such as ML-DSA (base64url-encoded)",
 																	nullable: true,
 																},
 															},
@@ -227,17 +244,10 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 						return key.expiresAt.getTime() + gracePeriod > now;
 					});
 
-					const keyPairConfig = options?.jwks?.keyPairConfig;
-					const defaultCrv = keyPairConfig
-						? "crv" in keyPairConfig
-							? (keyPairConfig as { crv: string }).crv
-							: undefined
-						: undefined;
 					return ctx.json({
 						keys: keys.map((keySet) => {
 							return {
-								alg: keySet.alg ?? getDefaultKeyAlg(options),
-								crv: keySet.crv ?? defaultCrv,
+								alg: getKeyAlg(keySet, options),
 								...JSON.parse(keySet.publicKey),
 								kid: keySet.id,
 							};

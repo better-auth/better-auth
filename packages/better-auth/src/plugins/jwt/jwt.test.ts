@@ -27,8 +27,30 @@ import { inferAdditionalFields } from "../additional-fields/client";
 import { jwt } from ".";
 import { jwtClient } from "./client";
 import { createCookieCacheSigner } from "./cookie-cache";
+import { signJWT } from "./sign";
 import type { JWKOptions, Jwk, JwtOptions } from "./types";
 import { generateExportedKeyPair, toExpJWT } from "./utils";
+
+async function supportsKeyGeneration(alg: JWKOptions["alg"]) {
+	try {
+		await generateKeyPair(alg, { extractable: true });
+		return true;
+	} catch (error) {
+		if (error instanceof DOMException && error.name === "NotSupportedError") {
+			return false;
+		}
+		throw error;
+	}
+}
+
+const mlDsaAlgorithms = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const;
+const mlDsaSupport = new Map(
+	await Promise.all(
+		mlDsaAlgorithms.map(
+			async (alg) => [alg, await supportsKeyGeneration(alg)] as const,
+		),
+	),
+);
 
 describe("jwt", async () => {
 	// Testing the default behavior
@@ -227,6 +249,7 @@ describe("jwt", async () => {
 
 	const algorithmsToTest: {
 		keyPairConfig: JWKOptions;
+		skip?: boolean;
 		expectedOutcome: {
 			ec: string;
 			length: number;
@@ -255,6 +278,17 @@ describe("jwt", async () => {
 				length: 43,
 				crv: "P-256",
 				alg: "ES256",
+			},
+		},
+		{
+			keyPairConfig: {
+				alg: "ES384",
+			},
+			expectedOutcome: {
+				ec: "EC",
+				length: 64,
+				crv: "P-384",
+				alg: "ES384",
 			},
 		},
 		{
@@ -288,10 +322,50 @@ describe("jwt", async () => {
 				alg: "RS256",
 			},
 		},
+		/**
+		 * `pub` lengths are the base64url form of the FIPS 204 public key sizes.
+		 *
+		 * @see https://www.rfc-editor.org/rfc/rfc9964#section-5
+		 * @see https://csrc.nist.gov/pubs/fips/204/final
+		 */
+		{
+			keyPairConfig: {
+				alg: "ML-DSA-44",
+			},
+			skip: !mlDsaSupport.get("ML-DSA-44"),
+			expectedOutcome: {
+				ec: "AKP",
+				length: 1750,
+				alg: "ML-DSA-44",
+			},
+		},
+		{
+			keyPairConfig: {
+				alg: "ML-DSA-65",
+			},
+			skip: !mlDsaSupport.get("ML-DSA-65"),
+			expectedOutcome: {
+				ec: "AKP",
+				length: 2603,
+				alg: "ML-DSA-65",
+			},
+		},
+		{
+			keyPairConfig: {
+				alg: "ML-DSA-87",
+			},
+			skip: !mlDsaSupport.get("ML-DSA-87"),
+			expectedOutcome: {
+				ec: "AKP",
+				length: 3456,
+				alg: "ML-DSA-87",
+			},
+		},
 	];
 
 	for (const algorithm of algorithmsToTest) {
 		const expectedOutcome = algorithm.expectedOutcome;
+		const test = it.skipIf(algorithm.skip);
 		for (const disablePrivateKeyEncryption of [false, true]) {
 			const jwtOptions: JwtOptions = {
 				jwks: {
@@ -318,7 +392,7 @@ describe("jwt", async () => {
 					? " without private key encryption"
 					: "";
 
-				it(`${alg} algorithm${enc} can be used to generate JWKS`, async () => {
+				test(`${alg} algorithm${enc} can be used to generate JWKS`, async () => {
 					// Unit test (JWS Supported key)
 					const { publicWebKey, privateWebKey } =
 						await generateExportedKeyPair(jwtOptions);
@@ -327,6 +401,7 @@ describe("jwt", async () => {
 						if (key.x) expect(key.x).toHaveLength(expectedOutcome.length);
 						if (key.y) expect(key.y).toHaveLength(expectedOutcome.length);
 						if (key.n) expect(key.n).toHaveLength(expectedOutcome.length);
+						if (key.pub) expect(key.pub).toHaveLength(expectedOutcome.length);
 					}
 
 					// Functional test (JWKS)
@@ -341,6 +416,8 @@ describe("jwt", async () => {
 						expect(jwks.keys.at(0)?.y).toHaveLength(expectedOutcome.length);
 					if (jwks.keys.at(0)?.n)
 						expect(jwks?.keys.at(0)?.n).toHaveLength(expectedOutcome.length);
+					if (jwks.keys.at(0)?.pub)
+						expect(jwks.keys.at(0)?.pub).toHaveLength(expectedOutcome.length);
 				});
 
 				const client = createAuthClient({
@@ -354,7 +431,7 @@ describe("jwt", async () => {
 				});
 				let headers: Headers | undefined = undefined;
 
-				it(`${alg} algorithm${enc}: Client can sign in`, async () => {
+				test(`${alg} algorithm${enc}: Client can sign in`, async () => {
 					try {
 						const { headers: heads } = await signInWithTestUser();
 						headers = heads;
@@ -365,7 +442,7 @@ describe("jwt", async () => {
 					}
 				});
 
-				it(`${alg} algorithm${enc}: Client gets a token`, async () => {
+				test(`${alg} algorithm${enc}: Client gets a token`, async () => {
 					const token = await client.token({
 						fetchOptions: {
 							headers,
@@ -375,7 +452,7 @@ describe("jwt", async () => {
 					expect(token.data?.token).toBeDefined();
 				});
 
-				it(`${alg} algorithm${enc}: Client gets a token from session`, async () => {
+				test(`${alg} algorithm${enc}: Client gets a token from session`, async () => {
 					let token = "";
 					await client.getSession({
 						fetchOptions: {
@@ -389,7 +466,7 @@ describe("jwt", async () => {
 					expect(token.length).toBeGreaterThan(10);
 				});
 
-				it(`${alg} algorithm${enc}: Signed tokens can be validated with the JWKS`, async () => {
+				test(`${alg} algorithm${enc}: Signed tokens can be validated with the JWKS`, async () => {
 					const token = await client.token({
 						fetchOptions: {
 							headers,
@@ -404,7 +481,7 @@ describe("jwt", async () => {
 					expect(decoded).toBeDefined();
 				});
 
-				it(`${alg} algorithm${enc}: Should set subject to user id by default`, async () => {
+				test(`${alg} algorithm${enc}: Should set subject to user id by default`, async () => {
 					const token = await client.token({
 						fetchOptions: {
 							headers,
@@ -433,6 +510,9 @@ describe.for([
 	},
 	{
 		alg: "ES256",
+	},
+	{
+		alg: "ES384",
 	},
 	{
 		alg: "ES512",
@@ -552,20 +632,45 @@ describe("jwt - remote signing", async () => {
 });
 
 describe("jwt - remote url", async () => {
+	it("allows Ed448 as custom signing metadata", async () => {
+		const keyPairConfig = { alg: "EdDSA", crv: "Ed448" } as const;
+		const options = {
+			jwks: {
+				remoteUrl: "https://example.com/.well-known/jwks.json",
+				keyPairConfig,
+			},
+			jwt: { sign: () => "signed" },
+		};
+		expectTypeOf(options).toExtend<JwtOptions>();
+		expectTypeOf({ jwks: { keyPairConfig } }).not.toExtend<JwtOptions>();
+		expectTypeOf(keyPairConfig).not.toExtend<JWKOptions>();
+
+		expect(() => jwt(options)).not.toThrow();
+		expect(() => jwt({ jwks: options.jwks })).toThrow(
+			'options.jwks.keyPairConfig.crv "Ed448" requires options.jwt.sign',
+		);
+		await expect(generateExportedKeyPair(options)).rejects.toThrow(
+			"Ed448 key generation is not supported",
+		);
+	});
+
 	it("should require specifying the alg when using remoteUrl", async () => {
-		expect(() =>
-			getTestInstance({
-				plugins: [
-					jwt({
-						jwks: {
-							remoteUrl: "https://example.com/.well-known/jwks.json",
-						},
-					}),
-				],
-			}),
-		).toThrowError(
+		const options = {
+			jwks: { remoteUrl: "https://example.com/.well-known/jwks.json" },
+		};
+		expectTypeOf(options).not.toExtend<JwtOptions>();
+		expect(() => jwt(options as JwtOptions)).toThrowError(
 			"options.jwks.keyPairConfig.alg must be specified when options.jwks.remoteUrl is used for OpenID metadata",
 		);
+	});
+
+	it("allows an optional remote URL when the signing algorithm is set", () => {
+		expectTypeOf<{
+			jwks: {
+				remoteUrl?: string | undefined;
+				keyPairConfig: { alg: "ES256" };
+			};
+		}>().toExtend<JwtOptions>();
 	});
 
 	it("should accept remoteUrl with alg specified", async () => {
@@ -1113,6 +1218,81 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		await expect(signer.verify(ctx, token)).resolves.not.toBeNull();
 		await expect(signer.verify(ctx, headerSigned)).resolves.toBeNull();
 	});
+});
+
+describe("jwt - JWKS output", async () => {
+	it("publishes RSA keys without the configured crv", async () => {
+		const options = {
+			jwks: {
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
+				keyPairConfigs: [{ alg: "RS256" }],
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(options)],
+		});
+		const ctx = { context: await auth.$context } as GenericEndpointContext;
+		await auth.api.signJWT({ body: { payload: { sub: "u1" } } });
+		await signJWT(ctx, {
+			options,
+			payload: { sub: "u1" },
+			signingAlgorithm: "RS256",
+		});
+
+		const jwks = await auth.api.getJwks();
+		const rsaKey = jwks.keys.find((key) => key.kty === "RSA");
+		expect(rsaKey).toMatchObject({ alg: "RS256" });
+		expect(rsaKey).not.toHaveProperty("crv");
+		expect(jwks.keys.find((key) => key.kty === "OKP")).toMatchObject({
+			alg: "EdDSA",
+			crv: "Ed25519",
+		});
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc9964#section-3
+ */
+describe.skipIf(!mlDsaSupport.get("ML-DSA-65"))("jwt - ML-DSA keys", () => {
+	it("publishes an ML-DSA key with only alg, kid, kty, and pub", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })],
+		});
+
+		const { keys } = await auth.api.getJwks();
+
+		expect(keys).toHaveLength(1);
+		expect(Object.keys(keys[0] ?? {}).sort()).toEqual([
+			"alg",
+			"kid",
+			"kty",
+			"pub",
+		]);
+		expect(keys[0]).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
+	});
+});
+
+/**
+ * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
+ */
+describe("jwt - runtimes without ML-DSA", () => {
+	for (const alg of mlDsaAlgorithms) {
+		it.skipIf(mlDsaSupport.get(alg))(
+			`surfaces the runtime's NotSupportedError for ${alg}`,
+			async () => {
+				const { auth } = await getTestInstance({
+					plugins: [jwt({ jwks: { keyPairConfig: { alg } } })],
+				});
+
+				await expect(auth.api.getJwks()).rejects.toMatchObject({
+					name: "NotSupportedError",
+				});
+				await expect(
+					auth.api.signJWT({ body: { payload: { sub: "u1" } } }),
+				).rejects.toMatchObject({ name: "NotSupportedError" });
+			},
+		);
+	}
 });
 
 describe("jwt - unresolved issuer and audience", async () => {
