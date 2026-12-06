@@ -18,7 +18,7 @@ import type {
 	TwoFactorTable,
 	UserWithTwoFactor,
 } from "../types";
-import { defaultKeyHasher } from "../utils";
+import { defaultKeyHasher, hasVerifiedTOTP } from "../utils";
 import {
 	assertTwoFactorNotLocked,
 	recordTwoFactorFailure,
@@ -27,6 +27,12 @@ import {
 } from "../verify-two-factor";
 
 export interface OTPOptions {
+	/**
+	 * Stop offering, sending, and accepting delivery-based OTPs for users
+	 * with a verified authenticator, including codes issued before verification.
+	 * @default false
+	 */
+	disableWhenTOTPVerified?: boolean | undefined;
 	/**
 	 * How long the opt will be valid for in
 	 * minutes
@@ -125,6 +131,22 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 		period: (options?.period || 3) * 60 * 1000,
 	};
 
+	const twoFactorTable = "twoFactor";
+
+	async function getEnrollmentForOTP(
+		ctx: GenericEndpointContext,
+		userId: string,
+	) {
+		const enrollment = await ctx.context.adapter.findOne<TwoFactorTable>({
+			model: twoFactorTable,
+			where: [{ field: "userId", value: userId }],
+		});
+		if (opts.disableWhenTOTPVerified && hasVerifiedTOTP(enrollment)) {
+			throw APIError.from("FORBIDDEN", TWO_FACTOR_ERROR_CODES.OTP_NOT_ENABLED);
+		}
+		return enrollment;
+	}
+
 	async function storeOTP(ctx: GenericEndpointContext, otp: string) {
 		if (opts.storeOTP === "hashed") {
 			return await defaultKeyHasher(otp);
@@ -216,6 +238,9 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				});
 			}
 			const { session, key } = await verifyTwoFactor(ctx);
+			if (opts.disableWhenTOTPVerified) {
+				await getEnrollmentForOTP(ctx, session.user.id);
+			}
 			const code = generateRandomString(opts.digits, "0-9");
 			const hashedCode = await storeOTP(ctx, code);
 			const verification =
@@ -324,21 +349,17 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 		async (ctx) => {
 			const { session, key, valid, invalid } = await verifyTwoFactor(ctx);
 			const isSignIn = !session.session;
-			const twoFactorTable = "twoFactor";
 			// Account-level lockout shares one counter across all factors, so OTP
 			// failures count toward and are blocked by the same lock as TOTP and
 			// backup codes whenever the account has a twoFactor row. OTP-only
 			// accounts can be enabled without a TOTP/backup-code row; those accounts
 			// still use the per-challenge OTP attempt cap below.
-			let twoFactor: TwoFactorTable | null = null;
-			if (isSignIn) {
-				twoFactor = await ctx.context.adapter.findOne<TwoFactorTable>({
-					model: twoFactorTable,
-					where: [{ field: "userId", value: session.user.id }],
-				});
-				if (twoFactor) {
-					await assertTwoFactorNotLocked(ctx, twoFactorTable, twoFactor);
-				}
+			const twoFactor =
+				isSignIn || opts.disableWhenTOTPVerified
+					? await getEnrollmentForOTP(ctx, session.user.id)
+					: null;
+			if (isSignIn && twoFactor) {
+				await assertTwoFactorNotLocked(ctx, twoFactorTable, twoFactor);
 			}
 			// Consume the OTP row atomically as the race gate. The first concurrent
 			// submission wins the row; every other racer receives null and is
@@ -376,7 +397,7 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				new TextEncoder().encode(inputValue),
 			);
 			if (isCodeValid) {
-				if (twoFactor) {
+				if (isSignIn && twoFactor) {
 					await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
 				}
 				// Leave the row consumed: a valid OTP is single-use.
@@ -417,7 +438,7 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				expiresAt: consumed.expiresAt,
 				createdAt: consumed.createdAt,
 			});
-			if (twoFactor) {
+			if (isSignIn && twoFactor) {
 				await recordTwoFactorFailure(ctx, twoFactorTable, twoFactor);
 			}
 			return invalid("INVALID_CODE");

@@ -39,6 +39,7 @@ import type {
 	TwoFactorTable,
 	UserWithTwoFactor,
 } from "./types";
+import { hasVerifiedTOTP } from "./utils";
 
 export * from "./error-code";
 
@@ -632,23 +633,14 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						);
 						const twoFactorMethods: string[] = [];
 
-						/**
-						 * totp requires per-user setup, so we check
-						 * that the user actually has a secret stored.
-						 */
-						if (
-							!options?.totpOptions?.disable &&
-							userTwoFactor &&
-							userTwoFactor.verified !== false
-						) {
+						const verifiedTOTP = hasVerifiedTOTP(userTwoFactor);
+						if (!options?.totpOptions?.disable && verifiedTOTP) {
 							twoFactorMethods.push("totp");
 						}
-
-						/**
-						 * otp is server-level — if sendOTP is configured,
-						 * any user with 2fa enabled can receive a code.
-						 */
-						if (options?.otpOptions?.sendOTP) {
+						if (
+							options?.otpOptions?.sendOTP &&
+							!(options.otpOptions.disableWhenTOTPVerified && verifiedTOTP)
+						) {
 							twoFactorMethods.push("otp");
 						}
 

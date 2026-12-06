@@ -857,6 +857,98 @@ describe("OTP-only enablement", async () => {
 	});
 });
 
+describe("OTP eligibility after authenticator verification", () => {
+	it.each([
+		{ policy: "enabled", disableWhenTOTPVerified: true },
+		{ policy: "default", disableWhenTOTPVerified: undefined },
+	])(
+		"checks previously issued codes with the $policy policy",
+		async ({ disableWhenTOTPVerified }) => {
+			const deliver = vi.fn<(code: string) => void>();
+			const { auth, signInWithTestUser, testUser } = await getTestInstance({
+				plugins: [
+					twoFactor({
+						otpOptions: {
+							disableWhenTOTPVerified,
+							sendOTP: ({ otp }) => deliver(otp),
+						},
+					}),
+				],
+			});
+			const signedIn = await signInWithTestUser();
+			const enabled = await auth.api.enableTwoFactor({
+				body: { password: testUser.password, method: "otp" },
+				headers: signedIn.headers,
+				asResponse: true,
+			});
+			const enrollmentHeaders = convertSetCookieToCookie(enabled.headers);
+			const setup = await auth.api.enableTwoFactor({
+				body: { password: testUser.password, method: "totp" },
+				headers: enrollmentHeaders,
+			});
+			if (setup.method !== "totp") throw new Error("Expected TOTP setup");
+
+			const signIn = () =>
+				auth.api.signInEmail({
+					body: { email: testUser.email, password: testUser.password },
+					asResponse: true,
+				});
+			const successful = await signIn();
+			expect(await successful.json()).toMatchObject({
+				twoFactorMethods: ["otp"],
+			});
+			const firstHeaders = convertSetCookieToCookie(successful.headers);
+			await auth.api.sendTwoFactorOTP({ headers: firstHeaders });
+			expect(
+				await auth.api.verifyTwoFactorOTP({
+					headers: firstHeaders,
+					body: { code: deliver.mock.lastCall![0] },
+				}),
+			).toHaveProperty("token");
+
+			const pending = await signIn();
+			const headers = convertSetCookieToCookie(pending.headers);
+			await auth.api.sendTwoFactorOTP({ headers });
+			const codeSentBeforeConfirmation = deliver.mock.lastCall![0];
+			const secret = new URL(setup.totpURI).searchParams.get("secret")!;
+			await auth.api.verifyTOTP({
+				headers: enrollmentHeaders,
+				body: { code: await createOTP(base32.decode(secret)).totp() },
+			});
+
+			const verification = await auth.api.verifyTwoFactorOTP({
+				headers,
+				body: { code: codeSentBeforeConfirmation },
+				asResponse: true,
+			});
+			const fresh = await signIn();
+			const send = await auth.api.sendTwoFactorOTP({
+				headers: convertSetCookieToCookie(fresh.headers),
+				asResponse: true,
+			});
+			if (disableWhenTOTPVerified) {
+				expect(verification.status).toBe(403);
+				expect(await verification.json()).toMatchObject({
+					code: "OTP_NOT_ENABLED",
+				});
+				expect(await fresh.json()).toMatchObject({
+					twoFactorMethods: ["totp"],
+				});
+				expect(send.status).toBe(403);
+				expect(deliver).toHaveBeenCalledTimes(2);
+			} else {
+				expect(verification.status).toBe(200);
+				expect(await verification.json()).toHaveProperty("token");
+				expect(await fresh.json()).toMatchObject({
+					twoFactorMethods: ["totp", "otp"],
+				});
+				expect(send.status).toBe(200);
+				expect(deliver).toHaveBeenCalledTimes(3);
+			}
+		},
+	);
+});
+
 describe("two factor auth API", async () => {
 	let OTP = "";
 	const sendOTP = vi.fn();
