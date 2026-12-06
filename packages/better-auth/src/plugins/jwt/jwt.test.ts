@@ -655,19 +655,22 @@ describe("jwt - remote url", async () => {
 	});
 
 	it("should require specifying the alg when using remoteUrl", async () => {
-		expect(() =>
-			getTestInstance({
-				plugins: [
-					jwt({
-						jwks: {
-							remoteUrl: "https://example.com/.well-known/jwks.json",
-						},
-					}),
-				],
-			}),
-		).toThrowError(
+		const options = {
+			jwks: { remoteUrl: "https://example.com/.well-known/jwks.json" },
+		};
+		expectTypeOf(options).not.toExtend<JwtOptions>();
+		expect(() => jwt(options as JwtOptions)).toThrowError(
 			"options.jwks.keyPairConfig.alg must be specified when options.jwks.remoteUrl is used for OpenID metadata",
 		);
+	});
+
+	it("allows an optional remote URL when the signing algorithm is set", () => {
+		expectTypeOf<{
+			jwks: {
+				remoteUrl?: string | undefined;
+				keyPairConfig: { alg: "ES256" };
+			};
+		}>().toExtend<JwtOptions>();
 	});
 
 	it("should accept remoteUrl with alg specified", async () => {

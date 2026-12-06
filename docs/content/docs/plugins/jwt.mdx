@@ -251,7 +251,7 @@ Disables the `/jwks` endpoint and uses this endpoint in any discovery such as OI
 
 Useful if your JWKS are not managed at `/jwks` or if your jwks are signed with a certificate and placed on your CDN.
 
-NOTE: you **MUST** specify which asymmetric algorithm is used for signing.
+When you set `jwks.remoteUrl`, set `jwks.keyPairConfig.alg` to the asymmetric algorithm used for signing.
 
 ```ts title="auth.ts"
 jwt({

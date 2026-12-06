@@ -3,6 +3,10 @@ import type { JWTPayload } from "jose";
 import type { InferOptionSchema, Session, User } from "../../types";
 import type { schema } from "./schema";
 
+type RemoteKeyPairConfig =
+	| Exclude<JWKOptions, { alg: "EdDSA" }>
+	| { alg: "EdDSA"; crv?: "Ed25519" | "Ed448" | undefined };
+
 export interface JwtOptions {
 	/**
 	 * Use the JWT plugin's locally managed signing keys for JWT session cookie
@@ -20,6 +24,8 @@ export interface JwtOptions {
 				 *
 				 * Useful if jwks are not managed at /jwks or
 				 * if your jwks are signed with a certificate and placed on your CDN.
+				 *
+				 * Set `keyPairConfig.alg` to the signing algorithm when using a remote URL.
 				 */
 				remoteUrl?: string | undefined;
 				/**
@@ -29,10 +35,7 @@ export interface JwtOptions {
 				 *
 				 * @default { alg: 'EdDSA', crv: 'Ed25519' }
 				 */
-				keyPairConfig?:
-					| Exclude<JWKOptions, { alg: "EdDSA" }>
-					| { alg: "EdDSA"; crv?: "Ed25519" | "Ed448" | undefined }
-					| undefined;
+				keyPairConfig?: RemoteKeyPairConfig | undefined;
 				/**
 				 * Additional key pair configurations to provision so per-resource
 				 * `signingAlgorithm` overrides (see the OAuth provider plugin's
@@ -88,7 +91,11 @@ export interface JwtOptions {
 				 * @example "/.well-known/jwks.json"
 				 */
 				jwksPath?: string | undefined;
-		  } & ({ keyPairConfig?: JWKOptions | undefined } | { remoteUrl: string }))
+		  } & (
+				| { remoteUrl?: "" | undefined; keyPairConfig?: JWKOptions | undefined }
+				| { keyPairConfig: JWKOptions }
+				| { remoteUrl: string; keyPairConfig: RemoteKeyPairConfig }
+		  ))
 		| undefined;
 
 	jwt?:
