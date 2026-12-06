@@ -494,7 +494,13 @@ export const getSessionFromCtx = async <
 				config?.disableCookieCache || ctx.query?.disableCookieCache,
 			disableRefresh: config?.disableRefresh || ctx.query?.disableRefresh,
 		},
-	}).catch(() => {
+	}).catch((error) => {
+		// Adapter/DB failures are APIError INTERNAL_SERVER_ERROR. Swallowing them
+		// turned outages into 401 from sessionMiddleware. Keep only unexpected
+		// non-API failures as "no session".
+		if (isAPIError(error)) {
+			throw error;
+		}
 		return null;
 	});
 	if (!session) {
