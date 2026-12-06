@@ -528,7 +528,7 @@ ML-DSA needs a runtime whose Web Crypto API supports it:
 * Deno 2.8.3 or later
 * Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag
 
-On other runtimes, creating or loading an ML-DSA key fails with the runtime's `NotSupportedError`.
+If your runtime lacks support for the configured ML-DSA variant, a server-side call surfaces Web Crypto's `NotSupportedError` when Better Auth generates the key (for example, on the first JWKS request) or imports the private key for signing. Enable ML-DSA support in your runtime before using that variant.
 
 ML-DSA keys and signatures are larger than classical ones:
 

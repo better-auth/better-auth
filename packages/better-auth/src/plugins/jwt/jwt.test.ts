@@ -31,9 +31,25 @@ import { signJWT } from "./sign";
 import type { JWKOptions, Jwk, JwtOptions } from "./types";
 import { generateExportedKeyPair, toExpJWT } from "./utils";
 
-const mlDsaSupported = await generateKeyPair("ML-DSA-44").then(
-	() => true,
-	() => false,
+async function supportsKeyGeneration(alg: JWKOptions["alg"]) {
+	try {
+		await generateKeyPair(alg, { extractable: true });
+		return true;
+	} catch (error) {
+		if (error instanceof DOMException && error.name === "NotSupportedError") {
+			return false;
+		}
+		throw error;
+	}
+}
+
+const mlDsaAlgorithms = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const;
+const mlDsaSupport = new Map(
+	await Promise.all(
+		mlDsaAlgorithms.map(
+			async (alg) => [alg, await supportsKeyGeneration(alg)] as const,
+		),
+	),
 );
 
 describe("jwt", async () => {
@@ -316,7 +332,7 @@ describe("jwt", async () => {
 			keyPairConfig: {
 				alg: "ML-DSA-44",
 			},
-			skip: !mlDsaSupported,
+			skip: !mlDsaSupport.get("ML-DSA-44"),
 			expectedOutcome: {
 				ec: "AKP",
 				length: 1750,
@@ -327,7 +343,7 @@ describe("jwt", async () => {
 			keyPairConfig: {
 				alg: "ML-DSA-65",
 			},
-			skip: !mlDsaSupported,
+			skip: !mlDsaSupport.get("ML-DSA-65"),
 			expectedOutcome: {
 				ec: "AKP",
 				length: 2603,
@@ -338,7 +354,7 @@ describe("jwt", async () => {
 			keyPairConfig: {
 				alg: "ML-DSA-87",
 			},
-			skip: !mlDsaSupported,
+			skip: !mlDsaSupport.get("ML-DSA-87"),
 			expectedOutcome: {
 				ec: "AKP",
 				length: 3456,
@@ -1212,7 +1228,7 @@ describe("jwt - JWKS output", async () => {
 /**
  * @see https://www.rfc-editor.org/rfc/rfc9964#section-3
  */
-describe.skipIf(!mlDsaSupported)("jwt - ML-DSA keys", () => {
+describe.skipIf(!mlDsaSupport.get("ML-DSA-65"))("jwt - ML-DSA keys", () => {
 	it("publishes an ML-DSA key with only alg, kid, kty, and pub", async () => {
 		const { auth } = await getTestInstance({
 			plugins: [jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })],
@@ -1234,16 +1250,24 @@ describe.skipIf(!mlDsaSupported)("jwt - ML-DSA keys", () => {
 /**
  * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
  */
-describe.runIf(!mlDsaSupported)("jwt - runtimes without ML-DSA", () => {
-	it("surfaces the runtime's NotSupportedError", async () => {
-		const { auth } = await getTestInstance({
-			plugins: [jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })],
-		});
+describe("jwt - runtimes without ML-DSA", () => {
+	for (const alg of mlDsaAlgorithms) {
+		it.skipIf(mlDsaSupport.get(alg))(
+			`surfaces the runtime's NotSupportedError for ${alg}`,
+			async () => {
+				const { auth } = await getTestInstance({
+					plugins: [jwt({ jwks: { keyPairConfig: { alg } } })],
+				});
 
-		await expect(auth.api.getJwks()).rejects.toMatchObject({
-			name: "NotSupportedError",
-		});
-	});
+				await expect(auth.api.getJwks()).rejects.toMatchObject({
+					name: "NotSupportedError",
+				});
+				await expect(
+					auth.api.signJWT({ body: { payload: { sub: "u1" } } }),
+				).rejects.toMatchObject({ name: "NotSupportedError" });
+			},
+		);
+	}
 });
 
 describe("jwt - unresolved issuer and audience", async () => {
