@@ -23,6 +23,7 @@ export function getDefaultKeyAlg(options?: JwtOptions | undefined) {
 const ALG_BY_CURVE: Record<string, JWSAlgorithms> = {
 	Ed25519: "EdDSA",
 	"P-256": "ES256",
+	"P-384": "ES384",
 	"P-521": "ES512",
 };
 
@@ -33,6 +34,14 @@ const ALG_BY_CURVE: Record<string, JWSAlgorithms> = {
 export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 	if (key.alg) return key.alg;
 	const jwk: JWK = JSON.parse(key.publicKey);
+	if (
+		jwk.kty === "AKP" &&
+		(jwk.alg === "ML-DSA-44" ||
+			jwk.alg === "ML-DSA-65" ||
+			jwk.alg === "ML-DSA-87")
+	) {
+		return jwk.alg;
+	}
 	const curveAlg = jwk.crv ? ALG_BY_CURVE[jwk.crv] : undefined;
 	return curveAlg ?? getDefaultKeyAlg(options);
 }

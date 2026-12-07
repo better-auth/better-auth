@@ -74,6 +74,7 @@
     }
   },
   "dependencies": {
+    "@noble/hashes": "^2.2.0",
     "jose": "^6.2.3",
     "zod": "catalog:"
   },
