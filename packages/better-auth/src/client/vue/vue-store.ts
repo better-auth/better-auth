@@ -23,15 +23,13 @@ export function useStore<
 >(store: SomeStore): DeepReadonly<UnwrapNestedRefs<ShallowRef<Value>>> {
 	const state = shallowRef();
 
-	// Scopes are never disposed during SSR, so a subscription would never be removed.
-	// On the server the current value is enough; there is nothing to react to after render.
+	// No window means SSR, where scopes are never disposed and a subscription would outlive the request.
 	if (typeof window === "undefined") {
 		state.value = store.get();
 	} else {
 		const unsubscribe = store.subscribe((value) => {
 			state.value = value;
 		});
-
 		if (getCurrentScope()) onScopeDispose(unsubscribe);
 	}
 

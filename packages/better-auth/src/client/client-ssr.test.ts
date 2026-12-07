@@ -1,6 +1,6 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from "vitest";
-import { createSSRApp, h } from "vue";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSSRApp, h, ref } from "vue";
 import { renderToString } from "vue/server-renderer";
 import { getTestInstance } from "../test-utils/test-instance";
 import { getGlobalBroadcastChannel } from "./broadcast-channel";
@@ -170,35 +170,41 @@ it("refetches the session on the server when the session signal fires", async ()
 /**
  * @see https://github.com/better-auth/better-auth/issues/12862
  */
-it("does not leave atom listeners after Vue SSR with a module-level client", async () => {
-	const authClient = createVueClient({ baseURL: "http://localhost:3000" });
-	const atoms = authClient.$store.atoms;
-	const fakeUseFetch = async () => ({
-		data: { value: null },
-		error: { value: null },
+describe("shared Vue client across SSR requests", () => {
+	const fakeUseFetch = async () => ({ data: ref(null), error: ref(null) });
+
+	async function renderRequests(count: number, useSession: () => unknown) {
+		for (let request = 0; request < count; request++) {
+			await renderToString(
+				createSSRApp({
+					async setup() {
+						await useSession();
+						return () => h("div", "Hello");
+					},
+				}),
+			);
+		}
+	}
+
+	it("leaves the session atom's listener count unchanged after each SSR render", async () => {
+		// The test helper returns a vanilla client, not the Vue composable under test.
+		// Keep one Vue client alive across requests, as in lib/auth-client.ts.
+		const client = createVueClient({ baseURL: "http://localhost:3000" });
+		const session = client.$store.atoms.session!;
+
+		const baseline = session.lc;
+		await renderRequests(3, () => client.useSession());
+
+		expect(session.lc).toBe(baseline);
 	});
 
-	async function renderRequest() {
-		const app = createSSRApp({
-			async setup() {
-				authClient.useSession();
-				await authClient.useSession(fakeUseFetch);
-				return () => h("div", "Hello");
-			},
-		});
-		await renderToString(app);
-	}
+	it("leaves the session signal's listener count unchanged after each SSR render of useSession(useFetch)", async () => {
+		const client = createVueClient({ baseURL: "http://localhost:3000" });
+		const sessionSignal = client.$store.atoms.$sessionSignal!;
 
-	// Warm up once so client-owned listeners are established, then assert
-	// subsequent SSR renders do not accumulate atom subscriptions.
-	await renderRequest();
-	const sessionListenersAfterWarmup = atoms.session.lc;
-	const signalListenersAfterWarmup = atoms.$sessionSignal.lc;
+		const baseline = sessionSignal.lc;
+		await renderRequests(3, () => client.useSession(fakeUseFetch));
 
-	for (let request = 0; request < 20; request++) {
-		await renderRequest();
-	}
-
-	expect(atoms.session.lc).toBe(sessionListenersAfterWarmup);
-	expect(atoms.$sessionSignal.lc).toBe(signalListenersAfterWarmup);
+		expect(sessionSignal.lc).toBe(baseline);
+	});
 });
