@@ -7917,6 +7917,113 @@ describe("oauth token - DPoP", async () => {
 		});
 	});
 
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9449#section-5
+	 */
+	describe("rotated DPoP-bound refresh token after the reuse interval", () => {
+		async function refreshWithDpop(refreshToken: string, dpopProof?: string) {
+			const { body, headers: reqHeaders } = await refreshAccessTokenRequest({
+				refreshToken,
+				options: {
+					clientId: oauthClient!.client_id,
+					clientSecret: oauthClient!.client_secret!,
+					redirectURI: redirectUri,
+				},
+			});
+			const refreshHeaders = new Headers(reqHeaders);
+			if (dpopProof) refreshHeaders.set("DPoP", dpopProof);
+			return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+				method: "POST",
+				body,
+				headers: refreshHeaders,
+			});
+		}
+
+		async function createProof(
+			dpopKey: Awaited<ReturnType<typeof createDpopKey>>,
+		) {
+			return createDpopProof(dpopKey, {
+				method: "POST",
+				url: tokenEndpoint,
+				jti: generateRandomString(16),
+			});
+		}
+
+		async function rotateOnce() {
+			const dpopKey = await createDpopKey();
+			const { code, codeVerifier } = await authorizeForCode(
+				dpopKey.jkt,
+				jwtResource,
+			);
+			const tokens = await exchangeCode(
+				code,
+				codeVerifier,
+				jwtResource,
+				await createProof(dpopKey),
+			);
+			const rotated = tokens.data!.refresh_token!;
+			const firstRefresh = await refreshWithDpop(
+				rotated,
+				await createProof(dpopKey),
+			);
+			expect(firstRefresh.error).toBeNull();
+			const context = await auth.$context;
+			await context.adapter.update({
+				model: "oauthRefreshToken",
+				where: [
+					{
+						field: "token",
+						value: await storeToken("hashed", rotated, "refresh_token"),
+					},
+				],
+				update: { rotationReplayExpiresAt: new Date(0) },
+			});
+			return {
+				dpopKey,
+				rotated,
+				current: firstRefresh.data!.refresh_token!,
+			};
+		}
+
+		it.for([
+			{ name: "without a proof", withOtherKey: false },
+			{ name: "with a proof from another key", withOtherKey: true },
+		])(
+			"keeps the grant when the token arrives $name",
+			async ({ withOtherKey }) => {
+				const { dpopKey, rotated, current } = await rotateOnce();
+				const otherProof = withOtherKey
+					? await createProof(await createDpopKey())
+					: undefined;
+
+				const reuse = await refreshWithDpop(rotated, otherProof);
+				expect((reuse.error as { error?: string } | null)?.error).toBe(
+					"invalid_dpop_proof",
+				);
+
+				const next = await refreshWithDpop(current, await createProof(dpopKey));
+				expect(next.error).toBeNull();
+				expect(next.data?.token_type).toBe("DPoP");
+				expect(next.data?.refresh_token).toBeDefined();
+				expect(next.data?.refresh_token).not.toBe(current);
+			},
+		);
+
+		it("revokes the family when the token arrives with a proof from its key", async () => {
+			const { dpopKey, rotated, current } = await rotateOnce();
+
+			const reuse = await refreshWithDpop(rotated, await createProof(dpopKey));
+			expect((reuse.error as { error?: string } | null)?.error).toBe(
+				"invalid_grant",
+			);
+
+			const next = await refreshWithDpop(current, await createProof(dpopKey));
+			expect((next.error as { error?: string } | null)?.error).toBe(
+				"invalid_grant",
+			);
+		});
+	});
+
 	it("rejects a replayed DPoP proof at the token endpoint", async () => {
 		const dpopKey = await createDpopKey();
 		// One proof (a single jti) reused across two authorization codes. The
