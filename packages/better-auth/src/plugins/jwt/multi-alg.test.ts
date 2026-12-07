@@ -475,7 +475,7 @@ describe("JWKs without a stored algorithm", () => {
 /**
  * @see https://www.rfc-editor.org/rfc/rfc8725#section-3.1
  */
-describe("pre-1.7 keys keep their own algorithm", () => {
+describe("algorithm selection for pre-1.7 keys", () => {
 	it.for([
 		{ legacyAlg: "EdDSA", configAlg: "ES256" },
 		{ legacyAlg: "ES256", configAlg: "EdDSA" },
