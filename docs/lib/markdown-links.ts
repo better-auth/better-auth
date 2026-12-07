@@ -53,11 +53,10 @@ export function scopeMarkdownLinks(
 			return;
 		}
 
-		const rawNode = content.slice(start, end);
-		const destinationStart =
+		const searchFrom =
 			node.type === "link"
 				? (node.children.at(-1)?.position?.end.offset ?? start) - start
-				: rawNode.indexOf(":") + 1;
+				: content.slice(start, end).indexOf(":") + 1;
 		addReplacement(
 			replacements,
 			content,
@@ -65,7 +64,7 @@ export function scopeMarkdownLinks(
 			end,
 			node.url,
 			scopedHref,
-			destinationStart,
+			searchFrom,
 		);
 	});
 
