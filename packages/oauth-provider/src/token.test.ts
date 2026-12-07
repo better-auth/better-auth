@@ -6264,6 +6264,26 @@ describe("id_token_signed_response_alg", async () => {
 		});
 	});
 
+	it("keeps unrelated edits working after an algorithm is withdrawn", async () => {
+		const { oauthClient } = await issueTokens("ES256");
+		const ctx = await auth.$context;
+		// Simulates an operator removing the algorithm from keyPairConfigs.
+		await ctx.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: oauthClient.client_id }],
+			update: { idTokenSignedResponseAlg: "RS256" },
+		});
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: oauthClient.client_id,
+				update: { client_name: "Renamed" },
+			},
+		});
+		expect(updated.client_name).toBe("Renamed");
+		expect(updated.id_token_signed_response_alg).toBe("RS256");
+	});
+
 	it("rejects an algorithm the provider does not advertise", async () => {
 		await expect(
 			auth.api.adminCreateOAuthClient({
