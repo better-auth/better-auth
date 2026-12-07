@@ -1,3 +1,4 @@
+import { isAPIError } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import {
@@ -1601,7 +1602,7 @@ describe("oauth introspect - subject resolution error handling", async () => {
 				}),
 			).rejects.toSatisfy(
 				(err: unknown) =>
-					err instanceof APIError && err.status === "INTERNAL_SERVER_ERROR",
+					isAPIError(err) && err.status === "INTERNAL_SERVER_ERROR",
 			);
 		},
 	);
