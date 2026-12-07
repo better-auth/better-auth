@@ -229,32 +229,18 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 		schemaPrisma = getNewPrisma(provider, process.cwd());
 	}
 
-	// Update generator and datasource blocks for Prisma v7+ in existing schemas
+	// Prisma 7 reads connection settings from Prisma Config. Preserve the
+	// existing generator and output because application imports depend on them.
 	const prismaVersion = getPrismaVersion(process.cwd());
 	if (prismaVersion && prismaVersion >= 7 && schemaPrismaExist) {
 		schemaPrisma = produceSchema(schemaPrisma, (builder) => {
-			const generator: any = builder.findByType("generator", {
-				name: "client",
-			});
-			if (generator && generator.properties) {
-				const providerProp = generator.properties.find(
-					(prop: any) => prop.type === "assignment" && prop.key === "provider",
+			const connectionKeys = ["url", "directUrl", "shadowDatabaseUrl"];
+			for (const block of builder.getSchema().list) {
+				if (block.type !== "datasource") continue;
+				block.assignments = block.assignments.filter(
+					(item) =>
+						item.type !== "assignment" || !connectionKeys.includes(item.key),
 				);
-				if (providerProp && providerProp.value === '"prisma-client-js"') {
-					providerProp.value = '"prisma-client"';
-				}
-			}
-			// Remove url from datasource block (now configured in prisma.config.ts)
-			const datasource: any = builder.findByType("datasource", {
-				name: "db",
-			});
-			if (datasource && datasource.properties) {
-				const urlIndex = datasource.properties.findIndex(
-					(prop: any) => prop.type === "assignment" && prop.key === "url",
-				);
-				if (urlIndex !== -1) {
-					datasource.properties.splice(urlIndex, 1);
-				}
 			}
 		});
 	}
