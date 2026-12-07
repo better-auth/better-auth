@@ -388,6 +388,49 @@ describe("private_key_jwt authentication", async () => {
 		expect(transportB).toHaveBeenCalledTimes(1);
 	});
 
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc7517#section-5
+	 */
+	it("verifies with a jwks_uri key when the set also holds keys it cannot use", async () => {
+		const clientId = "https://mixed-keys.example.com/client.json";
+		const audience = "https://mixed-keys-provider.example.com/oauth2/token";
+		const { publicKey, privateKey } = await generateKeyPair("RS256", {
+			extractable: true,
+		});
+		const rsaJwk = await exportJWK(publicKey);
+		const provider = await createDiscoveredClientVerifier({
+			baseURL: new URL(audience).origin,
+			clientId,
+			clientDiscoveryId: "mixed-keys-discovery",
+			fetchClientMetadataResource: vi.fn().mockResolvedValue(
+				Response.json({
+					keys: [
+						{ kty: "AKP", alg: "ML-DSA-65", pub: "public", kid: "pq" },
+						{ ...rsaJwk, kid: "rsa", alg: "RS256" },
+					],
+				}),
+			),
+			jwksUri: "https://mixed-keys.example.com/jwks.json",
+		});
+		const assertion = await signDiscoveredClientAssertion({
+			audience,
+			clientId,
+			key: privateKey,
+			keyId: "rsa",
+		});
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				assertion,
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				audience,
+			),
+		).resolves.toMatchObject({ clientId });
+	});
+
 	describe("jwks_uri fetch sharing", () => {
 		async function setup(name: string) {
 			const clientId = `https://${name}.example.com/client.json`;

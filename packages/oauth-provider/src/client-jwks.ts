@@ -129,39 +129,37 @@ export function validatePublicClientJwks(
 		};
 	}
 
-	for (const key of keys) {
-		if (!isRecord(key)) {
-			return {
-				valid: false,
-				error:
-					"jwks keys must be supported public JWKs with required key parameters",
-			};
-		}
-		if (key.kty === "oct" || hasPrivateJwkMember(key)) {
-			return {
-				valid: false,
-				error: "jwks must contain only public asymmetric keys",
-			};
-		}
-		if (!isSupportedPublicJwk(key)) {
-			return {
-				valid: false,
-				error:
-					"jwks keys must be supported public JWKs with required key parameters",
-			};
-		}
-		if (!hasSupportedPrivateKeyJwtAlgorithm(key)) {
-			return {
-				valid: false,
-				error:
-					"jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve",
-			};
-		}
+	if (!keys.every(isRecord)) {
+		return {
+			valid: false,
+			error:
+				"jwks keys must be supported public JWKs with required key parameters",
+		};
+	}
+	if (keys.some((key) => key.kty === "oct" || hasPrivateJwkMember(key))) {
+		return {
+			valid: false,
+			error: "jwks must contain only public asymmetric keys",
+		};
 	}
 
+	// Keys this server cannot use are skipped, so a client can publish keys for
+	// other algorithms beside the ones it signs with here.
+	const supportedKeys = keys.filter(
+		(key) =>
+			isSupportedPublicJwk(key) && hasSupportedPrivateKeyJwtAlgorithm(key),
+	);
+	if (!supportedKeys.length) {
+		return {
+			valid: false,
+			error: keys.some(isSupportedPublicJwk)
+				? "jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve"
+				: "jwks keys must be supported public JWKs with required key parameters",
+		};
+	}
 	return {
 		valid: true,
-		jwks: { keys } as JSONWebKeySet,
+		jwks: { keys: supportedKeys } as JSONWebKeySet,
 	};
 }
 
