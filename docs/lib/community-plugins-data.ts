@@ -583,4 +583,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/SeeReal-email.png",
 		},
 	},
+	{
+		name: "vpndetection-better-auth",
+		url: "https://github.com/vpndetection-io/sdk-nodejs-better-auth",
+		description:
+			"Checks the address behind each sign-up with the VPNDetection API and refuses the kinds of address you choose (VPN, Tor, relay, proxy or hosting) with a 403 before the user is created. Fails open if the API is slow or down.",
+		author: {
+			name: "VPNDetection",
+			github: "vpndetection-io",
+			avatar: "https://github.com/vpndetection-io.png",
+		},
+	},
 ];
