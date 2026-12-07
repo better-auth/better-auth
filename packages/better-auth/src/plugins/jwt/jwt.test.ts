@@ -27,6 +27,7 @@ import { inferAdditionalFields } from "../additional-fields/client";
 import { jwt } from ".";
 import { jwtClient } from "./client";
 import { createCookieCacheSigner } from "./cookie-cache";
+import { signJWT } from "./sign";
 import type { JWKOptions, Jwk, JwtOptions } from "./types";
 import { generateExportedKeyPair, toExpJWT } from "./utils";
 
@@ -1112,6 +1113,36 @@ describe("jwt - signing algorithm comes from the key", async () => {
 
 		await expect(signer.verify(ctx, token)).resolves.not.toBeNull();
 		await expect(signer.verify(ctx, headerSigned)).resolves.toBeNull();
+	});
+});
+
+describe("jwt - JWKS output", async () => {
+	it("publishes RSA keys without the configured crv", async () => {
+		const options = {
+			jwks: {
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
+				keyPairConfigs: [{ alg: "RS256" }],
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(options)],
+		});
+		const ctx = { context: await auth.$context } as GenericEndpointContext;
+		await auth.api.signJWT({ body: { payload: { sub: "u1" } } });
+		await signJWT(ctx, {
+			options,
+			payload: { sub: "u1" },
+			signingAlgorithm: "RS256",
+		});
+
+		const jwks = await auth.api.getJwks();
+		const rsaKey = jwks.keys.find((key) => key.kty === "RSA");
+		expect(rsaKey).toMatchObject({ alg: "RS256" });
+		expect(rsaKey).not.toHaveProperty("crv");
+		expect(jwks.keys.find((key) => key.kty === "OKP")).toMatchObject({
+			alg: "EdDSA",
+			crv: "Ed25519",
+		});
 	});
 });
 

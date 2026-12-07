@@ -38,6 +38,12 @@
   - better-auth@1.8.0-beta.0
   - @better-auth/core@1.8.0-beta.0
 
+## 1.7.30
+
+### Patch Changes
+
+- [#13123](https://github.com/better-auth/better-auth/pull/13123) [`cbade91`](https://github.com/better-auth/better-auth/commit/cbade91dd47176b22a071147249b82e8ce465dfa) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Set `registration.supportedAlgorithmIDs` to choose which algorithms to offer for new passkeys, in preference order. Registration rejects credentials that use an algorithm outside your list.
+
 ## 1.7.29
 
 ### Patch Changes

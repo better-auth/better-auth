@@ -56,6 +56,8 @@ const supportedAlgorithmIDs = new Set<number>([
 
 function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
 	if (ids === undefined) return;
+	// With attestation "none", registration only checks the algorithm ID, so an
+	// ID the verifier cannot handle would store passkeys that can never sign in.
 	const unsupported = ids.filter((id) => !supportedAlgorithmIDs.has(id));
 	if (ids.length === 0 || unsupported.length > 0) {
 		throw new BetterAuthError(
