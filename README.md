@@ -39,3 +39,5 @@ You could help continuing its development by:
 If you discover a security vulnerability within Better Auth, please report it via [GitHub Security Advisories](https://github.com/better-auth/better-auth/security/advisories/new).
 
 All reports will be promptly addressed, and you'll be credited accordingly.
+
+- [OSV Supply Chain Vulnerabilities MCP](https://mcpstamp.com/free-servers/osv-supply-chain-vulnerabilities-mcp/) - Zero-key MCP server for checking open-source package versions against OSV security advisories.
