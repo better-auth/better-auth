@@ -54,6 +54,7 @@ const JWK_PRIVATE_FIELDS = new Set([
 	"qi",
 	"oth",
 	"k",
+	"priv",
 ]);
 
 /**
