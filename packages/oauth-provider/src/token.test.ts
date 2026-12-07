@@ -7082,6 +7082,7 @@ describe("oauth token - DPoP", async () => {
 		},
 	} satisfies BetterAuthPlugin;
 
+	const onTokenRevoked = vi.fn();
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: `${authServerBaseUrl}/api/auth/`,
 		advanced: { skipTrailingSlashes: true },
@@ -7101,6 +7102,7 @@ describe("oauth token - DPoP", async () => {
 					},
 				],
 				enforcePerClientResources: false,
+				onTokenRevoked,
 			}),
 		],
 	});
@@ -7978,10 +7980,22 @@ describe("oauth token - DPoP", async () => {
 				],
 				update: { rotationReplayExpiresAt: new Date(0) },
 			});
+			const stored = await context.adapter.findOne<{ grantId?: string }>({
+				model: "oauthRefreshToken",
+				where: [
+					{
+						field: "token",
+						value: await storeToken("hashed", rotated, "refresh_token"),
+					},
+				],
+			});
+			expect(stored?.grantId).toBeDefined();
+			onTokenRevoked.mockClear();
 			return {
 				dpopKey,
 				rotated,
 				current: firstRefresh.data!.refresh_token!,
+				grantId: stored!.grantId,
 			};
 		}
 
@@ -8000,6 +8014,7 @@ describe("oauth token - DPoP", async () => {
 				expect((reuse.error as { error?: string } | null)?.error).toBe(
 					"invalid_dpop_proof",
 				);
+				expect(onTokenRevoked).not.toHaveBeenCalled();
 
 				const next = await refreshWithDpop(current, await createProof(dpopKey));
 				expect(next.error).toBeNull();
@@ -8010,11 +8025,19 @@ describe("oauth token - DPoP", async () => {
 		);
 
 		it("revokes the family when the token arrives with a proof from its key", async () => {
-			const { dpopKey, rotated, current } = await rotateOnce();
+			const { dpopKey, rotated, current, grantId } = await rotateOnce();
 
 			const reuse = await refreshWithDpop(rotated, await createProof(dpopKey));
 			expect((reuse.error as { error?: string } | null)?.error).toBe(
 				"invalid_grant",
+			);
+			expect(onTokenRevoked).toHaveBeenCalledTimes(1);
+			expect(onTokenRevoked).toHaveBeenCalledWith(
+				expect.objectContaining({
+					type: "refresh_token",
+					reason: "reuse_detected",
+					grantId,
+				}),
 			);
 
 			const next = await refreshWithDpop(current, await createProof(dpopKey));
