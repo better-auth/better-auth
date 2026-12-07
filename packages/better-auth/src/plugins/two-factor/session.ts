@@ -1,21 +1,43 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { runWithTransaction } from "@better-auth/core/context";
 import type { Session, User } from "@better-auth/core/db";
 import { setSessionCookie } from "../../cookies";
 
+/**
+ * Applies a two-factor state change and swaps the current session for one
+ * that carries it, as a single unit.
+ *
+ * `write` runs in the same transaction as the session swap, so a failed write
+ * rolls back the whole step: the user keeps their previous two-factor state
+ * and their current session. Secondary storage is mirrored and the new
+ * session cookie is set only after the transaction commits.
+ *
+ * @param write - The two-factor writes of this step. Returns the updated user.
+ */
 export async function replaceSession(
 	ctx: GenericEndpointContext,
 	session: Session,
-	user: User,
+	write: () => Promise<User>,
 ) {
-	const newSession = await ctx.context.internalAdapter.createSession(
-		user.id,
-		false,
-		session,
+	const { user, newSession } = await runWithTransaction(
+		ctx.context.adapter,
+		async () => {
+			const user = await write();
+			const newSession = await ctx.context.internalAdapter.createSession(
+				user.id,
+				false,
+				session,
+				undefined,
+				{ deferSecondaryStorageWrites: true },
+			);
+			// Last, so nothing after it can fail inside the transaction.
+			await ctx.context.internalAdapter.deleteSession(session.token);
+			return { user, newSession };
+		},
 	);
 	await setSessionCookie(ctx, {
 		session: newSession,
 		user,
 	});
-	await ctx.context.internalAdapter.deleteSession(session.token);
-	return newSession;
+	return { session: newSession, user };
 }
