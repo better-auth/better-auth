@@ -1,6 +1,3 @@
-allowBuilds:
-  better-sqlite3: true
-
 catalog:
   typescript: ^6.0.3
 

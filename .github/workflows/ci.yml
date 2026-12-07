@@ -179,7 +179,7 @@ jobs:
         run: echo "NODE_VERSION=$(node --version)" >> "$GITHUB_ENV"
 
       - name: Test release tooling
-        if: matrix.node-version == '24.x'
+        if: matrix.node-version == '26.x'
         run: pnpm --filter @better-auth/release-tooling test
 
       - name: Rebuild native bindings for matrix node
