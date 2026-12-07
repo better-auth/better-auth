@@ -1,3 +1,8 @@
+/**
+ * Every JWK member registered with the Private information class.
+ *
+ * @see https://www.iana.org/assignments/jose/jose.xhtml#web-key-parameters
+ */
 const PRIVATE_JWK_MEMBERS = [
 	"d",
 	"p",
