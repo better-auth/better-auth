@@ -2403,7 +2403,9 @@ describe("Prisma v7 compatibility", () => {
 	 */
 	it("removes legacy connection settings from an existing Prisma 7 datasource", async () => {
 		const originalCwd = process.cwd();
-		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-existing-"));
+		const tmpDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "prisma-v7-existing-"),
+		);
 
 		try {
 			fs.writeFileSync(
