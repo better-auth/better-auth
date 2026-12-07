@@ -23,6 +23,7 @@ const PRIVATE_JWK_MEMBER_NAMES = [
 	"dq",
 	"qi",
 	"oth",
+	"priv",
 ] as const;
 
 export type PublicClientJwksValidationResult =
