@@ -385,7 +385,7 @@ async function deliverBackchannelLogoutTokens(
 					resolvedKey,
 					client.idTokenSignedResponseAlg === "HS256"
 						? undefined
-						: client.idTokenSignedResponseAlg,
+						: (client.idTokenSignedResponseAlg ?? undefined),
 					{
 						iss: plan.issuer,
 						aud: client.clientId,

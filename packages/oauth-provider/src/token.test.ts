@@ -23,6 +23,7 @@ import {
 	decodeProtectedHeader,
 	generateKeyPair,
 	jwtVerify,
+	SignJWT,
 } from "jose";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
@@ -6301,6 +6302,104 @@ describe("id_token_signed_response_alg", async () => {
 					"id_token_signed_response_alg must be one of EdDSA, ES256",
 			},
 		});
+	});
+});
+
+describe("id_token_signed_response_alg with a custom signer", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { privateKey, publicKey } = await generateKeyPair("EdDSA", {
+		extractable: true,
+	});
+	const signingConfigs: unknown[] = [];
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: {
+					remoteUrl: "https://example.com/.well-known/jwks.json",
+					keyPairConfig: { alg: "EdDSA" },
+				},
+				jwt: {
+					issuer: authServerBaseUrl,
+					sign: async (payload, header, signingConfig) => {
+						signingConfigs.push(signingConfig);
+						return new SignJWT(payload)
+							.setProtectedHeader({ ...header, alg: "EdDSA" })
+							.sign(privateKey);
+					},
+				},
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	it("passes no algorithm for clients that omit it", async () => {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		signingConfigs.length = 0;
+		const tokens = await client.$fetch<{ id_token: string }>("/oauth2/token", {
+			method: "POST",
+			body,
+			headers: tokenHeaders,
+		});
+		const { payload } = await jwtVerify(tokens.data!.id_token, publicKey, {
+			audience: oauthClient.client_id,
+		});
+		expect(payload.aud).toBe(oauthClient.client_id);
+		expect(signingConfigs).toContainEqual({
+			signingKeyId: undefined,
+			signingAlgorithm: undefined,
+		});
+		expect(
+			signingConfigs.some(
+				(config) =>
+					(config as { signingAlgorithm?: unknown }).signingAlgorithm === null,
+			),
+		).toBe(false);
 	});
 });
 

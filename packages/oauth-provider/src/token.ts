@@ -481,7 +481,8 @@ async function createIdToken(
 		: getJwtPlugin(ctx.context).options;
 
 	// Registration accepts only algorithms the JWT plugin is configured for.
-	const registeredAlg = client.idTokenSignedResponseAlg;
+	// Rows without a selection read back as null.
+	const registeredAlg = client.idTokenSignedResponseAlg ?? undefined;
 	const clientSigningAlg =
 		opts.disableJwtPlugin || registeredAlg === "HS256"
 			? undefined
