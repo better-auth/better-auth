@@ -2398,6 +2398,55 @@ describe("usePlural schema generation", () => {
 });
 
 describe("Prisma v7 compatibility", () => {
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13070
+	 */
+	it("removes legacy connection settings from an existing Prisma 7 datasource", async () => {
+		const originalCwd = process.cwd();
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-existing-"));
+
+		try {
+			fs.writeFileSync(
+				path.join(tmpDir, "package.json"),
+				JSON.stringify({ dependencies: { prisma: "^7.0.0" } }),
+			);
+			const file = path.join(tmpDir, "schema.prisma");
+			fs.writeFileSync(
+				file,
+				`generator client {
+  provider = "prisma-client"
+  output = "../generated/custom"
+}
+
+datasource primary {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+  shadowDatabaseUrl = env("SHADOW_DATABASE_URL")
+}
+`,
+			);
+			process.chdir(tmpDir);
+
+			const database = prismaAdapter({}, { provider: "postgresql" });
+			const options = { database };
+			const schema = await generatePrismaSchema({
+				file,
+				adapter: database(options),
+				options,
+			});
+
+			expect(schema.code).toContain("datasource primary");
+			expect(schema.code).toMatch(/output\s*=\s*"\.\.\/generated\/custom"/);
+			expect(schema.code).not.toMatch(
+				/(?:url|directUrl|shadowDatabaseUrl)\s*=/,
+			);
+		} finally {
+			process.chdir(originalCwd);
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
 	it("should detect Prisma version from package.json", () => {
 		// Test with Prisma v7
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-v7-test-"));
