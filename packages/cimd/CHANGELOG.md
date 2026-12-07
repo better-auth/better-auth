@@ -1,5 +1,11 @@
 # @better-auth/cimd
 
+## 1.7.30
+
+### Patch Changes
+
+- [#13092](https://github.com/better-auth/better-auth/pull/13092) [`0128aea`](https://github.com/better-auth/better-auth/commit/0128aea45543a5f19189aaa131ac1aacb4c7d860) Thanks [@bytaesu](https://github.com/bytaesu)! - The Node metadata transport now rejects the fetch when the connection to the metadata host fails at once, for example when the server has no route to the host's address family. On some Node releases this failure previously raised an uncaught exception that ended the process.
+
 ## 1.7.29
 
 ## 1.7.28
