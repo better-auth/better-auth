@@ -91,12 +91,16 @@ export function authServerMetadata(
 		introspection_endpoint_auth_signing_alg_values_supported: [
 			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 		],
-		revocation_endpoint_auth_methods_supported:
-			overrides?.endpoint_auth_methods_supported ?? [
+		revocation_endpoint_auth_methods_supported: [
+			...(overrides?.public_client_supported
+				? (["none"] satisfies TokenEndpointAuthMethod[])
+				: []),
+			...(overrides?.endpoint_auth_methods_supported ?? [
 				"client_secret_basic",
 				"client_secret_post",
 				"private_key_jwt",
-			],
+			]),
+		],
 		revocation_endpoint_auth_signing_alg_values_supported: [
 			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 		],
