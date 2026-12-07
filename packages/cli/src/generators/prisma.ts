@@ -222,12 +222,10 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 			}),
 	);
 
-	let schemaPrisma = "";
-	if (schemaPrismaExist) {
-		schemaPrisma = await fs.readFile(resolvedFilePath, "utf-8");
-	} else {
-		schemaPrisma = getNewPrisma(provider, process.cwd());
-	}
+	const originalSchema = schemaPrismaExist
+		? await fs.readFile(resolvedFilePath, "utf-8")
+		: getNewPrisma(provider, process.cwd());
+	let schemaPrisma = originalSchema;
 
 	// Prisma 7 reads connection settings from Prisma Config. Preserve the
 	// existing generator and output because application imports depend on them.
@@ -820,7 +818,7 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 		}
 	});
 
-	const schemaChanged = schema.trim() !== schemaPrisma.trim();
+	const schemaChanged = schema.trim() !== originalSchema.trim();
 
 	// Columns the existing schema requires that Better Auth never writes. The
 	// generated code keeps them, so the user has to relax them by hand.
