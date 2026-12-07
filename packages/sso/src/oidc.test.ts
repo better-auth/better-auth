@@ -2549,6 +2549,52 @@ describe("SSO OIDC IDP-initiated bounce", async () => {
 		await server.stop().catch(() => {});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12644
+	 */
+	describe("IdP-initiated OIDC provider errors", () => {
+		const errorDescription = "App access denied & registration required";
+		const params = new URLSearchParams({
+			error: "access_denied",
+			error_description: errorDescription,
+		});
+
+		it("should forward a denial without state to the default error page for an opted-in provider", async () => {
+			const res = await customFetchImpl(
+				`http://localhost:3000/api/auth/sso/callback/idp-initiated?${params}`,
+				{ method: "GET", redirect: "manual" },
+			);
+
+			expect(res.status).toBe(302);
+			const url = new URL(res.headers.get("location") || "");
+			expect(url.origin).toBe("http://localhost:3000");
+			expect(url.pathname).toBe("/api/auth/error");
+			expect(url.searchParams.get("error")).toBe("access_denied");
+			expect(url.searchParams.get("error_description")).toBe(errorDescription);
+			expect(res.headers.get("set-cookie")).toBeNull();
+		});
+
+		it.each([
+			["strict-oidc", "", "state_not_found"],
+			["unknown", "", "state_not_found"],
+			["idp-initiated", "&state=", "state_not_found"],
+			["idp-initiated", "&state=unknown-state", "state_mismatch"],
+		])(
+			"should keep the state error for provider %s with state query %j",
+			async (id, stateQuery, expectedError) => {
+				const res = await customFetchImpl(
+					`http://localhost:3000/api/auth/sso/callback/${id}?${params}${stateQuery}`,
+					{ method: "GET", redirect: "manual" },
+				);
+
+				expect(res.status).toBe(302);
+				const url = new URL(res.headers.get("location") || "");
+				expect(url.searchParams.get("error")).toBe(expectedError);
+				expect(url.searchParams.has("error_description")).toBe(false);
+			},
+		);
+	});
+
 	it("should bounce a stateless OIDC callback to the provider's authorize endpoint when allowIdpInitiated is true", async () => {
 		const res = await customFetchImpl(
 			"http://localhost:3000/api/auth/sso/callback/idp-initiated?code=idp-issued-code",
