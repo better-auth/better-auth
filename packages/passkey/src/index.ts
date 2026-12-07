@@ -1,6 +1,7 @@
 // cspell:ignore COSEALG
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
+import { supportedCOSEAlgorithmIdentifiers } from "@simplewebauthn/server";
 import { cose } from "@simplewebauthn/server/helpers";
 import { mergeSchema } from "better-auth/db";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
@@ -37,17 +38,8 @@ const MAX_AGE_IN_SECONDS = 60 * 5; // 5 minutes
 // The SimpleWebAuthn registration defaults omit ES384, which its EC2 verifier supports.
 const { COSEALG } = cose;
 const verifiableAlgorithmIDs = [
-	COSEALG.EdDSA,
-	COSEALG.ES256,
+	...supportedCOSEAlgorithmIdentifiers,
 	COSEALG.ES384,
-	COSEALG.ES512,
-	COSEALG.PS256,
-	COSEALG.PS384,
-	COSEALG.PS512,
-	COSEALG.RS256,
-	COSEALG.RS384,
-	COSEALG.RS512,
-	COSEALG.RS1,
 ];
 
 function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
