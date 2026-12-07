@@ -513,6 +513,11 @@ export function isClientCurrentWithMetadata(
 		client.subjectType !== metadata.subject_type
 	)
 		return false;
+	if (
+		(client.idTokenSignedResponseAlg ?? undefined) !==
+		metadata.id_token_signed_response_alg
+	)
+		return false;
 
 	const registered = resolveMetadataDocumentClientLists(oauthOptions, metadata);
 	if (

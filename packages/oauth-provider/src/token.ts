@@ -480,16 +480,29 @@ async function createIdToken(
 		? undefined
 		: getJwtPlugin(ctx.context).options;
 
+	// Registration accepts only algorithms the JWT plugin is configured for.
+	const registeredAlg = client.idTokenSignedResponseAlg;
+	const clientSigningAlg =
+		opts.disableJwtPlugin || registeredAlg === "HS256"
+			? undefined
+			: registeredAlg;
+
 	// Resolve the signing key once: used for both at_hash and signing
 	const resolvedKey =
 		!opts.disableJwtPlugin && !jwtPluginOptions?.jwt?.sign
-			? await resolveSigningKey(ctx, jwtPluginOptions)
+			? await resolveSigningKey(
+					ctx,
+					jwtPluginOptions,
+					clientSigningAlg ? { signingAlgorithm: clientSigningAlg } : undefined,
+				)
 			: undefined;
 
 	// For custom signer, alg is guaranteed set by JWT plugin init validation
 	const signingAlg = opts.disableJwtPlugin
 		? "HS256"
-		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
+		: (resolvedKey?.alg ??
+			clientSigningAlg ??
+			jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
 	const atHash = accessToken
 		? await computeOidcHash(accessToken, signingAlg)
 		: undefined;
@@ -545,6 +558,7 @@ async function createIdToken(
 				options: jwtPluginOptions,
 				payload,
 				resolvedKey: resolvedKey ?? undefined,
+				signingAlgorithm: clientSigningAlg,
 			});
 
 	// When using a custom jwt.sign callback, validate that the actual
@@ -555,8 +569,8 @@ async function createIdToken(
 			throw new APIError("INTERNAL_SERVER_ERROR", {
 				error_description:
 					`ID token signed with "${header.alg}" but at_hash was computed ` +
-					`for "${signingAlg}". Ensure jwt.sign uses the algorithm ` +
-					`declared in keyPairConfig.alg.`,
+					`for "${signingAlg}". Ensure jwt.sign uses the requested ` +
+					`signingAlgorithm, or keyPairConfig.alg when none is requested.`,
 				error: "server_error",
 			});
 		}

@@ -6149,6 +6149,141 @@ describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
 	});
 });
 
+/**
+ * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
+ */
+describe("id_token_signed_response_alg", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: { keyPairConfigs: [{ alg: "ES256" }] },
+				jwt: { issuer: authServerBaseUrl },
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	async function issueTokens(idTokenSigningAlg?: "ES256") {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+				id_token_signed_response_alg: idTokenSigningAlg,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<{
+			access_token: string;
+			id_token: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+		return { oauthClient, tokens: tokens.data! };
+	}
+
+	it("signs the client's ID tokens with its registered algorithm", async () => {
+		const { oauthClient, tokens } = await issueTokens("ES256");
+		expect(oauthClient.id_token_signed_response_alg).toBe("ES256");
+
+		const header = decodeProtectedHeader(tokens.id_token);
+		expect(header.alg).toBe("ES256");
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys.find((key) => key.kid === header.kid)?.alg).toBe("ES256");
+		const digest = createHash("sha256")
+			.update(tokens.access_token, "ascii")
+			.digest();
+		expect(decodeJwt(tokens.id_token).at_hash).toBe(
+			base64url.encode(digest.subarray(0, 16)),
+		);
+	});
+
+	it("uses the primary key for clients that omit it", async () => {
+		const { tokens } = await issueTokens();
+		expect(decodeProtectedHeader(tokens.id_token).alg).toBe("EdDSA");
+	});
+
+	it("applies an algorithm set by a client update", async () => {
+		const { oauthClient } = await issueTokens();
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: oauthClient.client_id,
+				update: { id_token_signed_response_alg: "ES256" },
+			},
+		});
+		expect(updated.id_token_signed_response_alg).toBe("ES256");
+		await expect(
+			auth.api.adminUpdateOAuthClient({
+				headers,
+				body: {
+					client_id: oauthClient.client_id,
+					update: { id_token_signed_response_alg: "RS256" },
+				},
+			}),
+		).rejects.toMatchObject({
+			body: { error: "invalid_client_metadata" },
+		});
+	});
+
+	it("rejects an algorithm the provider does not advertise", async () => {
+		await expect(
+			auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					id_token_signed_response_alg: "RS256",
+				},
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client_metadata",
+				error_description:
+					"id_token_signed_response_alg must be one of EdDSA, ES256",
+			},
+		});
+	});
+});
+
 describe("at_hash in id tokens", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const rpBaseUrl = "http://localhost:5000";

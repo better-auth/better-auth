@@ -10,6 +10,7 @@ import { createHash } from "@better-auth/utils/hash";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getJwks } from "better-auth/oauth2";
+import type { JWSAlgorithms } from "better-auth/plugins";
 import { resolveSigningKey, signJWT } from "better-auth/plugins";
 import type { Session } from "better-auth/types";
 import { APIError } from "better-call";
@@ -102,6 +103,7 @@ async function signLogoutToken(
 	ctx: GenericEndpointContext,
 	options: Parameters<typeof signJWT>[1]["options"],
 	resolvedKey: Awaited<ReturnType<typeof resolveSigningKey>>,
+	signingAlgorithm: JWSAlgorithms | undefined,
 	claims: {
 		iss: string;
 		aud: string;
@@ -121,7 +123,9 @@ async function signLogoutToken(
 			},
 		},
 		header: { typ: LOGOUT_TOKEN_JWT_TYP },
-		resolvedKey: resolvedKey ?? undefined,
+		// A client's registered algorithm selects its own key.
+		resolvedKey: signingAlgorithm ? undefined : (resolvedKey ?? undefined),
+		signingAlgorithm,
 	});
 }
 
@@ -379,6 +383,9 @@ async function deliverBackchannelLogoutTokens(
 					ctx,
 					jwtPluginOptions,
 					resolvedKey,
+					client.idTokenSignedResponseAlg === "HS256"
+						? undefined
+						: client.idTokenSignedResponseAlg,
 					{
 						iss: plan.issuer,
 						aud: client.clientId,
