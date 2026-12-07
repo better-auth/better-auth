@@ -234,6 +234,7 @@ export const clientRegistrationRequestSchema = z.object({
 	// client authentication.
 	application_type: z.enum(["web", "native"]).optional(),
 	subject_type: z.enum(["public", "pairwise"]).optional(),
+	id_token_signed_response_alg: z.string().trim().min(1).optional(),
 	// RFC 9449 §5.2: client asks for DPoP-bound access tokens.
 	dpop_bound_access_tokens: z.boolean().optional(),
 	// RFC 9126 §6: client accepts authorization requests only through PAR.
