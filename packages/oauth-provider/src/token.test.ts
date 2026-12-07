@@ -9103,13 +9103,15 @@ describe("oauth client IDs outside RFC 6749 VSCHAR", async () => {
 				...adapter,
 				findOne: (async (args) => {
 					if (args.model === "oauthClient") {
-						clientLookups.push(...args.where.map((clause) => clause.value));
+						if ("where" in args && args.where) {
+							clientLookups.push(...args.where.map((clause) => clause.value));
+						}
 					}
-					rejectNul(args.where);
+					rejectNul("where" in args ? args.where : undefined);
 					return adapter.findOne(args);
 				}) as DBAdapter["findOne"],
 				findMany: (async (args) => {
-					rejectNul(args.where);
+					rejectNul("where" in args ? args.where : undefined);
 					return adapter.findMany(args);
 				}) as DBAdapter["findMany"],
 			};

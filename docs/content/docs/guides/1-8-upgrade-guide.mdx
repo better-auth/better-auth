@@ -24,6 +24,7 @@ Some areas change behavior or types. Use this table to choose the sections that 
 | Verifies access tokens as a resource server  | [Resource servers](#resource-servers)                                                     |
 | Uses the device authorization plugin         | [Device authorization](#device-authorization)                                             |
 | Uses SAML SSO                                | [Enterprise SSO](#enterprise-sso)                                                         |
+| Maintains a custom database adapter          | [Custom adapters](#custom-adapters)                                                       |
 | Uses passkeys, Electron, or Drizzle          | [Other plugins and adapters](#other-plugins-and-adapters)                                 |
 
 ## Schema changes
@@ -714,6 +715,16 @@ Before, a SAML user without a `displayName`, `givenName`, or `surname` attribute
 This applies if an OIDC SSO provider uses `tokenEndpointAuthentication: "private_key_jwt"` and signs in to a Better Auth 1.8 authorization server. By default, its client assertions are still signed for the provider's token endpoint URL, as in 1.7. They carry the JOSE header `typ: "client-authentication+jwt"` only if that URL is also the provider's registered `issuer`, and `typ: "JWT"` otherwise.
 
 A Better Auth 1.8 authorization server accepts only its issuer as the audience by default. To sign in to one, set `clientAssertionAudience: "issuer"` in the provider's `oidcConfig`, through `registerSSOProvider` or `updateSSOProvider`. The assertions are then signed for the provider's registered `issuer`, as [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) asks, and carry `typ: "client-authentication+jwt"`.
+
+***
+
+## Custom adapters
+
+### Nested `whereExpr` reads are opt-in
+
+`findOne`, `findMany`, and `count` can take a nested `whereExpr` boolean tree. The factory never sends it unless your adapter sets `supportsCompoundWhere: true`. Existing adapters that leave the flag unset keep receiving only flat `where` lists.
+
+**What to do:** nothing unless you need nested boolean reads. To opt in, walk `AND`, `OR`, `NOT`, and leaf predicates as one predicate, set `supportsCompoundWhere: true`, and run `compoundWhereTestSuite`. See [Create a Database Adapter](/docs/guides/create-a-db-adapter#supportscompoundwhere).
 
 ***
 

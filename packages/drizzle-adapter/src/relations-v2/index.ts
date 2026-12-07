@@ -2,6 +2,7 @@ import type { BetterAuthOptions } from "@better-auth/core";
 import type {
 	AdapterFactoryCustomizeAdapterCreator,
 	AdapterFactoryOptions,
+	CleanedWhereExpr,
 	DBAdapter,
 	DBAdapterDebugLogOption,
 	Where,
@@ -29,6 +30,7 @@ import {
 	lt,
 	lte,
 	ne,
+	not,
 	notInArray,
 	or,
 	sql,
@@ -41,6 +43,7 @@ import {
 } from "../join-relation-key";
 import {
 	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
 	insensitiveInArray,
 	insensitiveNe,
@@ -50,19 +53,6 @@ import { findDrizzleSchemaProblems } from "../schema-check";
 
 export interface DB {
 	[key: string]: any;
-}
-
-function escapeLikePattern(
-	value: string | number | boolean | string[] | number[] | Date | null,
-): string {
-	if (value == null) return "";
-	// Escape the backslash first so the `\` added for `%` and `_` is not
-	// re-escaped, and a literal backslash in the input stays literal under the
-	// `ESCAPE '\'` clause.
-	return String(value)
-		.replace(/\\/g, "\\\\")
-		.replace(/%/g, "\\%")
-		.replace(/_/g, "\\_");
 }
 
 function readDriverRowCount(result: unknown): unknown {
@@ -555,6 +545,82 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				return combined ? [combined] : [];
 			}
 
+			function convertWhereExpr(
+				expr: CleanedWhereExpr,
+				model: string,
+				modelKey: string,
+				aliasedTable?: Record<string, unknown>,
+			): SQL<unknown> {
+				if ("kind" in expr) {
+					if (expr.kind === "AND") {
+						return and(
+							...expr.conditions.map((condition) =>
+								convertWhereExpr(condition, model, modelKey, aliasedTable),
+							),
+						)!;
+					}
+					if (expr.kind === "OR") {
+						return or(
+							...expr.conditions.map((condition) =>
+								convertWhereExpr(condition, model, modelKey, aliasedTable),
+							),
+						)!;
+					}
+					return not(
+						convertWhereExpr(expr.condition, model, modelKey, aliasedTable),
+					);
+				}
+				if (aliasedTable) {
+					const field = getFieldName({
+						model: modelKey,
+						field: expr.field,
+					});
+					if (!aliasedTable[field]) {
+						throw new BetterAuthError(
+							`The field "${expr.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
+						);
+					}
+					return applyWhereOperator(
+						aliasedTable[field],
+						expr,
+						expr.field,
+						config.provider,
+					);
+				}
+				const { column } = resolveColumn(model, modelKey, expr);
+				return applyWhereOperator(column, expr, expr.field, config.provider);
+			}
+
+			function toSqlWhere(
+				where: Where[] | undefined,
+				whereExpr: CleanedWhereExpr | undefined,
+				model: string,
+				modelKey: string,
+			) {
+				if (whereExpr) {
+					return [convertWhereExpr(whereExpr, model, modelKey)];
+				}
+				if (where) {
+					return convertWhereClause(where, model, modelKey);
+				}
+				return [];
+			}
+
+			function toRelationalWhere(
+				where: Where[] | undefined,
+				whereExpr: CleanedWhereExpr | undefined,
+				model: string,
+				modelKey: string,
+			) {
+				if (whereExpr) {
+					return {
+						RAW: (table: Record<string, unknown>) =>
+							convertWhereExpr(whereExpr, model, modelKey, table),
+					};
+				}
+				return convertNewWhereClause(where ?? [], model, modelKey);
+			}
+
 			function convertNewWhereClause(
 				where: Where[],
 				model: string,
@@ -732,9 +798,16 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					);
 					return returned;
 				},
-				async findOne({ model, modelKey = model, where, select, join }) {
+				async findOne({
+					model,
+					modelKey = model,
+					where,
+					whereExpr,
+					select,
+					join,
+				}) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey);
+					const clause = toSqlWhere(where, whereExpr, model, modelKey);
 
 					if (join) {
 						const queryModel = getQueryModel(model);
@@ -774,9 +847,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 									});
 								}
 							}
-							const clause = convertNewWhereClause(where, model, modelKey);
 							const query = db.query[queryModel].findFirst({
-								where: clause,
+								where: toRelationalWhere(where, whereExpr, model, modelKey),
 								columns:
 									select?.length && select.length > 0
 										? select.reduce(
@@ -828,6 +900,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					model,
 					modelKey = model,
 					where,
+					whereExpr,
 					sortBy,
 					limit,
 					select,
@@ -835,9 +908,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					join,
 				}) {
 					const table = getSchema(model);
-					const clause = where
-						? convertWhereClause(where, model, modelKey)
-						: [];
+					const clause = toSqlWhere(where, whereExpr, model, modelKey);
 					const sortFn = sortBy?.direction === "desc" ? desc : asc;
 
 					if (join) {
@@ -893,8 +964,15 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							const query = db.query[queryModel].findMany({
 								// drizzle-orm 1.0.0-rc.5+ throws on an explicit `undefined`
 								// filter, so leave the key out when there is no `where`.
-								...(where
-									? { where: convertNewWhereClause(where, model, modelKey) }
+								...(where || whereExpr
+									? {
+											where: toRelationalWhere(
+												where,
+												whereExpr,
+												model,
+												modelKey,
+											),
+										}
 									: {}),
 								with: includes,
 								columns:
@@ -963,11 +1041,9 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					const res = await builder.where(...clause);
 					return res;
 				},
-				async count({ model, modelKey = model, where }) {
+				async count({ model, modelKey = model, where, whereExpr }) {
 					const table = getSchema(model);
-					const clause = where
-						? convertWhereClause(where, model, modelKey)
-						: [];
+					const clause = toSqlWhere(where, whereExpr, model, modelKey);
 					const res = await db
 						.select({ count: count() })
 						.from(table)
@@ -1166,6 +1242,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			adapterId: "drizzle",
 			adapterName: "Drizzle Adapter",
 			usePlural: config.usePlural ?? false,
+			supportsCompoundWhere: true,
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "pg" ? true : false,
 			// All providers generate schemas where Drizzle handles JSON serialization:

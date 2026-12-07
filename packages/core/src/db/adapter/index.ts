@@ -99,6 +99,17 @@ export interface DBAdapterFactoryConfig<
 	 */
 	supportsJSON?: boolean | undefined;
 	/**
+	 * If the adapter can evaluate nested `whereExpr` trees on read methods.
+	 *
+	 * Default `false`. First-party adapters set this after their converter
+	 * walks `{ kind: "AND" | "OR" | "NOT" }`. Third-party adapters are not
+	 * required to implement this for SCIM `or` filters; the factory never
+	 * sends `whereExpr` unless this is `true`.
+	 *
+	 * @default false
+	 */
+	supportsCompoundWhere?: boolean | undefined;
+	/**
 	 * If the database doesn't support dates, set this to `false`.
 	 *
 	 * We will handle the translation between using `Date` objects, and saving `string`s to the database.
@@ -329,6 +340,9 @@ export type Where = {
 	value: string | number | boolean | string[] | number[] | Date | null;
 	field: string;
 	/**
+	 * Flat-list bucket flag for `where: Where[]`. This is not grouping.
+	 * Nested boolean groups belong on `whereExpr` (`kind: "AND" | "OR" | "NOT"`).
+	 *
 	 * @default AND
 	 */
 	connector?: ("AND" | "OR") | undefined;
@@ -341,6 +355,46 @@ export type Where = {
 	 */
 	mode?: "sensitive" | "insensitive" | undefined;
 };
+
+/**
+ * A single comparison used as a `whereExpr` leaf.
+ *
+ * Leaves are `field` + `value` (and optional `operator` / `mode`). They must
+ * not include `kind`, `conditions`, `condition`, or `connector`.
+ */
+export type WherePredicate = Omit<Where, "connector">;
+
+/**
+ * Grouped boolean tree for read methods (`findOne`, `findMany`, `count`).
+ *
+ * Dash may send this later. `Where.connector` is only the flat-list bucket
+ * flag and is not grouping. Discriminate groups with `kind`; do not put a
+ * tree in `where: Where[]`.
+ *
+ * `NOT` uses the same null matching as `ne` on that adapter. SQL `NOT`
+ * (`field = x`) and `field <> x` both drop NULL; Mongo and the memory
+ * adapter include missing or null values.
+ */
+export type WhereExpr =
+	| WherePredicate
+	| { kind: "AND"; conditions: WhereExpr[] }
+	| { kind: "OR"; conditions: WhereExpr[] }
+	| { kind: "NOT"; condition: WhereExpr };
+
+/**
+ * `where` remains the flat AND/OR list. `whereExpr` is a nested boolean tree.
+ * Pass one or the other, never both. `findMany` and `count` use this.
+ */
+export type AdapterListReadWhere =
+	| { where?: Where[] | undefined; whereExpr?: never }
+	| { where?: never; whereExpr: WhereExpr };
+
+/**
+ * `findOne` still requires a selector: `where` or `whereExpr`.
+ */
+export type AdapterFindOneWhere =
+	| { where: Where[]; whereExpr?: never }
+	| { where?: never; whereExpr: WhereExpr };
 
 /**
  * JoinOption configuration for relational queries.
@@ -413,30 +467,33 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 		 */
 		forceAllowId?: boolean | undefined;
 	}) => Promise<R>;
-	findOne: <T>(data: {
-		model: string;
-		where: Where[];
-		select?: string[] | undefined;
-		join?: JoinOption | undefined;
-	}) => Promise<T | null>;
-	findMany: <T>(data: {
-		model: string;
-		where?: Where[] | undefined;
-		limit?: number | undefined;
-		select?: string[] | undefined;
-		sortBy?:
-			| {
-					field: string;
-					direction: "asc" | "desc";
-			  }
-			| undefined;
-		offset?: number | undefined;
-		join?: JoinOption | undefined;
-	}) => Promise<T[]>;
-	count: (data: {
-		model: string;
-		where?: Where[] | undefined;
-	}) => Promise<number>;
+	findOne: <T>(
+		data: {
+			model: string;
+			select?: string[] | undefined;
+			join?: JoinOption | undefined;
+		} & AdapterFindOneWhere,
+	) => Promise<T | null>;
+	findMany: <T>(
+		data: {
+			model: string;
+			limit?: number | undefined;
+			select?: string[] | undefined;
+			sortBy?:
+				| {
+						field: string;
+						direction: "asc" | "desc";
+				  }
+				| undefined;
+			offset?: number | undefined;
+			join?: JoinOption | undefined;
+		} & AdapterListReadWhere,
+	) => Promise<T[]>;
+	count: (
+		data: {
+			model: string;
+		} & AdapterListReadWhere,
+	) => Promise<number>;
 	/**
 	 * Update a single row matching the where clause.
 	 *
@@ -534,6 +591,14 @@ export type DBAdapter<Options extends BetterAuthOptions = BetterAuthOptions> = {
 
 export type CleanedWhere = Required<Where>;
 
+export type CleanedWherePredicate = Omit<CleanedWhere, "connector">;
+
+export type CleanedWhereExpr =
+	| CleanedWherePredicate
+	| { kind: "AND"; conditions: CleanedWhereExpr[] }
+	| { kind: "OR"; conditions: CleanedWhereExpr[] }
+	| { kind: "NOT"; condition: CleanedWhereExpr };
+
 export type ModelTarget = {
 	/**
 	 * The physical model or table name used by the database adapter.
@@ -569,16 +634,19 @@ export interface CustomAdapter {
 	findOne: <T>({
 		model,
 		where,
+		whereExpr,
 		select,
 		join,
 	}: ModelTarget & {
-		where: CleanedWhere[];
+		where?: CleanedWhere[] | undefined;
+		whereExpr?: CleanedWhereExpr | undefined;
 		select?: string[] | undefined;
 		join?: JoinConfig | undefined;
 	}) => Promise<T | null>;
 	findMany: <T>({
 		model,
 		where,
+		whereExpr,
 		limit,
 		select,
 		sortBy,
@@ -586,6 +654,7 @@ export interface CustomAdapter {
 		join,
 	}: ModelTarget & {
 		where?: CleanedWhere[] | undefined;
+		whereExpr?: CleanedWhereExpr | undefined;
 		limit: number;
 		select?: string[] | undefined;
 		sortBy?: { field: string; direction: "asc" | "desc" } | undefined;
@@ -639,8 +708,10 @@ export interface CustomAdapter {
 	count: ({
 		model,
 		where,
+		whereExpr,
 	}: ModelTarget & {
 		where?: CleanedWhere[] | undefined;
+		whereExpr?: CleanedWhereExpr | undefined;
 	}) => Promise<number>;
 	createSchema?:
 		| ((props: {
@@ -669,3 +740,4 @@ export interface DBAdapterInstance<
 export * from "./factory";
 export * from "./types";
 export * from "./utils";
+export * from "./where-expr";

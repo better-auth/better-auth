@@ -60,6 +60,7 @@ All you need to do is provide the database logic, and the `createAdapterFactory`
           usePlural: config.usePlural ?? false, // Whether the table names in the schema are plural.
           debugLogs: config.debugLogs ?? false, // Whether to enable debug logs.
           supportsJSON: false, // Whether the database supports JSON. (Default: false)
+          supportsCompoundWhere: false, // Whether reads can evaluate nested whereExpr trees. (Default: false)
           supportsDates: true, // Whether the database supports dates. (Default: true)
           supportsBooleans: true, // Whether the database supports booleans. (Default: true)
           supportsNumericIds: true, // Whether the database supports auto-incrementing numeric IDs. (Default: true)
@@ -125,7 +126,7 @@ Before we get into the adapter function, let's go over the parameters that are a
 * `getFieldAttributes`: Function to get field attributes for a specific model and field.
 * `transformInput`: Function to transform input data before saving to the database.
 * `transformOutput`: Function to transform output data after retrieving from the database.
-* `transformWhereClause`: Function to transform where clauses for database queries.
+* `transformWhereClause`: Function to transform flat `where` lists. It does not walk `whereExpr`; the factory already cleans trees before your read methods run.
 
 ```ts title="Example"
 adapter: ({
@@ -153,6 +154,7 @@ adapter: ({
 * `modelKey` is the model's key in the Better Auth schema.
 * We will automatically fill in any missing fields you return based on the user's `schema` configuration.
 * Any method that includes a `select` parameter, is only for the purpose of getting data from your database more efficiently. You do not need to worry about only returning what the `select` parameter states, as we will handle that for you.
+* Write methods (`update`, `updateMany`, `delete`, `deleteMany`, `consumeOne`, `incrementOne`) receive only a flat `where` list. Nested `whereExpr` trees are limited to `findOne`, `findMany`, and `count`.
 
 When an adapter needs schema metadata, resolve the key once and use it with helpers such as `getFieldName`:
 
@@ -324,16 +326,21 @@ The `findOne` method is used to find a single record in the database.
 parameters:
 
 * `model`: The model/table name that the record will be found in.
-* `where`: The `where` clause to find the record by.
+* `where`: Flat predicate list. `findOne` requires `where` or `whereExpr`. Pass one, never both.
+* `whereExpr`: Nested boolean tree. Only passed when [`supportsCompoundWhere`](#supportscompoundwhere) is `true`.
 * `select`: The `select` clause to return.
-* `join`: Optional join configuration to fetch related records in a single query.
+* `join`: Optional join configuration to fetch related records in a single query. `where` and `whereExpr` filter the primary model only.
 
 **Returns** `Promise<T | null>`: the matching record, or `null` if none was found.
 
 ```ts title="Example"
-findOne: async ({ model, where, select, join }) => {
-  // Example of finding a single record in the database.
-  return await db.select().from(model).where(where).limit(1);
+findOne: async ({ model, where, whereExpr, select, join }) => {
+  const query = db.select().from(model);
+  if (whereExpr) {
+    // convertWhereExpr is shown under supportsCompoundWhere.
+    return await query.where(convertWhereExpr(whereExpr)).limit(1);
+  }
+  return await query.where(where).limit(1);
 };
 ```
 
@@ -344,25 +351,25 @@ The `findMany` method is used to find multiple records in the database.
 parameters:
 
 * `model`: The model/table name that the records will be found in.
-* `where`: The `where` clause to find the records by.
+* `where`: Optional flat predicate list. Omit both `where` and `whereExpr` to return every row up to `limit`. Pass one, never both.
+* `whereExpr`: Nested boolean tree. Only passed when [`supportsCompoundWhere`](#supportscompoundwhere) is `true`.
 * `limit`: The limit of records to return.
 * `select`: The `select` clause to return.
 * `sortBy`: The `sortBy` clause to sort the records by.
 * `offset`: The offset of records to return.
-* `join`: Optional join configuration to fetch related records in a single query.
+* `join`: Optional join configuration to fetch related records in a single query. `where` and `whereExpr` filter the primary model only.
 
 **Returns** `Promise<T[]>`: an array of the matching records.
 
 ```ts title="Example"
-findMany: async ({ model, where, limit, select, sortBy, offset, join }) => {
-  // Example of finding multiple records in the database.
-  return await db
-    .select()
-    .from(model)
-    .where(where)
-    .limit(limit)
-    .offset(offset)
-    .orderBy(sortBy);
+findMany: async ({ model, where, whereExpr, limit, select, sortBy, offset, join }) => {
+  let query = db.select().from(model);
+  if (whereExpr) {
+    query = query.where(convertWhereExpr(whereExpr));
+  } else if (where) {
+    query = query.where(where);
+  }
+  return await query.limit(limit).offset(offset).orderBy(sortBy);
 };
 ```
 
@@ -373,14 +380,20 @@ The `count` method is used to count the number of records in the database.
 parameters:
 
 * `model`: The model/table name that the records will be counted in.
-* `where`: The `where` clause to count the records by.
+* `where`: Optional flat predicate list. Omit both `where` and `whereExpr` to count every row. Pass one, never both.
+* `whereExpr`: Nested boolean tree. Only passed when [`supportsCompoundWhere`](#supportscompoundwhere) is `true`.
 
 **Returns** `Promise<number>`: the number of records that were counted.
 
 ```ts title="Example"
-count: async ({ model, where }) => {
-  // Example of counting the number of records in the database.
-  return await db.select().from(model).where(where).count();
+count: async ({ model, where, whereExpr }) => {
+  let query = db.select().from(model);
+  if (whereExpr) {
+    query = query.where(convertWhereExpr(whereExpr));
+  } else if (where) {
+    query = query.where(where);
+  }
+  return await query.count();
 };
 ```
 
@@ -430,7 +443,11 @@ npm install -D @better-auth/test-utils
 Then create a test file using `testAdapter` and `createTestSuite`:
 
 ```ts title="my-adapter.test.ts"
-import { testAdapter, createTestSuite } from "@better-auth/test-utils/adapter";
+import {
+  testAdapter,
+  createTestSuite,
+  compoundWhereTestSuite,
+} from "@better-auth/test-utils/adapter";
 import { myAdapter } from "./my-adapter";
 
 const normalTestSuite = createTestSuite("Normal", ({ test, adapter }) => [
@@ -448,6 +465,7 @@ const { execute } = await testAdapter({
   },
   tests: [
     normalTestSuite(),
+    compoundWhereTestSuite(),
   ],
   async onFinish() {
     // Optional: cleanup after all tests (e.g., delete a DB file)
@@ -458,6 +476,8 @@ execute();
 ```
 
 The `testAdapter` function handles the test lifecycle for you, including running migrations before tests and cleaning up all tables after tests complete.
+
+If you set `supportsCompoundWhere: true`, include `compoundWhereTestSuite()`. It skips unless that flag is `true`. The suite checks nested `AND` / `OR` isolation, `NOT` against `ne` on nullable fields, `contains` escaping, joins on the primary model, and that passing both `where` and `whereExpr` throws.
 
 <Callout type="info">
   In v1.4, adapter tests used `runAdapterTest` and `runNumberIdAdapterTest` from `better-auth/adapters/test`. That export has been removed in v1.5. Use `@better-auth/test-utils/adapter` instead.
@@ -492,6 +512,61 @@ Whether the database can natively generate UUIDs. Defaults to `false`. Set this 
 ### `supportsJSON`
 
 Whether the database supports JSON. If the database doesn't support JSON, we will use a `string` to save the JSON data.And when we retrieve the data, we will safely parse the `string` back into a JSON object.
+
+### `supportsCompoundWhere`
+
+Whether `findOne`, `findMany`, and `count` can evaluate a nested `whereExpr` tree. Defaults to `false`. Set this to `true` only after your adapter compiles the tree as one predicate. If the flag is on and your methods ignore `whereExpr`, compound reads return the wrong rows.
+
+The factory never sends `whereExpr` unless this flag is `true`, so adapters that leave it unset keep receiving only flat `where` lists.
+
+`where: Where[]` stays a flat list. `Where.connector` is only that list's bucket flag; it is not grouping. Do not nest objects in `where`. Pass `where` or `whereExpr`, never both. The factory omits the unused key. Write methods never receive `whereExpr`.
+
+Your methods receive a cleaned tree: field names are already mapped, values are already transformed, and missing `operator` / `mode` default to `"eq"` / `"sensitive"`. Do not run `transformWhereClause` on the tree, and do not map leaf field names again.
+
+The tree is a leaf or a group:
+
+* Leaf: `{ field, value, operator?, mode? }`. Same operators as a flat `Where` predicate (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `not_in`, `contains`, `starts_with`, `ends_with`). No `kind`, `connector`, `condition`, or `conditions`. Escape `contains` / `starts_with` / `ends_with` the same way you do for flat `where`.
+* `AND` / `OR`: `{ kind: "AND" | "OR", conditions: WhereExpr[] }`. Non-empty `conditions`. The factory flattens a one-child group to that child, so a `whereExpr` argument may be a leaf.
+* `NOT`: `{ kind: "NOT", condition: WhereExpr }` (`condition`, not `conditions`). `NOT` uses the same null matching as `ne` on that adapter: SQL drops NULL, while Mongo and the memory adapter include missing or null values.
+
+`join` is unchanged. Apply the tree to the primary model, then join related rows.
+
+When you opt in, walk groups and leaves:
+
+```ts
+const whereExpr = {
+  kind: "AND",
+  conditions: [
+    { field: "status", value: "active" },
+    {
+      kind: "OR",
+      conditions: [
+        { field: "role", value: "admin" },
+        { field: "role", value: "editor" },
+      ],
+    },
+  ],
+};
+```
+
+```ts
+function convertWhereExpr(expr) {
+  if ("kind" in expr) {
+    if (expr.kind === "AND") {
+      return and(expr.conditions.map(convertWhereExpr));
+    }
+    if (expr.kind === "OR") {
+      return or(expr.conditions.map(convertWhereExpr));
+    }
+    return not(convertWhereExpr(expr.condition));
+  }
+  return toPredicate(expr);
+}
+```
+
+`and`, `or`, `not`, and `toPredicate` are your database's equivalents. `toPredicate` must handle every leaf operator, including LIKE or regex escaping.
+
+After you opt in, include `compoundWhereTestSuite` from `@better-auth/test-utils/adapter` in your adapter tests.
 
 ### `supportsDates`
 

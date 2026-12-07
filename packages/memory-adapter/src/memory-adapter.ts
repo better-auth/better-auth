@@ -1,19 +1,15 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import type {
 	CleanedWhere,
+	CleanedWhereExpr,
 	DBAdapterDebugLogOption,
 	JoinConfig,
 } from "@better-auth/core/db/adapter";
-import { createAdapterFactory } from "@better-auth/core/db/adapter";
-import { logger } from "@better-auth/core/env";
 import {
-	insensitiveCompare,
-	insensitiveContains,
-	insensitiveEndsWith,
-	insensitiveIn,
-	insensitiveNotIn,
-	insensitiveStartsWith,
-} from "./query-builders";
+	createAdapterFactory,
+	matchWhereExpr,
+} from "@better-auth/core/db/adapter";
+import { logger } from "@better-auth/core/env";
 
 export interface MemoryDB {
 	[key: string]: any[];
@@ -167,6 +163,7 @@ export const memoryAdapter = (
 				adapterId: "memory",
 				adapterName: "Memory Adapter",
 				usePlural: false,
+				supportsCompoundWhere: true,
 				debugLogs: config?.debugLogs || false,
 				supportsArrays: true,
 				transaction: async (cb) => {
@@ -243,6 +240,7 @@ export const memoryAdapter = (
 					modelKey: string,
 					join?: JoinConfig,
 					select?: string[],
+					whereExpr?: CleanedWhereExpr,
 				): any[] {
 					const baseRecords = (() => {
 						const table = activeDb[model];
@@ -254,84 +252,22 @@ export const memoryAdapter = (
 							throw new Error(`Model ${model} not found`);
 						}
 
-						const evalClause = (record: any, clause: CleanedWhere): boolean => {
-							const { field, value, operator, mode = "sensitive" } = clause;
-							const isInsensitive =
-								mode === "insensitive" &&
-								(typeof value === "string" ||
-									(Array.isArray(value) &&
-										value.every((v) => typeof v === "string")));
-
-							switch (operator) {
-								case "in":
-									if (!Array.isArray(value)) {
-										throw new Error("Value must be an array");
-									}
-									if (isInsensitive) {
-										return insensitiveIn(record[field], value);
-									}
-									// @ts-expect-error
-									return value.includes(record[field]);
-								case "not_in":
-									if (!Array.isArray(value)) {
-										throw new Error("Value must be an array");
-									}
-									if (isInsensitive) {
-										return insensitiveNotIn(record[field], value);
-									}
-									// @ts-expect-error
-									return !value.includes(record[field]);
-								case "contains":
-									if (isInsensitive) {
-										return insensitiveContains(record[field], value);
-									}
-									return record[field]?.includes(value);
-								case "starts_with":
-									if (isInsensitive) {
-										return insensitiveStartsWith(record[field], value);
-									}
-									return record[field].startsWith(value);
-								case "ends_with":
-									if (isInsensitive) {
-										return insensitiveEndsWith(record[field], value);
-									}
-									return record[field].endsWith(value);
-								case "ne":
-									if (isInsensitive) {
-										return !insensitiveCompare(record[field], value);
-									}
-									// Mirror `eq null`: an unset field is null.
-									if (value === null) {
-										return record[field] != null;
-									}
-									return record[field] !== value;
-								case "gt":
-									return value != null && Boolean(record[field] > value);
-								case "gte":
-									return value != null && Boolean(record[field] >= value);
-								case "lt":
-									return value != null && Boolean(record[field] < value);
-								case "lte":
-									return value != null && Boolean(record[field] <= value);
-								default:
-									if (isInsensitive) {
-										return insensitiveCompare(record[field], value);
-									}
-									// Treat undefined and null as equivalent for `eq null`
-									// predicates. Rows created without a nullable field
-									// (the adapter factory's `transformInput` skips
-									// `undefined`) store the field as `undefined`; a
-									// CAS-style `WHERE field IS NULL` predicate from
-									// caller code must match those rows, mirroring SQL
-									// `IS NULL` and Mongo's missing-or-null semantics.
-									if (value === null) {
-										return record[field] == null;
-									}
-									return record[field] === value;
-							}
+						const evalClause = (
+							record: Record<string, unknown>,
+							clause: CleanedWhere,
+						): boolean => {
+							return matchWhereExpr(record, {
+								field: clause.field,
+								value: clause.value,
+								operator: clause.operator,
+								mode: clause.mode,
+							});
 						};
 
 						let records = table.filter((record: any) => {
+							if (whereExpr) {
+								return matchWhereExpr(record, whereExpr);
+							}
 							if (!where.length || where.length === 0) {
 								return true;
 							}
@@ -449,13 +385,21 @@ export const memoryAdapter = (
 						activeDb[model].push(data);
 						return data;
 					},
-					findOne: async ({ model, modelKey = model, where, select, join }) => {
+					findOne: async ({
+						model,
+						modelKey = model,
+						where,
+						whereExpr,
+						select,
+						join,
+					}) => {
 						const res = convertWhereClause(
-							where,
+							where ?? [],
 							model,
 							modelKey,
 							join,
 							select,
+							whereExpr,
 						);
 						if (join) {
 							// When join is present, res is an array of nested objects
@@ -475,6 +419,7 @@ export const memoryAdapter = (
 						model,
 						modelKey = model,
 						where,
+						whereExpr,
 						sortBy,
 						limit,
 						select,
@@ -487,6 +432,7 @@ export const memoryAdapter = (
 							modelKey,
 							join,
 							select,
+							whereExpr,
 						);
 
 						if (join) {
@@ -522,12 +468,15 @@ export const memoryAdapter = (
 						}
 						return table || [];
 					},
-					count: async ({ model, modelKey = model, where }) => {
-						if (where) {
+					count: async ({ model, modelKey = model, where, whereExpr }) => {
+						if (whereExpr || where) {
 							const filteredRecords = convertWhereClause(
-								where,
+								where ?? [],
 								model,
 								modelKey,
+								undefined,
+								undefined,
+								whereExpr,
 							);
 							return filteredRecords.length;
 						}

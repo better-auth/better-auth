@@ -2,6 +2,7 @@ import type { BetterAuthOptions } from "@better-auth/core";
 import type {
 	AdapterFactoryCustomizeAdapterCreator,
 	AdapterFactoryOptions,
+	CleanedWhereExpr,
 	DBAdapter,
 	DBAdapterDebugLogOption,
 	Where,
@@ -28,10 +29,10 @@ import {
 	is,
 	isNotNull,
 	isNull,
-	like,
 	lt,
 	lte,
 	ne,
+	not,
 	notInArray,
 	or,
 	sql,
@@ -43,8 +44,9 @@ import {
 	getOneToOneRelationKey,
 } from "./join-relation-key";
 import {
+	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
-	insensitiveIlike,
 	insensitiveInArray,
 	insensitiveNe,
 	insensitiveNotInArray,
@@ -415,38 +417,59 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					if (w.operator === "contains") {
 						if (isInsensitive && typeof w.value === "string") {
 							return [
-								insensitiveIlike(
+								escapedLike(
 									schemaModel[field],
-									`%${w.value}%`,
+									`%${escapeLikePattern(w.value)}%`,
 									config.provider,
+									"insensitive",
 								),
 							];
 						}
-						return [like(schemaModel[field], `%${w.value}%`)];
+						return [
+							escapedLike(
+								schemaModel[field],
+								`%${escapeLikePattern(w.value)}%`,
+								config.provider,
+							),
+						];
 					}
 					if (w.operator === "starts_with") {
 						if (isInsensitive && typeof w.value === "string") {
 							return [
-								insensitiveIlike(
+								escapedLike(
 									schemaModel[field],
-									`${w.value}%`,
+									`${escapeLikePattern(w.value)}%`,
 									config.provider,
+									"insensitive",
 								),
 							];
 						}
-						return [like(schemaModel[field], `${w.value}%`)];
+						return [
+							escapedLike(
+								schemaModel[field],
+								`${escapeLikePattern(w.value)}%`,
+								config.provider,
+							),
+						];
 					}
 					if (w.operator === "ends_with") {
 						if (isInsensitive && typeof w.value === "string") {
 							return [
-								insensitiveIlike(
+								escapedLike(
 									schemaModel[field],
-									`%${w.value}`,
+									`%${escapeLikePattern(w.value)}`,
 									config.provider,
+									"insensitive",
 								),
 							];
 						}
-						return [like(schemaModel[field], `%${w.value}`)];
+						return [
+							escapedLike(
+								schemaModel[field],
+								`%${escapeLikePattern(w.value)}`,
+								config.provider,
+							),
+						];
 					}
 
 					if (w.operator === "lt") {
@@ -530,33 +553,48 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						}
 						if (w.operator === "contains") {
 							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
+								return escapedLike(
 									schemaModel[field],
-									`%${w.value}%`,
+									`%${escapeLikePattern(w.value)}%`,
 									config.provider,
+									"insensitive",
 								);
 							}
-							return like(schemaModel[field], `%${w.value}%`);
+							return escapedLike(
+								schemaModel[field],
+								`%${escapeLikePattern(w.value)}%`,
+								config.provider,
+							);
 						}
 						if (w.operator === "starts_with") {
 							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
+								return escapedLike(
 									schemaModel[field],
-									`${w.value}%`,
+									`${escapeLikePattern(w.value)}%`,
 									config.provider,
+									"insensitive",
 								);
 							}
-							return like(schemaModel[field], `${w.value}%`);
+							return escapedLike(
+								schemaModel[field],
+								`${escapeLikePattern(w.value)}%`,
+								config.provider,
+							);
 						}
 						if (w.operator === "ends_with") {
 							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
+								return escapedLike(
 									schemaModel[field],
-									`%${w.value}`,
+									`%${escapeLikePattern(w.value)}`,
 									config.provider,
+									"insensitive",
 								);
 							}
-							return like(schemaModel[field], `%${w.value}`);
+							return escapedLike(
+								schemaModel[field],
+								`%${escapeLikePattern(w.value)}`,
+								config.provider,
+							);
 						}
 						if (w.operator === "lt") {
 							return lt(schemaModel[field], w.value);
@@ -633,33 +671,48 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						}
 						if (w.operator === "contains") {
 							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
+								return escapedLike(
 									schemaModel[field],
-									`%${w.value}%`,
+									`%${escapeLikePattern(w.value)}%`,
 									config.provider,
+									"insensitive",
 								);
 							}
-							return like(schemaModel[field], `%${w.value}%`);
+							return escapedLike(
+								schemaModel[field],
+								`%${escapeLikePattern(w.value)}%`,
+								config.provider,
+							);
 						}
 						if (w.operator === "starts_with") {
 							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
+								return escapedLike(
 									schemaModel[field],
-									`${w.value}%`,
+									`${escapeLikePattern(w.value)}%`,
 									config.provider,
+									"insensitive",
 								);
 							}
-							return like(schemaModel[field], `${w.value}%`);
+							return escapedLike(
+								schemaModel[field],
+								`${escapeLikePattern(w.value)}%`,
+								config.provider,
+							);
 						}
 						if (w.operator === "ends_with") {
 							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
+								return escapedLike(
 									schemaModel[field],
-									`%${w.value}`,
+									`%${escapeLikePattern(w.value)}`,
 									config.provider,
+									"insensitive",
 								);
 							}
-							return like(schemaModel[field], `%${w.value}`);
+							return escapedLike(
+								schemaModel[field],
+								`%${escapeLikePattern(w.value)}`,
+								config.provider,
+							);
 						}
 						if (w.operator === "lt") {
 							return lt(schemaModel[field], w.value);
@@ -701,6 +754,44 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				}
 				if (andGroup.length) return [andClause!];
 				if (orGroup.length) return [orClause!];
+				return [];
+			}
+			function convertWhereExpr(
+				expr: CleanedWhereExpr,
+				model: string,
+				modelKey: string,
+			): SQL<unknown> {
+				if ("kind" in expr) {
+					if (expr.kind === "AND") {
+						return and(
+							...expr.conditions.map((condition) =>
+								convertWhereExpr(condition, model, modelKey),
+							),
+						)!;
+					}
+					if (expr.kind === "OR") {
+						return or(
+							...expr.conditions.map((condition) =>
+								convertWhereExpr(condition, model, modelKey),
+							),
+						)!;
+					}
+					return not(convertWhereExpr(expr.condition, model, modelKey));
+				}
+				return convertWhereClause([expr], model, modelKey)[0]!;
+			}
+			function toSqlWhere(
+				where: Where[] | undefined,
+				whereExpr: CleanedWhereExpr | undefined,
+				model: string,
+				modelKey: string,
+			) {
+				if (whereExpr) {
+					return [convertWhereExpr(whereExpr, model, modelKey)];
+				}
+				if (where) {
+					return convertWhereClause(where, model, modelKey);
+				}
 				return [];
 			}
 			function checkMissingFields(
@@ -802,9 +893,16 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					);
 					return returned;
 				},
-				async findOne({ model, modelKey = model, where, select, join }) {
+				async findOne({
+					model,
+					modelKey = model,
+					where,
+					whereExpr,
+					select,
+					join,
+				}) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey);
+					const clause = toSqlWhere(where, whereExpr, model, modelKey);
 
 					if (join) {
 						const queryModel = getQueryModel(model);
@@ -897,6 +995,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					model,
 					modelKey = model,
 					where,
+					whereExpr,
 					sortBy,
 					limit,
 					select,
@@ -904,9 +1003,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					join,
 				}) {
 					const table = getSchema(model);
-					const clause = where
-						? convertWhereClause(where, model, modelKey)
-						: [];
+					const clause = toSqlWhere(where, whereExpr, model, modelKey);
 					const sortFn = sortBy?.direction === "desc" ? desc : asc;
 
 					if (join) {
@@ -1026,11 +1123,9 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					const res = await builder.where(...clause);
 					return res;
 				},
-				async count({ model, modelKey = model, where }) {
+				async count({ model, modelKey = model, where, whereExpr }) {
 					const table = getSchema(model);
-					const clause = where
-						? convertWhereClause(where, model, modelKey)
-						: [];
+					const clause = toSqlWhere(where, whereExpr, model, modelKey);
 					const res = await db
 						.select({ count: count() })
 						.from(table)
@@ -1230,6 +1325,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			adapterId: "drizzle",
 			adapterName: "Drizzle Adapter",
 			usePlural: config.usePlural ?? false,
+			supportsCompoundWhere: true,
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "pg" ? true : false,
 			supportsJSON:

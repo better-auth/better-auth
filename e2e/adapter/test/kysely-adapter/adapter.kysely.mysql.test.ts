@@ -8,6 +8,7 @@ import { assert, expect } from "vitest";
 import {
 	authFlowTestSuite,
 	caseInsensitiveTestSuite,
+	compoundWhereTestSuite,
 	joinsTestSuite,
 	normalTestSuite,
 	numberIdTestSuite,
@@ -142,6 +143,7 @@ const { execute } = await testAdapter({
 	tests: [
 		normalTestSuite(),
 		transactionsTestSuite({ disableTests: { ALL: true } }),
+		compoundWhereTestSuite(),
 		authFlowTestSuite(),
 		emailLookupTestSuite(),
 		numberIdTestSuite(),

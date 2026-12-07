@@ -7,6 +7,7 @@ import * as Tarn from "tarn";
 import * as Tedious from "tedious";
 import {
 	authFlowTestSuite,
+	compoundWhereTestSuite,
 	joinsTestSuite,
 	normalTestSuite,
 	numberIdTestSuite,
@@ -343,6 +344,7 @@ const { execute } = await testAdapter({
 			},
 		}),
 		transactionsTestSuite({ disableTests: { ALL: true } }),
+		compoundWhereTestSuite(),
 		authFlowTestSuite({ showDB }),
 		emailLookupTestSuite(),
 		numberIdTestSuite(),

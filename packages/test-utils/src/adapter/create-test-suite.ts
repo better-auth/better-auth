@@ -314,12 +314,20 @@ export const createTestSuite = <
 								},
 								findOne: async (args) => {
 									adapter = await helpers.adapter();
-									const res = await adapter.findOne(args);
+									const res = await adapter.findOne(
+										args as Parameters<
+											DBAdapter<BetterAuthOptions>["findOne"]
+										>[0],
+									);
 									return res as any;
 								},
 								findMany: async (args) => {
 									adapter = await helpers.adapter();
-									const res = await adapter.findMany(args);
+									const res = await adapter.findMany(
+										args as Parameters<
+											DBAdapter<BetterAuthOptions>["findMany"]
+										>[0],
+									);
 									return res as any;
 								},
 								update: async (args: any) => {
