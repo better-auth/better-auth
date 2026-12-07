@@ -4419,22 +4419,20 @@ const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
 describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
-	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
-		baseURL: authServerBaseUrl,
-		plugins: [
-			jwt({
-				jwks: { keyPairConfig: { alg: "ML-DSA-65" } },
-				jwt: { issuer: authServerBaseUrl },
-			}),
-			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
-		],
-	});
+	const { auth, client, signInWithTestUser } = await getTestInstance(
+		{
+			baseURL: authServerBaseUrl,
+			plugins: [
+				jwt({
+					jwks: { keyPairConfig: { alg: "ML-DSA-65" } },
+					jwt: { issuer: authServerBaseUrl },
+				}),
+				oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+			],
+		},
+		{ clientOptions: { plugins: [oauthProviderClient()] } },
+	);
 	const { headers } = await signInWithTestUser();
-	const client = createAuthClient({
-		plugins: [oauthProviderClient()],
-		baseURL: authServerBaseUrl,
-		fetchOptions: { customFetchImpl, headers },
-	});
 
 	it("hashes the access token with SHAKE256", async () => {
 		const oauthClient = await auth.api.adminCreateOAuthClient({
@@ -4461,6 +4459,7 @@ describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
 		});
 		let location = "";
 		await client.$fetch(url.toString(), {
+			headers,
 			onError(context) {
 				location = context.response.headers.get("Location") || "";
 			},
@@ -4480,6 +4479,7 @@ describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
 			access_token: string;
 			id_token: string;
 		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+		expect(tokens.error).toBeNull();
 
 		const idToken = tokens.data!.id_token;
 		expect(decodeProtectedHeader(idToken).alg).toBe("ML-DSA-65");
