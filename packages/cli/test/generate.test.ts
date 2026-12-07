@@ -2432,17 +2432,31 @@ datasource primary {
 
 			const database = prismaAdapter({}, { provider: "postgresql" });
 			const options = { database };
-			const schema = await generatePrismaSchema({
-				file,
-				adapter: database(options),
-				options,
-			});
+			const generate = () =>
+				generatePrismaSchema({ file, adapter: database(options), options });
+			const schema = await generate();
+			if (!schema.code) throw new Error("Expected generated Prisma schema");
 
 			expect(schema.code).toContain("datasource primary");
 			expect(schema.code).toMatch(/output\s*=\s*"\.\.\/generated\/custom"/);
 			expect(schema.code).not.toMatch(
 				/(?:url|directUrl|shadowDatabaseUrl)\s*=/,
 			);
+
+			fs.writeFileSync(file, schema.code);
+			expect(await generate()).toMatchObject({ code: "", overwrite: false });
+
+			fs.writeFileSync(
+				file,
+				schema.code.replace(
+					"datasource primary {",
+					'datasource primary {\n  url = env("DATABASE_URL")',
+				),
+			);
+			expect(await generate()).toMatchObject({
+				code: schema.code,
+				overwrite: true,
+			});
 		} finally {
 			process.chdir(originalCwd);
 			fs.rmSync(tmpDir, { recursive: true });
