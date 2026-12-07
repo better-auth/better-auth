@@ -56,7 +56,7 @@ export function scopeMarkdownLinks(
 		const rawNode = content.slice(start, end);
 		const destinationStart =
 			node.type === "link"
-				? rawNode.lastIndexOf("](") + 2
+				? (node.children.at(-1)?.position?.end.offset ?? start) - start
 				: rawNode.indexOf(":") + 1;
 		addReplacement(
 			replacements,
