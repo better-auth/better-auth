@@ -1,5 +1,5 @@
-import type { GenericEndpointContext } from "@better-auth/core";
 import { createHash } from "node:crypto";
+import type { GenericEndpointContext } from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { clientCredentialsTokenRequest } from "@better-auth/core/oauth2";
