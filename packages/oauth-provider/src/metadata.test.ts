@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { BetterAuthOptions } from "@better-auth/core";
+import type {
+	BetterAuthOptions,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { createAuthClient } from "better-auth/client";
 import { DPOP_SIGNING_ALGORITHMS } from "better-auth/oauth2";
@@ -11,6 +14,7 @@ import { oauthProviderClient } from "./client";
 import { oauthProviderResourceClient } from "./client-resource";
 import { extendOAuthProvider } from "./extensions";
 import {
+	authServerMetadata,
 	oauthProviderAuthServerMetadata,
 	oauthProviderOpenIdConfigMetadata,
 } from "./metadata";
@@ -295,6 +299,30 @@ describe("oauth metadata", async () => {
 			]);
 			expect(oauth?.revocation_endpoint_auth_methods_supported).toEqual([
 				"none",
+				...confidential,
+			]);
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12949
+		 */
+		it('should list "none" for revocation exactly when the token list passed to authServerMetadata does', async () => {
+			const { auth } = await createTestInstance();
+			const context = await auth.$context;
+			const ctx = { context } as unknown as GenericEndpointContext;
+
+			const withNone = authServerMetadata(ctx, undefined, {
+				token_endpoint_auth_methods_supported: ["none", ...confidential],
+			});
+			expect(withNone.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
+				...confidential,
+			]);
+			const withoutNone = authServerMetadata(ctx, undefined, {
+				public_client_supported: true,
+				token_endpoint_auth_methods_supported: [...confidential],
+			});
+			expect(withoutNone.revocation_endpoint_auth_methods_supported).toEqual([
 				...confidential,
 			]);
 		});
