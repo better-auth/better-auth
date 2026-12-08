@@ -249,13 +249,12 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const table = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					// Re-read by the new value of an updated equality field. A range
-					// guard such as `expiresAt > now` keeps its original bound, since the
-					// updated value would make the row fail its own predicate.
+					// If the update modified a field referenced in `where`, match the
+					// row by its post-update value with `eq` so range, inequality, or
+					// pattern predicates invalidated by the write still find the row.
 					const updatedWhere = where.map((w) => {
-						const isEquality = w.operator === undefined || w.operator === "eq";
-						if (isEquality && data[w.field] !== undefined) {
-							return { ...w, value: data[w.field] };
+						if (data[w.field] !== undefined) {
+							return { ...w, operator: "eq" as const, value: data[w.field] };
 						}
 						return w;
 					});

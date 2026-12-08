@@ -1,4 +1,4 @@
-import { is, Param, SQL, sql } from "drizzle-orm";
+import { is, Param, SQL, StringChunk, sql } from "drizzle-orm";
 import {
 	boolean,
 	integer,
@@ -368,10 +368,7 @@ describe("drizzle-adapter", () => {
 			updatedAt: timestamp("updatedAt"),
 		});
 
-		it("keeps range guards and follows updated equality fields", async () => {
-			const now = new Date("2026-01-01T00:00:00.000Z");
-			const extended = new Date("2026-01-08T00:00:00.000Z");
-			const row = { id: "session-1", token: "rotated", expiresAt: extended };
+		function createMysqlHarness(row: Record<string, unknown>) {
 			const rereadWhere = vi.fn((..._args: unknown[]) =>
 				Promise.resolve([row]),
 			);
@@ -391,6 +388,18 @@ describe("drizzle-adapter", () => {
 			const adapter = adapterFactory(db, { provider: "mysql" })({
 				secret: "test-secret-that-is-at-least-32-chars-long!!",
 			});
+			return { adapter, rereadWhere };
+		}
+
+		it("rewrites updated gt predicate to eq with the new value", async () => {
+			const now = new Date("2026-01-01T00:00:00.000Z");
+			const newExpiresAt = new Date("2026-01-08T00:00:00.000Z");
+			const row = {
+				id: "session-1",
+				token: "rotated",
+				expiresAt: newExpiresAt,
+			};
+			const { adapter, rereadWhere } = createMysqlHarness(row);
 
 			const result = await adapter.update({
 				model: "session",
@@ -398,18 +407,69 @@ describe("drizzle-adapter", () => {
 					{ field: "token", value: "original" },
 					{ field: "expiresAt", value: now, operator: "gt" },
 				],
-				update: { token: "rotated", expiresAt: extended },
+				update: { token: "rotated", expiresAt: newExpiresAt },
 			});
 
 			expect(result).toEqual(row);
-			const params = rereadWhere.mock.calls[0]!.flatMap((clause) =>
-				flattenParams(clause as SQL),
-			);
-			// `expiresAt > extended` would exclude the row that was just updated.
-			expect(params).toContainEqual(now);
-			expect(params).not.toContainEqual(extended);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toContainEqual(newExpiresAt);
+			expect(params).not.toContainEqual(now);
 			expect(params).toContain("rotated");
 			expect(params).not.toContain("original");
+			expect(sqlText).not.toContain(">");
+			expect(sqlText).toContain("=");
+		});
+
+		it("rewrites updated lte predicate to eq with the new value", async () => {
+			const now = new Date("2026-01-01T00:00:00.000Z");
+			const future = new Date("2026-01-08T00:00:00.000Z");
+			const row = { id: "session-1", token: "tok", expiresAt: future };
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [
+					{ field: "id", value: "session-1" },
+					{ field: "expiresAt", value: now, operator: "lte" },
+				],
+				update: { expiresAt: future },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toContain("session-1");
+			expect(params).toContainEqual(future);
+			expect(params).not.toContainEqual(now);
+			expect(sqlText).not.toContain("<=");
+			expect(sqlText).toContain("=");
+		});
+
+		it("rewrites updated contains predicate to eq with the new value", async () => {
+			const row = { id: "session-1", token: "new" };
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [
+					{ field: "id", value: "session-1" },
+					{ field: "token", value: "old", operator: "contains" },
+				],
+				update: { token: "new" },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toContain("session-1");
+			expect(params).toContain("new");
+			expect(params).not.toContain("%old%");
+			expect(sqlText.toLowerCase()).not.toContain("like");
+			expect(sqlText).toContain("=");
 		});
 
 		function flattenParams(expr: SQL): unknown[] {
@@ -417,6 +477,16 @@ describe("drizzle-adapter", () => {
 				if (is(chunk, SQL)) return flattenParams(chunk);
 				return is(chunk, Param) ? [chunk.value] : [];
 			});
+		}
+
+		function flattenSqlText(expr: SQL): string {
+			return expr.queryChunks
+				.map((chunk) => {
+					if (is(chunk, SQL)) return flattenSqlText(chunk);
+					if (is(chunk, StringChunk)) return chunk.value.join("");
+					return "";
+				})
+				.join("");
 		}
 	});
 
