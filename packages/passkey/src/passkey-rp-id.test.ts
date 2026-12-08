@@ -1,5 +1,5 @@
 import { getTestInstance } from "better-auth/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createAuthenticator } from "../test/webauthn";
 import type { PasskeyOptions } from ".";
 import { PASSKEY_ERROR_CODES, passkey } from ".";
@@ -294,6 +294,66 @@ describe("passkey rpID function", () => {
 		allowedRPIDs: ["localhost", EXTENSION_ID, EXTENSION_ORIGIN],
 	} satisfies PasskeyOptions;
 
+	/**
+	 * With a dynamic `baseURL`, the default RP ID follows the request host, so
+	 * the verify request alone would name a different RP ID.
+	 */
+	it("passes the RP ID issued with the options to expectedRPID when rpID is unset", async () => {
+		const issuedOrigin = "http://a.localhost:3000";
+		const verifyOrigin = "http://b.localhost:3000";
+		const expectedRPID = vi.fn(({ rpID }: { rpID: string }) => rpID);
+		const { customFetchImpl, cookieSetter, signInWithTestUser } =
+			await getTestInstance({
+				baseURL: {
+					allowedHosts: [
+						"localhost:3000",
+						"a.localhost:3000",
+						"b.localhost:3000",
+					],
+					protocol: "http",
+				},
+				trustedOrigins: [issuedOrigin],
+				plugins: [
+					passkey({
+						expectedRPID,
+						allowedRPIDs: ["a.localhost", "b.localhost"],
+					}),
+				],
+			});
+		const { headers } = await signInWithTestUser();
+		const authenticator = await createAuthenticator("a.localhost");
+
+		headers.set("origin", issuedOrigin);
+		const optionsResponse = await customFetchImpl(
+			`${issuedOrigin}/api/auth/passkey/generate-register-options`,
+			{ headers },
+		);
+		cookieSetter(headers)({ response: optionsResponse });
+		const options = (await optionsResponse.json()) as {
+			challenge: string;
+			rp: { id: string };
+		};
+		expect(options.rp.id).toBe("a.localhost");
+
+		headers.set("content-type", "application/json");
+		const verifyResponse = await customFetchImpl(
+			`${verifyOrigin}/api/auth/passkey/verify-registration`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					response: authenticator.register(options.challenge, {
+						origin: issuedOrigin,
+						userVerified: true,
+					}),
+				}),
+			},
+		);
+
+		expect(expectedRPID).toHaveBeenCalledWith({ rpID: "a.localhost" });
+		expect(verifyResponse.status).toBe(200);
+	});
+
 	it("serves a Chrome extension and a website from one server", async () => {
 		const { register, authenticate, user } = await setup(multiRP);
 
@@ -349,36 +409,51 @@ describe("passkey rpID function", () => {
 		expect(result.sessionUser).toBeNull();
 	});
 
-	it("rejects a challenge stored without an RP ID once rpID is a function", async () => {
-		const { auth, register } = await setup(multiRP);
-		// A challenge issued under a static `rpID` carries no stored RP ID.
-		const dropStoredRPID = async () => {
-			const ctx = await auth.$context;
-			const rows = await ctx.adapter.findMany<{ id: string; value: string }>({
-				model: "verification",
-			});
-			for (const row of rows.filter((r) => r.value.includes("rpID"))) {
-				await ctx.adapter.update({
+	it.for([
+		{ label: "rpID", options: multiRP },
+		{
+			label: "expectedRPID",
+			options: {
+				expectedRPID: ({ rpID }) => rpID,
+				allowedRPIDs: ["localhost"],
+			},
+		},
+	] satisfies { label: string; options: PasskeyOptions }[])(
+		"rejects a challenge stored without an RP ID once $label is a function",
+		async ({ options }) => {
+			const { auth, register } = await setup(options);
+			// A challenge issued under a static `rpID` carries no stored RP ID.
+			const dropStoredRPID = async () => {
+				const ctx = await auth.$context;
+				const rows = await ctx.adapter.findMany<{ id: string; value: string }>({
 					model: "verification",
-					where: [{ field: "id", value: row.id }],
-					update: {
-						value: JSON.stringify({
-							...JSON.parse(row.value),
-							rpID: undefined,
-						}),
-					},
 				});
-			}
-		};
+				for (const row of rows.filter((r) => r.value.includes("rpID"))) {
+					await ctx.adapter.update({
+						model: "verification",
+						where: [{ field: "id", value: row.id }],
+						update: {
+							value: JSON.stringify({
+								...JSON.parse(row.value),
+								rpID: undefined,
+							}),
+						},
+					});
+				}
+			};
 
-		const result = await register({
-			origin: WEB_ORIGIN,
-			signedRPID: "localhost",
-			beforeVerify: dropStoredRPID,
-		});
-		expect(result.issuedRPID).toBe("localhost");
-		expect(result.status).toBe(400);
-	});
+			const result = await register({
+				origin: WEB_ORIGIN,
+				signedRPID: "localhost",
+				beforeVerify: dropStoredRPID,
+			});
+			expect(result.issuedRPID).toBe("localhost");
+			expect(result).toMatchObject({
+				status: 400,
+				code: "FAILED_TO_VERIFY_REGISTRATION",
+			});
+		},
+	);
 
 	it("rejects a stored RP ID that allowedRPIDs no longer lists", async () => {
 		const allowedRPIDs = ["localhost", EXTENSION_ID, EXTENSION_ORIGIN];

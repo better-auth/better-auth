@@ -35,19 +35,33 @@ export async function resolveRpID(
 }
 
 /**
- * The RP ID a challenge was issued for. An `rpID` function's value is stored
- * with the challenge and read back, so the verify request cannot change it.
- * A static or default `rpID` is resolved again, as before.
+ * Whether a challenge records the RP ID issued with its options. An `rpID`
+ * function can choose another RP ID for the verify request, and an
+ * `expectedRPID` function must receive the issued one, which a default `rpID`
+ * resolved from the verify request's host may not be.
+ */
+export const storesIssuedRPID = (options: PasskeyOptions) =>
+	typeof options.rpID === "function" ||
+	typeof options.expectedRPID === "function";
+
+/**
+ * The RP ID a challenge was issued for. When the challenge records it, it is
+ * read back, so the verify request cannot change it, and a challenge without
+ * one is rejected (`null`). Otherwise the static or default `rpID` is
+ * resolved again, as before.
  */
 export function getIssuedRPID(
 	options: PasskeyOptions,
 	baseURL: string | undefined,
 	storedRPID: string | undefined,
 ): string | null {
-	if (typeof options.rpID !== "function") {
+	if (!storesIssuedRPID(options)) {
 		return getRpID(options, baseURL);
 	}
-	return isAllowedRPID(options, storedRPID) ? storedRPID : null;
+	if (typeof options.rpID === "function") {
+		return isAllowedRPID(options, storedRPID) ? storedRPID : null;
+	}
+	return storedRPID || null;
 }
 
 /**

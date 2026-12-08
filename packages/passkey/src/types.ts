@@ -167,7 +167,9 @@ export interface PasskeyOptions {
 	 * created.
 	 *
 	 * Pass a function to derive it from the `rpID` sent in the options for each
-	 * challenge. `allowedRPIDs` must list every value it returns.
+	 * challenge. That RP ID is stored with the challenge, so the function
+	 * receives it even when the verify request reaches another host.
+	 * `allowedRPIDs` must list every value it returns.
 	 *
 	 * @default the `rpID` sent in the options
 	 */

@@ -45,6 +45,7 @@ import {
 	getExpectedRPID,
 	getIssuedRPID,
 	resolveRpID,
+	storesIssuedRPID,
 } from "./utils";
 
 type PasskeyCeremony = "registration" | "authentication";
@@ -60,8 +61,8 @@ type StoredChallengeValue = WebAuthnChallengeValue & {
 		| { type: "session"; tokenHash: string }
 		| { type: "resolver" };
 	/**
-	 * The RP ID an `rpID` function chose for the options, so the verify request
-	 * cannot choose another one.
+	 * The RP ID issued with the options, recorded when `rpID` or `expectedRPID`
+	 * is a function, so the verify request cannot choose another one.
 	 */
 	rpID?: string;
 };
@@ -422,7 +423,7 @@ export const generatePasskeyRegistrationOptions = (
 							sessionToken,
 						),
 						expectedChallenge: options.challenge,
-						rpID: typeof opts.rpID === "function" ? rpID : undefined,
+						rpID: storesIssuedRPID(opts) ? rpID : undefined,
 						userData: {
 							id: user.id,
 							name: user.name,
@@ -601,7 +602,7 @@ export const generatePasskeyAuthenticationOptions = (
 			const data = {
 				type: "authentication",
 				expectedChallenge: options.challenge,
-				rpID: typeof opts.rpID === "function" ? rpID : undefined,
+				rpID: storesIssuedRPID(opts) ? rpID : undefined,
 				userData: {
 					id: session?.user.id || "",
 				},
