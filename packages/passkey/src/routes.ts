@@ -169,6 +169,13 @@ const resolveRegistrationUser = async (
 const generatePasskeyQuerySchema = z
 	.object({
 		authenticatorAttachment: z.enum(["platform", "cross-platform"]).optional(),
+		/**
+		 * Overrides the WebAuthn user name, which is the account name an
+		 * authenticator shows for the passkey.
+		 *
+		 * @deprecated `addPasskey({ name })` no longer sends this. The
+		 * account name defaults to the user's email, or the user ID.
+		 */
 		name: z.string().optional(),
 		context: z.string().optional(),
 	})
@@ -192,8 +199,8 @@ const generatePasskeyRegistrationOptionsOpenAPIParameters: OpenAPIParameter[] =
 			name: "name",
 			in: "query",
 			required: false,
-			description: `Optional custom name for the passkey.
-                          This can help identify the passkey when managing multiple credentials.`,
+			description: `Deprecated. Overrides the WebAuthn user name, which is the account name an authenticator shows for the passkey.
+                          Defaults to the user's email, or the user ID. This does not set the passkey label.`,
 			schema: {
 				type: "string",
 			},

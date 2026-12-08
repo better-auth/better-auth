@@ -301,6 +301,27 @@ describe("passkey", async () => {
 		});
 	});
 
+	it("should use the resolved user name as the WebAuthn user name when query.name is omitted", async () => {
+		const { headers, user } = await signInWithTestUser();
+		const options = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+
+		expect(options.user.name).toBe(user.email);
+	});
+
+	it("should still honor an explicit query.name as the WebAuthn user name", async () => {
+		const { headers } = await signInWithTestUser();
+		const options = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+			query: {
+				name: "Work laptop",
+			},
+		});
+
+		expect(options.user.name).toBe("Work laptop");
+	});
+
 	it("should generate register options without session when resolveUser is provided", async () => {
 		const { auth: preAuth } = await getTestInstance({
 			plugins: [
