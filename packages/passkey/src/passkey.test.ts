@@ -304,8 +304,17 @@ describe("passkey", async () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/12859
 	 */
-	it("should not use passkey name query param as WebAuthn user name during registration", async () => {
+	it("should use the resolved user name as the WebAuthn user name when query.name is omitted", async () => {
 		const { headers, user } = await signInWithTestUser();
+		const options = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+
+		expect(options.user.name).toBe(user.email);
+	});
+
+	it("should still honor an explicit query.name as the WebAuthn user name", async () => {
+		const { headers } = await signInWithTestUser();
 		const options = await auth.api.generatePasskeyRegistrationOptions({
 			headers,
 			query: {
@@ -313,7 +322,7 @@ describe("passkey", async () => {
 			},
 		});
 
-		expect(options.user.name).toBe(user.email);
+		expect(options.user.name).toBe("Work laptop");
 	});
 
 	it("should generate register options without session when resolveUser is provided", async () => {
