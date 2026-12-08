@@ -187,7 +187,7 @@ To sign in with a passkey you can use the `signIn.passkey` method. This will pro
       /**
        * Browser autofill, a.k.a. Conditional UI. Read more: https://simplewebauthn.dev/docs/packages/browser#browser-autofill-aka-conditional-ui
       */
-      autoFill?: boolean = true
+      autoFill?: boolean
       /**
        * Optional WebAuthn extensions (e.g., PRF, credProps, largeBlob)
        */
@@ -196,6 +196,11 @@ To sign in with a passkey you can use the `signIn.passkey` method. This will pro
        * Return WebAuthn response and extension results
        */
       returnWebAuthnResponse?: boolean
+      /**
+       * Narrow the browser's credential picker to these base64url credential
+       * IDs, without padding. Cannot be combined with `autoFill: true`. Not enforced by the server.
+       */
+      allowCredentials?: PublicKeyCredentialRequestOptionsJSON["allowCredentials"]
   }
   ```
 </APIMethod>
@@ -222,6 +227,26 @@ await authClient.signIn.passkey({
     }
 });
 ```
+
+#### Scoping the credential picker
+
+To narrow the browser's picker to credentials you already know, pass their base64url IDs, without padding, in `allowCredentials`. You can capture an ID from `webauthn.response.id` on an earlier sign-in with `returnWebAuthnResponse: true`.
+
+```ts
+await authClient.signIn.passkey({
+    allowCredentials: [
+        { id: storedCredentialId, type: "public-key" },
+    ],
+});
+```
+
+The list only narrows the picker. When the server already returned its own `allowCredentials` (for example, for a signed-in user), only the credentials in both lists are offered, and the call returns a `NO_MATCHING_CREDENTIAL` error if none overlap. When the server returned none, your list is used as is. If none of the listed credentials is on the user's device, the browser raises `NotAllowedError` instead, which is not `NO_MATCHING_CREDENTIAL`. Omit the option, or pass `[]`, to apply no extra filter.
+
+<Callout type="warn">
+  This is a client-side hint, not an access control. The server does not enforce the list: any passkey registered for your app can still complete the sign-in, and the server signs in the owner of the credential the user selects.
+</Callout>
+
+`allowCredentials` is ignored, and a type error, when `autoFill` is `true`.
 
 ### Extensions
 

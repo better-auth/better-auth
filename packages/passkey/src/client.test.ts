@@ -231,6 +231,100 @@ describe("passkey client", () => {
 	});
 
 	/**
+	 * @see https://github.com/better-auth/better-auth/issues/9772
+	 */
+	describe("signIn.passkey allowCredentials", () => {
+		const setup = (
+			serverAllow?: { id: string; type: "public-key"; transports?: string[] }[],
+		) => {
+			const fetchMock = vi.fn(async (path: string) => {
+				if (path === "/passkey/generate-authenticate-options") {
+					return {
+						data: {
+							challenge: "challenge",
+							rpId: "example.com",
+							...(serverAllow && { allowCredentials: serverAllow }),
+							userVerification: "preferred",
+						},
+					};
+				}
+				if (path === "/passkey/verify-authentication") {
+					return { data: { session: { id: "session" }, user: { id: "user" } } };
+				}
+				return { data: null };
+			});
+			const actions = getPasskeyActions(fetchMock as never, {
+				$listPasskeys: { set: vi.fn() } as never,
+				$store: { notify: vi.fn() } as never,
+			});
+			mocks.startAuthentication.mockReset();
+			mocks.startAuthentication.mockResolvedValue({
+				clientExtensionResults: {},
+			});
+			return actions;
+		};
+		const sent = () => mocks.startAuthentication.mock.calls[0]![0];
+
+		const server = [
+			{ id: "a", type: "public-key" as const, transports: ["internal"] },
+			{ id: "b", type: "public-key" as const },
+		];
+
+		it("keeps the server list when the option is omitted", async () => {
+			await setup(server).signIn.passkey();
+			expect(sent().optionsJSON.allowCredentials).toEqual(server);
+		});
+
+		it("applies no filter for an empty list", async () => {
+			await setup(server).signIn.passkey({ allowCredentials: [] });
+			expect(sent().optionsJSON.allowCredentials).toEqual(server);
+		});
+
+		it("keeps only server descriptors that overlap, preserving transports", async () => {
+			await setup(server).signIn.passkey({
+				allowCredentials: [
+					{ id: "a", type: "public-key" },
+					{ id: "z", type: "public-key" },
+				],
+			});
+			expect(sent().optionsJSON.allowCredentials).toEqual([server[0]]);
+			expect(sent().optionsJSON.allowCredentials[0].transports).toEqual([
+				"internal",
+			]);
+		});
+
+		it("returns an error without starting authentication when nothing overlaps", async () => {
+			const result = await setup(server).signIn.passkey({
+				allowCredentials: [{ id: "z", type: "public-key" }],
+			});
+			expect(mocks.startAuthentication).not.toHaveBeenCalled();
+			const error = result.error as { code?: string; message?: string };
+			expect(error.code).toBe("NO_MATCHING_CREDENTIAL");
+			expect(error.message).toBe(
+				PASSKEY_ERROR_CODES.NO_MATCHING_CREDENTIAL.message,
+			);
+		});
+
+		it("uses the caller list when the server sent none", async () => {
+			const list = [
+				{ id: "x", type: "public-key" as const, transports: ["usb" as const] },
+			];
+			await setup().signIn.passkey({ allowCredentials: list });
+			expect(sent().optionsJSON.allowCredentials).toEqual(list);
+		});
+
+		it("ignores the list with autoFill", async () => {
+			await setup(server).signIn.passkey({
+				autoFill: true,
+				// @ts-expect-error autoFill cannot be combined with allowCredentials
+				allowCredentials: [{ id: "z", type: "public-key" }],
+			});
+			expect(sent().optionsJSON.allowCredentials).toEqual(server);
+			expect(sent().useBrowserAutofill).toBe(true);
+		});
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/9373
 	 */
 	it("returns an auth error without logging expected authentication ceremony failures", async () => {
