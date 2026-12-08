@@ -166,10 +166,10 @@ export const auth = betterAuth({
 <Callout type="info">
   **Notes**
 
-  * For `http://` and `https://` URLs, patterns match the full origin. Paths and query strings are ignored.
-  * For custom schemes (like `exp://` or `myapp://`), a wildcard pattern matches the host and path separately, and a URL with user info never matches. `myapp://*` trusts every host and path of `myapp://`. A scheme wildcard such as `*://example.com` does not match custom schemes. A non-wildcard pattern matches by scheme and authority: a host-less entry such as `myapp://` or `exp://` trusts every host of that scheme, while a host-bearing entry such as `myapp://callback` must match that host exactly (so it is not satisfied by `myapp://callback.attacker.tld`).
+  * For `http://` and `https://` URLs, patterns match the scheme, host, and port of the origin. Paths and query strings are ignored, in the URL and in the pattern, so `https://example.com/**` matches only `https://example.com`.
+  * For custom schemes (like `exp://` or `myapp://`), a wildcard pattern matches the host and path separately. `myapp://*` trusts every host and path of `myapp://`. A scheme wildcard such as `*://example.com` does not match custom schemes. A non-wildcard pattern matches by scheme and authority: an entry with no host and no path, such as `myapp://` or `exp://`, trusts every host of that scheme, while a host-bearing entry such as `myapp://callback` must match that host exactly (so it is not satisfied by `myapp://callback.attacker.tld`). A path-only entry such as `com.example.app:/oauth` matches only URLs without a host, so it is not satisfied by `com.example.app://other.test/oauth`. A URL with user info never matches a custom-scheme pattern.
   * The separator is `/` (forward slash). This means `http://*.example.com` matches both `http://api.example.com` and `http://api.app.example.com`.
-  * A wildcard host made only of digits, dots, and wildcards, such as `192.168.*.*`, matches only IPv4 addresses in that range.
+  * A wildcard host made only of digits, dots, and wildcards, such as `192.168.*.*`, matches only IPv4 addresses in that range. Its port is matched separately: `192.168.*.*` matches only URLs without a port, and `192.168.*.*:*` matches any port. The same rule applies to `baseURL.allowedHosts`.
 </Callout>
 
 ## `secret`

@@ -4,6 +4,7 @@ import * as z from "zod";
 import { getTrustedOrigins } from "../context/helpers";
 import { getTestInstance } from "../test-utils";
 import type { BetterAuthOptions } from "../types";
+import { matchesOriginPattern } from "./trusted-origins";
 
 async function createAuthTestInstance(overrides?: Partial<BetterAuthOptions>) {
 	const testServerPlugin = {
@@ -720,5 +721,85 @@ describe("trusted origins", () => {
 		);
 		await expect(isTrustedOrigin("https://plugin-fn.com")).resolves.toBe(true);
 		await expect(isTrustedOrigin("https://unknown.com")).resolves.toBe(false);
+	});
+});
+
+/**
+ * @see https://www.better-auth.com/docs/reference/options#trustedorigins
+ */
+describe("matchesOriginPattern", () => {
+	it.for([
+		["https://example.com/**", "https://example.com", true],
+		["https://example.com/**", "https://example.com/any/path", true],
+		["https://example.com/**", "https://example.com.other.test", false],
+		["https://example.com/**", "https://example.com:8443", false],
+		["https://*.example.com/*", "https://api.example.com", true],
+		["http://*.example.com", "http://api.app.example.com", true],
+		["*://example.com", "https://example.com", true],
+		["https://*.example.com", "http://api.example.com", false],
+	] as const)(
+		"matches an HTTP(S) pattern by scheme and authority for %s and %s (%s)",
+		([pattern, url, trusted]) => {
+			expect(matchesOriginPattern(url, pattern)).toBe(trusted);
+		},
+	);
+
+	it.for([
+		["https://192.168.*.*/**", "https://192.168.1.1", true],
+		["https://192.168.*.*/**", "https://192.168.example.com", false],
+		["192.168.*.*/**", "https://192.168.example.com", false],
+		["http://192.168.*.*", "http://192.168.1.1", true],
+		["http://192.168.*.*", "http://192.168.1.1:9999", false],
+		["http://192.168.*.*:*", "http://192.168.1.1:9999", true],
+		["http://192.168.*.*:3000", "http://192.168.1.1:3000", true],
+		["http://192.168.*.*:3000", "http://192.168.1.1:3001", false],
+		["192.168.*.*", "https://192.168.1.1:8443", false],
+		["192.168.*.*:*", "https://192.168.1.1:8443", true],
+		["exp://192.168.*.*", "exp://192.168.1.1:8081/--/", false],
+		["exp://192.168.*.*:*/**", "exp://192.168.1.1:8081/--/", true],
+	] as const)(
+		"matches IPv4 range patterns by address and port for %s and %s (%s)",
+		([pattern, url, trusted]) => {
+			expect(matchesOriginPattern(url, pattern)).toBe(trusted);
+		},
+	);
+
+	it.for([
+		["com.example.app:/oauth", "com.example.app:/oauth", true],
+		["com.example.app:/oauth", "com.example.app:/oauth/callback", true],
+		["com.example.app:/oauth", "com.example.app:///oauth", true],
+		["com.example.app:/oauth", "com.example.app://other.test/oauth", false],
+		["com.example.app:///oauth/*", "com.example.app:/oauth/callback", true],
+		[
+			"com.example.app:///oauth/*",
+			"com.example.app://other.test/oauth/callback",
+			false,
+		],
+		["myapp://", "myapp://other-host/path", true],
+		["myapp://", "myapp://user@other.test/cb", false],
+		["myapp:/", "myapp://user@other.test", false],
+		["myapp://callback", "myapp://callback@other.test/cb", false],
+	] as const)(
+		"keeps custom-scheme authority and userinfo boundaries for %s and %s (%s)",
+		([pattern, url, trusted]) => {
+			expect(matchesOriginPattern(url, pattern)).toBe(trusted);
+		},
+	);
+
+	it("does not match an overlong host against a wildcard", () => {
+		const label = "a".repeat(5_000);
+
+		expect(
+			matchesOriginPattern(
+				`https://${label}.example.com`,
+				"https://*.example.com",
+			),
+		).toBe(false);
+		expect(
+			matchesOriginPattern(
+				`https://${"a".repeat(200)}.example.com`,
+				"https://*.example.com",
+			),
+		).toBe(true);
 	});
 });
