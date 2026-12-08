@@ -5,6 +5,62 @@ import { emailOTP } from ".";
 import { emailOTPClient } from "./client";
 import { splitAtLastColon, toOTPIdentifier } from "./utils";
 
+describe("superseded email OTPs", () => {
+	// @see https://github.com/better-auth/better-auth/issues/13147
+	it.for(["send", "check a wrong code", "keep a valid code"] as const)(
+		"handles a vanished verification row when trying to %s",
+		async (operation) => {
+			const sendVerificationOTP = vi.fn(async () => {});
+			const { auth, client, testUser } = await getTestInstance(
+				{
+					plugins: [
+						emailOTP({ generateOTP: () => "654321", sendVerificationOTP }),
+					],
+				},
+				{ clientOptions: { plugins: [emailOTPClient()] } },
+			);
+			const { internalAdapter } = await auth.$context;
+			const email = testUser.email;
+			const type = "sign-in";
+			const identifier = toOTPIdentifier(type, email);
+			if (operation !== "send") {
+				const issued = await client.emailOtp.sendVerificationOtp({
+					email,
+					type,
+				});
+				expect(issued.data).toEqual({ success: true });
+				sendVerificationOTP.mockClear();
+			}
+
+			const create = vi
+				.spyOn(internalAdapter, "createVerificationValue")
+				.mockRejectedValueOnce({ code: "SQLITE_CONSTRAINT_PRIMARYKEY" });
+
+			const result =
+				operation === "send"
+					? await client.emailOtp.sendVerificationOtp({ email, type })
+					: await client.emailOtp.checkVerificationOtp({
+							email,
+							type,
+							otp: operation === "check a wrong code" ? "000000" : "654321",
+						});
+			if (operation === "send") {
+				expect(result.data).toEqual({ success: true });
+			} else {
+				expect(result.error).toMatchObject({
+					status: 400,
+					code: "INVALID_OTP",
+				});
+			}
+			expect(create).toHaveBeenCalledTimes(1);
+			expect(sendVerificationOTP).not.toHaveBeenCalled();
+			expect(
+				await internalAdapter.findVerificationValue(identifier),
+			).toBeNull();
+		},
+	);
+});
+
 function createSecondaryStorage(): SecondaryStorage {
 	const values = new Map<string, string>();
 	return {
