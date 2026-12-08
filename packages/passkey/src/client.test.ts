@@ -20,20 +20,23 @@ vi.mock("@simplewebauthn/browser", () => ({
 		}: {
 			code: string;
 			message: string;
-			cause?: Error;
+			cause: Error;
 		}) {
 			super(message, { cause });
+			this.name = cause.name;
 			this.code = code;
 		}
 	},
 }));
 
-const webAuthnError = (code: string, cause?: Error) =>
-	new WebAuthnError({
+const webAuthnError = (code: string, cause = new Error("cause")) => {
+	const error = new WebAuthnError({
 		code,
 		message: `WebAuthn failure: ${code}`,
 		cause,
 	} as never);
+	return error;
+};
 
 const domException = (name: string) => {
 	const error = new Error(`${name} raised by the browser`);
@@ -46,22 +49,6 @@ const createActions = (fetchMock: ReturnType<typeof vi.fn>) =>
 		$listPasskeys: { set: vi.fn() } as never,
 		$store: { notify: vi.fn() } as never,
 	});
-
-const createRegistrationActions = () =>
-	createActions(
-		vi.fn(async (path: string) =>
-			path === "/passkey/generate-register-options"
-				? {
-						data: {
-							challenge: "challenge",
-							rp: { name: "Test", id: "example.com" },
-							user: { id: "user", name: "user" },
-							pubKeyCredParams: [],
-						},
-					}
-				: { data: null },
-		),
-	);
 
 const createAuthenticationActions = () =>
 	createActions(
@@ -76,110 +63,42 @@ describe("passkey client", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10447
 	 */
-	describe("WebAuthn error mapping", () => {
+	describe("sign-in WebAuthn error mapping", () => {
 		it.each([
-			[
-				"ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED",
-				undefined,
-				"PREVIOUSLY_REGISTERED",
-			],
-			["ERROR_CEREMONY_ABORTED", undefined, "REGISTRATION_CANCELLED"],
-			[
-				"ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY",
-				"NotAllowedError",
-				"REGISTRATION_CANCELLED",
-			],
-			[
-				"ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY",
-				"InvalidStateError",
-				"PREVIOUSLY_REGISTERED",
-			],
-		] as const)(
-			"maps registration %s (cause %s) to %s",
-			async (code, cause, expected) => {
-				mocks.startRegistration.mockRejectedValueOnce(
-					webAuthnError(code, cause ? domException(cause) : undefined),
-				);
-
-				const result = await createRegistrationActions().passkey.addPasskey();
-
-				expect(result).toMatchObject({
-					data: null,
-					error: {
-						code: expected,
-						message: PASSKEY_ERROR_CODES[expected].message,
-						status: 400,
-					},
-				});
-			},
-		);
-
-		it.each([
-			["NotAllowedError", "REGISTRATION_CANCELLED"],
-			["AbortError", "REGISTRATION_CANCELLED"],
-			["InvalidStateError", "PREVIOUSLY_REGISTERED"],
-		] as const)(
-			"maps a raw %s DOMException during registration to %s",
-			async (name, expected) => {
-				mocks.startRegistration.mockRejectedValueOnce(domException(name));
-
-				const result = await createRegistrationActions().passkey.addPasskey();
-
-				expect(result).toMatchObject({ data: null, error: { code: expected } });
-			},
-		);
-
-		it.each([
-			["ERROR_CEREMONY_ABORTED", undefined],
+			["ERROR_CEREMONY_ABORTED", "AbortError"],
 			["ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY", "NotAllowedError"],
+		] as const)("maps %s (cause %s) to AUTH_CANCELLED", async (code, cause) => {
+			mocks.startAuthentication.mockRejectedValueOnce(
+				webAuthnError(code, domException(cause)),
+			);
+
+			const result = await createAuthenticationActions().signIn.passkey();
+
+			expect(result).toMatchObject({
+				data: null,
+				error: {
+					code: "AUTH_CANCELLED",
+					message: PASSKEY_ERROR_CODES.AUTH_CANCELLED.message,
+					status: 400,
+				},
+			});
+		});
+
+		it.each([
+			["ERROR_INVALID_RP_ID", "SecurityError"],
+			["ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY", "SecurityError"],
 		] as const)(
-			"maps authentication %s (cause %s) to AUTH_CANCELLED",
+			"leaves %s (cause %s) raw with the library message",
 			async (code, cause) => {
 				mocks.startAuthentication.mockRejectedValueOnce(
-					webAuthnError(code, cause ? domException(cause) : undefined),
+					webAuthnError(code, domException(cause)),
 				);
 
 				const result = await createAuthenticationActions().signIn.passkey();
 
 				expect(result).toMatchObject({
 					data: null,
-					error: {
-						code: "AUTH_CANCELLED",
-						message: PASSKEY_ERROR_CODES.AUTH_CANCELLED.message,
-					},
-				});
-			},
-		);
-
-		it("does not treat InvalidStateError as a duplicate during authentication", async () => {
-			mocks.startAuthentication.mockRejectedValueOnce(
-				domException("InvalidStateError"),
-			);
-
-			const result = await createAuthenticationActions().signIn.passkey();
-
-			expect(result).toMatchObject({
-				error: { code: "AUTH_CANCELLED" },
-			});
-		});
-
-		it.each(["registration", "authentication"] as const)(
-			"leaves unknown WebAuthn codes raw during %s",
-			async (ceremony) => {
-				const error = webAuthnError("ERROR_INVALID_RP_ID");
-				const result =
-					ceremony === "registration"
-						? (mocks.startRegistration.mockRejectedValueOnce(error),
-							await createRegistrationActions().passkey.addPasskey())
-						: (mocks.startAuthentication.mockRejectedValueOnce(error),
-							await createAuthenticationActions().signIn.passkey());
-
-				expect(result).toMatchObject({
-					data: null,
-					error: {
-						code: "ERROR_INVALID_RP_ID",
-						message: "WebAuthn failure: ERROR_INVALID_RP_ID",
-					},
+					error: { code, message: `WebAuthn failure: ${code}`, status: 400 },
 				});
 			},
 		);

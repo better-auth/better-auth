@@ -173,12 +173,7 @@ To add or register a passkey make sure a user is authenticated and then call the
 
 ### Handle passkey errors
 
-`addPasskey` and `signIn.passkey` return Better Auth error codes for the common browser outcomes. Compare `error.code` against the keys of `authClient.$ERROR_CODES`.
-
-| Outcome                                    | `addPasskey`             | `signIn.passkey` |
-| ------------------------------------------ | ------------------------ | ---------------- |
-| The authenticator is already registered    | `PREVIOUSLY_REGISTERED`  | Not applicable   |
-| The user cancelled or dismissed the prompt | `REGISTRATION_CANCELLED` | `AUTH_CANCELLED` |
+`signIn.passkey` returns `AUTH_CANCELLED` when the passkey prompt is dismissed, times out, or the ceremony is aborted (for example, superseded by another passkey request). Compare `error.code` against the keys of `authClient.$ERROR_CODES`.
 
 Other WebAuthn failures, such as `ERROR_INVALID_RP_ID`, are returned with the SimpleWebAuthn code and message unchanged.
 
