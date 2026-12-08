@@ -1052,11 +1052,14 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					if (!idColumn) {
 						return null;
 					}
-					const targetIds = db
+					const candidate = db
 						.select({ id: idColumn })
 						.from(table)
 						.where(...clause)
 						.limit(1);
+					// Locking makes PostgreSQL re-check the guard. SQLite has no row locks.
+					const targetIds =
+						config.provider === "sqlite" ? candidate : candidate.for("update");
 					const deleted = await db
 						.delete(table)
 						.where(inArray(idColumn, targetIds))
