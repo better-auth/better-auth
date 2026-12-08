@@ -1024,15 +1024,16 @@ export const mongodbAdapter = (
 					// A set-only guarded transition keeps a plain `$set`, which every
 					// server supports, including those without pipeline updates. `$inc`
 					// fails on an explicit null, so increments use a one-stage pipeline
-					// that treats a null or missing counter as 0. Pipeline values are
-					// expressions, so every absolute value is wrapped in `$literal`.
+					// that treats a null or missing counter as 0. Pipeline updates need
+					// MongoDB 4.2 or later, as the adapter docs state. Pipeline values
+					// are expressions, so every absolute value is wrapped in `$literal`.
 					let update: Document | Document[];
 					if (increments.length === 0) {
 						update = { $set: assignments };
 					} else {
-						const stage: Document = {};
+						const setExpressions: Document = {};
 						for (const [field, value] of Object.entries(assignments)) {
-							stage[field] = { $literal: value };
+							setExpressions[field] = { $literal: value };
 						}
 						for (const [field, delta] of increments) {
 							if (field.startsWith("$")) {
@@ -1040,9 +1041,11 @@ export const mongodbAdapter = (
 									`incrementOne cannot increment the field "${field}" on MongoDB.`,
 								);
 							}
-							stage[field] = { $add: [{ $ifNull: [`$${field}`, 0] }, delta] };
+							setExpressions[field] = {
+								$add: [{ $ifNull: [`$${field}`, 0] }, delta],
+							};
 						}
-						update = [{ $set: stage }];
+						update = [{ $set: setExpressions }];
 					}
 					const res = await db
 						.collection(model)

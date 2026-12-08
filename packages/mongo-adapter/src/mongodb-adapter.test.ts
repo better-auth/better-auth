@@ -1,3 +1,4 @@
+import type { BetterAuthOptions } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import type { Db } from "mongodb";
 import {
@@ -557,7 +558,7 @@ describe("mongodb-adapter", () => {
 		}));
 		const db = {
 			collection: vi.fn(() => ({ findOneAndUpdate })),
-		} as any;
+		} as unknown as Db;
 		const adapter = mongodbAdapter(db, { transaction: false })(
 			rateLimitOptions,
 		);
@@ -569,8 +570,11 @@ describe("mongodb-adapter", () => {
 			set: { key: "$count" },
 		});
 
-		const pipeline = (findOneAndUpdate.mock.calls[0] as any[])[1];
-		expect(pipeline[0].$set.key).toEqual({ $literal: "$count" });
+		expect(findOneAndUpdate).toHaveBeenCalledWith(
+			{ key: "a" },
+			[{ $set: expect.objectContaining({ key: { $literal: "$count" } }) }],
+			expect.anything(),
+		);
 	});
 
 	it("updateMany reports matched documents even when no value changed", async () => {
@@ -580,7 +584,7 @@ describe("mongodb-adapter", () => {
 		}));
 		const db = {
 			collection: vi.fn(() => ({ updateMany })),
-		} as any;
+		} as unknown as Db;
 		const adapter = mongodbAdapter(db, { transaction: false })(
 			rateLimitOptions,
 		);
@@ -603,7 +607,7 @@ describe("mongodb-adapter", () => {
 				createIndex: vi.fn(async () => "index"),
 				findOneAndUpdate,
 			})),
-		} as any;
+		} as unknown as Db;
 		const adapter = mongodbAdapter(db, { transaction: false })({
 			user: {
 				additionalFields: {
@@ -614,7 +618,7 @@ describe("mongodb-adapter", () => {
 					},
 				},
 			},
-		} as any);
+		} satisfies BetterAuthOptions);
 
 		await adapter.incrementOne({
 			model: "user",

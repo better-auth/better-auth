@@ -301,6 +301,45 @@ describe("createAdapterFactory atomic primitives", () => {
 		expect(incrementOne).not.toHaveBeenCalled();
 	});
 
+	it("increments a field whose onUpdate value would set the same column", async () => {
+		const incrementOne = vi.fn(async () => null);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ incrementOne }),
+			options: {
+				verification: {
+					additionalFields: {
+						attempts: {
+							type: "number",
+							required: false,
+							fieldName: "attempt_count",
+							onUpdate: () => 0,
+						},
+					},
+				},
+			},
+		});
+
+		await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "identifier", value: "token" }],
+			increment: { attempts: 1 },
+			set: { value: "next" },
+		});
+
+		expect(incrementOne).toHaveBeenCalledOnce();
+		expect(incrementOne).toHaveBeenCalledWith(
+			expect.objectContaining({
+				increment: { attempt_count: 1 },
+				set: expect.not.objectContaining({ attempt_count: expect.anything() }),
+			}),
+		);
+		expect(incrementOne).toHaveBeenCalledWith(
+			expect.objectContaining({
+				set: expect.objectContaining({ value: "next" }),
+			}),
+		);
+	});
+
 	it.for([Number.POSITIVE_INFINITY, Number.NaN])(
 		"rejects a non-finite delta (%s) before writing",
 		async (delta) => {

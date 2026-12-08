@@ -1489,16 +1489,42 @@ export const createAdapterFactory =
 
 				const mappedKeys = config.mapKeysTransformInput ?? {};
 				const increment: Record<string, number> = {};
-				const callerFields: Record<string, string> = {};
+				const callerFieldByColumn: Record<string, string> = {};
 				for (const [field, delta] of Object.entries(unsafeIncrement)) {
 					const column =
 						mappedKeys[field] || getFieldName({ model: modelKey, field });
 					increment[column] = delta;
-					callerFields[column] = field;
+					callerFieldByColumn[column] = field;
+				}
+				// Adapters disagree on which assignment wins when one column is both
+				// incremented and set, so the caller cannot request both. Check the
+				// caller's own fields before `onUpdate` adds generated values.
+				const modelFields = schema[modelKey]?.fields ?? {};
+				const overlappingColumn = Object.entries(unsafeSet ?? {})
+					.flatMap(([field, value]) => {
+						if (value === undefined) return [];
+						if (config.disableTransformInput) return [field];
+						// `transformInput` drops fields the schema does not know.
+						const attributes = modelFields[field];
+						return attributes
+							? [mappedKeys[field] || attributes.fieldName || field]
+							: [];
+					})
+					.find((column) => column in callerFieldByColumn);
+				if (overlappingColumn !== undefined) {
+					throw new BetterAuthError(
+						`incrementOne cannot both increment and set "${callerFieldByColumn[overlappingColumn]}" in one call.`,
+					);
 				}
 				let set: Record<string, unknown> | undefined;
 				if (unsafeSet && !config.disableTransformInput) {
-					set = await transformInput(unsafeSet, modelKey, "update");
+					// The increment replaces an `onUpdate` value generated for the
+					// same column.
+					set = Object.fromEntries(
+						Object.entries(
+							await transformInput(unsafeSet, modelKey, "update"),
+						).filter(([column]) => !(column in increment)),
+					);
 				} else {
 					set = unsafeSet;
 				}
@@ -1508,16 +1534,6 @@ export const createAdapterFactory =
 				) {
 					throw new BetterAuthError(
 						"incrementOne resolved to an empty update: every increment/set field was unknown to the schema or transformed away.",
-					);
-				}
-				// Adapters disagree on which assignment wins when one column is both
-				// incremented and set, so the combination is rejected for all of them.
-				const overlap = Object.keys(increment).find(
-					(field) => set?.[field] !== undefined,
-				);
-				if (overlap !== undefined) {
-					throw new BetterAuthError(
-						`incrementOne cannot both increment and set "${callerFields[overlap]}" in one call.`,
 					);
 				}
 				const res = await withSpan(

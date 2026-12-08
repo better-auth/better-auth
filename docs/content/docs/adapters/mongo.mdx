@@ -9,6 +9,10 @@ MongoDB is a popular NoSQL database that is widely used for building scalable an
 
 Before getting started, make sure you have MongoDB 4.2 or later installed and configured. For more information, see [MongoDB Documentation](https://www.mongodb.com/docs/)
 
+<Callout type="warn">
+  The adapter requires MongoDB 4.2 or later. Atomic counter updates use update pipelines, which MongoDB 4.2 introduced. These updates back database-stored rate limits, API key usage limits, and two-factor attempt limits. On MongoDB 4.0 or earlier, they fail with a server error.
+</Callout>
+
 ## Installation
 
 To use the MongoDB adapter, you need to install the `@better-auth/mongo-adapter` package:

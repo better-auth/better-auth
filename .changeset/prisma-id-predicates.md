@@ -2,4 +2,4 @@
 "@better-auth/prisma-adapter": patch
 ---
 
-The Prisma adapter now keeps every condition when a predicate compares the same field twice, and uses an `id` condition as the row key in `delete` and `consumeOne` only when it is a case-sensitive equality. A condition such as `id` not equal to a value was read as the key and could target the row it excluded.
+The Prisma adapter's `delete` and `consumeOne` now use an `id` condition as the record key only when it is a case-sensitive equality. A condition such as `id` not equal to a value used to be read as the key, so the call could delete the record the condition excluded. `delete` with such a condition now removes one record that matches the whole predicate.

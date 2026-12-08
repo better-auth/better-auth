@@ -789,7 +789,7 @@ describe("drizzle-adapter", () => {
 						return { returning };
 					}),
 				}),
-			} as any;
+			} as never;
 			const adapter = adapterFactory(db, { provider: "pg" })({
 				secret: defaultSecret,
 			});
@@ -836,7 +836,7 @@ describe("drizzle-adapter", () => {
 						}),
 					}),
 				}),
-			} as any;
+			} as never;
 			const adapter = adapterFactory(db, { provider: "mysql" })({
 				secret: defaultSecret,
 			});

@@ -1235,4 +1235,61 @@ describe("prisma-adapter", () => {
 			},
 		});
 	});
+
+	it("delete with a non-equality id predicate removes only one matching record", async () => {
+		type Row = { id: string; identifier: string };
+		type Filter = Record<string, unknown>;
+		let rows: Row[] = [
+			{ id: "verification-1", identifier: "token" },
+			{ id: "verification-2", identifier: "token" },
+			{ id: "verification-3", identifier: "token" },
+		];
+		// Evaluates the filter shapes the adapter builds for these predicates.
+		const matches = (row: Row, filter: Filter): boolean =>
+			Object.entries(filter).every(([key, condition]) => {
+				if (key === "AND") {
+					return (condition as Filter[]).every((f) => matches(row, f));
+				}
+				const value = row[key as keyof Row];
+				const { equals, not } = condition as {
+					equals?: string;
+					not?: { equals: string };
+				};
+				if (not) return value !== not.equals;
+				return equals === undefined ? value === condition : value === equals;
+			});
+		const verification = {
+			findFirst: vi.fn(
+				async ({ where }: { where: Filter }) =>
+					rows.find((row) => matches(row, where)) ?? null,
+			),
+			deleteMany: vi.fn(async ({ where }: { where: Filter }) => {
+				const remaining = rows.filter((row) => !matches(row, where));
+				const count = rows.length - remaining.length;
+				rows = remaining;
+				return { count };
+			}),
+			delete: vi.fn(),
+		};
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(async (cb) => cb({ verification })),
+			verification,
+		});
+
+		await adapter.delete({
+			model: "verification",
+			where: [
+				{ field: "identifier", value: "token" },
+				{ field: "id", value: "verification-1", operator: "ne" },
+			],
+		});
+
+		// Deleting by `id = verification-1` would remove the excluded record;
+		// a bulk delete would also remove `verification-3`.
+		expect(rows).toEqual([
+			{ id: "verification-1", identifier: "token" },
+			{ id: "verification-3", identifier: "token" },
+		]);
+		expect(verification.delete).not.toHaveBeenCalled();
+	});
 });

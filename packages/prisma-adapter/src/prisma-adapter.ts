@@ -467,6 +467,42 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					...(orClause.length ? { OR: orClause } : {}),
 				};
 			};
+			// Deletes the first row `where` selects and returns it, or returns null.
+			// The delete repeats `where` with the selected id, so it removes at most
+			// that row and only while it still matches.
+			const deleteSelectedRow = async (
+				client: PrismaClientInternal,
+				model: string,
+				modelKey: string,
+				where: Where[],
+			): Promise<Record<string, unknown> | null> => {
+				const target = await client[model]!.findFirst({
+					where: convertWhereClause({
+						model: modelKey,
+						where,
+						action: "findOne",
+					}),
+				});
+				if (!target) return null;
+				const idField = getFieldName({ model: modelKey, field: "id" });
+				const result = await client[model]!.deleteMany({
+					where: convertWhereClause({
+						model: modelKey,
+						where: [
+							...where,
+							{
+								field: "id",
+								value: target[idField] ?? target.id,
+								operator: "eq",
+								connector: "AND",
+								mode: "sensitive",
+							},
+						],
+						action: "deleteMany",
+					}),
+				});
+				return result?.count > 0 ? target : null;
+			};
 
 			return {
 				async create({ model, modelKey = model, data: values, select }) {
@@ -697,8 +733,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					}
 					// Prisma's delete() requires a WhereUniqueInput (unique/primary key field).
 					// When deleting by non-unique fields (e.g. identifier), fall back to deleteMany.
-					const hasIdField = where?.some(isIdEquality);
-					if (!hasIdField) {
+					if (!where?.some((w) => w.field === "id")) {
 						const whereClause = convertWhereClause({
 							model: modelKey,
 							where,
@@ -707,6 +742,21 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						await db[model].deleteMany({
 							where: whereClause,
 						});
+						return;
+					}
+					// Any other `id` condition, such as `id` not equal to a value, still
+					// deletes a single record: the first one the predicate selects.
+					if (!where.some(isIdEquality)) {
+						const deleteSelected = (tx: PrismaClient) =>
+							deleteSelectedRow(
+								tx as PrismaClientInternal,
+								model,
+								modelKey,
+								where,
+							);
+						await (inTransaction || typeof db.$transaction !== "function"
+							? deleteSelected(db)
+							: db.$transaction(deleteSelected));
 						return;
 					}
 					const whereClause = convertWhereClause({
@@ -751,9 +801,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					// FIXME(consume-one-prisma-locking): Prisma has no portable
 					// row-locking API for findFirst. Add provider-specific locking
 					// when a breaking adapter contract can expose it cleanly.
-					const idField = getFieldName({ model: modelKey, field: "id" });
-					const hasIdField = where?.some(isIdEquality);
-					if (hasIdField) {
+					if (where?.some(isIdEquality)) {
 						const whereClause = convertWhereClause({
 							model: modelKey,
 							where,
@@ -768,39 +816,13 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						}
 					}
 
-					const findWhere = convertWhereClause({
-						model: modelKey,
-						where,
-						action: "findOne",
-					});
-					const claimFromTransaction = async (tx: PrismaClient) => {
-						const target = await (tx as any)[model].findFirst({
-							where: findWhere,
-						});
-						if (!target) return null;
-						try {
-							const result = await (tx as any)[model].deleteMany({
-								where: convertWhereClause({
-									model: modelKey,
-									where: [
-										...(where ?? []),
-										{
-											field: "id",
-											value: target[idField] ?? target.id,
-											operator: "eq",
-											connector: "AND",
-											mode: "sensitive",
-										},
-									],
-									action: "deleteMany",
-								}),
-							});
-							return result?.count > 0 ? (target as any) : null;
-						} catch (e: any) {
-							if (isPrismaNotFoundError(e)) return null;
-							throw e;
-						}
-					};
+					const claimFromTransaction = (tx: PrismaClient) =>
+						deleteSelectedRow(
+							tx as PrismaClientInternal,
+							model,
+							modelKey,
+							where ?? [],
+						);
 					return inTransaction || typeof db.$transaction !== "function"
 						? claimFromTransaction(db)
 						: db.$transaction(claimFromTransaction);
@@ -828,7 +850,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					// transaction and update by id. Either way the original guard stays in
 					// the where, so a racer that invalidated it (e.g. remaining dropped to
 					// 0) yields P2025 and we report no mutation.
-					const hasIdField = where?.some(isIdEquality);
+					const hasIdEquality = where?.some(isIdEquality);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					// `{ increment }` leaves a NULL counter NULL, so counters the
 					// schema allows to be NULL need a separate first write. The keys
@@ -848,19 +870,22 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							: { [field]: null };
 					const isNotNull = (field: string) => ({ [field]: { not: null } });
 					const withConditions = (
-						uniqueWhere: Record<string, any>,
+						uniqueWhere: Record<string, unknown>,
 						conditions: Record<string, unknown>[],
 					) =>
 						conditions.length === 0
 							? uniqueWhere
 							: {
 									...uniqueWhere,
-									AND: [...(uniqueWhere.AND ?? []), ...conditions],
+									AND: [
+										...(Array.isArray(uniqueWhere.AND) ? uniqueWhere.AND : []),
+										...conditions,
+									],
 								};
 
 					const updateRow = async (
 						client: PrismaClientInternal,
-						uniqueWhere: Record<string, any>,
+						uniqueWhere: Record<string, unknown>,
 						rowData: Record<string, unknown>,
 					): Promise<Record<string, unknown> | null> => {
 						try {
@@ -876,10 +901,10 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						}
 					};
 					// The guarded single-row where, or null when no row matches.
-					const resolveTarget = async (
+					const resolveTargetWhere = async (
 						client: PrismaClientInternal,
-					): Promise<Record<string, any> | null> => {
-						if (hasIdField) {
+					): Promise<Record<string, unknown> | null> => {
+						if (hasIdEquality) {
 							return (
 								convertWhereClause({
 									model: modelKey,
@@ -917,7 +942,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					const mutate = async (tx: PrismaClient) => {
 						const client = tx as PrismaClientInternal;
 						if (nullableCounters.length === 0) {
-							const uniqueWhere = await resolveTarget(client);
+							const uniqueWhere = await resolveTargetWhere(client);
 							return uniqueWhere ? updateRow(client, uniqueWhere, data) : null;
 						}
 						// Each write is one guarded statement evaluated by the database,
@@ -925,7 +950,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						// retry from spinning on a stale snapshot under MySQL's
 						// REPEATABLE READ.
 						for (let attempt = 0; attempt < MAX_INCREMENT_ATTEMPTS; attempt++) {
-							const uniqueWhere = await resolveTarget(client);
+							const uniqueWhere = await resolveTargetWhere(client);
 							if (!uniqueWhere) return null;
 							// Usual case: every nullable counter already holds a number.
 							const incremented = await updateRow(
@@ -965,7 +990,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						}
 						// Exhausted attempts can also mean the guard stopped matching,
 						// which is a normal miss rather than contention.
-						const uniqueWhere = await resolveTarget(client);
+						const uniqueWhere = await resolveTargetWhere(client);
 						if (
 							!uniqueWhere ||
 							!(await client[model]!.findFirst({ where: uniqueWhere }))
@@ -978,7 +1003,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					};
 
 					if (
-						hasIdField ||
+						hasIdEquality ||
 						inTransaction ||
 						typeof db.$transaction !== "function"
 					) {
