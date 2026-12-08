@@ -1,4 +1,5 @@
 ---
+icon: pluginsJWT
 title: JWT
 description: Authenticate users with JWT tokens in services that can't use the session
 ---
@@ -7,6 +8,12 @@ The JWT plugin provides endpoints to retrieve a JWT token and a JWKS endpoint to
 
 <Callout type="info">
   This plugin is not meant as a replacement for the session. It's meant to be used for services that require JWT tokens. If you're looking to use JWT tokens for authentication, check out the [Bearer Plugin](/docs/plugins/bearer).
+</Callout>
+
+<Callout type="info">
+  The JWT plugin's `/token` endpoint and `set-auth-jwt` header produce JWKS-verifiable JWTs for external services. They are separate from Better Auth's primary `session_token` cookie.
+
+  If you enable `session.cookieCache.strategy = "jwt"`, the `session_data` cookie still uses HS256 with your Better Auth secret by default. To make that cookie-cache JWT verifiable with the JWT plugin's JWKS too, set `sessionCookieCache: true` on `jwt()`.
 </Callout>
 
 ## Installation
@@ -137,6 +144,10 @@ Since this key is not subject to frequent changes, it can be cached indefinitely
 The key ID (`kid`) that was used to sign a JWT is included in the header of the token.
 In case a JWT with a different `kid` is received, it is recommended to fetch the JWKS again.
 
+When the OAuth provider signs tokens with the JWT plugin, verifiers in the same process as the auth server read the keys directly instead of requesting `/jwks`, unless `jwks.remoteUrl` is set. These include the provider's introspection, revocation, and end-session endpoints, `oauthProviderResourceClient(auth)`, and `requireMcpAuth`. The read skips the router, so hooks and rate limits on `/jwks` do not apply to it. Passing an explicit `jwksUrl` to `oauthProviderResourceClient(auth)` or `requireMcpAuth` fetches the keys over HTTP instead.
+
+Access tokens are JWTs only when the client requests a `resource` and `disableJwtPlugin` is off. Otherwise they are opaque, and have no signing keys to read. Verify opaque tokens by introspection with `remoteVerify` in `oauthProviderResourceClient` or `createMcpProtectedRequestHandler`; `requireMcpAuth` verifies JWT access tokens only.
+
 ```json
   {
     "keys": [
@@ -214,10 +225,13 @@ const payload = await validateToken(token)
 
 ### OAuth Provider Mode
 
-If you are making your system oAuth compliant (such as when utilizing the OIDC or MCP plugins), you **MUST** disable the `/token` endpoint (oAuth equivalent `/oauth2/token`) and disable setting the jwt header (oAuth equivalent `/oauth2/userinfo`).
+When you use the [OAuth Provider](/docs/plugins/oauth-provider) or [MCP](/docs/plugins/mcp) plugin, disable both ways the JWT plugin hands session JWTs to the browser: the `/token` endpoint and the `set-auth-jwt` header. OAuth clients get tokens from `/oauth2/token` and claims from `/oauth2/userinfo`, so they need neither.
+
+Session JWTs are signed with the same keys as OAuth access tokens, and by default they carry the auth server's URL as both `iss` and `aud`. A resource server that checks only signature, issuer, and audience can therefore accept a signed-in user's session JWT as an access token, without any client, consent, or scope. Disabling both paths removes that token from the browser. Resource servers should also reject tokens that are not OAuth access tokens; see [Protect your API](/docs/plugins/oauth-provider/resource-server#verify-access-tokens).
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth";
+import { jwt } from "better-auth/plugins";
 
 betterAuth({
   disabledPaths: [
@@ -228,6 +242,8 @@ betterAuth({
   })]
 })
 ```
+
+In 1.7, the provider's own endpoints recognize a JWT access token by its `azp` claim, not by its `typ` header. Introspection, UserInfo, and `requireMcpAuth` from the [MCP](/docs/plugins/mcp) plugin accept a JWT signed with these keys that carries `azp` and an accepted `aud`; UserInfo also requires the `openid` scope and a `sub` that names an existing user. A JWT that your code signs with `auth.api.signJWT` and that carries `azp` can therefore work as an access token for that client, with the `scope` its payload names. Never sign a payload that carries `azp`, and remove `azp` from any payload built from input you did not write. The gap is closed in 1.8: introspection and UserInfo require `typ: "at+jwt"`, and so does `requireMcpAuth` unless you set `jwksUrl`. With `jwksUrl` set, `requireMcpAuth` still verifies the token locally and requires only `azp`.
 
 ### Remote JWKS Url
 
@@ -309,6 +325,7 @@ Implementers:
 * `remoteUrl` must be defined if using the `sign` function. This shall store all active keys, not just the current one.
 * If using localized approach, ensure server uses the latest private key when rotated. Depending on deployment, the server may need to be restarted.
 * When using remote approach, verify the payload is unchanged after transit. Use integrity validation like CRC32 or SHA256 checks if available.
+* Apply the optional `header` argument to the signed header. The OAuth provider passes `typ: "at+jwt"` for access tokens, and resource servers that check `typ`, as [RFC 9068 §4](https://datatracker.ietf.org/doc/html/rfc9068#section-4) requires, reject an access token without it. In 1.8, the provider's own endpoints reject it too, and so does `requireMcpAuth` unless you set `jwksUrl`.
 
 #### Localized Signing
 
@@ -321,13 +338,14 @@ jwt({
     },
   },
   jwt: {
-    sign: async (jwtPayload: JWTPayload) => {
+    sign: async (jwtPayload: JWTPayload, header) => {
       // this is pseudocode
       return await new SignJWT(jwtPayload)
         .setProtectedHeader({
           alg: "EdDSA",
           kid: process.env.currentKid,
           typ: "JWT",
+          ...header, // carries typ: "at+jwt" for OAuth access tokens
         })
         .sign(process.env.clientPrivateKey);
     },
@@ -348,9 +366,10 @@ jwt({
     },
   },
   jwt: {
-    sign: async (jwtPayload: JWTPayload) => {
+    sign: async (jwtPayload: JWTPayload, header) => {
       // this is pseudocode
-      const headers = JSON.stringify({ kid: '123', alg: 'ES256', typ: 'JWT' })
+      // `header` carries typ: "at+jwt" for OAuth access tokens
+      const headers = JSON.stringify({ kid: '123', alg: 'ES256', typ: 'JWT', ...header })
       const payload = JSON.stringify(jwtPayload)
       const encodedHeaders = Buffer.from(headers).toString('base64url')
       const encodedPayload = Buffer.from(payload).toString('base64url')
@@ -393,6 +412,18 @@ export const jwksTableFields = [
 		type: "string",
 		description: "The private part of the web key",
 	},
+    {
+		name: "alg",
+		type: "string",
+		description: "The JWS algorithm this web key signs with",
+        isOptional: true,
+	},
+    {
+		name: "crv",
+		type: "string",
+		description: "The elliptic curve this web key was generated on",
+        isOptional: true,
+	},
 	{
 		name: "createdAt",
 		type: "Date",
@@ -414,6 +445,18 @@ export const jwksTableFields = [
 
 ## Options
 
+### Session cookie cache
+
+Set `sessionCookieCache` to `true` to sign JWT session cookie cache values with the plugin's locally managed keys. This requires `session.cookieCache.strategy` to be set to `"jwt"`.
+
+```ts title="auth.ts"
+jwt({
+  sessionCookieCache: true
+})
+```
+
+With an ML-DSA key, each cookie cache value is larger than one 4 KB cookie, so Better Auth splits it across several `session_data` cookies. With `ML-DSA-87` the `Cookie` request header grows to about 7.4 KB, close to the 8 KB per-header limit some proxies apply by default. To keep the cookie smaller, leave `sessionCookieCache` off and set `session.cookieCache.strategy` to `"compact"` or `"jwe"`.
+
 ### Algorithm of the Key Pair
 
 The algorithm used for the generation of the key pair. The default is **EdDSA** with the **Ed25519** curve. Below are the available options:
@@ -431,16 +474,26 @@ jwt({
 
 #### EdDSA
 
-* **Default Curve**: `Ed25519`
 * **Optional Property**: `crv`
-  * Available options: `Ed25519`, `Ed448`
+  * Available options: `Ed25519`
   * Default: `Ed25519`
 
 #### ES256
 
+* ECDSA with the P-256 curve
 * No additional properties
 
-#### RSA256
+#### ES384
+
+* ECDSA with the P-384 curve
+* No additional properties
+
+#### ES512
+
+* ECDSA with the P-521 curve
+* No additional properties
+
+#### RS256
 
 * **Optional Property**: `modulusLength`
   * Expects a number
@@ -452,15 +505,46 @@ jwt({
   * Expects a number
   * Default: `2048`
 
-#### ECDH-ES
+#### ML-DSA-44, ML-DSA-65, ML-DSA-87
 
-* **Optional Property**: `crv`
-  * Available options: `P-256`, `P-384`, `P-521`
-  * Default: `P-256`
-
-#### ES512
-
+* ML-DSA post-quantum signatures (FIPS 204), published in the JWKS as `AKP` keys (RFC 9964)
 * No additional properties
+
+```ts title="auth.ts"
+jwt({
+  jwks: {
+    keyPairConfig: {
+      alg: "ML-DSA-65"
+    }
+  }
+})
+```
+
+The three parameter sets go from smallest to strongest. Deployments that follow NSA CNSA 2.0 or the Australian ISM should use `ML-DSA-87`.
+
+ML-DSA needs a runtime whose Web Crypto API supports it:
+
+* Node.js 24.7 or later, built with OpenSSL 3.5 or later. Node.js marks these Web Crypto algorithms as Stability 1.1 (Active development), and Node.js 24 prints an `ExperimentalWarning` when one is used.
+* Bun 1.4.0 or later
+* Deno 2.8.3 or later for ML-DSA JWK import and export. [Deno 2.8.3 release notes](https://github.com/denoland/deno/releases/tag/v2.8.3)
+* Cloudflare Workers with the `webcrypto_modern_algorithms` compatibility flag
+
+If your runtime lacks support for the configured ML-DSA variant, a server-side call surfaces Web Crypto's `NotSupportedError` when Better Auth generates the key (for example, on the first JWKS request) or imports the private key for signing. Enable ML-DSA support in your runtime before using that variant.
+
+ML-DSA keys and signatures are larger than classical ones. The example `/token` sizes depend on the payload, which includes the full session user by default or the claims you return from `definePayload`.
+
+| `alg`       | Public key in the JWKS | Signature | JWT from `/token` |
+| ----------- | ---------------------- | --------- | ----------------- |
+| `EdDSA`     | 0.1 KB                 | 0.1 KB    | 0.6 KB            |
+| `ML-DSA-44` | 1.8 KB                 | 3.2 KB    | 3.8 KB            |
+| `ML-DSA-65` | 2.6 KB                 | 4.4 KB    | 4.9 KB            |
+| `ML-DSA-87` | 3.5 KB                 | 6.2 KB    | 6.7 KB            |
+
+When the [OAuth provider](/docs/plugins/oauth-provider) signs ID tokens with an ML-DSA key, it computes the `at_hash` claim with SHAKE256, as the [OpenID Connect Token Hash Algorithms draft](https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2) specifies. Relying parties that check `at_hash` must support that digest.
+
+<Callout>
+  Some JWKS libraries reject the whole key set when it contains a key type they don't recognize, which also stops them from verifying tokens signed by your other keys. Before you add an ML-DSA key, check that the services verifying your tokens accept `AKP` keys.
+</Callout>
 
 ### Disable private key encryption
 
@@ -516,6 +600,8 @@ jwt({
 
 If none is given, the `BASE_URL` is used as the issuer and the audience is set to the `BASE_URL`. The expiration time is set to 15 minutes.
 
+Without a configured `baseURL`, direct `auth.api` calls have no issuer or audience to use, and the plugin logs a warning. Set `baseURL`, or set `issuer` and `audience` here.
+
 ```ts title="auth.ts"
 jwt({
   jwt: {
@@ -550,3 +636,7 @@ jwt({
   }
 })
 ```
+
+When a verifier in the same process reads the keys, `getJwks` receives the request being verified in `ctx.request` and `ctx.headers`. That applies to introspection, revocation, end-session, and `requireMcpAuth`. `oauthProviderResourceClient(auth)` does not pass its request to `getJwks`, so there `ctx` carries only the auth context in `ctx.context`.
+
+Because `getJwks` can return different keys for each request, such as per tenant, these verifiers do not cache its result. They call it on every verification, so cache inside your store if reads are expensive. Keep any such cache keyed by whatever your store selects keys by.

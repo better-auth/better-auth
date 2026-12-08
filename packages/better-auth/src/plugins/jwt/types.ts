@@ -4,6 +4,15 @@ import type { InferOptionSchema, Session, User } from "../../types";
 import type { schema } from "./schema";
 
 export interface JwtOptions {
+	/**
+	 * Use the JWT plugin's locally managed signing keys for JWT session cookie
+	 * cache values.
+	 *
+	 * Requires `session.cookieCache.strategy` to be set to `"jwt"`.
+	 *
+	 * @default false
+	 */
+	sessionCookieCache?: boolean | undefined;
 	jwks?:
 		| {
 				/**
@@ -22,6 +31,33 @@ export interface JwtOptions {
 				 * @default { alg: 'EdDSA', crv: 'Ed25519' }
 				 */
 				keyPairConfig?: JWKOptions | undefined;
+				/**
+				 * Additional key pair configurations to provision so per-resource
+				 * `signingAlgorithm` overrides (see the OAuth provider plugin's
+				 * resource entity) can resolve a key for algorithms other than
+				 * {@link keyPairConfig}.
+				 *
+				 * Lazily minted: the first `signJWT` call that pins an algorithm
+				 * present here mints the row on demand. Subsequent calls reuse it.
+				 * This avoids needing to coordinate with migration ordering at
+				 * plugin init — entries here are only materialized after the
+				 * `jwks` table exists.
+				 *
+				 * Algorithms not present in either {@link keyPairConfig} or this
+				 * list will throw with a descriptive error message identifying
+				 * the configured default, so misconfiguration is diagnosable.
+				 *
+				 * @example
+				 * ```ts
+				 * jwt({
+				 *   jwks: {
+				 *     keyPairConfig: { alg: "EdDSA" },
+				 *     keyPairConfigs: [{ alg: "ES256" }, { alg: "RS256" }],
+				 *   },
+				 * })
+				 * ```
+				 */
+				keyPairConfigs?: readonly JWKOptions[] | undefined;
 				/**
 				 * Disable private key encryption
 				 * @description Disable the encryption of the private key in the database
@@ -110,10 +146,30 @@ export interface JwtOptions {
 				 * MUST be defined within this function.
 				 * You can safely define the header `typ: 'JWT'`.
 				 *
+				 * The optional `header` argument carries extra protected-header
+				 * parameters the caller requires (e.g. `typ: "logout+jwt"` for
+				 * OIDC Back-Channel Logout). Merge them into the signed header so
+				 * such profiles stay conformant; `alg`/`kid` remain yours to set.
+				 *
+				 * The optional `signingConfig` third argument carries the
+				 * per-call signing overrides (e.g. an OAuth protected resource pinned
+				 * to a specific kid/alg). Implementations are free to ignore
+				 * it for backward compatibility, but remote KMS integrations
+				 * SHOULD honor it so per-resource pinning works end-to-end.
+				 *
 				 * @requires jwks.remoteUrl
 				 * @invalidates other jwt.* options
 				 */
-				sign?: ((payload: JWTPayload) => Awaitable<string>) | undefined;
+				sign?:
+					| ((
+							payload: JWTPayload,
+							header?: { typ?: string; cty?: string },
+							signingConfig?: {
+								signingKeyId?: string | undefined;
+								signingAlgorithm?: JWSAlgorithms | undefined;
+							},
+					  ) => Awaitable<string>)
+					| undefined;
 		  }
 		| undefined;
 
@@ -183,8 +239,16 @@ export type JWKOptions =
 			crv?: never | undefined; // Only one valid option, no need for crv
 	  }
 	| {
+			alg: "ES384"; // ECDSA with P-384 curve
+			crv?: never | undefined; // Only P-384 for ES384
+	  }
+	| {
 			alg: "ES512"; // ECDSA with P-521 curve
 			crv?: never | undefined; // Only P-521 for ES512
+	  }
+	| {
+			alg: "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87"; // ML-DSA (FIPS 204), AKP key
+			crv?: never | undefined; // AKP keys have no curve
 	  }
 	| {
 			alg: "PS256"; // RSA-PSS with SHA-256
@@ -204,5 +268,18 @@ export interface Jwk {
 	createdAt: Date;
 	expiresAt?: Date;
 	alg?: JWSAlgorithms | undefined;
-	crv?: ("Ed25519" | "P-256" | "P-521") | undefined;
+	crv?: ("Ed25519" | "P-256" | "P-384" | "P-521") | undefined;
+}
+
+/**
+ * A fully resolved signing key ready for JWT signing.
+ * Produced by `resolveSigningKey`, consumed by `signJWT`.
+ * Separates key resolution from signing so callers can
+ * read the `alg` before constructing the JWT payload
+ * (required for OIDC hash claims like at_hash).
+ */
+export interface ResolvedSigningKey {
+	alg: string;
+	kid: string;
+	privateKey: CryptoKey | Uint8Array;
 }

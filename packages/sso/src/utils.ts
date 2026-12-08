@@ -1,6 +1,11 @@
 import { X509Certificate } from "node:crypto";
 import { getHostname } from "tldts";
 
+const unsafeSAMLRedirectPathPrefix = /^\/(?:\/|\\|%2f|%5c)/i;
+
+export const isSafeSAMLRedirectPath = (url: string): boolean =>
+	url.startsWith("/") && !unsafeSAMLRedirectPathPrefix.test(url);
+
 /**
  * Safely parses a value that might be a JSON string or already a parsed object.
  * This handles cases where ORMs like Drizzle might return already parsed objects
@@ -45,18 +50,6 @@ export const domainMatches = (searchDomain: string, domainList: string) => {
 		(domain) => search === domain || search.endsWith(`.${domain}`),
 	);
 };
-
-/**
- * Strictly parse a provider-supplied email-verification claim.
- *
- * OIDC userInfo, OIDC id-token, and SAML attribute values are frequently
- * strings, so a loose `Boolean(value)` or truthy fallback treats the string
- * `"false"` as verified. Only a boolean `true` or the exact string `"true"`
- * count as verified; every other value, including `"false"`, `"0"`, `""`,
- * numbers, arrays, and objects, is unverified.
- */
-export const parseProviderEmailVerified = (value: unknown): boolean =>
-	value === true || value === "true";
 
 /**
  * Validates email domain against allowed domain(s).

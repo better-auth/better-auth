@@ -1,38 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import type { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAuthClient } from "../../client";
 import { inferAdditionalFields } from "../../client/plugins";
 import { getTestInstance } from "../../test-utils/test-instance";
-import type { Account, Session } from "../../types";
+import type { Account, BetterAuthOptions, Session } from "../../types";
 
-describe("updateUser", async () => {
-	const sendChangeEmail = vi.fn();
-	let emailVerificationToken = "";
-	const { client, testUser, sessionSetter, db, signInWithTestUser } =
-		await getTestInstance({
-			emailVerification: {
-				async sendVerificationEmail({ user, url, token }) {
-					emailVerificationToken = token;
-				},
-			},
-			user: {
-				changeEmail: {
-					enabled: true,
-					sendChangeEmailConfirmation: async ({
-						user,
-						newEmail,
-						url,
-						token,
-					}) => {
-						sendChangeEmail(user, newEmail, url, token);
-					},
-				},
-			},
-		});
-	// Sign in once for all tests in this describe block
-	const { runWithUser: globalRunWithClient } = await signInWithTestUser();
-
+describe("updateUser", () => {
 	it("should update the user's name", async () => {
-		await globalRunWithClient(async () => {
+		const { client, signInWithTestUser } = await getTestInstance();
+		const { runWithUser } = await signInWithTestUser();
+		await runWithUser(async () => {
 			const updated = await client.updateUser({
 				name: "newName",
 				image: "https://example.com/image.jpg",
@@ -44,7 +21,11 @@ describe("updateUser", async () => {
 	});
 
 	it("should unset image", async () => {
-		await globalRunWithClient(async () => {
+		const { client, signInWithTestUser } = await getTestInstance(undefined, {
+			testUser: { image: "https://example.com/image.jpg" },
+		});
+		const { runWithUser } = await signInWithTestUser();
+		await runWithUser(async () => {
 			await client.updateUser({
 				image: null,
 			});
@@ -53,7 +34,26 @@ describe("updateUser", async () => {
 		});
 	});
 
-	it("should not update user email immediately (default secure flow)", async () => {
+	it("should change email only after confirming both addresses", async () => {
+		let confirmationToken = "";
+		let verificationToken = "";
+		const sendChangeEmailConfirmation = vi.fn(
+			async ({ token }: { token: string }) => {
+				confirmationToken = token;
+			},
+		);
+		const sendVerificationEmail = vi.fn(
+			async ({ token }: { token: string }) => {
+				verificationToken = token;
+			},
+		);
+		const { client, testUser, db, signInWithTestUser } = await getTestInstance({
+			emailVerification: { sendVerificationEmail },
+			user: {
+				changeEmail: { enabled: true, sendChangeEmailConfirmation },
+			},
+		});
+		const { runWithUser } = await signInWithTestUser();
 		// Ensure user is verified to trigger the confirmation flow
 		await db.update({
 			model: "user",
@@ -69,7 +69,7 @@ describe("updateUser", async () => {
 		});
 
 		const newEmail = "new-email@email.com";
-		await globalRunWithClient(async () => {
+		await runWithUser(async () => {
 			await client.changeEmail({
 				newEmail,
 			});
@@ -78,31 +78,26 @@ describe("updateUser", async () => {
 			expect(sessionRes.data?.user.email).not.toBe(newEmail);
 			expect(sessionRes.data?.user.email).toBe(testUser.email);
 		});
-	});
+		expect(sendChangeEmailConfirmation).toHaveBeenCalledOnce();
+		expect(sendChangeEmailConfirmation).toHaveBeenCalledWith(
+			expect.objectContaining({
+				user: expect.objectContaining({ email: testUser.email }),
+				newEmail,
+			}),
+			expect.anything(),
+		);
+		expect(confirmationToken).not.toBe("");
 
-	it("should verify email change (flow with confirmation)", async () => {
-		// The previous test triggered changeEmail.
-		// Since testUser is verified, and sendChangeEmailVerification is provided,
-		// it should have sent a confirmation email to the OLD email.
-
-		expect(sendChangeEmail).toHaveBeenCalled();
-		const call = sendChangeEmail.mock.calls[0];
-		const token = call?.[3]; // token is 4th arg
-		if (!token) throw new Error("Token not found");
-
-		await globalRunWithClient(async () => {
-			// 1. Verify the confirmation token (sent to old email)
+		await runWithUser(async () => {
 			const res = await client.verifyEmail({
 				query: {
-					token: token,
+					token: confirmationToken,
 				},
 			});
 			expect(res.data?.status).toBe(true);
 
-			// This should trigger sending verification to the NEW email.
-			// emailVerification.sendVerificationEmail should have been called.
-			// We captured this in emailVerificationToken variable in setup.
-			expect(emailVerificationToken).toBeDefined();
+			expect(sendVerificationEmail).toHaveBeenCalledOnce();
+			expect(verificationToken).not.toBe("");
 
 			// User email should STILL be old email
 			const sessionRes = await client.getSession();
@@ -111,41 +106,186 @@ describe("updateUser", async () => {
 			// 2. Verify the new email token
 			const res2 = await client.verifyEmail({
 				query: {
-					token: emailVerificationToken,
+					token: verificationToken,
 				},
 			});
 			expect(res2.data?.status).toBe(true);
 
 			// NOW user email should be updated
 			const sessionRes2 = await client.getSession();
-			expect(sessionRes2.data?.user.email).toBe("new-email@email.com");
+			expect(sessionRes2.data?.user.email).toBe(newEmail);
 			expect(sessionRes2.data?.user.emailVerified).toBe(true);
 		});
 	});
 
 	it("should update the user's password", async () => {
-		const newEmail = "new-email@email.com"; // User email is now this
-		await globalRunWithClient(async () => {
+		const { client, testUser, signInWithTestUser } = await getTestInstance();
+		const { runWithUser } = await signInWithTestUser();
+		await runWithUser(async () => {
 			const updated = await client.changePassword({
 				newPassword: "newPassword",
 				currentPassword: testUser.password,
 				revokeOtherSessions: true,
 			});
-			expect(updated).toBeDefined();
+			expect(updated.data?.token).toEqual(expect.any(String));
 		});
 		const signInRes = await client.signIn.email({
-			email: newEmail,
+			email: testUser.email,
 			password: "newPassword",
 		});
 		expect(signInRes.data?.user).toBeDefined();
 		const signInCurrentPassword = await client.signIn.email({
-			email: testUser.email, // Old email
+			email: testUser.email,
 			password: testUser.password,
 		});
 		expect(signInCurrentPassword.data).toBeNull();
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11597
+	 */
+	describe("with revokeOtherSessions, when a step fails", () => {
+		async function setup(options?: Parameters<typeof getTestInstance>[0]) {
+			const instance = await getTestInstance(options);
+			const { headers } = await instance.signInWithTestUser();
+			const ctx = await instance.auth.$context;
+			const changePassword = () =>
+				instance.client.changePassword({
+					newPassword: "newPassword",
+					currentPassword: instance.testUser.password,
+					revokeOtherSessions: true,
+					fetchOptions: { headers },
+				});
+			const signInWith = (password: string) =>
+				instance.client.signIn.email({
+					email: instance.testUser.email,
+					password,
+				});
+			const getExistingSession = () =>
+				instance.auth.api.getSession({ headers });
+			return {
+				...instance,
+				ctx,
+				changePassword,
+				signInWith,
+				getExistingSession,
+			};
+		}
+
+		it("keeps the old password when revocation fails", async () => {
+			const { ctx, testUser, changePassword, signInWith, getExistingSession } =
+				await setup();
+			vi.spyOn(ctx.internalAdapter, "deleteUserSessions").mockRejectedValue(
+				new Error("session store unavailable"),
+			);
+
+			expect((await changePassword()).error?.status).toBe(500);
+			expect((await signInWith("newPassword")).error?.status).toBe(401);
+			expect((await signInWith(testUser.password)).data).not.toBeNull();
+			expect(await getExistingSession()).not.toBeNull();
+		});
+
+		it("keeps existing sessions when the password write fails", async () => {
+			const { ctx, testUser, changePassword, signInWith, getExistingSession } =
+				await setup();
+			vi.spyOn(ctx.internalAdapter, "updateAccount").mockRejectedValue(
+				new Error("database unavailable"),
+			);
+
+			expect((await changePassword()).error?.status).toBe(500);
+			expect(await getExistingSession()).not.toBeNull();
+			expect((await signInWith(testUser.password)).data).not.toBeNull();
+		});
+
+		it("keeps the old password and sessions when the replacement session cannot be created", async () => {
+			const { ctx, testUser, changePassword, signInWith, getExistingSession } =
+				await setup();
+			const createSession = vi
+				.spyOn(ctx.internalAdapter, "createSession")
+				.mockResolvedValue(null as never);
+
+			expect((await changePassword()).error?.status).toBe(500);
+			createSession.mockRestore();
+			expect(await getExistingSession()).not.toBeNull();
+			expect((await signInWith("newPassword")).error?.status).toBe(401);
+			expect((await signInWith(testUser.password)).data).not.toBeNull();
+		});
+
+		it("keeps the old password when secondary storage cannot store the replacement session", async () => {
+			const store = new Map<string, string>();
+			let failWrites = false;
+			const { testUser, changePassword, signInWith } = await setup({
+				secondaryStorage: {
+					set(key, value) {
+						if (failWrites) throw new Error("storage unavailable");
+						store.set(key, value);
+					},
+					get(key) {
+						return store.get(key) || null;
+					},
+					getAndDelete(key) {
+						const value = store.get(key) || null;
+						store.delete(key);
+						return value;
+					},
+					increment(key) {
+						const count = Number(store.get(key) ?? 0) + 1;
+						store.set(key, String(count));
+						return count;
+					},
+					delete(key) {
+						store.delete(key);
+					},
+				},
+			});
+			failWrites = true;
+
+			expect((await changePassword()).error?.status).toBe(500);
+			failWrites = false;
+			expect((await signInWith("newPassword")).error?.status).toBe(401);
+			expect((await signInWith(testUser.password)).data).not.toBeNull();
+		});
+
+		it("does not cache the replacement session when the transaction fails", async () => {
+			const store = new Map<string, string>();
+			const { ctx, changePassword } = await setup({
+				secondaryStorage: {
+					set(key, value) {
+						store.set(key, value);
+					},
+					get(key) {
+						return store.get(key) || null;
+					},
+					getAndDelete(key) {
+						const value = store.get(key) || null;
+						store.delete(key);
+						return value;
+					},
+					increment(key) {
+						const count = Number(store.get(key) ?? 0) + 1;
+						store.set(key, String(count));
+						return count;
+					},
+					delete(key) {
+						store.delete(key);
+					},
+				},
+				session: { storeSessionInDatabase: true },
+			});
+			const transaction = ctx.adapter.transaction;
+			vi.spyOn(ctx.adapter, "transaction").mockImplementation(async (cb) => {
+				await transaction(cb);
+				throw new Error("commit failed");
+			});
+			const keysBefore = [...store.keys()].sort();
+
+			expect((await changePassword()).error?.status).toBe(500);
+			expect([...store.keys()].sort()).toEqual(keysBefore);
+		});
+	});
+
 	it("should update account's updatedAt when changing password", async () => {
+		const { client, sessionSetter, db } = await getTestInstance();
 		const newHeaders = new Headers();
 		await client.signUp.email({
 			name: "Test User",
@@ -219,6 +359,7 @@ describe("updateUser", async () => {
 	});
 
 	it("should not update password if current password is wrong", async () => {
+		const { client, sessionSetter } = await getTestInstance();
 		const newHeaders = new Headers();
 		await client.signUp.email({
 			name: "name",
@@ -244,7 +385,10 @@ describe("updateUser", async () => {
 	});
 
 	it("should revoke other sessions", async () => {
-		await globalRunWithClient(async (headers) => {
+		const { client, testUser, sessionSetter, signInWithTestUser } =
+			await getTestInstance();
+		const { runWithUser } = await signInWithTestUser();
+		await runWithUser(async (headers) => {
 			const newHeaders = new Headers();
 			await client.changePassword({
 				newPassword: "newPassword",
@@ -263,6 +407,79 @@ describe("updateUser", async () => {
 			// because revokeOtherSessions should have invalidated it on the server
 			expect(sessionAttempt.data).toBeNull();
 		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/10390#discussion_r3585595438
+	 */
+	it("should preserve the replacement session in secondary storage", async () => {
+		const store = new Map<string, string>();
+		const {
+			client: secondaryStorageClient,
+			testUser: secondaryStorageUser,
+			signInWithTestUser: signInWithSecondaryStorageUser,
+			sessionSetter: setSecondaryStorageSession,
+		} = await getTestInstance({
+			secondaryStorage: {
+				set(key, value) {
+					store.set(key, value);
+				},
+				get(key) {
+					return store.get(key) || null;
+				},
+				getAndDelete(key) {
+					const value = store.get(key) || null;
+					store.delete(key);
+					return value;
+				},
+				increment(key) {
+					const count = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(count));
+					return count;
+				},
+				delete(key) {
+					store.delete(key);
+				},
+			},
+		});
+		const { headers: previousSessionHeaders, user: signedInUser } =
+			await signInWithSecondaryStorageUser();
+		const replacementSessionHeaders = new Headers();
+
+		const passwordChange = await secondaryStorageClient.changePassword({
+			newPassword: "new-secondary-storage-password",
+			currentPassword: secondaryStorageUser.password,
+			revokeOtherSessions: true,
+			fetchOptions: {
+				headers: previousSessionHeaders,
+				onSuccess: setSecondaryStorageSession(replacementSessionHeaders),
+			},
+		});
+
+		expect(passwordChange.data?.token).toBeDefined();
+		const previousSession = await secondaryStorageClient.getSession({
+			fetchOptions: { headers: previousSessionHeaders },
+		});
+		expect(previousSession.data).toBeNull();
+
+		const replacementSession = await secondaryStorageClient.getSession({
+			fetchOptions: {
+				headers: replacementSessionHeaders,
+				throw: true,
+			},
+		});
+		if (!replacementSession) {
+			throw new Error("Replacement session was not created");
+		}
+		expect(replacementSession.user.id).toBe(signedInUser.id);
+		expect(replacementSession.session.token).toBe(passwordChange.data?.token);
+
+		const activeSessions = JSON.parse(
+			store.get(`active-sessions-${signedInUser.id}`) ?? "[]",
+		) as { token: string; expiresAt: number }[];
+		expect(activeSessions).toEqual([
+			expect.objectContaining({ token: passwordChange.data?.token }),
+		]);
 	});
 
 	it("shouldn't pass defaults", async () => {
@@ -332,6 +549,16 @@ describe("updateUser", async () => {
 					get(key) {
 						return store.get(key) || null;
 					},
+					getAndDelete(key) {
+						const value = store.get(key) || null;
+						store.delete(key);
+						return value;
+					},
+					increment(key) {
+						const count = Number(store.get(key) ?? 0) + 1;
+						store.set(key, String(count));
+						return count;
+					},
 					delete(key) {
 						store.delete(key);
 					},
@@ -378,6 +605,16 @@ describe("updateUser", async () => {
 				},
 				get(key) {
 					return store.get(key) || null;
+				},
+				getAndDelete(key) {
+					const value = store.get(key) || null;
+					store.delete(key);
+					return value;
+				},
+				increment(key) {
+					const count = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(count));
+					return count;
 				},
 				delete(key) {
 					store.delete(key);
@@ -553,6 +790,16 @@ describe("delete user", async () => {
 				get(key) {
 					return store.get(key) || null;
 				},
+				getAndDelete(key) {
+					const value = store.get(key) || null;
+					store.delete(key);
+					return value;
+				},
+				increment(key) {
+					const count = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(count));
+					return count;
+				},
 				delete(key) {
 					store.delete(key);
 				},
@@ -581,9 +828,9 @@ describe("delete user", async () => {
 			},
 		});
 
-		// All sessions should be gone now
+		// Only the revocation cutoff remains after deleting all sessions.
 		expect(store.get(`active-sessions-${userId}`)).toBeUndefined();
-		expect(store.size).toBe(0);
+		expect([...store.keys()]).toEqual([`revoked-sessions-before-${userId}`]);
 	});
 
 	it("should delete with verification flow and password", async () => {
@@ -618,6 +865,48 @@ describe("delete user", async () => {
 			const nullSession = await client.getSession();
 			expect(nullSession.data).toBeNull();
 		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12132
+	 */
+	it("stops serving the cached session after deleting with a token", async () => {
+		let token = "";
+		const { client, testUser, cookieSetter } = await getTestInstance({
+			session: {
+				cookieCache: {
+					enabled: true,
+				},
+			},
+			user: {
+				deleteUser: {
+					enabled: true,
+					async sendDeleteAccountVerification(data) {
+						token = data.token;
+					},
+				},
+			},
+		});
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+		await client.deleteUser({ fetchOptions: { headers } });
+
+		await client.deleteUser({
+			token,
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+
+		const session = await client.getSession({ fetchOptions: { headers } });
+		expect(session.data).toBeNull();
 	});
 
 	// The delete-account token is single-use: two concurrent callbacks with
@@ -795,6 +1084,170 @@ describe("delete user", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11667
+ */
+describe("delete user when a database statement fails", () => {
+	// restoreAllMocks would also undo spies other describes create at collection time.
+	const spies: { mockRestore: () => void }[] = [];
+	afterEach(() => {
+		for (const spy of spies.splice(0)) spy.mockRestore();
+	});
+
+	async function deleteUserWithFailingStatement(failing: string | null) {
+		const { auth, client, db, signInWithTestUser } = await getTestInstance({
+			user: { deleteUser: { enabled: true } },
+		});
+		const { user, headers } = await signInWithTestUser();
+		const sessionsBefore = await db.findMany({
+			model: "session",
+			where: [{ field: "userId", value: user.id }],
+		});
+		expect(sessionsBefore.length).toBeGreaterThan(0);
+		// Fail at the driver so the fault also reaches transaction statements.
+		const { database } = auth.options as BetterAuthOptions;
+		const sqlite = database as DatabaseSync;
+		const prepare = sqlite.prepare.bind(sqlite);
+		let failed = false;
+		const spy = vi
+			.spyOn(sqlite, "prepare")
+			.mockImplementation((sql: string) => {
+				if (!failed && sql === failing) {
+					failed = true;
+					throw new Error("database statement timed out");
+				}
+				return prepare(sql);
+			});
+		spies.push(spy);
+		const response = await client.deleteUser({ fetchOptions: { headers } });
+		return {
+			failed,
+			response,
+			sessionCount: sessionsBefore.length,
+			user: await db.findOne({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+			}),
+			sessions: await db.findMany({
+				model: "session",
+				where: [{ field: "userId", value: user.id }],
+			}),
+			accounts: await db.findMany({
+				model: "account",
+				where: [{ field: "userId", value: user.id }],
+			}),
+		};
+	}
+
+	it("fails and deletes nothing when the user lookup fails", async () => {
+		const result = await deleteUserWithFailingStatement(
+			'select "primary".* from (select * from "user" where "user"."id" = ? limit ?) as "primary"',
+		);
+
+		expect(result.failed).toBe(true);
+		expect(result.response.data).toBeNull();
+		expect(result.response.error?.status).toBe(500);
+		expect(result.user).not.toBeNull();
+		expect(result.sessions).toHaveLength(result.sessionCount);
+		expect(result.accounts).toHaveLength(1);
+	});
+
+	it("fails and deletes nothing when the account lookup fails", async () => {
+		const result = await deleteUserWithFailingStatement(
+			'select "primary".* from (select * from "account" where "account"."userId" = ? limit ?) as "primary"',
+		);
+
+		expect(result.failed).toBe(true);
+		expect(result.response.error?.status).toBe(500);
+		expect(result.user).not.toBeNull();
+		expect(result.sessions).toHaveLength(result.sessionCount);
+		expect(result.accounts).toHaveLength(1);
+	});
+
+	it("keeps the sessions and accounts when the user delete fails", async () => {
+		const result = await deleteUserWithFailingStatement(
+			'delete from "user" where "user"."id" = ?',
+		);
+
+		expect(result.failed).toBe(true);
+		expect(result.response.error?.status).toBe(500);
+		expect(result.user).not.toBeNull();
+		expect(result.sessions).toHaveLength(result.sessionCount);
+		expect(result.accounts).toHaveLength(1);
+	});
+
+	it("deletes the user, sessions and accounts when every statement succeeds", async () => {
+		const result = await deleteUserWithFailingStatement(null);
+
+		expect(result.response.data).toMatchObject({
+			success: true,
+			message: "User deleted",
+		});
+		expect(result.user).toBeNull();
+		expect(result.sessions).toHaveLength(0);
+		expect(result.accounts).toHaveLength(0);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11667
+ */
+describe("delete user when a user delete.before hook vetoes it", () => {
+	it("fails and keeps the user, sessions and accounts", async () => {
+		const afterDelete = vi.fn();
+		const { client, db, signInWithTestUser } = await getTestInstance({
+			user: { deleteUser: { enabled: true, afterDelete } },
+			databaseHooks: { user: { delete: { before: async () => false } } },
+		});
+		const { user, headers } = await signInWithTestUser();
+
+		const response = await client.deleteUser({ fetchOptions: { headers } });
+
+		expect(response.error?.code).toBe("FAILED_TO_DELETE_USER");
+		expect(afterDelete).not.toHaveBeenCalled();
+		const remaining = await db.findOne({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+		});
+		expect(remaining).not.toBeNull();
+		const accounts = await db.findMany({
+			model: "account",
+			where: [{ field: "userId", value: user.id }],
+		});
+		expect(accounts).toHaveLength(1);
+		const session = await client.getSession({ fetchOptions: { headers } });
+		expect(session.data?.user.id).toBe(user.id);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11667
+ */
+describe("delete user when the database skips the user delete", () => {
+	it("fails and keeps the sessions and accounts", async () => {
+		const { auth, client, db, signInWithTestUser } = await getTestInstance({
+			user: { deleteUser: { enabled: true } },
+		});
+		const { user, headers } = await signInWithTestUser();
+		const { database } = auth.options as BetterAuthOptions;
+		const sqlite = database as DatabaseSync;
+		sqlite.exec(
+			'create trigger keep_user before delete on "user" begin select raise(ignore); end',
+		);
+
+		const response = await client.deleteUser({ fetchOptions: { headers } });
+
+		expect(response.error?.code).toBe("FAILED_TO_DELETE_USER");
+		const accounts = await db.findMany({
+			model: "account",
+			where: [{ field: "userId", value: user.id }],
+		});
+		expect(accounts).toHaveLength(1);
+		const session = await client.getSession({ fetchOptions: { headers } });
+		expect(session.data?.user.id).toBe(user.id);
+	});
+});
+
 describe("change-email enumeration protection", async () => {
 	const { client, signInWithTestUser, testUser, sessionSetter } =
 		await getTestInstance({
@@ -952,5 +1405,333 @@ describe("change-email rejects confirmation-only config for verified users", asy
 			});
 			expect(res.error?.status).toBe(400);
 		});
+	});
+});
+
+describe("credential identity across email changes", async () => {
+	const { client, db, sessionSetter } = await getTestInstance(
+		{
+			user: {
+				changeEmail: {
+					enabled: true,
+					updateEmailWithoutVerification: true,
+				},
+			},
+		},
+		{ disableTestUser: true },
+	);
+
+	it("keeps one credential account when the user changes their sign-in email", async () => {
+		const originalEmail = "credential-email-change@example.com";
+		const changedEmail = "changed-credential-email@example.com";
+		const password = "credential-password";
+		const sessionHeaders = new Headers();
+		const signUp = await client.signUp.email({
+			name: "Credential Email Change",
+			email: originalEmail,
+			password,
+			fetchOptions: {
+				onSuccess: sessionSetter(sessionHeaders),
+			},
+		});
+		expect(signUp.error).toBeNull();
+		const userId = signUp.data!.user.id;
+		const accountsBefore = await db.findMany<Account>({
+			model: "account",
+			where: [{ field: "userId", value: userId }],
+		});
+		expect(accountsBefore).toHaveLength(1);
+		expect(accountsBefore[0]).toMatchObject({
+			providerId: "credential",
+			accountId: userId,
+		});
+
+		const changeEmail = await client.changeEmail({
+			newEmail: changedEmail,
+			fetchOptions: { headers: sessionHeaders },
+		});
+		expect(changeEmail.data?.status).toBe(true);
+
+		const oldEmailSignIn = await client.signIn.email({
+			email: originalEmail,
+			password,
+		});
+		expect(oldEmailSignIn.data).toBeNull();
+		const changedEmailSignIn = await client.signIn.email({
+			email: changedEmail,
+			password,
+		});
+		expect(changedEmailSignIn.data?.user.id).toBe(userId);
+
+		const accountsAfter = await db.findMany<Account>({
+			model: "account",
+			where: [{ field: "userId", value: userId }],
+		});
+		expect(accountsAfter).toHaveLength(1);
+		expect(accountsAfter[0]).toMatchObject({
+			id: accountsBefore[0]!.id,
+			providerId: "credential",
+			accountId: userId,
+		});
+	});
+});
+
+describe("setPassword", async () => {
+	it("sets the password on the existing passwordless credential account", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance();
+		const context = await auth.$context;
+		const { headers, user } = await signInWithTestUser();
+		const credentialAccount =
+			await context.internalAdapter.findCredentialAccount(user.id);
+		expect(credentialAccount).toBeTruthy();
+		await context.internalAdapter.updateAccount(credentialAccount!.id, {
+			password: null,
+		});
+
+		await expect(
+			auth.api.setPassword({
+				body: { newPassword: "new-password" },
+				headers,
+			}),
+		).resolves.toMatchObject({ status: true });
+
+		const accounts = await context.internalAdapter.findAccounts(user.id);
+		const credentialAccounts = accounts.filter(
+			(account) => account.providerId === "credential",
+		);
+		expect(credentialAccounts).toHaveLength(1);
+		await expect(
+			context.password.verify({
+				hash: credentialAccounts[0]!.password!,
+				password: "new-password",
+			}),
+		).resolves.toBe(true);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11323
+ */
+describe("password length on verify-only fields", async () => {
+	const hash = vi.fn(async (password: string) => `hashed:${password}`);
+	const verify = vi.fn(
+		async ({ hash, password }: { hash: string; password: string }) =>
+			hash === `hashed:${password}`,
+	);
+	const { auth, signInWithTestUser } = await getTestInstance({
+		emailAndPassword: {
+			enabled: true,
+			password: { hash, verify },
+		},
+		user: {
+			deleteUser: {
+				enabled: true,
+			},
+		},
+	});
+
+	it("change-password should reject a currentPassword longer than maxPasswordLength before hashing", async () => {
+		const { headers } = await signInWithTestUser();
+		hash.mockClear();
+		verify.mockClear();
+
+		await expect(
+			auth.api.changePassword({
+				body: {
+					newPassword: "newPassword123",
+					currentPassword: "x".repeat(129),
+				},
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: { code: "PASSWORD_TOO_LONG" },
+		});
+
+		expect(hash).not.toHaveBeenCalled();
+		expect(verify).not.toHaveBeenCalled();
+	});
+
+	it("delete-user should reject a password longer than maxPasswordLength before hashing", async () => {
+		const { headers } = await signInWithTestUser();
+		hash.mockClear();
+		verify.mockClear();
+
+		await expect(
+			auth.api.deleteUser({
+				body: {
+					password: "x".repeat(129),
+				},
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: { code: "PASSWORD_TOO_LONG" },
+		});
+
+		expect(hash).not.toHaveBeenCalled();
+		expect(verify).not.toHaveBeenCalled();
+	});
+});
+
+describe("change-email token binding", async () => {
+	const tokensByNewEmail = new Map<string, string>();
+	const { client, auth, sessionSetter } = await getTestInstance({
+		emailVerification: {
+			async sendVerificationEmail({ user, token }) {
+				tokensByNewEmail.set(user.email, token);
+			},
+		},
+		user: {
+			changeEmail: {
+				enabled: true,
+			},
+		},
+	});
+
+	let counter = 0;
+	async function signUp(email: string) {
+		const headers = new Headers();
+		const res = await client.signUp.email({
+			name: "user",
+			email,
+			password: "password123",
+			fetchOptions: { onSuccess: sessionSetter(headers) },
+		});
+		if (!res.data) throw new Error(`sign up failed for ${email}`);
+		return {
+			headers,
+			userId: res.data.user.id,
+		};
+	}
+
+	async function requestChange(headers: Headers, newEmail: string) {
+		tokensByNewEmail.delete(newEmail);
+		const res = await client.changeEmail({
+			newEmail,
+			fetchOptions: { headers },
+		});
+		expect(res.data?.status).toBe(true);
+		const token = tokensByNewEmail.get(newEmail);
+		if (!token) throw new Error(`no token captured for ${newEmail}`);
+		return token;
+	}
+
+	async function emailOf(userId: string) {
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.findUserById(userId);
+		return user?.email;
+	}
+
+	it("does not let a stale token act on a later owner of the old address", async () => {
+		const suffix = ++counter;
+		const originalEmail = `original-${suffix}@example.com`;
+		const firstNewEmail = `first-new-${suffix}@example.com`;
+		const secondNewEmail = `second-new-${suffix}@example.com`;
+
+		const originalOwner = await signUp(originalEmail);
+		const tokenToFirstAddress = await requestChange(
+			originalOwner.headers,
+			firstNewEmail,
+		);
+		const tokenToSecondAddress = await requestChange(
+			originalOwner.headers,
+			secondNewEmail,
+		);
+
+		const appliedChange = await client.verifyEmail({
+			query: { token: tokenToSecondAddress },
+		});
+		expect(appliedChange.data?.status).toBe(true);
+		expect(await emailOf(originalOwner.userId)).toBe(secondNewEmail);
+
+		const currentOwner = await signUp(originalEmail);
+
+		const responseHeaders = new Headers();
+		const res = await client.verifyEmail({
+			query: { token: tokenToFirstAddress },
+			fetchOptions: { onSuccess: sessionSetter(responseHeaders) },
+		});
+		expect({
+			error: res.error,
+			data: res.data,
+		}).toMatchObject({
+			error: { status: 401 },
+			data: null,
+		});
+		expect(responseHeaders.get("cookie")).toBeFalsy();
+		expect(await emailOf(currentOwner.userId)).toBe(originalEmail);
+		expect(await emailOf(originalOwner.userId)).toBe(secondNewEmail);
+	});
+
+	it("rejects a change-email token once the account's email has changed", async () => {
+		const suffix = ++counter;
+		const start = `start-${suffix}@example.com`;
+		const first = `first-${suffix}@example.com`;
+		const second = `second-${suffix}@example.com`;
+
+		const user = await signUp(start);
+		const tokenToFirst = await requestChange(user.headers, first);
+		const tokenToSecond = await requestChange(user.headers, second);
+
+		const ok = await client.verifyEmail({ query: { token: tokenToSecond } });
+		expect(ok.data?.status).toBe(true);
+		expect(await emailOf(user.userId)).toBe(second);
+
+		const stale = await client.verifyEmail({ query: { token: tokenToFirst } });
+		expect(stale.error?.status).toBe(401);
+		expect(await emailOf(user.userId)).toBe(second);
+	});
+
+	it("rejects a change-email token on second use", async () => {
+		const suffix = ++counter;
+		const user = await signUp(`once-${suffix}@example.com`);
+		const token = await requestChange(
+			user.headers,
+			`once-new-${suffix}@example.com`,
+		);
+
+		const firstUse = await client.verifyEmail({ query: { token } });
+		expect(firstUse.data?.status).toBe(true);
+
+		const secondUse = await client.verifyEmail({ query: { token } });
+		expect(secondUse.error?.status).toBe(401);
+	});
+
+	it("completes a legitimate change without an active session but does not sign in", async () => {
+		const suffix = ++counter;
+		const newEmail = `legit-new-${suffix}@example.com`;
+		const user = await signUp(`legit-${suffix}@example.com`);
+		const token = await requestChange(user.headers, newEmail);
+
+		const fresh = new Headers();
+		const res = await client.verifyEmail({
+			query: { token },
+			fetchOptions: { onSuccess: sessionSetter(fresh) },
+		});
+		expect(res.data?.status).toBe(true);
+		expect(await emailOf(user.userId)).toBe(newEmail);
+
+		const session = await client.getSession({
+			fetchOptions: { headers: fresh },
+		});
+		expect(session.data).toBeNull();
+	});
+
+	it("rejects a change-email token redeemed by a different signed-in user", async () => {
+		const suffix = ++counter;
+		const user = await signUp(`owner-${suffix}@example.com`);
+		const other = await signUp(`other-${suffix}@example.com`);
+		const token = await requestChange(
+			user.headers,
+			`owner-new-${suffix}@example.com`,
+		);
+
+		const res = await client.verifyEmail({
+			query: { token },
+			fetchOptions: { headers: other.headers },
+		});
+		expect(res.error?.status).toBe(401);
+		expect(await emailOf(user.userId)).toBe(`owner-${suffix}@example.com`);
 	});
 });
