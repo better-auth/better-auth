@@ -423,6 +423,21 @@ describe("prisma-adapter", () => {
 		expect(findMany.mock.calls[1]![0].where).toEqual({ id: { in: [] } });
 	});
 
+	it("compiles empty in on id without a string sentinel", async () => {
+		const findMany = vi.fn().mockResolvedValue([]);
+		const adapter = prismaAdapter(
+			{ $transaction: vi.fn(), user: { findMany } } as never,
+			{ provider: "postgresql" },
+		)({
+			advanced: { database: { generateId: "serial" } },
+		} as BetterAuthOptions);
+		await adapter.findMany({
+			model: "user",
+			whereExpr: { field: "id", operator: "in", value: [] },
+		});
+		expect(findMany.mock.calls[0]![0].where).toEqual({ id: { in: [] } });
+	});
+
 	/**
 	 * @see https://www.prisma.io/docs/orm/overview/databases/mongodb#filtering-for-null-and-missing-fields
 	 */

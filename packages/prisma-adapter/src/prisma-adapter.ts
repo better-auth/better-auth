@@ -321,12 +321,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						const filtered = w.value.filter((v) => v != null);
 						if (filtered.length === 0) {
 							if (w.operator === "in") {
-								return {
-									AND: [
-										{ [fieldName]: { equals: "__never__" } },
-										{ [fieldName]: { not: "__never__" } },
-									],
-								};
+								return { [fieldName]: { in: [] } };
 							} else {
 								return {};
 							}
