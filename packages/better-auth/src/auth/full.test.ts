@@ -348,6 +348,48 @@ describe("auth with dynamic baseURL (allowedHosts)", () => {
 		expect(tenantBCount).toBe(1);
 	});
 
+	/**
+	 * @see https://www.better-auth.com/docs/reference/options#trustedorigins
+	 */
+	test("should match IPv4 range allowedHosts by address and port", async () => {
+		let baseURL: string | undefined;
+		const createRequest = (host: string) =>
+			new Request("http://localhost:3000/api/auth/ok", {
+				headers: { "x-forwarded-host": host, "x-forwarded-proto": "http" },
+			});
+		const options = {
+			advanced: { trustedProxyHeaders: true },
+			hooks: {
+				before: createAuthMiddleware(async (ctx) => {
+					baseURL = ctx.context.baseURL;
+				}),
+			},
+		};
+		const { auth: anyPort } = await getTestInstance({
+			...options,
+			baseURL: { allowedHosts: ["localhost:3000", "192.168.*.*:*"] },
+		});
+		const { auth: noPort } = await getTestInstance({
+			...options,
+			baseURL: { allowedHosts: ["localhost:3000", "192.168.*.*"] },
+		});
+
+		const response = await anyPort.handler(createRequest("192.168.1.20:3000"));
+		expect(response.status).toBe(200);
+		expect(baseURL).toBe("http://192.168.1.20:3000/api/auth");
+
+		await expect(
+			noPort.handler(createRequest("192.168.1.20:3000")),
+		).rejects.toThrow(
+			'Host "192.168.1.20:3000" is not in the allowed hosts list',
+		);
+		await expect(
+			noPort.handler(createRequest("192.168.example.com")),
+		).rejects.toThrow(
+			'Host "192.168.example.com" is not in the allowed hosts list',
+		);
+	});
+
 	test("should include all allowedHosts in trustedOrigins", async () => {
 		let trustedOrigins: string[] = [];
 		const { customFetchImpl } = await getTestInstance({
