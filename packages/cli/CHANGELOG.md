@@ -1,5 +1,14 @@
 # auth
 
+## 1.7.30
+
+### Patch Changes
+
+- Updated dependencies [[`bb3c77a`](https://github.com/better-auth/better-auth/commit/bb3c77a8736673b608a7559514a5c8e8b428dae9), [`8ef56c6`](https://github.com/better-auth/better-auth/commit/8ef56c6d96cb984c0ba75a0255d2e62a46e57981), [`e87420a`](https://github.com/better-auth/better-auth/commit/e87420a8f01b80044bbb69c6e88bd530bc396c58), [`4061450`](https://github.com/better-auth/better-auth/commit/40614505f7b193d2b21ae645023483aeb58d7659), [`e87736b`](https://github.com/better-auth/better-auth/commit/e87736b97ade5423cd9b6d1d4adf756defbefdcc), [`b7cae67`](https://github.com/better-auth/better-auth/commit/b7cae67d4eb8bf667e540e3ed0dddbc269db277d)]:
+  - better-auth@1.7.30
+  - @better-auth/core@1.7.30
+  - @better-auth/telemetry@1.7.30
+
 ## 1.7.29
 
 ### Patch Changes
