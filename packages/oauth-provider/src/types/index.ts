@@ -2,6 +2,7 @@ import type { GenericEndpointContext, LiteralString } from "@better-auth/core";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type { InferOptionSchema, Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
+import type { ClientAssertionSigningAlgorithm } from "../client-jwks";
 import type { schema } from "../schema";
 import type { Awaitable } from "./helpers";
 import type {
@@ -866,6 +867,17 @@ export interface OAuthOptions<
 	 * @default 0
 	 */
 	assertionClockTolerance?: number;
+	/**
+	 * JWS algorithms accepted on `private_key_jwt` client assertions, and
+	 * advertised in discovery for the token, introspection, and revocation
+	 * endpoints.
+	 *
+	 * Clients whose keys only use algorithms left out of this list cannot
+	 * authenticate.
+	 *
+	 * @default ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]
+	 */
+	assertionSigningAlgorithms?: ClientAssertionSigningAlgorithm[];
 	/**
 	 * Lets a confidential `private_key_jwt` client replace its own inline `jwks`
 	 * at `POST /oauth2/client/rotate-keys`, authenticated by a client assertion
