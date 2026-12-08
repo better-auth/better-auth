@@ -1051,6 +1051,7 @@ describe("prisma-adapter", () => {
 			expect(result).toEqual({ id: "counter-id", lastRefill: 1 });
 			// The first write only matches a non-null counter; the second writes
 			// the delta only while the counter is still NULL.
+			expect(findFirst).not.toHaveBeenCalled();
 			expect(update).toHaveBeenCalledTimes(2);
 			expect(update).toHaveBeenNthCalledWith(1, {
 				where: { id: "counter-id", AND: [{ lastRefill: { not: null } }] },
@@ -1132,13 +1133,64 @@ describe("prisma-adapter", () => {
 			});
 		});
 
-		it("returns null when the guard stops matching after every attempt lost", async () => {
+		it("returns null inside a MySQL transaction whose snapshot still shows a broken guard", async () => {
 			const update = vi.fn().mockRejectedValue(notFound());
-			// The row keeps a non-null counter for five attempts, then is gone.
+			// REPEATABLE READ keeps serving the row as the transaction first saw
+			// it, after a concurrent write broke the guard.
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: 1 });
+			const transaction = vi.fn(async (cb) =>
+				cb({ verification: { findFirst, update } }),
+			);
+			const adapter = prismaAdapter({ $transaction: transaction } as never, {
+				provider: "mysql",
+				transaction: true,
+			})({
+				verification: {
+					additionalFields: {
+						lastRefill: { type: "number", required: false },
+					},
+				},
+			} as BetterAuthOptions);
+
+			const result = await adapter.transaction((trx) =>
+				trx.incrementOne({
+					model: "verification",
+					where: [{ field: "identifier", value: "token" }],
+					increment: { lastRefill: 1 },
+				}),
+			);
+
+			expect(result).toBeNull();
+			expect(transaction).toHaveBeenCalledOnce();
+			// One write per NULL state of the counter decides the miss; the stale
+			// snapshot is never consulted to retry.
+			expect(update).toHaveBeenCalledTimes(2);
+			expect(update).toHaveBeenNthCalledWith(1, {
+				where: {
+					id: "counter-id",
+					identifier: "token",
+					AND: [{ lastRefill: { not: null } }],
+				},
+				data: { lastRefill: { increment: 1 } },
+			});
+			expect(update).toHaveBeenNthCalledWith(2, {
+				where: {
+					id: "counter-id",
+					identifier: "token",
+					AND: [{ lastRefill: null }],
+				},
+				data: { lastRefill: 1 },
+			});
+		});
+
+		it("returns null when the guard stops matching after earlier attempts lost", async () => {
+			const update = vi.fn().mockRejectedValue(notFound());
+			// The row still matches after the first four attempts, then is gone.
 			const findFirst = vi
 				.fn()
 				.mockResolvedValue(null)
-				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
 				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
 				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
 				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
@@ -1155,7 +1207,9 @@ describe("prisma-adapter", () => {
 					increment: { lastRefill: 1 },
 				}),
 			).resolves.toBeNull();
-			expect(update).toHaveBeenCalledTimes(5);
+			// Both NULL states of the counter are tried in each of the five attempts.
+			expect(update).toHaveBeenCalledTimes(10);
+			expect(findFirst).toHaveBeenCalledTimes(5);
 		});
 
 		it("throws when a matching row keeps losing every attempt", async () => {
