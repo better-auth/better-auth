@@ -1,4 +1,4 @@
-import { is, Param, SQL, sql } from "drizzle-orm";
+import { is, Param, SQL, StringChunk, sql } from "drizzle-orm";
 import {
 	boolean,
 	integer,
@@ -351,6 +351,176 @@ describe("drizzle-adapter", () => {
 			);
 			expect(select).not.toHaveBeenCalled();
 		});
+	});
+
+	describe.each([
+		{ relations: "Relations v1", adapterFactory: drizzleAdapter },
+		{ relations: "Relations v2", adapterFactory: drizzleRelationsV2Adapter },
+	])("MySQL update re-read ($relations)", ({ adapterFactory }) => {
+		const sessionTable = pgTable("session", {
+			id: text("id"),
+			token: text("token"),
+			userId: text("userId"),
+			ipAddress: text("ipAddress"),
+			userAgent: text("userAgent"),
+			expiresAt: timestamp("expiresAt"),
+			createdAt: timestamp("createdAt"),
+			updatedAt: timestamp("updatedAt"),
+		});
+
+		function createMysqlHarness(
+			row: Record<string, unknown>,
+			executeResult: unknown = [{ affectedRows: 1 }, undefined],
+		) {
+			const rereadWhere = vi.fn((..._args: unknown[]) =>
+				Promise.resolve([row]),
+			);
+			const db = {
+				_: { fullSchema: { session: sessionTable } },
+				update: vi.fn().mockReturnValue({
+					set: vi.fn().mockReturnValue({
+						where: vi.fn().mockReturnValue({
+							execute: vi.fn().mockResolvedValue(executeResult),
+						}),
+					}),
+				}),
+				select: vi.fn().mockReturnValue({
+					from: vi.fn().mockReturnValue({ where: rereadWhere }),
+				}),
+			} satisfies DB;
+			const adapter = adapterFactory(db, { provider: "mysql" })({
+				secret: "test-secret-that-is-at-least-32-chars-long!!",
+			});
+			return { adapter, db, rereadWhere };
+		}
+
+		it("drops updated gt guard from follow-up SELECT so second-precision timestamps still match", async () => {
+			const now = new Date("2026-01-01T00:00:00.123Z");
+			const newExpiresAt = new Date("2026-01-08T00:00:00.456Z");
+			const row = {
+				id: "session-1",
+				token: "t",
+				expiresAt: new Date("2026-01-08T00:00:00.000Z"),
+			};
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [
+					{ field: "token", value: "t" },
+					{ field: "expiresAt", value: now, operator: "gt" },
+				],
+				update: { expiresAt: newExpiresAt },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toEqual(["t"]);
+			expect(params).not.toContainEqual(now);
+			expect(params).not.toContainEqual(newExpiresAt);
+			expect(sqlText).not.toContain(">");
+			expect(sqlText).toContain("=");
+		});
+
+		it("drops updated lte guard and queries by remaining equality predicate", async () => {
+			const now = new Date("2026-01-01T00:00:00.123Z");
+			const future = new Date("2026-01-08T00:00:00.456Z");
+			const row = { id: "1", token: "tok", expiresAt: future };
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [
+					{ field: "id", value: "1" },
+					{ field: "expiresAt", value: now, operator: "lte" },
+				],
+				update: { expiresAt: future },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toEqual(["1"]);
+			expect(params).not.toContainEqual(now);
+			expect(params).not.toContainEqual(future);
+			expect(sqlText).not.toContain("<=");
+			expect(sqlText).toContain("=");
+		});
+
+		it.each([
+			{
+				label: "mysql2 tuple",
+				executeResult: [{ affectedRows: 0 }, undefined],
+			},
+			{
+				label: "serverless rowsAffected object",
+				executeResult: { rowsAffected: 0 },
+			},
+		])(
+			"returns null without follow-up SELECT when MySQL reports 0 affected rows ($label)",
+			async ({ executeResult }) => {
+				const now = new Date("2026-01-01T00:00:00.123Z");
+				const newExpiresAt = new Date("2026-01-08T00:00:00.456Z");
+				const row = { id: "session-1", token: "t", expiresAt: newExpiresAt };
+				const { adapter, db, rereadWhere } = createMysqlHarness(
+					row,
+					executeResult,
+				);
+
+				const result = await adapter.update({
+					model: "session",
+					where: [
+						{ field: "token", value: "t" },
+						{ field: "expiresAt", value: now, operator: "gt" },
+					],
+					update: { expiresAt: newExpiresAt },
+				});
+
+				expect(result).toBeNull();
+				expect(db.select).not.toHaveBeenCalled();
+				expect(rereadWhere).not.toHaveBeenCalled();
+			},
+		);
+
+		it("falls back to eq with the new value when omitting a non-equality guard leaves no predicates", async () => {
+			const row = { id: "session-1", token: "new" };
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [{ field: "token", value: "old", operator: "contains" }],
+				update: { token: "new" },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toEqual(["new"]);
+			expect(params).not.toContain("%old%");
+			expect(sqlText.toLowerCase()).not.toContain("like");
+			expect(sqlText).toContain("=");
+		});
+
+		function flattenParams(expr: SQL): unknown[] {
+			return expr.queryChunks.flatMap((chunk) => {
+				if (is(chunk, SQL)) return flattenParams(chunk);
+				return is(chunk, Param) ? [chunk.value] : [];
+			});
+		}
+
+		function flattenSqlText(expr: SQL): string {
+			return expr.queryChunks
+				.map((chunk) => {
+					if (is(chunk, SQL)) return flattenSqlText(chunk);
+					if (is(chunk, StringChunk)) return chunk.value.join("");
+					return "";
+				})
+				.join("");
+		}
 	});
 
 	describe("updateMany affected-row count", () => {

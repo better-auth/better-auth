@@ -1093,7 +1093,7 @@ export type BetterAuthOptions = {
 				 * as well.
 				 *
 				 * When enabled, session token lookups fall back to the database
-				 * for missing secondary-storage entries, unless
+				 * for missing or expired secondary-storage entries, unless
 				 * `preserveSessionInDatabase` is enabled.
 				 *
 				 * @default false

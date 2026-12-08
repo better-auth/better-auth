@@ -87,6 +87,15 @@ function hasDriverRowCount(result: unknown): boolean {
 	return readDriverRowCount(result) !== undefined;
 }
 
+function getMySqlAffectedRows(result: unknown): number | undefined {
+	const header = Array.isArray(result) ? result[0] : result;
+	if (!header || typeof header !== "object") return undefined;
+	const record = header as Record<string, unknown>;
+	if (typeof record.affectedRows === "number") return record.affectedRows;
+	if (typeof record.rowsAffected === "number") return record.rowsAffected;
+	return undefined;
+}
+
 function getAffectedRowCount(
 	result: unknown,
 	operation: "updateMany" | "deleteMany" | "consumeOne",
@@ -395,14 +404,41 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const schemaModel = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					// If we're updating a field that's in the where clause, use the new value
-					const updatedWhere = where.map((w) => {
-						// If this field was updated, use the new value for lookup
-						if (data[w.field] !== undefined) {
-							return { ...w, value: data[w.field] };
-						}
-						return w;
-					});
+					const affectedRows = getMySqlAffectedRows(insertResult);
+					if (affectedRows === 0) return null;
+
+					// For AND-only predicates, omit non-equality guards on updated fields
+					// (e.g. `expiresAt > now`) from the follow-up SELECT: the UPDATE
+					// already enforced them, and re-comparing with `eq` can miss when
+					// MySQL truncates/rounds sub-second precision on `timestamp`/`datetime`
+					// columns. Fall back to `eq` rewrites if there is an OR connector or
+					// if omitting guards would leave no predicates.
+					const hasOrConnector = where.some((w) => w.connector === "OR");
+					const filteredWhere = hasOrConnector
+						? []
+						: where.flatMap((w) => {
+								if (data[w.field] === undefined) {
+									return [w];
+								}
+								if (w.operator === undefined || w.operator === "eq") {
+									return [{ ...w, value: data[w.field] }];
+								}
+								return [];
+							});
+
+					const updatedWhere =
+						filteredWhere.length > 0
+							? filteredWhere
+							: where.map((w) => {
+									if (data[w.field] !== undefined) {
+										return {
+											...w,
+											operator: "eq" as const,
+											value: data[w.field],
+										};
+									}
+									return w;
+								});
 
 					const clause = convertWhereClause(updatedWhere, model, modelKey);
 					const res = await db

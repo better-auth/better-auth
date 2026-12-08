@@ -1,3 +1,4 @@
+import { runWithTransaction } from "@better-auth/core/context";
 import type { SecondaryStorage, Session } from "@better-auth/core/db";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { memoryAdapter } from "@better-auth/memory-adapter";
@@ -6,6 +7,7 @@ import { admin } from "../plugins/admin/admin";
 import { adminClient } from "../plugins/admin/client";
 import { anonymous } from "../plugins/anonymous";
 import { anonymousClient } from "../plugins/anonymous/client";
+import { deviceAuthorization } from "../plugins/device-authorization";
 import { getTestInstance } from "../test-utils/test-instance";
 
 function createStringSecondaryStorage(
@@ -57,6 +59,33 @@ function createParsedSecondaryStorage(
 		delete(key) {
 			store.delete(key);
 		},
+	};
+}
+
+/**
+ * Adds an atomic `compareAndSet` to a string store. The comparison and write
+ * run without an `await` between them.
+ */
+function withCompareAndSet(
+	store: Map<string, string>,
+	storage: SecondaryStorage = createStringSecondaryStorage(store),
+	ttls?: Map<string, number | undefined>,
+): SecondaryStorage {
+	return {
+		...storage,
+		compareAndSet: vi.fn(
+			async (
+				key: string,
+				expected: string | null,
+				value: string,
+				ttl?: number,
+			) => {
+				if ((store.get(key) ?? null) !== expected) return false;
+				store.set(key, value);
+				ttls?.set(key, ttl);
+				return true;
+			},
+		),
 	};
 }
 
@@ -113,7 +142,7 @@ describe("secondary storage - get returns JSON string", async () => {
 
 		const after = await client.getSession({ fetchOptions: { headers } });
 		expect(after.data).toBeNull();
-		expect(store.size).toBe(0);
+		expect([...store.keys()]).toEqual([`revoked-session-${token}`]);
 	});
 });
 
@@ -159,6 +188,628 @@ describe("secondary storage - get returns already-parsed object", async () => {
 		expect(after.data).toBeNull();
 		const activeAfter = store.get(`active-sessions-${userId}`);
 		expect(activeAfter ?? null).toBeNull();
+	});
+});
+
+describe("secondary storage - session cache consistency", () => {
+	it("restores cached timestamps with UTC offsets for session updates and their hooks", async () => {
+		const after = vi.fn();
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			databaseHooks: { session: { update: { after } } },
+		});
+		const { headers } = await signInWithTestUser();
+		const { internalAdapter } = await auth.$context;
+		const { session } = (await auth.api.getSession({ headers }))!;
+		const cached = JSON.parse(store.get(session.token)!) as {
+			session: Record<"createdAt" | "updatedAt" | "expiresAt", string>;
+		};
+		for (const field of ["createdAt", "updatedAt", "expiresAt"] as const) {
+			cached.session[field] = cached.session[field].replace(/Z$/, "+00:00");
+		}
+		store.set(session.token, JSON.stringify(cached));
+
+		const updated = await internalAdapter.updateSession(session.token, {
+			ipAddress: "192.0.2.1",
+		});
+		const expected = {
+			token: session.token,
+			ipAddress: "192.0.2.1",
+			createdAt: new Date(session.createdAt),
+			updatedAt: new Date(session.updatedAt),
+			expiresAt: new Date(session.expiresAt),
+		};
+		expect(updated).toMatchObject(expected);
+		expect(after).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining(expected),
+			undefined,
+		);
+	});
+
+	it("keeps the generation on a session issued by device authorization", async () => {
+		const store = new Map<string, string>();
+		const storage = createStringSecondaryStorage(store);
+		const set = vi.fn(storage.set);
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: { ...storage, set },
+			plugins: [deviceAuthorization()],
+		});
+		const { user } = await signInWithTestUser();
+		const { internalAdapter } = await auth.$context;
+		await internalAdapter.deleteUserSessions(user.id);
+		const { headers } = await signInWithTestUser();
+		const { device_code, user_code } = await auth.api.deviceCode({
+			body: { client_id: "test-client" },
+		});
+		await auth.api.deviceVerify({ query: { user_code }, headers });
+		await auth.api.deviceApprove({ body: { userCode: user_code }, headers });
+
+		const result = await auth.api.deviceToken({
+			body: {
+				grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+				device_code,
+				client_id: "test-client",
+			},
+		});
+		expect(result).toHaveProperty("access_token");
+		if (!("access_token" in result)) return;
+		const token = result.access_token;
+		expect(set.mock.calls.filter(([key]) => key === token)).toHaveLength(1);
+		const { epoch, seq } = safeJSONParse<{ epoch: string; seq: number }>(
+			store.get(`revoked-sessions-gen-${user.id}`),
+		)!;
+		expect(JSON.parse(store.get(token)!)).toMatchObject({
+			revocation: { epoch, seq },
+			session: { token },
+		});
+	});
+
+	it("keeps the newer generation when bulk revocations complete out of order", async () => {
+		const store = new Map<string, string>();
+		const firstAdvanced = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: {
+				...createStringSecondaryStorage(store),
+				async compareAndSet(key, expected, value) {
+					if ((store.get(key) ?? null) !== expected) return false;
+					store.set(key, value);
+					if (JSON.parse(value).seq === 1) {
+						firstAdvanced.resolve();
+						await releaseFirst.promise;
+					}
+					return true;
+				},
+			},
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		const old = await internalAdapter.createSession(user.id);
+		store.delete(`active-sessions-${user.id}`);
+
+		const first = internalAdapter.deleteUserSessions(user.id);
+		await firstAdvanced.promise;
+		try {
+			const between = await internalAdapter.createSession(user.id);
+			store.delete(`active-sessions-${user.id}`);
+			await internalAdapter.deleteUserSessions(user.id);
+			const after = await internalAdapter.createSession(user.id);
+			const key = `revoked-sessions-gen-${user.id}`;
+			const newest = store.get(key);
+			expect(newest && JSON.parse(newest)).toMatchObject({ seq: 2 });
+			releaseFirst.resolve();
+			await first;
+
+			expect(store.get(key)).toBe(newest);
+			expect(store.has(old.token)).toBe(true);
+			expect(store.has(between.token)).toBe(true);
+			await expect(
+				internalAdapter.findSessions([old.token, between.token, after.token]),
+			).resolves.toMatchObject([{ session: { token: after.token } }]);
+		} finally {
+			releaseFirst.resolve();
+			await first;
+		}
+	});
+
+	it("mints a fresh epoch without compareAndSet so a delayed revocation write cannot reactivate a revoked session", async () => {
+		const store = new Map<string, string>();
+		const delayedSetStarted = Promise.withResolvers<void>();
+		const releaseDelayedSet = Promise.withResolvers<void>();
+
+		const { auth: authA, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { auth: authB } = await getTestInstance({
+			secondaryStorage: {
+				...createStringSecondaryStorage(store),
+				async set(key, value) {
+					if (key.startsWith("revoked-sessions-gen-")) {
+						delayedSetStarted.resolve();
+						await releaseDelayedSet.promise;
+					}
+					store.set(key, value);
+				},
+			},
+		});
+
+		const { internalAdapter: adapterA } = await authA.$context;
+		const { internalAdapter: adapterB } = await authB.$context;
+		const user = (await adapterA.findUserByEmail(testUser.email))!.user;
+		const genKey = `revoked-sessions-gen-${user.id}`;
+
+		// Establish initial generation (seq 1).
+		await adapterA.deleteUserSessions(user.id);
+		expect(JSON.parse(store.get(genKey)!)).toMatchObject({ seq: 1 });
+
+		// Instance B reads seq 1 and prepares a seq 2 write, then stalls before storing it.
+		const delayedRevocation = adapterB.deleteUserSessions(user.id);
+		await delayedSetStarted.promise;
+		try {
+			// Meanwhile Instance A advances to seq 2, issues a session at that generation,
+			// and then revokes it by advancing to seq 3.
+			await adapterA.deleteUserSessions(user.id);
+			const intermediate = await adapterA.createSession(user.id);
+			const intermediateGen = JSON.parse(store.get(genKey)!);
+			expect(intermediateGen).toMatchObject({ seq: 2 });
+			// Drop from the active-session index so liveness relies on the generation check.
+			store.delete(`active-sessions-${user.id}`);
+
+			await adapterA.deleteUserSessions(user.id);
+			expect(JSON.parse(store.get(genKey)!)).toMatchObject({ seq: 3 });
+
+			// Release Instance B's delayed seq 2 write, overwriting seq 3.
+			releaseDelayedSet.resolve();
+			await delayedRevocation;
+
+			const overwritten = JSON.parse(store.get(genKey)!);
+			expect(overwritten.seq).toBe(2);
+			expect(overwritten.epoch).not.toBe(intermediateGen.epoch);
+			expect(store.has(intermediate.token)).toBe(true);
+			await expect(
+				adapterA.findSession(intermediate.token),
+			).resolves.toBeNull();
+			await expect(
+				adapterA.findSessions([intermediate.token]),
+			).resolves.toEqual([]);
+		} finally {
+			releaseDelayedSet.resolve();
+			await delayedRevocation;
+		}
+	});
+
+	/** @see SecondaryStorage.compareAndSet */
+	it("retries the revocation generation when another process advances it first", async () => {
+		const store = new Map<string, string>();
+		const ttls = new Map<string, number | undefined>();
+		const storage = withCompareAndSet(store, undefined, ttls);
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: storage,
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		const old = await internalAdapter.createSession(user.id);
+		const key = `revoked-sessions-gen-${user.id}`;
+		const otherExpiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
+		const competing = JSON.stringify({
+			epoch: "other",
+			seq: 5,
+			expiresAt: otherExpiresAt,
+		});
+		const compareAndSet = vi.mocked(storage.compareAndSet!);
+		const atomic = compareAndSet.getMockImplementation()!;
+		compareAndSet.mockImplementationOnce(async (...args) => {
+			// Another process advances the generation after this one read it.
+			store.set(key, competing);
+			return atomic(...args);
+		});
+
+		await internalAdapter.deleteUserSessions(user.id);
+
+		expect(compareAndSet.mock.calls.map((call) => call.slice(0, 2))).toEqual([
+			[key, null],
+			[key, competing],
+		]);
+		expect(JSON.parse(store.get(key)!)).toEqual({
+			epoch: "other",
+			seq: 6,
+			expiresAt: otherExpiresAt,
+		});
+		expect(ttls.get(key)).toBe(Math.ceil((otherExpiresAt - Date.now()) / 1000));
+		store.set(
+			old.token,
+			JSON.stringify({ session: old, user, revocation: null }),
+		);
+		const after = await internalAdapter.createSession(user.id);
+		expect(JSON.parse(store.get(after.token)!)).toMatchObject({
+			revocation: { epoch: "other", seq: 6 },
+		});
+		await expect(
+			internalAdapter.findSessions([old.token, after.token]),
+		).resolves.toMatchObject([{ session: { token: after.token } }]);
+	});
+
+	it("fails the revocation when the generation changes on every attempt", async () => {
+		const store = new Map<string, string>();
+		const storage = withCompareAndSet(store);
+		vi.mocked(storage.compareAndSet!).mockResolvedValue(false);
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: storage,
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		await internalAdapter.createSession(user.id);
+
+		await expect(internalAdapter.deleteUserSessions(user.id)).rejects.toThrow(
+			"Secondary storage revocation generation changed on every attempt",
+		);
+		expect(storage.compareAndSet).toHaveBeenCalledTimes(10);
+	});
+
+	it("compares the stored generation when get returns parsed JSON", async () => {
+		const store = new Map<string, unknown>();
+		const parsed = createParsedSecondaryStorage(store);
+		const compareAndSet = vi.fn(
+			async (key: string, expected: string | null, value: string) => {
+				const current = store.has(key) ? JSON.stringify(store.get(key)) : null;
+				if (current !== expected) return false;
+				store.set(key, JSON.parse(value));
+				return true;
+			},
+		);
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: { ...parsed, compareAndSet },
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+
+		await internalAdapter.deleteUserSessions(user.id);
+		await internalAdapter.deleteUserSessions(user.id);
+
+		expect(compareAndSet).toHaveBeenCalledTimes(2);
+		expect(store.get(`revoked-sessions-gen-${user.id}`)).toMatchObject({
+			seq: 2,
+		});
+	});
+
+	it("applies the legacy cutoff only to unstamped sessions", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { user } = await signInWithTestUser();
+		const { internalAdapter } = await auth.$context;
+		const createdAt = new Date(Date.now() - 10_000);
+		await internalAdapter.deleteUserSessions(user.id);
+		const stamped = await internalAdapter.createSession(user.id, false, {
+			createdAt,
+		});
+		const legacy = await internalAdapter.createSession(user.id, false, {
+			createdAt,
+		});
+		const parsed = safeJSONParse<{ session: Session; user: unknown }>(
+			store.get(legacy.token),
+		)!;
+		store.set(
+			legacy.token,
+			JSON.stringify({ session: parsed.session, user: parsed.user }),
+		);
+
+		await expect(internalAdapter.findSession(legacy.token)).resolves.toBeNull();
+		await expect(
+			internalAdapter.findSession(stamped.token),
+		).resolves.toMatchObject({
+			session: { createdAt, token: stamped.token },
+		});
+	});
+
+	it("discards the pending generation and replacement when a transaction rolls back", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance(
+			{ secondaryStorage: createStringSecondaryStorage(store) },
+			{ transaction: true },
+		);
+		const { internalAdapter, adapter } = await auth.$context;
+		const { user } = await signInWithTestUser();
+		const original = await internalAdapter.createSession(user.id);
+		const keys = [...store.keys()];
+
+		await expect(
+			runWithTransaction(adapter, async () => {
+				await internalAdapter.deleteUserSessions(user.id);
+				const replacement = await internalAdapter.createSession(user.id);
+				expect(store.has(`pending-session-${replacement.token}`)).toBe(true);
+				expect(store.has(replacement.token)).toBe(false);
+				throw new Error("cancel transaction");
+			}),
+		).rejects.toThrow("cancel transaction");
+
+		expect([...store.keys()]).toEqual(keys);
+		await expect(
+			internalAdapter.findSession(original.token),
+		).resolves.toMatchObject({
+			session: { token: original.token },
+		});
+		const next = await internalAdapter.createSession(user.id);
+		expect(store.has(next.token)).toBe(true);
+	});
+
+	it.each([
+		{ name: "secondary storage only", session: {}, staged: true },
+		{
+			name: "database fallback",
+			session: { storeSessionInDatabase: true },
+			staged: false,
+		},
+		{
+			name: "preserved database sessions",
+			session: {
+				storeSessionInDatabase: true,
+				preserveSessionInDatabase: true,
+			},
+			staged: true,
+		},
+	])(
+		"publishes a session created in a transaction only after commit ($name)",
+		async ({ session, staged }) => {
+			const store = new Map<string, string>();
+			const { auth, signInWithTestUser } = await getTestInstance(
+				{ secondaryStorage: createStringSecondaryStorage(store), session },
+				{ transaction: true },
+			);
+			const { internalAdapter, adapter } = await auth.$context;
+			const { user } = await signInWithTestUser();
+			const keys = [...store.keys()];
+			let rolledBack: Session | undefined;
+
+			await expect(
+				runWithTransaction(adapter, async () => {
+					rolledBack = await internalAdapter.createSession(user.id);
+					expect(store.has(rolledBack.token)).toBe(false);
+					expect(store.has(`pending-session-${rolledBack.token}`)).toBe(staged);
+					throw new Error("cancel transaction");
+				}),
+			).rejects.toThrow("cancel transaction");
+
+			expect([...store.keys()]).toEqual(keys);
+			await expect(
+				internalAdapter.findSession(rolledBack!.token),
+			).resolves.toBeNull();
+
+			const committed = await runWithTransaction(adapter, () =>
+				internalAdapter.createSession(user.id),
+			);
+			expect(store.has(`pending-session-${committed.token}`)).toBe(false);
+			await expect(
+				internalAdapter.findSession(committed.token),
+			).resolves.toMatchObject({ session: { token: committed.token } });
+		},
+	);
+
+	it.each(["deleteSession", "deleteSessions"] as const)(
+		"commits %s to the database before evicting the cache",
+		async (method) => {
+			const store = new Map<string, string>();
+			const storage = createStringSecondaryStorage(store);
+			const deleteKey = vi.fn(storage.delete);
+			const { auth, db, signInWithTestUser } = await getTestInstance(
+				{
+					secondaryStorage: { ...storage, delete: deleteKey },
+					session: { storeSessionInDatabase: true },
+				},
+				{ transaction: true },
+			);
+			const { adapter, internalAdapter } = await auth.$context;
+			const { user } = await signInWithTestUser();
+			const { token } = await internalAdapter.createSession(user.id);
+			const where = [{ field: "token", value: token }];
+			deleteKey.mockImplementation(async (key) => {
+				if (key === token)
+					await expect(
+						db.findOne({ model: "session", where }),
+					).resolves.toBeNull();
+				await storage.delete(key);
+			});
+
+			await runWithTransaction(adapter, async () => {
+				if (method === "deleteSession")
+					await internalAdapter.deleteSession(token);
+				else await internalAdapter.deleteSessions([token]);
+				expect(store.has(token)).toBe(true);
+				expect(deleteKey).not.toHaveBeenCalled();
+			});
+
+			expect(deleteKey).toHaveBeenCalledWith(token);
+			await expect(internalAdapter.findSession(token)).resolves.toBeNull();
+		},
+	);
+
+	it.each(["update", "refresh"] as const)(
+		"keeps a removed token invalid during an in-flight cache %s",
+		async (operation) => {
+			const store = new Map<string, string>();
+			const storage = createStringSecondaryStorage(store);
+			const publishing = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let pauseToken: string | undefined;
+			const { auth, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: {
+					...storage,
+					async set(key, value, ttl) {
+						if (key === pauseToken) {
+							pauseToken = undefined;
+							publishing.resolve();
+							await release.promise;
+						}
+						await storage.set(key, value, ttl);
+					},
+				},
+				session: { storeSessionInDatabase: true },
+			});
+			const { internalAdapter } = await auth.$context;
+			const { user } = await signInWithTestUser();
+			const { token } = await internalAdapter.createSession(user.id);
+			pauseToken = token;
+			const write =
+				operation === "update"
+					? internalAdapter.updateSession(token, { userAgent: "updated" })
+					: internalAdapter.updateUser(user.id, { name: "Updated" });
+			await publishing.promise;
+			try {
+				await internalAdapter.deleteSession(token);
+				expect(store.has(token)).toBe(false);
+			} finally {
+				release.resolve();
+			}
+			const result = await write;
+			if (operation === "update") expect(result).toBeNull();
+			expect(store.has(token)).toBe(false);
+			await expect(internalAdapter.findSession(token)).resolves.toBeNull();
+		},
+	);
+
+	it("never mirrors an update that found no database row", async () => {
+		const store = new Map<string, string>();
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: { storeSessionInDatabase: true },
+		});
+		const { internalAdapter } = await auth.$context;
+		const { user } = await signInWithTestUser();
+		const { token } = await internalAdapter.createSession(user.id);
+		const cached = store.get(token);
+		expect(cached).toBeDefined();
+		await db.delete({
+			model: "session",
+			where: [{ field: "token", value: token }],
+		});
+
+		await expect(
+			internalAdapter.updateSession(token, { userAgent: "updated" }),
+		).resolves.toBeNull();
+		expect(store.get(token)).toBe(cached);
+	});
+
+	it("mirrors later committed session updates when an update.after hook throws", async () => {
+		const store = new Map<string, string>();
+		const hookError = new Error("session update.after hook failed");
+		const { auth, db, signInWithTestUser } = await getTestInstance(
+			{
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: { storeSessionInDatabase: true },
+				databaseHooks: {
+					session: {
+						update: {
+							async after(session) {
+								if (session.userAgent === "first update") throw hookError;
+							},
+						},
+					},
+				},
+			},
+			{ transaction: true },
+		);
+		const { user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+		const first = await internalAdapter.createSession(user.id);
+		const second = await internalAdapter.createSession(user.id);
+
+		await expect(
+			runWithTransaction(adapter, async () => {
+				await internalAdapter.updateSession(first.token, {
+					userAgent: "first update",
+				});
+				await internalAdapter.updateSession(second.token, {
+					userAgent: "second update",
+				});
+			}),
+		).rejects.toBe(hookError);
+
+		await expect(
+			db.findOne({
+				model: "session",
+				where: [{ field: "token", value: second.token }],
+			}),
+		).resolves.toMatchObject({ userAgent: "second update" });
+		expect(
+			safeJSONParse<{ session: Session }>(store.get(second.token)),
+		).toMatchObject({
+			session: { userAgent: "second update" },
+		});
+	});
+
+	it("does not extend an ended row when audit sessions are preserved", async () => {
+		const store = new Map<string, string>();
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: {
+				storeSessionInDatabase: true,
+				preserveSessionInDatabase: true,
+			},
+		});
+		const { internalAdapter } = await auth.$context;
+		const { user } = await signInWithTestUser();
+		const { token } = await internalAdapter.createSession(user.id);
+		const where = [{ field: "token", value: token }];
+		const endedAt = new Date(Date.now() - 10_000);
+		await db.update({
+			model: "session",
+			where,
+			update: { expiresAt: endedAt },
+		});
+
+		await expect(
+			internalAdapter.updateSession(token, {
+				expiresAt: new Date(Date.now() + 60_000),
+			}),
+		).resolves.toBeNull();
+		await expect(
+			db.findOne({ model: "session", where }),
+		).resolves.toMatchObject({
+			expiresAt: endedAt,
+		});
+	});
+
+	it("ignores an expired payload while the cache key still exists", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { internalAdapter } = await auth.$context;
+		const { user } = await signInWithTestUser();
+		const { token, userId } = await internalAdapter.createSession(user.id);
+		const payload = safeJSONParse<{ session: Session }>(store.get(token));
+		expect(payload).not.toBeNull();
+		payload!.session.expiresAt = new Date(Date.now() - 1);
+		store.set(token, JSON.stringify(payload));
+
+		await expect(internalAdapter.findSession(token)).resolves.toBeNull();
+		await expect(internalAdapter.findSessions([token])).resolves.toEqual([]);
+		const listed = await internalAdapter.listSessions(userId);
+		expect(listed.map((session) => session.token)).not.toContain(token);
+		expect(store.has(token)).toBe(true);
+	});
+
+	it("refreshes cached sessions with the current database user", async () => {
+		const store = new Map<string, string>();
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { user } = await signInWithTestUser();
+		const { internalAdapter } = await auth.$context;
+		const { token } = await internalAdapter.createSession(user.id);
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { name: "Current name" },
+		});
+
+		await internalAdapter.refreshUserSessions(user);
+
+		await expect(internalAdapter.findSession(token)).resolves.toMatchObject({
+			user: { name: "Current name" },
+		});
 	});
 });
 
@@ -293,7 +944,7 @@ describe("secondary storage - bulk session cache eviction", () => {
 		},
 	);
 
-	it("does not replace corrupt or expired cache entries with database sessions", async () => {
+	it("falls back for a stale expiry and rejects corrupt or tombstoned entries", async () => {
 		const store = new Map<string, string>();
 		const { auth, signInWithTestUser } = await getTestInstance({
 			secondaryStorage: createStringSecondaryStorage(store),
@@ -302,21 +953,35 @@ describe("secondary storage - bulk session cache eviction", () => {
 		const { user } = await signInWithTestUser();
 		const { internalAdapter } = await auth.$context;
 		const corrupt = await internalAdapter.createSession(user.id);
-		const expired = await internalAdapter.createSession(user.id);
+		const refreshed = await internalAdapter.createSession(user.id);
+		const tombstoned = await internalAdapter.createSession(user.id);
 		store.set(corrupt.token, "invalid-json");
-		store.set(
-			expired.token,
-			JSON.stringify({
-				session: { ...expired, expiresAt: new Date(Date.now() - 60_000) },
-				user,
-			}),
-		);
+		for (const session of [refreshed, tombstoned]) {
+			const payload = safeJSONParse<{ session: Session }>(
+				store.get(session.token),
+			);
+			expect(payload).not.toBeNull();
+			payload!.session.expiresAt = new Date(Date.now() - 60_000);
+			store.set(session.token, JSON.stringify(payload));
+		}
+		store.set(`revoked-session-${tombstoned.token}`, "1");
 
-		expect(
-			await internalAdapter.findSessions([corrupt.token, expired.token], {
-				onlyActiveSessions: true,
-			}),
-		).toEqual([]);
+		await expect(
+			internalAdapter.findSessions(
+				[corrupt.token, refreshed.token, tombstoned.token],
+				{ onlyActiveSessions: true },
+			),
+		).resolves.toMatchObject([
+			{ session: { token: refreshed.token, expiresAt: refreshed.expiresAt } },
+		]);
+		await expect(
+			internalAdapter.findSession(refreshed.token),
+		).resolves.toMatchObject({
+			session: { token: refreshed.token, expiresAt: refreshed.expiresAt },
+		});
+		await expect(
+			internalAdapter.findSession(tombstoned.token),
+		).resolves.toBeNull();
 	});
 
 	it.each([true, false])(
@@ -507,6 +1172,160 @@ describe("secondary storage - storeSessionInDatabase", () => {
 			// otherwise re-dispatch back-channel logout.
 			await (await auth.$context).internalAdapter.deleteSession(token);
 			expect(deletedSessionIds).toHaveLength(1);
+		});
+
+		it("evicts cached sessions even when the audit-row update fails outside a transaction", async () => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: {
+					storeSessionInDatabase: true,
+					preserveSessionInDatabase: true,
+				},
+				rateLimit: { enabled: false },
+			});
+			const ctx = await auth.$context;
+
+			// 1. deleteSession still evicts secondary storage and rethrows the DB error.
+			const { headers: headers1 } = await signInWithTestUser();
+			const token1 = (
+				await client.getSession({ fetchOptions: { headers: headers1 } })
+			).data!.session.token;
+			expect(store.has(token1)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			await expect(ctx.internalAdapter.deleteSession(token1)).rejects.toThrow(
+				"db unavailable",
+			);
+			expect(store.has(token1)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token1)).resolves.toBeNull();
+
+			// 2. /sign-out swallows the DB error, but the session cannot be replayed.
+			const { headers: headers2 } = await signInWithTestUser();
+			const token2 = (
+				await client.getSession({ fetchOptions: { headers: headers2 } })
+			).data!.session.token;
+			expect(store.has(token2)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			const signOutRes = await client.signOut({
+				fetchOptions: { headers: headers2 },
+			});
+			expect(signOutRes.data?.success).toBe(true);
+			expect(store.has(token2)).toBe(false);
+			expect(
+				(await client.getSession({ fetchOptions: { headers: headers2 } })).data,
+			).toBeNull();
+
+			// 3. deleteSessions and deleteUserSessions also evict on audit-row failure.
+			const { headers: headers3, user } = await signInWithTestUser();
+			const token3 = (
+				await client.getSession({ fetchOptions: { headers: headers3 } })
+			).data!.session.token;
+			expect(store.has(token3)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			await expect(
+				ctx.internalAdapter.deleteSessions([token3]),
+			).rejects.toThrow("db unavailable");
+			expect(store.has(token3)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token3)).resolves.toBeNull();
+
+			const { headers: headers4 } = await signInWithTestUser();
+			const token4 = (
+				await client.getSession({ fetchOptions: { headers: headers4 } })
+			).data!.session.token;
+			expect(store.has(token4)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			await expect(
+				ctx.internalAdapter.deleteUserSessions(user.id),
+			).rejects.toThrow("db unavailable");
+			expect(store.has(token4)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token4)).resolves.toBeNull();
+		});
+
+		it("evicts cached sessions when a preserved audit-row update fails inside adapter.transaction on a non-transactional adapter", async () => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: {
+					storeSessionInDatabase: true,
+					preserveSessionInDatabase: true,
+				},
+				rateLimit: { enabled: false },
+			});
+			const ctx = await auth.$context;
+			ctx.adapter.transaction = (cb) => cb(ctx.adapter);
+			const adapterConfig = ctx.adapter.options!.adapterConfig as {
+				transaction: unknown;
+			};
+			adapterConfig.transaction = false;
+
+			const { headers } = await signInWithTestUser();
+			const token = (await client.getSession({ fetchOptions: { headers } }))
+				.data!.session.token;
+			expect(store.has(token)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+
+			await expect(
+				runWithTransaction(ctx.adapter, async () => {
+					await ctx.internalAdapter.deleteSession(token);
+				}),
+			).rejects.toThrow("db unavailable");
+
+			expect(store.has(token)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token)).resolves.toBeNull();
+		});
+
+		it("keeps cached sessions when a preserved audit-row update fails inside a rolled-back transaction", async () => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: {
+					storeSessionInDatabase: true,
+					preserveSessionInDatabase: true,
+				},
+				rateLimit: { enabled: false },
+			});
+			const ctx = await auth.$context;
+
+			const { headers } = await signInWithTestUser();
+			const token = (await client.getSession({ fetchOptions: { headers } }))
+				.data!.session.token;
+			expect(store.has(token)).toBe(true);
+
+			const baseTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+			vi.spyOn(ctx.adapter, "transaction").mockImplementationOnce((cb) =>
+				baseTransaction(async (tx) => {
+					vi.spyOn(tx, "updateMany").mockRejectedValueOnce(
+						new Error("tx failed"),
+					);
+					return cb(tx);
+				}),
+			);
+
+			await expect(
+				runWithTransaction(ctx.adapter, async () => {
+					await ctx.internalAdapter.deleteSession(token);
+				}),
+			).rejects.toThrow("tx failed");
+
+			expect(store.has(token)).toBe(true);
+			await expect(
+				ctx.internalAdapter.findSession(token),
+			).resolves.not.toBeNull();
 		});
 	});
 });
@@ -1101,6 +1920,58 @@ describe("secondary storage - bulk revocation of unindexed sessions", () => {
 		});
 		expect(revoked.data).toBeNull();
 	});
+
+	/** @see SecondaryStorage.compareAndSet */
+	it.for([false, true])(
+		"keeps the generation expiry across consecutive revocations (compareAndSet: %s)",
+		async (atomic) => {
+			const store = new Map<string, string>();
+			const expirations = new Map<string, number>();
+			const storage = createStringSecondaryStorage(store);
+			const get = (key: string) =>
+				(expirations.get(key) ?? Infinity) > Date.now()
+					? storage.get(key)
+					: null;
+			const set = (key: string, value: string, ttl?: number) => {
+				expirations.set(key, Date.now() + (ttl ?? Infinity) * 1000);
+				return storage.set(key, value, ttl);
+			};
+			const secondaryStorage: SecondaryStorage = {
+				...storage,
+				get,
+				set,
+				...(atomic && {
+					async compareAndSet(key, expected, value, ttl) {
+						if ((await get(key)) !== expected) return false;
+						await set(key, value, ttl);
+						return true;
+					},
+				}),
+			};
+			const { auth, testUser } = await getTestInstance({
+				secondaryStorage,
+				session: { expiresIn: 60 * 60 },
+			});
+			const { internalAdapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			const expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
+			await internalAdapter.createSession(user.id, false, { expiresAt }, true);
+			const key = `revoked-sessions-gen-${user.id}`;
+
+			await internalAdapter.deleteUserSessions(user.id);
+			const firstExpiry = expirations.get(key)!;
+			expect(firstExpiry).toBeGreaterThan(expiresAt.getTime());
+			vi.setSystemTime(Date.now() + 1000);
+			await internalAdapter.deleteUserSessions(user.id);
+
+			vi.setSystemTime(firstExpiry - 1);
+			const generation = await secondaryStorage.get(key);
+			expect(safeJSONParse(generation)).toMatchObject({ seq: 2 });
+			vi.setSystemTime(firstExpiry);
+			expect(await secondaryStorage.get(key)).toBeNull();
+		},
+	);
 
 	it("keeps the cutoff for as long as any session created before it can live", async () => {
 		const ttls = new Map<string, number | undefined>();
