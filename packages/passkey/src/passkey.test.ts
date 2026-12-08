@@ -301,9 +301,6 @@ describe("passkey", async () => {
 		});
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/12859
-	 */
 	it("should use the resolved user name as the WebAuthn user name when query.name is omitted", async () => {
 		const { headers, user } = await signInWithTestUser();
 		const options = await auth.api.generatePasskeyRegistrationOptions({

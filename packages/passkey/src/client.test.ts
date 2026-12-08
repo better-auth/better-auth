@@ -331,12 +331,12 @@ describe("passkey client", () => {
 		});
 		const listPasskeys = { set: vi.fn() };
 		const store = { notify: vi.fn() };
-		const actions = getPasskeyActions(fetchMock as any, {
-			$listPasskeys: listPasskeys as any,
-			$store: store as any,
+		const actions = getPasskeyActions(fetchMock as never, {
+			$listPasskeys: listPasskeys as never,
+			$store: store as never,
 		});
 
-		mocks.startRegistration.mockResolvedValue({
+		mocks.startRegistration.mockResolvedValueOnce({
 			clientExtensionResults: {},
 			response: {
 				transports: ["internal"],
