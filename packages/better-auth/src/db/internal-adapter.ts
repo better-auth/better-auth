@@ -144,7 +144,9 @@ export const createInternalAdapter = (
 			...where,
 			{ field: "expiresAt", value: new Date(), operator: "gt" },
 		];
-		const inTransaction = Boolean(await getActiveTransaction());
+		const canRollback =
+			Boolean(await getActiveTransaction()) &&
+			adapter.options?.adapterConfig.transaction !== false;
 		let evicted = false;
 		const runAfterEnd = afterEnd
 			? async () => {
@@ -166,10 +168,11 @@ export const createInternalAdapter = (
 				onDeleted: runAfterEnd,
 			});
 		} catch (error) {
-			// Outside a transaction, secondary storage is authoritative when
-			// database rows are kept for audit. Still evict the cached session
-			// even if the audit-row update fails, then rethrow the DB error.
-			if (!inTransaction && runAfterEnd) {
+			// Outside a rollback-capable transaction, secondary storage is
+			// authoritative when database rows are kept for audit. Still evict
+			// the cached session even if the audit-row update fails, then
+			// rethrow the DB error.
+			if (!canRollback && runAfterEnd) {
 				await runAfterEnd();
 			}
 			throw error;

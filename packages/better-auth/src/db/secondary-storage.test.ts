@@ -1187,9 +1187,9 @@ describe("secondary storage - storeSessionInDatabase", () => {
 			const ctx = await auth.$context;
 
 			// 1. deleteSession still evicts secondary storage and rethrows the DB error.
-			const { headers: h1 } = await signInWithTestUser();
+			const { headers: headers1 } = await signInWithTestUser();
 			const token1 = (
-				await client.getSession({ fetchOptions: { headers: h1 } })
+				await client.getSession({ fetchOptions: { headers: headers1 } })
 			).data!.session.token;
 			expect(store.has(token1)).toBe(true);
 
@@ -1203,9 +1203,9 @@ describe("secondary storage - storeSessionInDatabase", () => {
 			await expect(ctx.internalAdapter.findSession(token1)).resolves.toBeNull();
 
 			// 2. /sign-out swallows the DB error, but the session cannot be replayed.
-			const { headers: h2 } = await signInWithTestUser();
+			const { headers: headers2 } = await signInWithTestUser();
 			const token2 = (
-				await client.getSession({ fetchOptions: { headers: h2 } })
+				await client.getSession({ fetchOptions: { headers: headers2 } })
 			).data!.session.token;
 			expect(store.has(token2)).toBe(true);
 
@@ -1213,18 +1213,18 @@ describe("secondary storage - storeSessionInDatabase", () => {
 				new Error("db unavailable"),
 			);
 			const signOutRes = await client.signOut({
-				fetchOptions: { headers: h2 },
+				fetchOptions: { headers: headers2 },
 			});
 			expect(signOutRes.data?.success).toBe(true);
 			expect(store.has(token2)).toBe(false);
 			expect(
-				(await client.getSession({ fetchOptions: { headers: h2 } })).data,
+				(await client.getSession({ fetchOptions: { headers: headers2 } })).data,
 			).toBeNull();
 
 			// 3. deleteSessions and deleteUserSessions also evict on audit-row failure.
-			const { headers: h3, user } = await signInWithTestUser();
+			const { headers: headers3, user } = await signInWithTestUser();
 			const token3 = (
-				await client.getSession({ fetchOptions: { headers: h3 } })
+				await client.getSession({ fetchOptions: { headers: headers3 } })
 			).data!.session.token;
 			expect(store.has(token3)).toBe(true);
 
@@ -1237,9 +1237,9 @@ describe("secondary storage - storeSessionInDatabase", () => {
 			expect(store.has(token3)).toBe(false);
 			await expect(ctx.internalAdapter.findSession(token3)).resolves.toBeNull();
 
-			const { headers: h4 } = await signInWithTestUser();
+			const { headers: headers4 } = await signInWithTestUser();
 			const token4 = (
-				await client.getSession({ fetchOptions: { headers: h4 } })
+				await client.getSession({ fetchOptions: { headers: headers4 } })
 			).data!.session.token;
 			expect(store.has(token4)).toBe(true);
 
@@ -1251,6 +1251,42 @@ describe("secondary storage - storeSessionInDatabase", () => {
 			).rejects.toThrow("db unavailable");
 			expect(store.has(token4)).toBe(false);
 			await expect(ctx.internalAdapter.findSession(token4)).resolves.toBeNull();
+		});
+
+		it("evicts cached sessions when a preserved audit-row update fails inside adapter.transaction on a non-transactional adapter", async () => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: {
+					storeSessionInDatabase: true,
+					preserveSessionInDatabase: true,
+				},
+				rateLimit: { enabled: false },
+			});
+			const ctx = await auth.$context;
+			ctx.adapter.transaction = (cb) => cb(ctx.adapter);
+			const adapterConfig = ctx.adapter.options!.adapterConfig as {
+				transaction: unknown;
+			};
+			adapterConfig.transaction = false;
+
+			const { headers } = await signInWithTestUser();
+			const token = (await client.getSession({ fetchOptions: { headers } }))
+				.data!.session.token;
+			expect(store.has(token)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+
+			await expect(
+				runWithTransaction(ctx.adapter, async () => {
+					await ctx.internalAdapter.deleteSession(token);
+				}),
+			).rejects.toThrow("db unavailable");
+
+			expect(store.has(token)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token)).resolves.toBeNull();
 		});
 
 		it("keeps cached sessions when a preserved audit-row update fails inside a rolled-back transaction", async () => {
