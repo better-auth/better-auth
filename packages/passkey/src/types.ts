@@ -149,8 +149,10 @@ export interface PasskeyOptions {
 	 *
 	 * Pass a function to choose it per options request, for example when one
 	 * server serves a website and a Chrome extension. `allowedRPIDs` must list
-	 * every value it returns. The value is stored with the challenge, so
-	 * verification checks the RP ID that the options named.
+	 * every value it returns. The value is stored with the challenge. When
+	 * `expectedRPID` is unset, verification checks that stored RP ID, and an
+	 * `expectedRPID` function receives it. A static `expectedRPID` replaces
+	 * that check.
 	 *
 	 * @default the hostname of `baseURL`, or "localhost"
 	 */
@@ -177,8 +179,9 @@ export interface PasskeyOptions {
 	/**
 	 * Every RP ID that an `rpID` or `expectedRPID` function may return.
 	 * Required when either option is a function. The plugin rejects a request
-	 * when a function returns a value this list does not include. An empty list
-	 * or an empty entry throws when the plugin is created.
+	 * when a function returns a value this list does not include. An empty
+	 * list, or an entry that is empty or only whitespace, throws when the
+	 * plugin is created.
 	 */
 	allowedRPIDs?: readonly string[] | undefined;
 	/**

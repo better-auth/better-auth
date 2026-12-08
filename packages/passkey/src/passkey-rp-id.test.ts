@@ -438,6 +438,8 @@ describe("passkey rpID function", () => {
 	it.for([
 		{ label: "an RP ID outside allowedRPIDs", returned: "example.com" },
 		{ label: "an empty list", returned: [] },
+		// A caller without type checking can return nothing.
+		{ label: "undefined", returned: undefined as unknown as string },
 	])(
 		"rejects verification when expectedRPID returns $label",
 		async ({ returned }: { returned: string | string[] }) => {
@@ -452,7 +454,10 @@ describe("passkey rpID function", () => {
 				signedRPID: "example.com",
 			});
 			expect(result.issuedRPID).toBe("localhost");
-			expect(result.status).toBe(400);
+			expect(result).toMatchObject({
+				status: 400,
+				code: "FAILED_TO_VERIFY_REGISTRATION",
+			});
 		},
 	);
 

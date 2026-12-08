@@ -507,7 +507,13 @@ betterAuth({
 });
 ```
 
-The plugin stores the RP ID that `rpID` returns with the challenge. When `expectedRPID` is unset or a function, verification uses that stored RP ID, so the verify request cannot switch to another one. A static `expectedRPID` list accepts a response bound to any listed RP ID, whichever RP ID the challenge was issued for. The plugin rejects an options request when `rpID` returns a value that `allowedRPIDs` does not list. It rejects verification when `expectedRPID` returns such a value or an empty list.
+The plugin stores the RP ID that `rpID` returns with the challenge, so the verify request cannot switch to another one. What verification checks depends on `expectedRPID`:
+
+* Unset: the stored RP ID.
+* A function: the values it returns. The function receives the stored RP ID, and each value it returns must be in `allowedRPIDs`.
+* A static string or list: any listed RP ID, whichever RP ID the challenge was issued for.
+
+The plugin rejects an options request when `rpID` returns a value that `allowedRPIDs` does not list. It rejects verification when `expectedRPID` returns such a value, an empty list, or nothing.
 
 The client sets the header, so any client can choose any RP ID in `allowedRPIDs`. List only RP IDs that your app controls. The browser still accepts an RP ID only on a page that the RP ID belongs to, and verification still checks the origin.
 

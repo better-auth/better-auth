@@ -6,7 +6,7 @@ import { safeJSONParse } from "@better-auth/core/utils/json";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import type { PasskeyOptions } from "./types";
 
-export function getRpID(options: PasskeyOptions, baseURL?: string | undefined) {
+function getRpID(options: PasskeyOptions, baseURL?: string | undefined) {
 	return (
 		(typeof options.rpID === "string" && options.rpID) ||
 		(baseURL ? new URL(baseURL).hostname : "localhost") // default rpID
@@ -70,8 +70,12 @@ export async function getExpectedRPID(
 	if (typeof expectedRPID !== "function") {
 		return [...expectedRPID];
 	}
-	const resolved = await expectedRPID({ rpID: issuedRPID });
-	const rpIDs = typeof resolved === "string" ? [resolved] : [...resolved];
+	// Callers without type checking can return nothing, which is rejected.
+	const resolved: string | readonly string[] | undefined = await expectedRPID({
+		rpID: issuedRPID,
+	});
+	const rpIDs =
+		typeof resolved === "string" ? [resolved] : [...(resolved ?? [])];
 	return rpIDs.length > 0 && rpIDs.every((rpID) => isAllowedRPID(options, rpID))
 		? rpIDs
 		: null;
