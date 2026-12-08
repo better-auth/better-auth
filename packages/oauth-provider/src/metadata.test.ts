@@ -500,6 +500,46 @@ describe("oauth metadata", async () => {
 				}),
 			).toThrowError("assertionSigningAlgorithms cannot be empty");
 		});
+
+		it.each([
+			{
+				algorithms: ["none"],
+				error: "assertionSigningAlgorithms does not support none",
+			},
+			{
+				algorithms: ["HS256"],
+				error: "assertionSigningAlgorithms does not support HS256",
+			},
+			{
+				algorithms: ["ES256", "ES256"],
+				error: "assertionSigningAlgorithms lists ES256 more than once",
+			},
+		])("should reject $algorithms at startup", ({ algorithms, error }) => {
+			expect(() =>
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					assertionSigningAlgorithms: algorithms as OAuthOptions<
+						Scope[]
+					>["assertionSigningAlgorithms"],
+				}),
+			).toThrowError(error);
+		});
+
+		it("should not let a metadata consumer change the accepted algorithms", async () => {
+			const { auth } = await createTestInstance({
+				oauthProviderConfig: { assertionSigningAlgorithms: ["ES256"] },
+			});
+
+			const first = await auth.api.getOAuthServerConfig();
+			first.token_endpoint_auth_signing_alg_values_supported?.push("RS256");
+
+			const second = await auth.api.getOAuthServerConfig();
+			expect(second).toMatchObject({
+				token_endpoint_auth_signing_alg_values_supported: ["ES256"],
+				introspection_endpoint_auth_signing_alg_values_supported: ["ES256"],
+			});
+		});
 	});
 
 	/**

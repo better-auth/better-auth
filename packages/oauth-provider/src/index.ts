@@ -1,4 +1,5 @@
 export { getIssuer } from "./authorize";
+export type { ClientAssertionSigningAlgorithm } from "./client-jwks";
 export {
 	DEVICE_CODE_GRANT_TYPE,
 	type OAuthDeviceAuthorizationOptions,

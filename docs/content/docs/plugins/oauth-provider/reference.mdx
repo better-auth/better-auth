@@ -179,9 +179,9 @@ Maximum lifetime in seconds of a `private_key_jwt` assertion. Defaults to `300`.
 
 Seconds of clock skew accepted on the `nbf`, `exp`, and `iat` of a `private_key_jwt` assertion. Defaults to `0`, which accepts no skew. Values above `60` are treated as `60`, and negative or non-finite values are treated as `0`. See [Private key JWT](/docs/plugins/oauth-provider/clients#private-key-jwt).
 
-`assertionSigningAlgorithms` <span className="opacity-70">`string[]`</span>
+`assertionSigningAlgorithms` <span className="opacity-70">`ClientAssertionSigningAlgorithm[]`</span>
 
-JWS algorithms accepted on `private_key_jwt` assertions and listed in discovery. Defaults to `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, and `EdDSA`. Startup fails for an empty list. See [Signing algorithms](/docs/plugins/oauth-provider/clients#signing-algorithms).
+JWS algorithms accepted on `private_key_jwt` assertions and listed in discovery. Defaults to `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, and `EdDSA`. `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87` can also be enabled. Startup fails for an empty list, a repeated value, or an unsupported algorithm. See [Signing algorithms](/docs/plugins/oauth-provider/clients#signing-algorithms).
 
 `allowClientKeyRotation` <span className="opacity-70">`boolean`</span>
 

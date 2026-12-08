@@ -2,7 +2,10 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
-import { assertValidClientJwks } from "../client-jwks";
+import {
+	assertValidClientJwks,
+	getAssertionSigningAlgorithms,
+} from "../client-jwks";
 import { getEndpointUrl } from "../dpop";
 import type { OAuthClientRegistrationMetadata } from "../register";
 import { checkOAuthClient, oauthToSchema, schemaToOAuth } from "../register";
@@ -497,7 +500,7 @@ export async function rotateClientKeysEndpoint(
 		});
 	}
 	const { body } = ctx;
-	assertValidClientJwks(body.jwks);
+	assertValidClientJwks(body.jwks, getAssertionSigningAlgorithms(opts));
 
 	const { client } = await verifyClientAssertion(
 		ctx,

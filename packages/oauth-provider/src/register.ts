@@ -17,7 +17,10 @@ import {
 } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import { toExpJWT } from "better-auth/plugins";
-import { assertValidClientJwks } from "./client-jwks";
+import {
+	assertValidClientJwks,
+	getAssertionSigningAlgorithms,
+} from "./client-jwks";
 import { stripReservedOAuthClientMetadataExtensions } from "./client-metadata";
 import {
 	getClientDiscoveries,
@@ -762,7 +765,12 @@ export async function checkOAuthClient(
 			}
 		}
 		if (clientWithDefaults.jwks) {
-			assertValidClientJwks(clientWithDefaults.jwks);
+			assertValidClientJwks(
+				clientWithDefaults.jwks,
+				tokenEndpointAuthMethod === "private_key_jwt"
+					? getAssertionSigningAlgorithms(opts)
+					: undefined,
+			);
 		}
 	}
 	// private_key_jwt requires key material; other methods may still register

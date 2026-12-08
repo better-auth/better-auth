@@ -1,11 +1,9 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import {
-	DPOP_SIGNING_ALGORITHMS,
-	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-} from "@better-auth/core/oauth2";
+import { DPOP_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins";
 import { LEVEL_0_ACR } from "./authentication-context";
 import { validateIssuerUrl } from "./authorize";
+import { getAssertionSigningAlgorithms } from "./client-jwks";
 import {
 	applyOAuthProviderMetadataExtensions,
 	assertAdvertisedAuthMethodsSupported,
@@ -57,10 +55,12 @@ export function authServerMetadata(
 			"client_secret_post",
 			"private_key_jwt",
 		];
-	const endpointAuthSigningAlgorithms =
-		overrides?.endpoint_auth_signing_alg_values_supported ?? [
-			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-		];
+	// Each field gets its own copy: the configured list is the verifier's policy.
+	const endpointAuthSigningAlgorithms = () =>
+		getAssertionSigningAlgorithms({
+			assertionSigningAlgorithms:
+				overrides?.endpoint_auth_signing_alg_values_supported,
+		});
 	const metadata: AuthServerMetadata = {
 		scopes_supported: overrides?.scopes_supported,
 		issuer: validateIssuerUrl(opts?.jwt?.issuer ?? baseURL),
@@ -88,7 +88,7 @@ export function authServerMetadata(
 		],
 		token_endpoint_auth_methods_supported: tokenEndpointAuthMethods,
 		token_endpoint_auth_signing_alg_values_supported:
-			endpointAuthSigningAlgorithms,
+			endpointAuthSigningAlgorithms(),
 		introspection_endpoint_auth_methods_supported:
 			overrides?.endpoint_auth_methods_supported ?? [
 				"client_secret_basic",
@@ -96,7 +96,7 @@ export function authServerMetadata(
 				"private_key_jwt",
 			],
 		introspection_endpoint_auth_signing_alg_values_supported:
-			endpointAuthSigningAlgorithms,
+			endpointAuthSigningAlgorithms(),
 		revocation_endpoint_auth_methods_supported: [
 			...(tokenEndpointAuthMethods.includes("none")
 				? (["none"] satisfies TokenEndpointAuthMethod[])
@@ -108,7 +108,7 @@ export function authServerMetadata(
 			]),
 		],
 		revocation_endpoint_auth_signing_alg_values_supported:
-			endpointAuthSigningAlgorithms,
+			endpointAuthSigningAlgorithms(),
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
 		dpop_signing_alg_values_supported:
