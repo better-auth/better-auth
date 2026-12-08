@@ -394,7 +394,13 @@ export const expoClient = (opts: ExpoClientOptions) => {
 							let callbackURL: string | undefined;
 							try {
 								callbackURL = JSON.parse(context.request.body)?.callbackURL;
-							} catch {}
+							} catch {
+								// better-fetch sends a form-encoded body as a string.
+								callbackURL =
+									new URLSearchParams(context.request.body).get(
+										"callbackURL",
+									) ?? undefined;
+							}
 							if (signInURL === callbackURL) {
 								return;
 							}
