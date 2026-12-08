@@ -450,6 +450,16 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 				};
 			};
 
+			const prismaNeverMatch = (model: string) => {
+				const idField = getFieldName({ model, field: "id" });
+				return {
+					AND: [
+						{ [idField]: { equals: "__never__" } },
+						{ [idField]: { not: "__never__" } },
+					],
+				};
+			};
+
 			const convertWhereExpr = (
 				expr: CleanedWhereExpr,
 				model: string,
@@ -469,7 +479,11 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							),
 						};
 					}
-					return { NOT: convertWhereExpr(expr.condition, model) };
+					const inner = convertWhereExpr(expr.condition, model);
+					if (Object.keys(inner).length === 0) {
+						return prismaNeverMatch(model);
+					}
+					return { NOT: inner };
 				}
 				return (
 					convertWhereClause({

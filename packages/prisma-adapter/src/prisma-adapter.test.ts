@@ -395,6 +395,24 @@ describe("prisma-adapter", () => {
 		});
 	});
 
+	it("does not treat NOT of a tautology as match-all", async () => {
+		const findMany = vi.fn().mockResolvedValue([]);
+		const adapter = prismaAdapter(
+			{ $transaction: vi.fn(), user: { findMany } } as never,
+			{ provider: "postgresql" },
+		)({} as BetterAuthOptions);
+		await adapter.findMany({
+			model: "user",
+			whereExpr: {
+				kind: "NOT",
+				condition: { field: "email", operator: "ne", value: null },
+			},
+		});
+		expect(findMany.mock.calls[0]![0].where).toEqual({
+			AND: [{ id: { equals: "__never__" } }, { id: { not: "__never__" } }],
+		});
+	});
+
 	/**
 	 * @see https://www.prisma.io/docs/orm/overview/databases/mongodb#filtering-for-null-and-missing-fields
 	 */

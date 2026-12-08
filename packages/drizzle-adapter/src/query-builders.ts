@@ -1,5 +1,5 @@
-import type { SQL } from "drizzle-orm";
-import { ilike, sql } from "drizzle-orm";
+import type { ilike, SQL } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 
 type DrizzleColumn = Parameters<typeof ilike>[0];
 
@@ -11,7 +11,6 @@ type DrizzleProvider = "pg" | "mysql" | "sqlite";
 export function escapeLikePattern(
 	value: string | number | boolean | string[] | number[] | Date | null,
 ): string {
-	if (value == null) return "";
 	// Escape the backslash first so the `\` added for `%` and `_` is not
 	// re-escaped, and a literal backslash in the input stays literal under the
 	// `ESCAPE '\'` clause.
@@ -19,20 +18,6 @@ export function escapeLikePattern(
 		.replace(/\\/g, "\\\\")
 		.replace(/%/g, "\\%")
 		.replace(/_/g, "\\_");
-}
-
-/**
- * Case-insensitive LIKE/ILIKE for pattern matching.
- * Uses ILIKE on PostgreSQL, LOWER()+LIKE on MySQL/SQLite.
- */
-export function insensitiveIlike(
-	column: DrizzleColumn,
-	pattern: string,
-	provider: DrizzleProvider,
-): SQL {
-	return provider === "pg"
-		? ilike(column, pattern)
-		: sql`LOWER(${column}) LIKE LOWER(${pattern})`;
 }
 
 /**

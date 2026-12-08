@@ -338,9 +338,11 @@ findOne: async ({ model, where, whereExpr, select, join }) => {
   const query = db.select().from(model);
   if (whereExpr) {
     // convertWhereExpr is shown under supportsCompoundWhere.
-    return await query.where(convertWhereExpr(whereExpr)).limit(1);
+    const [row] = await query.where(convertWhereExpr(whereExpr)).limit(1);
+    return row ?? null;
   }
-  return await query.where(where).limit(1);
+  const [row] = await query.where(where).limit(1);
+  return row ?? null;
 };
 ```
 

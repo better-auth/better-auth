@@ -7,7 +7,6 @@ import type { KyselyDatabaseType } from "./types";
 export function escapeLikePattern(
 	value: string | number | boolean | string[] | number[] | Date | null,
 ): string {
-	if (value == null) return "";
 	return String(value)
 		.replace(/\\/g, "\\\\")
 		.replace(/%/g, "\\%")
@@ -31,20 +30,6 @@ export function escapedLike(
 			: sql`LOWER(${sql.ref(columnRef)}) LIKE LOWER(${pattern}) ESCAPE ${escape}`;
 	}
 	return sql`${sql.ref(columnRef)} LIKE ${pattern} ESCAPE ${escape}`;
-}
-
-/**
- * Case-insensitive ILIKE/LIKE for pattern matching.
- * Uses ILIKE on PostgreSQL, LOWER()+LIKE on MySQL/SQLite/MSSQL.
- */
-export function insensitiveIlike(
-	columnRef: string,
-	pattern: string,
-	dbType?: KyselyDatabaseType,
-) {
-	return dbType === "postgres"
-		? sql`${sql.ref(columnRef)} ILIKE ${pattern}`
-		: sql`LOWER(${sql.ref(columnRef)}) LIKE LOWER(${pattern})`;
 }
 
 /**

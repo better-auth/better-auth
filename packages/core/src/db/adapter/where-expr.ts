@@ -37,8 +37,8 @@ function matchWherePredicate(
 		(typeof value === "string" ||
 			(Array.isArray(value) && value.every((v) => typeof v === "string")));
 
-	const asString = (input: unknown) => String(input);
-	const lower = (input: unknown) => asString(input).toLowerCase();
+	const lower = (input: unknown) =>
+		typeof input === "string" ? input.toLowerCase() : input;
 
 	switch (operator) {
 		case "in": {
@@ -62,11 +62,14 @@ function matchWherePredicate(
 			return value.every((v) => v !== fieldValue);
 		}
 		case "contains":
+			if (Array.isArray(fieldValue)) {
+				return fieldValue.includes(value);
+			}
 			if (typeof fieldValue !== "string") {
 				return false;
 			}
 			if (isInsensitive && typeof value === "string") {
-				return lower(fieldValue).includes(lower(value));
+				return fieldValue.toLowerCase().includes(value.toLowerCase());
 			}
 			return fieldValue.includes(value as string);
 		case "starts_with":
@@ -74,7 +77,7 @@ function matchWherePredicate(
 				return false;
 			}
 			if (isInsensitive && typeof value === "string") {
-				return lower(fieldValue).startsWith(lower(value));
+				return fieldValue.toLowerCase().startsWith(value.toLowerCase());
 			}
 			return fieldValue.startsWith(value as string);
 		case "ends_with":
@@ -82,7 +85,7 @@ function matchWherePredicate(
 				return false;
 			}
 			if (isInsensitive && typeof value === "string") {
-				return lower(fieldValue).endsWith(lower(value));
+				return fieldValue.toLowerCase().endsWith(value.toLowerCase());
 			}
 			return fieldValue.endsWith(value as string);
 		case "ne":

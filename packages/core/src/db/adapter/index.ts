@@ -102,9 +102,8 @@ export interface DBAdapterFactoryConfig<
 	 * If the adapter can evaluate nested `whereExpr` trees on read methods.
 	 *
 	 * Default `false`. First-party adapters set this after their converter
-	 * walks `{ kind: "AND" | "OR" | "NOT" }`. Third-party adapters are not
-	 * required to implement this for SCIM `or` filters; the factory never
-	 * sends `whereExpr` unless this is `true`.
+	 * walks `{ kind: "AND" | "OR" | "NOT" }`. The factory never sends
+	 * `whereExpr` unless this is `true`.
 	 *
 	 * @default false
 	 */
@@ -367,9 +366,8 @@ export type WherePredicate = Omit<Where, "connector">;
 /**
  * Grouped boolean tree for read methods (`findOne`, `findMany`, `count`).
  *
- * Dash may send this later. `Where.connector` is only the flat-list bucket
- * flag and is not grouping. Discriminate groups with `kind`; do not put a
- * tree in `where: Where[]`.
+ * `Where.connector` is only the flat-list bucket flag and is not grouping.
+ * Discriminate groups with `kind`; do not put a tree in `where: Where[]`.
  *
  * `NOT` uses the same null matching as `ne` on that adapter. SQL `NOT`
  * (`field = x`) and `field <> x` both drop NULL; Mongo and the memory

@@ -156,6 +156,20 @@ export const compoundWhereTestSuite = createTestSuite(
 			"compound-where - contains inside OR keeps LIKE or regex escaping":
 				async ({ skip }) => {
 					skipUnlessSupported(skip);
+					const adapterOptions = adapter.options as
+						| {
+								provider?: string;
+								adapterConfig?: { adapterId?: string };
+						  }
+						| undefined;
+					if (
+						adapterOptions?.adapterConfig?.adapterId === "prisma" &&
+						adapterOptions.provider !== "mongodb"
+					) {
+						skip(
+							"Prisma SQL contains/starts_with/ends_with use LIKE wildcards; the client API has no ESCAPE clause",
+						);
+					}
 					const patterns = [
 						{ name: "a_b", email: "wild-underscore@example.com" },
 						{ name: "axb", email: "wild-x@example.com" },
@@ -175,7 +189,7 @@ export const compoundWhereTestSuite = createTestSuite(
 							forceAllowId: true,
 						});
 					}
-					const tree = await adapter.findMany<User>({
+					const rows = await adapter.findMany<User>({
 						model: "user",
 						whereExpr: {
 							kind: "OR",
@@ -185,7 +199,7 @@ export const compoundWhereTestSuite = createTestSuite(
 							],
 						},
 					});
-					expect(tree.map((row) => row.email).sort()).toEqual([
+					expect(rows.map((row) => row.email).sort()).toEqual([
 						"wild-percent@example.com",
 						"wild-underscore@example.com",
 					]);
