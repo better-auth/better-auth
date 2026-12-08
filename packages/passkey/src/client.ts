@@ -26,6 +26,7 @@ import type { passkey } from ".";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import type { Passkey } from "./types";
 import { PACKAGE_VERSION } from "./version";
+import { mapAuthenticationError } from "./webauthn-error";
 
 type AddPasskeyResponse = Passkey & {
 	session?: Session;
@@ -80,10 +81,22 @@ export const getPasskeyActions = (
 				useBrowserAutofill: opts?.autoFill,
 			});
 		} catch (err) {
+			const code = mapAuthenticationError(err);
+			if (!code && err instanceof WebAuthnError) {
+				return {
+					data: null,
+					error: {
+						code: err.code,
+						message: err.message,
+						status: 400,
+						statusText: "BAD_REQUEST",
+					},
+				};
+			}
 			return {
 				data: null,
 				error: {
-					code: err instanceof WebAuthnError ? err.code : "AUTH_CANCELLED",
+					code: "AUTH_CANCELLED",
 					message: PASSKEY_ERROR_CODES.AUTH_CANCELLED.message,
 					status: 400,
 					statusText: "BAD_REQUEST",
