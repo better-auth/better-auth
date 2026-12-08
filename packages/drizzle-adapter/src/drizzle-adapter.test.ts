@@ -368,7 +368,10 @@ describe("drizzle-adapter", () => {
 			updatedAt: timestamp("updatedAt"),
 		});
 
-		function createMysqlHarness(row: Record<string, unknown>) {
+		function createMysqlHarness(
+			row: Record<string, unknown>,
+			executeResult: unknown = [{ affectedRows: 1 }, undefined],
+		) {
 			const rereadWhere = vi.fn((..._args: unknown[]) =>
 				Promise.resolve([row]),
 			);
@@ -377,7 +380,7 @@ describe("drizzle-adapter", () => {
 				update: vi.fn().mockReturnValue({
 					set: vi.fn().mockReturnValue({
 						where: vi.fn().mockReturnValue({
-							execute: vi.fn().mockResolvedValue([{ affectedRows: 1 }]),
+							execute: vi.fn().mockResolvedValue(executeResult),
 						}),
 					}),
 				}),
@@ -388,50 +391,49 @@ describe("drizzle-adapter", () => {
 			const adapter = adapterFactory(db, { provider: "mysql" })({
 				secret: "test-secret-that-is-at-least-32-chars-long!!",
 			});
-			return { adapter, rereadWhere };
+			return { adapter, db, rereadWhere };
 		}
 
-		it("rewrites updated gt predicate to eq with the new value", async () => {
-			const now = new Date("2026-01-01T00:00:00.000Z");
-			const newExpiresAt = new Date("2026-01-08T00:00:00.000Z");
+		it("drops updated gt guard from follow-up SELECT so second-precision timestamps still match", async () => {
+			const now = new Date("2026-01-01T00:00:00.123Z");
+			const newExpiresAt = new Date("2026-01-08T00:00:00.456Z");
 			const row = {
 				id: "session-1",
-				token: "rotated",
-				expiresAt: newExpiresAt,
+				token: "t",
+				expiresAt: new Date("2026-01-08T00:00:00.000Z"),
 			};
 			const { adapter, rereadWhere } = createMysqlHarness(row);
 
 			const result = await adapter.update({
 				model: "session",
 				where: [
-					{ field: "token", value: "original" },
+					{ field: "token", value: "t" },
 					{ field: "expiresAt", value: now, operator: "gt" },
 				],
-				update: { token: "rotated", expiresAt: newExpiresAt },
+				update: { expiresAt: newExpiresAt },
 			});
 
 			expect(result).toEqual(row);
 			const clauses = rereadWhere.mock.calls[0]! as SQL[];
 			const params = clauses.flatMap(flattenParams);
 			const sqlText = clauses.map(flattenSqlText).join(" ");
-			expect(params).toContainEqual(newExpiresAt);
+			expect(params).toEqual(["t"]);
 			expect(params).not.toContainEqual(now);
-			expect(params).toContain("rotated");
-			expect(params).not.toContain("original");
+			expect(params).not.toContainEqual(newExpiresAt);
 			expect(sqlText).not.toContain(">");
 			expect(sqlText).toContain("=");
 		});
 
-		it("rewrites updated lte predicate to eq with the new value", async () => {
-			const now = new Date("2026-01-01T00:00:00.000Z");
-			const future = new Date("2026-01-08T00:00:00.000Z");
-			const row = { id: "session-1", token: "tok", expiresAt: future };
+		it("drops updated lte guard and queries by remaining equality predicate", async () => {
+			const now = new Date("2026-01-01T00:00:00.123Z");
+			const future = new Date("2026-01-08T00:00:00.456Z");
+			const row = { id: "1", token: "tok", expiresAt: future };
 			const { adapter, rereadWhere } = createMysqlHarness(row);
 
 			const result = await adapter.update({
 				model: "session",
 				where: [
-					{ field: "id", value: "session-1" },
+					{ field: "id", value: "1" },
 					{ field: "expiresAt", value: now, operator: "lte" },
 				],
 				update: { expiresAt: future },
@@ -441,23 +443,55 @@ describe("drizzle-adapter", () => {
 			const clauses = rereadWhere.mock.calls[0]! as SQL[];
 			const params = clauses.flatMap(flattenParams);
 			const sqlText = clauses.map(flattenSqlText).join(" ");
-			expect(params).toContain("session-1");
-			expect(params).toContainEqual(future);
+			expect(params).toEqual(["1"]);
 			expect(params).not.toContainEqual(now);
+			expect(params).not.toContainEqual(future);
 			expect(sqlText).not.toContain("<=");
 			expect(sqlText).toContain("=");
 		});
 
-		it("rewrites updated contains predicate to eq with the new value", async () => {
+		it.each([
+			{
+				label: "mysql2 tuple",
+				executeResult: [{ affectedRows: 0 }, undefined],
+			},
+			{
+				label: "serverless rowsAffected object",
+				executeResult: { rowsAffected: 0 },
+			},
+		])(
+			"returns null without follow-up SELECT when MySQL reports 0 affected rows ($label)",
+			async ({ executeResult }) => {
+				const now = new Date("2026-01-01T00:00:00.123Z");
+				const newExpiresAt = new Date("2026-01-08T00:00:00.456Z");
+				const row = { id: "session-1", token: "t", expiresAt: newExpiresAt };
+				const { adapter, db, rereadWhere } = createMysqlHarness(
+					row,
+					executeResult,
+				);
+
+				const result = await adapter.update({
+					model: "session",
+					where: [
+						{ field: "token", value: "t" },
+						{ field: "expiresAt", value: now, operator: "gt" },
+					],
+					update: { expiresAt: newExpiresAt },
+				});
+
+				expect(result).toBeNull();
+				expect(db.select).not.toHaveBeenCalled();
+				expect(rereadWhere).not.toHaveBeenCalled();
+			},
+		);
+
+		it("falls back to eq with the new value when omitting a non-equality guard leaves no predicates", async () => {
 			const row = { id: "session-1", token: "new" };
 			const { adapter, rereadWhere } = createMysqlHarness(row);
 
 			const result = await adapter.update({
 				model: "session",
-				where: [
-					{ field: "id", value: "session-1" },
-					{ field: "token", value: "old", operator: "contains" },
-				],
+				where: [{ field: "token", value: "old", operator: "contains" }],
 				update: { token: "new" },
 			});
 
@@ -465,8 +499,7 @@ describe("drizzle-adapter", () => {
 			const clauses = rereadWhere.mock.calls[0]! as SQL[];
 			const params = clauses.flatMap(flattenParams);
 			const sqlText = clauses.map(flattenSqlText).join(" ");
-			expect(params).toContain("session-1");
-			expect(params).toContain("new");
+			expect(params).toEqual(["new"]);
 			expect(params).not.toContain("%old%");
 			expect(sqlText.toLowerCase()).not.toContain("like");
 			expect(sqlText).toContain("=");
