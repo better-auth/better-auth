@@ -41,6 +41,15 @@ const serverPlugin = {
 				url: "https://example.com/authorize",
 			}),
 		),
+		testIndexedAuthFields: createAuthEndpoint(
+			"/test-indexed-auth-fields",
+			{ method: "GET" },
+			async (): Promise<Record<string, unknown> & { redirect: boolean }> => ({
+				redirect: false,
+				user: { id: "user-1" },
+				session: { id: "session-1" },
+			}),
+		),
 		testVirtual: createAuthEndpoint(
 			{
 				method: "GET",
