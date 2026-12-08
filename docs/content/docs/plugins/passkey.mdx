@@ -131,9 +131,9 @@ With `registration.requireSession: false`, a registration started with a session
 
 ### Stable user handle
 
-By default, every registration uses a new random WebAuthn user handle. Password managers identify an account by its user handle, so when a user removes a passkey and adds a new one, the password manager saves it as a separate entry.
+By default, every registration uses a new random WebAuthn user handle. Password managers identify an account by its RP ID and user handle. So when a user removes a passkey and adds a new one, the password manager saves the new passkey as a separate entry.
 
-Return a stable handle per user with `registration.getUserHandle`, so a new passkey replaces the old one:
+Return a stable handle per user with `registration.getUserHandle`. A password manager can then replace the user's old passkey with the new one:
 
 ```ts title="auth.ts"
 passkey({
@@ -143,7 +143,9 @@ passkey({
 })
 ```
 
-The handle is UTF-8 encoded and must be 1 to 64 bytes. It must not contain personal information, such as an email or username, because authenticators store it and may reveal it. Use an opaque value like the user ID.
+The handle must be a string of 1 to 64 bytes in UTF-8. It must not contain personal information, such as an email or username, because authenticators store it and may reveal it. Use an opaque value like the user ID.
+
+The handle is visible in the registration options. With `registration.requireSession: false`, that includes a caller who starts a passkey-first registration without a session. A handle based on `user.id` therefore reveals your internal user ID to that caller. The most private choice is a random value that you generate once per user and store, for example in an additional user field.
 
 In passkey-first flows, `getUserHandle` receives the user returned by `resolveUser`. If that ID is temporary, for example because you create the account in `afterVerification`, derive the handle from an identifier that stays the same across registrations instead.
 

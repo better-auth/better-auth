@@ -106,11 +106,14 @@ export interface PasskeyRegistrationOptions {
 	extensions?: PasskeyExtensionsResolver | undefined;
 	/**
 	 * Return the WebAuthn user handle for the user registering a passkey.
-	 * The value is UTF-8 encoded and must be 1 to 64 bytes.
+	 * The value must be a string of 1 to 64 bytes in UTF-8.
 	 *
-	 * Return a stable value, such as `user.id`, so password managers replace
-	 * a user's existing passkey instead of saving a second entry. The handle
-	 * must not contain personal information, such as an email or username.
+	 * Return a stable value, such as `user.id`, so a password manager can
+	 * replace a user's existing passkey instead of saving a second entry. The
+	 * handle must not contain personal information, such as an email or
+	 * username. It is visible in the registration options, including to a
+	 * caller that starts a passkey-first registration without a session. A
+	 * random value stored per user is the most private choice.
 	 *
 	 * @default a random handle for every registration
 	 * @see https://www.w3.org/TR/webauthn-3/#dom-publickeycredentialuserentity-id
