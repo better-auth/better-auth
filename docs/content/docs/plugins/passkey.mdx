@@ -192,7 +192,7 @@ To sign in with a passkey you can use the `signIn.passkey` method. This will pro
       returnWebAuthnResponse?: boolean
       /**
        * Narrow the browser's credential picker to these base64url credential
-       * IDs, without padding. Ignored with `autoFill`. Not enforced by the server.
+       * IDs, without padding. Cannot be combined with `autoFill: true`. Not enforced by the server.
        */
       allowCredentials?: PublicKeyCredentialRequestOptionsJSON["allowCredentials"]
   }
