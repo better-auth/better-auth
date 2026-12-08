@@ -16,6 +16,20 @@ const EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE = {
 	(typeof PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)[number]
 >;
 const OKP_PRIVATE_KEY_JWT_SIGNING_CURVES = ["Ed25519"] as const;
+/**
+ * Every JWS algorithm `assertionSigningAlgorithms` can enable.
+ *
+ * @see https://www.iana.org/assignments/jose/jose.xhtml#web-signature-encryption-algorithms
+ */
+export const CLIENT_ASSERTION_SIGNING_ALGORITHMS = [
+	...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+	"ML-DSA-44",
+	"ML-DSA-65",
+	"ML-DSA-87",
+] as const;
+
+export type ClientAssertionSigningAlgorithm =
+	(typeof CLIENT_ASSERTION_SIGNING_ALGORITHMS)[number];
 
 export type PublicClientJwksValidationResult =
 	| {
@@ -74,6 +88,8 @@ function isSupportedPublicJwk(key: Record<string, unknown>): boolean {
 			);
 		case "OKP":
 			return isSupportedOkpSigningCurve(key.crv) && hasStringMember(key, "x");
+		case "AKP":
+			return hasStringMember(key, "alg") && hasStringMember(key, "pub");
 		default:
 			return false;
 	}
@@ -85,7 +101,7 @@ function hasSupportedPrivateKeyJwtAlgorithm(
 	if (key.alg === undefined) return true;
 	if (
 		typeof key.alg !== "string" ||
-		!PRIVATE_KEY_JWT_SIGNING_ALGORITHMS.some(
+		!CLIENT_ASSERTION_SIGNING_ALGORITHMS.some(
 			(algorithm) => algorithm === key.alg,
 		)
 	) {
@@ -102,6 +118,8 @@ function hasSupportedPrivateKeyJwtAlgorithm(
 			);
 		case "OKP":
 			return isSupportedOkpSigningCurve(key.crv) && key.alg === "EdDSA";
+		case "AKP":
+			return key.alg.startsWith("ML-DSA-");
 		default:
 			return false;
 	}
