@@ -59,21 +59,37 @@ function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
 	}
 }
 
-function assertExpectedRPID(expectedRPID: PasskeyOptions["expectedRPID"]) {
-	if (expectedRPID === undefined) return;
+function assertRPIDOptions(options: PasskeyOptions | undefined) {
+	const { rpID, expectedRPID, allowedRPIDs } = options ?? {};
+	const isNonEmptyList = (rpIDs: readonly string[]) =>
+		rpIDs.length > 0 && rpIDs.every((entry) => !!entry.trim());
 	// The verifier skips the RP ID check for an empty value.
-	const rpIDs =
-		typeof expectedRPID === "string" ? [expectedRPID] : expectedRPID;
-	if (rpIDs.length === 0 || rpIDs.some((rpID) => !rpID.trim())) {
+	if (
+		(typeof expectedRPID === "string" && !expectedRPID.trim()) ||
+		(Array.isArray(expectedRPID) && !isNonEmptyList(expectedRPID))
+	) {
 		throw new BetterAuthError(
 			"passkey: expectedRPID must be a non-empty RP ID or a list of non-empty RP IDs",
+		);
+	}
+	if (allowedRPIDs !== undefined && !isNonEmptyList(allowedRPIDs)) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs must list one or more non-empty RP IDs",
+		);
+	}
+	if (
+		(typeof rpID === "function" || typeof expectedRPID === "function") &&
+		allowedRPIDs === undefined
+	) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs must list every RP ID that an rpID or expectedRPID function can return",
 		);
 	}
 }
 
 export const passkey = (options?: PasskeyOptions | undefined) => {
 	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
-	assertExpectedRPID(options?.expectedRPID);
+	assertRPIDOptions(options);
 	const opts = {
 		origin: null,
 		...options,
