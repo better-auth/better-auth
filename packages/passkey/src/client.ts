@@ -41,7 +41,7 @@ type SignInPasskeyOptions = {
 			autoFill?: false | undefined;
 			/**
 			 * Narrows the browser's credential picker to these credentials. Each
-			 * `id` is a base64url credential ID, for example one captured from a
+			 * `id` is a base64url credential ID without padding, for example one captured from a
 			 * previous sign-in with `returnWebAuthnResponse`.
 			 *
 			 * This is a client-side hint. The server does not enforce it: any

@@ -181,7 +181,7 @@ To sign in with a passkey you can use the `signIn.passkey` method. This will pro
       /**
        * Browser autofill, a.k.a. Conditional UI. Read more: https://simplewebauthn.dev/docs/packages/browser#browser-autofill-aka-conditional-ui
       */
-      autoFill?: boolean = true
+      autoFill?: boolean
       /**
        * Optional WebAuthn extensions (e.g., PRF, credProps, largeBlob)
        */
@@ -192,7 +192,7 @@ To sign in with a passkey you can use the `signIn.passkey` method. This will pro
       returnWebAuthnResponse?: boolean
       /**
        * Narrow the browser's credential picker to these base64url credential
-       * IDs. Ignored with `autoFill`. Not enforced by the server.
+       * IDs, without padding. Ignored with `autoFill`. Not enforced by the server.
        */
       allowCredentials?: PublicKeyCredentialRequestOptionsJSON["allowCredentials"]
   }
@@ -224,7 +224,7 @@ await authClient.signIn.passkey({
 
 #### Scoping the credential picker
 
-To narrow the browser's picker to credentials you already know, pass their base64url IDs in `allowCredentials`. You can capture an ID from `webauthn.response.id` on an earlier sign-in with `returnWebAuthnResponse: true`.
+To narrow the browser's picker to credentials you already know, pass their base64url IDs, without padding, in `allowCredentials`. You can capture an ID from `webauthn.response.id` on an earlier sign-in with `returnWebAuthnResponse: true`.
 
 ```ts
 await authClient.signIn.passkey({
