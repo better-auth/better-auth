@@ -488,7 +488,7 @@ export const passkeyTableFields = [
 **rpID**: A unique identifier for your website based on your auth server origin.
 `'localhost'` is okay for local dev. RP ID can be formed by discarding zero or more labels from the left of its effective domain
 until it hits an effective TLD. So `www.example.com` can use the RP IDs `www.example.com` or `example.com`. But not `com`, because that's an eTLD.
-Defaults to the hostname of `baseURL`, or `localhost` if `baseURL` is unset.
+Defaults to the hostname of `baseURL`, or `localhost` if `baseURL` is unset. To choose it per request, pass a function, as shown under `allowedRPIDs`.
 
 **expectedRPID**: The RP ID, or list of RP IDs, that a passkey response may be bound to. Defaults to `rpID`. Set it when the RP ID hash in the authenticator data differs from the RP ID sent in the passkey options.
 
@@ -512,6 +512,40 @@ betterAuth({
 
 A list accepts a response bound to any of its RP IDs for every challenge, so list only RP IDs that your app controls. The plugin throws at startup for an empty list, or for a string or entry that is empty or only whitespace.
 
+**allowedRPIDs**: Every RP ID that an `rpID` function may return. To serve a website and a Chrome extension from one server, pass a function as `rpID`. It receives the request and chooses the RP ID for each options request. `allowedRPIDs` is required with an `rpID` function. The plugin throws at startup if you set `allowedRPIDs` without one.
+
+```ts title="auth.ts"
+const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
+const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
+
+betterAuth({
+  trustedOrigins: [EXTENSION_ORIGIN],
+  plugins: [
+    passkey({
+      rpID: ({ ctx }) =>
+        ctx.headers?.get("x-passkey-client") === "extension"
+          ? EXTENSION_ID
+          : "example.com",
+      expectedRPID: ["example.com", EXTENSION_ORIGIN],
+      allowedRPIDs: ["example.com", EXTENSION_ID],
+    }),
+  ],
+});
+```
+
+Here the extension's options name the bare extension ID, and the website's options name `example.com`. `expectedRPID` lists the RP IDs that their passkeys are bound to, because Chrome binds the extension's passkeys to the extension origin.
+
+The plugin stores the RP ID chosen for the options with the challenge. The verify request cannot switch to another one. Without `expectedRPID`, verification checks that stored RP ID. With `expectedRPID`, verification accepts any RP ID that it lists.
+
+The plugin rejects the request with `RP_ID_NOT_ALLOWED` in these cases:
+
+* An options request, when `rpID` returns a value that `allowedRPIDs` does not list.
+* A verify request, when the challenge has no stored RP ID or `allowedRPIDs` no longer lists it. This can happen to a challenge issued before a configuration change.
+
+The client sets the header. Any client can therefore choose any RP ID in `allowedRPIDs`. List only RP IDs that your app controls. The browser still accepts an RP ID only on a page that the RP ID belongs to, and verification still checks the origin.
+
+Chrome extension pages do not send an `Origin` header on `GET` requests, so the options endpoints need another signal, such as a header set in the extension's `createAuthClient({ fetchOptions: { headers } })`. Per-call `fetchOptions` passed to `signIn.passkey` or `passkey.addPasskey` reach only the verify request, not the options request.
+
 **rpName**: Human-readable title for your website.
 
 **origin**: The origin, or list of origins, where passkey registration and authentication run, without a trailing `/`. Defaults to the origin of `baseURL`, plus a frontend origin listed exactly in `trustedOrigins`.
@@ -522,7 +556,7 @@ passkey({
 });
 ```
 
-When a wildcard in `baseURL.allowedHosts` covers a set `rpID` or any RP ID in `expectedRPID`, the default changes. Every host under that wildcard can create passkey responses for the shared RP ID, and the client picks the host it sends. So the plugin ignores the request host. It accepts the origin the passkey reports only when that exact origin is trusted:
+When a wildcard in `baseURL.allowedHosts` covers a set `rpID` or any RP ID in `expectedRPID` or `allowedRPIDs`, the default changes. Every host under that wildcard can create passkey responses for the shared RP ID, and the client picks the host it sends. So the plugin ignores the request host. It accepts the origin the passkey reports only when that exact origin is trusted:
 
 * an exact entry in `baseURL.allowedHosts`, such as `example.com`
 * the `baseURL.fallback` origin

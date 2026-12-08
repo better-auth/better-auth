@@ -22,4 +22,5 @@ export const PASSKEY_ERROR_CODES = defineErrorCodes({
 	RESOLVE_USER_REQUIRED:
 		"Passkey registration requires either an authenticated session or a resolveUser callback when requireSession is false",
 	RESOLVED_USER_INVALID: "Resolved user is invalid",
+	RP_ID_NOT_ALLOWED: "The RP ID for this request is not listed in allowedRPIDs",
 });

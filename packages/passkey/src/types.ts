@@ -39,6 +39,14 @@ export type PasskeyExtensionsResolver =
 			ctx: GenericEndpointContext;
 	  }) => Awaitable<AuthenticationExtensionsClientInputs | undefined>);
 
+/**
+ * Chooses the RP ID for one options request, for example from a header the
+ * client sends. `allowedRPIDs` must list every value it returns.
+ */
+export type PasskeyRPIDResolver = (args: {
+	ctx: GenericEndpointContext;
+}) => Awaitable<string>;
+
 export interface PasskeyRegistrationOptions {
 	/**
 	 * COSE algorithms to offer for new credentials, most preferred first.
@@ -128,9 +136,15 @@ export interface PasskeyOptions {
 	 * A unique identifier for your website. 'localhost' is okay for
 	 * local dev
 	 *
-	 * @default "localhost"
+	 * Pass a function to choose it for each options request, for example when
+	 * one server serves a website and a Chrome extension. `allowedRPIDs` must
+	 * list every value it returns. The chosen RP ID is stored with the
+	 * challenge, so the verify request cannot choose another one, and
+	 * verification checks it unless `expectedRPID` is set.
+	 *
+	 * @default the hostname of `baseURL`, or "localhost"
 	 */
-	rpID?: string | undefined;
+	rpID?: string | PasskeyRPIDResolver | undefined;
 	/**
 	 * The RP ID, or list of RP IDs, that a registration or authentication
 	 * response may be bound to. Set it when the RP ID hash in the
@@ -144,6 +158,16 @@ export interface PasskeyOptions {
 	 */
 	expectedRPID?: string | readonly string[] | undefined;
 	/**
+	 * Every RP ID that an `rpID` function may return. Required with an `rpID`
+	 * function; without one, setting it throws when the plugin is created.
+	 * The plugin rejects an options request when the function returns a value
+	 * this list does not include, and a verification when the list no longer
+	 * includes the RP ID stored with the challenge. To accept responses bound
+	 * to other RP IDs, use `expectedRPID`. An empty list, or an entry that is
+	 * empty or only whitespace, throws when the plugin is created.
+	 */
+	allowedRPIDs?: readonly string[] | undefined;
+	/**
 	 * Human-readable title for your website
 	 *
 	 * @default "Better Auth"
@@ -155,9 +179,9 @@ export interface PasskeyOptions {
 	 *
 	 * @default the origin of `baseURL`, plus a frontend origin listed exactly in
 	 * `trustedOrigins`. When a wildcard in `baseURL.allowedHosts` covers a set
-	 * `rpID` or any `expectedRPID`, the default is the origin the credential
-	 * reports, if an exact `allowedHosts` entry, the `fallback`, or
-	 * `trustedOrigins` lists it exactly.
+	 * `rpID`, any `expectedRPID`, or any of `allowedRPIDs`, the default is the
+	 * origin the credential reports, if an exact `allowedHosts` entry, the
+	 * `fallback`, or `trustedOrigins` lists it exactly.
 	 */
 	origin?: (string | string[] | null) | undefined;
 	/**
