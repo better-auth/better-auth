@@ -136,8 +136,9 @@ export interface PasskeyOptions {
 	 * response may be bound to. Set it when the RP ID hash in the
 	 * authenticator data differs from the `rpID` sent in the options: a
 	 * Chrome extension page sends its bare extension ID as `rpID`, but the
-	 * hash is of `chrome-extension://<id>`. An empty string, an empty list, or
-	 * an empty entry throws when the plugin is created.
+	 * hash is of `chrome-extension://<id>`. An empty list, or a string or
+	 * entry that is empty or only whitespace, throws when the plugin is
+	 * created.
 	 *
 	 * @default the `rpID` sent in the options
 	 */

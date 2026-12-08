@@ -479,7 +479,7 @@ betterAuth({
 
 `expectedRPID` changes only the RP ID check. List the extension origin exactly in `trustedOrigins` as well. Otherwise, Better Auth's origin check rejects the extension's verify request with a 403 `INVALID_ORIGIN` error before the passkey plugin runs. The passkey `origin` option cannot replace that entry. It only narrows which origins the passkey check accepts.
 
-A list accepts a response bound to any of its RP IDs for every challenge, so list only RP IDs that your app controls. The plugin throws at startup for an empty string, an empty list, or an empty entry.
+A list accepts a response bound to any of its RP IDs for every challenge, so list only RP IDs that your app controls. The plugin throws at startup for an empty list, or for a string or entry that is empty or only whitespace.
 
 **rpName**: Human-readable title for your website.
 

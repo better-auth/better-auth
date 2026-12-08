@@ -8,6 +8,11 @@ const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
 const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 const WEB_ORIGIN = "http://localhost:3000";
 
+const errorCode = (error: unknown) =>
+	error && typeof error === "object" && "code" in error
+		? error.code
+		: undefined;
+
 /**
  * Runs both ceremonies through the real WebAuthn verifier with a software
  * authenticator that hashes `signedRPID` into its authenticator data, so the
@@ -61,6 +66,7 @@ async function setup(
 			authenticator,
 			issuedRPID: options.data!.rp.id,
 			status: result.error?.status ?? 200,
+			code: errorCode(result.error),
 		};
 	};
 
@@ -94,6 +100,7 @@ async function setup(
 		return {
 			issuedRPID: options.data!.rpId,
 			status: result.error?.status ?? 200,
+			code: errorCode(result.error),
 			sessionUser: session?.user.id ?? null,
 		};
 	};
@@ -154,9 +161,10 @@ describe("passkey expectedRPID", () => {
 			{ coreOriginCheck: { trustedOrigins: [] } },
 		);
 
-		expect((await register(EXTENSION_ORIGIN, EXTENSION_ORIGIN)).status).toBe(
-			403,
-		);
+		expect(await register(EXTENSION_ORIGIN, EXTENSION_ORIGIN)).toMatchObject({
+			status: 403,
+			code: "INVALID_ORIGIN",
+		});
 	});
 
 	it("accepts a response bound to any RP ID in the list", async () => {
@@ -179,7 +187,10 @@ describe("passkey expectedRPID", () => {
 			expectedRPID: [EXTENSION_ORIGIN, "localhost"],
 		});
 
-		expect((await register(WEB_ORIGIN, "example.com")).status).toBe(400);
+		expect(await register(WEB_ORIGIN, "example.com")).toMatchObject({
+			status: 400,
+			code: "FAILED_TO_VERIFY_REGISTRATION",
+		});
 
 		const registered = await register(WEB_ORIGIN, "localhost");
 		expect(registered.status).toBe(200);
@@ -188,16 +199,20 @@ describe("passkey expectedRPID", () => {
 			WEB_ORIGIN,
 			"example.com",
 		);
-		expect(result.status).toBe(400);
+		expect(result).toMatchObject({
+			status: 400,
+			code: "AUTHENTICATION_FAILED",
+		});
 		expect(result.sessionUser).toBeNull();
 	});
 
 	it("control: verifies against rpID when expectedRPID is unset", async () => {
 		const { register } = await setup({ rpID: EXTENSION_ID });
 
-		expect((await register(EXTENSION_ORIGIN, EXTENSION_ORIGIN)).status).toBe(
-			400,
-		);
+		expect(await register(EXTENSION_ORIGIN, EXTENSION_ORIGIN)).toMatchObject({
+			status: 400,
+			code: "FAILED_TO_VERIFY_REGISTRATION",
+		});
 		expect((await register(EXTENSION_ORIGIN, EXTENSION_ID)).status).toBe(200);
 	});
 
@@ -205,6 +220,11 @@ describe("passkey expectedRPID", () => {
 		{ label: "an empty string", expectedRPID: "" },
 		{ label: "an empty list", expectedRPID: [] },
 		{ label: "a list with an empty entry", expectedRPID: ["localhost", ""] },
+		{ label: "a whitespace-only string", expectedRPID: "  " },
+		{
+			label: "a list with a whitespace-only entry",
+			expectedRPID: ["localhost", " "],
+		},
 	])(
 		"throws at plugin creation for $label",
 		({ expectedRPID }: { expectedRPID: string | string[] }) => {

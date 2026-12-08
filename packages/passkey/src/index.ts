@@ -64,7 +64,7 @@ function assertExpectedRPID(expectedRPID: PasskeyOptions["expectedRPID"]) {
 	// The verifier skips the RP ID check for an empty value.
 	const rpIDs =
 		typeof expectedRPID === "string" ? [expectedRPID] : expectedRPID;
-	if (rpIDs.length === 0 || rpIDs.some((rpID) => !rpID)) {
+	if (rpIDs.length === 0 || rpIDs.some((rpID) => !rpID.trim())) {
 		throw new BetterAuthError(
 			"passkey: expectedRPID must be a non-empty RP ID or a list of non-empty RP IDs",
 		);
