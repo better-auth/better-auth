@@ -2,4 +2,4 @@
 "@better-auth/passkey": patch
 ---
 
-`authClient.signIn.passkey()` now accepts an optional `allowCredentials` array. When provided, the value overrides the server-issued `allowCredentials` list before the WebAuthn ceremony runs, scoping the OS credential picker to specific passkey IDs. Useful for "Continue with Passkey" screens where the relying party already knows which credential the user should sign in with. Default behavior is unchanged when the option is omitted.
+Added an opt-in `allowCredentials` option to `authClient.signIn.passkey()` that narrows the browser's credential picker to the listed credential IDs. The server does not enforce the list, so any passkey registered for your app can still complete the sign-in.

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { getPasskeyActions } from "./client";
+import { PASSKEY_ERROR_CODES } from "./error-codes";
 
 const mocks = vi.hoisted(() => ({
 	startRegistration: vi.fn(),
@@ -145,101 +146,97 @@ describe("passkey client", () => {
 		});
 	});
 
-	it("overrides allowCredentials when caller provides the option", async () => {
-		const fetchMock = vi.fn(async (path: string) => {
-			if (path === "/passkey/generate-authenticate-options") {
-				return {
-					data: {
-						challenge: "challenge",
-						rpId: "example.com",
-						allowCredentials: [
-							{ id: "server-a", type: "public-key" },
-							{ id: "server-b", type: "public-key" },
-						],
-						userVerification: "preferred",
-					},
-				};
-			}
-			if (path === "/passkey/verify-authentication") {
-				return {
-					data: {
-						session: { id: "session" },
-						user: { id: "user" },
-					},
-				};
-			}
-			return { data: null };
-		});
-		const listPasskeys = { set: vi.fn() };
-		const store = { notify: vi.fn() };
-		const actions = getPasskeyActions(fetchMock as any, {
-			$listPasskeys: listPasskeys as any,
-			$store: store as any,
-		});
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/9772
+	 */
+	describe("signIn.passkey allowCredentials", () => {
+		const setup = (
+			serverAllow?: { id: string; type: "public-key"; transports?: string[] }[],
+		) => {
+			const fetchMock = vi.fn(async (path: string) => {
+				if (path === "/passkey/generate-authenticate-options") {
+					return {
+						data: {
+							challenge: "challenge",
+							rpId: "example.com",
+							...(serverAllow && { allowCredentials: serverAllow }),
+							userVerification: "preferred",
+						},
+					};
+				}
+				if (path === "/passkey/verify-authentication") {
+					return { data: { session: { id: "session" }, user: { id: "user" } } };
+				}
+				return { data: null };
+			});
+			const actions = getPasskeyActions(fetchMock as any, {
+				$listPasskeys: { set: vi.fn() } as any,
+				$store: { notify: vi.fn() } as any,
+			});
+			mocks.startAuthentication.mockReset();
+			mocks.startAuthentication.mockResolvedValue({
+				clientExtensionResults: {},
+			});
+			return actions;
+		};
+		const sent = () => mocks.startAuthentication.mock.calls[0]![0];
 
-		mocks.startAuthentication.mockResolvedValue({
-			clientExtensionResults: {},
-		});
-
-		await actions.signIn.passkey({
-			allowCredentials: [{ id: "client-x", type: "public-key" }],
-		});
-
-		expect(mocks.startAuthentication).toHaveBeenCalledWith(
-			expect.objectContaining({
-				optionsJSON: expect.objectContaining({
-					allowCredentials: [{ id: "client-x", type: "public-key" }],
-				}),
-			}),
-		);
-	});
-
-	it("preserves the server-issued allowCredentials when caller omits the option", async () => {
-		const serverAllowCredentials = [
-			{ id: "server-a", type: "public-key" },
-			{ id: "server-b", type: "public-key" },
+		const server = [
+			{ id: "a", type: "public-key" as const, transports: ["internal"] },
+			{ id: "b", type: "public-key" as const },
 		];
-		const fetchMock = vi.fn(async (path: string) => {
-			if (path === "/passkey/generate-authenticate-options") {
-				return {
-					data: {
-						challenge: "challenge",
-						rpId: "example.com",
-						allowCredentials: serverAllowCredentials,
-						userVerification: "preferred",
-					},
-				};
-			}
-			if (path === "/passkey/verify-authentication") {
-				return {
-					data: {
-						session: { id: "session" },
-						user: { id: "user" },
-					},
-				};
-			}
-			return { data: null };
-		});
-		const listPasskeys = { set: vi.fn() };
-		const store = { notify: vi.fn() };
-		const actions = getPasskeyActions(fetchMock as any, {
-			$listPasskeys: listPasskeys as any,
-			$store: store as any,
+
+		it("keeps the server list when the option is omitted", async () => {
+			await setup(server).signIn.passkey();
+			expect(sent().optionsJSON.allowCredentials).toEqual(server);
 		});
 
-		mocks.startAuthentication.mockResolvedValue({
-			clientExtensionResults: {},
+		it("applies no filter for an empty list", async () => {
+			await setup(server).signIn.passkey({ allowCredentials: [] });
+			expect(sent().optionsJSON.allowCredentials).toEqual(server);
 		});
 
-		await actions.signIn.passkey();
+		it("keeps only server descriptors that overlap, preserving transports", async () => {
+			await setup(server).signIn.passkey({
+				allowCredentials: [
+					{ id: "a", type: "public-key" },
+					{ id: "z", type: "public-key" },
+				],
+			});
+			expect(sent().optionsJSON.allowCredentials).toEqual([server[0]]);
+			expect(sent().optionsJSON.allowCredentials[0].transports).toEqual([
+				"internal",
+			]);
+		});
 
-		expect(mocks.startAuthentication).toHaveBeenCalledWith(
-			expect.objectContaining({
-				optionsJSON: expect.objectContaining({
-					allowCredentials: serverAllowCredentials,
-				}),
-			}),
-		);
+		it("returns an error without starting authentication when nothing overlaps", async () => {
+			const result: any = await setup(server).signIn.passkey({
+				allowCredentials: [{ id: "z", type: "public-key" }],
+			});
+			expect(mocks.startAuthentication).not.toHaveBeenCalled();
+			expect(result.error.code).toBe("NO_MATCHING_CREDENTIAL");
+			expect(result.error.message).toBe(
+				PASSKEY_ERROR_CODES.NO_MATCHING_CREDENTIAL.message,
+			);
+		});
+
+		it("uses the caller list when the server sent none", async () => {
+			const list = [
+				{ id: "x", type: "public-key" as const, transports: ["usb" as const] },
+			];
+			await setup().signIn.passkey({ allowCredentials: list });
+			expect(sent().optionsJSON.allowCredentials).toEqual(list);
+		});
+
+		it("ignores the list with autoFill", async () => {
+			await setup(server).signIn.passkey({
+				autoFill: true,
+				// @ts-expect-error autoFill cannot be combined with allowCredentials
+				allowCredentials: [{ id: "z", type: "public-key" }],
+			});
+			expect(sent().optionsJSON.allowCredentials).toEqual(server);
+			expect(sent().useBrowserAutofill).toBe(true);
+		});
 	});
 
 	/**

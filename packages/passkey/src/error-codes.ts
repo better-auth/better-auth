@@ -15,6 +15,8 @@ export const PASSKEY_ERROR_CODES = defineErrorCodes({
 	PREVIOUSLY_REGISTERED: "Previously registered",
 	REGISTRATION_CANCELLED: "Registration cancelled",
 	AUTH_CANCELLED: "Auth cancelled",
+	NO_MATCHING_CREDENTIAL:
+		"None of the requested credentials can be used to sign in",
 	UNKNOWN_ERROR: "Unknown error",
 	SESSION_REQUIRED: "Passkey registration requires an authenticated session",
 	RESOLVE_USER_REQUIRED:

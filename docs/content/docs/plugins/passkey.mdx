@@ -191,13 +191,10 @@ To sign in with a passkey you can use the `signIn.passkey` method. This will pro
        */
       returnWebAuthnResponse?: boolean
       /**
-       * Override the server-issued `allowCredentials` list to scope the OS
-       * credential picker to specific credential IDs. Client-side picker hint
-       * only — the server still verifies the assertion against stored public
-       * keys. Pairs naturally with `returnWebAuthnResponse: true` for
-       * "remember the credential, then narrow next sign-in" flows.
+       * Narrow the browser's credential picker to these base64url credential
+       * IDs. Ignored with `autoFill`. Not enforced by the server.
        */
-      allowCredentials?: { id: string; type: "public-key"; transports?: AuthenticatorTransport[] }[]
+      allowCredentials?: PublicKeyCredentialRequestOptionsJSON["allowCredentials"]
   }
   ```
 </APIMethod>
@@ -227,10 +224,7 @@ await authClient.signIn.passkey({
 
 #### Scoping the credential picker
 
-If you already know which credential the user should sign in with — for
-example, on a "Continue with Passkey" screen for a returning user where you
-previously stored the credential ID via `returnWebAuthnResponse: true` — pass
-`allowCredentials` to narrow the OS picker to that one credential.
+To narrow the browser's picker to credentials you already know, pass their base64url IDs in `allowCredentials`. You can capture an ID from `webauthn.response.id` on an earlier sign-in with `returnWebAuthnResponse: true`.
 
 ```ts
 await authClient.signIn.passkey({
@@ -240,9 +234,13 @@ await authClient.signIn.passkey({
 });
 ```
 
-When `allowCredentials` is omitted, the plugin uses the server-issued list
-(every passkey registered for the current session, or empty for unauthenticated
-flows) and behavior is unchanged.
+The list only narrows the picker. When the server already returned its own `allowCredentials` (for example, for a signed-in user), only the credentials in both lists are offered, and the call returns a `NO_MATCHING_CREDENTIAL` error if none overlap. When the server returned none, your list is used as is. Omit the option, or pass `[]`, to apply no extra filter.
+
+<Callout type="warn">
+  This is a client-side hint, not an access control. The server does not enforce the list: any passkey registered for your app can still complete the sign-in, and the server signs in the owner of the credential the user selects.
+</Callout>
+
+`allowCredentials` is ignored, and a type error, when `autoFill` is `true`.
 
 ### Extensions
 
