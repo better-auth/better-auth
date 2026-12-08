@@ -176,13 +176,14 @@ export function wildcardHostCoversRpID(
 		if (wildcard === -1) {
 			return false;
 		}
+		const atLabelBoundary = hostname[wildcard + 1] === ".";
 		const suffix = hostname.slice(wildcard + 1).replace(/^\./, "");
 		return rpIDs.some(
 			(rpID) =>
 				!suffix ||
 				suffix === rpID ||
 				suffix.endsWith(`.${rpID}`) ||
-				rpID.endsWith(`.${suffix}`),
+				(atLabelBoundary ? rpID.endsWith(`.${suffix}`) : rpID.endsWith(suffix)),
 		);
 	});
 }
