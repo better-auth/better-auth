@@ -104,6 +104,28 @@ export interface PasskeyRegistrationOptions {
 	 * Optional WebAuthn extensions to include in registration options.
 	 */
 	extensions?: PasskeyExtensionsResolver | undefined;
+	/**
+	 * Return the WebAuthn user handle for the user registering a passkey.
+	 * The value must be a string of 1 to 64 bytes in UTF-8. Any other value
+	 * fails the options request with a 500 `INVALID_USER_HANDLE` error.
+	 *
+	 * Return a stable value, so a password manager can replace a user's
+	 * existing passkey instead of saving a second entry. The most private
+	 * choice is a random value generated once per user and stored. `user.id`
+	 * also works, but the handle is visible in the registration options,
+	 * including to a caller that starts a passkey-first registration without a
+	 * session. The handle must not contain personal information, such as an
+	 * email or username.
+	 *
+	 * @default a random handle for every registration
+	 * @see https://www.w3.org/TR/webauthn-3/#dom-publickeycredentialuserentity-id
+	 */
+	getUserHandle?:
+		| ((args: {
+				ctx: GenericEndpointContext;
+				user: PasskeyRegistrationUser;
+		  }) => Awaitable<string>)
+		| undefined;
 }
 
 export interface PasskeyAuthenticationOptions {

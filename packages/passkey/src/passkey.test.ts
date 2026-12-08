@@ -1891,3 +1891,127 @@ describe("passkey user verification policy at registration", () => {
 		);
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11555
+ */
+describe("passkey user handle", async () => {
+	const decodeUserHandle = (userID: string) =>
+		Buffer.from(userID, "base64url").toString("utf8");
+
+	it("generates a different random handle for every registration by default", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [passkey()],
+		});
+		const { headers, user } = await signInWithTestUser();
+
+		const first = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+		const second = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+
+		expect(first.user.id).not.toBe(second.user.id);
+		expect(decodeUserHandle(first.user.id)).not.toBe(user.id);
+	});
+
+	it("passes the user from resolveUser to getUserHandle in passkey-first registration", async () => {
+		const getUserHandle = vi.fn(
+			({ user }: { user: { id: string } }) => `handle-${user.id}`,
+		);
+		const { auth } = await getTestInstance({
+			plugins: [
+				passkey({
+					registration: {
+						requireSession: false,
+						resolveUser: async () => ({
+							id: "pre-auth-user",
+							name: "pre-auth@example.com",
+						}),
+						getUserHandle,
+					},
+				}),
+			],
+		});
+
+		const options = await auth.api.generatePasskeyRegistrationOptions({
+			query: { context: "signed-registration-token" },
+		});
+
+		expect(decodeUserHandle(options.user.id)).toBe("handle-pre-auth-user");
+		expect(getUserHandle).toHaveBeenCalledWith(
+			expect.objectContaining({
+				user: expect.objectContaining({ id: "pre-auth-user" }),
+			}),
+		);
+	});
+
+	it("uses the handle returned by getUserHandle for every registration", async () => {
+		const getUserHandle = vi.fn(
+			({ user }: { user: { id: string } }) => user.id,
+		);
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [passkey({ registration: { getUserHandle } })],
+		});
+		const { headers, user } = await signInWithTestUser();
+
+		const first = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+		const second = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+
+		expect(decodeUserHandle(first.user.id)).toBe(user.id);
+		expect(second.user.id).toBe(first.user.id);
+		expect(getUserHandle).toHaveBeenCalledWith(
+			expect.objectContaining({
+				user: expect.objectContaining({ id: user.id }),
+			}),
+		);
+	});
+
+	it.each([
+		["an empty handle", ""],
+		// 33 two-byte characters are 66 bytes, so the limit counts bytes, not characters.
+		["a handle over 64 bytes", "é".repeat(33)],
+		// Callers without type checking can return a non-string value.
+		["a non-string handle", null as unknown as string],
+	])("rejects and logs %s as a server error", async (_, handle) => {
+		const log = vi.fn();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: { log },
+			plugins: [passkey({ registration: { getUserHandle: () => handle } })],
+		});
+		const { headers } = await signInWithTestUser();
+
+		await expect(
+			auth.api.generatePasskeyRegistrationOptions({ headers }),
+		).rejects.toMatchObject({
+			statusCode: 500,
+			body: {
+				code: "INVALID_USER_HANDLE",
+				message: "Passkey user handle must be a string of 1 to 64 bytes",
+			},
+		});
+		expect(log).toHaveBeenCalledWith(
+			"error",
+			"Passkey user handle must be a string of 1 to 64 bytes",
+		);
+	});
+
+	it("accepts a handle of exactly 64 bytes", async () => {
+		const handle = "a".repeat(64);
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [passkey({ registration: { getUserHandle: () => handle } })],
+		});
+		const { headers } = await signInWithTestUser();
+
+		const options = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+
+		expect(decodeUserHandle(options.user.id)).toBe(handle);
+	});
+});
