@@ -5,6 +5,7 @@ import type {
 	COSEAlgorithmIdentifier,
 	CredentialDeviceType,
 	RegistrationResponseJSON,
+	UserVerificationRequirement,
 	VerifiedAuthenticationResponse,
 	VerifiedRegistrationResponse,
 } from "@simplewebauthn/server";
@@ -49,6 +50,14 @@ export interface PasskeyRegistrationOptions {
 	 */
 	supportedAlgorithmIDs?: readonly COSEAlgorithmIdentifier[] | undefined;
 	/**
+	 * User verification (biometric or PIN) to request when registering a
+	 * passkey. With `"required"`, registration rejects a credential created
+	 * without user verification.
+	 *
+	 * @default authenticatorSelection.userVerification, or `"preferred"`
+	 */
+	userVerification?: UserVerificationRequirement | undefined;
+	/**
 	 * Require an authenticated session for passkey registration.
 	 *
 	 * @default true
@@ -90,6 +99,14 @@ export interface PasskeyRegistrationOptions {
 }
 
 export interface PasskeyAuthenticationOptions {
+	/**
+	 * User verification (biometric or PIN) to request when signing in with a
+	 * passkey. With `"required"`, sign-in rejects an assertion made without user
+	 * verification.
+	 *
+	 * @default authenticatorSelection.userVerification, or `"preferred"`
+	 */
+	userVerification?: UserVerificationRequirement | undefined;
 	/**
 	 * Optional WebAuthn extensions to include in authentication options.
 	 */
@@ -133,7 +150,9 @@ export interface PasskeyOptions {
 	origin?: (string | string[] | null) | undefined;
 	/**
 	 * Allow customization of the authenticatorSelection options
-	 * during passkey registration.
+	 * during passkey registration. Its `userVerification` also applies to
+	 * sign-in. `registration.userVerification` overrides it for registration
+	 * only. To change it for sign-in, set `authentication.userVerification`.
 	 */
 	authenticatorSelection?: AuthenticatorSelectionCriteria | undefined;
 	/**

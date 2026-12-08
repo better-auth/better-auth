@@ -547,11 +547,24 @@ By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`) a
   * `preferred`: Encourages credential storage but not mandatory
   * `discouraged`: No credential storage required (fastest experience)
   * Default: `preferred`
-* `userVerification`: Controls biometric/PIN verification during registration and authentication. With `required`, responses without user verification are rejected.
+* `userVerification`: Controls biometric/PIN verification during registration and sign-in. With `required`, responses without user verification are rejected. To set it for only one ceremony, use `registration.userVerification` or `authentication.userVerification`.
   * `required`: User MUST verify identity (highest security)
   * `preferred`: Verification encouraged but not mandatory
   * `discouraged`: No verification required (fastest experience)
   * Default: `preferred`
+
+**registration.userVerification** and **authentication.userVerification** set user verification for one ceremony. Each accepts `required`, `preferred`, or `discouraged`. Each defaults to `authenticatorSelection.userVerification`, or to `preferred` when that is unset. The value decides what the passkey options request and whether verification rejects a response without user verification.
+
+For example, to require a biometric or PIN when someone adds a passkey, but still accept a sign-in where the authenticator did not verify the user:
+
+```ts title="auth.ts"
+passkey({
+  registration: { userVerification: "required" },
+  authentication: { userVerification: "preferred" },
+});
+```
+
+A sign-in without user verification proves that someone has the authenticator, not that they unlocked it with a biometric or PIN. If you accept such sign-ins, ask for another factor before sensitive actions.
 
 **advanced**: Advanced options
 
