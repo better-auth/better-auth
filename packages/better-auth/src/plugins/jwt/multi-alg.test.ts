@@ -1,6 +1,6 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import type { JWTPayload } from "jose";
-import { decodeProtectedHeader } from "jose";
+import { decodeProtectedHeader, generateKeyPair } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { jwt } from ".";
@@ -434,6 +434,42 @@ describe("pinned-kid + signingAlgorithm against legacy null-alg rows", () => {
 			'has alg "EdDSA" but signingAlgorithm was set to "ES256"',
 		);
 	});
+});
+
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
+
+describe("JWKs without a stored algorithm", () => {
+	it.for([
+		{ alg: "ES384", supported: true },
+		{ alg: "ML-DSA-65", supported: mlDsaSupported },
+	] as const)(
+		"publishes, signs, and verifies with $alg",
+		async ({ alg, supported }, { skip }) => {
+			skip(!supported, "Runtime does not support ML-DSA");
+			const options = { jwks: { disablePrivateKeyEncryption: true } };
+			const { auth } = await getTestInstance({ plugins: [jwt(options)] });
+			const ctx = asShim(await auth.$context);
+			const key = await provisionKey(ctx, { alg, persistAlg: false });
+
+			await expect(auth.api.getJwks()).resolves.toMatchObject({
+				keys: [{ kid: key.id, alg }],
+			});
+			const token = await signJWT(makeSignCtx(ctx), {
+				options,
+				payload: { sub: "u1" },
+				signingAlgorithm: alg,
+			});
+			expect(decodeProtectedHeader(token)).toMatchObject({ alg, kid: key.id });
+			await expect(
+				auth.api.verifyJWT({ body: { token } }),
+			).resolves.toMatchObject({
+				payload: { sub: "u1" },
+			});
+		},
+	);
 });
 
 /**
