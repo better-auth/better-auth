@@ -126,6 +126,16 @@ export const matchesOriginPattern = (
 		return settings?.allowRelativePaths === true && isSafeRelativeURL(url);
 	}
 
+	const protocol = getProtocol(url);
+	const isHTTPOrigin =
+		protocol === "http:" || protocol === "https:" || !protocol;
+	// Userinfo is never part of an app origin, and no pattern, including a
+	// host-only wildcard, may reach past it to match the real host.
+	const parsed = isHTTPOrigin ? null : parseCustomSchemeOrigin(url);
+	if (!isHTTPOrigin && (!parsed || parsed.authority.includes("@"))) {
+		return false;
+	}
+
 	// Check if pattern contains wildcard characters (*, **, or ?)
 	const hasWildcard = pattern.includes("*") || pattern.includes("?");
 	if (hasWildcard && !pattern.includes("://")) {
@@ -136,8 +146,7 @@ export const matchesOriginPattern = (
 		// For host-only wildcards, match just the host
 		return matchesWildcardAuthority(host, pattern.split("/")[0]!);
 	}
-	const protocol = getProtocol(url);
-	if (protocol === "http:" || protocol === "https:" || !protocol) {
+	if (isHTTPOrigin) {
 		if (!hasWildcard) {
 			return pattern === getOrigin(url);
 		}
@@ -167,14 +176,8 @@ export const matchesOriginPattern = (
 	// satisfied by "myapp://other.test/cb". A pattern with neither ("myapp://",
 	// "exp://", "myapp:/") trusts every host of the scheme, since for custom
 	// schemes the OS-registered scheme is the trust boundary.
-	const parsed = parseCustomSchemeOrigin(url);
 	const parsedPattern = parseCustomSchemeOrigin(pattern, hasWildcard);
 	if (!parsed || !parsedPattern || parsed.scheme !== parsedPattern.scheme) {
-		return false;
-	}
-	// Userinfo is never part of an app origin, and a pattern must not reach
-	// past it to match the real host.
-	if (parsed.authority.includes("@")) {
 		return false;
 	}
 	if (hasWildcard) {
