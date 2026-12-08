@@ -165,6 +165,41 @@ describe("secondary storage - get returns already-parsed object", async () => {
 });
 
 describe("secondary storage - session cache consistency", () => {
+	it("restores cached timestamps with UTC offsets for session updates and their hooks", async () => {
+		const after = vi.fn();
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			databaseHooks: { session: { update: { after } } },
+		});
+		const { headers } = await signInWithTestUser();
+		const { internalAdapter } = await auth.$context;
+		const { session } = (await auth.api.getSession({ headers }))!;
+		const cached = JSON.parse(store.get(session.token)!) as {
+			session: Record<"createdAt" | "updatedAt" | "expiresAt", string>;
+		};
+		for (const field of ["createdAt", "updatedAt", "expiresAt"] as const) {
+			cached.session[field] = cached.session[field].replace(/Z$/, "+00:00");
+		}
+		store.set(session.token, JSON.stringify(cached));
+
+		const updated = await internalAdapter.updateSession(session.token, {
+			ipAddress: "192.0.2.1",
+		});
+		const expected = {
+			token: session.token,
+			ipAddress: "192.0.2.1",
+			createdAt: new Date(session.createdAt),
+			updatedAt: new Date(session.updatedAt),
+			expiresAt: new Date(session.expiresAt),
+		};
+		expect(updated).toMatchObject(expected);
+		expect(after).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining(expected),
+			undefined,
+		);
+	});
+
 	it("keeps the generation on a session issued by device authorization", async () => {
 		const store = new Map<string, string>();
 		const storage = createStringSecondaryStorage(store);
@@ -194,8 +229,11 @@ describe("secondary storage - session cache consistency", () => {
 		if (!("access_token" in result)) return;
 		const token = result.access_token;
 		expect(set.mock.calls.filter(([key]) => key === token)).toHaveLength(1);
+		const { epoch, seq } = safeJSONParse<{ epoch: string; seq: number }>(
+			store.get(`revoked-sessions-gen-${user.id}`),
+		)!;
 		expect(JSON.parse(store.get(token)!)).toMatchObject({
-			revocation: JSON.parse(store.get(`revoked-sessions-gen-${user.id}`)!),
+			revocation: { epoch, seq },
 			session: { token },
 		});
 	});
@@ -1494,6 +1532,46 @@ describe("secondary storage - bulk revocation of unindexed sessions", () => {
 			},
 		});
 		expect(revoked.data).toBeNull();
+	});
+
+	/** @see SecondaryStorage.advanceSessionGeneration */
+	it("preserves the fallback generation expiry across consecutive revocations", async () => {
+		const store = new Map<string, string>();
+		const expirations = new Map<string, number>();
+		const storage = createStringSecondaryStorage(store);
+		const secondaryStorage = {
+			...storage,
+			set(key, value, ttl) {
+				expirations.set(key, Date.now() + (ttl ?? Infinity) * 1000);
+				return storage.set(key, value, ttl);
+			},
+			get(key) {
+				return (expirations.get(key) ?? Infinity) > Date.now()
+					? storage.get(key)
+					: null;
+			},
+		} satisfies SecondaryStorage;
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage,
+			session: { expiresIn: 60 * 60 },
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		const expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
+		await internalAdapter.createSession(user.id, false, { expiresAt }, true);
+		const key = `revoked-sessions-gen-${user.id}`;
+
+		await internalAdapter.deleteUserSessions(user.id);
+		const firstExpiry = expirations.get(key)!;
+		expect(firstExpiry).toBeGreaterThan(expiresAt.getTime());
+		vi.setSystemTime(Date.now() + 1000);
+		await internalAdapter.deleteUserSessions(user.id);
+
+		vi.setSystemTime(firstExpiry - 1);
+		const generation = await secondaryStorage.get(key);
+		expect(safeJSONParse(generation)).toMatchObject({ seq: 2 });
+		vi.setSystemTime(firstExpiry);
+		expect(await secondaryStorage.get(key)).toBeNull();
 	});
 
 	it("keeps the cutoff for as long as any session created before it can live", async () => {

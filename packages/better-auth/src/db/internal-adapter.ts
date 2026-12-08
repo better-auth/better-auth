@@ -74,6 +74,7 @@ type CachedSession = {
 };
 
 type SessionGeneration = { epoch: string; seq: number };
+type StoredSessionGeneration = SessionGeneration & { expiresAt?: number };
 
 type PendingRevocation = {
 	references: ActiveSessionReference[];
@@ -282,11 +283,13 @@ export const createInternalAdapter = (
 	async function getSessionGeneration(userId: string) {
 		const raw = await secondaryStorage?.get(generationKey(userId));
 		if (raw == null) return null;
-		const generation = safeJSONParse<SessionGeneration>(raw);
+		const generation = safeJSONParse<StoredSessionGeneration>(raw);
 		if (
 			!generation?.epoch ||
 			!Number.isSafeInteger(generation.seq) ||
-			generation.seq < 1
+			generation.seq < 1 ||
+			(generation.expiresAt !== undefined &&
+				!Number.isFinite(generation.expiresAt))
 		) {
 			throw new BetterAuthError("Invalid secondary storage session generation");
 		}
@@ -317,11 +320,17 @@ export const createInternalAdapter = (
 		// instance. Across instances the read and write are still separate.
 		return withStorageLock(generationLocks, userId, async () => {
 			const current = await getSessionGeneration(userId);
+			const now = Date.now();
+			const expiresAt = Math.max(current?.expiresAt ?? 0, now + ttl * 1000);
 			const next = {
 				epoch: current?.epoch ?? generateId(),
 				seq: (current?.seq ?? 0) + 1,
 			};
-			await secondaryStorage.set(key, JSON.stringify(next), ttl);
+			await secondaryStorage.set(
+				key,
+				JSON.stringify({ ...next, expiresAt }),
+				getSessionTTLSeconds(expiresAt, now),
+			);
 			return next;
 		});
 	}
@@ -822,8 +831,11 @@ export const createInternalAdapter = (
 				...defaultAdditionalFields,
 				...(overrideAll ? rest : {}),
 			} satisfies Partial<Session>;
-			const revocation = secondaryStorage
+			const generation = secondaryStorage
 				? await getSessionGeneration(data.userId)
+				: null;
+			const revocation = generation
+				? { epoch: generation.epoch, seq: generation.seq }
 				: null;
 			const pending = secondaryStorage
 				? (await getPendingRevocations())?.get(data.userId)
@@ -1123,6 +1135,9 @@ export const createInternalAdapter = (
 						const updated = parseSessionOutput(ctx.options, {
 							...cached.session,
 							...data,
+							createdAt: new Date(data.createdAt ?? cached.session.createdAt),
+							updatedAt: new Date(data.updatedAt ?? cached.session.updatedAt),
+							expiresAt: new Date(data.expiresAt ?? cached.session.expiresAt),
 						});
 						if (
 							!(await writeCachedSession({ ...cached, session: updated }, true))
