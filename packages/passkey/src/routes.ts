@@ -200,15 +200,19 @@ const resolveUserHandle = async (
 	const value: unknown = await getUserHandle({ ctx, user });
 	// Callers without type checking can return a non-string, which would
 	// otherwise be stringified into a handle such as "null".
-	if (typeof value !== "string") {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.INVALID_USER_HANDLE);
-	}
-	const userHandle = new TextEncoder().encode(value);
+	const userHandle =
+		typeof value === "string" ? new TextEncoder().encode(value) : null;
 	if (
+		!userHandle ||
 		userHandle.byteLength === 0 ||
 		userHandle.byteLength > MAX_USER_HANDLE_BYTES
 	) {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.INVALID_USER_HANDLE);
+		// Only the server's callback produces the handle.
+		ctx.context.logger.error(PASSKEY_ERROR_CODES.INVALID_USER_HANDLE.message);
+		throw APIError.from(
+			"INTERNAL_SERVER_ERROR",
+			PASSKEY_ERROR_CODES.INVALID_USER_HANDLE,
+		);
 	}
 	return userHandle;
 };

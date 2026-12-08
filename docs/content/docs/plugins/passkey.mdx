@@ -133,19 +133,21 @@ With `registration.requireSession: false`, a registration started with a session
 
 By default, every registration uses a new random WebAuthn user handle. Password managers identify an account by its RP ID and user handle. So when a user removes a passkey and adds a new one, the password manager saves the new passkey as a separate entry.
 
-Return a stable handle per user with `registration.getUserHandle`. A password manager can then replace the user's old passkey with the new one:
+Return a stable handle per user with `registration.getUserHandle`. A password manager can then replace the user's old passkey with the new one. The most private handle is a random value that you generate once per user and store, for example in an additional user field:
 
 ```ts title="auth.ts"
 passkey({
   registration: {
-    getUserHandle: ({ user }) => user.id,
+    // Your own function: returns the random handle stored for this user,
+    // and generates and stores one the first time.
+    getUserHandle: ({ user }) => getStoredPasskeyHandle(user.id),
   },
 })
 ```
 
-The handle must be a string of 1 to 64 bytes in UTF-8. It must not contain personal information, such as an email or username, because authenticators store it and may reveal it. Use an opaque value like the user ID.
+The handle must be a string of 1 to 64 bytes in UTF-8. It must not contain personal information, such as an email or username, because authenticators store it and may reveal it. If `getUserHandle` returns any other value, the options request fails with a 500 `INVALID_USER_HANDLE` error, and the server logs it.
 
-The handle is visible in the registration options. With `registration.requireSession: false`, that includes a caller who starts a passkey-first registration without a session. A handle based on `user.id` therefore reveals your internal user ID to that caller. The most private choice is a random value that you generate once per user and store, for example in an additional user field.
+You can return `user.id` instead. However, the handle is visible in the registration options. With `registration.requireSession: false`, that includes a caller who starts a passkey-first registration without a session. A handle based on `user.id` therefore reveals your internal user ID to that caller.
 
 In passkey-first flows, `getUserHandle` receives the user returned by `resolveUser`. If that ID is temporary, for example because you create the account in `afterVerification`, derive the handle from an identifier that stays the same across registrations instead.
 

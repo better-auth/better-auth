@@ -1978,8 +1978,10 @@ describe("passkey user handle", async () => {
 		["a handle over 64 bytes", "é".repeat(33)],
 		// Callers without type checking can return a non-string value.
 		["a non-string handle", null as unknown as string],
-	])("rejects %s", async (_, handle) => {
+	])("rejects and logs %s as a server error", async (_, handle) => {
+		const log = vi.fn();
 		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: { log },
 			plugins: [passkey({ registration: { getUserHandle: () => handle } })],
 		});
 		const { headers } = await signInWithTestUser();
@@ -1987,11 +1989,16 @@ describe("passkey user handle", async () => {
 		await expect(
 			auth.api.generatePasskeyRegistrationOptions({ headers }),
 		).rejects.toMatchObject({
+			statusCode: 500,
 			body: {
 				code: "INVALID_USER_HANDLE",
 				message: "Passkey user handle must be a string of 1 to 64 bytes",
 			},
 		});
+		expect(log).toHaveBeenCalledWith(
+			"error",
+			"Passkey user handle must be a string of 1 to 64 bytes",
+		);
 	});
 
 	it("accepts a handle of exactly 64 bytes", async () => {
