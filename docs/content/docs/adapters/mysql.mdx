@@ -38,8 +38,9 @@ export const auth = betterAuth({
   by default — leave it on). If you opt out — for example by passing
   `flags: '-FOUND_ROWS'` to `createPool` — MySQL falls back to "rows changed"
   semantics. An idempotent `UPDATE` (new value equal to the current value)
-  then reports zero affected rows, and `adapter.update`, `incrementOne`, and
-  `updateMany` will treat that as a miss even though the predicate matched.
+  then reports zero affected rows, and `updateMany` returns `0` even though
+  the predicate matched. `adapter.update` and `incrementOne` check a zero
+  count against the stored row, so they work with either setting.
 </Callout>
 
 ## Schema generation & migration

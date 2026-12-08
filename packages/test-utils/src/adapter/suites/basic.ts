@@ -2199,6 +2199,47 @@ export const getNormalTestSuiteTests = (
 				});
 				expect(after!.image).toBe(image);
 			},
+		// A nullable counter that was never written is NULL (or unset on MongoDB).
+		// Incrementing it must start from 0, while a numeric guard on that NULL
+		// counter still matches nothing.
+		"incrementOne - starts a NULL counter from 0": async () => {
+			await modifyBetterAuthOptions(
+				{
+					user: {
+						additionalFields: {
+							nullableCounter: { type: "number", required: false },
+						},
+					},
+				},
+				true,
+			);
+			type CounterUser = User & { nullableCounter?: number | null };
+			const [user] = await insertRandom("user");
+
+			const guarded = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [
+					{ field: "id", value: user.id },
+					{ field: "nullableCounter", value: 0, operator: "gt" },
+				],
+				increment: { nullableCounter: -1 },
+			});
+			expect(guarded).toBeNull();
+
+			const first = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				increment: { nullableCounter: 2 },
+			});
+			expect(first?.nullableCounter).toBe(2);
+
+			const second = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				increment: { nullableCounter: 1 },
+			});
+			expect(second?.nullableCounter).toBe(3);
+		},
 		"delete - should delete a model": async () => {
 			const [user] = await insertRandom("user");
 			await adapter.delete({

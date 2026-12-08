@@ -68,6 +68,9 @@ function isPrismaNotFoundError(e: any): boolean {
 	return e?.code === "P2025";
 }
 
+// Bounds the retries of a NULL-safe increment that keeps losing races.
+const MAX_INCREMENT_ATTEMPTS = 5;
+
 type PrismaClientInternal = {
 	$transaction: (
 		callback: (db: PrismaClient) => Awaitable<any>,
@@ -214,6 +217,15 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 				(typeof w.value === "string" ||
 					(Array.isArray(w.value) &&
 						w.value.every((v) => typeof v === "string")));
+			// Only a case-sensitive AND equality on a non-null id can become the
+			// flat `WhereUniqueInput` key that `update()` and `delete()` require.
+			const isIdEquality = (w: Where) =>
+				w.field === "id" &&
+				(w.operator === "eq" || !w.operator) &&
+				w.connector !== "OR" &&
+				w.value !== null &&
+				w.value !== undefined &&
+				!isInsensitiveForPrisma(w);
 			const hasRootUniqueWhereCondition = (
 				model: string,
 				where?: Where[] | undefined,
@@ -383,11 +395,17 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					);
 					const orClause = or.map((w) => buildSingleCondition(w));
 
-					// Extract simple equality AND conditions to root level as flat values
+					// Extract simple equality AND conditions to root level as flat values.
+					// A second equality on the same field stays in AND instead of
+					// replacing the first one.
 					const result: Record<string, any> = {};
 					for (const w of andSimple) {
 						const fieldName = getFieldName({ model, field: w.field });
-						result[fieldName] = w.value;
+						if (fieldName in result) {
+							andComplexClause.push(buildSingleCondition(w));
+						} else {
+							result[fieldName] = w.value;
+						}
 					}
 					// Keep complex AND conditions in AND array
 					if (andComplexClause.length > 0) {
@@ -402,10 +420,10 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 				// Special handling for delete actions: extract id to root level as flat value
 				// Prisma's delete() uses WhereUniqueInput which requires flat values (e.g. { id: "..." })
 				if (action === "delete") {
-					const idCondition = where.find((w) => w.field === "id");
+					const idCondition = where.find(isIdEquality);
 					if (idCondition) {
 						const idFieldName = getFieldName({ model, field: "id" });
-						const remainingWhere = where.filter((w) => w.field !== "id");
+						const remainingWhere = where.filter((w) => w !== idCondition);
 
 						if (remainingWhere.length === 0) {
 							return { [idFieldName]: idCondition.value };
@@ -678,7 +696,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					}
 					// Prisma's delete() requires a WhereUniqueInput (unique/primary key field).
 					// When deleting by non-unique fields (e.g. identifier), fall back to deleteMany.
-					const hasIdField = where?.some((w) => w.field === "id");
+					const hasIdField = where?.some(isIdEquality);
 					if (!hasIdField) {
 						const whereClause = convertWhereClause({
 							model: modelKey,
@@ -732,7 +750,8 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					// FIXME(consume-one-prisma-locking): Prisma has no portable
 					// row-locking API for findFirst. Add provider-specific locking
 					// when a breaking adapter contract can expose it cleanly.
-					const hasIdField = where?.some((w) => w.field === "id");
+					const idField = getFieldName({ model: modelKey, field: "id" });
+					const hasIdField = where?.some(isIdEquality);
 					if (hasIdField) {
 						const whereClause = convertWhereClause({
 							model: modelKey,
@@ -766,7 +785,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 										...(where ?? []),
 										{
 											field: "id",
-											value: (target as any).id,
+											value: target[idField] ?? target.id,
 											operator: "eq",
 											connector: "AND",
 											mode: "sensitive",
@@ -808,70 +827,155 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					// transaction and update by id. Either way the original guard stays in
 					// the where, so a racer that invalidated it (e.g. remaining dropped to
 					// 0) yields P2025 and we report no mutation.
-					// Only a case-sensitive AND eq on id can stay a flat key for update().
-					const hasIdField = where?.some(
-						(w) =>
-							w.field === "id" &&
-							(w.operator === "eq" || !w.operator) &&
-							w.connector !== "OR" &&
-							!isInsensitiveForPrisma(w),
+					const hasIdField = where?.some(isIdEquality);
+					const idField = getFieldName({ model: modelKey, field: "id" });
+					// `{ increment }` leaves a NULL counter NULL, so counters the
+					// schema allows to be NULL need a separate first write.
+					const nullableCounters = Object.keys(increment).filter(
+						(field) =>
+							getFieldAttributes({ model: modelKey, field })?.required ===
+							false,
 					);
-					if (hasIdField) {
-						const whereClause = convertWhereClause({
-							model: modelKey,
-							where,
-							action: "update",
-						});
-						try {
-							const row = await db[model].update({
-								where: whereClause,
-								data,
-							});
-							return (row as any) ?? null;
-						} catch (e: any) {
-							if (isPrismaNotFoundError(e)) return null;
-							throw e;
-						}
-					}
+					const isNull = (field: string) =>
+						config.provider === "mongodb"
+							? { OR: [{ [field]: null }, { [field]: { isSet: false } }] }
+							: { [field]: null };
+					const isNotNull = (field: string) => ({ [field]: { not: null } });
+					const withConditions = (
+						uniqueWhere: Record<string, any>,
+						conditions: Record<string, unknown>[],
+					) =>
+						conditions.length === 0
+							? uniqueWhere
+							: {
+									...uniqueWhere,
+									AND: [...(uniqueWhere.AND ?? []), ...conditions],
+								};
 
-					const findWhere = convertWhereClause({
-						model: modelKey,
-						where,
-						action: "findOne",
-					});
-					const mutateInTransaction = async (tx: PrismaClient) => {
-						const target = await (tx as any)[model].findFirst({
-							where: findWhere,
-						});
-						if (!target) return null;
+					const updateRow = async (
+						client: PrismaClientInternal,
+						uniqueWhere: Record<string, any>,
+						rowData: Record<string, unknown>,
+					): Promise<Record<string, unknown> | null> => {
 						try {
-							const row = await (tx as any)[model].update({
-								where: convertWhereClause({
-									model: modelKey,
-									where: [
-										...where,
-										{
-											field: "id",
-											value: (target as any).id,
-											operator: "eq",
-											connector: "AND",
-											mode: "sensitive",
-										},
-									],
-									action: "update",
-								}),
-								data,
-							});
-							return (row as any) ?? null;
-						} catch (e: any) {
+							return (
+								(await client[model]!.update({
+									where: uniqueWhere,
+									data: rowData,
+								})) ?? null
+							);
+						} catch (e: unknown) {
 							if (isPrismaNotFoundError(e)) return null;
 							throw e;
 						}
 					};
+					// The guarded single-row where, or null when no row matches.
+					const resolveTarget = async (
+						client: PrismaClientInternal,
+					): Promise<Record<string, any> | null> => {
+						if (hasIdField) {
+							return (
+								convertWhereClause({
+									model: modelKey,
+									where,
+									action: "update",
+								}) ?? null
+							);
+						}
+						const target = await client[model]!.findFirst({
+							where: convertWhereClause({
+								model: modelKey,
+								where,
+								action: "findOne",
+							}),
+						});
+						if (!target) return null;
+						return (
+							convertWhereClause({
+								model: modelKey,
+								where: [
+									...where,
+									{
+										field: "id",
+										value: target[idField] ?? target.id,
+										operator: "eq",
+										connector: "AND",
+										mode: "sensitive",
+									},
+								],
+								action: "update",
+							}) ?? null
+						);
+					};
 
-					return inTransaction || typeof db.$transaction !== "function"
-						? mutateInTransaction(db)
-						: db.$transaction(mutateInTransaction);
+					const mutate = async (tx: PrismaClient) => {
+						const client = tx as PrismaClientInternal;
+						if (nullableCounters.length === 0) {
+							const uniqueWhere = await resolveTarget(client);
+							return uniqueWhere ? updateRow(client, uniqueWhere, data) : null;
+						}
+						// Each write is one guarded statement evaluated by the database,
+						// so no attempt writes back a value read earlier. That keeps the
+						// retry from spinning on a stale snapshot under MySQL's
+						// REPEATABLE READ.
+						for (let attempt = 0; attempt < MAX_INCREMENT_ATTEMPTS; attempt++) {
+							const uniqueWhere = await resolveTarget(client);
+							if (!uniqueWhere) return null;
+							// Usual case: every nullable counter already holds a number.
+							const incremented = await updateRow(
+								client,
+								withConditions(uniqueWhere, nullableCounters.map(isNotNull)),
+								data,
+							);
+							if (incremented) return incremented;
+							const current = await client[model]!.findFirst({
+								where: uniqueWhere,
+							});
+							if (!current) return null;
+							const nullCounters = nullableCounters.filter(
+								(field) =>
+									current[field] === null || current[field] === undefined,
+							);
+							// A counter became non-null after the first write: retry it.
+							if (nullCounters.length === 0) continue;
+							// Start each NULL counter at its delta while it is still NULL.
+							const initialData = { ...data };
+							for (const field of nullCounters) {
+								initialData[field] = increment[field];
+							}
+							const initialized = await updateRow(
+								client,
+								withConditions(
+									uniqueWhere,
+									nullableCounters.map((field) =>
+										nullCounters.includes(field)
+											? isNull(field)
+											: isNotNull(field),
+									),
+								),
+								initialData,
+							);
+							if (initialized) return initialized;
+						}
+						// Exhausted attempts can also mean the guard stopped matching,
+						// which is a normal miss rather than contention.
+						const uniqueWhere = await resolveTarget(client);
+						if (
+							!uniqueWhere ||
+							!(await client[model]!.findFirst({ where: uniqueWhere }))
+						) {
+							return null;
+						}
+						throw new BetterAuthError(
+							"The Prisma adapter could not complete an atomic increment due to contention. Retry the operation.",
+						);
+					};
+
+					return hasIdField ||
+						inTransaction ||
+						typeof db.$transaction !== "function"
+						? mutate(db)
+						: db.$transaction(mutate);
 				},
 				options: {
 					...config,

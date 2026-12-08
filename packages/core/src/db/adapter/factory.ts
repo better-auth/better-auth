@@ -1464,6 +1464,13 @@ export const createAdapterFactory =
 						"incrementOne requires a non-empty `increment` or `set`; both were empty.",
 					);
 				}
+				for (const [field, delta] of Object.entries(unsafeIncrement)) {
+					if (typeof delta !== "number" || !Number.isFinite(delta)) {
+						throw new BetterAuthError(
+							`incrementOne requires finite increments, but "${field}" is not a finite number.`,
+						);
+					}
+				}
 				transactionId++;
 				const thisTransactionId = transactionId;
 				const modelKey = getDefaultModelName(inputModel);
@@ -1499,6 +1506,16 @@ export const createAdapterFactory =
 				) {
 					throw new BetterAuthError(
 						"incrementOne resolved to an empty update: every increment/set field was unknown to the schema or transformed away.",
+					);
+				}
+				// Adapters disagree on which assignment wins when one column is both
+				// incremented and set, so the combination is rejected for all of them.
+				const overlap = Object.keys(increment).find(
+					(field) => set?.[field] !== undefined,
+				);
+				if (overlap !== undefined) {
+					throw new BetterAuthError(
+						`incrementOne cannot both increment and set "${overlap}" in one call.`,
 					);
 				}
 				const res = await withSpan(

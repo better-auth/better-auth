@@ -370,6 +370,31 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				if (config.usePlural || joinModel.endsWith("s")) return joinModel;
 				return `${joinModel}s`;
 			}
+			// A MySQL driver that reports changed rows (`-FOUND_ROWS`, PlanetScale)
+			// returns 0 when the predicate matched but every assignment already
+			// held. Return a row only when it still satisfies the predicate and
+			// holds the assigned values, so a missed guard stays null.
+			const findUnchangedRow = async (
+				model: string,
+				modelKey: string,
+				where: Where[],
+				data: Record<string, unknown>,
+			) => {
+				const table = getSchema(model);
+				const conditions = [...convertWhereClause(where, model, modelKey)];
+				for (const [column, value] of Object.entries(data)) {
+					if (value === undefined || !table[column]) continue;
+					conditions.push(
+						value === null ? isNull(table[column]) : eq(table[column], value),
+					);
+				}
+				const rows = await db
+					.select()
+					.from(table)
+					.where(and(...conditions))
+					.limit(1);
+				return rows[0] ?? null;
+			};
 			const withReturning = async (
 				model: string,
 				modelKey: string,
@@ -395,6 +420,17 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const schemaModel = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
+					// mysql2 wraps the result header in an array. A driver whose
+					// result carries no count keeps the read-back below.
+					const header = Array.isArray(insertResult)
+						? insertResult[0]
+						: insertResult;
+					if (
+						hasDriverRowCount(header) &&
+						Number(readDriverRowCount(header)) === 0
+					) {
+						return findUnchangedRow(model, modelKey, where, data);
+					}
 					// If we're updating a field that's in the where clause, use the new value
 					const updatedWhere = where.map((w) => {
 						// If this field was updated, use the new value for lookup
@@ -1034,7 +1070,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							const delRes = await tx
 								.delete(table)
-								.where(eq(idColumn, targetId))
+								.where(and(...clause, eq(idColumn, targetId)))
 								.execute();
 							// This branch only runs for mysql, but route through the shared
 							// helper so the affected-row read stays in one place.
@@ -1057,9 +1093,12 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						.from(table)
 						.where(...clause)
 						.limit(1);
+					// Repeat the guard on the DELETE itself. PostgreSQL re-checks a
+					// waiting DELETE's own WHERE, but not an uncorrelated subquery's.
+					// See the same code in ../drizzle-adapter.ts.
 					const deleted = await db
 						.delete(table)
-						.where(inArray(idColumn, targetIds))
+						.where(and(...clause, inArray(idColumn, targetIds)))
 						.returning();
 					return (deleted[0] as any) ?? null;
 				},
@@ -1069,26 +1108,27 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 
+					// The factory already mapped these keys to column names; see the
+					// same code in ../drizzle-adapter.ts.
 					const assignments: Record<string, unknown> = {};
 					for (const [field, delta] of Object.entries(increment)) {
-						const columnName = getFieldName({ model: modelKey, field });
-						const column = table[columnName];
+						const column = table[field];
 						if (!column) {
 							throw new BetterAuthError(
 								`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 							);
 						}
-						assignments[columnName] = sql`${column} + ${sql.param(delta)}`;
+						assignments[field] =
+							sql`COALESCE(${column}, 0) + ${sql.param(delta)}`;
 					}
 					if (set) {
 						for (const [field, value] of Object.entries(set)) {
-							const columnName = getFieldName({ model: modelKey, field });
-							if (!table[columnName]) {
+							if (!table[field]) {
 								throw new BetterAuthError(
 									`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 								);
 							}
-							assignments[columnName] = value;
+							assignments[field] = value;
 						}
 					}
 
@@ -1109,7 +1149,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							await tx
 								.update(table)
 								.set(assignments)
-								.where(eq(idColumn, targetId))
+								.where(and(...clause, eq(idColumn, targetId)))
 								.execute();
 							const updated = await tx
 								.select()

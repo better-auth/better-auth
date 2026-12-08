@@ -996,4 +996,165 @@ describe("prisma-adapter", () => {
 
 		expect(transaction).toHaveBeenCalledTimes(1);
 	});
+
+	describe("incrementOne on a nullable counter", () => {
+		const notFound = () =>
+			Object.assign(new Error("Record to update not found."), {
+				code: "P2025",
+			});
+
+		it("increments a non-null counter in one guarded write", async () => {
+			const update = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: 3 });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst: vi.fn(), update },
+			});
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment: { lastRefill: 1 },
+			});
+
+			expect(result).toEqual({ id: "counter-id", lastRefill: 3 });
+			expect(update).toHaveBeenCalledOnce();
+			expect(update).toHaveBeenCalledWith({
+				where: { id: "counter-id", AND: [{ lastRefill: { not: null } }] },
+				data: { lastRefill: { increment: 1 } },
+			});
+		});
+
+		it("starts a NULL counter at the delta", async () => {
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 });
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: null });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst, update },
+			});
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment: { lastRefill: 1 },
+			});
+
+			expect(result).toEqual({ id: "counter-id", lastRefill: 1 });
+			// The first write only matches a non-null counter; the second writes
+			// the delta only while the counter is still NULL.
+			expect(update).toHaveBeenLastCalledWith({
+				where: { id: "counter-id", AND: [{ lastRefill: null }] },
+				data: { lastRefill: 1 },
+			});
+		});
+
+		it("returns null when the guard stops matching after every attempt lost", async () => {
+			const update = vi.fn().mockRejectedValue(notFound());
+			// The row keeps a non-null counter for five attempts, then is gone.
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue(null)
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst, update },
+			});
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment: { lastRefill: 1 },
+				}),
+			).resolves.toBeNull();
+			expect(update).toHaveBeenCalledTimes(5);
+		});
+
+		it("throws when a matching row keeps losing every attempt", async () => {
+			const update = vi.fn().mockRejectedValue(notFound());
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: 1 });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst, update },
+			});
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment: { lastRefill: 1 },
+				}),
+			).rejects.toThrow(/contention/);
+		});
+	});
+
+	it("incrementOne keeps every equality on the same field", async () => {
+		const update = vi.fn();
+		const adapter = createCounterAdapter({
+			$transaction: vi.fn(),
+			verification: { update },
+		});
+
+		await adapter.incrementOne({
+			model: "verification",
+			where: [
+				{ field: "id", value: "row-1" },
+				{ field: "id", value: "row-2" },
+			],
+			increment: { remaining: 1 },
+		});
+
+		// Replacing `row-1` with `row-2` would update a row the caller excluded.
+		expect(update).toHaveBeenCalledWith({
+			where: { id: "row-1", AND: [{ id: { equals: "row-2" } }] },
+			data: { remaining: { increment: 1 } },
+		});
+	});
+
+	it("consumeOne does not delete by a non-equality id predicate", async () => {
+		const target = { id: "verification-2", identifier: "token" };
+		const txClient = {
+			verification: {
+				findFirst: vi.fn().mockResolvedValue(target),
+				deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+			},
+		};
+		const del = vi.fn();
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(async (cb) => cb(txClient)),
+			verification: { delete: del },
+		});
+
+		const result = await adapter.consumeOne({
+			model: "verification",
+			where: [
+				{ field: "identifier", value: "token" },
+				{ field: "id", value: "verification-1", operator: "ne" },
+			],
+		});
+
+		expect(result).toEqual(target);
+		expect(del).not.toHaveBeenCalled();
+		expect(txClient.verification.deleteMany).toHaveBeenCalledWith({
+			where: {
+				AND: [
+					{ identifier: { equals: "token" } },
+					{ id: { not: { equals: "verification-1" } } },
+					{ id: { equals: "verification-2" } },
+				],
+			},
+		});
+	});
 });
