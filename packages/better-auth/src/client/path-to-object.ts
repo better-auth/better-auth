@@ -47,6 +47,10 @@ type KeepNullishFromOriginal<Original, Replaced> =
 	| (undefined extends Original ? undefined : never)
 	| (null extends Original ? null : never);
 
+type ReplaceFieldValue<Fields, Replaced> = {
+	[K in keyof Fields]: KeepNullishFromOriginal<Fields[K], Replaced>;
+};
+
 type ReplaceTopLevelField<
 	Data,
 	Field extends "user" | "session",
@@ -54,10 +58,8 @@ type ReplaceTopLevelField<
 > = Data extends object
 	? Field extends keyof Data
 		? {
-				[K in keyof Data]: K extends Field
-					? KeepNullishFromOriginal<Data[K], Replaced>
-					: Data[K];
-			}
+				[K in keyof Data as K extends Field ? never : K]: Data[K];
+			} & ReplaceFieldValue<Pick<Data, Field>, Replaced>
 		: Data
 	: Data;
 
