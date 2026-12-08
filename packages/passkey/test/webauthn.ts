@@ -41,11 +41,13 @@ const clientDataJSON = (type: string, challenge: string, origin: string) =>
 
 /**
  * What the browser and authenticator report for one ceremony: the web origin
- * recorded in the client data, and whether the UV flag is set.
+ * recorded in the client data, whether the UV flag is set, and optionally an
+ * RP ID to hash in place of the authenticator's own.
  */
 export type CeremonyOptions = {
 	origin: string;
 	userVerified: boolean;
+	rpID?: string | undefined;
 };
 
 const ecdsaAlgorithms = {
@@ -99,12 +101,14 @@ export async function createAuthenticator(
 		]),
 	);
 	let counter = 0;
+	const rpIdHashFor = (ceremony: CeremonyOptions) =>
+		ceremony.rpID ? sha256(new TextEncoder().encode(ceremony.rpID)) : rpIdHash;
 
 	const register = (challenge: string, ceremony: CeremonyOptions) => {
 		// UP (0x01) and AT (0x40) always set; UV (0x04) only when requested.
 		const flags = 0x01 | 0x40 | (ceremony.userVerified ? 0x04 : 0x00);
 		const authData = new Uint8Array([
-			...rpIdHash,
+			...rpIdHashFor(ceremony),
 			flags,
 			0,
 			0,
@@ -143,7 +147,7 @@ export async function createAuthenticator(
 		counter += 1;
 		const flags = 0x01 | (ceremony.userVerified ? 0x04 : 0x00);
 		const authData = new Uint8Array([
-			...rpIdHash,
+			...rpIdHashFor(ceremony),
 			flags,
 			(counter >>> 24) & 0xff,
 			(counter >>> 16) & 0xff,

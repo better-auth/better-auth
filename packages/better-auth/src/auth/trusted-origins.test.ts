@@ -4,6 +4,7 @@ import * as z from "zod";
 import { getTrustedOrigins } from "../context/helpers";
 import { getTestInstance } from "../test-utils";
 import type { BetterAuthOptions } from "../types";
+import { matchesOriginPattern } from "./trusted-origins";
 
 async function createAuthTestInstance(overrides?: Partial<BetterAuthOptions>) {
 	const testServerPlugin = {
@@ -720,5 +721,177 @@ describe("trusted origins", () => {
 		);
 		await expect(isTrustedOrigin("https://plugin-fn.com")).resolves.toBe(true);
 		await expect(isTrustedOrigin("https://unknown.com")).resolves.toBe(false);
+	});
+});
+
+/**
+ * @see https://www.better-auth.com/docs/reference/options#trustedorigins
+ */
+describe("matchesOriginPattern", () => {
+	it.for([
+		["https://example.com/**", "https://example.com", true],
+		["https://example.com/**", "https://example.com/any/path", true],
+		["https://example.com/**", "https://example.com.other.test", false],
+		["https://example.com/**", "https://example.com:8443", false],
+		["https://*.example.com/*", "https://api.example.com", true],
+		["http://*.example.com", "http://api.app.example.com", true],
+		["*://example.com", "https://example.com", true],
+		["https://*.example.com", "http://api.example.com", false],
+		["https://app?.example.com", "https://app1.example.com", true],
+	] as const)(
+		"matches an HTTP(S) pattern by scheme and authority for %s and %s (%s)",
+		([pattern, url, trusted]) => {
+			expect(matchesOriginPattern(url, pattern)).toBe(trusted);
+		},
+	);
+
+	it.for([
+		["https://192.168.*.*/**", "https://192.168.1.1", true],
+		["https://192.168.*.*/**", "https://192.168.example.com", false],
+		["192.168.*.*/**", "https://192.168.example.com", false],
+		["http://192.168.*.*", "http://192.168.1.1", true],
+		["http://192.168.*.*", "http://192.168.1.1:9999", false],
+		["http://192.168.*.*:*", "http://192.168.1.1:9999", true],
+		["http://192.168.*.*:3000", "http://192.168.1.1:3000", true],
+		["http://192.168.*.*:3000", "http://192.168.1.1:3001", false],
+		["192.168.*.*", "https://192.168.1.1:8443", false],
+		["192.168.*.*:*", "https://192.168.1.1:8443", true],
+		["https://192.168.*.*", "https://192.168.1.1:443", true],
+		["https://192.168.*.*:*", "https://192.168.1.1:443", false],
+		["exp://192.168.*.*", "exp://192.168.1.1:8081/--/", false],
+		["exp://192.168.*.*:*/**", "exp://192.168.1.1:8081/--/", true],
+	] as const)(
+		"matches IPv4 range patterns by address and port for %s and %s (%s)",
+		([pattern, url, trusted]) => {
+			expect(matchesOriginPattern(url, pattern)).toBe(trusted);
+		},
+	);
+
+	it.for([
+		["com.example.app:/oauth", "com.example.app:/oauth", true],
+		["com.example.app:/oauth", "com.example.app:/oauth/callback", true],
+		["com.example.app:/oauth", "com.example.app:///oauth", true],
+		["com.example.app:/oauth", "com.example.app://other.test/oauth", false],
+		["com.example.app:///oauth/*", "com.example.app:/oauth/callback", true],
+		[
+			"com.example.app:///oauth/*",
+			"com.example.app://other.test/oauth/callback",
+			false,
+		],
+		["myapp://", "myapp://other-host/path", true],
+		["myapp://", "myapp://user@other.test/cb", false],
+		["myapp:/", "myapp://user@other.test", false],
+		["myapp://callback", "myapp://callback@other.test/cb", false],
+	] as const)(
+		"keeps custom-scheme authority and userinfo boundaries for %s and %s (%s)",
+		([pattern, url, trusted]) => {
+			expect(matchesOriginPattern(url, pattern)).toBe(trusted);
+		},
+	);
+
+	it("rejects custom-scheme userinfo under a host-only wildcard", () => {
+		const longPath = "/a".repeat(10_000);
+		expect(
+			matchesOriginPattern("app://api.example.com/cb", "*.example.com"),
+		).toBe(true);
+		expect(
+			matchesOriginPattern(`app://api.example.com${longPath}`, "*.example.com"),
+		).toBe(true);
+		expect(
+			matchesOriginPattern("app://user@api.example.com/cb", "*.example.com"),
+		).toBe(false);
+		expect(
+			matchesOriginPattern(
+				`app://user@api.example.com${longPath}`,
+				"*.example.com",
+			),
+		).toBe(false);
+	});
+
+	it("matches a long custom-scheme callback path against a wildcard", () => {
+		const segment = "a".repeat(5_000);
+
+		expect(
+			matchesOriginPattern(`myapp://host/cb/${segment}`, "myapp://host/cb/**"),
+		).toBe(true);
+		expect(
+			matchesOriginPattern(
+				`myapp://host/other/${segment}`,
+				"myapp://host/cb/**",
+			),
+		).toBe(false);
+	});
+
+	it("does not match an overlong host against a wildcard", () => {
+		const label = "a".repeat(5_000);
+
+		expect(
+			matchesOriginPattern(
+				`https://${label}.example.com`,
+				"https://*.example.com",
+			),
+		).toBe(false);
+		expect(
+			matchesOriginPattern(
+				`https://${"a".repeat(200)}.example.com`,
+				"https://*.example.com",
+			),
+		).toBe(true);
+	});
+});
+
+/**
+ * @see https://www.better-auth.com/docs/reference/options#trustedorigins
+ */
+describe("origin patterns in requests", () => {
+	async function createSignIn(trustedOrigins: string[]) {
+		const { auth, testUser } = await getTestInstance({
+			trustedOrigins,
+			advanced: { disableCSRFCheck: false, disableOriginCheck: false },
+		});
+		return (body: { callbackURL?: string }, origin = "http://localhost:3000") =>
+			auth.handler(
+				new Request("http://localhost:3000/api/auth/sign-in/email", {
+					method: "POST",
+					headers: { "content-type": "application/json", origin },
+					body: JSON.stringify({
+						email: testUser.email,
+						password: testUser.password,
+						...body,
+					}),
+				}),
+			);
+	}
+
+	it("rejects a custom-scheme callbackURL with userinfo under a host-only wildcard", async () => {
+		const signIn = await createSignIn(["*.example.com"]);
+
+		const trusted = await signIn({ callbackURL: "app://api.example.com/cb" });
+		expect(trusted.status).toBe(200);
+		await expect(trusted.json()).resolves.toMatchObject({
+			url: "app://api.example.com/cb",
+		});
+
+		const rejected = await signIn({
+			callbackURL: "app://user@api.example.com/cb",
+		});
+		expect(rejected.status).toBe(403);
+		await expect(rejected.json()).resolves.toMatchObject({
+			code: "INVALID_CALLBACK_URL",
+		});
+	});
+
+	it("matches the Origin header against an HTTP(S) wildcard pattern with a path", async () => {
+		const signIn = await createSignIn(["https://*.example.com/*"]);
+
+		const trusted = await signIn({}, "https://api.example.com");
+		expect(trusted.status).toBe(200);
+		await expect(trusted.json()).resolves.toHaveProperty("user");
+
+		const otherPort = await signIn({}, "https://api.example.com:8443");
+		expect(otherPort.status).toBe(403);
+		await expect(otherPort.json()).resolves.toMatchObject({
+			code: "INVALID_ORIGIN",
+		});
 	});
 });

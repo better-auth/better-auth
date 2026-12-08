@@ -5,7 +5,10 @@ import type {
 } from "@better-auth/core";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { createAuthClient } from "better-auth/client";
-import { DPOP_SIGNING_ALGORITHMS } from "better-auth/oauth2";
+import {
+	DPOP_SIGNING_ALGORITHMS,
+	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+} from "better-auth/oauth2";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
@@ -446,6 +449,56 @@ describe("oauth metadata", async () => {
 			expect(metadata?.token_endpoint_auth_methods_supported).toEqual([
 				"attest_jwt",
 			]);
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc8414#section-2
+	 */
+	describe("assertionSigningAlgorithms", () => {
+		it.each<{
+			assertionSigningAlgorithms?: OAuthOptions<
+				Scope[]
+			>["assertionSigningAlgorithms"];
+			advertised: string[];
+		}>([
+			{
+				advertised: [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS],
+			},
+			{
+				assertionSigningAlgorithms: ["ML-DSA-65", "ES256"],
+				advertised: ["ML-DSA-65", "ES256"],
+			},
+		])(
+			"should advertise $advertised for every endpoint that accepts client assertions",
+			async ({ assertionSigningAlgorithms, advertised }) => {
+				const { auth } = await createTestInstance({
+					oauthProviderConfig: { assertionSigningAlgorithms },
+				});
+
+				const metadata = await auth.api.getOAuthServerConfig();
+				expect(metadata).toMatchObject({
+					token_endpoint_auth_signing_alg_values_supported: advertised,
+					introspection_endpoint_auth_signing_alg_values_supported: advertised,
+					revocation_endpoint_auth_signing_alg_values_supported: advertised,
+				});
+			},
+		);
+
+		it("should reject an empty list at startup", () => {
+			expect(() =>
+				getTestInstance({
+					baseURL: authServerBaseUrl,
+					plugins: [
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+							assertionSigningAlgorithms: [],
+						}),
+						jwt(),
+					],
+				}),
+			).toThrowError("assertionSigningAlgorithms cannot be empty");
 		});
 	});
 

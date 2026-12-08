@@ -1,7 +1,7 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Passkey } from ".";
+import type { Passkey, PasskeyOptions } from ".";
 import { passkey } from ".";
 import { wildcardHostCoversRpID } from "./utils";
 
@@ -390,10 +390,76 @@ describe("passkey expected origin", () => {
 			covers: false,
 		},
 		{ allowedHosts: ["*.localhost:3000"], rpID: undefined, covers: false },
+		{
+			allowedHosts: ["*.localhost:3000"],
+			rpID: undefined,
+			expectedRPID: ["chrome-extension://id", "localhost"],
+			covers: true,
+		},
+		{
+			allowedHosts: ["*.localhost:3000"],
+			rpID: "example.com",
+			expectedRPID: "example.com",
+			covers: false,
+		},
+		{ allowedHosts: ["*.Localhost:3000"], rpID: "localhost.", covers: true },
+		{
+			allowedHosts: ["*.localhost:3000"],
+			rpID: undefined,
+			allowedRPIDs: ["extension-id", "localhost"],
+			covers: true,
+		},
+		{ allowedHosts: ["*ample.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["ex*ample.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["*.ex*ample.com"], rpID: "example.com", covers: true },
+		{
+			allowedHosts: ["*ample.com"],
+			rpID: undefined,
+			expectedRPID: "example.com",
+			covers: true,
+		},
+		{
+			allowedHosts: ["*ample.com"],
+			rpID: undefined,
+			allowedRPIDs: ["example.com"],
+			covers: true,
+		},
+		{ allowedHosts: ["*.ample.com"], rpID: "example.com", covers: false },
+		{
+			allowedHosts: ["*.ample.com"],
+			rpID: undefined,
+			expectedRPID: "example.com",
+			covers: false,
+		},
+		{ allowedHosts: ["*.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["*.sub.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["sub*.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["example.*"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["e?ample.com"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["example.co?"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["?.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["sub.?xample.com"], rpID: "example.com", covers: true },
 	])(
-		"treats allowedHosts $allowedHosts as covering rpID $rpID: $covers",
-		({ allowedHosts, rpID, covers }) => {
-			expect(wildcardHostCoversRpID({ rpID }, { allowedHosts })).toBe(covers);
+		"treats allowedHosts $allowedHosts as covering rpID $rpID, expectedRPID $expectedRPID, or allowedRPIDs $allowedRPIDs: $covers",
+		({
+			allowedHosts,
+			rpID,
+			expectedRPID,
+			allowedRPIDs,
+			covers,
+		}: {
+			allowedHosts: string[];
+			rpID: string | undefined;
+			expectedRPID?: string | string[];
+			allowedRPIDs?: string[];
+			covers: boolean;
+		}) => {
+			expect(
+				wildcardHostCoversRpID(
+					{ rpID, expectedRPID, allowedRPIDs },
+					{ allowedHosts },
+				),
+			).toBe(covers);
 		},
 	);
 });
@@ -481,9 +547,11 @@ describe("passkey shared across auth instances", () => {
  */
 describe("passkey origin under a wildcard allowed host", () => {
 	const TENANT_ORIGIN = "http://tenant.localhost:3000";
-	const createTenantInstance = () =>
+	const createTenantInstance = (
+		options: PasskeyOptions = { rpID: "localhost" },
+	) =>
 		getTestInstance({
-			plugins: [passkey({ rpID: "localhost" })],
+			plugins: [passkey(options)],
 			baseURL: {
 				allowedHosts: ["localhost:3000", "*.localhost:3000"],
 				protocol: "http",
@@ -539,6 +607,65 @@ describe("passkey origin under a wildcard allowed host", () => {
 		expect(status).toBe(400);
 		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
 	});
+
+	it("rejects a sibling origin when expectedRPID lists an RP ID the wildcard covers", async () => {
+		const instance = await createTenantInstance({ expectedRPID: "localhost" });
+		const { status } = await verifyAuthenticationFrom(instance, SIBLING_ORIGIN);
+		expect(status).toBe(400);
+		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
+	});
+
+	it("rejects a sibling origin when a partial-label wildcard allowed host covers expectedRPID", async () => {
+		const instance = await getTestInstance({
+			plugins: [passkey({ expectedRPID: "localhost" })],
+			baseURL: {
+				allowedHosts: ["localhost:3000", "*alhost:3000"],
+				protocol: "http",
+			},
+			trustedOrigins: async (request) =>
+				request?.headers.get("origin") === TENANT_ORIGIN ? [TENANT_ORIGIN] : [],
+		});
+		const { status } = await verifyAuthenticationFrom(instance, SIBLING_ORIGIN);
+		expect(status).toBe(400);
+		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
+	});
+
+	it.for(["e?ample.com", "example.co?"])(
+		"accepts https://example.com when fixed-length ? wildcard %s cannot match subdomains of rpID",
+		async (allowedHost) => {
+			const origin = "https://example.com";
+			const instance = await getTestInstance({
+				plugins: [passkey({ rpID: "example.com" })],
+				baseURL: {
+					allowedHosts: [allowedHost],
+					protocol: "https",
+				},
+			});
+			const headers = new Headers();
+			await prepareAuthentication(instance, headers, origin);
+			headers.set("origin", origin);
+			headers.set("content-type", "application/json");
+			const res = await instance.customFetchImpl(
+				`${origin}/api/auth/passkey/verify-authentication`,
+				{
+					method: "POST",
+					headers,
+					body: JSON.stringify({
+						response: {
+							...mockAuthenticationResponse,
+							response: {
+								...mockAuthenticationResponse.response,
+								clientDataJSON: encodeClientData(origin),
+							},
+						},
+					}),
+				},
+			);
+			expect(res.status).toBe(200);
+			const call = serverMocks.verifyAuthenticationResponse.mock.calls[0]![0];
+			expect(call.expectedOrigin).toEqual([origin]);
+		},
+	);
 
 	it("accepts a vouched tenant origin for registration", async () => {
 		const instance = await createTenantInstance();

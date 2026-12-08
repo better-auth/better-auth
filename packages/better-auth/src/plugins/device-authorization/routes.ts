@@ -725,15 +725,6 @@ Follow [rfc8628#section-3.4](https://datatracker.ietf.org/doc/html/rfc8628#secti
 			}
 
 			ctx.context.setNewSession({ session, user });
-			if (ctx.context.options.secondaryStorage) {
-				await ctx.context.secondaryStorage?.set(
-					session.token,
-					JSON.stringify({ user, session }),
-					Math.floor(
-						(new Date(session.expiresAt).getTime() - Date.now()) / 1000,
-					),
-				);
-			}
 
 			ctx.setHeader("Cache-Control", "no-store");
 			ctx.setHeader("Pragma", "no-cache");

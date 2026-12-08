@@ -228,7 +228,7 @@ describe("runWithTransaction", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11514
 	 */
-	it("runs only the hooks of the attempt that commits when the adapter retries the callback", async () => {
+	it("cleans up an aborted attempt before the adapter retries the callback", async () => {
 		const transactionAdapter = {} as DBTransactionAdapter;
 		let attempts = 0;
 		const adapter = {
@@ -243,20 +243,30 @@ describe("runWithTransaction", () => {
 			},
 		} as DBAdapter;
 		const hookRuns: number[] = [];
+		const cleanups: number[] = [];
 
 		await runWithTransaction(adapter, async () => {
 			attempts += 1;
 			const attempt = attempts;
-			await queueAfterTransactionHook(async () => {
-				hookRuns.push(attempt);
-			});
+			await queueAfterTransactionHook(
+				async () => {
+					hookRuns.push(attempt);
+				},
+				{
+					async onRollback() {
+						cleanups.push(attempt);
+					},
+				},
+			);
 			if (attempt === 1) {
 				throw new Error("write conflict");
 			}
+			expect(cleanups).toEqual([1]);
 		});
 
 		expect(attempts).toBe(2);
 		expect(hookRuns).toEqual([2]);
+		expect(cleanups).toEqual([1]);
 	});
 
 	it("reports a handled after-commit hook failure without rejecting committed work", async () => {

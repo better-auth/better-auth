@@ -14,6 +14,7 @@ function storageThatRejects(error: (args: unknown[]) => unknown) {
 		get: reject,
 		getAndDelete: reject,
 		increment: reject,
+		compareAndSet: reject,
 		set: reject,
 		delete: reject,
 	} satisfies SecondaryStorage;
@@ -42,6 +43,16 @@ describe("redactSecondaryStorageErrors", () => {
 		["get", (s: SecondaryStorage) => s.get(TOKEN)],
 		["getAndDelete", (s: SecondaryStorage) => s.getAndDelete(TOKEN)],
 		["increment", (s: SecondaryStorage) => s.increment(TOKEN, 60)],
+		[
+			"compareAndSet",
+			(s: SecondaryStorage) =>
+				s.compareAndSet!(
+					TOKEN,
+					`{"token":"${TOKEN}","seq":1}`,
+					`{"token":"${TOKEN}","seq":2}`,
+					60,
+				),
+		],
 		["set", (s: SecondaryStorage) => s.set(TOKEN, `{"token":"${TOKEN}"}`, 60)],
 		["delete", (s: SecondaryStorage) => s.delete(TOKEN)],
 	] as const)(
