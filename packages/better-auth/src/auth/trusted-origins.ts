@@ -9,8 +9,6 @@ import { wildcardMatch } from "../utils/wildcard";
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
 const RELATIVE_URL_PARSER_ORIGIN = "https://better-auth.invalid";
 const ENCODED_PATH_SEPARATOR_PATTERN = /%2[fF]|%5[cC]/;
-/** Paths longer than this are never matched against a wildcard. */
-const MAX_WILDCARD_PATH_LENGTH = 4096;
 
 /**
  * Resolves `.` and `..` segments in a path after percent-decoding so a
@@ -192,11 +190,7 @@ export const matchesOriginPattern = (
 		if (!parsedPattern.path) {
 			return true;
 		}
-		const path = parsed.path || "/";
-		return (
-			path.length <= MAX_WILDCARD_PATH_LENGTH &&
-			wildcardMatch(parsedPattern.path)(path)
-		);
+		return wildcardMatch(parsedPattern.path)(parsed.path || "/");
 	}
 	if (
 		(parsedPattern.authority || parsedPattern.path) &&

@@ -786,6 +786,20 @@ describe("matchesOriginPattern", () => {
 		},
 	);
 
+	it("matches a long custom-scheme callback path against a wildcard", () => {
+		const segment = "a".repeat(5_000);
+
+		expect(
+			matchesOriginPattern(`myapp://host/cb/${segment}`, "myapp://host/cb/**"),
+		).toBe(true);
+		expect(
+			matchesOriginPattern(
+				`myapp://host/other/${segment}`,
+				"myapp://host/cb/**",
+			),
+		).toBe(false);
+	});
+
 	it("does not match an overlong host against a wildcard", () => {
 		const label = "a".repeat(5_000);
 

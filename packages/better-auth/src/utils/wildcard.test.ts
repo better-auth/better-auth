@@ -40,6 +40,25 @@ describe("wildcardMatch", () => {
 		},
 	);
 
+	/**
+	 * A `**` before another segment may span no segments, so a CAPTCHA or
+	 * rate-limit rule for `sign-in` under any prefix still covers `/sign-in`.
+	 */
+	it.for([
+		["**/sign-in", "/sign-in", true],
+		["**/sign-in", "sign-in", true],
+		["**/sign-in", "/api/auth/sign-in", true],
+		["**/sign-in", "/sign-in-email", false],
+		["/a/**/b", "/a//b", true],
+		["/a/**/b", "/a/x//b", true],
+		["/a/**/b", "/a/x/yb", false],
+	] as const)(
+		"lets a non-final globstar span zero segments for %s and %s (%s)",
+		([pattern, sample, expected]) => {
+			expect(wildcardMatch(pattern)(sample)).toBe(expected);
+		},
+	);
+
 	it("matches many wildcards against a long non-matching sample in linear time", () => {
 		const pattern = `https://${"*.".repeat(24)}example.com`;
 		const sample = `https://${"a.".repeat(20_000)}example.org`;

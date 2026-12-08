@@ -66,11 +66,10 @@ function compile(pattern: string): Token[] {
 				push(ANY, true, 1);
 				continue;
 			}
-			// Between segments, `**` spans text that starts and ends at a
-			// separator: one separator, then optionally anything up to another.
-			if (s > 0) {
-				push(SEPARATOR, false, 0);
-			}
+			// Between segments, `**` spans one or more separators, then
+			// optionally anything up to another separator. A leading `**` may
+			// also span nothing, so `**/b` matches both `b` and `/b`.
+			push(SEPARATOR, true, s > 0 ? 0 : 1);
 			push(ANY, true, 2);
 			push(SEPARATOR, false, 0);
 			continue;
