@@ -1,10 +1,11 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { GenerateKeyPairOptions } from "jose";
 import { exportJWK, generateKeyPair } from "jose";
 import { symmetricEncrypt } from "../../crypto";
 import type { TimeString } from "../../utils/time";
 import { sec } from "../../utils/time";
 import { DEFAULT_JWK_ALG, getJwksAdapter } from "./adapter";
-import type { Jwk, JwtOptions } from "./types";
+import type { JWKOptions, Jwk, JwtOptions } from "./types";
 
 /**
  * Converts an expirationTime to ISO seconds expiration time (the format of JWT exp)
@@ -31,12 +32,13 @@ export function toExpJWT(
 export async function generateExportedKeyPair(
 	options?: JwtOptions | undefined,
 ) {
-	const { alg, ...cfg } = options?.jwks?.keyPairConfig ?? {
-		alg: DEFAULT_JWK_ALG,
-		crv: "Ed25519",
-	};
+	const keyPairConfig: JWKOptions & GenerateKeyPairOptions = options?.jwks
+		?.keyPairConfig ?? { alg: DEFAULT_JWK_ALG, crv: "Ed25519" };
+	const { alg, ...cfg } = keyPairConfig;
 	const { publicKey, privateKey } = await generateKeyPair(alg, {
 		...cfg,
+		// 128-bit security. 2048-bit keys give 112.
+		modulusLength: keyPairConfig.modulusLength ?? 3072,
 		extractable: true,
 	});
 

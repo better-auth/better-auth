@@ -33,3 +33,4 @@ Mikro
 anthropics
 Zitadel
 agentid
+Yubi
