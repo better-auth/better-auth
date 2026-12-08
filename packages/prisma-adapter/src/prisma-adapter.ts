@@ -452,12 +452,8 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 
 			const prismaNeverMatch = (model: string) => {
 				const idField = getFieldName({ model, field: "id" });
-				return {
-					AND: [
-						{ [idField]: { equals: "__never__" } },
-						{ [idField]: { not: "__never__" } },
-					],
-				};
+				// Empty `in` is match-none for string, number, and ObjectId ids.
+				return { [idField]: { in: [] } };
 			};
 
 			const convertWhereExpr = (

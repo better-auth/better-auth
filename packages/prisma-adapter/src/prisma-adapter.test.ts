@@ -397,20 +397,30 @@ describe("prisma-adapter", () => {
 
 	it("does not treat NOT of a tautology as match-all", async () => {
 		const findMany = vi.fn().mockResolvedValue([]);
-		const adapter = prismaAdapter(
-			{ $transaction: vi.fn(), user: { findMany } } as never,
-			{ provider: "postgresql" },
-		)({} as BetterAuthOptions);
-		await adapter.findMany({
+		const tautology = {
+			kind: "NOT" as const,
+			condition: { field: "email", operator: "ne" as const, value: null },
+		};
+		const createAdapter = (
+			options: BetterAuthOptions = {} as BetterAuthOptions,
+		) =>
+			prismaAdapter({ $transaction: vi.fn(), user: { findMany } } as never, {
+				provider: "postgresql",
+			})(options);
+
+		await createAdapter().findMany({
 			model: "user",
-			whereExpr: {
-				kind: "NOT",
-				condition: { field: "email", operator: "ne", value: null },
-			},
+			whereExpr: tautology,
 		});
-		expect(findMany.mock.calls[0]![0].where).toEqual({
-			AND: [{ id: { equals: "__never__" } }, { id: { not: "__never__" } }],
+		expect(findMany.mock.calls[0]![0].where).toEqual({ id: { in: [] } });
+
+		await createAdapter({
+			advanced: { database: { generateId: "serial" } },
+		} as BetterAuthOptions).findMany({
+			model: "user",
+			whereExpr: tautology,
 		});
+		expect(findMany.mock.calls[1]![0].where).toEqual({ id: { in: [] } });
 	});
 
 	/**
