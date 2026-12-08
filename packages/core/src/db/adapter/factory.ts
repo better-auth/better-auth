@@ -1,17 +1,14 @@
 import {
 	ATTR_DB_COLLECTION_NAME,
 	ATTR_DB_OPERATION_NAME,
-	withSpan,
+	createWithSpan,
 } from "@better-auth/core/instrumentation";
-import {
-	getCurrentAdapter,
-	runWithTransaction,
-} from "../../context/transaction";
 import { createLogger, getColorDepth, TTY_COLORS } from "../../env";
 import { BetterAuthError } from "../../error";
 import type { BetterAuthOptions } from "../../types";
 import { safeJSONParse } from "../../utils/json";
 import { getAuthTables } from "../get-tables";
+import { createAtomicFallbacks } from "./atomic-fallback";
 import { initGetDefaultFieldName } from "./get-default-field-name";
 import { initGetDefaultModelName } from "./get-default-model-name";
 import { initGetFieldAttributes } from "./get-field-attributes";
@@ -33,15 +30,15 @@ import type {
 } from "./types";
 import { withApplyDefault } from "./utils";
 
-export {
-	initGetDefaultModelName,
-	initGetDefaultFieldName,
-	initGetModelName,
-	initGetFieldName,
-	initGetFieldAttributes,
-	initGetIdField,
-};
 export * from "./types";
+export {
+	initGetDefaultFieldName,
+	initGetDefaultModelName,
+	initGetFieldAttributes,
+	initGetFieldName,
+	initGetIdField,
+	initGetModelName,
+};
 
 let debugLogs: { instance: string; args: any[] }[] = [];
 let transactionId = -1;
@@ -61,6 +58,7 @@ export const createAdapterFactory =
 		config: cfg,
 	}: AdapterFactoryOptions): AdapterFactory<Options> =>
 	(options: Options): DBAdapter<Options> => {
+		const withSpan = createWithSpan(options);
 		const uniqueAdapterFactoryInstanceId = Math.random()
 			.toString(36)
 			.substring(2, 15);
@@ -212,17 +210,20 @@ export const createAdapterFactory =
 				forceAllowId: forceAllowId && "id" in data,
 			});
 			for (const field in fields) {
-				let value = data[field];
 				const fieldAttributes = fields[field];
+				if (!fieldAttributes) {
+					continue;
+				}
+				let value = data[field];
 
 				const newFieldName: string =
-					newMappedKeys[field] || fields[field]!.fieldName || field;
+					newMappedKeys[field] || fieldAttributes.fieldName || field;
 				if (
 					value === undefined &&
-					((fieldAttributes!.defaultValue === undefined &&
-						!fieldAttributes!.transform?.input &&
-						!(action === "update" && fieldAttributes!.onUpdate)) ||
-						(action === "update" && !fieldAttributes!.onUpdate))
+					((fieldAttributes.defaultValue === undefined &&
+						!fieldAttributes.transform?.input &&
+						!(action === "update" && fieldAttributes.onUpdate)) ||
+						(action === "update" && !fieldAttributes.onUpdate))
 				) {
 					continue;
 				}
@@ -231,7 +232,6 @@ export const createAdapterFactory =
 				// we might receive a date as a string (this is because of the client converting the Date to a string
 				// when sending to the server). Because of this, we'll convert the string to a Date.
 				if (
-					fieldAttributes &&
 					fieldAttributes.type === "date" &&
 					!(value instanceof Date) &&
 					typeof value === "string"
@@ -247,15 +247,15 @@ export const createAdapterFactory =
 				}
 
 				// If the value is undefined, but the fieldAttr provides a `defaultValue`, then we'll use that.
-				let newValue = withApplyDefault(value, fieldAttributes!, action);
+				let newValue = withApplyDefault(value, fieldAttributes, action);
 
 				// If the field attr provides a custom transform input, then we'll let it handle the value transformation.
 				// Afterwards, we'll continue to apply the default transformations just to make sure it saves in the correct format.
-				if (fieldAttributes!.transform?.input) {
-					newValue = await fieldAttributes!.transform.input(newValue);
+				if (fieldAttributes.transform?.input) {
+					newValue = await fieldAttributes.transform.input(newValue);
 				}
 
-				if (fieldAttributes!.references?.field === "id" && useNumberId) {
+				if (fieldAttributes.references?.field === "id" && useNumberId) {
 					if (Array.isArray(newValue)) {
 						newValue = newValue.map((x) => (x !== null ? Number(x) : null));
 					} else {
@@ -264,20 +264,20 @@ export const createAdapterFactory =
 				} else if (
 					config.supportsJSON === false &&
 					typeof newValue === "object" &&
-					fieldAttributes!.type === "json"
+					fieldAttributes.type === "json"
 				) {
 					newValue = JSON.stringify(newValue);
 				} else if (
 					config.supportsArrays === false &&
 					Array.isArray(newValue) &&
-					(fieldAttributes!.type === "string[]" ||
-						fieldAttributes!.type === "number[]")
+					(fieldAttributes.type === "string[]" ||
+						fieldAttributes.type === "number[]")
 				) {
 					newValue = JSON.stringify(newValue);
 				} else if (
 					config.supportsDates === false &&
 					newValue instanceof Date &&
-					fieldAttributes!.type === "date"
+					fieldAttributes.type === "date"
 				) {
 					newValue = newValue.toISOString();
 				} else if (
@@ -292,7 +292,7 @@ export const createAdapterFactory =
 						data: newValue,
 						action,
 						field: newFieldName,
-						fieldAttributes: fieldAttributes!,
+						fieldAttributes,
 						model: getModelName(defaultModelName),
 						schema,
 						options,
@@ -308,19 +308,20 @@ export const createAdapterFactory =
 
 		const transformOutput = async (
 			data: Record<string, any> | null,
-			unsafe_model: string,
+			inputModel: string,
 			select: string[] = [],
 			join: JoinConfig | undefined,
 		) => {
 			const transformSingleOutput = async (
 				data: Record<string, any> | null,
-				unsafe_model: string,
+				inputModel: string,
 				select: string[] = [],
 			) => {
 				if (!data) return null;
+				const modelKey = getDefaultModelName(inputModel);
 				const newMappedKeys = config.mapKeysTransformOutput ?? {};
 				const transformedData: Record<string, any> = {};
-				const tableSchema = schema[getDefaultModelName(unsafe_model)]!.fields;
+				const tableSchema = schema[modelKey]!.fields;
 				const idKey = Object.entries(newMappedKeys).find(
 					([_, v]) => v === "id",
 				)?.[0];
@@ -386,7 +387,7 @@ export const createAdapterFactory =
 								field: newFieldName,
 								fieldAttributes: field,
 								select,
-								model: getModelName(unsafe_model),
+								model: getModelName(modelKey),
 								schema,
 								options,
 							});
@@ -399,23 +400,23 @@ export const createAdapterFactory =
 			};
 
 			if (!join || Object.keys(join).length === 0) {
-				return await transformSingleOutput(data, unsafe_model, select);
+				return await transformSingleOutput(data, inputModel, select);
 			}
 
-			unsafe_model = getDefaultModelName(unsafe_model);
+			const modelKey = getDefaultModelName(inputModel);
 			// for now we just transform the base model
 			// later we append the joined models to this object.
 			const transformedData: Record<string, any> = await transformSingleOutput(
 				data,
-				unsafe_model,
+				modelKey,
 				select,
 			);
 
 			// Get all the models that are required to be joined.
 			const requiredModels = Object.entries(join).map(
 				([model, joinConfig]) => ({
-					modelName: getModelName(model),
-					defaultModelName: getDefaultModelName(model),
+					modelName: model,
+					defaultModelName: joinConfig.modelKey ?? getDefaultModelName(model),
 					joinConfig,
 				}),
 			);
@@ -429,19 +430,19 @@ export const createAdapterFactory =
 				joinConfig,
 			} of requiredModels) {
 				let joinedData = await (async () => {
-					if (options.experimental?.joins) {
-						const result = data[modelName];
-						return result;
-					} else {
-						// doesn't support joins, so fallback to handleFallbackJoin
-						const result = await handleFallbackJoin({
-							baseModel: unsafe_model,
-							baseData: transformedData,
-							joinModel: modelName,
-							specificJoinConfig: joinConfig,
-						});
-						return result;
+					if (options.advanced?.database?.joins) {
+						// Use native joined data when the adapter included the key;
+						// otherwise fall back to separate queries.
+						if (modelName in data) {
+							return data[modelName];
+						}
 					}
+					return await handleFallbackJoin({
+						baseModel: modelKey,
+						baseData: transformedData,
+						joinModel: modelName,
+						specificJoinConfig: joinConfig,
+					});
 				})();
 
 				// If joinedData is undefined, initialize it based on relationship type
@@ -462,7 +463,7 @@ export const createAdapterFactory =
 					for (const item of joinedData) {
 						const transformedItem = await transformSingleOutput(
 							item,
-							modelName,
+							defaultModelName,
 							[],
 						);
 						transformed.push(transformedItem);
@@ -470,7 +471,7 @@ export const createAdapterFactory =
 				} else {
 					const transformedItem = await transformSingleOutput(
 						joinedData,
-						modelName,
+						defaultModelName,
 						[],
 					);
 					transformed.push(transformedItem);
@@ -541,14 +542,13 @@ export const createAdapterFactory =
 
 				const useNumberId = options.advanced?.database?.generateId === "serial";
 
-				if (
-					defaultFieldName === "id" ||
-					fieldAttr!.references?.field === "id"
-				) {
+				if (defaultFieldName === "id" || fieldAttr.references?.field === "id") {
 					if (useNumberId) {
 						if (Array.isArray(value)) {
 							newValue = value.map(Number);
-						} else {
+						} else if (value !== null) {
+							// `Number(null)` is 0, which would turn `eq null` and `ne null`
+							// into comparisons with 0.
 							newValue = Number(value);
 						}
 					}
@@ -641,14 +641,14 @@ export const createAdapterFactory =
 				const defaultModelName = getDefaultModelName(model);
 				const defaultBaseModelName = getDefaultModelName(baseModel);
 
+				// `references.model` is a schema key. References to app tables outside
+				// the schema never match, so they must not go through the resolver.
 				// First, check if the joined model has FKs to the base model (forward join)
 				let foreignKeys = Object.entries(
 					schema[defaultModelName]!.fields,
 				).filter(
 					([field, fieldAttributes]) =>
-						fieldAttributes.references &&
-						getDefaultModelName(fieldAttributes.references.model) ===
-							defaultBaseModelName,
+						fieldAttributes.references?.model === defaultBaseModelName,
 				);
 
 				let isForwardJoin = true;
@@ -659,9 +659,7 @@ export const createAdapterFactory =
 						schema[defaultBaseModelName]!.fields,
 					).filter(
 						([field, fieldAttributes]) =>
-							fieldAttributes.references &&
-							getDefaultModelName(fieldAttributes.references.model) ===
-								defaultModelName,
+							fieldAttributes.references?.model === defaultModelName,
 					);
 					isForwardJoin = false;
 				}
@@ -734,6 +732,7 @@ export const createAdapterFactory =
 				}
 
 				transformedJoin[getModelName(model)] = {
+					modelKey: model,
 					on: {
 						from,
 						to,
@@ -760,7 +759,8 @@ export const createAdapterFactory =
 			specificJoinConfig: JoinConfig[number];
 		}) => {
 			if (!baseData) return baseData;
-			const modelName = getModelName(joinModel);
+			const modelKey = joinConfig.modelKey ?? getDefaultModelName(joinModel);
+			const modelName = getModelName(modelKey);
 			const field = joinConfig.on.to;
 			const value =
 				baseData[
@@ -775,7 +775,7 @@ export const createAdapterFactory =
 			}
 			let result: Record<string, any> | Record<string, any>[] | null;
 			const where = transformWhereClause({
-				model: modelName,
+				model: modelKey,
 				where: [
 					{
 						field,
@@ -797,6 +797,7 @@ export const createAdapterFactory =
 						() =>
 							adapterInstance.findOne<Record<string, any>>({
 								model: modelName,
+								modelKey,
 								where: where,
 							}),
 					);
@@ -814,6 +815,7 @@ export const createAdapterFactory =
 						() =>
 							adapterInstance.findMany<Record<string, any>>({
 								model: modelName,
+								modelKey,
 								where: where,
 								limit,
 							}),
@@ -824,7 +826,6 @@ export const createAdapterFactory =
 					where,
 					limit: joinConfig.limit,
 				});
-				console.error(error);
 				throw error;
 			}
 			return result;
@@ -845,6 +846,16 @@ export const createAdapterFactory =
 		});
 
 		let lazyLoadTransaction: DBAdapter<Options>["transaction"] | null = null;
+		const atomicFallbacks = createAtomicFallbacks({
+			adapter: adapterInstance,
+			adapterId: config.adapterId,
+			mapKeysTransformInput: config.mapKeysTransformInput,
+			mapKeysTransformOutput: config.mapKeysTransformOutput,
+			getFieldName,
+			transformOutput,
+			transformWhereClause,
+		});
+
 		const adapter: DBAdapter<Options> = {
 			transaction: async (cb) => {
 				if (!lazyLoadTransaction) {
@@ -861,19 +872,19 @@ export const createAdapterFactory =
 			},
 			create: async <T extends Record<string, any>, R = T>({
 				data: unsafeData,
-				model: unsafeModel,
+				model: inputModel,
 				select,
 				forceAllowId = false,
 			}: {
 				model: string;
 				data: T;
-				select?: string[];
-				forceAllowId?: boolean;
+				select?: string[] | undefined;
+				forceAllowId?: boolean | undefined;
 			}): Promise<R> => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
-				unsafeModel = getDefaultModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				if (
 					"id" in unsafeData &&
 					typeof unsafeData.id !== "undefined" &&
@@ -907,7 +918,7 @@ export const createAdapterFactory =
 				if (!config.disableTransformInput) {
 					data = (await transformInput(
 						unsafeData,
-						unsafeModel,
+						modelKey,
 						"create",
 						forceAllowId,
 					)) as T;
@@ -924,7 +935,12 @@ export const createAdapterFactory =
 						[ATTR_DB_OPERATION_NAME]: "create",
 						[ATTR_DB_COLLECTION_NAME]: model,
 					},
-					() => adapterInstance.create<T>({ data, model }),
+					() =>
+						adapterInstance.create<T>({
+							data,
+							model,
+							modelKey,
+						}),
 				);
 				debugLog(
 					{ method: "create" },
@@ -936,7 +952,7 @@ export const createAdapterFactory =
 				if (!config.disableTransformOutput) {
 					transformed = await transformOutput(
 						res as any,
-						unsafeModel,
+						modelKey,
 						select,
 						undefined,
 					);
@@ -950,7 +966,7 @@ export const createAdapterFactory =
 				return transformed;
 			},
 			update: async <T>({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 				update: unsafeData,
 			}: {
@@ -960,13 +976,18 @@ export const createAdapterFactory =
 			}): Promise<T | null> => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				unsafeModel = getDefaultModelName(unsafeModel);
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "update",
 				});
+				// `update` targets a single row. Empty predicates have no
+				// target, so fail closed and leave bulk writes to `updateMany`.
+				if (where.length === 0) {
+					return null;
+				}
 				debugLog(
 					{ method: "update" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 4)}`,
@@ -975,7 +996,7 @@ export const createAdapterFactory =
 				);
 				let data = unsafeData as T;
 				if (!config.disableTransformInput) {
-					data = (await transformInput(unsafeData, unsafeModel, "update")) as T;
+					data = (await transformInput(unsafeData, modelKey, "update")) as T;
 				}
 				debugLog(
 					{ method: "update" },
@@ -992,6 +1013,7 @@ export const createAdapterFactory =
 					() =>
 						adapterInstance.update<T>({
 							model,
+							modelKey,
 							where,
 							update: data,
 						}),
@@ -1006,7 +1028,7 @@ export const createAdapterFactory =
 				if (!config.disableTransformOutput) {
 					transformed = await transformOutput(
 						res as any,
-						unsafeModel,
+						modelKey,
 						undefined,
 						undefined,
 					);
@@ -1020,7 +1042,7 @@ export const createAdapterFactory =
 				return transformed;
 			},
 			updateMany: async ({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 				update: unsafeData,
 			}: {
@@ -1030,13 +1052,13 @@ export const createAdapterFactory =
 			}) => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "updateMany",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				debugLog(
 					{ method: "updateMany" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 4)}`,
@@ -1045,7 +1067,7 @@ export const createAdapterFactory =
 				);
 				let data = unsafeData;
 				if (!config.disableTransformInput) {
-					data = await transformInput(unsafeData, unsafeModel, "update");
+					data = await transformInput(unsafeData, modelKey, "update");
 				}
 				debugLog(
 					{ method: "updateMany" },
@@ -1063,10 +1085,19 @@ export const createAdapterFactory =
 					() =>
 						adapterInstance.updateMany({
 							model,
+							modelKey,
 							where,
 							update: data,
 						}),
 				);
+				if (
+					typeof updatedCount !== "number" ||
+					!Number.isFinite(updatedCount)
+				) {
+					throw new BetterAuthError(
+						`Adapter "${config.adapterId}" updateMany must return a finite number affected row count.`,
+					);
+				}
 				debugLog(
 					{ method: "updateMany" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(3, 4)}`,
@@ -1082,36 +1113,39 @@ export const createAdapterFactory =
 				return updatedCount;
 			},
 			findOne: async <T extends Record<string, any>>({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 				select,
 				join: unsafeJoin,
 			}: {
 				model: string;
 				where: Where[];
-				select?: string[];
-				join?: JoinOption;
+				select?: string[] | undefined;
+				join?: JoinOption | undefined;
 			}) => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "findOne",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
 				if (!config.disableTransformJoin) {
-					const result = transformJoinClause(unsafeModel, unsafeJoin, select);
+					const result = transformJoinClause(modelKey, unsafeJoin, select);
 					if (result) {
 						join = result.join;
 						select = result.select;
 					}
-					// If adapter doesn't support joins and we have joins, don't pass them to the adapter
-					const experimentalJoins = options.experimental?.joins;
-					if (!experimentalJoins && join && Object.keys(join).length > 0) {
+					// If joins are disabled and we have joins, don't pass them to the adapter
+					if (
+						!options.advanced?.database?.joins &&
+						join &&
+						Object.keys(join).length > 0
+					) {
 						passJoinToAdapter = false;
 					}
 				} else {
@@ -1134,6 +1168,7 @@ export const createAdapterFactory =
 					() =>
 						adapterInstance.findOne<T>({
 							model,
+							modelKey,
 							where,
 							select,
 							join: passJoinToAdapter ? join : undefined,
@@ -1149,7 +1184,7 @@ export const createAdapterFactory =
 				// Handle fallback join if adapter doesn't support joins
 				let transformed = res as any;
 				if (!config.disableTransformOutput) {
-					transformed = await transformOutput(res, unsafeModel, select, join);
+					transformed = await transformOutput(res, modelKey, select, join);
 				}
 				debugLog(
 					{ method: "findOne" },
@@ -1160,7 +1195,7 @@ export const createAdapterFactory =
 				return transformed;
 			},
 			findMany: async <T extends Record<string, any>>({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 				limit: unsafeLimit,
 				select,
@@ -1169,12 +1204,12 @@ export const createAdapterFactory =
 				join: unsafeJoin,
 			}: {
 				model: string;
-				where?: Where[];
-				limit?: number;
+				where?: Where[] | undefined;
+				limit?: number | undefined;
 				select?: string[] | undefined;
-				sortBy?: { field: string; direction: "asc" | "desc" };
-				offset?: number;
-				join?: JoinOption;
+				sortBy?: { field: string; direction: "asc" | "desc" } | undefined;
+				offset?: number | undefined;
+				join?: JoinOption | undefined;
 			}) => {
 				transactionId++;
 				const thisTransactionId = transactionId;
@@ -1182,24 +1217,27 @@ export const createAdapterFactory =
 					unsafeLimit ??
 					options.advanced?.database?.defaultFindManyLimit ??
 					100;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "findMany",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
 				if (!config.disableTransformJoin) {
-					const result = transformJoinClause(unsafeModel, unsafeJoin, select);
+					const result = transformJoinClause(modelKey, unsafeJoin, select);
 					if (result) {
 						join = result.join;
 						select = result.select;
 					}
-					// If adapter doesn't support joins and we have joins, don't pass them to the adapter
-					const experimentalJoins = options.experimental?.joins;
-					if (!experimentalJoins && join && Object.keys(join).length > 0) {
+					// If joins are disabled and we have joins, don't pass them to the adapter
+					if (
+						!options.advanced?.database?.joins &&
+						join &&
+						Object.keys(join).length > 0
+					) {
 						passJoinToAdapter = false;
 					}
 				} else {
@@ -1221,6 +1259,7 @@ export const createAdapterFactory =
 					() =>
 						adapterInstance.findMany<T>({
 							model,
+							modelKey,
 							where,
 							limit: limit,
 							select,
@@ -1240,7 +1279,7 @@ export const createAdapterFactory =
 				if (!config.disableTransformOutput) {
 					transformed = await Promise.all(
 						res.map(async (r: Record<string, any>) => {
-							return await transformOutput(r, unsafeModel, undefined, join);
+							return await transformOutput(r, modelKey, undefined, join);
 						}),
 					);
 				}
@@ -1254,7 +1293,7 @@ export const createAdapterFactory =
 				return transformed;
 			},
 			delete: async ({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 			}: {
 				model: string;
@@ -1262,13 +1301,13 @@ export const createAdapterFactory =
 			}) => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "delete",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				debugLog(
 					{ method: "delete" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 2)}`,
@@ -1281,7 +1320,12 @@ export const createAdapterFactory =
 						[ATTR_DB_OPERATION_NAME]: "delete",
 						[ATTR_DB_COLLECTION_NAME]: model,
 					},
-					() => adapterInstance.delete({ model, where }),
+					() =>
+						adapterInstance.delete({
+							model,
+							modelKey,
+							where,
+						}),
 				);
 				debugLog(
 					{ method: "delete" },
@@ -1291,7 +1335,7 @@ export const createAdapterFactory =
 				);
 			},
 			deleteMany: async ({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 			}: {
 				model: string;
@@ -1299,13 +1343,13 @@ export const createAdapterFactory =
 			}) => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "deleteMany",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				debugLog(
 					{ method: "deleteMany" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 2)}`,
@@ -1318,7 +1362,12 @@ export const createAdapterFactory =
 						[ATTR_DB_OPERATION_NAME]: "deleteMany",
 						[ATTR_DB_COLLECTION_NAME]: model,
 					},
-					() => adapterInstance.deleteMany({ model, where }),
+					() =>
+						adapterInstance.deleteMany({
+							model,
+							modelKey,
+							where,
+						}),
 				);
 				debugLog(
 					{ method: "deleteMany" },
@@ -1329,7 +1378,7 @@ export const createAdapterFactory =
 				return res;
 			},
 			consumeOne: async <T>({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 			}: {
 				model: string;
@@ -1337,13 +1386,13 @@ export const createAdapterFactory =
 			}): Promise<T | null> => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "consumeOne",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				debugLog(
 					{ method: "consumeOne" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 3)}`,
@@ -1351,66 +1400,25 @@ export const createAdapterFactory =
 					{ model, where },
 				);
 
-				let res: T | null;
-				let resultNeedsOutputTransform = true;
-				if (adapterInstance.consumeOne) {
-					res = await withSpan(
-						`db consumeOne ${model}`,
-						{
-							[ATTR_DB_OPERATION_NAME]: "consumeOne",
-							[ATTR_DB_COLLECTION_NAME]: model,
-						},
-						() => adapterInstance.consumeOne!<T>({ model, where }),
-					);
-				} else {
-					// TODO(consume-one-required): adapters without native `consumeOne`
-					// fall back to `transaction(findMany + deleteMany)`. Race-safe on
-					// engines with real transaction isolation; race window narrows
-					// (does not close) on adapters that fall through to sequential
-					// execution. Remove this branch when consumeOne becomes required.
-					// Use Better Auth's transaction context here, not a direct adapter
-					// transaction, so callers already inside a transaction keep using
-					// the active transaction adapter.
-					res = await withSpan(
-						`db consumeOne ${model}`,
-						{
-							[ATTR_DB_OPERATION_NAME]: "consumeOne",
-							[ATTR_DB_COLLECTION_NAME]: model,
-						},
-						() =>
-							runWithTransaction(adapter, async () => {
-								const trx = await getCurrentAdapter(adapter);
-								const rows = await trx.findMany<Record<string, any>>({
-									model: unsafeModel,
-									where: unsafeWhere,
-									limit: 1,
-								});
-								const target = rows[0];
-								if (!target) return null;
-								const deleted = await trx.deleteMany({
-									model: unsafeModel,
-									where: [
-										...unsafeWhere,
-										{
-											field: "id",
-											value: target.id,
-											operator: "eq",
-											connector: "AND",
-											mode: "sensitive",
-										},
-									],
-								});
-								// A non-numeric count coerces to a false miss, so fail loud.
-								if (typeof deleted !== "number") {
-									throw new BetterAuthError(
-										`Adapter "${config.adapterId}" returned a non-numeric value from deleteMany during the consumeOne fallback. Return the number of deleted rows, or implement a native consumeOne for atomic single-use consumption.`,
-									);
-								}
-								return deleted > 0 ? (target as T) : null;
-							}),
-					);
-					resultNeedsOutputTransform = false;
-				}
+				const res = await withSpan(
+					`db consumeOne ${model}`,
+					{
+						[ATTR_DB_OPERATION_NAME]: "consumeOne",
+						[ATTR_DB_COLLECTION_NAME]: model,
+					},
+					() =>
+						adapterInstance.consumeOne
+							? adapterInstance.consumeOne<T>({
+									model,
+									modelKey,
+									where,
+								})
+							: atomicFallbacks.consumeOne({
+									model,
+									modelKey,
+									where,
+								}),
+				);
 
 				debugLog(
 					{ method: "consumeOne" },
@@ -1419,14 +1427,10 @@ export const createAdapterFactory =
 					{ model, data: res },
 				);
 				let transformed: any = res;
-				if (
-					!config.disableTransformOutput &&
-					resultNeedsOutputTransform &&
-					res
-				) {
+				if (!config.disableTransformOutput && res) {
 					transformed = await transformOutput(
 						res as Record<string, any>,
-						unsafeModel,
+						modelKey,
 						undefined,
 						undefined,
 					);
@@ -1440,7 +1444,7 @@ export const createAdapterFactory =
 				return transformed as T | null;
 			},
 			incrementOne: async <T>({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 				increment: unsafeIncrement,
 				set: unsafeSet,
@@ -1462,13 +1466,13 @@ export const createAdapterFactory =
 				}
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "incrementOne",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				debugLog(
 					{ method: "incrementOne" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 3)}`,
@@ -1476,109 +1480,50 @@ export const createAdapterFactory =
 					{ model, where, increment: unsafeIncrement, set: unsafeSet },
 				);
 
-				let res: T | null;
-				let resultNeedsOutputTransform = true;
-				if (adapterInstance.incrementOne) {
-					// Map each increment key to its DB column name, honoring a custom
-					// `mapKeysTransformInput` override the same way `transformInput`
-					// does, and keep the numeric delta unchanged: deltas are arithmetic
-					// operands, not stored values, so they must never be value-transformed.
-					const mappedKeys = config.mapKeysTransformInput ?? {};
-					const increment: Record<string, number> = {};
-					for (const [field, delta] of Object.entries(unsafeIncrement)) {
-						increment[
-							mappedKeys[field] || getFieldName({ model: unsafeModel, field })
-						] = delta;
-					}
-					let set: Record<string, unknown> | undefined;
-					if (unsafeSet && !config.disableTransformInput) {
-						set = await transformInput(unsafeSet, unsafeModel, "update");
-					} else {
-						set = unsafeSet;
-					}
-					// `transformInput` drops unknown-to-schema and `undefined` fields, so
-					// a `set` that was non-empty on input can resolve to nothing. Re-check
-					// after mapping so this never reaches the adapter as an empty UPDATE.
-					if (
-						Object.keys(increment).length === 0 &&
-						(!set || Object.keys(set).length === 0)
-					) {
-						throw new BetterAuthError(
-							"incrementOne resolved to an empty update: every increment/set field was unknown to the schema or transformed away.",
-						);
-					}
-					res = await withSpan(
-						`db incrementOne ${model}`,
-						{
-							[ATTR_DB_OPERATION_NAME]: "incrementOne",
-							[ATTR_DB_COLLECTION_NAME]: model,
-						},
-						() =>
-							adapterInstance.incrementOne!<T>({
-								model,
-								where,
-								increment,
-								set,
-							}),
-					);
-				} else {
-					// FIXME(increment-one-required): remove this fallback when
-					// incrementOne becomes required on `next`. Adapters without a native
-					// incrementOne fall back to `transaction(findMany + updateMany)`.
-					res = await withSpan(
-						`db incrementOne ${model}`,
-						{
-							[ATTR_DB_OPERATION_NAME]: "incrementOne",
-							[ATTR_DB_COLLECTION_NAME]: model,
-						},
-						() =>
-							runWithTransaction(adapter, async () => {
-								const trx = await getCurrentAdapter(adapter);
-								const rows = await trx.findMany<Record<string, any>>({
-									model: unsafeModel,
-									where: unsafeWhere,
-									limit: 1,
-								});
-								const target = rows[0];
-								if (!target) return null;
-								const nextValues: Record<string, unknown> = {
-									...(unsafeSet ?? {}),
-								};
-								for (const [field, delta] of Object.entries(unsafeIncrement)) {
-									const current =
-										typeof target[field] === "number" ? target[field] : 0;
-									nextValues[field] = current + delta;
-								}
-								// Re-applying `unsafeWhere` in the update's where is the
-								// compare-and-swap guard: under an adapter whose transaction
-								// lacks real isolation, it still rejects a racer that
-								// invalidated the guard between the read and the write (e.g.
-								// remaining dropped to 0).
-								const updated = await trx.updateMany({
-									model: unsafeModel,
-									where: [
-										...unsafeWhere,
-										{
-											field: "id",
-											value: target.id,
-											operator: "eq",
-											connector: "AND",
-											mode: "sensitive",
-										},
-									],
-									update: nextValues,
-								});
-								// A non-numeric count coerces to a false miss, so fail loud.
-								if (typeof updated !== "number") {
-									throw new BetterAuthError(
-										`Adapter "${config.adapterId}" returned a non-numeric value from updateMany during the incrementOne fallback. Return the number of updated rows, or implement a native incrementOne for atomic guarded counter updates.`,
-									);
-								}
-								return updated > 0 ? ({ ...target, ...nextValues } as T) : null;
-							}),
-					);
-					resultNeedsOutputTransform = false;
+				const mappedKeys = config.mapKeysTransformInput ?? {};
+				const increment: Record<string, number> = {};
+				for (const [field, delta] of Object.entries(unsafeIncrement)) {
+					increment[
+						mappedKeys[field] || getFieldName({ model: modelKey, field })
+					] = delta;
 				}
+				let set: Record<string, unknown> | undefined;
+				if (unsafeSet && !config.disableTransformInput) {
+					set = await transformInput(unsafeSet, modelKey, "update");
+				} else {
+					set = unsafeSet;
+				}
+				if (
+					Object.keys(increment).length === 0 &&
+					(!set || Object.keys(set).length === 0)
+				) {
+					throw new BetterAuthError(
+						"incrementOne resolved to an empty update: every increment/set field was unknown to the schema or transformed away.",
+					);
+				}
+				const res = await withSpan(
+					`db incrementOne ${model}`,
+					{
+						[ATTR_DB_OPERATION_NAME]: "incrementOne",
+						[ATTR_DB_COLLECTION_NAME]: model,
+					},
+					() =>
+						adapterInstance.incrementOne
+							? adapterInstance.incrementOne<T>({
+									model,
+									modelKey,
+									where,
+									increment,
+									set,
+								})
+							: atomicFallbacks.incrementOne({
+									model,
+									modelKey,
+									where,
+									increment,
+									set,
+								}),
+				);
 
 				debugLog(
 					{ method: "incrementOne" },
@@ -1587,14 +1532,10 @@ export const createAdapterFactory =
 					{ model, data: res },
 				);
 				let transformed: any = res;
-				if (
-					!config.disableTransformOutput &&
-					resultNeedsOutputTransform &&
-					res
-				) {
+				if (!config.disableTransformOutput && res) {
 					transformed = await transformOutput(
 						res as Record<string, any>,
-						unsafeModel,
+						modelKey,
 						undefined,
 						undefined,
 					);
@@ -1608,21 +1549,21 @@ export const createAdapterFactory =
 				return transformed as T | null;
 			},
 			count: async ({
-				model: unsafeModel,
+				model: inputModel,
 				where: unsafeWhere,
 			}: {
 				model: string;
-				where?: Where[];
+				where?: Where[] | undefined;
 			}) => {
 				transactionId++;
 				const thisTransactionId = transactionId;
-				const model = getModelName(unsafeModel);
+				const modelKey = getDefaultModelName(inputModel);
+				const model = getModelName(modelKey);
 				const where = transformWhereClause({
-					model: unsafeModel,
+					model: modelKey,
 					where: unsafeWhere,
 					action: "count",
 				});
-				unsafeModel = getDefaultModelName(unsafeModel);
 				debugLog(
 					{ method: "count" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 2)}`,
@@ -1638,7 +1579,12 @@ export const createAdapterFactory =
 						[ATTR_DB_OPERATION_NAME]: "count",
 						[ATTR_DB_COLLECTION_NAME]: model,
 					},
-					() => adapterInstance.count({ model, where }),
+					() =>
+						adapterInstance.count({
+							model,
+							modelKey,
+							where,
+						}),
 				);
 				debugLog(
 					{ method: "count" },

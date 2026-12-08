@@ -1,16 +1,184 @@
+import type { BetterAuthPlugin } from "@better-auth/core";
+import type { SecondaryStorage } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAuthMiddleware } from "../../api";
 import { createAuthClient } from "../../client";
 import { applySetCookies, parseSetCookieHeader } from "../../cookies";
-import { symmetricDecrypt } from "../../crypto";
+import { symmetricDecrypt, symmetricEncrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { anonymous } from "../anonymous";
+import { emailOTP } from "../email-otp";
 import { magicLink } from "../magic-link";
 import { TWO_FACTOR_ERROR_CODES, twoFactor, twoFactorClient } from ".";
 import type { TwoFactorTable, UserWithTwoFactor } from "./types";
+
+describe("two-factor enrollment session authority", () => {
+	it("does not complete TOTP enrollment after the source session is revoked", async () => {
+		const { auth, client, testUser, cookieSetter } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			session: { cookieCache: { enabled: true, maxAge: 60 } },
+			plugins: [twoFactor()],
+		});
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+		const current = await client.getSession({
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+		const enrollment = await client.$fetch("/two-factor/enable", {
+			method: "POST",
+			body: { method: "totp", password: testUser.password },
+			headers,
+		});
+		expect(enrollment.error).toBeNull();
+		const ctx = await auth.$context;
+		const twoFactorRecord = await ctx.adapter.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: current.data!.user.id }],
+		});
+		const secret = await symmetricDecrypt({
+			key: DEFAULT_SECRET,
+			data: twoFactorRecord!.secret,
+		});
+		const code = await createOTP(secret).totp();
+		await ctx.internalAdapter.deleteSession(current.data!.session.token);
+		const cached = await client.getSession({ fetchOptions: { headers } });
+		expect(cached.data?.user.id).toBe(current.data!.user.id);
+
+		const result = await client.$fetch("/two-factor/verify-totp", {
+			method: "POST",
+			body: { code },
+			headers,
+		});
+		expect(result.error?.status).toBe(401);
+		const stored = await ctx.adapter.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: current.data!.user.id }],
+		});
+		expect(stored?.verified).toBe(false);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/9132
+ */
+describe("backup codes with a stale cookie-cached session", async () => {
+	/**
+	 * Signs in twice, enrolls TOTP from the first session, and returns the
+	 * headers of the second session, whose cached user predates enrollment.
+	 */
+	async function enrollFromAnotherSession() {
+		const instance = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			session: { cookieCache: { enabled: true, maxAge: 60 } },
+			plugins: [twoFactor()],
+		});
+		const { auth, client, testUser, cookieSetter } = instance;
+		const staleHeaders = new Headers();
+		const enrollingHeaders = new Headers();
+		for (const headers of [staleHeaders, enrollingHeaders]) {
+			await client.signIn.email(
+				{ email: testUser.email, password: testUser.password },
+				{ onSuccess: cookieSetter(headers) },
+			);
+		}
+		await auth.api.enableTwoFactor({
+			body: { password: testUser.password },
+			headers: enrollingHeaders,
+		});
+		const ctx = await auth.$context;
+		const user = (await auth.api.getSession({ headers: enrollingHeaders }))!
+			.user;
+		const record = await ctx.adapter.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: user.id }],
+		});
+		const secret = await symmetricDecrypt({
+			key: DEFAULT_SECRET,
+			data: record!.secret,
+		});
+		const verified = await auth.api.verifyTOTP({
+			body: { code: await createOTP(secret).totp() },
+			headers: enrollingHeaders,
+			asResponse: true,
+		});
+		expect(verified.status).toBe(200);
+		const stored = await ctx.internalAdapter.findUserById(user.id);
+		expect((stored as UserWithTwoFactor).twoFactorEnabled).toBe(true);
+		const cached = await client.getSession({
+			fetchOptions: { headers: staleHeaders },
+		});
+		expect(
+			(cached.data?.user as UserWithTwoFactor).twoFactorEnabled,
+		).toBeFalsy();
+		return { ...instance, staleHeaders, user };
+	}
+
+	it("generates backup codes after two factor was enabled from another session", async () => {
+		const { auth, testUser, staleHeaders, user } =
+			await enrollFromAnotherSession();
+		const ctx = await auth.$context;
+		const before = await ctx.adapter.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: user.id }],
+		});
+
+		const result = await auth.api.generateBackupCodes({
+			body: { password: testUser.password },
+			headers: staleHeaders,
+		});
+
+		expect(result.status).toBe(true);
+		expect(result.backupCodes.length).toBeGreaterThan(0);
+		const after = await ctx.adapter.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: user.id }],
+		});
+		expect(after?.backupCodes).not.toBe(before?.backupCodes);
+	});
+
+	it("still rejects backup code generation when two factor is not enabled", async () => {
+		const { auth, signInWithTestUser, testUser } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			session: { cookieCache: { enabled: true, maxAge: 60 } },
+			plugins: [twoFactor()],
+		});
+		const { headers } = await signInWithTestUser();
+
+		await expect(
+			auth.api.generateBackupCodes({
+				body: { password: testUser.password },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			body: { code: "TWO_FACTOR_NOT_ENABLED" },
+		});
+	});
+
+	it("rejects backup code generation once the cached session is revoked", async () => {
+		const { auth, testUser, staleHeaders } = await enrollFromAnotherSession();
+		const ctx = await auth.$context;
+		const session = await auth.api.getSession({ headers: staleHeaders });
+		await ctx.internalAdapter.deleteSession(session!.session.token);
+
+		await expect(
+			auth.api.generateBackupCodes({
+				body: { password: testUser.password },
+				headers: staleHeaders,
+			}),
+		).rejects.toMatchObject({ status: "UNAUTHORIZED" });
+	});
+});
 
 describe("two factor", async () => {
 	let OTP = "";
@@ -60,8 +228,10 @@ describe("two factor", async () => {
 				headers,
 			},
 		});
-		expect(res.data?.backupCodes.length).toEqual(10);
-		expect(res.data?.totpURI).toBeDefined();
+		const data = res.data;
+		if (!data || data.method !== "totp") throw new Error("expected totp");
+		expect(data.backupCodes.length).toEqual(10);
+		expect(data.totpURI).toBeDefined();
 		const dbUser = await db.findOne<UserWithTwoFactor>({
 			model: "user",
 			where: [
@@ -96,7 +266,9 @@ describe("two factor", async () => {
 			},
 		});
 
-		const totpURI = res.data?.totpURI;
+		const data = res.data;
+		if (!data || data.method !== "totp") throw new Error("expected totp");
+		const totpURI = data.totpURI;
 		expect(totpURI).toMatch(
 			new RegExp(`^otpauth://totp/${encodeURIComponent(CUSTOM_ISSUER)}:`),
 		);
@@ -111,7 +283,9 @@ describe("two factor", async () => {
 			},
 		});
 
-		const totpURI = res.data?.totpURI;
+		const data = res.data;
+		if (!data || data.method !== "totp") throw new Error("expected totp");
+		const totpURI = data.totpURI;
 		expect(totpURI).toMatch(/^otpauth:\/\/totp\/Better%20Auth:/);
 		expect(totpURI).toContain("&issuer=Better+Auth&");
 	});
@@ -535,6 +709,154 @@ describe("two factor", async () => {
 	});
 });
 
+describe("OTP-only enablement", async () => {
+	const { auth, signInWithTestUser, testUser } = await getTestInstance({
+		secret: DEFAULT_SECRET,
+		plugins: [
+			twoFactor({
+				otpOptions: {
+					sendOTP() {},
+				},
+			}),
+		],
+	});
+	let { headers } = await signInWithTestUser();
+
+	it("should enable 2FA with OTP method", async () => {
+		const res = await auth.api.enableTwoFactor({
+			body: { password: testUser.password, method: "otp" },
+			headers,
+			asResponse: true,
+		});
+		headers = convertSetCookieToCookie(res.headers);
+
+		const json = (await res.json()) as { method: string };
+		expect(json.method).toBe("otp");
+
+		const session = await auth.api.getSession({ headers });
+		expect(session?.user.twoFactorEnabled).toBe(true);
+	});
+
+	it("should only report OTP in twoFactorMethods at sign-in", async () => {
+		const signInRes = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+			},
+			asResponse: true,
+		});
+		const json = await signInRes.json();
+		expect(json.twoFactorRedirect).toBe(true);
+		expect(json.twoFactorMethods).toEqual(["otp"]);
+	});
+
+	it("should reject OTP enable when sendOTP is not configured", async () => {
+		const {
+			auth: noOtpAuth,
+			signInWithTestUser: signIn,
+			testUser: tu,
+		} = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [twoFactor()],
+		});
+		const { headers: h } = await signIn();
+		const res = await noOtpAuth.api.enableTwoFactor({
+			body: { password: tu.password, method: "otp" },
+			headers: h,
+			asResponse: true,
+		});
+		expect(res.status).toBe(400);
+		const json = await res.json();
+		expect(json.code).toBe("OTP_NOT_CONFIGURED");
+	});
+
+	it("should reject TOTP enable when totpOptions.disable is set", async () => {
+		const {
+			auth: noTotpAuth,
+			signInWithTestUser: signIn,
+			testUser: tu,
+		} = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [
+				twoFactor({
+					otpOptions: { sendOTP() {} },
+					totpOptions: { disable: true },
+				}),
+			],
+		});
+		const { headers: h } = await signIn();
+		const res = await noTotpAuth.api.enableTwoFactor({
+			body: { password: tu.password, method: "totp" },
+			headers: h,
+			asResponse: true,
+		});
+		expect(res.status).toBe(400);
+	});
+
+	it("should preserve existing TOTP row when enabling OTP", async () => {
+		const {
+			auth: a,
+			signInWithTestUser: signIn,
+			testUser: tu,
+			db,
+		} = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [
+				twoFactor({
+					otpOptions: { sendOTP() {} },
+				}),
+			],
+		});
+		let { headers: h } = await signIn();
+
+		// Set up verified TOTP first
+		await a.api.enableTwoFactor({
+			body: { password: tu.password, method: "totp" },
+			headers: h,
+		});
+		const session = await a.api.getSession({ headers: h });
+		const row = await db.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: session?.user.id as string }],
+		});
+		const decrypted = await symmetricDecrypt({
+			key: DEFAULT_SECRET,
+			data: row!.secret,
+		});
+		const code = await createOTP(decrypted).totp();
+		const verifyRes = await a.api.verifyTOTP({
+			body: { code },
+			headers: h,
+			asResponse: true,
+		});
+		h = convertSetCookieToCookie(verifyRes.headers);
+
+		// Now enable OTP on top
+		const otpRes = await a.api.enableTwoFactor({
+			body: { password: tu.password, method: "otp" },
+			headers: h,
+			asResponse: true,
+		});
+		h = convertSetCookieToCookie(otpRes.headers);
+
+		// TOTP row should still be intact
+		const preserved = await db.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: session?.user.id as string }],
+		});
+		expect(preserved?.secret).toBeDefined();
+		expect(preserved?.verified).toBe(true);
+
+		// Sign-in should offer both methods
+		const signInRes = await a.api.signInEmail({
+			body: { email: tu.email, password: tu.password },
+			asResponse: true,
+		});
+		const signInJson = await signInRes.json();
+		expect(signInJson.twoFactorMethods).toEqual(["totp", "otp"]);
+	});
+});
+
 describe("two factor auth API", async () => {
 	let OTP = "";
 	const sendOTP = vi.fn();
@@ -548,43 +870,28 @@ describe("two factor auth API", async () => {
 						sendOTP(otp);
 					},
 				},
-				skipVerificationOnEnable: true,
 			}),
 		],
 	});
 	let { headers } = await signInWithTestUser();
 
-	it("enable two factor", async () => {
+	it("should enable two factor with OTP method", async () => {
 		const res = await auth.api.enableTwoFactor({
 			body: {
 				password: testUser.password,
+				method: "otp",
 			},
 			headers,
 			asResponse: true,
 		});
 		headers = convertSetCookieToCookie(res.headers);
 
-		const json = (await res.json()) as {
-			status: boolean;
-			backupCodes: string[];
-			totpURI: string;
-		};
-		expect(json.backupCodes.length).toBe(10);
-		expect(json.totpURI).toBeDefined();
+		const json = (await res.json()) as { method: string };
+		expect(json.method).toBe("otp");
 		const session = await auth.api.getSession({
 			headers,
 		});
 		expect(session?.user.twoFactorEnabled).toBe(true);
-	});
-
-	it("should get totp uri", async () => {
-		const res = await auth.api.getTOTPURI({
-			headers,
-			body: {
-				password: testUser.password,
-			},
-		});
-		expect(res.totpURI).toBeDefined();
 	});
 
 	it("should request second factor", async () => {
@@ -662,11 +969,18 @@ describe("view backup codes", async () => {
 							sendOTP(otp);
 						},
 					},
-					skipVerificationOnEnable: true,
 				}),
 			],
 		});
 	let { headers } = await signInWithTestUser();
+
+	// Enable 2FA via OTP first to set twoFactorEnabled = true
+	const otpEnableRes = await auth.api.enableTwoFactor({
+		body: { password: testUser.password, method: "otp" },
+		headers,
+		asResponse: true,
+	});
+	headers = convertSetCookieToCookie(otpEnableRes.headers);
 
 	const session = await auth.api.getSession({ headers });
 	const userId = session?.user.id!;
@@ -680,18 +994,12 @@ describe("view backup codes", async () => {
 	});
 
 	it("should return parsed array of backup codes, not JSON string", async () => {
+		// Enable TOTP to create the twoFactor row with backup codes
 		const enableRes = await auth.api.enableTwoFactor({
 			body: { password: testUser.password },
 			headers,
-			asResponse: true,
 		});
-
-		expect(enableRes.status).toBe(200);
-		headers = convertSetCookieToCookie(enableRes.headers);
-
-		const enableJson = (await enableRes.json()) as {
-			backupCodes: string[];
-		};
+		if (enableRes.method !== "totp") throw new Error("expected totp");
 
 		const viewResult = await auth.api.viewBackupCodes({
 			body: { userId },
@@ -704,7 +1012,7 @@ describe("view backup codes", async () => {
 			expect(typeof code).toBe("string");
 			expect(code.length).toBeGreaterThan(0);
 		});
-		expect(viewResult.backupCodes).toEqual(enableJson.backupCodes);
+		expect(viewResult.backupCodes).toEqual(enableRes.backupCodes);
 		expect(viewResult.status).toBe(true);
 	});
 
@@ -861,7 +1169,6 @@ describe("trust device server-side validation", async () => {
 						OTP = otp;
 					},
 				},
-				skipVerificationOnEnable: true,
 			}),
 		],
 	});
@@ -869,9 +1176,9 @@ describe("trust device server-side validation", async () => {
 	let { headers } = await signInWithTestUser();
 
 	it("should force 2FA when server-side trust record is expired", async () => {
-		// Enable 2FA
+		// Enable 2FA via OTP method (immediate activation)
 		const enableRes = await auth.api.enableTwoFactor({
-			body: { password: testUser.password },
+			body: { password: testUser.password, method: "otp" },
 			headers,
 			asResponse: true,
 		});
@@ -1172,7 +1479,6 @@ describe("trustDeviceMaxAge", async () => {
 						OTP = otp;
 					},
 				},
-				skipVerificationOnEnable: true,
 				trustDeviceMaxAge: customMaxAge,
 			}),
 		],
@@ -1181,9 +1487,9 @@ describe("trustDeviceMaxAge", async () => {
 	let { headers } = await signInWithTestUser();
 
 	it("should use custom trustDeviceMaxAge for the trust device cookie", async () => {
-		// Enable 2FA
+		// Enable 2FA via OTP method (immediate activation)
 		const enableRes = await auth.api.enableTwoFactor({
-			body: { password: testUser.password },
+			body: { password: testUser.password, method: "otp" },
 			headers,
 			asResponse: true,
 		});
@@ -1261,7 +1567,6 @@ describe("trustDeviceMaxAge", async () => {
 								defaultOTP = otp;
 							},
 						},
-						skipVerificationOnEnable: true,
 					}),
 				],
 			});
@@ -1270,7 +1575,7 @@ describe("trustDeviceMaxAge", async () => {
 
 		// Enable 2FA
 		await authDefault.api.enableTwoFactor({
-			body: { password: testUser.password },
+			body: { password: testUser.password, method: "otp" },
 			headers: defaultHeaders,
 			asResponse: true,
 		});
@@ -1319,7 +1624,7 @@ describe("twoFactorCookieMaxAge", async () => {
 		plugins: [
 			twoFactor({
 				twoFactorCookieMaxAge: customMaxAge,
-				skipVerificationOnEnable: true,
+				otpOptions: { sendOTP() {} },
 			}),
 		],
 	});
@@ -1327,9 +1632,9 @@ describe("twoFactorCookieMaxAge", async () => {
 	let { headers } = await signInWithTestUser();
 
 	it("should use custom twoFactorCookieMaxAge for the two-factor cookie", async () => {
-		// Enable 2FA
+		// Enable 2FA via OTP method (immediate activation)
 		const enableRes = await auth.api.enableTwoFactor({
-			body: { password: testUser.password },
+			body: { password: testUser.password, method: "otp" },
 			headers,
 			asResponse: true,
 		});
@@ -1359,16 +1664,16 @@ describe("twoFactorCookieMaxAge", async () => {
 				secret: DEFAULT_SECRET,
 				plugins: [
 					twoFactor({
-						skipVerificationOnEnable: true,
+						otpOptions: { sendOTP() {} },
 					}),
 				],
 			});
 
 		const { headers: defaultHeaders } = await signInDefault();
 
-		// Enable 2FA
+		// Enable 2FA via OTP method (immediate activation)
 		const enableRes = await authDefault.api.enableTwoFactor({
-			body: { password: testUser.password },
+			body: { password: testUser.password, method: "otp" },
 			headers: defaultHeaders,
 			asResponse: true,
 		});
@@ -1402,21 +1707,18 @@ describe("twoFactorTable option", async () => {
 		plugins: [
 			twoFactor({
 				twoFactorTable: "custom_two_factor",
-				skipVerificationOnEnable: true,
+				otpOptions: { sendOTP() {} },
 			}),
 		],
 	});
 
-	let { headers } = await signInWithTestUser();
+	const { headers } = await signInWithTestUser();
 
 	it("should use custom table name for two factor data", async () => {
-		const enableRes = await auth.api.enableTwoFactor({
+		await auth.api.enableTwoFactor({
 			body: { password: testUser.password },
 			headers,
-			asResponse: true,
 		});
-		expect(enableRes.status).toBe(200);
-		headers = convertSetCookieToCookie(enableRes.headers);
 
 		const twoFactorRecord = await db.findOne<TwoFactorTable>({
 			model: "twoFactor",
@@ -1445,7 +1747,6 @@ describe("OTP storage modes", async () => {
 						},
 						storeOTP: "hashed",
 					},
-					skipVerificationOnEnable: true,
 				}),
 			],
 		});
@@ -1453,9 +1754,9 @@ describe("OTP storage modes", async () => {
 		let { headers } = await signInWithTestUser();
 
 		it("should verify OTP when stored as hashed", async () => {
-			// Enable 2FA
+			// Enable 2FA via OTP method (immediate activation)
 			const enableRes = await auth.api.enableTwoFactor({
-				body: { password: testUser.password },
+				body: { password: testUser.password, method: "otp" },
 				headers,
 				asResponse: true,
 			});
@@ -1532,7 +1833,6 @@ describe("OTP storage modes", async () => {
 						},
 						storeOTP: "encrypted",
 					},
-					skipVerificationOnEnable: true,
 				}),
 			],
 		});
@@ -1540,9 +1840,9 @@ describe("OTP storage modes", async () => {
 		let { headers } = await signInWithTestUser();
 
 		it("should verify OTP when stored as encrypted", async () => {
-			// Enable 2FA
+			// Enable 2FA via OTP method (immediate activation)
 			const enableRes = await auth.api.enableTwoFactor({
-				body: { password: testUser.password },
+				body: { password: testUser.password, method: "otp" },
 				headers,
 				asResponse: true,
 			});
@@ -1594,7 +1894,6 @@ describe("OTP storage modes", async () => {
 						},
 						storeOTP: { hash: customHashFn },
 					},
-					skipVerificationOnEnable: true,
 				}),
 			],
 		});
@@ -1602,9 +1901,9 @@ describe("OTP storage modes", async () => {
 		let { headers } = await signInWithTestUser();
 
 		it("should verify OTP with custom hash function", async () => {
-			// Enable 2FA
+			// Enable 2FA via OTP method (immediate activation)
 			const enableRes = await auth.api.enableTwoFactor({
-				body: { password: testUser.password },
+				body: { password: testUser.password, method: "otp" },
 				headers,
 				asResponse: true,
 			});
@@ -1638,6 +1937,131 @@ describe("OTP storage modes", async () => {
 			expect(verifyRes.status).toBe(200);
 		});
 	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11105
+ */
+describe("OTP resent while a wrong guess is checked", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	function createSecondaryStorage(): SecondaryStorage {
+		const values = new Map<string, string>();
+		return {
+			get: (key) => values.get(key) ?? null,
+			getAndDelete: (key) => {
+				const value = values.get(key) ?? null;
+				values.delete(key);
+				return value;
+			},
+			increment: (key) => {
+				const value = Number(values.get(key) ?? 0) + 1;
+				values.set(key, String(value));
+				return value;
+			},
+			set: (key, value) => {
+				values.set(key, value);
+			},
+			delete: (key) => {
+				values.delete(key);
+			},
+		};
+	}
+
+	it.for(["database", "secondary", "mirrored"] as const)(
+		"accepts the resent code in %s storage",
+		async (storage) => {
+			const codes: string[] = [];
+			let heldGuess: string | undefined;
+			let releaseCheck: () => void = () => {};
+			const checkReleased = new Promise<void>((resolve) => {
+				releaseCheck = resolve;
+			});
+			let signalCheck: () => void = () => {};
+			const checkStarted = new Promise<void>((resolve) => {
+				signalCheck = resolve;
+			});
+			const { auth, signInWithTestUser, testUser } = await getTestInstance({
+				secret: DEFAULT_SECRET,
+				...(storage === "database"
+					? {}
+					: {
+							secondaryStorage: createSecondaryStorage(),
+							...(storage === "mirrored"
+								? { verification: { storeInDatabase: true } }
+								: {}),
+						}),
+				plugins: [
+					twoFactor({
+						otpOptions: {
+							sendOTP({ otp }) {
+								codes.push(otp);
+							},
+							storeOTP: {
+								async hash(token) {
+									// The wrong guess is compared after it consumed the code.
+									if (token === heldGuess) {
+										heldGuess = undefined;
+										signalCheck();
+										await checkReleased;
+									}
+									return `custom_${token}`;
+								},
+							},
+						},
+					}),
+				],
+			});
+			const { headers: sessionHeaders } = await signInWithTestUser();
+			await auth.api.enableTwoFactor({
+				body: { password: testUser.password, method: "otp" },
+				headers: sessionHeaders,
+			});
+			const signInRes = await auth.api.signInEmail({
+				body: { email: testUser.email, password: testUser.password },
+				asResponse: true,
+			});
+			const headers = convertSetCookieToCookie(signInRes.headers);
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+			await auth.api.sendTwoFactorOTP({ headers, body: {} });
+
+			const wrong = codes[0] === "000000" ? "111111" : "000000";
+			heldGuess = wrong;
+			vi.setSystemTime(new Date("2026-01-01T00:00:01.000Z"));
+			const guess = auth.api.verifyTwoFactorOTP({
+				headers,
+				body: { code: wrong },
+				asResponse: true,
+			});
+			await checkStarted;
+			vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
+			await auth.api.sendTwoFactorOTP({ headers, body: {} });
+			vi.setSystemTime(new Date("2026-01-01T00:00:03.000Z"));
+			releaseCheck();
+
+			expect((await guess).status).toBe(401);
+			expect(codes).toHaveLength(2);
+			// Two random sends can produce the same digits, which makes the
+			// first code also the current one.
+			if (codes[0] !== codes[1]) {
+				const stale = await auth.api.verifyTwoFactorOTP({
+					headers,
+					body: { code: codes[0]! },
+					asResponse: true,
+				});
+				expect(stale.status).toBe(401);
+			}
+			const latest = await auth.api.verifyTwoFactorOTP({
+				headers,
+				body: { code: codes[1]! },
+				asResponse: true,
+			});
+			expect(latest.status).toBe(200);
+		},
+	);
 });
 
 describe("pre-migration twoFactor rows (verified absent)", async () => {
@@ -1699,9 +2123,119 @@ describe("pre-migration twoFactor rows (verified absent)", async () => {
 });
 
 /**
+ * @see https://github.com/better-auth/better-auth/issues/9944
+ */
+describe("imported Base32 TOTP secrets", async () => {
+	const canonical = "JBSWY3DPEHPK3PXP";
+	const forms = [
+		{ form: "uppercase", imported: canonical },
+		{ form: "lowercase", imported: canonical.toLowerCase() },
+	];
+
+	async function enrollImported(imported: string) {
+		const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [twoFactor()],
+		});
+		const { headers, user } = await signInWithTestUser();
+		await auth.api.enableTwoFactor({
+			body: { password: testUser.password },
+			headers,
+		});
+		await db.update({
+			model: "twoFactor",
+			update: {
+				secret: await symmetricEncrypt({
+					key: DEFAULT_SECRET,
+					data: `base32:${imported}`,
+				}),
+			},
+			where: [{ field: "userId", value: user.id }],
+		});
+		return { auth, headers, testUser };
+	}
+
+	it.for(forms)(
+		"returns the normalized secret in the TOTP URI ($form)",
+		async ({ imported }) => {
+			const { auth, headers, testUser } = await enrollImported(imported);
+			const { totpURI } = await auth.api.getTOTPURI({
+				body: { password: testUser.password },
+				headers,
+			});
+			expect(new URL(totpURI).searchParams.get("secret")).toBe(canonical);
+		},
+	);
+
+	it.for(forms)(
+		"verifies codes from an imported secret ($form)",
+		async ({ imported }) => {
+			const { auth, headers } = await enrollImported(imported);
+			const code = await createOTP(base32.decode(canonical)).totp();
+			await expect(
+				auth.api.verifyTOTP({
+					body: { code },
+					headers,
+				}),
+			).resolves.toMatchObject({ token: expect.any(String) });
+		},
+	);
+
+	it("completes sign-in with an imported secret", async () => {
+		const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [twoFactor()],
+		});
+		const { user } = await signInWithTestUser();
+
+		// Insert the row the way the migration guides do, without `verified`
+		await db.create({
+			model: "twoFactor",
+			data: {
+				userId: user.id,
+				secret: await symmetricEncrypt({
+					key: DEFAULT_SECRET,
+					data: `base32:${canonical}`,
+				}),
+				backupCodes: await symmetricEncrypt({
+					key: DEFAULT_SECRET,
+					data: "[]",
+				}),
+			},
+		});
+		await db.update({
+			model: "user",
+			update: { twoFactorEnabled: true },
+			where: [{ field: "id", value: user.id }],
+		});
+
+		const signInRes = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+			},
+			asResponse: true,
+		});
+		const json = await signInRes.json();
+		expect(json.twoFactorMethods).toEqual(["totp"]);
+
+		const code = await createOTP(base32.decode(canonical)).totp();
+		await expect(
+			auth.api.verifyTOTP({
+				body: { code },
+				headers: convertSetCookieToCookie(signInRes.headers),
+			}),
+		).resolves.toMatchObject({
+			token: expect.any(String),
+			user: { id: user.id },
+		});
+	});
+});
+
+/**
  * @see https://github.com/better-auth/better-auth/issues/8627
  */
-describe("OTP-only account adding TOTP (issue #8627)", async () => {
+describe("TOTP enrollment verification", async () => {
 	it("should create twoFactor row with verified=false on enableTwoFactor", async () => {
 		const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
 			secret: DEFAULT_SECRET,
@@ -1776,74 +2310,119 @@ describe("OTP-only account adding TOTP (issue #8627)", async () => {
 		expect(updatedRecord?.verified).toBe(true);
 	});
 
-	it("should preserve verified state during re-enrollment", async () => {
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10923
+	 */
+	it.for([
+		{ state: "verified", verified: true },
+		{ state: "legacy", verified: null as unknown as boolean },
+	])(
+		"rejects re-enrollment while a $state TOTP is active",
+		async ({ verified }) => {
+			const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
+				secret: DEFAULT_SECRET,
+				plugins: [twoFactor()],
+			});
+			const signedIn = await signInWithTestUser();
+			let headers = signedIn.headers;
+			const userId = signedIn.user.id;
+
+			await auth.api.enableTwoFactor({
+				body: { password: testUser.password },
+				headers,
+			});
+			const enrollment = await db.findOne<TwoFactorTable>({
+				model: "twoFactor",
+				where: [{ field: "userId", value: userId }],
+			});
+			if (!enrollment) {
+				throw new Error("expected TOTP enrollment");
+			}
+			const decryptedSecret = await symmetricDecrypt({
+				key: DEFAULT_SECRET,
+				data: enrollment.secret,
+			});
+			const code = await createOTP(decryptedSecret).totp();
+			const verification = await auth.api.verifyTOTP({
+				body: { code },
+				headers,
+				asResponse: true,
+			});
+			headers = convertSetCookieToCookie(verification.headers);
+			expect(verification.status).toBe(200);
+
+			await db.update({
+				model: "twoFactor",
+				update: { verified },
+				where: [{ field: "id", value: enrollment.id }],
+			});
+			const activeFactor = await db.findOne<TwoFactorTable>({
+				model: "twoFactor",
+				where: [{ field: "userId", value: userId }],
+			});
+			if (!activeFactor) {
+				throw new Error("expected active TOTP factor");
+			}
+			const response = await auth.api.enableTwoFactor({
+				body: { password: testUser.password },
+				headers,
+				asResponse: true,
+			});
+			expect(response.status).toBe(400);
+			const body = (await response.json()) as { code: string };
+			expect(body.code).toBe(TWO_FACTOR_ERROR_CODES.TOTP_ALREADY_ENABLED.code);
+
+			const unchangedFactor = await db.findOne<TwoFactorTable>({
+				model: "twoFactor",
+				where: [{ field: "userId", value: userId }],
+			});
+			expect(unchangedFactor).toMatchObject({
+				id: activeFactor.id,
+				secret: activeFactor.secret,
+				backupCodes: activeFactor.backupCodes,
+				verified,
+			});
+		},
+	);
+
+	it("allows restarting an unverified TOTP enrollment", async () => {
 		const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
 			secret: DEFAULT_SECRET,
-			plugins: [
-				twoFactor({
-					otpOptions: {
-						sendOTP() {},
-					},
-				}),
-			],
+			plugins: [twoFactor()],
 		});
-		let { headers } = await signInWithTestUser();
+		const { headers, user } = await signInWithTestUser();
 
-		// Enable and fully verify TOTP
 		await auth.api.enableTwoFactor({
 			body: { password: testUser.password },
 			headers,
 		});
-		const userId = (await auth.api.getSession({ headers }))?.user.id as string;
-		const record1 = await db.findOne<TwoFactorTable>({
+		const firstEnrollment = await db.findOne<TwoFactorTable>({
 			model: "twoFactor",
-			where: [{ field: "userId", value: userId }],
+			where: [{ field: "userId", value: user.id }],
 		});
-		const decrypted = await symmetricDecrypt({
-			key: DEFAULT_SECRET,
-			data: record1!.secret,
-		});
-		const code = await createOTP(decrypted).totp();
-		const verifyEnrollRes = await auth.api.verifyTOTP({
-			body: { code },
-			headers,
-			asResponse: true,
-		});
-		headers = convertSetCookieToCookie(verifyEnrollRes.headers);
-		expect(verifyEnrollRes.status).toBe(200);
+		if (!firstEnrollment) {
+			throw new Error("expected initial TOTP enrollment");
+		}
 
-		// Re-enroll — verified should be preserved
-		await auth.api.enableTwoFactor({
+		const response = await auth.api.enableTwoFactor({
 			body: { password: testUser.password },
 			headers,
 			asResponse: true,
 		});
-		const record2 = await db.findOne<TwoFactorTable>({
+		expect(response.status).toBe(200);
+		const restartedEnrollment = await db.findOne<TwoFactorTable>({
 			model: "twoFactor",
-			where: [{ field: "userId", value: userId }],
+			where: [{ field: "userId", value: user.id }],
 		});
-		expect(record2?.verified).toBe(true);
+		if (!restartedEnrollment) {
+			throw new Error("expected restarted TOTP enrollment");
+		}
 
-		// Sign in with the new secret should work
-		const signInRes = await auth.api.signInEmail({
-			body: {
-				email: testUser.email,
-				password: testUser.password,
-			},
-			asResponse: true,
-		});
-		const signInHeaders = convertSetCookieToCookie(signInRes.headers);
-		const decrypted2 = await symmetricDecrypt({
-			key: DEFAULT_SECRET,
-			data: record2!.secret,
-		});
-		const code2 = await createOTP(decrypted2).totp();
-		const verifyRes = await auth.api.verifyTOTP({
-			body: { code: code2 },
-			headers: signInHeaders,
-			asResponse: true,
-		});
-		expect(verifyRes.status).toBe(200);
+		expect(restartedEnrollment.secret).not.toBe(firstEnrollment.secret);
+		expect(restartedEnrollment.backupCodes).not.toBe(
+			firstEnrollment.backupCodes,
+		);
+		expect(restartedEnrollment.verified).toBe(false);
 	});
 
 	it("should reject unverified TOTP during sign-in and allow OTP fallback", async () => {
@@ -1877,7 +2456,8 @@ describe("OTP-only account adding TOTP (issue #8627)", async () => {
 			body: { password: testUser.password },
 			headers: enrollHeaders,
 		});
-		const backupCodes = enableRes?.backupCodes as string[];
+		if (enableRes.method !== "totp") throw new Error("expected totp");
+		const backupCodes = enableRes.backupCodes;
 		const userId = (await auth.api.getSession({ headers: enrollHeaders }))?.user
 			.id as string;
 		const record = await db.findOne<TwoFactorTable>({
@@ -2021,6 +2601,257 @@ describe("two factor password still required for credential accounts", async () 
 	});
 });
 
+describe("two-factor session rotation", () => {
+	it.for([
+		{
+			name: "enabling OTP",
+			path: "/two-factor/enable",
+			body: { method: "otp" },
+		},
+		{
+			name: "enabling TOTP with verification skipped",
+			path: "/two-factor/enable",
+			body: {},
+		},
+		{
+			name: "disabling",
+			path: "/two-factor/disable",
+			body: {},
+		},
+	])(
+		"$name keeps the session creation time for an account without a password",
+		async ({ path, body }) => {
+			const { auth, client, db, cookieSetter } = await getTestInstance(
+				{
+					secret: DEFAULT_SECRET,
+					plugins: [
+						anonymous(),
+						twoFactor({
+							allowPasswordless: true,
+							skipVerificationOnEnable: true,
+							otpOptions: {
+								async sendOTP() {},
+							},
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const headers = new Headers();
+			await client.$fetch("/sign-in/anonymous", {
+				method: "POST",
+				onSuccess: cookieSetter(headers),
+			});
+			const source = await auth.api.getSession({ headers });
+			const createdAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+			await db.update({
+				model: "session",
+				where: [{ field: "id", value: source!.session.id }],
+				update: { createdAt },
+			});
+
+			const res = await client.$fetch(path, {
+				method: "POST",
+				body,
+				headers,
+				onSuccess: cookieSetter(headers),
+			});
+			expect(res.error).toBeNull();
+
+			const rotated = await auth.api.getSession({ headers });
+			expect(rotated?.session.token).not.toBe(source!.session.token);
+			expect(rotated?.session.createdAt).toEqual(createdAt);
+			const listed = await client.listSessions({ fetchOptions: { headers } });
+			expect(listed.error).toMatchObject({
+				status: 403,
+				code: "SESSION_NOT_FRESH",
+			});
+		},
+	);
+
+	it("keeps the session creation time when TOTP enrollment completes", async () => {
+		const { auth, client, db, cookieSetter } = await getTestInstance(
+			{
+				secret: DEFAULT_SECRET,
+				plugins: [anonymous(), twoFactor({ allowPasswordless: true })],
+			},
+			{ disableTestUser: true },
+		);
+		const headers = new Headers();
+		await client.$fetch("/sign-in/anonymous", {
+			method: "POST",
+			onSuccess: cookieSetter(headers),
+		});
+		const source = await auth.api.getSession({ headers });
+		const enrollment = await client.$fetch("/two-factor/enable", {
+			method: "POST",
+			body: {},
+			headers,
+		});
+		expect(enrollment.error).toBeNull();
+		const twoFactorRecord = await db.findOne<TwoFactorTable>({
+			model: "twoFactor",
+			where: [{ field: "userId", value: source!.user.id }],
+		});
+		const secret = await symmetricDecrypt({
+			key: DEFAULT_SECRET,
+			data: twoFactorRecord!.secret,
+		});
+		const code = await createOTP(secret).totp();
+		const createdAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+		await db.update({
+			model: "session",
+			where: [{ field: "id", value: source!.session.id }],
+			update: { createdAt },
+		});
+
+		const res = await client.$fetch("/two-factor/verify-totp", {
+			method: "POST",
+			body: { code },
+			headers,
+			onSuccess: cookieSetter(headers),
+		});
+		expect(res.error).toBeNull();
+
+		const rotated = await auth.api.getSession({ headers });
+		expect(rotated?.user.twoFactorEnabled).toBe(true);
+		expect(rotated?.session.token).not.toBe(source!.session.token);
+		expect(rotated?.session.createdAt).toEqual(createdAt);
+		const listed = await client.listSessions({ fetchOptions: { headers } });
+		expect(listed.error).toMatchObject({
+			status: 403,
+			code: "SESSION_NOT_FRESH",
+		});
+	});
+
+	it("keeps the session creation time when OTP enrollment completes", async () => {
+		const sent: string[] = [];
+		const { auth, client, db, cookieSetter } = await getTestInstance(
+			{
+				secret: DEFAULT_SECRET,
+				plugins: [
+					anonymous(),
+					twoFactor({
+						otpOptions: {
+							sendOTP({ otp }) {
+								sent.push(otp);
+							},
+						},
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+		const headers = new Headers();
+		await client.$fetch("/sign-in/anonymous", {
+			method: "POST",
+			onSuccess: cookieSetter(headers),
+		});
+		const source = await auth.api.getSession({ headers });
+		const createdAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+		await db.update({
+			model: "session",
+			where: [{ field: "id", value: source!.session.id }],
+			update: { createdAt },
+		});
+		const sendRes = await client.$fetch("/two-factor/send-otp", {
+			method: "POST",
+			body: {},
+			headers,
+		});
+		expect(sendRes.error).toBeNull();
+
+		const res = await client.$fetch("/two-factor/verify-otp", {
+			method: "POST",
+			body: { code: sent[0] },
+			headers,
+			onSuccess: cookieSetter(headers),
+		});
+		expect(res.error).toBeNull();
+
+		const rotated = await auth.api.getSession({ headers });
+		expect(rotated?.user.twoFactorEnabled).toBe(true);
+		expect(rotated?.session.token).not.toBe(source!.session.token);
+		expect(rotated?.session.createdAt).toEqual(createdAt);
+		const listed = await client.listSessions({ fetchOptions: { headers } });
+		expect(listed.error).toMatchObject({
+			status: 403,
+			code: "SESSION_NOT_FRESH",
+		});
+	});
+
+	it("keeps the session creation time when disabling with the password", async () => {
+		const { auth, client, db, cookieSetter, testUser, signInWithTestUser } =
+			await getTestInstance({
+				secret: DEFAULT_SECRET,
+				plugins: [twoFactor({ allowPasswordless: true })],
+			});
+		const { headers } = await signInWithTestUser();
+		const source = await auth.api.getSession({ headers });
+		const createdAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+		await db.update({
+			model: "session",
+			where: [{ field: "id", value: source!.session.id }],
+			update: { createdAt },
+		});
+
+		const res = await client.$fetch("/two-factor/disable", {
+			method: "POST",
+			body: { password: testUser.password },
+			headers,
+			onSuccess: cookieSetter(headers),
+		});
+		expect(res.error).toBeNull();
+
+		const rotated = await auth.api.getSession({ headers });
+		expect(rotated?.session.token).not.toBe(source!.session.token);
+		expect(rotated?.session.createdAt).toEqual(createdAt);
+		const listed = await client.listSessions({ fetchOptions: { headers } });
+		expect(listed.error).toMatchObject({
+			status: 403,
+			code: "SESSION_NOT_FRESH",
+		});
+	});
+
+	it("gives the replacement session fresh default field values", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				secret: DEFAULT_SECRET,
+				session: {
+					additionalFields: {
+						deviceKey: {
+							type: "string",
+							unique: true,
+							defaultValue: () => crypto.randomUUID(),
+						},
+					},
+				},
+				plugins: [anonymous(), twoFactor({ allowPasswordless: true })],
+			},
+			{ disableTestUser: true },
+		);
+		const headers = new Headers();
+		await client.$fetch("/sign-in/anonymous", {
+			method: "POST",
+			onSuccess: cookieSetter(headers),
+		});
+		const source = await auth.api.getSession({ headers });
+
+		const res = await client.$fetch("/two-factor/disable", {
+			method: "POST",
+			body: {},
+			headers,
+			onSuccess: cookieSetter(headers),
+		});
+		expect(res.error).toBeNull();
+
+		const rotated = await auth.api.getSession({ headers });
+		expect(rotated?.session.token).not.toBe(source!.session.token);
+		expect(rotated?.session.deviceKey).toEqual(expect.any(String));
+		expect(rotated?.session.deviceKey).not.toBe(source!.session.deviceKey);
+	});
+});
+
 /**
  * @see https://github.com/better-auth/better-auth/issues/8900
  */
@@ -2032,19 +2863,17 @@ describe("checkPassword must not leak credential presence via error codes", asyn
 				otpOptions: {
 					sendOTP() {},
 				},
-				skipVerificationOnEnable: true,
 			}),
 		],
 	});
-	let { headers, user } = await signInWithTestUser();
+	const { headers, user } = await signInWithTestUser();
 
 	const enableRes = await auth.api.enableTwoFactor({
 		body: { password: testUser.password },
 		headers,
-		asResponse: true,
 	});
-	expect(enableRes.status).toBe(200);
-	headers = convertSetCookieToCookie(enableRes.headers);
+	if (enableRes.method !== "totp") throw new Error("expected totp");
+	expect(enableRes.totpURI).toBeDefined();
 
 	it("uses INVALID_PASSWORD for wrong password and when credential row is missing", async () => {
 		try {
@@ -2289,13 +3118,12 @@ describe("twoFactorMethods in sign-in response", () => {
 					otpOptions: {
 						sendOTP() {},
 					},
-					skipVerificationOnEnable: true,
 				}),
 			],
 		});
 		await signInWithTestUser();
 
-		it("should return twoFactorMethods: ['otp'] even when user has a totp row", async () => {
+		it("should return twoFactorMethods: ['otp'] when totp is disabled in config", async () => {
 			const { headers } = await auth.api
 				.signInEmail({
 					body: {
@@ -2309,7 +3137,7 @@ describe("twoFactorMethods in sign-in response", () => {
 				}));
 
 			await auth.api.enableTwoFactor({
-				body: { password: testUser.password },
+				body: { password: testUser.password, method: "otp" },
 				headers,
 				asResponse: true,
 			});
@@ -2483,7 +3311,11 @@ describe("backup codes storage configurations", () => {
 				fetchOptions: { headers },
 			});
 
-			const initialCodes = enableRes.data?.backupCodes!;
+			const enableData = enableRes.data;
+			if (!enableData || enableData.method !== "totp") {
+				throw new Error("expected totp");
+			}
+			const initialCodes = enableData.backupCodes;
 			expect(initialCodes).toHaveLength(10);
 
 			// Verify initial storage format
@@ -2535,4 +3367,198 @@ describe("backup codes storage configurations", () => {
 			);
 		});
 	}
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11323
+ */
+describe("two-factor password length", async () => {
+	const hash = vi.fn(async (password: string) => `hashed:${password}`);
+	const verify = vi.fn(
+		async ({ hash, password }: { hash: string; password: string }) =>
+			hash === `hashed:${password}`,
+	);
+	const { auth, signInWithTestUser, testUser } = await getTestInstance({
+		secret: DEFAULT_SECRET,
+		emailAndPassword: {
+			enabled: true,
+			password: { hash, verify },
+		},
+		plugins: [twoFactor()],
+	});
+	const { headers } = await signInWithTestUser();
+
+	it("enable should ignore an overlong optional password for a passwordless user", async () => {
+		const { auth: passwordlessAuth } = await getTestInstance(
+			{
+				secret: DEFAULT_SECRET,
+				plugins: [anonymous(), twoFactor({ allowPasswordless: true })],
+			},
+			{ disableTestUser: true },
+		);
+		const signInRes = await passwordlessAuth.api.signInAnonymous({
+			asResponse: true,
+		});
+
+		const res = await passwordlessAuth.api.enableTwoFactor({
+			body: { password: "x".repeat(129) },
+			headers: convertSetCookieToCookie(signInRes.headers),
+			asResponse: true,
+		});
+
+		expect(res.status).toBe(200);
+	});
+
+	it("enable should reject a password longer than maxPasswordLength before hashing", async () => {
+		hash.mockClear();
+		verify.mockClear();
+
+		await expect(
+			auth.api.enableTwoFactor({
+				body: { password: "x".repeat(129) },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: { code: "PASSWORD_TOO_LONG" },
+		});
+
+		expect(hash).not.toHaveBeenCalled();
+		expect(verify).not.toHaveBeenCalled();
+	});
+
+	it("get-totp-uri should reject a password longer than maxPasswordLength before hashing", async () => {
+		await auth.api.enableTwoFactor({
+			body: { password: testUser.password },
+			headers,
+		});
+		hash.mockClear();
+		verify.mockClear();
+
+		await expect(
+			auth.api.getTOTPURI({
+				body: { password: "x".repeat(129) },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: { code: "PASSWORD_TOO_LONG" },
+		});
+
+		expect(hash).not.toHaveBeenCalled();
+		expect(verify).not.toHaveBeenCalled();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12210
+ */
+describe("trusted device on a custom-gated sign-in path", async () => {
+	let emailCode = "";
+	let factorCode = "";
+	const stepOnEmailOTP = {
+		id: "step-on-email-otp",
+		hooks: {
+			after: [
+				{
+					matcher: (ctx) => ctx.path === "/sign-in/email-otp",
+					handler: createAuthMiddleware(async (ctx) => {
+						if (!ctx.context.newSession?.user.twoFactorEnabled) return;
+						const step = ctx.context
+							.getPlugin("two-factor")!
+							.hooks.after.find((hook) =>
+								hook.matcher({ ...ctx, path: "/sign-in/email" }),
+							)!.handler;
+						// `returnHeaders` changes the runtime shape, which the hook type does not model
+						const { headers, response } = (await step({
+							...ctx,
+							returnHeaders: true,
+						})) as unknown as {
+							headers: Headers;
+							response?: { twoFactorRedirect?: boolean };
+						};
+						headers.forEach((value, key) => {
+							if (key.toLowerCase() === "set-cookie") {
+								ctx.responseHeaders?.append(key, value);
+							} else {
+								ctx.responseHeaders?.set(key, value);
+							}
+						});
+						if (response?.twoFactorRedirect) return ctx.json(response);
+					}),
+				},
+			],
+		},
+	} satisfies BetterAuthPlugin;
+	const { auth } = await getTestInstance(
+		{
+			plugins: [
+				emailOTP({
+					async sendVerificationOTP({ otp }) {
+						emailCode = otp;
+					},
+				}),
+				twoFactor({
+					allowPasswordless: true,
+					otpOptions: {
+						async sendOTP({ otp }) {
+							factorCode = otp;
+						},
+					},
+				}),
+				stepOnEmailOTP,
+			],
+		},
+		{ disableTestUser: true },
+	);
+
+	it("skips the second factor and renews trust on a trusted device", async () => {
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		const email = "trusted-custom-path@example.com";
+		async function post(path: string, body: Record<string, unknown>) {
+			const response = await auth.handler(
+				new Request(`http://localhost:3000/api/auth${path}`, {
+					method: "POST",
+					headers: new Headers({
+						...Object.fromEntries(headers),
+						"content-type": "application/json",
+					}),
+					body: JSON.stringify(body),
+				}),
+			);
+			const data: unknown = await response.json();
+			expect(response.status).toBe(200);
+			applySetCookies(headers, response.headers.getSetCookie());
+			return { data, headers: response.headers };
+		}
+		async function signIn() {
+			await post("/email-otp/send-verification-otp", {
+				email,
+				type: "sign-in",
+			});
+			return post("/sign-in/email-otp", { email, otp: emailCode });
+		}
+
+		await signIn();
+		await post("/two-factor/enable", { method: "otp" });
+		const first = await signIn();
+		expect(first.data).toMatchObject({ twoFactorRedirect: true });
+		await post("/two-factor/send-otp", {});
+		await post("/two-factor/verify-otp", {
+			code: factorCode,
+			trustDevice: true,
+		});
+
+		const next = await signIn();
+		expect(next.data).not.toMatchObject({ twoFactorRedirect: true });
+		expect(next.data).toMatchObject({
+			token: expect.any(String),
+			user: { email },
+		});
+		expect(
+			parseSetCookieHeader(next.headers.get("set-cookie") ?? "").get(
+				"better-auth.trust_device",
+			),
+		).toMatchObject({ value: expect.any(String) });
+	});
 });

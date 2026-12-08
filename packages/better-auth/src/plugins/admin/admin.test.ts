@@ -1,3 +1,4 @@
+import type { BetterAuthPlugin } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { GoogleProfile } from "@better-auth/core/social-providers";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -12,11 +13,13 @@ import {
 	it,
 	vi,
 } from "vitest";
+import { createAuthMiddleware, getSessionFromCtx } from "../../api";
 import { createAuthClient } from "../../client";
 import { signJWT } from "../../crypto";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { createAccessControl } from "../access";
+import { phoneNumber } from "../phone-number";
 import { admin } from "./admin";
 import { ADMIN_ERROR_CODES, adminClient } from "./client";
 import type { UserWithRole } from "./types";
@@ -79,7 +82,10 @@ describe("Admin plugin", async () => {
 			trustedOrigins: ["https://frontend.example.com"],
 			plugins: [
 				admin({
-					bannedUserMessage: "Custom banned user message",
+					bannedUserMessage: async (user) =>
+						user.banReason
+							? `Banned: ${user.banReason}`
+							: "Custom banned user message",
 				}),
 			],
 			databaseHooks: {
@@ -658,16 +664,16 @@ describe("Admin plugin", async () => {
 		expect(`${url.origin}${url.pathname}`).toBe(errorCallbackURL);
 		expect(url.searchParams.get("error")).toBe("BANNED_USER");
 		expect(url.searchParams.get("error_description")).toBe(
-			"Custom banned user message",
+			"Banned: Test reason",
 		);
 	});
 
-	it("should change banned user message", async () => {
+	it("should resolve async banned user message", async () => {
 		const res = await client.signIn.email({
 			email: newUser?.email || "",
 			password: "test",
 		});
-		expect(res.error?.message).toBe("Custom banned user message");
+		expect(res.error?.message).toBe("Banned: Test reason");
 	});
 
 	it("should allow banned user to sign in if ban expired", async () => {
@@ -678,6 +684,81 @@ describe("Admin plugin", async () => {
 			password: "test",
 		});
 		expect(res.data?.user).toBeDefined();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10820
+	 */
+	it("should clear the expired expiration when banning again without a duration", async () => {
+		const created = await client.admin.createUser(
+			{
+				name: "Reban User",
+				email: "reban@email.com",
+				password: "test",
+				role: "user",
+			},
+			{
+				headers: adminHeaders,
+			},
+		);
+		const userId = created.data?.user.id || "";
+		await client.admin.banUser(
+			{
+				userId,
+				banExpiresIn: 60 * 60,
+			},
+			{
+				headers: adminHeaders,
+			},
+		);
+		vi.useFakeTimers();
+		await vi.advanceTimersByTimeAsync(60 * 60 * 2 * 1000);
+		const res = await client.admin.banUser(
+			{
+				userId,
+			},
+			{
+				headers: adminHeaders,
+			},
+		);
+		expect(res.data?.user?.banned).toBe(true);
+		expect(res.data?.user?.banExpires).toBeNull();
+		const signIn = await client.signIn.email({
+			email: "reban@email.com",
+			password: "test",
+		});
+		expect(signIn.error?.status).toBe(403);
+	});
+
+	it("should not create a session for a banned user outside an endpoint context", async () => {
+		const created = await client.admin.createUser(
+			{
+				name: "Out Of Context User",
+				email: "out-of-context@email.com",
+				password: "test",
+				role: "user",
+			},
+			{
+				headers: adminHeaders,
+			},
+		);
+		const userId = created.data?.user.id || "";
+		await client.admin.banUser(
+			{
+				userId,
+			},
+			{
+				headers: adminHeaders,
+			},
+		);
+		const ctx = await auth.$context;
+		await expect(
+			ctx.internalAdapter.createSession(userId),
+		).rejects.toMatchObject({
+			body: {
+				code: "BANNED_USER",
+			},
+		});
 	});
 
 	it("should allow to unban user", async () => {
@@ -1373,6 +1454,13 @@ describe("Admin plugin", async () => {
 		});
 		expect(postSignIn.error).toBeNull();
 		expect(postSignIn.data?.user.id).toBe(userId);
+		await expect(
+			(await auth.$context).internalAdapter.findCredentialAccount(userId),
+		).resolves.toMatchObject({
+			userId,
+			providerId: "credential",
+			accountId: userId,
+		});
 
 		await client.admin.removeUser({ userId }, { headers: adminHeaders });
 	});
@@ -1475,6 +1563,26 @@ describe("Admin plugin", async () => {
 		);
 		expect(res.error?.status).toBe(400);
 		expect(res.error?.code).toBe("PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER");
+	});
+
+	it("should not allow updating the user id through update-user", async () => {
+		const res = await client.admin.updateUser(
+			{
+				userId: testNonAdminUser.id,
+				data: {
+					id: "new-user-id",
+				},
+			},
+			{
+				headers: adminHeaders,
+			},
+		);
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe("USER_ID_CANNOT_BE_UPDATED");
+
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.findUserById(testNonAdminUser.id);
+		expect(user?.id).toBe(testNonAdminUser.id);
 	});
 
 	it("should revoke sessions when banning a user via update-user", async () => {
@@ -1926,6 +2034,38 @@ describe("access control", async () => {
 		expect(res.error?.status).toBe(403);
 		expect(res.error?.code).toBe("YOU_ARE_NOT_ALLOWED_TO_SET_USERS_EMAIL");
 	});
+
+	it.for([{ phoneNumber: "+15550000001" }, { phoneNumberVerified: true }])(
+		"should require user:set-phone to update %o via update-user",
+		async (data) => {
+			const supportHeaders = new Headers();
+			await client.signUp.email(
+				{
+					email: `support-phone-${Object.keys(data)[0]}@test.com`,
+					password: "password",
+					name: "Support",
+				},
+				{
+					onSuccess: cookieSetter(supportHeaders),
+				},
+			);
+			const { user: adminUser } = await signInWithTestUser();
+
+			const res = await client.admin.updateUser(
+				{
+					userId: adminUser.id,
+					data,
+				},
+				{
+					headers: supportHeaders,
+				},
+			);
+			expect(res.error?.status).toBe(403);
+			expect(res.error?.code).toBe(
+				"YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PHONE_NUMBER",
+			);
+		},
+	);
 
 	it("should validate on the client", async () => {
 		const canCreateOrder = client.admin.checkRolePermission({
@@ -2426,5 +2566,513 @@ describe("Admin plugin id-token sign-in", async () => {
 		expect(res.error?.status).toBe(403);
 		expect(res.error?.code).toBe("BANNED_USER");
 		expect(res.error?.message).toBe("Custom banned user message");
+	});
+});
+
+// Admin-created users flow through the createUser seam, so the provisioning
+// gate applies to them without the admin plugin calling it directly.
+describe("admin createUser validateUserInfo provisioning gate", async () => {
+	const { signInWithTestUser, customFetchImpl } = await getTestInstance(
+		{
+			user: {
+				validateUserInfo({ user, source }) {
+					if (source.method !== "admin") {
+						return;
+					}
+					expect(source.action).toBe("create-user");
+					if ((user.email as string).endsWith("@blocked.com")) {
+						return {
+							error: "admin_create_blocked",
+							errorDescription: "This email domain is not allowed",
+						};
+					}
+				},
+			},
+			plugins: [admin()],
+			databaseHooks: {
+				user: {
+					create: {
+						before: async (user) => ({
+							data: {
+								...user,
+								...(user.name === "Admin" ? { role: "admin" } : {}),
+							},
+						}),
+					},
+				},
+			},
+		},
+		{
+			testUser: {
+				name: "Admin",
+			},
+		},
+	);
+	const client = createAuthClient({
+		fetchOptions: {
+			customFetchImpl,
+		},
+		plugins: [adminClient()],
+		baseURL: "http://localhost:3000",
+	});
+	const { headers: adminHeaders } = await signInWithTestUser();
+
+	it("rejects an admin-created user when validateUserInfo returns error", async () => {
+		const res = await client.admin.createUser(
+			{
+				name: "Blocked User",
+				email: "new@blocked.com",
+				password: "password",
+				role: "user",
+			},
+			{ headers: adminHeaders },
+		);
+		expect(res.error?.status).toBe(403);
+		expect(res.error?.code).toBe("admin_create_blocked");
+	});
+
+	it("allows an admin-created user that passes validation", async () => {
+		const res = await client.admin.createUser(
+			{
+				name: "Allowed User",
+				email: "ok@allowed.com",
+				password: "password",
+				role: "user",
+			},
+			{ headers: adminHeaders },
+		);
+		expect(res.data?.user.email).toBe("ok@allowed.com");
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/pull/10187
+ */
+describe("admin authorization is revocation-aware with cookie cache", async () => {
+	const preloadCachedSessionPlugin = {
+		id: "preload-cached-session",
+		hooks: {
+			before: [
+				{
+					matcher(ctx) {
+						return ctx.path?.startsWith("/admin/") === true;
+					},
+					handler: createAuthMiddleware(async (ctx) => {
+						await getSessionFromCtx(ctx);
+					}),
+				},
+			],
+		},
+	} satisfies BetterAuthPlugin;
+
+	const { signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance(
+			{
+				plugins: [preloadCachedSessionPlugin, admin()],
+				session: {
+					cookieCache: {
+						enabled: true,
+						maxAge: 300,
+					},
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => ({
+								data: {
+									...user,
+									emailVerified: true,
+									...(user.name === "Admin" ? { role: "admin" } : {}),
+								},
+							}),
+						},
+					},
+				},
+			},
+			{
+				testUser: {
+					name: "Admin",
+				},
+			},
+		);
+	const client = createAuthClient({
+		fetchOptions: {
+			customFetchImpl,
+		},
+		plugins: [adminClient()],
+		baseURL: "http://localhost:3000",
+	});
+
+	const { headers: rootHeaders } = await signInWithTestUser();
+
+	// Captures the full cookie set, including the `session_data` cookie cache
+	// snapshot, unlike `signInWithUser` which only keeps `session_token`.
+	async function signInCapturingCache(email: string, password: string) {
+		const headers = new Headers();
+		await client.signIn.email(
+			{ email, password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+		return headers;
+	}
+
+	it("should reject privileged calls from a demoted admin holding a cached admin snapshot", async () => {
+		const attacker = {
+			name: "Admin",
+			email: "attacker-demote@test.com",
+			password: "password",
+		};
+		const victim = {
+			name: "Victim",
+			email: "victim-demote@test.com",
+			password: "password",
+		};
+		const { data: attackerData } = await client.signUp.email(attacker);
+		const { data: victimData } = await client.signUp.email(victim);
+		const attackerId = attackerData?.user.id!;
+		const victimId = victimData?.user.id!;
+
+		const attackerHeaders = await signInCapturingCache(
+			attacker.email,
+			attacker.password,
+		);
+
+		// Root demotes the attacker to a regular user in the DB.
+		const demote = await client.admin.setRole(
+			{ userId: attackerId, role: "user" },
+			{ headers: rootHeaders },
+		);
+		expect(demote.data?.user.role).toBe("user");
+
+		// Control proof: the default (cached) session still reports admin,
+		// confirming the cookie cache snapshot is stale and exercised here.
+		const cachedSession = await client.getSession({
+			fetchOptions: { headers: attackerHeaders },
+		});
+		expect((cachedSession.data?.user as UserWithRole)?.role).toBe("admin");
+
+		// Self re-escalation must be rejected: authorization reads live role.
+		const reEscalate = await client.admin.setRole(
+			{ userId: attackerId, role: "admin" },
+			{ headers: attackerHeaders },
+		);
+		expect(reEscalate.error?.status).toBe(403);
+
+		const permissionCheck = await client.admin.hasPermission(
+			{ permissions: { user: ["set-role"] } },
+			{ headers: attackerHeaders },
+		);
+		expect(permissionCheck.data?.success).toBe(false);
+
+		// Impersonation must be rejected too.
+		const impersonate = await client.admin.impersonateUser(
+			{ userId: victimId },
+			{ headers: attackerHeaders },
+		);
+		expect(impersonate.error?.status).toBe(403);
+
+		// And the DB role must remain `user` (re-escalation did not persist).
+		const liveSession = await client.getSession({
+			query: { disableCookieCache: true },
+			fetchOptions: { headers: attackerHeaders },
+		});
+		expect((liveSession.data?.user as UserWithRole)?.role).toBe("user");
+	});
+
+	it("should reject a banned admin within the cookie-cache window", async () => {
+		const attacker = {
+			name: "Admin",
+			email: "attacker-ban@test.com",
+			password: "password",
+		};
+		const { data: attackerData } = await client.signUp.email(attacker);
+		const attackerId = attackerData?.user.id!;
+
+		const attackerHeaders = await signInCapturingCache(
+			attacker.email,
+			attacker.password,
+		);
+
+		// Root bans the attacker, which deletes their DB session rows.
+		const ban = await client.admin.banUser(
+			{ userId: attackerId },
+			{ headers: rootHeaders },
+		);
+		expect(ban.data?.user.banned).toBe(true);
+
+		// The cached `session_data` cookie is still present, but the live DB
+		// lookup finds no session, so admin routes reject immediately.
+		const listUsers = await client.admin.listUsers({
+			query: { limit: 10 },
+			fetchOptions: { headers: attackerHeaders },
+		});
+		expect(listUsers.error?.status).toBe(401);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11323
+ */
+describe("admin create-user password length", async () => {
+	const hash = vi.fn(async (password: string) => `hashed:${password}`);
+	const verify = vi.fn(
+		async ({ hash, password }: { hash: string; password: string }) =>
+			hash === `hashed:${password}`,
+	);
+	const { auth } = await getTestInstance({
+		emailAndPassword: {
+			enabled: true,
+			password: { hash, verify },
+		},
+		plugins: [admin()],
+	});
+
+	it("should reject a password longer than maxPasswordLength before hashing", async () => {
+		hash.mockClear();
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					email: "long-password@test.com",
+					password: "x".repeat(129),
+					name: "Long Password",
+				},
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: { code: "PASSWORD_TOO_LONG" },
+		});
+
+		expect(hash).not.toHaveBeenCalled();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11706
+ */
+describe("admin create-user failures", async () => {
+	const { auth } = await getTestInstance({
+		emailAndPassword: {
+			enabled: true,
+			password: {
+				hash: async (password) => {
+					if (password === "rejected-password") {
+						throw new Error("rejected by hasher");
+					}
+					return `hashed:${password}`;
+				},
+				verify: async ({ hash, password }) => hash === `hashed:${password}`,
+			},
+		},
+		databaseHooks: {
+			account: {
+				create: {
+					before: async (account) => {
+						if (account.password === "hashed:rejected-account") {
+							throw new Error("rejected by account hook");
+						}
+					},
+				},
+			},
+		},
+		plugins: [admin()],
+	});
+
+	it("should not leave a user behind when hashing the password fails", async () => {
+		const body = {
+			email: "hash-first@test.com",
+			name: "Hash First",
+		};
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "rejected-password",
+				},
+			}),
+		).rejects.toThrow("rejected by hasher");
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "accepted-password",
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				email: body.email,
+			},
+		});
+	});
+
+	it("should not leave a user behind when creating the credential account fails", async () => {
+		const body = {
+			email: "link-fails@test.com",
+			name: "Link Fails",
+		};
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "rejected-account",
+				},
+			}),
+		).rejects.toThrow("rejected by account hook");
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "accepted-password",
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				email: body.email,
+			},
+		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12301
+ */
+describe("admin revoke-user-session when the session is not deleted", () => {
+	async function revokeAnotherUsersSession(vetoDeletion: boolean) {
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			plugins: [admin()],
+			databaseHooks: vetoDeletion
+				? { session: { delete: { before: async () => false } } }
+				: {},
+		});
+		const { user, headers } = await signInWithTestUser();
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { role: "admin" },
+		});
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "revoke-target@test.com",
+				password: "password1234",
+				name: "Revoke Target",
+			},
+		});
+		expect(target.token).toEqual(expect.any(String));
+
+		const response = await auth.api.revokeUserSession({
+			body: { sessionToken: target.token! },
+			headers,
+		});
+		const { internalAdapter } = await auth.$context;
+		const remaining = await internalAdapter.findSession(target.token!);
+		return { response, remaining };
+	}
+
+	it("does not report success when a delete.before hook vetoes the deletion", async () => {
+		const { response, remaining } = await revokeAnotherUsersSession(true);
+
+		expect(remaining).not.toBeNull();
+		expect(response.success).not.toBe(true);
+	});
+
+	it("reports success and ends the session when the deletion succeeds", async () => {
+		const { response, remaining } = await revokeAnotherUsersSession(false);
+
+		expect(response).toMatchObject({ success: true });
+		expect(remaining).toBeNull();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11667
+ */
+describe("admin remove-user when a user delete.before hook vetoes it", () => {
+	it("fails and keeps the user and their sessions", async () => {
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			plugins: [admin()],
+			databaseHooks: { user: { delete: { before: async () => false } } },
+		});
+		const { user, headers } = await signInWithTestUser();
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { role: "admin" },
+		});
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "remove-target@test.com",
+				password: "password1234",
+				name: "Remove Target",
+			},
+		});
+
+		const error = await auth.api
+			.removeUser({ body: { userId: target.user.id }, headers })
+			.catch((error: unknown) => error);
+
+		expect(error).toMatchObject({ body: { code: "FAILED_TO_DELETE_USER" } });
+		const { internalAdapter } = await auth.$context;
+		expect(await internalAdapter.findUserById(target.user.id)).not.toBeNull();
+		expect(await internalAdapter.findSession(target.token!)).not.toBeNull();
+	});
+});
+
+describe("admin update-user phone number with default roles", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance(
+		{
+			plugins: [
+				admin(),
+				phoneNumber({
+					async sendOTP() {},
+				}),
+			],
+			databaseHooks: {
+				user: {
+					create: {
+						before: async (user) => {
+							if (user.name !== "Admin") return;
+							return {
+								data: {
+									...user,
+									role: "admin",
+								},
+							};
+						},
+					},
+				},
+			},
+		},
+		{
+			testUser: {
+				name: "Admin",
+			},
+		},
+	);
+
+	it("lets the default admin role change another user's phone number", async () => {
+		const { headers } = await signInWithTestUser();
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "phone-target@test.com",
+				password: "password",
+				name: "Target",
+			},
+		});
+
+		const updated = await auth.api.adminUpdateUser({
+			body: {
+				userId: target.user.id,
+				data: {
+					phoneNumber: "+15550000003",
+				},
+			},
+			headers,
+		});
+
+		expect(updated).toMatchObject({ phoneNumber: "+15550000003" });
 	});
 });

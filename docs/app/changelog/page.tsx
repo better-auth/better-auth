@@ -1,6 +1,7 @@
 import Link from "next/link";
 import Footer from "@/components/landing/footer";
 import { HalftoneBackground } from "@/components/landing/halftone-bg";
+import { SignatureMark } from "@/components/landing/signature-mark";
 import { createMetadata } from "@/lib/metadata";
 import { ChangelogContent } from "./changelog-content";
 
@@ -37,7 +38,10 @@ function getContributorAvatarLinks(usernames: string[]) {
 }
 
 function getContent(content: string) {
-	const lines = content.split("\n");
+	// remark-gfm has no GitHub alerts, so drop the marker and keep a plain quote.
+	const lines = content
+		.split("\n")
+		.filter((line) => !/^>\s*\[!\w+\]\s*$/.test(line.trim()));
 	let inContributorsSection = false;
 	const newContext = lines.map((line) => {
 		if (line.trim().startsWith("## ") || line.trim().startsWith("### ")) {
@@ -54,7 +58,14 @@ function getContent(content: string) {
 			}
 		}
 		if (line.trim().startsWith("- ")) {
-			return line.replace(/&nbsp/g, "");
+			// Older release notes put the author after "&nbsp;-&nbsp;".
+			const [mainContent, context] = line.split("&nbsp;-&nbsp;");
+			const cleanedContent = mainContent.replaceAll("&nbsp;", "");
+			const usernames = context ? getMentionUsernames(context) : [];
+			if (usernames.length === 0) {
+				return cleanedContent;
+			}
+			return `${cleanedContent} – ${getContributorAvatarLinks(usernames)}`;
 		}
 		return line;
 	});
@@ -113,6 +124,9 @@ export default async function ChangelogPage() {
 			{/* Left panel — sticky */}
 			<div className="hidden lg:block relative w-full lg:w-[30%] lg:h-dvh shrink-0 border-b lg:border-b-0 lg:border-r border-foreground/[0.06] overflow-clip px-5 sm:px-6 lg:px-10 lg:sticky lg:top-0">
 				<HalftoneBackground />
+				<div className="absolute left-10 right-6 bottom-4 z-[3]">
+					<SignatureMark compact />
+				</div>
 				<div className="relative w-full pt-6 md:pt-10 pb-6 lg:pb-0 flex flex-col justify-center lg:h-full">
 					<div className="space-y-1">
 						<div className="flex items-center gap-1.5">
@@ -213,7 +227,9 @@ export default async function ChangelogPage() {
 
 				<ChangelogContent messages={messages ?? []} />
 
-				<Footer />
+				<div className="lg:hidden">
+					<Footer />
+				</div>
 			</div>
 		</div>
 	);

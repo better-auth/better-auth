@@ -1,53 +1,88 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
-import { isLoopbackHost, isLoopbackIP } from "@better-auth/core/utils/host";
-import { getSessionFromCtx } from "better-auth/api";
+import { isLoopbackIP } from "@better-auth/core/utils/host";
+import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
+import { appendQueryParams } from "@better-auth/core/utils/url";
+import { getSessionFromCtx, isAPIError } from "better-auth/api";
 import { generateRandomString, makeSignature } from "better-auth/crypto";
 import type { Verification } from "better-auth/db";
 import { APIError } from "better-call";
+import { LEVEL_0_ACR } from "./authentication-context";
+import {
+	canSatisfyEssentialAcrRequest,
+	getRequestedUserInfoClaims,
+	isValidOidcClaimsRequest,
+} from "./claims-request";
 import { oAuthState } from "./oauth";
+import type { OAuthErrorCode, OAuthRedirectOnError } from "./oauth-endpoint";
+import { mapIssuesToOAuthError } from "./oauth-endpoint";
+import { resolveResourcePolicy } from "./resources";
 import {
 	canonicalizeOAuthQueryParams,
 	postLoginClearedParam,
 	setSignedOAuthQueryParameterNames,
 	signedQueryIssuedAtParam,
 } from "./signed-query";
+import { getSupportedClaims } from "./standard-claims";
 import type {
 	OAuthAuthorizationQuery,
-	OAuthConsent,
 	OAuthOptions,
 	Scope,
 	VerificationValue,
 } from "./types";
+import { authorizationQuerySchema, RedirectUriSyntaxSchema } from "./types/zod";
 
 import {
 	clientAllowsGrant,
+	findConsent,
 	getClient,
+	getConsentReferenceId,
 	getJwtPlugin,
 	isPKCERequired,
+	isRedirectUriTransportAllowed,
 	parsePrompt,
 	storeToken,
+	toResourceList,
 } from "./utils";
 
 /**
- * OIDC Error Codes
- * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthError
+ * Whether a past authentication is still fresh enough for an OIDC `max_age`
+ * request: true when no more than `maxAge` seconds have elapsed since the user
+ * last authenticated. The caller supplies `now`, keeping this pure.
  */
-type OIDCAuthError =
-	| "login_required"
-	| "consent_required"
-	| "interaction_required"
-	| "account_selection_required";
+function isWithinMaxAge(
+	sessionCreatedAt: Date,
+	maxAgeSeconds: number,
+	now: Date,
+): boolean {
+	if (maxAgeSeconds === 0) return false;
+	return now.getTime() - sessionCreatedAt.getTime() <= maxAgeSeconds * 1000;
+}
+
+export type OAuthRedirectResult = {
+	redirect: true;
+	url: string;
+};
+
+function removeMaxAgeFromAuthorizationQuery(
+	query: OAuthAuthorizationQuery,
+): OAuthAuthorizationQuery {
+	const { max_age: _maxAge, ...queryWithoutMaxAge } = query;
+	return queryWithoutMaxAge;
+}
 
 /**
- * Formats an error url
+ * Formats an error url. Per OIDC Core 1.0 §5 / RFC 6749 §4.2.2.1, errors on
+ * implicit and hybrid flows are delivered in the URL fragment, not the query.
+ * Callers on the code flow (default) omit `mode` and get query delivery.
  */
 export function formatErrorURL(
 	url: string,
-	error: string,
+	error: OAuthErrorCode,
 	description: string,
 	state?: string,
 	iss?: string,
+	mode: "query" | "fragment" = "query",
 ) {
 	const searchParams = new URLSearchParams({
 		error,
@@ -55,10 +90,65 @@ export function formatErrorURL(
 	});
 	state && searchParams.append("state", state);
 	iss && searchParams.append("iss", iss);
-	return `${url}${url.includes("?") ? "&" : "?"}${searchParams.toString()}`;
+	if (mode === "fragment") {
+		return `${url}#${searchParams.toString()}`;
+	}
+	return appendQueryParams(url, searchParams);
 }
 
-export const handleRedirect = (ctx: GenericEndpointContext, uri: string) => {
+/**
+ * Selects the response mode for an error redirect to the RP. OIDC Core 1.0 §5
+ * defines defaults based on response_type: `code` → query, types containing
+ * `token` / `id_token` → fragment. An explicit `response_mode` overrides.
+ *
+ * When `response_type` is duplicated (array) or absent, we can't trust the
+ * caller's intent, so we default to query — the safer channel for
+ * unrecognized shapes.
+ */
+function deriveResponseMode(
+	raw: Record<string, unknown>,
+): "query" | "fragment" {
+	const responseMode =
+		typeof raw.response_mode === "string" ? raw.response_mode : undefined;
+	if (responseMode === "fragment") return "fragment";
+	if (responseMode === "query") return "query";
+	const responseType =
+		typeof raw.response_type === "string" ? raw.response_type : undefined;
+	if (responseType && /\b(token|id_token)\b/.test(responseType)) {
+		return "fragment";
+	}
+	return "query";
+}
+
+const authorizationQueryErrorCodesByField = {
+	response_type: { invalid: "unsupported_response_type" },
+	resource: { invalid: "invalid_target" },
+} as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getStringParameter(value: unknown): string | undefined {
+	return typeof value === "string" ? value : undefined;
+}
+
+function getAuthorizationRequestParameters(
+	ctx: GenericEndpointContext,
+	settings: AuthorizeEndpointSettings | undefined,
+): OAuthAuthorizationQuery {
+	const source =
+		ctx.method === "POST" && settings?.isAuthorize === true
+			? ctx.body
+			: ctx.query;
+	const parameters = isRecord(source) ? source : {};
+	return { ...parameters } as unknown as OAuthAuthorizationQuery;
+}
+
+export const handleRedirect = (
+	ctx: GenericEndpointContext,
+	uri: string,
+): OAuthRedirectResult => {
 	const fromFetch = isBrowserFetchRequest(ctx.request?.headers);
 	const acceptJson = ctx.headers?.get("accept")?.includes("application/json");
 	if (fromFetch || acceptJson) {
@@ -75,7 +165,7 @@ function redirectWithPromptNoneError(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	query: OAuthAuthorizationQuery,
-	error: OIDCAuthError,
+	error: OAuthErrorCode,
 	description: string,
 ) {
 	return handleRedirect(
@@ -91,21 +181,15 @@ function redirectWithPromptNoneError(
 }
 
 /**
- * Validates that the issuer URL
- * - MUST use HTTPS scheme (HTTP allowed for localhost in dev)
- * - MUST NOT contain query components
- * - MUST NOT contain fragment components
+ * Normalizes the issuer URL by removing query and fragment components, which
+ * RFC 8414 §2 forbids. The scheme is kept as configured: the issuer must match
+ * the `iss` claim of issued tokens exactly (RFC 9207 §2.4).
  *
- * @returns The validated issuer URL, or a sanitized version if invalid
+ * @returns The issuer URL without query, fragment, or trailing slash
  */
 export function validateIssuerUrl(issuer: string): string {
 	try {
 		const url = new URL(issuer);
-
-		if (url.protocol !== "https:" && !isLoopbackHost(url.host)) {
-			url.protocol = "https:";
-		}
-
 		url.search = "";
 		url.hash = "";
 
@@ -116,6 +200,19 @@ export function validateIssuerUrl(issuer: string): string {
 	}
 }
 
+function getConfiguredIssuer(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+): string {
+	if (opts.disableJwtPlugin) return ctx.context.baseURL;
+	try {
+		const jwtPluginOptions = getJwtPlugin(ctx.context).options;
+		return jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
+	} catch {
+		return ctx.context.baseURL;
+	}
+}
+
 /**
  * Gets the issuer identifier
  */
@@ -123,29 +220,30 @@ export function getIssuer(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ): string {
-	let issuer: string;
+	return validateIssuerUrl(getConfiguredIssuer(ctx, opts));
+}
 
-	if (opts.disableJwtPlugin) {
-		issuer = ctx.context.baseURL;
-	} else {
-		try {
-			const jwtPluginOptions = getJwtPlugin(ctx.context).options;
-			issuer = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
-		} catch {
-			issuer = ctx.context.baseURL;
-		}
-	}
-
-	return validateIssuerUrl(issuer);
+/**
+ * Gets every `iss` value this server's own tokens can carry: the published
+ * issuer and, when it differs, the configured value that issued tokens
+ * carry, such as a base URL with a trailing slash.
+ */
+export function getAcceptedIssuers(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+): string[] {
+	const configured = getConfiguredIssuer(ctx, opts);
+	const issuer = validateIssuerUrl(configured);
+	return configured === issuer ? [issuer] : [issuer, configured];
 }
 
 /**
  * Error page url if redirect_uri has not been verified yet
  * Generates Url for custom error page
  */
-function getErrorURL(
+export function getErrorURL(
 	ctx: GenericEndpointContext,
-	error: string,
+	error: OAuthErrorCode,
 	description: string,
 ) {
 	const baseURL =
@@ -154,51 +252,280 @@ function getErrorURL(
 	return formattedURL;
 }
 
+/**
+ * Based on the loopback port matching approach in node-oidc-provider.
+ *
+ * @see https://github.com/panva/node-oidc-provider/blob/ea1456f987de7750b6af8a89a1881e70c70827fe/lib/models/client.js#L36-L76
+ */
+function stripLoopbackRedirectPort(uri: string): string | undefined {
+	let parsed: URL;
+	try {
+		parsed = new URL(uri);
+	} catch {
+		return undefined;
+	}
+
+	const isLoopback =
+		isLoopbackIP(parsed.hostname) || parsed.hostname === "localhost";
+
+	if (parsed.protocol !== "http:" || !isLoopback) {
+		return undefined;
+	}
+
+	const schemeSeparatorIndex = uri.indexOf("://");
+	if (schemeSeparatorIndex < 0) return undefined;
+
+	const authorityStart = schemeSeparatorIndex + 3;
+	const authorityEndOffset = uri.slice(authorityStart).search(/[/?#]/u);
+	let authorityEnd = uri.length;
+	if (authorityEndOffset >= 0) {
+		authorityEnd = authorityStart + authorityEndOffset;
+	}
+	const authority = uri.slice(authorityStart, authorityEnd);
+
+	let portStart: number;
+	if (authority.startsWith("[")) {
+		const closingBracket = authority.indexOf("]");
+		if (closingBracket < 0) return undefined;
+		if (authority[closingBracket + 1] !== ":") return uri;
+
+		portStart = closingBracket + 1;
+	} else {
+		portStart = authority.lastIndexOf(":");
+		if (portStart < 0) return uri;
+	}
+
+	const port = authority.slice(portStart + 1);
+	if (!/^\d*$/u.test(port)) {
+		return undefined;
+	}
+
+	const portStartInUri = authorityStart + portStart;
+	return `${uri.slice(0, portStartInUri)}${uri.slice(authorityEnd)}`;
+}
+
+/**
+ * Finds the matching entry in a client's registered redirect URIs.
+ *
+ * For clients that are not `web`, registration limits loopback redirects to
+ * native-compatible HTTP forms. Within that boundary, only the port may vary;
+ * every other character must match the registered URI. Web clients, which
+ * reach loopback only through `allowInsecureRedirectUri`, must match exactly.
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc9700.html#section-4.1.3
+ * @see https://www.rfc-editor.org/rfc/rfc8252.html#section-8.3
+ */
+function findRegisteredRedirectUri(
+	registered: readonly string[] | undefined,
+	requested: string | undefined,
+	isWebClient: boolean,
+): string | undefined {
+	if (!registered || !requested) return undefined;
+
+	let requestedUrl: URL;
+	try {
+		requestedUrl = new URL(requested);
+	} catch {
+		return undefined;
+	}
+
+	/**
+	 * A trailing `#` yields an empty `URL.hash` but still defines a fragment.
+	 */
+	const hasFragment = requested.includes("#");
+	const hasUserinfo =
+		requestedUrl.username.length > 0 || requestedUrl.password.length > 0;
+
+	if (hasFragment || hasUserinfo) {
+		return undefined;
+	}
+	const requestedWithoutPort = isWebClient
+		? undefined
+		: stripLoopbackRedirectPort(requested);
+
+	return registered.find((url) => {
+		if (url === requested) return true;
+		if (!requestedWithoutPort) return false;
+		return stripLoopbackRedirectPort(url) === requestedWithoutPort;
+	});
+}
+
+/**
+ * Keep URI syntax and credential checks outside the custom trust decision.
+ * Callers apply the HTTPS policy first.
+ */
+function isSafeCustomRedirectUri(uri: string): boolean {
+	if (!RedirectUriSyntaxSchema.safeParse(uri).success) return false;
+	const parsed = new URL(uri);
+	return parsed.username.length === 0 && parsed.password.length === 0;
+}
+
+/**
+ * Loads the client, verifies it's enabled, and returns the requested
+ * redirect_uri when it matches a registered entry (or is accepted by the
+ * custom `validateRedirectUri` option, mirroring the authorize endpoint's
+ * validation). Returns null whenever the RP cannot be safely reached, so
+ * callers can fall back to the server error page (avoiding open-redirect
+ * risk on validation failures).
+ */
+export async function resolveTrustedRedirectUri(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	clientId: string | undefined,
+	redirectUri: string | undefined,
+): Promise<string | null> {
+	if (!clientId || !redirectUri) return null;
+	let client: Awaited<ReturnType<typeof getClient>> | undefined;
+	try {
+		client = await getClient(ctx, opts, clientId);
+	} catch {
+		return null;
+	}
+	if (!client || client.disabled) return null;
+	const isWebClient = client.applicationType === "web";
+	if (!isRedirectUriTransportAllowed(opts, redirectUri, isWebClient)) {
+		return null;
+	}
+	const registeredUris = client.redirectUris ?? [];
+	const matched = findRegisteredRedirectUri(
+		registeredUris,
+		redirectUri,
+		isWebClient,
+	);
+	if (opts.validateRedirectUri) {
+		if (!isSafeCustomRedirectUri(redirectUri)) return null;
+		try {
+			const isValid = await opts.validateRedirectUri(
+				redirectUri,
+				registeredUris,
+				Boolean(matched),
+			);
+			return isValid ? redirectUri : null;
+		} catch {
+			return null;
+		}
+	}
+	return matched ? redirectUri : null;
+}
+
+/**
+ * `redirectOnError` callback for `/oauth2/authorize`. Per RFC 6749 §4.1.2.1,
+ * authorize errors MUST be delivered to the client's `redirect_uri` with
+ * `error`, `error_description`, `state`, and (RFC 9207) `iss`. The clause
+ * carves out one case: a missing/invalid `redirect_uri` or `client_id` MUST
+ * NOT redirect to the requested URI. We implement the carve-out via
+ * `resolveTrustedRedirectUri`, falling back to the server error page.
+ *
+ * Channel (query vs fragment) follows OIDC Core §5 via `deriveResponseMode`.
+ */
+export function authorizeRedirectOnError(
+	opts: OAuthOptions<Scope[]>,
+): OAuthRedirectOnError<GenericEndpointContext, OAuthRedirectResult> {
+	return async ({ error, error_description, ctx }) => {
+		const raw = (ctx.query ?? {}) as Record<string, unknown>;
+		const clientId =
+			typeof raw.client_id === "string" ? raw.client_id : undefined;
+		const redirectUriRaw =
+			typeof raw.redirect_uri === "string" ? raw.redirect_uri : undefined;
+		const trusted = await resolveTrustedRedirectUri(
+			ctx,
+			opts,
+			clientId,
+			redirectUriRaw,
+		);
+		if (trusted) {
+			return handleRedirect(
+				ctx,
+				formatErrorURL(
+					trusted,
+					error,
+					error_description,
+					typeof raw.state === "string" ? raw.state : undefined,
+					getIssuer(ctx, opts),
+					deriveResponseMode(raw),
+				),
+			);
+		}
+		return handleRedirect(ctx, getErrorURL(ctx, error, error_description));
+	};
+}
+
 export type AuthorizeEndpointSettings = {
 	isAuthorize?: boolean;
 	postLogin?: boolean;
+	isPostLoginContinuation?: boolean;
 };
 
 export async function authorizeEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	settings?: AuthorizeEndpointSettings,
-) {
+): Promise<OAuthRedirectResult> {
 	// Grant type must include authorization_code to use this endpoint
 	if (opts.grantTypes && !opts.grantTypes.includes("authorization_code")) {
 		throw new APIError("NOT_FOUND");
 	}
 
-	if (!ctx.request) {
+	const headers = ctx.request?.headers ?? ctx.headers;
+	if (!headers) {
 		throw new APIError("UNAUTHORIZED", {
 			error_description: "request not found",
 			error: "invalid_request",
 		});
 	}
 
+	// Normalize GET query serialization and POST form serialization through one
+	// authorization-request path (OIDC Core §3.1.2.1).
+	let query: OAuthAuthorizationQuery = getAuthorizationRequestParameters(
+		ctx,
+		settings,
+	);
+	ctx.query = query;
+	const requestObject = getStringParameter(query.request);
+	const requestUri = getStringParameter(query.request_uri);
+	if (requestObject !== undefined && requestUri !== undefined) {
+		return authorizeRedirectOnError(opts)({
+			error: "invalid_request",
+			error_description: "request and request_uri cannot be used together",
+			ctx,
+		});
+	}
+	if (requestObject !== undefined) {
+		return authorizeRedirectOnError(opts)({
+			error: "request_not_supported",
+			error_description: "request object not supported",
+			ctx,
+		});
+	}
+
 	// Resolve request_uri (PAR) before processing
-	let query: OAuthAuthorizationQuery = ctx.query;
-	if (query.request_uri) {
-		if (!opts.requestUriResolver) {
-			return handleRedirect(
+	if (requestUri !== undefined) {
+		const clientId = getStringParameter(query.client_id);
+		if (!clientId) {
+			return authorizeRedirectOnError(opts)({
+				error: "invalid_request",
+				error_description: "client_id is required",
 				ctx,
-				getErrorURL(ctx, "invalid_request_uri", "request_uri not supported"),
-			);
+			});
+		}
+		if (!opts.requestUriResolver) {
+			return authorizeRedirectOnError(opts)({
+				error: "request_uri_not_supported",
+				error_description: "request_uri not supported",
+				ctx,
+			});
 		}
 		const resolvedParams = await opts.requestUriResolver({
-			requestUri: query.request_uri,
-			clientId: query.client_id ?? "",
+			requestUri,
+			clientId,
 			ctx,
 		});
 		if (!resolvedParams) {
-			return handleRedirect(
+			return authorizeRedirectOnError(opts)({
+				error: "invalid_request_uri",
+				error_description: "request_uri is invalid or expired",
 				ctx,
-				getErrorURL(
-					ctx,
-					"invalid_request_uri",
-					"request_uri is invalid or expired",
-				),
-			);
+			});
 		}
 		// RFC 9126 §4: all params come from the stored request, not the URL.
 		// Only client_id is carried from the authorization URL.
@@ -209,22 +536,29 @@ export async function authorizeEndpoint(
 		}
 	}
 	ctx.query = query;
+	const parsedQuery = authorizationQuerySchema.safeParse(query);
+	if (!parsedQuery.success) {
+		const mappedError = mapIssuesToOAuthError(
+			parsedQuery.error.issues,
+			authorizationQueryErrorCodesByField,
+		);
+		return authorizeRedirectOnError(opts)({
+			...mappedError,
+			ctx,
+		});
+	}
+	query = parsedQuery.data as OAuthAuthorizationQuery;
+	ctx.query = query;
 	await oAuthState.set({
 		query: serializeAuthorizationQuery(query).toString(),
 	});
 
-	if (!query.client_id) {
-		return handleRedirect(
-			ctx,
-			getErrorURL(ctx, "invalid_client", "client_id is required"),
-		);
-	}
-
 	if (!query.response_type) {
-		return handleRedirect(
+		return authorizeRedirectOnError(opts)({
+			error: "invalid_request",
+			error_description: "response_type is required",
 			ctx,
-			getErrorURL(ctx, "invalid_request", "response_type is required"),
-		);
+		});
 	}
 
 	const promptSet = ctx.query?.prompt
@@ -258,7 +592,7 @@ export async function authorizeEndpoint(
 	if (!client) {
 		return handleRedirect(
 			ctx,
-			getErrorURL(ctx, "invalid_client", "client_id is required"),
+			getErrorURL(ctx, "invalid_client", "client not found"),
 		);
 	}
 	if (client.disabled) {
@@ -280,32 +614,49 @@ export async function authorizeEndpoint(
 		);
 	}
 
-	const redirectUri = client.redirectUris?.find((url) => {
-		if (url === query.redirect_uri) return true;
-		try {
-			const registered = new URL(url);
-			const requested = new URL(query.redirect_uri);
-			// RFC 8252 §7.3: loopback IP literal URIs (127.0.0.0/8, ::1) match on
-			// scheme+host+path+query, ignoring port. §8.3 excludes DNS names like
-			// "localhost" — `isLoopbackIP` enforces IP-literal-only matching.
-			if (
-				isLoopbackIP(registered.hostname) &&
-				registered.hostname === requested.hostname &&
-				registered.pathname === requested.pathname &&
-				registered.protocol === requested.protocol &&
-				registered.search === requested.search
-			)
-				return true;
-		} catch {}
-		return false;
-	});
-	if (!redirectUri || !query.redirect_uri) {
+	const registeredUris = client.redirectUris ?? [];
+	const isWebClient = client.applicationType === "web";
+	let isValidRedirectUri = false;
+	if (query.redirect_uri) {
+		if (!isRedirectUriTransportAllowed(opts, query.redirect_uri, isWebClient)) {
+			return handleRedirect(
+				ctx,
+				getErrorURL(ctx, "invalid_request", INSECURE_REDIRECT_URI_MESSAGE),
+			);
+		}
+		// Default validation: exact match + native loopback port variance
+		const defaultResult = Boolean(
+			findRegisteredRedirectUri(
+				registeredUris,
+				query.redirect_uri,
+				isWebClient,
+			),
+		);
+		if (
+			opts.validateRedirectUri &&
+			isSafeCustomRedirectUri(query.redirect_uri)
+		) {
+			try {
+				// Custom validator receives defaultResult for composition
+				isValidRedirectUri = await opts.validateRedirectUri(
+					query.redirect_uri,
+					registeredUris,
+					defaultResult,
+				);
+			} catch {
+				// Fail closed: a throwing validator rejects the request
+				isValidRedirectUri = false;
+			}
+		} else if (!opts.validateRedirectUri) {
+			isValidRedirectUri = defaultResult;
+		}
+	}
+	if (!isValidRedirectUri) {
 		return handleRedirect(
 			ctx,
 			getErrorURL(ctx, "invalid_redirect", "invalid redirect uri"),
 		);
 	}
-
 	// Check for invalid scopes if requested from query
 	let requestedScopes = query.scope?.split(" ").filter((s) => s);
 	if (requestedScopes) {
@@ -326,14 +677,106 @@ export async function authorizeEndpoint(
 			);
 		}
 	}
+	if (opts.requireOpenId && !requestedScopes?.includes("openid")) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				query.redirect_uri,
+				"invalid_scope",
+				"the openid scope is required",
+				query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
 	// Always set default scopes if not originally sent
 	if (!requestedScopes) {
 		requestedScopes = client.scopes ?? opts.scopes ?? [];
 		query.scope = requestedScopes.join(" ");
 	}
+	const openidRequested = requestedScopes.includes("openid");
+	if (query.claims !== undefined && !openidRequested) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				query.redirect_uri,
+				"invalid_request",
+				"openid scope must be requested when using the claims parameter",
+				query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
+	if (openidRequested && !isValidOidcClaimsRequest(query.claims)) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				query.redirect_uri,
+				"invalid_request",
+				"claims must be a valid Claims request object",
+				query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
+	if (
+		openidRequested &&
+		!canSatisfyEssentialAcrRequest(query.claims, LEVEL_0_ACR)
+	) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				query.redirect_uri,
+				"access_denied",
+				"essential acr requirement cannot be met",
+				query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
+	const requestedUserInfoClaims = getRequestedUserInfoClaims(
+		query.claims,
+		getSupportedClaims(opts),
+	);
 
-	// Check if PKCE is required for this client and scope
-	const pkceRequired = isPKCERequired(client, requestedScopes);
+	// Validate `resource` (RFC 8707 §2) against the configured resource
+	// entities — fail-fast at /authorize so clients see misconfigured
+	// resources before consent UI. Re-validated at /oauth2/token because
+	// clients typically re-supply the parameter there.
+	if (query.resource !== undefined) {
+		try {
+			await resolveResourcePolicy(ctx, opts, {
+				resource: query.resource,
+				clientId: client.clientId,
+				requestedScopes,
+			});
+		} catch (err) {
+			if (isAPIError(err)) {
+				const error =
+					(err.body as { error?: string })?.error ?? "invalid_target";
+				const description =
+					(err.body as { error_description?: string })?.error_description ??
+					"requested resource invalid";
+				return handleRedirect(
+					ctx,
+					formatErrorURL(
+						query.redirect_uri,
+						error,
+						description,
+						query.state,
+						getIssuer(ctx, opts),
+					),
+				);
+			}
+			throw err;
+		}
+	}
+
+	// Check if PKCE is required for this client and authorization request
+	const pkceRequired = isPKCERequired(client, {
+		scopes: requestedScopes,
+		nonce: query.nonce,
+	});
 
 	// Validate PKCE parameters if required
 	if (pkceRequired) {
@@ -383,9 +826,33 @@ export async function authorizeEndpoint(
 		}
 	}
 
+	// `resource` was already validated above via resolveResourcePolicy (entity
+	// + legacy fallback aware). Just normalize it for downstream consent/binding.
+	const requestedResources = toResourceList(query.resource) ?? [];
+
 	// Check for session
 	const session = await getSessionFromCtx(ctx);
-	if (!session || promptSet?.has("login") || promptSet?.has("create")) {
+	// A stale session under `max_age` requires re-authentication, which the host
+	// login page performs (minting a fresh session whose createdAt becomes the
+	// new auth_time). Reuse the prompt=login redirect rather than deleting the
+	// session, so other relying parties are not back-channel logged out.
+	const maxAgeSeconds = query.max_age;
+	const hasSatisfiedMaxAge =
+		session != null &&
+		maxAgeSeconds !== undefined &&
+		isWithinMaxAge(
+			new Date(session.session.createdAt),
+			maxAgeSeconds,
+			new Date(),
+		);
+	const staleForMaxAge =
+		session != null && maxAgeSeconds !== undefined && !hasSatisfiedMaxAge;
+	if (
+		!session ||
+		staleForMaxAge ||
+		promptSet?.has("login") ||
+		promptSet?.has("create")
+	) {
 		if (promptNone) {
 			return redirectWithPromptNoneError(
 				ctx,
@@ -401,6 +868,10 @@ export async function authorizeEndpoint(
 			promptSet?.has("create") ? "create" : "login",
 		);
 	}
+	if (hasSatisfiedMaxAge) {
+		query = removeMaxAgeFromAuthorizationQuery(query);
+		ctx.query = query;
+	}
 
 	// Force account selection (eg. multi-session)
 	if (settings?.isAuthorize && promptSet?.has("select_account")) {
@@ -413,7 +884,7 @@ export async function authorizeEndpoint(
 		opts.selectAccount
 	) {
 		const selectedAccountRedirect = await opts.selectAccount.shouldRedirect({
-			headers: ctx.request.headers,
+			headers,
 			user: session.user,
 			session: session.session,
 			scopes: requestedScopes,
@@ -435,7 +906,7 @@ export async function authorizeEndpoint(
 	// Redirect to complete registration steps
 	if (opts.signup?.shouldRedirect) {
 		const signupRedirect = await opts.signup.shouldRedirect({
-			headers: ctx.request.headers,
+			headers,
 			user: session.user,
 			session: session.session,
 			scopes: requestedScopes,
@@ -458,10 +929,11 @@ export async function authorizeEndpoint(
 
 	if (!settings?.postLogin && opts.postLogin) {
 		const postLoginRedirect = await opts.postLogin.shouldRedirect({
-			headers: ctx.request.headers,
+			headers,
 			user: session.user,
 			session: session.session,
 			scopes: requestedScopes,
+			isContinuation: settings?.isPostLoginContinuation ?? false,
 		});
 		if (postLoginRedirect) {
 			if (promptNone) {
@@ -484,7 +956,7 @@ export async function authorizeEndpoint(
 		});
 	}
 
-	const referenceId = await opts.postLogin?.consentReferenceId?.({
+	const referenceId = await getConsentReferenceId(opts, {
 		user: session.user,
 		session: session.session,
 		scopes: requestedScopes,
@@ -499,33 +971,43 @@ export async function authorizeEndpoint(
 			sessionId: session.session.id,
 			authTime: new Date(session.session.createdAt).getTime(),
 			referenceId,
+			resource: requestedResources,
 		});
 	}
-	const consent = await ctx.context.adapter.findOne<OAuthConsent<Scope[]>>({
-		model: "oauthConsent",
-		where: [
-			{
-				field: "clientId",
-				value: client.clientId,
-			},
-			{
-				field: "userId",
-				value: session.user.id,
-			},
-			...(referenceId
-				? [
-						{
-							field: "referenceId",
-							value: referenceId,
-						},
-					]
-				: []),
-		],
-	});
+	const consent = await findConsent(
+		ctx,
+		client.clientId,
+		session.user.id,
+		referenceId,
+	);
 
 	if (
 		!consent ||
-		!requestedScopes.every((val) => consent.scopes.includes(val))
+		!requestedScopes.every((val) => consent.scopes.includes(val)) ||
+		!requestedUserInfoClaims.every((claim) =>
+			(consent.requestedUserInfoClaims ?? []).includes(claim),
+		)
+	) {
+		if (promptNone) {
+			return redirectWithPromptNoneError(
+				ctx,
+				opts,
+				query,
+				"consent_required",
+				"End-User consent is required",
+			);
+		}
+		return redirectWithPromptCode(ctx, opts, "consent", {
+			sessionId: session.session.id,
+		});
+	}
+
+	// Prompt again whenever a requested resource is not covered by stored consent.
+	const consentedResources = consent?.resources ?? [];
+	if (
+		requestedResources.some(
+			(requestedResource) => !consentedResources.includes(requestedResource),
+		)
 	) {
 		if (promptNone) {
 			return redirectWithPromptNoneError(
@@ -548,6 +1030,7 @@ export async function authorizeEndpoint(
 		sessionId: session.session.id,
 		authTime: new Date(session.session.createdAt).getTime(),
 		referenceId,
+		resource: requestedResources,
 	});
 }
 
@@ -559,6 +1042,8 @@ function serializeAuthorizationQuery(query: OAuthAuthorizationQuery) {
 			for (const v of value) {
 				params.append(key, String(v));
 			}
+		} else if (key === "claims" && typeof value === "object") {
+			params.set(key, JSON.stringify(value));
 		} else {
 			params.set(key, String(value));
 		}
@@ -576,6 +1061,7 @@ async function redirectWithAuthorizationCode(
 		sessionId: string;
 		authTime: number;
 		referenceId?: string;
+		resource?: string[];
 	},
 ) {
 	const code = generateRandomString(32, "a-z", "A-Z", "0-9");
@@ -593,12 +1079,26 @@ async function redirectWithAuthorizationCode(
 			sessionId: verificationValue?.sessionId,
 			referenceId: verificationValue.referenceId,
 			authTime: verificationValue.authTime,
+			resource: verificationValue.resource,
 		} satisfies VerificationValue),
 	};
-	await ctx.context.internalAdapter.createVerificationValue({
+	const stored = await ctx.context.internalAdapter.createVerificationValue({
 		...data,
 		createdAt: new Date(iat * 1000),
 	});
+	// A verification.create.before hook can veto the create by returning false.
+	if (!stored) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				verificationValue.query.redirect_uri,
+				"server_error",
+				"unable to issue an authorization code",
+				verificationValue.query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
 
 	const redirectUriWithCode = new URL(verificationValue.query.redirect_uri);
 	redirectUriWithCode.searchParams.set("code", code);

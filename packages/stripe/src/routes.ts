@@ -1,7 +1,6 @@
-import { createAuthEndpoint } from "@better-auth/core/api";
+import { createAuthEndpoint, HIDE_METADATA } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import type { GenericEndpointContext, User } from "better-auth";
-import { HIDE_METADATA } from "better-auth";
 import { getSessionFromCtx, originCheck } from "better-auth/api";
 import type { Organization } from "better-auth/plugins/organization";
 import { defu } from "defu";
@@ -19,17 +18,18 @@ import { customerMetadata, subscriptionMetadata } from "./metadata";
 import { referenceMiddleware, stripeSessionMiddleware } from "./middleware";
 import type {
 	CheckoutSessionLocale,
-	CustomerType,
-	StripeCtxSession,
 	StripeOptions,
 	Subscription,
 	SubscriptionOptions,
 	WithStripeCustomerId,
 } from "./types";
 import {
+	activeOrTrialingStatusWhere,
 	escapeStripeSearchValue,
+	findActiveOrTrialingSubscription,
 	getPlanByName,
 	getPlans,
+	hasReferenceEverTrialed,
 	isActiveOrTrialing,
 	isPendingCancel,
 	resolvePlanItem,
@@ -84,40 +84,6 @@ function getUrl(ctx: GenericEndpointContext, url: string) {
 	return `${ctx.context.options.baseURL}${
 		url.startsWith("/") ? url : `/${url}`
 	}`;
-}
-
-/**
- * Determines the reference ID based on customer type.
- * - `user` (default): uses userId
- * - `organization`: uses activeOrganizationId from session
- * @internal
- */
-function getReferenceId(
-	ctxSession: StripeCtxSession,
-	customerType: CustomerType | undefined,
-	options: StripeOptions,
-): string {
-	const { user, session } = ctxSession;
-	const type = customerType || "user";
-
-	if (type === "organization") {
-		if (!options.organization?.enabled) {
-			throw APIError.from(
-				"BAD_REQUEST",
-				STRIPE_ERROR_CODES.ORGANIZATION_SUBSCRIPTION_NOT_ENABLED,
-			);
-		}
-
-		if (!session.activeOrganizationId) {
-			throw APIError.from(
-				"BAD_REQUEST",
-				STRIPE_ERROR_CODES.ORGANIZATION_NOT_FOUND,
-			);
-		}
-		return session.activeOrganizationId;
-	}
-
-	return user.id;
 }
 
 /**
@@ -304,7 +270,7 @@ export const upgradeSubscription = (options: StripeOptions) => {
 			},
 			use: [
 				stripeSessionMiddleware,
-				referenceMiddleware(subscriptionOptions, "upgrade-subscription"),
+				referenceMiddleware(options, "upgrade-subscription"),
 				originCheck((c) => {
 					return [
 						c.body.successUrl as string,
@@ -316,10 +282,8 @@ export const upgradeSubscription = (options: StripeOptions) => {
 		},
 		async (ctx) => {
 			const { user, session } = ctx.context.session;
-			const customerType = ctx.body.customerType || "user";
-			const referenceId =
-				ctx.body.referenceId ||
-				getReferenceId(ctx.context.session, customerType, options);
+			const customerType = ctx.context.customerType;
+			const referenceId = ctx.context.referenceId;
 
 			if (!user.emailVerified && subscriptionOptions.requireEmailVerification) {
 				throw APIError.from(
@@ -574,21 +538,36 @@ export const upgradeSubscription = (options: StripeOptions) => {
 				}
 			}
 
-			const subscriptions = subscriptionToUpdate
-				? [subscriptionToUpdate]
-				: await ctx.context.adapter.findMany<Subscription>({
-						model: "subscription",
-						where: [
-							{
-								field: "referenceId",
-								value: referenceId,
-							},
-						],
-					});
-
-			const activeOrTrialingSubscription = subscriptions.find((sub) =>
-				isActiveOrTrialing(sub),
-			);
+			let activeOrTrialingSubscription: Subscription | null | undefined;
+			let incompleteSubscription: Subscription | null | undefined;
+			if (subscriptionToUpdate) {
+				if (isActiveOrTrialing(subscriptionToUpdate)) {
+					activeOrTrialingSubscription = subscriptionToUpdate;
+				} else if (subscriptionToUpdate.status === "incomplete") {
+					incompleteSubscription = subscriptionToUpdate;
+				}
+			} else {
+				activeOrTrialingSubscription = await findActiveOrTrialingSubscription(
+					ctx.context.adapter,
+					referenceId,
+				);
+				if (!activeOrTrialingSubscription) {
+					incompleteSubscription =
+						await ctx.context.adapter.findOne<Subscription>({
+							model: "subscription",
+							where: [
+								{
+									field: "referenceId",
+									value: referenceId,
+								},
+								{
+									field: "status",
+									value: "incomplete",
+								},
+							],
+						});
+				}
+			}
 
 			const activeSubscriptions = await client.subscriptions
 				.list({
@@ -620,11 +599,6 @@ export const upgradeSubscription = (options: StripeOptions) => {
 				: undefined;
 			const planItem = resolvedPlan?.item;
 			const stripeSubscriptionPriceId = planItem?.price.id;
-
-			// Also find any incomplete subscription that we can reuse
-			const incompleteSubscription = subscriptions.find(
-				(sub) => sub.status === "incomplete",
-			);
 
 			const priceId = ctx.body.annual
 				? plan.annualDiscountPriceId
@@ -1046,7 +1020,7 @@ export const upgradeSubscription = (options: StripeOptions) => {
 			}
 
 			let subscription: Subscription | undefined =
-				activeOrTrialingSubscription || incompleteSubscription;
+				activeOrTrialingSubscription || incompleteSubscription || undefined;
 
 			if (incompleteSubscription && !activeOrTrialingSubscription) {
 				const updated = await ctx.context.adapter.update<Subscription>({
@@ -1098,19 +1072,12 @@ export const upgradeSubscription = (options: StripeOptions) => {
 				ctx,
 			);
 
-			const allSubscriptions = await ctx.context.adapter.findMany<Subscription>(
-				{
-					model: "subscription",
-					where: [{ field: "referenceId", value: referenceId }],
-				},
+			// Check if user has ever had a trial for any plan (not just the same plan)
+			// This prevents users from getting multiple trials by switching plans
+			const hasEverTrialed = await hasReferenceEverTrialed(
+				ctx.context.adapter,
+				referenceId,
 			);
-			const hasEverTrialed = allSubscriptions.some((s) => {
-				// Check if user has ever had a trial for any plan (not just the same plan)
-				// This prevents users from getting multiple trials by switching plans
-				const hadTrial =
-					!!(s.trialStart || s.trialEnd) || s.status === "trialing";
-				return hadTrial;
-			});
 
 			const freeTrial =
 				!hasEverTrialed && plan.freeTrial
@@ -1287,7 +1254,6 @@ const cancelSubscriptionBodySchema = z.object({
  */
 export const cancelSubscription = (options: StripeOptions) => {
 	const client = options.stripeClient;
-	const subscriptionOptions = options.subscription as SubscriptionOptions;
 	return createAuthEndpoint(
 		"/subscription/cancel",
 		{
@@ -1300,15 +1266,12 @@ export const cancelSubscription = (options: StripeOptions) => {
 			},
 			use: [
 				stripeSessionMiddleware,
-				referenceMiddleware(subscriptionOptions, "cancel-subscription"),
+				referenceMiddleware(options, "cancel-subscription"),
 				originCheck((ctx) => ctx.body.returnUrl),
 			],
 		},
 		async (ctx) => {
-			const customerType = ctx.body.customerType || "user";
-			const referenceId =
-				ctx.body.referenceId ||
-				getReferenceId(ctx.context.session, customerType, options);
+			const referenceId = ctx.context.referenceId;
 
 			let subscription = ctx.body.subscriptionId
 				? await ctx.context.adapter.findOne<Subscription>({
@@ -1320,18 +1283,16 @@ export const cancelSubscription = (options: StripeOptions) => {
 							},
 						],
 					})
-				: await ctx.context.adapter
-						.findMany<Subscription>({
-							model: "subscription",
-							where: [{ field: "referenceId", value: referenceId }],
-						})
-						.then((subs) => subs.find((sub) => isActiveOrTrialing(sub)));
+				: await findActiveOrTrialingSubscription(
+						ctx.context.adapter,
+						referenceId,
+					);
 			if (
 				ctx.body.subscriptionId &&
 				subscription &&
 				subscription.referenceId !== referenceId
 			) {
-				subscription = undefined;
+				subscription = null;
 			}
 
 			if (!subscription || !subscription.stripeCustomerId) {
@@ -1451,7 +1412,6 @@ const restoreSubscriptionBodySchema = z.object({
 
 export const restoreSubscription = (options: StripeOptions) => {
 	const client = options.stripeClient;
-	const subscriptionOptions = options.subscription as SubscriptionOptions;
 	return createAuthEndpoint(
 		"/subscription/restore",
 		{
@@ -1464,14 +1424,11 @@ export const restoreSubscription = (options: StripeOptions) => {
 			},
 			use: [
 				stripeSessionMiddleware,
-				referenceMiddleware(subscriptionOptions, "restore-subscription"),
+				referenceMiddleware(options, "restore-subscription"),
 			],
 		},
 		async (ctx) => {
-			const customerType = ctx.body.customerType || "user";
-			const referenceId =
-				ctx.body.referenceId ||
-				getReferenceId(ctx.context.session, customerType, options);
+			const referenceId = ctx.context.referenceId;
 
 			let subscription = ctx.body.subscriptionId
 				? await ctx.context.adapter.findOne<Subscription>({
@@ -1483,23 +1440,16 @@ export const restoreSubscription = (options: StripeOptions) => {
 							},
 						],
 					})
-				: await ctx.context.adapter
-						.findMany<Subscription>({
-							model: "subscription",
-							where: [
-								{
-									field: "referenceId",
-									value: referenceId,
-								},
-							],
-						})
-						.then((subs) => subs.find((sub) => isActiveOrTrialing(sub)));
+				: await findActiveOrTrialingSubscription(
+						ctx.context.adapter,
+						referenceId,
+					);
 			if (
 				ctx.body.subscriptionId &&
 				subscription &&
 				subscription.referenceId !== referenceId
 			) {
-				subscription = undefined;
+				subscription = null;
 			}
 			if (!subscription || !subscription.stripeCustomerId) {
 				throw APIError.from(
@@ -1667,7 +1617,6 @@ const listActiveSubscriptionsQuerySchema = z.optional(
  * @see [Read our docs to learn more.](https://better-auth.com/docs/plugins/stripe#api-method-subscription-list)
  */
 export const listActiveSubscriptions = (options: StripeOptions) => {
-	const subscriptionOptions = options.subscription as SubscriptionOptions;
 	return createAuthEndpoint(
 		"/subscription/list",
 		{
@@ -1680,14 +1629,11 @@ export const listActiveSubscriptions = (options: StripeOptions) => {
 			},
 			use: [
 				stripeSessionMiddleware,
-				referenceMiddleware(subscriptionOptions, "list-subscription"),
+				referenceMiddleware(options, "list-subscription"),
 			],
 		},
 		async (ctx) => {
-			const customerType = ctx.query?.customerType || "user";
-			const referenceId =
-				ctx.query?.referenceId ||
-				getReferenceId(ctx.context.session, customerType, options);
+			const referenceId = ctx.context.referenceId;
 
 			const subscriptions = await ctx.context.adapter.findMany<Subscription>({
 				model: "subscription",
@@ -1696,6 +1642,7 @@ export const listActiveSubscriptions = (options: StripeOptions) => {
 						field: "referenceId",
 						value: referenceId,
 					},
+					activeOrTrialingStatusWhere,
 				],
 			});
 			if (!subscriptions.length) {
@@ -1705,28 +1652,39 @@ export const listActiveSubscriptions = (options: StripeOptions) => {
 			if (!plans) {
 				return [];
 			}
-			const subs = subscriptions
-				.map((sub) => {
-					const plan = plans.find(
-						(p) => p.name.toLowerCase() === sub.plan.toLowerCase(),
-					);
-					const priceId =
-						sub.billingInterval === "year"
-							? (plan?.annualDiscountPriceId ?? plan?.priceId)
-							: plan?.priceId;
-					return {
-						...sub,
-						limits: plan?.limits,
-						priceId,
-					};
-				})
-				.filter((sub) => isActiveOrTrialing(sub));
+			const subs = subscriptions.map((sub) => {
+				const plan = plans.find(
+					(p) => p.name.toLowerCase() === sub.plan.toLowerCase(),
+				);
+				const priceId =
+					sub.billingInterval === "year"
+						? (plan?.annualDiscountPriceId ?? plan?.priceId)
+						: plan?.priceId;
+				return {
+					...sub,
+					limits: plan?.limits,
+					priceId,
+				};
+			});
 			return ctx.json(subs);
 		},
 	);
 };
 
-const subscriptionSuccessQuerySchema = z.record(z.string(), z.any()).optional();
+const subscriptionSuccessQuerySchema = z
+	.object({
+		callbackURL: z.string().optional(),
+		checkoutSessionId: z.string().optional(),
+	})
+	.optional();
+
+/**
+ * Fill the Stripe "{CHECKOUT_SESSION_ID}" template variable in callbackURL.
+ * @see https://docs.stripe.com/payments/checkout/custom-success-page?payment-ui=stripe-hosted#modify-the-success-url
+ */
+function fillCheckoutSessionId(callbackURL: string, checkoutSessionId: string) {
+	return callbackURL.replaceAll("{CHECKOUT_SESSION_ID}", checkoutSessionId);
+}
 
 export const subscriptionSuccess = (options: StripeOptions) => {
 	const client = options.stripeClient;
@@ -1740,7 +1698,19 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 					operationId: "handleSubscriptionSuccess",
 				},
 			},
-			use: [originCheck((ctx) => ctx.query.callbackURL)],
+			use: [
+				originCheck((ctx) => {
+					const { callbackURL, checkoutSessionId } = ctx.query ?? {};
+					if (!callbackURL || !checkoutSessionId) {
+						return callbackURL;
+					}
+					// The handler redirects to the filled value, so check it too.
+					return [
+						callbackURL,
+						fillCheckoutSessionId(callbackURL, checkoutSessionId),
+					];
+				}),
+			],
 		},
 		async (ctx) => {
 			let callbackURL = ctx.query?.callbackURL || "/";
@@ -1756,12 +1726,8 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
-			/**
-			 * Replace the Stripe {CHECKOUT_SESSION_ID} template variable in callbackURL.
-			 * @see https://docs.stripe.com/payments/checkout/custom-success-page?payment-ui=stripe-hosted#modify-the-success-url
-			 */
-			callbackURL = callbackURL.replaceAll(
-				"{CHECKOUT_SESSION_ID}",
+			callbackURL = fillCheckoutSessionId(
+				callbackURL,
 				ctx.query.checkoutSessionId,
 			);
 
@@ -1944,7 +1910,6 @@ const createBillingPortalBodySchema = z.object({
 
 export const createBillingPortal = (options: StripeOptions) => {
 	const client = options.stripeClient;
-	const subscriptionOptions = options.subscription as SubscriptionOptions;
 	return createAuthEndpoint(
 		"/subscription/billing-portal",
 		{
@@ -1957,16 +1922,14 @@ export const createBillingPortal = (options: StripeOptions) => {
 			},
 			use: [
 				stripeSessionMiddleware,
-				referenceMiddleware(subscriptionOptions, "billing-portal"),
+				referenceMiddleware(options, "billing-portal"),
 				originCheck((ctx) => ctx.body.returnUrl),
 			],
 		},
 		async (ctx) => {
 			const { user } = ctx.context.session;
-			const customerType = ctx.body.customerType || "user";
-			const referenceId =
-				ctx.body.referenceId ||
-				getReferenceId(ctx.context.session, customerType, options);
+			const customerType = ctx.context.customerType;
+			const referenceId = ctx.context.referenceId;
 
 			let customerId: string | undefined;
 
@@ -1982,29 +1945,20 @@ export const createBillingPortal = (options: StripeOptions) => {
 
 				if (!customerId) {
 					// Fallback to subscription's stripeCustomerId
-					const subscription = await ctx.context.adapter
-						.findMany<Subscription>({
-							model: "subscription",
-							where: [{ field: "referenceId", value: referenceId }],
-						})
-						.then((subs) => subs.find((sub) => isActiveOrTrialing(sub)));
+					const subscription = await findActiveOrTrialingSubscription(
+						ctx.context.adapter,
+						referenceId,
+					);
 					customerId = subscription?.stripeCustomerId;
 				}
 			} else {
 				// User billing portal
 				customerId = user.stripeCustomerId;
 				if (!customerId) {
-					const subscription = await ctx.context.adapter
-						.findMany<Subscription>({
-							model: "subscription",
-							where: [
-								{
-									field: "referenceId",
-									value: referenceId,
-								},
-							],
-						})
-						.then((subs) => subs.find((sub) => isActiveOrTrialing(sub)));
+					const subscription = await findActiveOrTrialingSubscription(
+						ctx.context.adapter,
+						referenceId,
+					);
 
 					customerId = subscription?.stripeCustomerId;
 				}

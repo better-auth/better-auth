@@ -5,7 +5,37 @@ import path from "node:path";
 import chalk from "chalk";
 import { Command } from "commander";
 import { getConfig } from "../utils/get-config";
-import { getPackageInfo } from "../utils/get-package-info";
+import {
+	getInstalledPackageVersion,
+	getPackageInfo,
+} from "../utils/get-package-info";
+import { isInteractive } from "../utils/interactive";
+
+type ReportedDependency = {
+	name: string;
+	packageName: string;
+};
+
+function resolveReportedDependencies(
+	projectRoot: string,
+	dependencies: Record<string, string | undefined>,
+	reportedDependencies: readonly ReportedDependency[],
+) {
+	return reportedDependencies.flatMap(({ name, packageName }) => {
+		const declaredVersion = dependencies[packageName];
+		if (!declaredVersion) {
+			return [];
+		}
+		return [
+			{
+				name,
+				version:
+					getInstalledPackageVersion(packageName, projectRoot) ??
+					declaredVersion,
+			},
+		];
+	});
+}
 
 function getSystemInfo() {
 	const platform = os.platform();
@@ -73,25 +103,21 @@ function getFrameworkInfo(projectRoot: string) {
 			...packageJson.devDependencies,
 		};
 
-		const frameworks: Record<string, string | undefined> = {
-			next: deps["next"],
-			react: deps["react"],
-			vue: deps["vue"],
-			nuxt: deps["nuxt"],
-			svelte: deps["svelte"],
-			"@sveltejs/kit": deps["@sveltejs/kit"],
-			express: deps["express"],
-			fastify: deps["fastify"],
-			hono: deps["hono"],
-			"react-router": deps["react-router"],
-			astro: deps["astro"],
-			solid: deps["solid-js"],
-			qwik: deps["@builder.io/qwik"],
-		};
-
-		const installedFrameworks = Object.entries(frameworks)
-			.filter(([_, version]) => version)
-			.map(([name, version]) => ({ name, version }));
+		const installedFrameworks = resolveReportedDependencies(projectRoot, deps, [
+			{ name: "next", packageName: "next" },
+			{ name: "react", packageName: "react" },
+			{ name: "vue", packageName: "vue" },
+			{ name: "nuxt", packageName: "nuxt" },
+			{ name: "svelte", packageName: "svelte" },
+			{ name: "@sveltejs/kit", packageName: "@sveltejs/kit" },
+			{ name: "express", packageName: "express" },
+			{ name: "fastify", packageName: "fastify" },
+			{ name: "hono", packageName: "hono" },
+			{ name: "react-router", packageName: "react-router" },
+			{ name: "astro", packageName: "astro" },
+			{ name: "solid", packageName: "solid-js" },
+			{ name: "qwik", packageName: "@builder.io/qwik" },
+		]);
 
 		return installedFrameworks.length > 0 ? installedFrameworks : null;
 	} catch {
@@ -113,25 +139,30 @@ function getDatabaseInfo(projectRoot: string) {
 			...packageJson.devDependencies,
 		};
 
-		const databases: Record<string, string | undefined> = {
-			"better-sqlite3": deps["better-sqlite3"],
-			"@libsql/client": deps["@libsql/client"],
-			"@libsql/kysely-libsql": deps["@libsql/kysely-libsql"],
-			mysql2: deps["mysql2"],
-			pg: deps["pg"],
-			postgres: deps["postgres"],
-			"@prisma/client": deps["@prisma/client"],
-			drizzle: deps["drizzle-orm"],
-			kysely: deps["kysely"],
-			mongodb: deps["mongodb"],
-			"@neondatabase/serverless": deps["@neondatabase/serverless"],
-			"@vercel/postgres": deps["@vercel/postgres"],
-			"@planetscale/database": deps["@planetscale/database"],
-		};
-
-		const installedDatabases = Object.entries(databases)
-			.filter(([_, version]) => version)
-			.map(([name, version]) => ({ name, version }));
+		const installedDatabases = resolveReportedDependencies(projectRoot, deps, [
+			{ name: "better-sqlite3", packageName: "better-sqlite3" },
+			{ name: "@libsql/client", packageName: "@libsql/client" },
+			{
+				name: "@libsql/kysely-libsql",
+				packageName: "@libsql/kysely-libsql",
+			},
+			{ name: "mysql2", packageName: "mysql2" },
+			{ name: "pg", packageName: "pg" },
+			{ name: "postgres", packageName: "postgres" },
+			{ name: "@prisma/client", packageName: "@prisma/client" },
+			{ name: "drizzle", packageName: "drizzle-orm" },
+			{ name: "kysely", packageName: "kysely" },
+			{ name: "mongodb", packageName: "mongodb" },
+			{
+				name: "@neondatabase/serverless",
+				packageName: "@neondatabase/serverless",
+			},
+			{ name: "@vercel/postgres", packageName: "@vercel/postgres" },
+			{
+				name: "@planetscale/database",
+				packageName: "@planetscale/database",
+			},
+		]);
 
 		return installedDatabases.length > 0 ? installedDatabases : null;
 	} catch {
@@ -139,123 +170,85 @@ function getDatabaseInfo(projectRoot: string) {
 	}
 }
 
+// camelCase, snake_case and kebab-case name the same key
+const normalizeKey = (key: string) =>
+	key.replaceAll("-", "").replaceAll("_", "").toLowerCase();
+
+// List of sensitive keys to redact
+const sensitiveKeys = [
+	"secret",
+	"secrets",
+	"secretKey",
+	"clientSecret",
+	"clientId",
+	"authToken",
+	"apiKey",
+	"apiSecret",
+	"privateKey",
+	"privateKeyPass",
+	"passphrase",
+	"publicKey",
+	"password",
+	"token",
+	"webhook",
+	"connectionString",
+	"databaseUrl",
+	"databaseURL",
+	"TURSO_AUTH_TOKEN",
+	"TURSO_DATABASE_URL",
+	"MYSQL_DATABASE_URL",
+	"DATABASE_URL",
+	"POSTGRES_URL",
+	"MONGODB_URI",
+	"stripeKey",
+	"stripeWebhookSecret",
+].map(normalizeKey);
+
+// Keys that should NOT be redacted even if they contain sensitive keywords
+const allowedKeys = [
+	"baseURL",
+	"callbackURL",
+	"redirectURL",
+	"trustedOrigins",
+	"appName",
+].map(normalizeKey);
+
+const isSensitiveKey = (key: string) => {
+	const normalized = normalizeKey(key);
+	// Exact match or the key ends with the sensitive key or its plural
+	return (
+		!allowedKeys.includes(normalized) &&
+		sensitiveKeys.some(
+			(sensitiveKey) =>
+				normalized.endsWith(sensitiveKey) ||
+				normalized.endsWith(`${sensitiveKey}s`),
+		)
+	);
+};
+
+// Sensitivity flows down, so nested fields of a secret (e.g. a JWK) are
+// redacted too. Secrets are strings, so numbers and flags stay for debugging.
+const redactSensitive = (value: unknown, sensitive = false): unknown => {
+	if (Array.isArray(value)) {
+		return sensitive
+			? "[REDACTED]"
+			: value.map((item) => redactSensitive(item));
+	}
+	if (typeof value === "object" && value !== null) {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, child]) => [
+				key,
+				redactSensitive(child, sensitive || isSensitiveKey(key)),
+			]),
+		);
+	}
+	return sensitive && typeof value === "string" ? "[REDACTED]" : value;
+};
+
 function sanitizeBetterAuthConfig(config: any): any {
 	if (!config) return null;
 
 	const sanitized = JSON.parse(JSON.stringify(config));
-
-	// List of sensitive keys to redact
-	const sensitiveKeys = [
-		"secret",
-		"secrets",
-		"secretKey",
-		"clientSecret",
-		"clientId",
-		"authToken",
-		"apiKey",
-		"apiSecret",
-		"privateKey",
-		"publicKey",
-		"password",
-		"token",
-		"webhook",
-		"connectionString",
-		"databaseUrl",
-		"databaseURL",
-		"TURSO_AUTH_TOKEN",
-		"TURSO_DATABASE_URL",
-		"MYSQL_DATABASE_URL",
-		"DATABASE_URL",
-		"POSTGRES_URL",
-		"MONGODB_URI",
-		"stripeKey",
-		"stripeWebhookSecret",
-	];
-
-	// Keys that should NOT be redacted even if they contain sensitive keywords
-	const allowedKeys = [
-		"baseURL",
-		"callbackURL",
-		"redirectURL",
-		"trustedOrigins",
-		"appName",
-	];
-
-	function redactSensitive(obj: any, parentKey?: string): any {
-		if (typeof obj !== "object" || obj === null) {
-			// Check if the parent key is sensitive
-			if (parentKey && typeof obj === "string" && obj.length > 0) {
-				// First check if it's in the allowed list
-				if (
-					allowedKeys.some(
-						(allowed) => parentKey.toLowerCase() === allowed.toLowerCase(),
-					)
-				) {
-					return obj;
-				}
-
-				const lowerKey = parentKey.toLowerCase();
-				if (
-					sensitiveKeys.some((key) => {
-						const lowerSensitiveKey = key.toLowerCase();
-						// Exact match or the key ends with the sensitive key
-						return (
-							lowerKey === lowerSensitiveKey ||
-							lowerKey.endsWith(lowerSensitiveKey)
-						);
-					})
-				) {
-					return "[REDACTED]";
-				}
-			}
-			return obj;
-		}
-
-		if (Array.isArray(obj)) {
-			return obj.map((item) => redactSensitive(item, parentKey));
-		}
-
-		const result: any = {};
-		for (const [key, value] of Object.entries(obj)) {
-			// First check if this key is in the allowed list
-			if (
-				allowedKeys.some(
-					(allowed) => key.toLowerCase() === allowed.toLowerCase(),
-				)
-			) {
-				result[key] = value;
-				continue;
-			}
-
-			const lowerKey = key.toLowerCase();
-
-			// Check if this key should be redacted
-			if (
-				sensitiveKeys.some((sensitiveKey) => {
-					const lowerSensitiveKey = sensitiveKey.toLowerCase();
-					// Exact match or the key ends with the sensitive key
-					return (
-						lowerKey === lowerSensitiveKey ||
-						lowerKey.endsWith(lowerSensitiveKey)
-					);
-				})
-			) {
-				if (typeof value === "string" && value.length > 0) {
-					result[key] = "[REDACTED]";
-				} else if (Array.isArray(value)) {
-					result[key] = "[REDACTED]";
-				} else if (typeof value === "object" && value !== null) {
-					// Still recurse into objects but mark them as potentially sensitive
-					result[key] = redactSensitive(value, key);
-				} else {
-					result[key] = value;
-				}
-			} else {
-				result[key] = redactSensitive(value, key);
-			}
-		}
-		return result;
-	}
 
 	// Special handling for specific config sections
 	if (sanitized.database) {
@@ -267,18 +260,6 @@ function sanitizeBetterAuthConfig(config: any): any {
 		}
 		if (sanitized.database.authToken) {
 			sanitized.database.authToken = "[REDACTED]";
-		}
-	}
-
-	if (sanitized.socialProviders) {
-		// Redact all social provider secrets
-		for (const provider in sanitized.socialProviders) {
-			if (sanitized.socialProviders[provider]) {
-				sanitized.socialProviders[provider] = redactSensitive(
-					sanitized.socialProviders[provider],
-					provider,
-				);
-			}
 		}
 	}
 
@@ -316,6 +297,21 @@ async function getBetterAuthInfo(
 	configPath?: string,
 	suppressLogs = false,
 ) {
+	let betterAuthVersion = "Unknown";
+	try {
+		const packageInfo = getPackageInfo(projectRoot);
+		const declaredVersion =
+			packageInfo.dependencies?.["better-auth"] ||
+			packageInfo.devDependencies?.["better-auth"] ||
+			packageInfo.peerDependencies?.["better-auth"] ||
+			packageInfo.optionalDependencies?.["better-auth"];
+		if (declaredVersion) {
+			betterAuthVersion =
+				getInstalledPackageVersion("better-auth", projectRoot) ??
+				declaredVersion;
+		}
+	} catch {}
+
 	try {
 		// Temporarily suppress console output if needed
 		const originalLog = console.log;
@@ -334,14 +330,6 @@ async function getBetterAuthInfo(
 				configPath,
 				shouldThrowOnError: true,
 			});
-			const packageInfo = await getPackageInfo();
-			const betterAuthVersion =
-				packageInfo.dependencies?.["better-auth"] ||
-				packageInfo.devDependencies?.["better-auth"] ||
-				packageInfo.peerDependencies?.["better-auth"] ||
-				packageInfo.optionalDependencies?.["better-auth"] ||
-				"Unknown";
-
 			return {
 				version: betterAuthVersion,
 				config: sanitizeBetterAuthConfig(config),
@@ -356,13 +344,31 @@ async function getBetterAuthInfo(
 		}
 	} catch (error) {
 		return {
-			version: "Unknown",
+			version: betterAuthVersion,
 			config: null,
 			error:
 				error instanceof Error
 					? error.message
 					: "Failed to load Better Auth config",
 		};
+	}
+}
+
+const clipboardCommands: Partial<Record<NodeJS.Platform, string>> = {
+	darwin: "pbcopy",
+	linux: "xclip -selection clipboard",
+	win32: "clip",
+};
+
+// The notice goes to stderr so stdout keeps only the info itself.
+function copyToClipboard(text: string) {
+	const command = clipboardCommands[os.platform()];
+	if (!command) return;
+	try {
+		execSync(command, { input: text });
+		console.error(chalk.green("✓ Copied to clipboard"));
+	} catch {
+		console.error(chalk.yellow("⚠ Could not copy to clipboard"));
 	}
 }
 
@@ -446,21 +452,7 @@ export const info = new Command("info")
 			console.log(jsonOutput);
 
 			if (options.copy) {
-				try {
-					const platform = os.platform();
-					if (platform === "darwin") {
-						execSync("pbcopy", { input: jsonOutput });
-						console.log(chalk.green("\n✓ Copied to clipboard"));
-					} else if (platform === "linux") {
-						execSync("xclip -selection clipboard", { input: jsonOutput });
-						console.log(chalk.green("\n✓ Copied to clipboard"));
-					} else if (platform === "win32") {
-						execSync("clip", { input: jsonOutput });
-						console.log(chalk.green("\n✓ Copied to clipboard"));
-					}
-				} catch {
-					console.log(chalk.yellow("\n⚠ Could not copy to clipboard"));
-				}
+				copyToClipboard(jsonOutput);
 			}
 			return;
 		}
@@ -489,22 +481,25 @@ export const info = new Command("info")
 		}
 
 		console.log(chalk.bold.white("\n🔐 Better Auth:"));
+		console.log(`  ${chalk.cyan("Version")}: ${betterAuthInfo.version}`);
 		if (betterAuthInfo.error) {
 			console.log(`  ${chalk.red("Error:")} ${betterAuthInfo.error}`);
-		} else {
-			console.log(`  ${chalk.cyan("Version")}: ${betterAuthInfo.version}`);
-			if (betterAuthInfo.config) {
-				console.log(`  ${chalk.cyan("Configuration")}:`);
-				console.log(formatOutput(betterAuthInfo.config, 4));
-			}
+		} else if (betterAuthInfo.config) {
+			console.log(`  ${chalk.cyan("Configuration")}:`);
+			console.log(formatOutput(betterAuthInfo.config, 4));
 		}
 
 		console.log(chalk.gray("\n" + "=".repeat(50)));
-		console.log(chalk.gray("\n💡 Tip: Use --json flag for JSON output"));
-		console.log(chalk.gray("💡 Use --copy flag to copy output to clipboard"));
-		console.log(
-			chalk.gray("💡 When reporting issues, include this information\n"),
-		);
+		// Tips are for a person at a terminal, never for CI or a script.
+		if (isInteractive()) {
+			console.error(chalk.gray("\n💡 Tip: Use --json flag for JSON output"));
+			console.error(
+				chalk.gray("💡 Use --copy flag to copy output to clipboard"),
+			);
+			console.error(
+				chalk.gray("💡 When reporting issues, include this information\n"),
+			);
+		}
 
 		if (options.copy) {
 			const textOutput = `
@@ -530,20 +525,6 @@ Better Auth:
 ${JSON.stringify(betterAuthInfo, null, 2)}
 `;
 
-			try {
-				const platform = os.platform();
-				if (platform === "darwin") {
-					execSync("pbcopy", { input: textOutput });
-					console.log(chalk.green("✓ Copied to clipboard"));
-				} else if (platform === "linux") {
-					execSync("xclip -selection clipboard", { input: textOutput });
-					console.log(chalk.green("✓ Copied to clipboard"));
-				} else if (platform === "win32") {
-					execSync("clip", { input: textOutput });
-					console.log(chalk.green("✓ Copied to clipboard"));
-				}
-			} catch {
-				console.log(chalk.yellow("⚠ Could not copy to clipboard"));
-			}
+			copyToClipboard(textOutput);
 		}
 	});

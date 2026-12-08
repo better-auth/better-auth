@@ -1,6 +1,9 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { runWithTransaction } from "@better-auth/core/context";
+import {
+	queueAfterTransactionHook,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { isDevelopment } from "@better-auth/core/env";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
@@ -10,6 +13,11 @@ import { parseUserInput } from "../../db";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
 import { isAPIError } from "../../utils/is-api-error";
+import {
+	assertPasswordNotTooLong,
+	assertPasswordNotTooShort,
+} from "../../utils/password";
+import { safeCloneRequest } from "../../utils/request";
 import { formCsrfMiddleware } from "../middlewares/origin-check";
 import { createEmailVerificationToken } from "./email-verification";
 
@@ -215,23 +223,8 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_PASSWORD);
 				}
 
-				const minPasswordLength = ctx.context.password.config.minPasswordLength;
-				if (password.length < minPasswordLength) {
-					ctx.context.logger.warn("Password is too short");
-					throw APIError.from(
-						"BAD_REQUEST",
-						BASE_ERROR_CODES.PASSWORD_TOO_SHORT,
-					);
-				}
-
-				const maxPasswordLength = ctx.context.password.config.maxPasswordLength;
-				if (password.length > maxPasswordLength) {
-					ctx.context.logger.warn("Password is too long");
-					throw APIError.from(
-						"BAD_REQUEST",
-						BASE_ERROR_CODES.PASSWORD_TOO_LONG,
-					);
-				}
+				assertPasswordNotTooShort(ctx, password);
+				assertPasswordNotTooLong(ctx, password);
 				const shouldReturnGenericDuplicateResponse =
 					ctx.context.options.emailAndPassword.requireEmailVerification ||
 					ctx.context.options.emailAndPassword.autoSignIn === false;
@@ -244,6 +237,65 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					"create",
 				);
 				const normalizedEmail = email.toLowerCase();
+
+				// The opaque success returned when an email already exists. Reused
+				// for gate rejections under the same mode so that an existing email
+				// and a policy-rejected one are indistinguishable from a fresh
+				// sign-up, closing an account-enumeration channel.
+				const buildGenericDuplicateResponse = () => {
+					const now = new Date();
+					const generatedId =
+						ctx.context.generateId({ model: "user" }) || generateId();
+					const coreFields = {
+						name,
+						email: normalizedEmail,
+						emailVerified: false,
+						image: image ?? null,
+						createdAt: now,
+						updatedAt: now,
+					};
+
+					const customSyntheticUser =
+						ctx.context.options.emailAndPassword?.customSyntheticUser;
+
+					let syntheticUser: Record<string, unknown>;
+					if (customSyntheticUser) {
+						// Extract only user-defined additionalFields (not plugin fields)
+						const additionalFieldKeys = Object.keys(
+							ctx.context.options.user?.additionalFields ?? {},
+						);
+						const additionalFields: Record<string, unknown> = {};
+						for (const key of additionalFieldKeys) {
+							if (key in additionalUserFields) {
+								additionalFields[key] = additionalUserFields[key];
+							}
+						}
+						const customResult = customSyntheticUser({
+							coreFields,
+							additionalFields,
+							id: generatedId,
+						});
+						syntheticUser = buildSyntheticUserOutput(
+							ctx.context.options,
+							customResult,
+						);
+					} else {
+						syntheticUser = buildSyntheticUserOutput(ctx.context.options, {
+							...coreFields,
+							...additionalUserFields,
+							id: generatedId,
+						});
+					}
+
+					return ctx.json({
+						token: null,
+						user: parseUserOutput(
+							ctx.context.options,
+							syntheticUser as User,
+						) as User<O["user"], O["plugins"]>,
+					});
+				};
+
 				const dbUser =
 					await ctx.context.internalAdapter.findUserByEmail(normalizedEmail);
 				if (dbUser?.user) {
@@ -256,66 +308,26 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						 * between existing and non-existing emails.
 						 */
 						await ctx.context.password.hash(password);
-						if (ctx.context.options.emailAndPassword?.onExistingUserSignUp) {
-							await ctx.context.runInBackgroundOrAwait(
-								ctx.context.options.emailAndPassword.onExistingUserSignUp(
-									{ user: dbUser.user },
-									ctx.request?.clone(),
-								),
+						const onExistingUserSignUp =
+							ctx.context.options.emailAndPassword?.onExistingUserSignUp;
+						if (onExistingUserSignUp) {
+							const request = safeCloneRequest(ctx.request);
+							await queueAfterTransactionHook(
+								async () => {
+									await ctx.context.runInBackgroundOrAwait(
+										onExistingUserSignUp({ user: dbUser.user }, request),
+									);
+								},
+								{
+									onError: (error) =>
+										ctx.context.logger.error(
+											"Failed to run onExistingUserSignUp after sign-up",
+											error,
+										),
+								},
 							);
 						}
-						const now = new Date();
-						const generatedId =
-							ctx.context.generateId({ model: "user" }) || generateId();
-						const coreFields = {
-							name,
-							email: normalizedEmail,
-							emailVerified: false,
-							image: image ?? null,
-							createdAt: now,
-							updatedAt: now,
-						};
-
-						const customSyntheticUser =
-							ctx.context.options.emailAndPassword?.customSyntheticUser;
-
-						let syntheticUser: Record<string, unknown>;
-						if (customSyntheticUser) {
-							// Extract only user-defined additionalFields (not plugin fields)
-							const additionalFieldKeys = Object.keys(
-								ctx.context.options.user?.additionalFields ?? {},
-							);
-							const additionalFields: Record<string, unknown> = {};
-							for (const key of additionalFieldKeys) {
-								if (key in additionalUserFields) {
-									additionalFields[key] = additionalUserFields[key];
-								}
-							}
-							const customResult = customSyntheticUser({
-								coreFields,
-								additionalFields,
-								id: generatedId,
-							});
-							// Ensure custom synthetic users have consistent shape with real users
-							syntheticUser = buildSyntheticUserOutput(
-								ctx.context.options,
-								customResult,
-							);
-						} else {
-							syntheticUser = buildSyntheticUserOutput(ctx.context.options, {
-								...coreFields,
-								...additionalUserFields,
-								id: generatedId,
-							});
-						}
-
-						return ctx.json({
-							token: null,
-							user: parseUserOutput(
-								ctx.context.options,
-								syntheticUser as User,
-							) as User<O["user"], O["plugins"]>,
-						});
+						return buildGenericDuplicateResponse();
 					}
 					throw APIError.from(
 						"UNPROCESSABLE_ENTITY",
@@ -333,13 +345,16 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				const hash = await ctx.context.password.hash(password);
 				let createdUser: User;
 				try {
-					createdUser = await ctx.context.internalAdapter.createUser({
-						email: normalizedEmail,
-						name,
-						image,
-						...additionalUserFields,
-						emailVerified: false,
-					});
+					createdUser = await ctx.context.internalAdapter.createUser(
+						{
+							email: normalizedEmail,
+							name,
+							image,
+							...additionalUserFields,
+							emailVerified: false,
+						},
+						{ method: "email-password" },
+					);
 					if (!createdUser) {
 						throw APIError.from(
 							"BAD_REQUEST",
@@ -347,11 +362,17 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						);
 					}
 				} catch (e) {
+					if (isAPIError(e)) {
+						// Under generic-duplicate mode, a gate rejection (403) returns the
+						// same opaque success as an existing email to prevent account
+						// enumeration.
+						if (e.statusCode === 403 && shouldReturnGenericDuplicateResponse) {
+							return buildGenericDuplicateResponse();
+						}
+						throw e;
+					}
 					if (isDevelopment()) {
 						ctx.context.logger.error("Failed to create user", e);
-					}
-					if (isAPIError(e)) {
-						throw e;
 					}
 					ctx.context.logger?.error("Failed to create user", e);
 					throw APIError.from(
@@ -374,30 +395,38 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				const shouldSendVerificationEmail =
 					ctx.context.options.emailVerification?.sendOnSignUp ??
 					ctx.context.options.emailAndPassword.requireEmailVerification;
-				if (shouldSendVerificationEmail) {
-					const token = await createEmailVerificationToken(
-						ctx.context.secret,
-						createdUser.email,
-						undefined,
-						ctx.context.options.emailVerification?.expiresIn,
-					);
+				const sendVerificationEmail =
+					ctx.context.options.emailVerification?.sendVerificationEmail;
+				if (shouldSendVerificationEmail && sendVerificationEmail) {
 					const callbackURL = body.callbackURL
 						? encodeURIComponent(body.callbackURL)
 						: encodeURIComponent("/");
-					const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
-
-					if (ctx.context.options.emailVerification?.sendVerificationEmail) {
-						await ctx.context.runInBackgroundOrAwait(
-							ctx.context.options.emailVerification.sendVerificationEmail(
-								{
-									user: createdUser,
-									url,
-									token,
-								},
-								ctx.request?.clone(),
-							),
-						);
-					}
+					const request = safeCloneRequest(ctx.request);
+					await queueAfterTransactionHook(
+						async () => {
+							const token = await createEmailVerificationToken(
+								ctx.context.secret,
+								createdUser.email,
+								undefined,
+								ctx.context.options.emailVerification?.expiresIn,
+								{ userId: createdUser.id },
+							);
+							const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
+							await ctx.context.runInBackgroundOrAwait(
+								sendVerificationEmail(
+									{ user: createdUser, url, token },
+									request,
+								),
+							);
+						},
+						{
+							onError: (error) =>
+								ctx.context.logger.error(
+									"Failed to send the sign-up verification email",
+									error,
+								),
+						},
+					);
 				}
 
 				if (shouldSkipAutoSignIn) {
@@ -413,6 +442,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				const session = await ctx.context.internalAdapter.createSession(
 					createdUser.id,
 					rememberMe === false,
+					undefined,
+					undefined,
+					{ deferSecondaryStorageWrites: true },
 				);
 				if (!session) {
 					throw APIError.from(

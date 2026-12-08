@@ -4,6 +4,7 @@ import type {
 	BetterAuthOptions,
 	BetterAuthPlugin,
 } from "@better-auth/core";
+import { redactSecondaryStorageErrors } from "@better-auth/core/db/internal";
 import { env } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import { isLoopbackHost } from "@better-auth/core/utils/host";
@@ -86,6 +87,19 @@ export async function runPluginInit(context: AuthContext) {
 	// Add the global database hooks last
 	if (options.databaseHooks) {
 		dbHooks.push({ source: "user", hooks: options.databaseHooks });
+	}
+
+	// A plugin can supply the storage through `init`, after the context wrapped
+	// the configured one.
+	if (options.secondaryStorage) {
+		options.secondaryStorage = redactSecondaryStorageErrors(
+			options.secondaryStorage,
+		);
+	}
+	if (context.secondaryStorage) {
+		context.secondaryStorage = redactSecondaryStorageErrors(
+			context.secondaryStorage,
+		);
 	}
 
 	context.internalAdapter = createInternalAdapter(context.adapter, {
@@ -190,14 +204,15 @@ export function pickSource(
 
 /**
  * Returns the effective `trustedProxyHeaders` value for dynamic `baseURL`
- * resolution. When the user hasn't set `advanced.trustedProxyHeaders`,
- * proxy headers (`x-forwarded-host` / `x-forwarded-proto`) are trusted by
- * default so deployments behind a reverse proxy work without extra config.
+ * resolution. Proxy headers (`x-forwarded-host` / `x-forwarded-proto`) are
+ * ignored unless the user opts in with `advanced.trustedProxyHeaders: true`,
+ * matching the static-config path. Deployments behind a reverse proxy that
+ * only exposes the public host via `x-forwarded-host` must set the flag.
  */
 export function resolveDynamicTrustedProxyHeaders(
 	options: BetterAuthOptions,
 ): boolean {
-	return options.advanced?.trustedProxyHeaders ?? true;
+	return options.advanced?.trustedProxyHeaders ?? false;
 }
 
 /**

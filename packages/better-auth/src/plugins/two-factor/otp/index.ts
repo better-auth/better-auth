@@ -2,7 +2,6 @@ import type { Awaitable, GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { setSessionCookie } from "../../../cookies";
 import {
 	constantTimeEqual,
 	generateRandomString,
@@ -10,11 +9,22 @@ import {
 	symmetricEncrypt,
 } from "../../../crypto";
 import { parseUserOutput } from "../../../db/schema";
+import { restoreVerification } from "../../../db/verification";
 import { PACKAGE_VERSION } from "../../../version";
 import { TWO_FACTOR_ERROR_CODES } from "../error-code";
-import type { TwoFactorProvider, UserWithTwoFactor } from "../types";
+import { replaceSession } from "../session";
+import type {
+	TwoFactorProvider,
+	TwoFactorTable,
+	UserWithTwoFactor,
+} from "../types";
 import { defaultKeyHasher } from "../utils";
-import { verifyTwoFactor } from "../verify-two-factor";
+import {
+	assertTwoFactorNotLocked,
+	recordTwoFactorFailure,
+	resetTwoFactorFailures,
+	verifyTwoFactor,
+} from "../verify-two-factor";
 
 export interface OTPOptions {
 	/**
@@ -208,11 +218,18 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 			const { session, key } = await verifyTwoFactor(ctx);
 			const code = generateRandomString(opts.digits, "0-9");
 			const hashedCode = await storeOTP(ctx, code);
-			await ctx.context.internalAdapter.createVerificationValue({
-				value: `${hashedCode}:0`,
-				identifier: `2fa-otp-${key}`,
-				expiresAt: new Date(Date.now() + opts.period),
-			});
+			const verification =
+				await ctx.context.internalAdapter.createVerificationValue({
+					value: `${hashedCode}:0`,
+					identifier: `2fa-otp-${key}`,
+					expiresAt: new Date(Date.now() + opts.period),
+				});
+			if (!verification) {
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+				);
+			}
 			const sendOTPResult = options.sendOTP(
 				{ user: session.user as UserWithTwoFactor, otp: code },
 				ctx,
@@ -306,6 +323,23 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 		},
 		async (ctx) => {
 			const { session, key, valid, invalid } = await verifyTwoFactor(ctx);
+			const isSignIn = !session.session;
+			const twoFactorTable = "twoFactor";
+			// Account-level lockout shares one counter across all factors, so OTP
+			// failures count toward and are blocked by the same lock as TOTP and
+			// backup codes whenever the account has a twoFactor row. OTP-only
+			// accounts can be enabled without a TOTP/backup-code row; those accounts
+			// still use the per-challenge OTP attempt cap below.
+			let twoFactor: TwoFactorTable | null = null;
+			if (isSignIn) {
+				twoFactor = await ctx.context.adapter.findOne<TwoFactorTable>({
+					model: twoFactorTable,
+					where: [{ field: "userId", value: session.user.id }],
+				});
+				if (twoFactor) {
+					await assertTwoFactorNotLocked(ctx, twoFactorTable, twoFactor);
+				}
+			}
 			// Consume the OTP row atomically as the race gate. The first concurrent
 			// submission wins the row; every other racer receives null and is
 			// rejected, so a burst of guesses cannot all read the same attempt
@@ -342,6 +376,9 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				new TextEncoder().encode(inputValue),
 			);
 			if (isCodeValid) {
+				if (twoFactor) {
+					await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
+				}
 				// Leave the row consumed: a valid OTP is single-use.
 				if (!session.user.twoFactorEnabled) {
 					if (!session.session) {
@@ -356,17 +393,10 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 							twoFactorEnabled: true,
 						},
 					);
-					const newSession = await ctx.context.internalAdapter.createSession(
-						session.user.id,
-						false,
+					const newSession = await replaceSession(
+						ctx,
 						session.session,
-					);
-					await setSessionCookie(ctx, {
-						session: newSession,
-						user: updatedUser,
-					});
-					await ctx.context.internalAdapter.deleteSession(
-						session.session.token,
+						updatedUser,
 					);
 					return ctx.json({
 						token: newSession.token,
@@ -376,14 +406,20 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				return valid(ctx);
 			}
 			// Wrong code within budget: re-arm the row with the incremented counter
-			// and the original expiry. The recreated counter is the durable record
-			// of the attempt, so the next submission either keeps guessing or hits
-			// the lock-out guard above. The original expiry caps the whole burst.
-			await ctx.context.internalAdapter.createVerificationValue({
+			// and the original expiry and creation time. The recreated counter is
+			// the durable record of the attempt, so the next submission either keeps
+			// guessing or hits the lock-out guard above. The original expiry caps
+			// the whole burst. A code sent while this one was being checked
+			// replaces it, so the re-arm yields to it.
+			await restoreVerification(ctx, {
 				value: `${otp}:${attempts + 1}`,
 				identifier: `2fa-otp-${key}`,
 				expiresAt: consumed.expiresAt,
+				createdAt: consumed.createdAt,
 			});
+			if (twoFactor) {
+				await recordTwoFactorFailure(ctx, twoFactorTable, twoFactor);
+			}
 			return invalid("INVALID_CODE");
 		},
 	);

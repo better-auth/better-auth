@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { UnsecuredJWT } from "jose";
+import { assert, describe, expect, it, vi } from "vitest";
+import { memoryAdapter } from "../../adapters/memory-adapter";
+import { betterAuth } from "../../auth/full";
+import { parseSetCookieHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
+import { bearer } from "../bearer";
 import { USERNAME_ERROR_CODES, username } from ".";
 import { usernameClient } from "./client";
 
@@ -52,6 +57,58 @@ describe("username", async () => {
 			},
 		);
 		expect(res.data?.token).toBeDefined();
+	});
+
+	it("uses only the canonical credential account during username sign-in", async () => {
+		const { auth, client } = await getTestInstance(
+			{
+				plugins: [username()],
+			},
+			{
+				clientOptions: { plugins: [usernameClient()] },
+			},
+		);
+		const signUp = await client.signUp.email({
+			email: "canonical-username@example.com",
+			username: "canonical_username",
+			password: "canonical-password",
+			name: "Canonical Username",
+		});
+		const userId = signUp.data!.user.id;
+		const context = await auth.$context;
+		const canonicalAccount =
+			await context.internalAdapter.findCredentialAccount(userId);
+		assert(
+			canonicalAccount?.password,
+			"canonical credential account is required",
+		);
+
+		await context.internalAdapter.deleteAccount(canonicalAccount.id);
+		await context.internalAdapter.createAccount({
+			userId,
+			providerId: "credential",
+			accountId: "decoy-subject",
+			password: await context.password.hash("decoy-password"),
+		});
+		await context.internalAdapter.createAccount({
+			userId,
+			providerId: "credential",
+			accountId: userId,
+			password: canonicalAccount.password,
+		});
+
+		const canonicalSignIn = await client.signIn.username({
+			username: "canonical_username",
+			password: "canonical-password",
+		});
+		expect(canonicalSignIn.data?.user.id).toBe(userId);
+
+		const decoySignIn = await client.signIn.username({
+			username: "canonical_username",
+			password: "decoy-password",
+		});
+		expect(decoySignIn.data).toBeNull();
+		expect(decoySignIn.error?.status).toBe(401);
 	});
 
 	/**
@@ -152,6 +209,29 @@ describe("username", async () => {
 			},
 		});
 		expect(res.error?.status).toBe(400);
+	});
+
+	it("should require a session in update-user before checking whether the username is taken", async () => {
+		await client.signUp.email({
+			email: "signed-out-check@gmail.com",
+			username: "signed_out_check",
+			password: "new_password",
+			name: "signed-out-check",
+		});
+
+		const taken = await client.updateUser({
+			username: "signed_out_check",
+		});
+		expect(taken.error?.status).toBe(401);
+
+		// The username format is still checked before the session.
+		const tooShort = await client.updateUser({
+			username: "abc",
+		});
+		expect(tooShort.error?.status).toBe(400);
+		expect(tooShort.error?.code).toBe(
+			USERNAME_ERROR_CODES.USERNAME_TOO_SHORT.code,
+		);
 	});
 
 	it("should succeed on duplicate username in update-user if user is the same", async () => {
@@ -276,7 +356,7 @@ describe("username", async () => {
 		await client.signUp.email(
 			{
 				email: "display-test@email.com",
-				displayUsername: "Test Username",
+				displayUsername: "Test_Username",
 				password: "test-password",
 				name: "test-name",
 			},
@@ -292,8 +372,47 @@ describe("username", async () => {
 			},
 		});
 
-		expect(session?.user.username).toBe("test username");
-		expect(session?.user.displayUsername).toBe("Test Username");
+		expect(session?.user.username).toBe("test_username");
+		expect(session?.user.displayUsername).toBe("Test_Username");
+	});
+
+	it("should not store an invalid displayUsername-only value as username", async () => {
+		const headers = new Headers();
+		const res = await client.signUp.email(
+			{
+				email: "invalid-display-username@email.com",
+				displayUsername: "Invalid Username",
+				password: "test-password",
+				name: "test-name",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		expect(res.error).toBeNull();
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+
+		expect(session?.user.username).toBeNull();
+		expect(session?.user.displayUsername).toBe("Invalid Username");
+	});
+
+	it("should not replace an explicit empty username with displayUsername", async () => {
+		const res = await client.signUp.email({
+			email: "empty-username@email.com",
+			username: "",
+			displayUsername: "valid_username",
+			password: "test-password",
+			name: "test-name",
+		});
+
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe(USERNAME_ERROR_CODES.USERNAME_TOO_SHORT.code);
 	});
 
 	it("should preserve both username and displayUsername when both are provided", async () => {
@@ -439,11 +558,14 @@ describe("username with displayUsername validation", async () => {
 			name: "test-name",
 		});
 		expect(res.error).toBeNull();
+		expect(res.data?.user.username).toBeNull();
+		expect(res.data?.user.displayUsername).toBe("Valid_Display-123");
 	});
 
 	it("should reject invalid displayUsername", async () => {
 		const res = await client.signUp.email({
 			email: "display-invalid@email.com",
+			username: "invalid_display",
 			displayUsername: "Invalid Display!",
 			password: "test-password",
 			name: "test-name",
@@ -452,6 +574,19 @@ describe("username with displayUsername validation", async () => {
 		expect(res.error?.code).toBe(
 			USERNAME_ERROR_CODES.INVALID_DISPLAY_USERNAME.code,
 		);
+	});
+
+	it("should not validate inferred displayUsername during sign-up", async () => {
+		const res = await client.signUp.email({
+			email: "inferred-display@email.com",
+			username: "valid.username",
+			password: "test-password",
+			name: "test-name",
+		});
+
+		expect(res.error).toBeNull();
+		expect(res.data?.user.username).toBe("valid.username");
+		expect(res.data?.user.displayUsername).toBe("valid.username");
 	});
 
 	it("should update displayUsername with valid value", async () => {
@@ -501,6 +636,7 @@ describe("username with displayUsername validation", async () => {
 		await client.signUp.email(
 			{
 				email: "update-invalid@email.com",
+				username: "valid_name",
 				displayUsername: "Valid_Name",
 				password: "test-password",
 				name: "test-name",
@@ -615,6 +751,120 @@ describe("post normalization flow", async () => {
 	});
 });
 
+describe("username validation order", async () => {
+	// Shortens input so length limits differ between raw and normalized values.
+	const usernameNormalization = (username: string) =>
+		username.split(" ").join("").toLowerCase();
+
+	const createAuth = async (
+		validationOrder: "pre-normalization" | "post-normalization",
+	) => {
+		const { auth } = await getTestInstance({
+			plugins: [
+				username({
+					validationOrder: {
+						username: validationOrder,
+					},
+					usernameNormalization,
+				}),
+			],
+		});
+		return auth;
+	};
+
+	const accepted = [
+		{ validationOrder: "post-normalization", username: "Test User" },
+		{ validationOrder: "pre-normalization", username: "TestUser" },
+	] as const;
+
+	const rejected = [
+		{
+			validationOrder: "post-normalization",
+			username: "a b",
+			code: "USERNAME_TOO_SHORT",
+		},
+		{
+			validationOrder: "pre-normalization",
+			username: "Test User",
+			code: "INVALID_USERNAME",
+		},
+	] as const;
+
+	it.for(accepted)(
+		"should sign in with $username under $validationOrder",
+		async ({ validationOrder, username }) => {
+			const auth = await createAuth(validationOrder);
+			await auth.api.signUpEmail({
+				body: {
+					email: "test-user@email.com",
+					username: "TestUser",
+					password: "test-password",
+					name: "test-name",
+				},
+			});
+			await expect(
+				auth.api.signInUsername({
+					body: {
+						username,
+						password: "test-password",
+					},
+				}),
+			).resolves.toMatchObject({
+				user: { username: "testuser" },
+			});
+		},
+	);
+
+	it.for(rejected)(
+		"should reject sign-in with $username under $validationOrder",
+		async ({ validationOrder, username, code }) => {
+			const auth = await createAuth(validationOrder);
+			await expect(
+				auth.api.signInUsername({
+					body: {
+						username,
+						password: "test-password",
+					},
+				}),
+			).rejects.toMatchObject({
+				status: "UNPROCESSABLE_ENTITY",
+				body: { code },
+			});
+		},
+	);
+
+	it.for(accepted)(
+		"should report $username as available under $validationOrder",
+		async ({ validationOrder, username }) => {
+			const auth = await createAuth(validationOrder);
+			await expect(
+				auth.api.isUsernameAvailable({
+					body: {
+						username,
+					},
+				}),
+			).resolves.toEqual({ available: true });
+		},
+	);
+
+	it.for(rejected)(
+		"should reject availability of $username under $validationOrder",
+		async ({ validationOrder, username, code }) => {
+			const auth = await createAuth(validationOrder);
+			await expect(
+				auth.api.isUsernameAvailable({
+					body: {
+						username,
+					},
+				}),
+			).rejects.toMatchObject({
+				status: "UNPROCESSABLE_ENTITY",
+				body: { code },
+			});
+		},
+	);
+});
+
 describe("username email verification flow (no info leak)", async () => {
 	const { client } = await getTestInstance(
 		{
@@ -653,6 +903,223 @@ describe("username email verification flow (no info leak)", async () => {
 
 		expect(res.error?.status).toBe(403);
 		expect(res.error?.code).toBe("EMAIL_NOT_VERIFIED");
+	});
+});
+
+describe("immutable username", async () => {
+	const { client, sessionSetter } = await getTestInstance(
+		{
+			plugins: [
+				username({
+					immutableUsername: true,
+				}),
+			],
+		},
+		{
+			clientOptions: {
+				plugins: [usernameClient()],
+			},
+		},
+	);
+
+	it("should sign up with username when immutable username is enabled", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "immutable-test@example.com",
+				username: "immutable_user",
+				password: "password123",
+				name: "Immutable Test",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+		expect(session?.user.username).toBe("immutable_user");
+	});
+
+	it("should fail when trying to update username to a different value", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "immutable-update-test@example.com",
+				username: "immutable_update_user",
+				password: "password123",
+				name: "Immutable Update Test",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		const res = await client.updateUser({
+			username: "new_username_attempt",
+			fetchOptions: {
+				headers,
+			},
+		});
+
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe(
+			USERNAME_ERROR_CODES.USERNAME_IS_IMMUTABLE.code,
+		);
+	});
+
+	it("should succeed setting username if previously unset", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "immutable-update-unset-test@example.com",
+				password: "password123",
+				name: "Immutable Update Test",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		const res = await client.updateUser({
+			username: "new_username_previously_unset",
+			fetchOptions: {
+				headers,
+			},
+		});
+
+		expect(res.error).toBeNull();
+
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+		expect(session?.user.username).toBe("new_username_previously_unset");
+	});
+
+	it("should succeed when updating username to the same value", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "immutable-same-value@example.com",
+				username: "immutable_same_user",
+				password: "password123",
+				name: "Immutable Same Value Test",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		const res = await client.updateUser({
+			username: "immutable_same_user",
+			fetchOptions: {
+				headers,
+			},
+		});
+
+		expect(res.error).toBeNull();
+
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+		expect(session?.user.username).toBe("immutable_same_user");
+	});
+
+	it("should succeed when updating displayUsername even with immutable username", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "immutable-display-update@example.com",
+				username: "immutable_display_user",
+				displayUsername: "Original Display",
+				password: "password123",
+				name: "Immutable Display Update Test",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		const res = await client.updateUser({
+			displayUsername: "Updated Display Name",
+			fetchOptions: {
+				headers,
+			},
+		});
+
+		expect(res.error).toBeNull();
+
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+		expect(session?.user.username).toBe("immutable_display_user");
+		expect(session?.user.displayUsername).toBe("Updated Display Name");
+	});
+});
+
+describe("immutable username with a custom normalization", async () => {
+	const { client, sessionSetter } = await getTestInstance(
+		{
+			plugins: [
+				username({
+					immutableUsername: true,
+					usernameNormalization: (username) =>
+						username.replaceAll("_", "").toLowerCase(),
+				}),
+			],
+		},
+		{
+			clientOptions: {
+				plugins: [usernameClient()],
+			},
+		},
+	);
+
+	it("should fail when the new username normalizes to an empty string", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "immutable-empty-test@example.com",
+				username: "immutable_empty_user",
+				password: "password123",
+				name: "Immutable Empty Test",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		const res = await client.updateUser({
+			username: "___",
+			fetchOptions: {
+				headers,
+			},
+		});
+
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe(
+			USERNAME_ERROR_CODES.USERNAME_IS_IMMUTABLE.code,
+		);
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+		expect(session?.user.username).toBe("immutableemptyuser");
 	});
 });
 
@@ -704,3 +1171,362 @@ describe("username sign-in verify-email callbackURL", async () => {
 		);
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/10312
+ */
+describe("username with displayUsername disabled", async () => {
+	const { client, sessionSetter } = await getTestInstance(
+		{
+			plugins: [
+				username({
+					displayUsername: false,
+				}),
+			],
+		},
+		{
+			clientOptions: {
+				plugins: [usernameClient({ displayUsername: false })],
+			},
+		},
+	);
+
+	it("should sign up and normalize username without writing displayUsername", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "no-display@example.com",
+				username: "No_Display_User",
+				password: "new-password",
+				name: "No Display",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+		expect(session?.user.username).toBe("no_display_user");
+		expect("displayUsername" in (session?.user ?? {})).toBe(false);
+		// @ts-expect-error displayUsername should be excluded from inferred types
+		expect(session?.user.displayUsername).toBeUndefined();
+	});
+
+	it("should update username without writing displayUsername", async () => {
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "no-display-update@example.com",
+				username: "update_no_display",
+				password: "new-password",
+				name: "Update No Display",
+			},
+			{
+				onSuccess: sessionSetter(headers),
+			},
+		);
+
+		const res = await client.updateUser({
+			username: "Updated_No_Display",
+			fetchOptions: {
+				headers,
+			},
+		});
+		expect(res.error).toBeNull();
+
+		const session = await client.getSession({
+			fetchOptions: {
+				headers,
+				throw: true,
+			},
+		});
+		expect(session?.user.username).toBe("updated_no_display");
+		expect("displayUsername" in (session?.user ?? {})).toBe(false);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/10312
+ */
+describe("username with displayUsername disabled and a validator", async () => {
+	const { client } = await getTestInstance(
+		{
+			plugins: [
+				username({
+					displayUsername: false,
+					displayUsernameValidator: (displayUsername) =>
+						/^[a-zA-Z0-9_-]+$/.test(displayUsername),
+				}),
+			],
+		},
+		{
+			clientOptions: {
+				plugins: [usernameClient({ displayUsername: false })],
+			},
+		},
+	);
+
+	it("should not validate displayUsername from the body when the field is disabled", async () => {
+		const res = await client.signUp.email({
+			email: "disabled-validator@example.com",
+			username: "disabled_validator_user",
+			password: "new-password",
+			name: "Disabled Validator",
+			// displayUsername is disabled, so an invalid value must not be rejected
+			displayUsername: "Invalid Display!",
+		} as Parameters<typeof client.signUp.email>[0]);
+
+		expect(res.error).toBeNull();
+		expect(res.data?.user.username).toBe("disabled_validator_user");
+		expect("displayUsername" in (res.data?.user ?? {})).toBe(false);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11323
+ */
+describe("username sign-in password length", async () => {
+	const hash = vi.fn(async (password: string) => `hashed:${password}`);
+	const verify = vi.fn(
+		async ({ hash, password }: { hash: string; password: string }) =>
+			hash === `hashed:${password}`,
+	);
+	const { auth } = await getTestInstance({
+		emailAndPassword: {
+			enabled: true,
+			password: { hash, verify },
+		},
+		plugins: [username()],
+	});
+
+	it("should reject a password longer than maxPasswordLength before hashing", async () => {
+		await auth.api.signUpEmail({
+			body: {
+				email: "long-password@test.com",
+				password: "password",
+				name: "Long Password",
+				username: "long_password",
+			},
+		});
+		hash.mockClear();
+		verify.mockClear();
+
+		await expect(
+			auth.api.signInUsername({
+				body: {
+					username: "long_password",
+					password: "x".repeat(129),
+				},
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: { code: "PASSWORD_TOO_LONG" },
+		});
+
+		expect(hash).not.toHaveBeenCalled();
+		expect(verify).not.toHaveBeenCalled();
+	});
+});
+
+describe("username social sign-up", async () => {
+	const { client } = await getTestInstance(
+		{
+			plugins: [username()],
+			socialProviders: {
+				google: {
+					clientId: "test",
+					clientSecret: "test",
+					verifyIdToken: async () => true,
+					mapProfileToUser: () => ({
+						username: "social_user",
+					}),
+				},
+			},
+		},
+		{
+			disableTestUser: true,
+		},
+	);
+
+	it("should create a user whose username is mapped from the profile", async () => {
+		const idToken = new UnsecuredJWT({
+			sub: "google-sub",
+			email: "social-user@test.com",
+			email_verified: true,
+			name: "Social User",
+		}).encode();
+
+		const res = await client.signIn.social({
+			provider: "google",
+			idToken: {
+				token: idToken,
+			},
+		});
+
+		expect(res.data).toMatchObject({
+			user: {
+				email: "social-user@test.com",
+			},
+		});
+	});
+});
+
+describe("username with a request that has no body", async () => {
+	const { auth } = await getTestInstance(
+		{
+			plugins: [username()],
+		},
+		{
+			disableTestUser: true,
+		},
+	);
+
+	it.each([
+		["/sign-up/email", undefined],
+		["/update-user", undefined],
+		["/sign-up/email", "null"],
+		["/update-user", "null"],
+	])("should answer %s with 400 when the body is %s", async (path, body) => {
+		const response = await auth.handler(
+			new Request(`http://localhost:3000/api/auth${path}`, {
+				method: "POST",
+				headers: body
+					? {
+							"content-type": "application/json",
+						}
+					: undefined,
+				body,
+			}),
+		);
+
+		expect(response.status).toBe(400);
+	});
+});
+
+/**
+ * `getTestInstance` always registers its own `bearer()` first, so these
+ * instances are built directly to control the plugin order.
+ */
+describe.each(["bearer listed first", "username listed first"])(
+	"immutable username with a bearer token (%s)",
+	async (order) => {
+		const immutableUsername = username({
+			immutableUsername: true,
+		});
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			database: memoryAdapter({
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			}),
+			emailAndPassword: {
+				enabled: true,
+			},
+			plugins:
+				order === "bearer listed first"
+					? [bearer(), immutableUsername]
+					: [immutableUsername, bearer()],
+		});
+
+		const signUp = await auth.api.signUpEmail({
+			body: {
+				email: "immutable-bearer@example.com",
+				username: "first_name",
+				password: "password123",
+				name: "Immutable Bearer",
+			},
+			returnHeaders: true,
+		});
+		const token = signUp.headers.get("set-auth-token") ?? "";
+		const sessionCookie = parseSetCookieHeader(
+			signUp.headers.get("set-cookie") ?? "",
+		).get("better-auth.session_token");
+		const cookie = `better-auth.session_token=${sessionCookie?.value}`;
+
+		const updateUsername = async (
+			headers: Record<string, string>,
+			value: string,
+		) => {
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/update-user", {
+					method: "POST",
+					headers: {
+						...headers,
+						"content-type": "application/json",
+					},
+					body: JSON.stringify({
+						username: value,
+					}),
+				}),
+			);
+			const body = (await res.json()) as {
+				code?: string;
+			};
+			return res.ok ? "ok" : body.code;
+		};
+
+		const currentUsername = async () => {
+			const session = await auth.api.getSession({
+				headers: new Headers({
+					cookie,
+				}),
+			});
+			return session?.user.username;
+		};
+
+		it("should accept the user's own username sent with a bearer token", async () => {
+			const result = await updateUsername(
+				{
+					authorization: `Bearer ${token}`,
+				},
+				"first_name",
+			);
+			expect(result).toBe("ok");
+		});
+
+		it("should refuse a username change sent with the session cookie", async () => {
+			const result = await updateUsername(
+				{
+					cookie,
+				},
+				"second_name",
+			);
+			expect(result).toBe(USERNAME_ERROR_CODES.USERNAME_IS_IMMUTABLE.code);
+		});
+
+		it("should refuse the same username change sent with a bearer token", async () => {
+			const result = await updateUsername(
+				{
+					authorization: `Bearer ${token}`,
+				},
+				"second_name",
+			);
+			expect(result).toBe(USERNAME_ERROR_CODES.USERNAME_IS_IMMUTABLE.code);
+			expect(await currentUsername()).toBe("first_name");
+		});
+
+		it("should refuse the same username change through auth.api with a bearer token", async () => {
+			await expect(
+				auth.api.updateUser({
+					body: {
+						username: "third_name",
+					},
+					headers: new Headers({
+						authorization: `Bearer ${token}`,
+					}),
+				}),
+			).rejects.toMatchObject({
+				body: {
+					code: USERNAME_ERROR_CODES.USERNAME_IS_IMMUTABLE.code,
+				},
+			});
+			expect(await currentUsername()).toBe("first_name");
+		});
+	},
+);
