@@ -151,8 +151,8 @@ export interface PasskeyOptions {
 	/**
 	 * Allow customization of the authenticatorSelection options
 	 * during passkey registration. Its `userVerification` also applies to
-	 * sign-in unless `registration.userVerification` or
-	 * `authentication.userVerification` overrides it for that ceremony.
+	 * sign-in. `registration.userVerification` overrides it for registration
+	 * only. To change it for sign-in, set `authentication.userVerification`.
 	 */
 	authenticatorSelection?: AuthenticatorSelectionCriteria | undefined;
 	/**
