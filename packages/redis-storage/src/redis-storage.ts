@@ -167,7 +167,8 @@ return 1
 				value,
 				...(seconds === undefined ? [] : [seconds]),
 			);
-			return result === 1;
+			// ioredis returns "1" instead of 1 when `stringNumbers` is enabled.
+			return Number(result) === 1;
 		},
 
 		async set(key: string, value: string, ttl?: number | undefined) {

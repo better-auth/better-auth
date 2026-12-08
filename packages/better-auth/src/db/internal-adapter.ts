@@ -305,12 +305,17 @@ export const createInternalAdapter = (
 		);
 	}
 
-	async function getPendingRevocations(create = false) {
+	async function getActiveTransaction() {
 		const storage = await getCurrentDBAdapterAsyncLocalStorage().catch(
 			() => null,
 		);
 		const transaction = storage?.getStore();
-		if (!transaction?.isTransactionActive) return;
+		return transaction?.isTransactionActive ? transaction : undefined;
+	}
+
+	async function getPendingRevocations(create = false) {
+		const transaction = await getActiveTransaction();
+		if (!transaction) return;
 		let pending = pendingRevocations.get(transaction);
 		if (create && !pending) {
 			pending = new Map();
@@ -842,6 +847,9 @@ export const createInternalAdapter = (
 				return ctx?.headers || ctx?.request?.headers;
 			})();
 			const storeInDb = options.session?.storeSessionInDatabase;
+			const inTransaction = secondaryStorage
+				? !!(await getActiveTransaction())
+				: false;
 			// Deferring is only safe when the database can serve the session. When
 			// secondary storage is the session store, its write is the session
 			// itself and must fail inside the caller's transaction.
@@ -904,17 +912,18 @@ export const createInternalAdapter = (
 								const sessionData = sessionRecord as Session;
 								const session = { ...sessionData, createdAt: data.createdAt };
 								const user = await findUser(session.userId);
-								if (!pending && !deferMirror) {
+								if (!inTransaction && !deferMirror) {
 									await writeCachedSession({ session, user, revocation }, true);
 									return sessionData;
 								}
 
-								// Primary storage must accept the replacement before SQL can
-								// commit. Publish it under its readable key once stamped.
+								// A rollback must not leave a readable session, so it is
+								// published only after commit. When secondary storage is the
+								// session store, stage it now so a storage failure still rolls
+								// back the transaction.
 								const stageKey = `pending-session-${session.token}`;
 								const ttl = getSessionTTLSeconds(new Date(session.expiresAt));
-								const stage =
-									pending && !databaseSessionFallbackEnabled && ttl > 0;
+								const stage = !databaseSessionFallbackEnabled && ttl > 0;
 								const cleanup = async () => {
 									if (stage) await secondaryStorage.delete(stageKey);
 								};

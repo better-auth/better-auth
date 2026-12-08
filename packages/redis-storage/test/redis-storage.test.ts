@@ -28,6 +28,23 @@ describe("redisStorage", () => {
 		expect(evalScript).toHaveBeenCalledTimes(2);
 	});
 
+	it("reads string script results from clients with stringNumbers enabled", async () => {
+		const evalScript = vi
+			.fn()
+			.mockResolvedValueOnce("1")
+			.mockResolvedValueOnce("0");
+		const storage = redisStorage({
+			client: { eval: evalScript } as unknown as Redis,
+		});
+
+		await expect(
+			storage.compareAndSet("generation", null, "next"),
+		).resolves.toBe(true);
+		await expect(
+			storage.compareAndSet("generation", "current", "next"),
+		).resolves.toBe(false);
+	});
+
 	it("sets a bounded TTL for fractional seconds and preserves an omitted TTL", async () => {
 		const set = vi.fn();
 		const setex = vi.fn();

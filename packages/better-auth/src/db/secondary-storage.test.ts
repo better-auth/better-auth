@@ -469,6 +469,58 @@ describe("secondary storage - session cache consistency", () => {
 		expect(store.has(next.token)).toBe(true);
 	});
 
+	it.each([
+		{ name: "secondary storage only", session: {}, staged: true },
+		{
+			name: "database fallback",
+			session: { storeSessionInDatabase: true },
+			staged: false,
+		},
+		{
+			name: "preserved database sessions",
+			session: {
+				storeSessionInDatabase: true,
+				preserveSessionInDatabase: true,
+			},
+			staged: true,
+		},
+	])(
+		"publishes a session created in a transaction only after commit ($name)",
+		async ({ session, staged }) => {
+			const store = new Map<string, string>();
+			const { auth, signInWithTestUser } = await getTestInstance(
+				{ secondaryStorage: createStringSecondaryStorage(store), session },
+				{ transaction: true },
+			);
+			const { internalAdapter, adapter } = await auth.$context;
+			const { user } = await signInWithTestUser();
+			const keys = [...store.keys()];
+			let rolledBack: Session | undefined;
+
+			await expect(
+				runWithTransaction(adapter, async () => {
+					rolledBack = await internalAdapter.createSession(user.id);
+					expect(store.has(rolledBack.token)).toBe(false);
+					expect(store.has(`pending-session-${rolledBack.token}`)).toBe(staged);
+					throw new Error("cancel transaction");
+				}),
+			).rejects.toThrow("cancel transaction");
+
+			expect([...store.keys()]).toEqual(keys);
+			await expect(
+				internalAdapter.findSession(rolledBack!.token),
+			).resolves.toBeNull();
+
+			const committed = await runWithTransaction(adapter, () =>
+				internalAdapter.createSession(user.id),
+			);
+			expect(store.has(`pending-session-${committed.token}`)).toBe(false);
+			await expect(
+				internalAdapter.findSession(committed.token),
+			).resolves.toMatchObject({ session: { token: committed.token } });
+		},
+	);
+
 	it.each(["deleteSession", "deleteSessions"] as const)(
 		"commits %s to the database before evicting the cache",
 		async (method) => {

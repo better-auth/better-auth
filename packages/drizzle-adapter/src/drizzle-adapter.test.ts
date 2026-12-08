@@ -353,6 +353,73 @@ describe("drizzle-adapter", () => {
 		});
 	});
 
+	describe.each([
+		{ relations: "Relations v1", adapterFactory: drizzleAdapter },
+		{ relations: "Relations v2", adapterFactory: drizzleRelationsV2Adapter },
+	])("MySQL update re-read ($relations)", ({ adapterFactory }) => {
+		const sessionTable = pgTable("session", {
+			id: text("id"),
+			token: text("token"),
+			userId: text("userId"),
+			ipAddress: text("ipAddress"),
+			userAgent: text("userAgent"),
+			expiresAt: timestamp("expiresAt"),
+			createdAt: timestamp("createdAt"),
+			updatedAt: timestamp("updatedAt"),
+		});
+
+		it("keeps range guards and follows updated equality fields", async () => {
+			const now = new Date("2026-01-01T00:00:00.000Z");
+			const extended = new Date("2026-01-08T00:00:00.000Z");
+			const row = { id: "session-1", token: "rotated", expiresAt: extended };
+			const rereadWhere = vi.fn((..._args: unknown[]) =>
+				Promise.resolve([row]),
+			);
+			const db = {
+				_: { fullSchema: { session: sessionTable } },
+				update: vi.fn().mockReturnValue({
+					set: vi.fn().mockReturnValue({
+						where: vi.fn().mockReturnValue({
+							execute: vi.fn().mockResolvedValue([{ affectedRows: 1 }]),
+						}),
+					}),
+				}),
+				select: vi.fn().mockReturnValue({
+					from: vi.fn().mockReturnValue({ where: rereadWhere }),
+				}),
+			} satisfies DB;
+			const adapter = adapterFactory(db, { provider: "mysql" })({
+				secret: "test-secret-that-is-at-least-32-chars-long!!",
+			});
+
+			const result = await adapter.update({
+				model: "session",
+				where: [
+					{ field: "token", value: "original" },
+					{ field: "expiresAt", value: now, operator: "gt" },
+				],
+				update: { token: "rotated", expiresAt: extended },
+			});
+
+			expect(result).toEqual(row);
+			const params = rereadWhere.mock.calls[0]!.flatMap((clause) =>
+				flattenParams(clause as SQL),
+			);
+			// `expiresAt > extended` would exclude the row that was just updated.
+			expect(params).toContainEqual(now);
+			expect(params).not.toContainEqual(extended);
+			expect(params).toContain("rotated");
+			expect(params).not.toContain("original");
+		});
+
+		function flattenParams(expr: SQL): unknown[] {
+			return expr.queryChunks.flatMap((chunk) => {
+				if (is(chunk, SQL)) return flattenParams(chunk);
+				return is(chunk, Param) ? [chunk.value] : [];
+			});
+		}
+	});
+
 	describe("updateMany affected-row count", () => {
 		const defaultSecret = "test-secret-that-is-at-least-32-chars-long!!";
 		const userTable = pgTable("user", {
