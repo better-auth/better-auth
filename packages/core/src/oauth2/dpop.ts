@@ -7,6 +7,7 @@ import {
 	jwtVerify,
 } from "jose";
 import type { SecondaryStorage } from "../db/type";
+import { hasPrivateJwkMember } from "./jwk";
 
 export const DPOP_AUTHORIZATION_SCHEME = "DPoP";
 export const BEARER_AUTHORIZATION_SCHEME = "Bearer";
@@ -22,18 +23,6 @@ export const DPOP_SIGNING_ALGORITHMS = [
 
 const DEFAULT_DPOP_PROOF_MAX_AGE_SECONDS = 300;
 const MAX_DPOP_JTI_LENGTH = 512;
-
-const JWK_PRIVATE_FIELDS = new Set([
-	"d",
-	"p",
-	"q",
-	"dp",
-	"dq",
-	"qi",
-	"oth",
-	"k",
-	"priv",
-]);
 
 export type DpopSigningAlgorithm = (typeof DPOP_SIGNING_ALGORITHMS)[number];
 
@@ -319,13 +308,11 @@ function assertPublicJwk(jwk: JWK | undefined): asserts jwk is JWK {
 			"DPoP proof jwk must be asymmetric",
 		);
 	}
-	for (const field of JWK_PRIVATE_FIELDS) {
-		if (field in jwk) {
-			throw createDpopProofError(
-				"invalid_dpop_proof",
-				"DPoP proof jwk must not contain private key material",
-			);
-		}
+	if (hasPrivateJwkMember(jwk)) {
+		throw createDpopProofError(
+			"invalid_dpop_proof",
+			"DPoP proof jwk must not contain private key material",
+		);
 	}
 }
 
