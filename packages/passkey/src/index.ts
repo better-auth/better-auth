@@ -59,8 +59,21 @@ function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
 	}
 }
 
+function assertExpectedRPID(expectedRPID: PasskeyOptions["expectedRPID"]) {
+	if (expectedRPID === undefined) return;
+	// The verifier skips the RP ID check for an empty value.
+	const rpIDs =
+		typeof expectedRPID === "string" ? [expectedRPID] : expectedRPID;
+	if (rpIDs.length === 0 || rpIDs.some((rpID) => !rpID)) {
+		throw new BetterAuthError(
+			"passkey: expectedRPID must be a non-empty RP ID or a list of non-empty RP IDs",
+		);
+	}
+}
+
 export const passkey = (options?: PasskeyOptions | undefined) => {
 	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
+	assertExpectedRPID(options?.expectedRPID);
 	const opts = {
 		origin: null,
 		...options,

@@ -457,6 +457,29 @@ export const passkeyTableFields = [
 **rpID**: A unique identifier for your website based on your auth server origin.
 `'localhost'` is okay for local dev. RP ID can be formed by discarding zero or more labels from the left of its effective domain
 until it hits an effective TLD. So `www.example.com` can use the RP IDs `www.example.com` or `example.com`. But not `com`, because that's an eTLD.
+Defaults to the hostname of `baseURL`, or `localhost` if `baseURL` is unset.
+
+**expectedRPID**: The RP ID, or list of RP IDs, that a passkey response may be bound to. Defaults to `rpID`. Set it when the RP ID hash in the authenticator data differs from the RP ID sent in the passkey options.
+
+For example, a Chrome extension page must send its bare extension ID as the RP ID, but Chrome binds the passkey to the extension origin, `chrome-extension://<id>`:
+
+```ts title="auth.ts"
+const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
+
+betterAuth({
+  trustedOrigins: [`chrome-extension://${EXTENSION_ID}`],
+  plugins: [
+    passkey({
+      rpID: EXTENSION_ID,
+      expectedRPID: `chrome-extension://${EXTENSION_ID}`,
+    }),
+  ],
+});
+```
+
+`expectedRPID` changes only the RP ID check. List the extension origin exactly in `trustedOrigins` as well. Otherwise, Better Auth's origin check rejects the extension's verify request with a 403 `INVALID_ORIGIN` error before the passkey plugin runs. The passkey `origin` option cannot replace that entry. It only narrows which origins the passkey check accepts.
+
+A list accepts a response bound to any of its RP IDs for every challenge, so list only RP IDs that your app controls. The plugin throws at startup for an empty string, an empty list, or an empty entry.
 
 **rpName**: Human-readable title for your website.
 
@@ -468,7 +491,7 @@ passkey({
 });
 ```
 
-When `rpID` is set and a wildcard in `baseURL.allowedHosts` covers it, the default changes. Every host under that wildcard can create passkey responses for the shared `rpID`, and the client picks the host it sends. So the plugin ignores the request host. It accepts the origin the passkey reports only when that exact origin is trusted:
+When a wildcard in `baseURL.allowedHosts` covers a set `rpID` or any RP ID in `expectedRPID`, the default changes. Every host under that wildcard can create passkey responses for the shared RP ID, and the client picks the host it sends. So the plugin ignores the request host. It accepts the origin the passkey reports only when that exact origin is trusted:
 
 * an exact entry in `baseURL.allowedHosts`, such as `example.com`
 * the `baseURL.fallback` origin
