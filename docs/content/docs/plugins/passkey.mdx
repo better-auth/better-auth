@@ -139,7 +139,7 @@ To add or register a passkey make sure a user is authenticated and then call the
   ```ts
   type addPasskey = {
       /**
-       * An optional label for the passkey, shown when users manage their passkeys. It does not change the account name an authenticator or password manager shows, which comes from the user's name (or ID). If not provided, the passkey is stored without a name
+       * An optional label for the passkey, shown when users manage their passkeys. It does not change the account name an authenticator or password manager shows, which is the user's email (or user ID). If not provided, the passkey is stored without a name
       */
       name?: string = "example-passkey-name"
       /**
