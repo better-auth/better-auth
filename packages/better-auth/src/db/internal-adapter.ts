@@ -136,7 +136,7 @@ export const createInternalAdapter = (
 	 * or `deleteUserSessions` sweeping a user's accumulated preserved rows) would
 	 * re-match it and re-fire the hooks, re-dispatching back-channel logout.
 	 */
-	const endPreservedSessions = (
+	const endPreservedSessions = async (
 		where: Where[],
 		afterEnd?: () => Promise<void>,
 	) => {
@@ -144,17 +144,36 @@ export const createInternalAdapter = (
 			...where,
 			{ field: "expiresAt", value: new Date(), operator: "gt" },
 		];
-		return deleteManyWithHooks(liveSessions, "session", {
-			fn: async () => {
-				await (await getCurrentAdapter(adapter)).updateMany({
-					model: "session",
-					where: liveSessions,
-					update: { expiresAt: new Date() },
-				});
-			},
-			executeMainFn: false,
-			onDeleted: afterEnd,
-		});
+		const inTransaction = Boolean(await getActiveTransaction());
+		let evicted = false;
+		const runAfterEnd = afterEnd
+			? async () => {
+					if (evicted) return;
+					evicted = true;
+					await afterEnd();
+				}
+			: undefined;
+		try {
+			return await deleteManyWithHooks(liveSessions, "session", {
+				fn: async () => {
+					await (await getCurrentAdapter(adapter)).updateMany({
+						model: "session",
+						where: liveSessions,
+						update: { expiresAt: new Date() },
+					});
+				},
+				executeMainFn: false,
+				onDeleted: runAfterEnd,
+			});
+		} catch (error) {
+			// Outside a transaction, secondary storage is authoritative when
+			// database rows are kept for audit. Still evict the cached session
+			// even if the audit-row update fails, then rethrow the DB error.
+			if (!inTransaction && runAfterEnd) {
+				await runAfterEnd();
+			}
+			throw error;
+		}
 	};
 
 	async function refreshUserSessions({ id: userId }: User) {
@@ -327,10 +346,11 @@ export const createInternalAdapter = (
 	function nextRevocationGeneration(
 		current: StoredRevocationGeneration | null,
 		ttl: number,
+		freshEpoch = false,
 	) {
 		const now = Date.now();
 		const next: StoredRevocationGeneration = {
-			epoch: current?.epoch ?? generateId(),
+			epoch: freshEpoch ? generateId() : (current?.epoch ?? generateId()),
 			seq: (current?.seq ?? 0) + 1,
 			// The lifetime is stored in the value so an advance never shortens it.
 			expiresAt: Math.max(current?.expiresAt ?? 0, now + ttl * 1000),
@@ -383,11 +403,14 @@ export const createInternalAdapter = (
 			);
 		}
 		// Without compareAndSet, updates are serialized only in this instance.
-		// Across instances the read and write are still separate.
+		// Across instances the read and write are still separate, so mint a fresh
+		// epoch on every advance; a delayed write from another instance cannot
+		// match an earlier session's epoch and reactivate it.
 		return withStorageLock(revocationGenerationLocks, userId, async () => {
 			const next = nextRevocationGeneration(
 				await getRevocationGeneration(userId),
 				ttl,
+				true,
 			);
 			await secondaryStorage.set(key, next.value, next.ttl);
 			return next.generation;

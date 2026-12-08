@@ -313,6 +313,72 @@ describe("secondary storage - session cache consistency", () => {
 		}
 	});
 
+	it("mints a fresh epoch without compareAndSet so a delayed revocation write cannot reactivate a revoked session", async () => {
+		const store = new Map<string, string>();
+		const delayedSetStarted = Promise.withResolvers<void>();
+		const releaseDelayedSet = Promise.withResolvers<void>();
+
+		const { auth: authA, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { auth: authB } = await getTestInstance({
+			secondaryStorage: {
+				...createStringSecondaryStorage(store),
+				async set(key, value) {
+					if (key.startsWith("revoked-sessions-gen-")) {
+						delayedSetStarted.resolve();
+						await releaseDelayedSet.promise;
+					}
+					store.set(key, value);
+				},
+			},
+		});
+
+		const { internalAdapter: adapterA } = await authA.$context;
+		const { internalAdapter: adapterB } = await authB.$context;
+		const user = (await adapterA.findUserByEmail(testUser.email))!.user;
+		const genKey = `revoked-sessions-gen-${user.id}`;
+
+		// Establish initial generation (seq 1).
+		await adapterA.deleteUserSessions(user.id);
+		expect(JSON.parse(store.get(genKey)!)).toMatchObject({ seq: 1 });
+
+		// Instance B reads seq 1 and prepares a seq 2 write, then stalls before storing it.
+		const delayedRevocation = adapterB.deleteUserSessions(user.id);
+		await delayedSetStarted.promise;
+		try {
+			// Meanwhile Instance A advances to seq 2, issues a session at that generation,
+			// and then revokes it by advancing to seq 3.
+			await adapterA.deleteUserSessions(user.id);
+			const intermediate = await adapterA.createSession(user.id);
+			const intermediateGen = JSON.parse(store.get(genKey)!);
+			expect(intermediateGen).toMatchObject({ seq: 2 });
+			// Drop from the active-session index so liveness relies on the generation check.
+			store.delete(`active-sessions-${user.id}`);
+
+			await adapterA.deleteUserSessions(user.id);
+			expect(JSON.parse(store.get(genKey)!)).toMatchObject({ seq: 3 });
+
+			// Release Instance B's delayed seq 2 write, overwriting seq 3.
+			releaseDelayedSet.resolve();
+			await delayedRevocation;
+
+			const overwritten = JSON.parse(store.get(genKey)!);
+			expect(overwritten.seq).toBe(2);
+			expect(overwritten.epoch).not.toBe(intermediateGen.epoch);
+			expect(store.has(intermediate.token)).toBe(true);
+			await expect(
+				adapterA.findSession(intermediate.token),
+			).resolves.toBeNull();
+			await expect(
+				adapterA.findSessions([intermediate.token]),
+			).resolves.toEqual([]);
+		} finally {
+			releaseDelayedSet.resolve();
+			await delayedRevocation;
+		}
+	});
+
 	/** @see SecondaryStorage.compareAndSet */
 	it("retries the revocation generation when another process advances it first", async () => {
 		const store = new Map<string, string>();
@@ -1106,6 +1172,124 @@ describe("secondary storage - storeSessionInDatabase", () => {
 			// otherwise re-dispatch back-channel logout.
 			await (await auth.$context).internalAdapter.deleteSession(token);
 			expect(deletedSessionIds).toHaveLength(1);
+		});
+
+		it("evicts cached sessions even when the audit-row update fails outside a transaction", async () => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: {
+					storeSessionInDatabase: true,
+					preserveSessionInDatabase: true,
+				},
+				rateLimit: { enabled: false },
+			});
+			const ctx = await auth.$context;
+
+			// 1. deleteSession still evicts secondary storage and rethrows the DB error.
+			const { headers: h1 } = await signInWithTestUser();
+			const token1 = (
+				await client.getSession({ fetchOptions: { headers: h1 } })
+			).data!.session.token;
+			expect(store.has(token1)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			await expect(ctx.internalAdapter.deleteSession(token1)).rejects.toThrow(
+				"db unavailable",
+			);
+			expect(store.has(token1)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token1)).resolves.toBeNull();
+
+			// 2. /sign-out swallows the DB error, but the session cannot be replayed.
+			const { headers: h2 } = await signInWithTestUser();
+			const token2 = (
+				await client.getSession({ fetchOptions: { headers: h2 } })
+			).data!.session.token;
+			expect(store.has(token2)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			const signOutRes = await client.signOut({
+				fetchOptions: { headers: h2 },
+			});
+			expect(signOutRes.data?.success).toBe(true);
+			expect(store.has(token2)).toBe(false);
+			expect(
+				(await client.getSession({ fetchOptions: { headers: h2 } })).data,
+			).toBeNull();
+
+			// 3. deleteSessions and deleteUserSessions also evict on audit-row failure.
+			const { headers: h3, user } = await signInWithTestUser();
+			const token3 = (
+				await client.getSession({ fetchOptions: { headers: h3 } })
+			).data!.session.token;
+			expect(store.has(token3)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			await expect(
+				ctx.internalAdapter.deleteSessions([token3]),
+			).rejects.toThrow("db unavailable");
+			expect(store.has(token3)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token3)).resolves.toBeNull();
+
+			const { headers: h4 } = await signInWithTestUser();
+			const token4 = (
+				await client.getSession({ fetchOptions: { headers: h4 } })
+			).data!.session.token;
+			expect(store.has(token4)).toBe(true);
+
+			vi.spyOn(ctx.adapter, "updateMany").mockRejectedValueOnce(
+				new Error("db unavailable"),
+			);
+			await expect(
+				ctx.internalAdapter.deleteUserSessions(user.id),
+			).rejects.toThrow("db unavailable");
+			expect(store.has(token4)).toBe(false);
+			await expect(ctx.internalAdapter.findSession(token4)).resolves.toBeNull();
+		});
+
+		it("keeps cached sessions when a preserved audit-row update fails inside a rolled-back transaction", async () => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: {
+					storeSessionInDatabase: true,
+					preserveSessionInDatabase: true,
+				},
+				rateLimit: { enabled: false },
+			});
+			const ctx = await auth.$context;
+
+			const { headers } = await signInWithTestUser();
+			const token = (await client.getSession({ fetchOptions: { headers } }))
+				.data!.session.token;
+			expect(store.has(token)).toBe(true);
+
+			const baseTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+			vi.spyOn(ctx.adapter, "transaction").mockImplementationOnce((cb) =>
+				baseTransaction(async (tx) => {
+					vi.spyOn(tx, "updateMany").mockRejectedValueOnce(
+						new Error("tx failed"),
+					);
+					return cb(tx);
+				}),
+			);
+
+			await expect(
+				runWithTransaction(ctx.adapter, async () => {
+					await ctx.internalAdapter.deleteSession(token);
+				}),
+			).rejects.toThrow("tx failed");
+
+			expect(store.has(token)).toBe(true);
+			await expect(
+				ctx.internalAdapter.findSession(token),
+			).resolves.not.toBeNull();
 		});
 	});
 });
