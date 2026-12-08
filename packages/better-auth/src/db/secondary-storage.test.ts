@@ -62,6 +62,33 @@ function createParsedSecondaryStorage(
 	};
 }
 
+/**
+ * Adds an atomic `compareAndSet` to a string store. The comparison and write
+ * run without an `await` between them.
+ */
+function withCompareAndSet(
+	store: Map<string, string>,
+	storage: SecondaryStorage = createStringSecondaryStorage(store),
+	ttls?: Map<string, number | undefined>,
+): SecondaryStorage {
+	return {
+		...storage,
+		compareAndSet: vi.fn(
+			async (
+				key: string,
+				expected: string | null,
+				value: string,
+				ttl?: number,
+			) => {
+				if ((store.get(key) ?? null) !== expected) return false;
+				store.set(key, value);
+				ttls?.set(key, ttl);
+				return true;
+			},
+		),
+	};
+}
+
 describe("secondary storage - get returns JSON string", async () => {
 	const store = new Map<string, string>();
 
@@ -245,20 +272,14 @@ describe("secondary storage - session cache consistency", () => {
 		const { auth, testUser } = await getTestInstance({
 			secondaryStorage: {
 				...createStringSecondaryStorage(store),
-				async advanceSessionGeneration(key, epoch) {
-					const current = safeJSONParse<{ epoch: string; seq: number }>(
-						store.get(key),
-					);
-					const next = {
-						epoch: current?.epoch ?? epoch,
-						seq: (current?.seq ?? 0) + 1,
-					};
-					store.set(key, JSON.stringify(next));
-					if (next.seq === 1) {
+				async compareAndSet(key, expected, value) {
+					if ((store.get(key) ?? null) !== expected) return false;
+					store.set(key, value);
+					if (JSON.parse(value).seq === 1) {
 						firstAdvanced.resolve();
 						await releaseFirst.promise;
 					}
-					return next;
+					return true;
 				},
 			},
 		});
@@ -290,6 +311,100 @@ describe("secondary storage - session cache consistency", () => {
 			releaseFirst.resolve();
 			await first;
 		}
+	});
+
+	/** @see SecondaryStorage.compareAndSet */
+	it("retries the revocation generation when another process advances it first", async () => {
+		const store = new Map<string, string>();
+		const ttls = new Map<string, number | undefined>();
+		const storage = withCompareAndSet(store, undefined, ttls);
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: storage,
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		const old = await internalAdapter.createSession(user.id);
+		const key = `revoked-sessions-gen-${user.id}`;
+		const otherExpiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
+		const competing = JSON.stringify({
+			epoch: "other",
+			seq: 5,
+			expiresAt: otherExpiresAt,
+		});
+		const compareAndSet = vi.mocked(storage.compareAndSet!);
+		const atomic = compareAndSet.getMockImplementation()!;
+		compareAndSet.mockImplementationOnce(async (...args) => {
+			// Another process advances the generation after this one read it.
+			store.set(key, competing);
+			return atomic(...args);
+		});
+
+		await internalAdapter.deleteUserSessions(user.id);
+
+		expect(compareAndSet.mock.calls.map((call) => call.slice(0, 2))).toEqual([
+			[key, null],
+			[key, competing],
+		]);
+		expect(JSON.parse(store.get(key)!)).toEqual({
+			epoch: "other",
+			seq: 6,
+			expiresAt: otherExpiresAt,
+		});
+		expect(ttls.get(key)).toBe(Math.ceil((otherExpiresAt - Date.now()) / 1000));
+		store.set(
+			old.token,
+			JSON.stringify({ session: old, user, revocation: null }),
+		);
+		const after = await internalAdapter.createSession(user.id);
+		expect(JSON.parse(store.get(after.token)!)).toMatchObject({
+			revocation: { epoch: "other", seq: 6 },
+		});
+		await expect(
+			internalAdapter.findSessions([old.token, after.token]),
+		).resolves.toMatchObject([{ session: { token: after.token } }]);
+	});
+
+	it("fails the revocation when the generation changes on every attempt", async () => {
+		const store = new Map<string, string>();
+		const storage = withCompareAndSet(store);
+		vi.mocked(storage.compareAndSet!).mockResolvedValue(false);
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: storage,
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		await internalAdapter.createSession(user.id);
+
+		await expect(internalAdapter.deleteUserSessions(user.id)).rejects.toThrow(
+			"Secondary storage revocation generation changed on every attempt",
+		);
+		expect(storage.compareAndSet).toHaveBeenCalledTimes(10);
+	});
+
+	it("compares the stored generation when get returns parsed JSON", async () => {
+		const store = new Map<string, unknown>();
+		const parsed = createParsedSecondaryStorage(store);
+		const compareAndSet = vi.fn(
+			async (key: string, expected: string | null, value: string) => {
+				const current = store.has(key) ? JSON.stringify(store.get(key)) : null;
+				if (current !== expected) return false;
+				store.set(key, JSON.parse(value));
+				return true;
+			},
+		);
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: { ...parsed, compareAndSet },
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+
+		await internalAdapter.deleteUserSessions(user.id);
+		await internalAdapter.deleteUserSessions(user.id);
+
+		expect(compareAndSet).toHaveBeenCalledTimes(2);
+		expect(store.get(`revoked-sessions-gen-${user.id}`)).toMatchObject({
+			seq: 2,
+		});
 	});
 
 	it("applies the legacy cutoff only to unstamped sessions", async () => {
@@ -1534,45 +1649,57 @@ describe("secondary storage - bulk revocation of unindexed sessions", () => {
 		expect(revoked.data).toBeNull();
 	});
 
-	/** @see SecondaryStorage.advanceSessionGeneration */
-	it("preserves the fallback generation expiry across consecutive revocations", async () => {
-		const store = new Map<string, string>();
-		const expirations = new Map<string, number>();
-		const storage = createStringSecondaryStorage(store);
-		const secondaryStorage = {
-			...storage,
-			set(key, value, ttl) {
-				expirations.set(key, Date.now() + (ttl ?? Infinity) * 1000);
-				return storage.set(key, value, ttl);
-			},
-			get(key) {
-				return (expirations.get(key) ?? Infinity) > Date.now()
+	/** @see SecondaryStorage.compareAndSet */
+	it.for([false, true])(
+		"keeps the generation expiry across consecutive revocations (compareAndSet: %s)",
+		async (atomic) => {
+			const store = new Map<string, string>();
+			const expirations = new Map<string, number>();
+			const storage = createStringSecondaryStorage(store);
+			const get = (key: string) =>
+				(expirations.get(key) ?? Infinity) > Date.now()
 					? storage.get(key)
 					: null;
-			},
-		} satisfies SecondaryStorage;
-		const { auth, testUser } = await getTestInstance({
-			secondaryStorage,
-			session: { expiresIn: 60 * 60 },
-		});
-		const { internalAdapter } = await auth.$context;
-		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
-		const expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
-		await internalAdapter.createSession(user.id, false, { expiresAt }, true);
-		const key = `revoked-sessions-gen-${user.id}`;
+			const set = (key: string, value: string, ttl?: number) => {
+				expirations.set(key, Date.now() + (ttl ?? Infinity) * 1000);
+				return storage.set(key, value, ttl);
+			};
+			const secondaryStorage: SecondaryStorage = {
+				...storage,
+				get,
+				set,
+				...(atomic && {
+					async compareAndSet(key, expected, value, ttl) {
+						if ((await get(key)) !== expected) return false;
+						await set(key, value, ttl);
+						return true;
+					},
+				}),
+			};
+			const { auth, testUser } = await getTestInstance({
+				secondaryStorage,
+				session: { expiresIn: 60 * 60 },
+			});
+			const { internalAdapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			const expiresAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
+			await internalAdapter.createSession(user.id, false, { expiresAt }, true);
+			const key = `revoked-sessions-gen-${user.id}`;
 
-		await internalAdapter.deleteUserSessions(user.id);
-		const firstExpiry = expirations.get(key)!;
-		expect(firstExpiry).toBeGreaterThan(expiresAt.getTime());
-		vi.setSystemTime(Date.now() + 1000);
-		await internalAdapter.deleteUserSessions(user.id);
+			await internalAdapter.deleteUserSessions(user.id);
+			const firstExpiry = expirations.get(key)!;
+			expect(firstExpiry).toBeGreaterThan(expiresAt.getTime());
+			vi.setSystemTime(Date.now() + 1000);
+			await internalAdapter.deleteUserSessions(user.id);
 
-		vi.setSystemTime(firstExpiry - 1);
-		const generation = await secondaryStorage.get(key);
-		expect(safeJSONParse(generation)).toMatchObject({ seq: 2 });
-		vi.setSystemTime(firstExpiry);
-		expect(await secondaryStorage.get(key)).toBeNull();
-	});
+			vi.setSystemTime(firstExpiry - 1);
+			const generation = await secondaryStorage.get(key);
+			expect(safeJSONParse(generation)).toMatchObject({ seq: 2 });
+			vi.setSystemTime(firstExpiry);
+			expect(await secondaryStorage.get(key)).toBeNull();
+		},
+	);
 
 	it("keeps the cutoff for as long as any session created before it can live", async () => {
 		const ttls = new Map<string, number | undefined>();

@@ -70,20 +70,21 @@ type ActiveSessionReference = {
 type CachedSession = {
 	session: Session;
 	user: User | null;
-	revocation?: SessionGeneration | null;
+	revocation?: RevocationGeneration | null;
 };
 
-type SessionGeneration = { epoch: string; seq: number };
-type StoredSessionGeneration = SessionGeneration & { expiresAt?: number };
+type RevocationGeneration = { epoch: string; seq: number };
+type StoredRevocationGeneration = RevocationGeneration & { expiresAt: number };
 
 type PendingRevocation = {
 	references: ActiveSessionReference[];
 	revokedAt: number;
 	revision: number;
-	generation?: SessionGeneration;
+	generation?: RevocationGeneration;
 };
 
 const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
+const REVOCATION_GENERATION_MAX_ATTEMPTS = 10;
 
 export const createInternalAdapter = (
 	adapter: DBAdapter<BetterAuthOptions>,
@@ -98,7 +99,7 @@ export const createInternalAdapter = (
 	const options = ctx.options;
 	const secondaryStorage = options.secondaryStorage;
 	const verificationConsumeLocks = new Map<string, Promise<void>>();
-	const generationLocks = new Map<string, Promise<void>>();
+	const revocationGenerationLocks = new Map<string, Promise<void>>();
 	const pendingRevocations = new WeakMap<
 		object,
 		Map<string, PendingRevocation>
@@ -266,7 +267,8 @@ export const createInternalAdapter = (
 	// covers those sessions, and the cutoff covers legacy cache entries.
 	const revokedBeforeKey = (userId: string) =>
 		`revoked-sessions-before-${userId}`;
-	const generationKey = (userId: string) => `revoked-sessions-gen-${userId}`;
+	const revocationGenerationKey = (userId: string) =>
+		`revoked-sessions-gen-${userId}`;
 	const tombstoneKey = (token: string) => `revoked-session-${token}`;
 	// The cutoff must outlive every session created before it, including the
 	// one-day sessions of `dontRememberMe` and admin impersonation sessions,
@@ -280,20 +282,27 @@ export const createInternalAdapter = (
 		) || 0,
 	);
 
-	async function getSessionGeneration(userId: string) {
-		const raw = await secondaryStorage?.get(generationKey(userId));
+	function parseRevocationGeneration(raw: unknown) {
 		if (raw == null) return null;
-		const generation = safeJSONParse<StoredSessionGeneration>(raw);
+		const generation = safeJSONParse<StoredRevocationGeneration>(raw);
 		if (
-			!generation?.epoch ||
+			typeof generation?.epoch !== "string" ||
+			!generation.epoch ||
 			!Number.isSafeInteger(generation.seq) ||
 			generation.seq < 1 ||
-			(generation.expiresAt !== undefined &&
-				!Number.isFinite(generation.expiresAt))
+			!Number.isFinite(generation.expiresAt)
 		) {
-			throw new BetterAuthError("Invalid secondary storage session generation");
+			throw new BetterAuthError(
+				"Invalid secondary storage revocation generation",
+			);
 		}
 		return generation;
+	}
+
+	async function getRevocationGeneration(userId: string) {
+		return parseRevocationGeneration(
+			await secondaryStorage?.get(revocationGenerationKey(userId)),
+		);
 	}
 
 	async function getPendingRevocations(create = false) {
@@ -310,28 +319,73 @@ export const createInternalAdapter = (
 		return pending;
 	}
 
-	async function advanceSessionGeneration(userId: string, ttl: number) {
+	function nextRevocationGeneration(
+		current: StoredRevocationGeneration | null,
+		ttl: number,
+	) {
+		const now = Date.now();
+		const next: StoredRevocationGeneration = {
+			epoch: current?.epoch ?? generateId(),
+			seq: (current?.seq ?? 0) + 1,
+			// The lifetime is stored in the value so an advance never shortens it.
+			expiresAt: Math.max(current?.expiresAt ?? 0, now + ttl * 1000),
+		};
+		return {
+			generation: { epoch: next.epoch, seq: next.seq },
+			value: JSON.stringify(next),
+			ttl: getSessionTTLSeconds(next.expiresAt, now),
+		};
+	}
+
+	async function advanceRevocationGeneration(
+		userId: string,
+		ttl: number,
+	): Promise<RevocationGeneration | undefined> {
 		if (!secondaryStorage) return;
-		const key = generationKey(userId);
-		if (secondaryStorage.advanceSessionGeneration) {
-			return secondaryStorage.advanceSessionGeneration(key, generateId(), ttl);
-		}
-		// Stores without atomic advancement can serialize updates in this
-		// instance. Across instances the read and write are still separate.
-		return withStorageLock(generationLocks, userId, async () => {
-			const current = await getSessionGeneration(userId);
-			const now = Date.now();
-			const expiresAt = Math.max(current?.expiresAt ?? 0, now + ttl * 1000);
-			const next = {
-				epoch: current?.epoch ?? generateId(),
-				seq: (current?.seq ?? 0) + 1,
-			};
-			await secondaryStorage.set(
-				key,
-				JSON.stringify({ ...next, expiresAt }),
-				getSessionTTLSeconds(expiresAt, now),
+		const key = revocationGenerationKey(userId);
+		if (secondaryStorage.compareAndSet) {
+			for (
+				let attempt = 0;
+				attempt < REVOCATION_GENERATION_MAX_ATTEMPTS;
+				attempt++
+			) {
+				const raw = await secondaryStorage.get(key);
+				// A store whose `get` parses JSON returns an object. Serializing it
+				// restores the string core stored, which `compareAndSet` compares.
+				const expected =
+					raw == null
+						? null
+						: typeof raw === "string"
+							? raw
+							: JSON.stringify(raw);
+				const next = nextRevocationGeneration(
+					parseRevocationGeneration(raw),
+					ttl,
+				);
+				if (
+					await secondaryStorage.compareAndSet(
+						key,
+						expected,
+						next.value,
+						next.ttl,
+					)
+				) {
+					return next.generation;
+				}
+			}
+			throw new BetterAuthError(
+				"Secondary storage revocation generation changed on every attempt",
 			);
-			return next;
+		}
+		// Without compareAndSet, updates are serialized only in this instance.
+		// Across instances the read and write are still separate.
+		return withStorageLock(revocationGenerationLocks, userId, async () => {
+			const next = nextRevocationGeneration(
+				await getRevocationGeneration(userId),
+				ttl,
+			);
+			await secondaryStorage.set(key, next.value, next.ttl);
+			return next.generation;
 		});
 	}
 
@@ -344,7 +398,7 @@ export const createInternalAdapter = (
 			);
 			return new Date(session.createdAt).getTime() < cutoff;
 		}
-		const current = await getSessionGeneration(session.userId);
+		const current = await getRevocationGeneration(session.userId);
 		return (
 			current !== null &&
 			(revocation?.epoch !== current.epoch || revocation.seq < current.seq)
@@ -406,7 +460,7 @@ export const createInternalAdapter = (
 			String(Math.max(revokedAt, previousRevokedBefore || 0)),
 			ttl,
 		);
-		pending.generation = await advanceSessionGeneration(userId, ttl + 300);
+		pending.generation = await advanceRevocationGeneration(userId, ttl + 300);
 
 		const deletedTokens = new Set(references.map((session) => session.token));
 		for (const token of deletedTokens) {
@@ -832,7 +886,7 @@ export const createInternalAdapter = (
 				...(overrideAll ? rest : {}),
 			} satisfies Partial<Session>;
 			const generation = secondaryStorage
-				? await getSessionGeneration(data.userId)
+				? await getRevocationGeneration(data.userId)
 				: null;
 			const revocation = generation
 				? { epoch: generation.epoch, seq: generation.seq }

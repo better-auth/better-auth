@@ -156,27 +156,27 @@ interface SecondaryStorage {
   get: (key: string) => Promise<unknown>;
   getAndDelete: (key: string) => Promise<unknown>;
   increment: (key: string, ttl: number) => Promise<number>;
-  advanceSessionGeneration?: (
+  compareAndSet?: (
     key: string,
-    initialEpoch: string,
-    ttl: number,
-  ) => Promise<{ epoch: string; seq: number }>;
+    expected: string | null,
+    value: string,
+    ttl?: number,
+  ) => Promise<boolean>;
   set: (key: string, value: string, ttl?: number) => Promise<void>;
   delete: (key: string) => Promise<void>;
 }
 ```
 
-The official Redis storage adapter advances session generations atomically
-across processes that share the store. A custom adapter can implement
-`advanceSessionGeneration` for the same ordering guarantee. In a single
-operation, initialize a missing key to `{ epoch: initialEpoch, seq: 1 }` or
-increment the existing sequence while keeping its epoch. Store the result as
-JSON and return the new value. Keep the key alive for at least `ttl` seconds
-and at least as long as its existing lifetime. A key with no expiry must stay
-persistent.
+`compareAndSet` is optional. It stores `value` only if `key` still holds
+`expected`, or is absent when `expected` is `null`, and returns whether it
+stored the value. The comparison and the write must run as one atomic
+operation, such as a script or a conditional write. `ttl` works the same way
+as in `set`.
 
-Existing custom adapters can omit this method. Cross-process generation
-ordering requires an atomic implementation.
+Better Auth uses `compareAndSet` to keep revoking all of a user's sessions
+consistent across server instances that share the store. Without it, those
+updates are ordered only within each instance. The official Redis storage
+adapter implements it.
 
 Then, provide your implementation to the `betterAuth` function:
 

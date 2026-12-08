@@ -1,5 +1,4 @@
 import type { SecondaryStorage } from "@better-auth/core/db";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import type Redis from "ioredis";
 
 export interface RedisStorageConfig {
@@ -54,26 +53,34 @@ if value == 1 then
 end
 return value
 `;
-	// cspell:words cjson pttl psetex
-	const advanceSessionGenerationScript = `
-local stored = redis.call("GET", KEYS[1])
-local generation = { epoch = ARGV[1], seq = 0 }
-if stored then
-  generation = cjson.decode(stored)
+	// Compares and writes in one script so no other client can write between
+	// the read and the write. ARGV: expects-value flag, expected, value, ttl.
+	const compareAndSetScript = `
+local current = redis.call("GET", KEYS[1])
+if ARGV[1] == "1" then
+  if current ~= ARGV[2] then return 0 end
+elseif current then
+  return 0
 end
-generation.seq = generation.seq + 1
-local value = cjson.encode(generation)
-local ttl = redis.call("PTTL", KEYS[1])
-if ttl == -1 then
-  redis.call("SET", KEYS[1], value)
+if ARGV[4] then
+  redis.call("SET", KEYS[1], ARGV[3], "EX", ARGV[4])
 else
-  redis.call("PSETEX", KEYS[1], math.max(ttl, tonumber(ARGV[2])), value)
+  redis.call("SET", KEYS[1], ARGV[3])
 end
-return value
+return 1
 `;
 
 	const prefixKey = (key: string): string => {
 		return `${keyPrefix}${key}`;
+	};
+	// A positive TTL rounds up to whole seconds so a value never expires early.
+	// A missing or non-positive TTL stores the value without an expiry.
+	const expirySeconds = (ttl: number | undefined) => {
+		if (ttl === undefined) return undefined;
+		if (!Number.isFinite(ttl)) {
+			throw new TypeError("Redis storage ttl must be a finite number");
+		}
+		return ttl > 0 ? Math.ceil(ttl) : undefined;
 	};
 	const isUnknownCommandError = (error: unknown) =>
 		error instanceof Error &&
@@ -144,39 +151,32 @@ return value
 			return Number(value);
 		},
 
-		async advanceSessionGeneration(
+		async compareAndSet(
 			key: string,
-			initialEpoch: string,
-			ttl: number,
+			expected: string | null,
+			value: string,
+			ttl?: number | undefined,
 		) {
-			const ttlMs = Math.ceil(ttl * 1000);
-			if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
-				throw new TypeError(
-					"Redis session generation ttl must be positive and finite",
-				);
-			}
-			const value = await client.eval(
-				advanceSessionGenerationScript,
+			const seconds = expirySeconds(ttl);
+			const result = await client.eval(
+				compareAndSetScript,
 				1,
 				prefixKey(key),
-				initialEpoch,
-				ttlMs,
+				expected === null ? "0" : "1",
+				expected ?? "",
+				value,
+				...(seconds === undefined ? [] : [seconds]),
 			);
-			const generation = safeJSONParse<{ epoch: string; seq: number }>(value);
-			if (!generation) throw new TypeError("Invalid Redis session generation");
-			return generation;
+			return result === 1;
 		},
 
 		async set(key: string, value: string, ttl?: number | undefined) {
 			const prefixedKey = prefixKey(key);
-			if (ttl === undefined) {
+			const seconds = expirySeconds(ttl);
+			if (seconds === undefined) {
 				await client.set(prefixedKey, value);
-			} else if (!Number.isFinite(ttl)) {
-				throw new TypeError("Redis storage set ttl must be a finite number");
-			} else if (ttl <= 0) {
-				await client.del(prefixedKey);
 			} else {
-				await client.setex(prefixedKey, Math.ceil(ttl), value);
+				await client.setex(prefixedKey, seconds, value);
 			}
 		},
 

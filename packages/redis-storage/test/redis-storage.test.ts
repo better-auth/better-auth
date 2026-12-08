@@ -3,22 +3,29 @@ import { describe, expect, it, vi } from "vitest";
 import { redisStorage } from "../src/redis-storage";
 
 describe("redisStorage", () => {
-	it("passes the prefixed key, initial epoch, and TTL in milliseconds to EVAL", async () => {
-		const evalScript = vi.fn().mockResolvedValue('{"epoch":"current","seq":5}');
+	it("compares and sets in one script with the prefixed key and whole-second TTL", async () => {
+		const evalScript = vi
+			.fn()
+			.mockResolvedValueOnce(1)
+			.mockResolvedValueOnce(0);
 		const storage = redisStorage({
 			client: { eval: evalScript } as unknown as Redis,
 		});
 
 		await expect(
-			storage.advanceSessionGeneration("generation", "initial", 0.1255),
-		).resolves.toEqual({ epoch: "current", seq: 5 });
-		expect(evalScript).toHaveBeenCalledExactlyOnceWith(
-			expect.any(String),
-			1,
-			"better-auth:generation",
-			"initial",
-			126,
-		);
+			storage.compareAndSet("generation", null, "next", 0.1),
+		).resolves.toBe(true);
+		await expect(
+			storage.compareAndSet("generation", "current", "next"),
+		).resolves.toBe(false);
+		expect(evalScript.mock.calls).toEqual([
+			[expect.any(String), 1, "better-auth:generation", "0", "", "next", 1],
+			[expect.any(String), 1, "better-auth:generation", "1", "current", "next"],
+		]);
+		await expect(
+			storage.compareAndSet("generation", null, "next", NaN),
+		).rejects.toThrow(TypeError);
+		expect(evalScript).toHaveBeenCalledTimes(2);
 	});
 
 	it("sets a bounded TTL for fractional seconds and preserves an omitted TTL", async () => {
@@ -38,12 +45,11 @@ describe("redisStorage", () => {
 		);
 	});
 
-	it("expires non-positive TTLs and rejects non-finite TTLs", async () => {
+	it("stores non-positive TTLs without an expiry and rejects non-finite TTLs", async () => {
 		const set = vi.fn();
 		const setex = vi.fn();
-		const del = vi.fn();
 		const storage = redisStorage({
-			client: { set, setex, del } as unknown as Redis,
+			client: { set, setex } as unknown as Redis,
 		});
 
 		await storage.set("session", "cached", 0);
@@ -54,11 +60,10 @@ describe("redisStorage", () => {
 			);
 		}
 
-		expect(del.mock.calls).toEqual([
-			["better-auth:session"],
-			["better-auth:session"],
+		expect(set.mock.calls).toEqual([
+			["better-auth:session", "cached"],
+			["better-auth:session", "cached"],
 		]);
-		expect(set).not.toHaveBeenCalled();
 		expect(setex).not.toHaveBeenCalled();
 	});
 
