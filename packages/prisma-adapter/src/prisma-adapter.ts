@@ -891,7 +891,30 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						client: PrismaClientInternal,
 						uniqueWhere: Record<string, unknown>,
 						rowData: Record<string, unknown>,
+						rowId: unknown,
 					): Promise<Record<string, unknown> | null> => {
+						if (
+							config.provider === "mysql" &&
+							typeof client[model]!.updateMany === "function"
+						) {
+							// On MySQL (which lacks RETURNING), Prisma executes `update()` as
+							// SELECT -> UPDATE -> SELECT. Under an ambient REPEATABLE READ
+							// transaction, the pre-check SELECT can hit a stale snapshot and
+							// ignore 0 affected rows from the guarded UPDATE. Checking
+							// `updateMany().count` uses the actual UPDATE row count; when
+							// positive, MySQL's own-writes-visible rule guarantees `findFirst`
+							// by primary key returns the newly mutated row.
+							const result = await client[model]!.updateMany({
+								where: uniqueWhere,
+								data: rowData,
+							});
+							if (!result || result.count === 0) return null;
+							return (
+								(await client[model]!.findFirst({
+									where: { [idField]: rowId },
+								})) ?? null
+							);
+						}
 						try {
 							return (
 								(await client[model]!.update({
@@ -908,6 +931,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						client: PrismaClientInternal,
 						uniqueWhere: Record<string, unknown>,
 						nullCounters: readonly string[],
+						rowId: unknown,
 					) => {
 						// Start each NULL counter at its delta and increment the rest.
 						const rowData = { ...data };
@@ -924,20 +948,28 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 								),
 							),
 							rowData,
+							rowId,
 						);
 					};
-					// The guarded single-row where, or null when no row matches.
+					// The guarded single-row where and primary key, or null when no row matches.
 					const resolveTargetWhere = async (
 						client: PrismaClientInternal,
-					): Promise<Record<string, unknown> | null> => {
+					): Promise<{
+						uniqueWhere: Record<string, unknown>;
+						rowId: unknown;
+					} | null> => {
 						if (hasIdEquality) {
-							return (
-								convertWhereClause({
-									model: modelKey,
-									where,
-									action: "update",
-								}) ?? null
-							);
+							const uniqueWhere = convertWhereClause({
+								model: modelKey,
+								where,
+								action: "update",
+							});
+							if (!uniqueWhere) return null;
+							const idCondition = where?.find(isIdEquality);
+							return {
+								uniqueWhere,
+								rowId: idCondition?.value,
+							};
 						}
 						const target = await client[model]!.findFirst({
 							where: convertWhereClause({
@@ -947,33 +979,36 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							}),
 						});
 						if (!target) return null;
-						return (
-							convertWhereClause({
-								model: modelKey,
-								where: [
-									...where,
-									{
-										field: "id",
-										value: target[idField] ?? target.id,
-										operator: "eq",
-										connector: "AND",
-										mode: "sensitive",
-									},
-								],
-								action: "update",
-							}) ?? null
-						);
+						const rowId = target[idField] ?? target.id;
+						const uniqueWhere = convertWhereClause({
+							model: modelKey,
+							where: [
+								...where,
+								{
+									field: "id",
+									value: rowId,
+									operator: "eq",
+									connector: "AND",
+									mode: "sensitive",
+								},
+							],
+							action: "update",
+						});
+						return uniqueWhere ? { uniqueWhere, rowId } : null;
 					};
 
 					const mutate = async (tx: PrismaClient) => {
 						const client = tx as PrismaClientInternal;
 						if (nullableCounters.length === 0) {
-							const uniqueWhere = await resolveTargetWhere(client);
-							return uniqueWhere ? updateRow(client, uniqueWhere, data) : null;
+							const target = await resolveTargetWhere(client);
+							return target
+								? updateRow(client, target.uniqueWhere, data, target.rowId)
+								: null;
 						}
 						if (staleReads) {
-							const uniqueWhere = await resolveTargetWhere(client);
-							if (!uniqueWhere) return null;
+							const target = await resolveTargetWhere(client);
+							if (!target) return null;
+							const { uniqueWhere, rowId } = target;
 							// A MySQL transaction opened by the caller reads from its
 							// first snapshot, which can still show a row whose guard a
 							// concurrent write broke. For a small number of nullable
@@ -993,6 +1028,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 										client,
 										uniqueWhere,
 										nullCounters,
+										rowId,
 									);
 									if (updated) return updated;
 								}
@@ -1007,12 +1043,14 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 								client,
 								uniqueWhere,
 								[],
+								rowId,
 							);
 							if (allNonNull) return allNonNull;
 							const allNull = await updateWithNullMask(
 								client,
 								uniqueWhere,
 								nullableCounters,
+								rowId,
 							);
 							if (allNull) return allNull;
 							const current = await client[model]!.findFirst({
@@ -1028,7 +1066,12 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							) {
 								return null;
 							}
-							return updateWithNullMask(client, uniqueWhere, nullCounters);
+							return updateWithNullMask(
+								client,
+								uniqueWhere,
+								nullCounters,
+								rowId,
+							);
 						}
 						// Each write is one guarded statement evaluated by the database
 						// against the current row, so no attempt writes back a value
@@ -1036,13 +1079,15 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						// path misses so the number of writes stays O(1) regardless of
 						// how many nullable counters are incremented.
 						for (let attempt = 0; attempt < MAX_INCREMENT_ATTEMPTS; attempt++) {
-							const uniqueWhere = await resolveTargetWhere(client);
-							if (!uniqueWhere) return null;
+							const target = await resolveTargetWhere(client);
+							if (!target) return null;
+							const { uniqueWhere, rowId } = target;
 							// Usual case: every nullable counter already holds a number.
 							const incremented = await updateWithNullMask(
 								client,
 								uniqueWhere,
 								[],
+								rowId,
 							);
 							if (incremented) return incremented;
 							const current = await client[model]!.findFirst({
@@ -1058,15 +1103,16 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 								client,
 								uniqueWhere,
 								nullCounters,
+								rowId,
 							);
 							if (initialized) return initialized;
 						}
 						// Exhausted attempts can also mean the guard stopped matching,
 						// which is a normal miss rather than contention.
-						const uniqueWhere = await resolveTargetWhere(client);
+						const target = await resolveTargetWhere(client);
 						if (
-							!uniqueWhere ||
-							!(await client[model]!.findFirst({ where: uniqueWhere }))
+							!target ||
+							!(await client[model]!.findFirst({ where: target.uniqueWhere }))
 						) {
 							return null;
 						}
