@@ -40,6 +40,8 @@ const options: BetterAuthOptions = {
 let sqlite: DatabaseSync;
 let db: Kysely<TestDatabase>;
 let reportChangedRows = false;
+/** Whether each SELECT, in order, carried a lock clause before it was dropped. */
+let selectLocks: boolean[] = [];
 
 /**
  * Lets the MySQL code paths run on SQLite. SQLite has no `FOR UPDATE`, so the
@@ -53,6 +55,9 @@ const mysqlOnSqlite: KyselyPlugin = (() => {
 	return {
 		transformQuery({ node, queryId }) {
 			if (UpdateQueryNode.is(node)) updates.add(queryId);
+			if (SelectQueryNode.is(node)) {
+				selectLocks.push(Boolean(node.endModifiers?.length));
+			}
 			if (SelectQueryNode.is(node) && node.endModifiers) {
 				return { ...node, endModifiers: undefined };
 			}
@@ -85,6 +90,7 @@ beforeEach(() => {
 		plugins: [mysqlOnSqlite],
 	});
 	reportChangedRows = false;
+	selectLocks = [];
 });
 
 afterEach(async () => {
@@ -310,6 +316,9 @@ describe("kysely mysql writes with changed-row counts", () => {
 		});
 
 		expect(result).toMatchObject({ id: "a", clientId: "c1" });
+		// A plain SELECT inside a REPEATABLE READ transaction reads the snapshot,
+		// which can still match a guard the UPDATE already found broken.
+		expect(selectLocks).toEqual([true]);
 	});
 
 	it("returns null for a guarded update that missed, even if the id still exists", async () => {

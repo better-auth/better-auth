@@ -49,8 +49,9 @@ interface KyselyAdapterConfig {
 	 * "rows changed" semantics: an idempotent `UPDATE` (where the new
 	 * value equals the old value) will show zero affected rows, causing
 	 * `updateMany` to return `0` even if a row matched the predicate.
-	 * `update` and `incrementOne` confirm a zero count against the
-	 * stored row and do not depend on the flag.
+	 * `update` confirms a zero count against the stored row, and
+	 * `incrementOne` reads back the row it locked, so neither depends
+	 * on the flag.
 	 */
 	type?: KyselyDatabaseType | undefined;
 	/**
@@ -184,9 +185,11 @@ export const kyselyAdapter = (
 							// also returns 0 when the predicate matched but every
 							// assignment already held. Return a row only when it
 							// still satisfies the predicate and holds this call's
-							// values, so a missed guard stays null.
+							// values, so a missed guard stays null. The read locks
+							// so it sees the current row, as the UPDATE did, rather
+							// than an older REPEATABLE READ snapshot.
 							const { and, or } = convertWhereClause(model, modelKey, where);
-							let unchanged = db.selectFrom(model).selectAll();
+							let unchanged = db.selectFrom(model).selectAll().forUpdate();
 							if (and) {
 								unchanged = unchanged.where((eb) =>
 									eb.and(and.map((expr) => expr(eb))),

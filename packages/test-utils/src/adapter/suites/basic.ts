@@ -2200,8 +2200,8 @@ export const getNormalTestSuiteTests = (
 				expect(after!.image).toBe(image);
 			},
 		// A nullable counter that was never written is NULL (or unset on MongoDB).
-		// Incrementing it must start from 0, while a numeric guard on that NULL
-		// counter still matches nothing.
+		// Incrementing it must start from 0, while a guard on that NULL counter
+		// still matches nothing, even one that a NULL coalesced to 0 would match.
 		"incrementOne - starts a NULL counter from 0": async () => {
 			await modifyBetterAuthOptions(
 				{
@@ -2220,7 +2220,7 @@ export const getNormalTestSuiteTests = (
 				model: "user",
 				where: [
 					{ field: "id", value: user.id },
-					{ field: "nullableCounter", value: 0, operator: "gt" },
+					{ field: "nullableCounter", value: 0, operator: "eq" },
 				],
 				increment: { nullableCounter: -1 },
 			});

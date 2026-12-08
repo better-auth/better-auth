@@ -74,6 +74,7 @@ const MAX_INCREMENT_ATTEMPTS = 5;
 type PrismaClientInternal = {
 	$transaction: (
 		callback: (db: PrismaClient) => Awaitable<any>,
+		options?: { isolationLevel?: string },
 	) => Promise<any>;
 } & {
 	[model: string]: {
@@ -830,11 +831,16 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					const hasIdField = where?.some(isIdEquality);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					// `{ increment }` leaves a NULL counter NULL, so counters the
-					// schema allows to be NULL need a separate first write.
-					const nullableCounters = Object.keys(increment).filter(
-						(field) =>
-							getFieldAttributes({ model: modelKey, field })?.required ===
-							false,
+					// schema allows to be NULL need a separate first write. The keys
+					// are already column names, and one field's column name can be
+					// another field's logical name, so match fields by column.
+					const fields = schema[getDefaultModelName(modelKey)]?.fields ?? {};
+					const nullableCounters = Object.keys(increment).filter((column) =>
+						Object.entries(fields).some(
+							([field, attributes]) =>
+								(attributes.fieldName || field) === column &&
+								attributes.required === false,
+						),
 					);
 					const isNull = (field: string) =>
 						config.provider === "mongodb"
@@ -971,10 +977,19 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						);
 					};
 
-					return hasIdField ||
+					if (
+						hasIdField ||
 						inTransaction ||
 						typeof db.$transaction !== "function"
-						? mutate(db)
+					) {
+						return mutate(db);
+					}
+					// Under MySQL's default REPEATABLE READ, every read in the
+					// transaction sees its first snapshot, so the retry could not see
+					// a concurrent write that broke the guard and would report
+					// contention instead of a miss. READ COMMITTED reads fresh rows.
+					return config.provider === "mysql" && nullableCounters.length > 0
+						? db.$transaction(mutate, { isolationLevel: "ReadCommitted" })
 						: db.$transaction(mutate);
 				},
 				options: {

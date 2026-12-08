@@ -297,7 +297,7 @@ describe("createAdapterFactory atomic primitives", () => {
 				increment: { attempts: 1 },
 				set: { attempts: 5 },
 			}),
-		).rejects.toThrow(/cannot both increment and set "attempt_count"/);
+		).rejects.toThrow(/cannot both increment and set "attempts"/);
 		expect(incrementOne).not.toHaveBeenCalled();
 	});
 

@@ -10,9 +10,12 @@ describe("prisma-adapter", () => {
 
 	// incrementOne mutates numeric counters; declare the fields it touches on an
 	// existing model so the factory's where/input transforms recognize them.
-	const createCounterAdapter = (prisma: Record<string, unknown>) =>
+	const createCounterAdapter = (
+		prisma: Record<string, unknown>,
+		provider: "sqlite" | "mysql" = "sqlite",
+	) =>
 		prismaAdapter(prisma as never, {
-			provider: "sqlite",
+			provider,
 		})({
 			verification: {
 				additionalFields: {
@@ -1048,9 +1051,84 @@ describe("prisma-adapter", () => {
 			expect(result).toEqual({ id: "counter-id", lastRefill: 1 });
 			// The first write only matches a non-null counter; the second writes
 			// the delta only while the counter is still NULL.
-			expect(update).toHaveBeenLastCalledWith({
+			expect(update).toHaveBeenCalledTimes(2);
+			expect(update).toHaveBeenNthCalledWith(1, {
+				where: { id: "counter-id", AND: [{ lastRefill: { not: null } }] },
+				data: { lastRefill: { increment: 1 } },
+			});
+			expect(update).toHaveBeenNthCalledWith(2, {
 				where: { id: "counter-id", AND: [{ lastRefill: null }] },
 				data: { lastRefill: 1 },
+			});
+		});
+
+		it("finds a nullable counter by its column when it shares another field's name", async () => {
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce({ id: "counter-id", remaining: 1 });
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", remaining: null });
+			// The nullable `refill` is stored in the column `remaining`, which is
+			// also the name of the required field stored in `remainingCount`.
+			const adapter = prismaAdapter(
+				{ $transaction: vi.fn(), verification: { findFirst, update } } as never,
+				{ provider: "sqlite" },
+			)({
+				verification: {
+					additionalFields: {
+						refill: { type: "number", required: false, fieldName: "remaining" },
+						remaining: { type: "number", fieldName: "remainingCount" },
+					},
+				},
+			} as BetterAuthOptions);
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment: { refill: 1 },
+			});
+
+			expect(result).toMatchObject({ id: "counter-id", refill: 1 });
+			expect(update).toHaveBeenNthCalledWith(1, {
+				where: { id: "counter-id", AND: [{ remaining: { not: null } }] },
+				data: { remaining: { increment: 1 } },
+			});
+			expect(update).toHaveBeenNthCalledWith(2, {
+				where: { id: "counter-id", AND: [{ remaining: null }] },
+				data: { remaining: 1 },
+			});
+		});
+
+		it("reads fresh rows on MySQL so a broken guard is a miss, not contention", async () => {
+			const update = vi.fn().mockRejectedValue(notFound());
+			const txClient = {
+				verification: {
+					findFirst: vi
+						.fn()
+						.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+						.mockResolvedValue(null),
+					update,
+				},
+			};
+			const transaction = vi.fn(async (cb) => cb(txClient));
+			const adapter = createCounterAdapter(
+				{ $transaction: transaction, verification: {} },
+				"mysql",
+			);
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "identifier", value: "token" }],
+					increment: { lastRefill: 1 },
+				}),
+			).resolves.toBeNull();
+			// REPEATABLE READ would keep returning the first snapshot's row, so
+			// every retry would lose and the call would report contention.
+			expect(transaction).toHaveBeenCalledWith(expect.any(Function), {
+				isolationLevel: "ReadCommitted",
 			});
 		});
 

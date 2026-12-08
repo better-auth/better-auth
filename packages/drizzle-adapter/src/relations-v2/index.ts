@@ -373,7 +373,9 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			// A MySQL driver that reports changed rows (`-FOUND_ROWS`, PlanetScale)
 			// returns 0 when the predicate matched but every assignment already
 			// held. Return a row only when it still satisfies the predicate and
-			// holds the assigned values, so a missed guard stays null.
+			// holds the assigned values, so a missed guard stays null. The read
+			// locks so it sees the current row, as the UPDATE did, rather than an
+			// older REPEATABLE READ snapshot.
 			const findUnchangedRow = async (
 				model: string,
 				modelKey: string,
@@ -392,6 +394,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					.select()
 					.from(table)
 					.where(and(...conditions))
+					.for("update")
 					.limit(1);
 				return rows[0] ?? null;
 			};

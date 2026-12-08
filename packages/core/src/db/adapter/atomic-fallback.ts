@@ -238,8 +238,8 @@ export function createAtomicFallbacks(context: FallbackContext) {
 				return { ...row, ...update };
 			}
 		}
-		// The last lost attempt may mean the guard stopped matching rather than
-		// contention. A guard miss is a normal `null` result, not an error.
+		// If the row no longer matches the request, the last lost attempt is a
+		// normal miss, not contention. A row that still matches is contention.
 		if ((await readRow(request)) === null) return null;
 		throw new BetterAuthError(
 			`Adapter "${adapterId}" could not complete an atomic increment due to contention. Retry the operation or implement incrementOne natively.`,

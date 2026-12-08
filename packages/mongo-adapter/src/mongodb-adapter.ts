@@ -1035,7 +1035,7 @@ export const mongodbAdapter = (
 							stage[field] = { $literal: value };
 						}
 						for (const [field, delta] of increments) {
-							if (field.startsWith("$") || field.includes(".")) {
+							if (field.startsWith("$")) {
 								throw new BetterAuthError(
 									`incrementOne cannot increment the field "${field}" on MongoDB.`,
 								);

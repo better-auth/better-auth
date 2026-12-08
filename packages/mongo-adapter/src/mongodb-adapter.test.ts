@@ -594,6 +594,49 @@ describe("mongodb-adapter", () => {
 		expect(count).toBe(1);
 	});
 
+	it("incrementOne increments a field mapped to a dotted path", async () => {
+		const findOneAndUpdate = vi.fn(async () => ({
+			value: { _id: "user-id", stats: { logins: 3 } },
+		}));
+		const db = {
+			collection: vi.fn(() => ({
+				createIndex: vi.fn(async () => "index"),
+				findOneAndUpdate,
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			user: {
+				additionalFields: {
+					logins: {
+						type: "number",
+						required: false,
+						fieldName: "stats.logins",
+					},
+				},
+			},
+		} as any);
+
+		await adapter.incrementOne({
+			model: "user",
+			where: [{ field: "email", value: "user@example.com" }],
+			increment: { logins: 1 },
+		});
+
+		expect(findOneAndUpdate).toHaveBeenCalledWith(
+			{ email: "user@example.com" },
+			[
+				{
+					$set: {
+						"stats.logins": {
+							$add: [{ $ifNull: ["$stats.logins", 0] }, 1],
+						},
+					},
+				},
+			],
+			expect.anything(),
+		);
+	});
+
 	it("incrementOne omits $inc for guarded set-only updates", async () => {
 		const findOneAndUpdate = vi.fn(async () => ({
 			value: { _id: "counter-id", count: 11, lastRequest: 1700000000000 },

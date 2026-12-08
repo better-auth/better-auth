@@ -1489,10 +1489,12 @@ export const createAdapterFactory =
 
 				const mappedKeys = config.mapKeysTransformInput ?? {};
 				const increment: Record<string, number> = {};
+				const callerFields: Record<string, string> = {};
 				for (const [field, delta] of Object.entries(unsafeIncrement)) {
-					increment[
-						mappedKeys[field] || getFieldName({ model: modelKey, field })
-					] = delta;
+					const column =
+						mappedKeys[field] || getFieldName({ model: modelKey, field });
+					increment[column] = delta;
+					callerFields[column] = field;
 				}
 				let set: Record<string, unknown> | undefined;
 				if (unsafeSet && !config.disableTransformInput) {
@@ -1515,7 +1517,7 @@ export const createAdapterFactory =
 				);
 				if (overlap !== undefined) {
 					throw new BetterAuthError(
-						`incrementOne cannot both increment and set "${overlap}" in one call.`,
+						`incrementOne cannot both increment and set "${callerFields[overlap]}" in one call.`,
 					);
 				}
 				const res = await withSpan(

@@ -812,7 +812,7 @@ describe("drizzle-adapter", () => {
 			driverResult: unknown,
 			rows: { reselected: unknown[]; unchanged: unknown[] },
 		) {
-			const calls: { selectWhere?: unknown[] } = {};
+			const calls: { selectWhere?: unknown[]; selectLock?: unknown } = {};
 			const execute = vi.fn().mockResolvedValue(driverResult);
 			const db = {
 				_: { fullSchema: { verification: verificationTable } },
@@ -826,7 +826,12 @@ describe("drizzle-adapter", () => {
 						where: vi.fn((...args: unknown[]) => {
 							calls.selectWhere = args;
 							return Object.assign(Promise.resolve(rows.reselected), {
-								limit: vi.fn().mockResolvedValue(rows.unchanged),
+								for: vi.fn((strength: unknown) => {
+									calls.selectLock = strength;
+									return {
+										limit: vi.fn().mockResolvedValue(rows.unchanged),
+									};
+								}),
 							});
 						}),
 					}),
@@ -872,7 +877,7 @@ describe("drizzle-adapter", () => {
 
 		it("returns the row for an idempotent MySQL update reported as 0 changed rows", async () => {
 			const stored = { id: "v-1", value: "same" };
-			const { adapter } = createMysqlUpdateDb([{ affectedRows: 0 }], {
+			const { adapter, calls } = createMysqlUpdateDb([{ affectedRows: 0 }], {
 				reselected: [],
 				unchanged: [stored],
 			});
@@ -884,6 +889,9 @@ describe("drizzle-adapter", () => {
 			});
 
 			expect(result).toEqual(stored);
+			// A plain SELECT inside a REPEATABLE READ transaction reads the
+			// snapshot, which can still match a guard the UPDATE found broken.
+			expect(calls.selectLock).toBe("update");
 		});
 
 		it("re-selects the updated row when the MySQL update matched", async () => {
