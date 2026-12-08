@@ -169,9 +169,9 @@ describe("passkey client", () => {
 				}
 				return { data: null };
 			});
-			const actions = getPasskeyActions(fetchMock as any, {
-				$listPasskeys: { set: vi.fn() } as any,
-				$store: { notify: vi.fn() } as any,
+			const actions = getPasskeyActions(fetchMock as never, {
+				$listPasskeys: { set: vi.fn() } as never,
+				$store: { notify: vi.fn() } as never,
 			});
 			mocks.startAuthentication.mockReset();
 			mocks.startAuthentication.mockResolvedValue({
@@ -210,12 +210,13 @@ describe("passkey client", () => {
 		});
 
 		it("returns an error without starting authentication when nothing overlaps", async () => {
-			const result: any = await setup(server).signIn.passkey({
+			const result = await setup(server).signIn.passkey({
 				allowCredentials: [{ id: "z", type: "public-key" }],
 			});
 			expect(mocks.startAuthentication).not.toHaveBeenCalled();
-			expect(result.error.code).toBe("NO_MATCHING_CREDENTIAL");
-			expect(result.error.message).toBe(
+			const error = result.error as { code?: string; message?: string };
+			expect(error.code).toBe("NO_MATCHING_CREDENTIAL");
+			expect(error.message).toBe(
 				PASSKEY_ERROR_CODES.NO_MATCHING_CREDENTIAL.message,
 			);
 		});
