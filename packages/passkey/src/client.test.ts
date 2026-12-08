@@ -1,5 +1,7 @@
+import { WebAuthnError } from "@simplewebauthn/browser";
 import { describe, expect, it, vi } from "vitest";
 import { getPasskeyActions } from "./client";
+import { PASSKEY_ERROR_CODES } from "./error-codes";
 
 const mocks = vi.hoisted(() => ({
 	startRegistration: vi.fn(),
@@ -11,14 +13,134 @@ vi.mock("@simplewebauthn/browser", () => ({
 	startAuthentication: mocks.startAuthentication,
 	WebAuthnError: class WebAuthnError extends Error {
 		code: string;
-		constructor(code: string, message?: string) {
-			super(message ?? code);
+		constructor({
+			code,
+			message,
+			cause,
+		}: {
+			code: string;
+			message: string;
+			cause: Error;
+		}) {
+			super(message, { cause });
+			this.name = cause.name;
 			this.code = code;
 		}
 	},
 }));
 
+const webAuthnError = (code: string, cause = new Error("cause")) => {
+	const error = new WebAuthnError({
+		code,
+		message: `WebAuthn failure: ${code}`,
+		cause,
+	} as never);
+	return error;
+};
+
+const domException = (name: string) => {
+	const error = new Error(`${name} raised by the browser`);
+	error.name = name;
+	return error;
+};
+
+const createActions = (fetchMock: ReturnType<typeof vi.fn>) =>
+	getPasskeyActions(fetchMock as never, {
+		$listPasskeys: { set: vi.fn() } as never,
+		$store: { notify: vi.fn() } as never,
+	});
+
+const createRegistrationActions = () =>
+	createActions(
+		vi.fn(async (path: string) =>
+			path === "/passkey/generate-register-options"
+				? {
+						data: {
+							challenge: "challenge",
+							rp: { name: "Test", id: "example.com" },
+							user: { id: "user", name: "user" },
+							pubKeyCredParams: [],
+						},
+					}
+				: { data: null },
+		),
+	);
+
 describe("passkey client", () => {
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10447
+	 */
+	describe("registration WebAuthn error mapping", () => {
+		it.each([
+			[
+				"ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED",
+				"InvalidStateError",
+				"PREVIOUSLY_REGISTERED",
+			],
+			["ERROR_CEREMONY_ABORTED", "AbortError", "REGISTRATION_CANCELLED"],
+		] as const)("maps %s to %s", async (code, cause, expected) => {
+			mocks.startRegistration.mockRejectedValueOnce(
+				webAuthnError(code, domException(cause)),
+			);
+
+			const result = await createRegistrationActions().passkey.addPasskey();
+
+			expect(result).toMatchObject({
+				data: null,
+				error: {
+					code: expected,
+					message: PASSKEY_ERROR_CODES[expected].message,
+					status: 400,
+				},
+			});
+		});
+
+		it("leaves a passthrough NotAllowedError raw", async () => {
+			mocks.startRegistration.mockRejectedValueOnce(
+				webAuthnError(
+					"ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY",
+					domException("NotAllowedError"),
+				),
+			);
+
+			const result = await createRegistrationActions().passkey.addPasskey();
+
+			expect(result).toMatchObject({
+				error: { code: "ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY" },
+			});
+		});
+
+		it("keeps UNKNOWN_ERROR when verifying the registration rejects", async () => {
+			mocks.startRegistration.mockResolvedValueOnce({
+				id: "id",
+				rawId: "id",
+				response: {},
+				type: "public-key",
+				clientExtensionResults: {},
+			});
+			const fetchMock = vi.fn(async (path: string) => {
+				if (path === "/passkey/verify-registration") {
+					throw domException("AbortError");
+				}
+				return {
+					data: {
+						challenge: "challenge",
+						rp: { name: "Test", id: "example.com" },
+						user: { id: "user", name: "user" },
+						pubKeyCredParams: [],
+					},
+				};
+			});
+
+			const result = await createActions(fetchMock).passkey.addPasskey();
+
+			expect(result).toMatchObject({
+				data: null,
+				error: { code: "UNKNOWN_ERROR", status: 500 },
+			});
+		});
+	});
+
 	it("merges registration extensions and returns WebAuthn response", async () => {
 		const fetchMock = vi.fn(async (path: string, options?: any) => {
 			if (path === "/passkey/generate-register-options") {
