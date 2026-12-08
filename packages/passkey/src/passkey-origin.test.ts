@@ -435,6 +435,10 @@ describe("passkey expected origin", () => {
 		{ allowedHosts: ["*.sub.example.com"], rpID: "example.com", covers: true },
 		{ allowedHosts: ["sub*.example.com"], rpID: "example.com", covers: true },
 		{ allowedHosts: ["example.*"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["e?ample.com"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["example.co?"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["?.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["sub.?xample.com"], rpID: "example.com", covers: true },
 	])(
 		"treats allowedHosts $allowedHosts as covering rpID $rpID, expectedRPID $expectedRPID, or allowedRPIDs $allowedRPIDs: $covers",
 		({
@@ -625,6 +629,43 @@ describe("passkey origin under a wildcard allowed host", () => {
 		expect(status).toBe(400);
 		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
 	});
+
+	it.for(["e?ample.com", "example.co?"])(
+		"accepts https://example.com when fixed-length ? wildcard %s cannot match subdomains of rpID",
+		async (allowedHost) => {
+			const origin = "https://example.com";
+			const instance = await getTestInstance({
+				plugins: [passkey({ rpID: "example.com" })],
+				baseURL: {
+					allowedHosts: [allowedHost],
+					protocol: "https",
+				},
+			});
+			const headers = new Headers();
+			await prepareAuthentication(instance, headers, origin);
+			headers.set("origin", origin);
+			headers.set("content-type", "application/json");
+			const res = await instance.customFetchImpl(
+				`${origin}/api/auth/passkey/verify-authentication`,
+				{
+					method: "POST",
+					headers,
+					body: JSON.stringify({
+						response: {
+							...mockAuthenticationResponse,
+							response: {
+								...mockAuthenticationResponse.response,
+								clientDataJSON: encodeClientData(origin),
+							},
+						},
+					}),
+				},
+			);
+			expect(res.status).toBe(200);
+			const call = serverMocks.verifyAuthenticationResponse.mock.calls[0]![0];
+			expect(call.expectedOrigin).toEqual([origin]);
+		},
+	);
 
 	it("accepts a vouched tenant origin for registration", async () => {
 		const instance = await createTenantInstance();

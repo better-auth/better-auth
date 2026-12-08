@@ -176,14 +176,19 @@ export function wildcardHostCoversRpID(
 		if (wildcard === -1) {
 			return false;
 		}
+		const hasStar = hostname.includes("*");
 		const atLabelBoundary = hostname[wildcard + 1] === ".";
 		const suffix = hostname.slice(wildcard + 1).replace(/^\./, "");
-		return rpIDs.some(
-			(rpID) =>
+		return rpIDs.some((rpID) => {
+			if (!hasStar && hostname.length <= rpID.length + 1) {
+				return false;
+			}
+			return (
 				!suffix ||
 				suffix === rpID ||
 				suffix.endsWith(`.${rpID}`) ||
-				(atLabelBoundary ? rpID.endsWith(`.${suffix}`) : rpID.endsWith(suffix)),
-		);
+				(atLabelBoundary ? rpID.endsWith(`.${suffix}`) : rpID.endsWith(suffix))
+			);
+		});
 	});
 }
