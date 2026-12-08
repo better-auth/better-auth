@@ -171,7 +171,7 @@ To add or register a passkey make sure a user is authenticated and then call the
   Setting `throw: true` in the fetch options has no effect for the register and sign-in passkey responses — they will always return a data object containing the error object.
 </Callout>
 
-`addPasskey` returns `PREVIOUSLY_REGISTERED` when the authenticator is already registered, and `REGISTRATION_CANCELLED` when the ceremony is aborted, for example because another passkey request replaced it. A dismissed or timed-out prompt returns SimpleWebAuthn's `ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY`. Compare `error.code` against the keys of `authClient.$ERROR_CODES`.
+`addPasskey` returns `PREVIOUSLY_REGISTERED` when the authenticator is already registered, and `REGISTRATION_CANCELLED` when the prompt is dismissed, times out, or the ceremony is aborted, for example because another passkey request replaced it. Some platforms also use `NotAllowedError` for other failures, so `REGISTRATION_CANCELLED` does not always mean the user cancelled. Compare `error.code` against the keys of `authClient.$ERROR_CODES`.
 
 Other WebAuthn failures, such as `ERROR_INVALID_RP_ID`, are returned with the SimpleWebAuthn code and message unchanged.
 

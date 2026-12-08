@@ -1,9 +1,16 @@
 import { WebAuthnError } from "@simplewebauthn/browser";
 
 /**
+ * SimpleWebAuthn passes `NotAllowedError` through unchanged because platforms
+ * overload it, so the original DOMException name lives on `cause`.
+ */
+const isPassthrough = (error: WebAuthnError, name: string) =>
+	error.code === "ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY" &&
+	(error.cause as Error | undefined)?.name === name;
+
+/**
  * Maps a failed `startRegistration()` to a passkey error code key, or
- * `undefined` when the failure has no Better Auth equivalent. A passthrough
- * `NotAllowedError` is left unmapped because platforms overload it.
+ * `undefined` when the failure has no Better Auth equivalent.
  */
 export function mapRegistrationError(
 	error: unknown,
@@ -12,6 +19,11 @@ export function mapRegistrationError(
 	if (error.code === "ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED") {
 		return "PREVIOUSLY_REGISTERED";
 	}
-	if (error.code === "ERROR_CEREMONY_ABORTED") return "REGISTRATION_CANCELLED";
+	if (
+		error.code === "ERROR_CEREMONY_ABORTED" ||
+		isPassthrough(error, "NotAllowedError")
+	) {
+		return "REGISTRATION_CANCELLED";
+	}
 	return undefined;
 }

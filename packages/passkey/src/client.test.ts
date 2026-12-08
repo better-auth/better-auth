@@ -95,11 +95,30 @@ describe("passkey client", () => {
 			});
 		});
 
-		it("leaves a passthrough NotAllowedError raw", async () => {
+		it("maps a passthrough NotAllowedError to REGISTRATION_CANCELLED", async () => {
 			mocks.startRegistration.mockRejectedValueOnce(
 				webAuthnError(
 					"ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY",
 					domException("NotAllowedError"),
+				),
+			);
+
+			const result = await createRegistrationActions().passkey.addPasskey();
+
+			expect(result).toMatchObject({
+				data: null,
+				error: {
+					code: "REGISTRATION_CANCELLED",
+					message: PASSKEY_ERROR_CODES.REGISTRATION_CANCELLED.message,
+				},
+			});
+		});
+
+		it("leaves other passthrough errors raw", async () => {
+			mocks.startRegistration.mockRejectedValueOnce(
+				webAuthnError(
+					"ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY",
+					domException("SecurityError"),
 				),
 			);
 
