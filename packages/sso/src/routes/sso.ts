@@ -91,6 +91,7 @@ import {
 	createSAMLPostForm,
 	createSP,
 	findSAMLProvider,
+	getSAMLLoginRequestOptions,
 } from "./helpers";
 import {
 	filterSSOProviderAdditionalFields,
@@ -885,6 +886,13 @@ const signInSSOBodySchema = z.object({
 				"Explicitly request sign-up. Useful when disableImplicitSignUp is true for this provider.",
 		})
 		.optional(),
+	forceAuthn: z
+		.boolean({})
+		.meta({
+			description:
+				'Ask a SAML IdP to authenticate the user again (ForceAuthn="true") instead of reusing its own session. SAML providers only.',
+		})
+		.optional(),
 	providerType: z
 		.enum(["oidc", "saml"])
 		.meta({
@@ -1162,6 +1170,12 @@ export const signInSSO = (options?: SSOOptions) => {
 			}
 
 			if (provider.oidcConfig && body.providerType !== "saml") {
+				if (body.forceAuthn !== undefined) {
+					throw new APIError("BAD_REQUEST", {
+						message:
+							'forceAuthn is only supported for SAML providers; for OIDC providers, pass additionalParams: { prompt: "login" }.',
+					});
+				}
 				let config = provider.oidcConfig;
 				try {
 					config = await ensureRuntimeDiscovery(
@@ -1256,6 +1270,12 @@ export const signInSSO = (options?: SSOOptions) => {
 				const loginRequest = sp.createLoginRequest(
 					idp,
 					"redirect",
+					getSAMLLoginRequestOptions(
+						sp,
+						idp,
+						parsedSamlConfig.authnRequest,
+						body.forceAuthn,
+					),
 				) as BindingContext & {
 					entityEndpoint: string;
 					type: string;

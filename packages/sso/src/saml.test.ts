@@ -51,8 +51,20 @@ import { computeSSOProviderReference } from "./provider-reference";
 import { findSAMLProvider } from "./routes/helpers";
 import { getSafeRedirectUrl } from "./routes/saml-pipeline";
 import { saml } from "./samlify";
-import type { SSOOptions, SSOUserResolutionInput } from "./types";
+import type {
+	SAMLAuthnRequestOptions,
+	SSOOptions,
+	SSOUserResolutionInput,
+} from "./types";
 import { normalizePem } from "./utils";
+
+function decodeSAMLRedirectRequest(url: string): string {
+	const samlRequest = new URL(url).searchParams.get("SAMLRequest");
+	if (!samlRequest) {
+		throw new Error("Expected a SAMLRequest query parameter");
+	}
+	return inflateRawSync(Buffer.from(samlRequest, "base64")).toString("utf8");
+}
 
 const spMetadata = `
 <md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="http://localhost:3001/api/sso/saml2/sp/metadata">
@@ -805,6 +817,154 @@ describe("SAML SSO with defaultSSO array", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13154
+ */
+describe("SAML AuthnRequest options", async () => {
+	const data = {
+		user: [],
+		session: [],
+		verification: [] as { identifier: string }[],
+		account: [],
+		ssoProvider: [],
+	};
+
+	const samlConfig = (authnRequest?: SAMLAuthnRequestOptions) => ({
+		issuer: "http://localhost:8081",
+		entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+		cert: certificate,
+		wantAssertionsSigned: false,
+		idpMetadata: { metadata: idpMetadata },
+		spMetadata: { metadata: spMetadata },
+		identifierFormat: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+		authnRequest,
+	});
+
+	const auth = betterAuth({
+		database: memoryAdapter(data),
+		baseURL: "http://localhost:3000",
+		plugins: [
+			sso({
+				defaultSSO: [
+					{
+						domain: "plain.example.com",
+						providerId: "plain-saml",
+						samlConfig: samlConfig(),
+					},
+					{
+						domain: "shaped.example.com",
+						providerId: "shaped-saml",
+						samlConfig: samlConfig({
+							nameIDPolicy: false,
+							requestedAuthnContext: {
+								comparison: "minimum",
+								authnContextClassRefs: [
+									"https://data.gov.dk/concept/core/nsis/loa/Substantial",
+									"urn:example:loa&level<2>",
+								],
+							},
+						}),
+					},
+					{
+						domain: "forced.example.com",
+						providerId: "forced-saml",
+						samlConfig: samlConfig({ forceAuthn: true }),
+					},
+					{
+						domain: "oidc.example.com",
+						providerId: "oidc-provider",
+						oidcConfig: {
+							issuer: "https://oidc.example.com",
+							clientId: "client-id",
+							clientSecret: "client-secret",
+							discoveryEndpoint:
+								"https://oidc.example.com/.well-known/openid-configuration",
+							pkce: true,
+						},
+					},
+				],
+			}),
+		],
+	});
+
+	async function signInRequest(
+		providerId: string,
+		forceAuthn?: boolean,
+	): Promise<string> {
+		const signInResponse = await auth.api.signInSSO({
+			body: {
+				providerId,
+				callbackURL: "http://localhost:3000/dashboard",
+				...(forceAuthn === undefined ? {} : { forceAuthn }),
+			},
+		});
+		return decodeSAMLRedirectRequest(signInResponse.url);
+	}
+
+	it("keeps the default AuthnRequest when no options are set", async () => {
+		const request = await signInRequest("plain-saml");
+
+		expect(request).toContain(
+			'<samlp:NameIDPolicy Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"',
+		);
+		expect(request).not.toContain("RequestedAuthnContext");
+		expect(request).not.toContain("ForceAuthn");
+	});
+
+	it("requests ForceAuthn for one sign-in", async () => {
+		const forced = await signInRequest("plain-saml", true);
+		const next = await signInRequest("plain-saml");
+
+		expect(forced).toContain('ForceAuthn="true"');
+		expect(forced).toContain("<samlp:NameIDPolicy");
+		expect(next).not.toContain("ForceAuthn");
+	});
+
+	it("requests ForceAuthn on every sign-in when the provider sets it", async () => {
+		const request = await signInRequest("forced-saml", false);
+
+		expect(request).toContain('ForceAuthn="true"');
+	});
+
+	it("omits NameIDPolicy and requests the configured authentication context", async () => {
+		const request = await signInRequest("shaped-saml", true);
+
+		expect(request).not.toContain("NameIDPolicy");
+		expect(request).toContain('ForceAuthn="true"');
+		expect(request).toContain(
+			'AssertionConsumerServiceURL="http://localhost:3001/api/sso/saml2/sp/acs"',
+		);
+		expect(request).toContain(
+			'<samlp:RequestedAuthnContext Comparison="minimum">' +
+				"<saml:AuthnContextClassRef>https://data.gov.dk/concept/core/nsis/loa/Substantial</saml:AuthnContextClassRef>" +
+				"<saml:AuthnContextClassRef>urn:example:loa&amp;level&lt;2&gt;</saml:AuthnContextClassRef>" +
+				"</samlp:RequestedAuthnContext></samlp:AuthnRequest>",
+		);
+	});
+
+	it("records the shaped request's ID for InResponseTo validation", async () => {
+		const request = await signInRequest("shaped-saml");
+		const id = /\bID="([^"]+)"/.exec(request)?.[1];
+
+		expect(id).toBeTruthy();
+		expect(data.verification.map((row) => row.identifier)).toContain(
+			`saml-authn-request:${id}`,
+		);
+	});
+
+	it("rejects forceAuthn for an OIDC provider", async () => {
+		await expect(
+			auth.api.signInSSO({
+				body: {
+					providerId: "oidc-provider",
+					callbackURL: "http://localhost:3000/dashboard",
+					forceAuthn: true,
+				},
+			}),
+		).rejects.toThrow(/forceAuthn is only supported for SAML providers/);
+	});
+});
+
 describe("SAML SSO with signed AuthnRequests", async () => {
 	const idpMetadataWithSignedRequests = `
 <md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="http://localhost:8082/api/sso/saml2/idp/metadata">
@@ -861,6 +1021,37 @@ describe("SAML SSO with signed AuthnRequests", async () => {
 					},
 					identifierFormat:
 						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+				},
+			},
+			{
+				domain: "shaped.localhost:8082",
+				providerId: "signed-shaped-saml",
+				samlConfig: {
+					issuer: "http://localhost:8082",
+					entryPoint: "http://localhost:8082/api/sso/saml2/idp/redirect",
+					cert: certificate,
+					wantAssertionsSigned: false,
+					authnRequestsSigned: true,
+					signatureAlgorithm: "sha256",
+					digestAlgorithm: "sha256",
+					privateKey: idPk,
+					spMetadata: {
+						privateKey: idPk,
+					},
+					idpMetadata: {
+						metadata: idpMetadataWithSignedRequests,
+					},
+					identifierFormat:
+						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+					authnRequest: {
+						nameIDPolicy: false,
+						requestedAuthnContext: {
+							comparison: "minimum" as const,
+							authnContextClassRefs: [
+								"urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport",
+							],
+						},
+					},
 				},
 			},
 		],
@@ -924,6 +1115,31 @@ describe("SAML SSO with signed AuthnRequests", async () => {
 
 		// The mock IdP at port 8082 verifies the AuthnRequest signature.
 		// If the signature is invalid, it returns 400.
+		const res = await fetch(signInResponse.url);
+		const body = await res.json();
+		expect({ status: res.status, body }).toMatchObject({
+			status: 200,
+			body: expect.objectContaining({ samlResponse: expect.any(String) }),
+		});
+	});
+
+	it("signs a shaped AuthnRequest so the IdP can verify it", async () => {
+		const signInResponse = await auth.api.signInSSO({
+			body: {
+				providerId: "signed-shaped-saml",
+				callbackURL: "http://localhost:3000/dashboard",
+				forceAuthn: true,
+			},
+		});
+
+		const request = decodeSAMLRedirectRequest(signInResponse.url);
+		expect(request).toContain("<samlp:RequestedAuthnContext");
+		expect(request).toContain('ForceAuthn="true"');
+		expect(request).not.toContain("NameIDPolicy");
+		expect(signInResponse.url).toContain("Signature=");
+
+		// The mock IdP verifies the AuthnRequest signature and answers 400 when
+		// it does not match the request it received.
 		const res = await fetch(signInResponse.url);
 		const body = await res.json();
 		expect({ status: res.status, body }).toMatchObject({

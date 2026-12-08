@@ -4,7 +4,12 @@ import { DEFAULT_CLOCK_SKEW_MS } from "../constants";
 import { resolveSigningCerts } from "../saml";
 import { parseSAMLServiceProviderMetadata } from "../saml/response-binding";
 import { saml } from "../samlify";
-import type { SAMLConfig, SSOOptions, SSOProvider } from "../types";
+import type {
+	SAMLAuthnRequestOptions,
+	SAMLConfig,
+	SSOOptions,
+	SSOProvider,
+} from "../types";
 import { normalizePem, safeJsonParse } from "../utils";
 
 /**
@@ -246,6 +251,103 @@ export function createIdP(config: SAMLConfig) {
 		encPrivateKey: normalizePem(idpData.encPrivateKey),
 		encPrivateKeyPass: idpData.encPrivateKeyPass,
 	});
+}
+
+const SAML_NAME_ID_POLICY_ELEMENT = /<samlp:NameIDPolicy\b[^>]*\/>/;
+const SAML_AUTHN_REQUEST_END = "</samlp:AuthnRequest>";
+
+/**
+ * Applies the provider's `authnRequest` settings to samlify's AuthnRequest
+ * template.
+ */
+function shapeSAMLAuthnRequestTemplate(
+	template: string,
+	authnRequest: SAMLAuthnRequestOptions | undefined,
+): string {
+	const omitNameIDPolicy = authnRequest?.nameIDPolicy === false;
+	const requestedAuthnContext = authnRequest?.requestedAuthnContext;
+	let shaped = omitNameIDPolicy
+		? template.replace(SAML_NAME_ID_POLICY_ELEMENT, "")
+		: template;
+	if (requestedAuthnContext) {
+		// saml-core §3.4.1: <RequestedAuthnContext> follows <NameIDPolicy>
+		// and <Conditions>, the last elements samlify's template renders.
+		const classRefs = requestedAuthnContext.authnContextClassRefs
+			.map(
+				(_, index) =>
+					`<saml:AuthnContextClassRef>{AuthnContextClassRef${index}}</saml:AuthnContextClassRef>`,
+			)
+			.join("");
+		shaped = shaped.replace(
+			SAML_AUTHN_REQUEST_END,
+			`<samlp:RequestedAuthnContext Comparison="{AuthnContextComparison}">${classRefs}</samlp:RequestedAuthnContext>${SAML_AUTHN_REQUEST_END}`,
+		);
+	}
+	return shaped;
+}
+
+/**
+ * The samlify options for an SP-initiated HTTP-Redirect AuthnRequest: the
+ * provider's `authnRequest` settings plus a per-sign-in `ForceAuthn`.
+ */
+export function getSAMLLoginRequestOptions(
+	sp: ReturnType<typeof createSP>,
+	idp: ReturnType<typeof createIdP>,
+	authnRequest: SAMLAuthnRequestOptions | undefined,
+	forceAuthnRequested: boolean | undefined,
+): {
+	forceAuthn?: boolean;
+	customTagReplacement?: (template: string) => { id: string; context: string };
+} {
+	const forceAuthn =
+		authnRequest?.forceAuthn === true || forceAuthnRequested === true
+			? true
+			: undefined;
+	const customTagReplacement = (template: string) => {
+		const shaped = shapeSAMLAuthnRequestTemplate(template, authnRequest);
+		const spSetting = sp.entitySetting;
+		const nameIDFormat = spSetting.nameIDFormat;
+		const id = spSetting.generateID?.() ?? `_${crypto.randomUUID()}`;
+		const classRefs =
+			authnRequest?.requestedAuthnContext?.authnContextClassRefs ?? [];
+		// The same tags samlify renders for its own redirect AuthnRequest.
+		// Class refs come last, so no other value is read as a placeholder.
+		const tags: Record<string, string | boolean | undefined> = {
+			ID: id,
+			Destination: idp.entityMeta.getSingleSignOnService("redirect") as string,
+			Issuer: sp.entityMeta.getEntityID(),
+			IssueInstant: new Date().toISOString(),
+			NameIDFormat: Array.isArray(nameIDFormat)
+				? nameIDFormat[0]
+				: nameIDFormat,
+			ProtocolBinding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+			AssertionConsumerServiceURL: sp.entityMeta.getAssertionConsumerService(
+				"post",
+			) as string,
+			AssertionConsumerServiceIndex: undefined,
+			EntityID: sp.entityMeta.getEntityID(),
+			AllowCreate: spSetting.allowCreate,
+			ForceAuthn: forceAuthn,
+			AuthnContextComparison: authnRequest?.requestedAuthnContext?.comparison,
+			...Object.fromEntries(
+				classRefs.map((classRef, index) => [
+					`AuthnContextClassRef${index}`,
+					classRef,
+				]),
+			),
+		};
+		return {
+			id,
+			context: saml.SamlLib.replaceTagsByValue(shaped, tags),
+		};
+	};
+	const shapesTemplate =
+		authnRequest?.nameIDPolicy === false ||
+		authnRequest?.requestedAuthnContext !== undefined;
+	return {
+		...(forceAuthn ? { forceAuthn } : {}),
+		...(shapesTemplate ? { customTagReplacement } : {}),
+	};
 }
 
 /**
