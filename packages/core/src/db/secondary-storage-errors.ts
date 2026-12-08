@@ -23,6 +23,7 @@ const STORAGE_METHODS = new Set<PropertyKey>([
 	"get",
 	"getAndDelete",
 	"increment",
+	"advanceSessionGeneration",
 	"set",
 	"delete",
 ] satisfies StorageMethod[]);

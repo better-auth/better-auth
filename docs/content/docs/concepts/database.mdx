@@ -171,8 +171,12 @@ across processes that share the store. A custom adapter can implement
 `advanceSessionGeneration` for the same ordering guarantee. In a single
 operation, initialize a missing key to `{ epoch: initialEpoch, seq: 1 }` or
 increment the existing sequence while keeping its epoch. Store the result as
-JSON, keep the key alive for at least `ttl` seconds, and return the new value.
-Existing custom adapters can continue to use their current methods.
+JSON and return the new value. Keep the key alive for at least `ttl` seconds
+and at least as long as its existing lifetime. A key with no expiry must stay
+persistent.
+
+Existing custom adapters can omit this method. Cross-process generation
+ordering requires an atomic implementation.
 
 Then, provide your implementation to the `betterAuth` function:
 

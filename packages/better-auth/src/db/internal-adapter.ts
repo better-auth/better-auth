@@ -922,30 +922,35 @@ export const createInternalAdapter = (
 				}
 				if (sessionStringified) {
 					const s = safeJSONParse<CachedSession>(sessionStringified);
+					if (s?.session?.token !== token) return null;
+					const expiresAt = new Date(s.session.expiresAt);
+					const active = getSessionTTLSeconds(expiresAt) > 0;
 					if (
-						!s?.session ||
-						!getSessionTTLSeconds(new Date(s.session.expiresAt)) ||
+						!Number.isFinite(expiresAt.getTime()) ||
+						(!active && !databaseSessionFallbackEnabled) ||
 						(await isRevokedSession(s))
 					) {
 						return null;
 					}
-					const user = s.user ?? (await findUser(s.session.userId));
-					if (!user) return null;
-					const parsedSession = parseSessionOutput(ctx.options, {
-						...s.session,
-						expiresAt: new Date(s.session.expiresAt),
-						createdAt: new Date(s.session.createdAt),
-						updatedAt: new Date(s.session.updatedAt),
-					});
-					const parsedUser = parseUserOutput(ctx.options, {
-						...user,
-						createdAt: new Date(user.createdAt),
-						updatedAt: new Date(user.updatedAt),
-					});
-					return {
-						session: parsedSession,
-						user: parsedUser,
-					};
+					if (active) {
+						const user = s.user ?? (await findUser(s.session.userId));
+						if (!user) return null;
+						const parsedSession = parseSessionOutput(ctx.options, {
+							...s.session,
+							expiresAt,
+							createdAt: new Date(s.session.createdAt),
+							updatedAt: new Date(s.session.updatedAt),
+						});
+						const parsedUser = parseUserOutput(ctx.options, {
+							...user,
+							createdAt: new Date(user.createdAt),
+							updatedAt: new Date(user.updatedAt),
+						});
+						return {
+							session: parsedSession,
+							user: parsedUser,
+						};
+					}
 				}
 			}
 
@@ -1013,18 +1018,25 @@ export const createInternalAdapter = (
 						continue;
 					}
 					const cached = safeJSONParse<CachedSession>(raw);
+					if (cached?.session?.token !== token) continue;
+					const expiresAt = new Date(cached.session.expiresAt);
+					const active = getSessionTTLSeconds(expiresAt) > 0;
 					if (
-						!cached?.session ||
-						!getSessionTTLSeconds(new Date(cached.session.expiresAt)) ||
+						!Number.isFinite(expiresAt.getTime()) ||
+						(!active && !databaseSessionFallbackEnabled) ||
 						(await isRevokedSession(cached))
 					) {
+						continue;
+					}
+					if (!active) {
+						missingTokens.push(token);
 						continue;
 					}
 					cachedSessions.push({
 						token,
 						session: {
 							...cached.session,
-							expiresAt: new Date(cached.session.expiresAt),
+							expiresAt,
 						},
 						user: cached.user,
 					});
@@ -1138,15 +1150,25 @@ export const createInternalAdapter = (
 							return;
 						}
 						if (!cached) return;
-						await queueAfterTransactionHook(async () => {
-							mirrored = await writeCachedSession(
-								{
-									...cached,
-									session: { ...updated, createdAt: cached.session.createdAt },
+						await queueAfterTransactionHook(
+							async () => {
+								mirrored = await writeCachedSession(
+									{
+										...cached,
+										session: {
+											...updated,
+											createdAt: cached.session.createdAt,
+										},
+									},
+									true,
+								);
+							},
+							{
+								onError(error) {
+									throw error;
 								},
-								true,
-							);
-						});
+							},
+						);
 					},
 				},
 			);

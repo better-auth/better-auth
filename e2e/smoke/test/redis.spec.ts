@@ -10,6 +10,7 @@ import { Redis } from "ioredis";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 
+// cspell:words pexpiretime pttl
 const DEFAULT_SECRET = "better-auth-secret-123456789";
 
 // Setup MSW server to proxy/mock network requests
@@ -65,6 +66,38 @@ test("Redis secondary storage integration", async (t) => {
 	t.afterEach(() => {
 		mswServer.resetHandlers();
 	});
+
+	await t.test(
+		"advances session generations without shortening key lifetimes",
+		async (t) => {
+			const keyPrefix = `${id}|`;
+			const storage = redisStorage({ client: redisClient, keyPrefix });
+			const key = "generation";
+			const redisKey = `${keyPrefix}${key}`;
+			const [seconds, microseconds] = await redisClient.time();
+			const start =
+				Number(seconds) * 1000 + Math.floor(Number(microseconds) / 1000);
+
+			const first = await storage.advanceSessionGeneration(key, "initial", 60);
+			t.assert.deepEqual(first, { epoch: "initial", seq: 1 });
+			const firstExpiry = await redisClient.pexpiretime(redisKey);
+			t.assert.ok(firstExpiry >= start + 60_000);
+
+			const second = await storage.advanceSessionGeneration(key, "unused", 10);
+			t.assert.deepEqual(second, { epoch: "initial", seq: 2 });
+			t.assert.ok((await redisClient.pexpiretime(redisKey)) >= firstExpiry);
+
+			const third = await storage.advanceSessionGeneration(key, "unused", 120);
+			t.assert.deepEqual(third, { epoch: "initial", seq: 3 });
+			t.assert.ok((await redisClient.pexpiretime(redisKey)) >= start + 120_000);
+
+			await redisClient.persist(redisKey);
+			const fourth = await storage.advanceSessionGeneration(key, "unused", 60);
+			t.assert.deepEqual(fourth, { epoch: "initial", seq: 4 });
+			t.assert.equal(await redisClient.pttl(redisKey), -1);
+			t.assert.deepEqual(JSON.parse((await storage.get(key))!), fourth);
+		},
+	);
 
 	await t.test(
 		"should store session data in Redis after email signup",

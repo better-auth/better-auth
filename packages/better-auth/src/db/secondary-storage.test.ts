@@ -420,6 +420,54 @@ describe("secondary storage - session cache consistency", () => {
 		expect(store.get(token)).toBe(cached);
 	});
 
+	it("mirrors later committed session updates when an update.after hook throws", async () => {
+		const store = new Map<string, string>();
+		const hookError = new Error("session update.after hook failed");
+		const { auth, db, signInWithTestUser } = await getTestInstance(
+			{
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: { storeSessionInDatabase: true },
+				databaseHooks: {
+					session: {
+						update: {
+							async after(session) {
+								if (session.userAgent === "first update") throw hookError;
+							},
+						},
+					},
+				},
+			},
+			{ transaction: true },
+		);
+		const { user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+		const first = await internalAdapter.createSession(user.id);
+		const second = await internalAdapter.createSession(user.id);
+
+		await expect(
+			runWithTransaction(adapter, async () => {
+				await internalAdapter.updateSession(first.token, {
+					userAgent: "first update",
+				});
+				await internalAdapter.updateSession(second.token, {
+					userAgent: "second update",
+				});
+			}),
+		).rejects.toBe(hookError);
+
+		await expect(
+			db.findOne({
+				model: "session",
+				where: [{ field: "token", value: second.token }],
+			}),
+		).resolves.toMatchObject({ userAgent: "second update" });
+		expect(
+			safeJSONParse<{ session: Session }>(store.get(second.token)),
+		).toMatchObject({
+			session: { userAgent: "second update" },
+		});
+	});
+
 	it("does not extend an ended row when audit sessions are preserved", async () => {
 		const store = new Map<string, string>();
 		const { auth, db, signInWithTestUser } = await getTestInstance({
@@ -625,7 +673,7 @@ describe("secondary storage - bulk session cache eviction", () => {
 		},
 	);
 
-	it("does not replace corrupt or expired cache entries with database sessions", async () => {
+	it("falls back for a stale expiry and rejects corrupt or tombstoned entries", async () => {
 		const store = new Map<string, string>();
 		const { auth, signInWithTestUser } = await getTestInstance({
 			secondaryStorage: createStringSecondaryStorage(store),
@@ -634,21 +682,35 @@ describe("secondary storage - bulk session cache eviction", () => {
 		const { user } = await signInWithTestUser();
 		const { internalAdapter } = await auth.$context;
 		const corrupt = await internalAdapter.createSession(user.id);
-		const expired = await internalAdapter.createSession(user.id);
+		const refreshed = await internalAdapter.createSession(user.id);
+		const tombstoned = await internalAdapter.createSession(user.id);
 		store.set(corrupt.token, "invalid-json");
-		store.set(
-			expired.token,
-			JSON.stringify({
-				session: { ...expired, expiresAt: new Date(Date.now() - 60_000) },
-				user,
-			}),
-		);
+		for (const session of [refreshed, tombstoned]) {
+			const payload = safeJSONParse<{ session: Session }>(
+				store.get(session.token),
+			);
+			expect(payload).not.toBeNull();
+			payload!.session.expiresAt = new Date(Date.now() - 60_000);
+			store.set(session.token, JSON.stringify(payload));
+		}
+		store.set(`revoked-session-${tombstoned.token}`, "1");
 
-		expect(
-			await internalAdapter.findSessions([corrupt.token, expired.token], {
-				onlyActiveSessions: true,
-			}),
-		).toEqual([]);
+		await expect(
+			internalAdapter.findSessions(
+				[corrupt.token, refreshed.token, tombstoned.token],
+				{ onlyActiveSessions: true },
+			),
+		).resolves.toMatchObject([
+			{ session: { token: refreshed.token, expiresAt: refreshed.expiresAt } },
+		]);
+		await expect(
+			internalAdapter.findSession(refreshed.token),
+		).resolves.toMatchObject({
+			session: { token: refreshed.token, expiresAt: refreshed.expiresAt },
+		});
+		await expect(
+			internalAdapter.findSession(tombstoned.token),
+		).resolves.toBeNull();
 	});
 
 	it.each([true, false])(

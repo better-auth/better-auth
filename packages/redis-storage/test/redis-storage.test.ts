@@ -3,21 +3,21 @@ import { describe, expect, it, vi } from "vitest";
 import { redisStorage } from "../src/redis-storage";
 
 describe("redisStorage", () => {
-	it("advances the session generation using one atomic command", async () => {
+	it("passes the prefixed key, initial epoch, and TTL in milliseconds to EVAL", async () => {
 		const evalScript = vi.fn().mockResolvedValue('{"epoch":"current","seq":5}');
 		const storage = redisStorage({
 			client: { eval: evalScript } as unknown as Redis,
 		});
 
 		await expect(
-			storage.advanceSessionGeneration("generation", "initial", 600),
+			storage.advanceSessionGeneration("generation", "initial", 0.1255),
 		).resolves.toEqual({ epoch: "current", seq: 5 });
 		expect(evalScript).toHaveBeenCalledExactlyOnceWith(
-			expect.stringContaining('redis.call("PSETEX", KEYS[1], ttl, value)'),
+			expect.any(String),
 			1,
 			"better-auth:generation",
 			"initial",
-			600_000,
+			126,
 		);
 	});
 

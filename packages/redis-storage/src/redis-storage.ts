@@ -63,8 +63,12 @@ if stored then
 end
 generation.seq = generation.seq + 1
 local value = cjson.encode(generation)
-local ttl = math.max(redis.call("PTTL", KEYS[1]), tonumber(ARGV[2]))
-redis.call("PSETEX", KEYS[1], ttl, value)
+local ttl = redis.call("PTTL", KEYS[1])
+if ttl == -1 then
+  redis.call("SET", KEYS[1], value)
+else
+  redis.call("PSETEX", KEYS[1], math.max(ttl, tonumber(ARGV[2])), value)
+end
 return value
 `;
 
