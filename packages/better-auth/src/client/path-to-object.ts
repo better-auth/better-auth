@@ -53,8 +53,10 @@ type ReplaceTopLevelField<
 	Replaced,
 > = Data extends object
 	? Field extends keyof Data
-		? Omit<Data, Field> & {
-				[K in Field]: KeepNullishFromOriginal<Data[K], Replaced>;
+		? {
+				[K in keyof Data]: K extends Field
+					? KeepNullishFromOriginal<Data[K], Replaced>
+					: Data[K];
 			}
 		: Data
 	: Data;
