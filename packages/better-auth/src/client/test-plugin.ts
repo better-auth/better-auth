@@ -28,6 +28,19 @@ const serverPlugin = {
 				};
 			},
 		),
+		testOptionalAuthFields: createAuthEndpoint(
+			"/test-optional-auth-fields",
+			{ method: "GET" },
+			async (): Promise<{
+				redirect: boolean;
+				url: string;
+				user?: { id: string } | undefined;
+				session?: { id: string } | null | undefined;
+			}> => ({
+				redirect: false,
+				url: "https://example.com/authorize",
+			}),
+		),
 		testVirtual: createAuthEndpoint(
 			{
 				method: "GET",
