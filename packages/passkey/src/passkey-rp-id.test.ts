@@ -22,9 +22,12 @@ async function setup(
 	options: PasskeyOptions,
 	{
 		coreOriginCheck,
+		log,
 	}: {
 		/** Runs core's origin check, which tests skip by default. */
 		coreOriginCheck?: { trustedOrigins: string[] };
+		/** Receives what Better Auth logs. */
+		log?: (level: string, message: string) => void;
 	} = {},
 ) {
 	const { auth, client, cookieSetter, signInWithTestUser } =
@@ -34,6 +37,7 @@ async function setup(
 				trustedOrigins: coreOriginCheck.trustedOrigins,
 				advanced: { disableOriginCheck: false },
 			}),
+			...(log && { logger: { log } }),
 			plugins: [
 				passkey({ origin: [WEB_ORIGIN, EXTENSION_ORIGIN], ...options }),
 			],
@@ -271,6 +275,11 @@ describe("passkey expectedRPID", () => {
 			label: "a list with a whitespace-only entry",
 			expectedRPID: ["localhost", " "],
 		},
+		// A caller without type checking can pass a function.
+		{
+			label: "a function",
+			expectedRPID: (() => "localhost") as unknown as string,
+		},
 	])(
 		"throws at plugin creation for $label",
 		({ expectedRPID }: { expectedRPID: string | string[] }) => {
@@ -284,78 +293,23 @@ describe("passkey expectedRPID", () => {
  */
 describe("passkey rpID function", () => {
 	const extension = { "x-passkey-client": "extension" };
-	const multiRP = {
+	const rpIDPerClient = {
 		rpID: ({ ctx }) =>
 			ctx.headers?.get("x-passkey-client") === "extension"
 				? EXTENSION_ID
 				: "localhost",
-		expectedRPID: ({ rpID }) =>
-			rpID === EXTENSION_ID ? EXTENSION_ORIGIN : rpID,
-		allowedRPIDs: ["localhost", EXTENSION_ID, EXTENSION_ORIGIN],
+		allowedRPIDs: ["localhost", EXTENSION_ID],
 	} satisfies PasskeyOptions;
 
-	/**
-	 * With a dynamic `baseURL`, the default RP ID follows the request host, so
-	 * the verify request alone would name a different RP ID.
-	 */
-	it("passes the RP ID issued with the options to expectedRPID when rpID is unset", async () => {
-		const issuedOrigin = "http://a.localhost:3000";
-		const verifyOrigin = "http://b.localhost:3000";
-		const expectedRPID = vi.fn(({ rpID }: { rpID: string }) => rpID);
-		const { customFetchImpl, cookieSetter, signInWithTestUser } =
-			await getTestInstance({
-				baseURL: {
-					allowedHosts: [
-						"localhost:3000",
-						"a.localhost:3000",
-						"b.localhost:3000",
-					],
-					protocol: "http",
-				},
-				trustedOrigins: [issuedOrigin],
-				plugins: [
-					passkey({
-						expectedRPID,
-						allowedRPIDs: ["a.localhost", "b.localhost"],
-					}),
-				],
-			});
-		const { headers } = await signInWithTestUser();
-		const authenticator = await createAuthenticator("a.localhost");
-
-		headers.set("origin", issuedOrigin);
-		const optionsResponse = await customFetchImpl(
-			`${issuedOrigin}/api/auth/passkey/generate-register-options`,
-			{ headers },
-		);
-		cookieSetter(headers)({ response: optionsResponse });
-		const options = (await optionsResponse.json()) as {
-			challenge: string;
-			rp: { id: string };
-		};
-		expect(options.rp.id).toBe("a.localhost");
-
-		headers.set("content-type", "application/json");
-		const verifyResponse = await customFetchImpl(
-			`${verifyOrigin}/api/auth/passkey/verify-registration`,
-			{
-				method: "POST",
-				headers,
-				body: JSON.stringify({
-					response: authenticator.register(options.challenge, {
-						origin: issuedOrigin,
-						userVerified: true,
-					}),
-				}),
-			},
-		);
-
-		expect(expectedRPID).toHaveBeenCalledWith({ rpID: "a.localhost" });
-		expect(verifyResponse.status).toBe(200);
-	});
-
 	it("serves a Chrome extension and a website from one server", async () => {
-		const { register, authenticate, user } = await setup(multiRP);
+		const { register, authenticate, user } = await setup(
+			{
+				...rpIDPerClient,
+				expectedRPID: ["localhost", EXTENSION_ORIGIN],
+				origin: null,
+			},
+			{ coreOriginCheck: { trustedOrigins: [EXTENSION_ORIGIN] } },
+		);
 
 		const fromExtension = await register({
 			origin: EXTENSION_ORIGIN,
@@ -374,101 +328,124 @@ describe("passkey rpID function", () => {
 
 		// Only the options request names the client, as an extension page
 		// that sets the header for that request alone would.
-		const result = await authenticate(fromExtension.authenticator, {
-			origin: EXTENSION_ORIGIN,
-			optionsHeaders: extension,
+		expect(
+			await authenticate(fromExtension.authenticator, {
+				origin: EXTENSION_ORIGIN,
+				optionsHeaders: extension,
+			}),
+		).toMatchObject({
+			issuedRPID: EXTENSION_ID,
+			status: 200,
+			sessionUser: user.id,
 		});
-		expect(result.issuedRPID).toBe(EXTENSION_ID);
-		expect(result.status).toBe(200);
-		expect(result.sessionUser).toBe(user.id);
+		expect(
+			await authenticate(fromWeb.authenticator, { origin: WEB_ORIGIN }),
+		).toMatchObject({
+			issuedRPID: "localhost",
+			status: 200,
+			sessionUser: user.id,
+		});
 	});
 
-	it("verifies against the RP ID issued with the challenge, not one the verify request selects", async () => {
-		const { register, authenticate } = await setup(multiRP);
+	it("verifies against the RP ID chosen for the options, not one the verify request selects", async () => {
+		const { register, authenticate } = await setup(rpIDPerClient);
+
+		expect(
+			await register({
+				origin: EXTENSION_ORIGIN,
+				signedRPID: EXTENSION_ID,
+				verifyHeaders: extension,
+			}),
+		).toMatchObject({
+			issuedRPID: "localhost",
+			status: 400,
+			code: "FAILED_TO_VERIFY_REGISTRATION",
+		});
+
 		const registered = await register({
-			origin: EXTENSION_ORIGIN,
-			signedRPID: EXTENSION_ORIGIN,
-			optionsHeaders: extension,
+			origin: WEB_ORIGIN,
+			signedRPID: "localhost",
+			verifyHeaders: extension,
 		});
 		expect(registered.status).toBe(200);
 
-		const switched = await register({
-			origin: EXTENSION_ORIGIN,
-			signedRPID: EXTENSION_ORIGIN,
-			verifyHeaders: extension,
-		});
-		expect(switched.issuedRPID).toBe("localhost");
-		expect(switched.status).toBe(400);
-
 		const result = await authenticate(registered.authenticator, {
 			origin: EXTENSION_ORIGIN,
+			signedRPID: EXTENSION_ID,
 			verifyHeaders: extension,
 		});
-		expect(result.issuedRPID).toBe("localhost");
-		expect(result.status).toBe(400);
+		expect(result).toMatchObject({
+			issuedRPID: "localhost",
+			status: 400,
+			code: "AUTHENTICATION_FAILED",
+		});
 		expect(result.sessionUser).toBeNull();
 	});
 
-	it.for([
-		{ label: "rpID", options: multiRP },
-		{
-			label: "expectedRPID",
-			options: {
-				expectedRPID: ({ rpID }) => rpID,
-				allowedRPIDs: ["localhost"],
-			},
-		},
-	] satisfies { label: string; options: PasskeyOptions }[])(
-		"rejects a challenge stored without an RP ID once $label is a function",
-		async ({ options }) => {
-			const { auth, register } = await setup(options);
-			// A challenge issued under a static `rpID` carries no stored RP ID.
-			const dropStoredRPID = async () => {
-				const ctx = await auth.$context;
-				const rows = await ctx.adapter.findMany<{ id: string; value: string }>({
+	it("rejects and logs a challenge stored without an RP ID", async () => {
+		const log = vi.fn();
+		const { auth, register } = await setup(rpIDPerClient, { log });
+		// A challenge issued before `rpID` became a function has no stored RP ID.
+		const dropStoredRPID = async () => {
+			const ctx = await auth.$context;
+			const rows = await ctx.adapter.findMany<{ id: string; value: string }>({
+				model: "verification",
+			});
+			for (const row of rows.filter((r) => r.value.includes("rpID"))) {
+				await ctx.adapter.update({
 					model: "verification",
+					where: [{ field: "id", value: row.id }],
+					update: {
+						value: JSON.stringify({
+							...JSON.parse(row.value),
+							rpID: undefined,
+						}),
+					},
 				});
-				for (const row of rows.filter((r) => r.value.includes("rpID"))) {
-					await ctx.adapter.update({
-						model: "verification",
-						where: [{ field: "id", value: row.id }],
-						update: {
-							value: JSON.stringify({
-								...JSON.parse(row.value),
-								rpID: undefined,
-							}),
-						},
-					});
-				}
-			};
+			}
+		};
 
-			const result = await register({
-				origin: WEB_ORIGIN,
-				signedRPID: "localhost",
-				beforeVerify: dropStoredRPID,
-			});
-			expect(result.issuedRPID).toBe("localhost");
-			expect(result).toMatchObject({
-				status: 400,
-				code: "FAILED_TO_VERIFY_REGISTRATION",
-			});
-		},
-	);
+		const result = await register({
+			origin: WEB_ORIGIN,
+			signedRPID: "localhost",
+			beforeVerify: dropStoredRPID,
+		});
+		expect(result).toMatchObject({
+			issuedRPID: "localhost",
+			status: 400,
+			code: "RP_ID_NOT_ALLOWED",
+		});
+		expect(log).toHaveBeenCalledWith(
+			"error",
+			PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED.message,
+		);
+	});
 
-	it("rejects a stored RP ID that allowedRPIDs no longer lists", async () => {
-		const allowedRPIDs = ["localhost", EXTENSION_ID, EXTENSION_ORIGIN];
-		const { register } = await setup({ ...multiRP, allowedRPIDs });
+	it("rejects and logs a stored RP ID that allowedRPIDs no longer lists", async () => {
+		const log = vi.fn();
+		const allowedRPIDs = ["localhost", EXTENSION_ID];
+		const { register } = await setup(
+			{ ...rpIDPerClient, allowedRPIDs },
+			{ log },
+		);
 
 		const result = await register({
 			origin: EXTENSION_ORIGIN,
-			signedRPID: EXTENSION_ORIGIN,
+			signedRPID: EXTENSION_ID,
 			optionsHeaders: extension,
 			beforeVerify: async () => {
 				allowedRPIDs.splice(allowedRPIDs.indexOf(EXTENSION_ID), 1);
 			},
 		});
-		expect(result.issuedRPID).toBe(EXTENSION_ID);
-		expect(result.status).toBe(400);
+		expect(result).toMatchObject({
+			issuedRPID: EXTENSION_ID,
+			status: 400,
+			code: "RP_ID_NOT_ALLOWED",
+		});
+		expect(log).toHaveBeenCalledWith(
+			"error",
+			PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED.message,
+		);
 	});
 
 	it.for([
@@ -511,39 +488,17 @@ describe("passkey rpID function", () => {
 	);
 
 	it.for([
-		{ label: "an RP ID outside allowedRPIDs", returned: "example.com" },
-		{ label: "an empty list", returned: [] },
-		// A caller without type checking can return nothing.
-		{ label: "undefined", returned: undefined as unknown as string },
-	])(
-		"rejects verification when expectedRPID returns $label",
-		async ({ returned }: { returned: string | string[] }) => {
-			const { register } = await setup({
-				rpID: "localhost",
-				expectedRPID: () => returned,
-				allowedRPIDs: ["localhost"],
-			});
-
-			const result = await register({
-				origin: WEB_ORIGIN,
-				signedRPID: "example.com",
-			});
-			expect(result.issuedRPID).toBe("localhost");
-			expect(result).toMatchObject({
-				status: 400,
-				code: "FAILED_TO_VERIFY_REGISTRATION",
-			});
-		},
-	);
-
-	it.for([
 		{
 			label: "an rpID function without allowedRPIDs",
 			options: { rpID: () => "localhost" },
 		},
 		{
-			label: "an expectedRPID function without allowedRPIDs",
-			options: { expectedRPID: () => "localhost" },
+			label: "allowedRPIDs without an rpID",
+			options: { allowedRPIDs: ["localhost"] },
+		},
+		{
+			label: "allowedRPIDs with a static rpID",
+			options: { rpID: "localhost", allowedRPIDs: ["localhost"] },
 		},
 		{
 			label: "an empty allowedRPIDs",

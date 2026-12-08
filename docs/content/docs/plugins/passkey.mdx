@@ -481,11 +481,7 @@ betterAuth({
 
 A list accepts a response bound to any of its RP IDs for every challenge, so list only RP IDs that your app controls. The plugin throws at startup for an empty list, or for a string or entry that is empty or only whitespace.
 
-**allowedRPIDs**: Every RP ID that an `rpID` or `expectedRPID` function may return. Use the function forms to serve a website and a Chrome extension from one server:
-
-* `rpID` receives the request and chooses the RP ID for each options request.
-* `expectedRPID` receives the `rpID` issued with the challenge and returns the RP IDs that its response may be bound to.
-* `allowedRPIDs` is required when either option is a function.
+**allowedRPIDs**: Every RP ID that an `rpID` function may return. To serve a website and a Chrome extension from one server, pass a function as `rpID`. It receives the request and chooses the RP ID for each options request. `allowedRPIDs` is required with an `rpID` function. The plugin throws at startup if you set `allowedRPIDs` without one.
 
 ```ts title="auth.ts"
 const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
@@ -499,23 +495,23 @@ betterAuth({
         ctx.headers?.get("x-passkey-client") === "extension"
           ? EXTENSION_ID
           : "example.com",
-      expectedRPID: ({ rpID }) =>
-        rpID === EXTENSION_ID ? EXTENSION_ORIGIN : rpID,
-      allowedRPIDs: ["example.com", EXTENSION_ID, EXTENSION_ORIGIN],
+      expectedRPID: ["example.com", EXTENSION_ORIGIN],
+      allowedRPIDs: ["example.com", EXTENSION_ID],
     }),
   ],
 });
 ```
 
-When `rpID` or `expectedRPID` is a function, the plugin stores the RP ID issued with the options in the challenge, so the verify request cannot switch to another one. For example, with a default `rpID` and a dynamic `baseURL`, a verify request sent to another allowed host still uses the RP ID of the options request. What verification checks depends on `expectedRPID`:
+Here the extension's options name the bare extension ID, and the website's options name `example.com`. `expectedRPID` lists the RP IDs that their passkeys are bound to, because Chrome binds the extension's passkeys to the extension origin.
 
-* Unset: the stored RP ID.
-* A function: the values it returns. The function receives the stored RP ID, and each value it returns must be in `allowedRPIDs`.
-* A static string or list: any listed RP ID, whichever RP ID the challenge was issued for.
+The plugin stores the RP ID chosen for the options with the challenge. The verify request cannot switch to another one. Without `expectedRPID`, verification checks that stored RP ID. With `expectedRPID`, verification accepts any RP ID that it lists.
 
-The plugin rejects an options request when `rpID` returns a value that `allowedRPIDs` does not list. It rejects verification when `expectedRPID` returns such a value, an empty list, or nothing.
+The plugin rejects the request with `RP_ID_NOT_ALLOWED` in these cases:
 
-The client sets the header, so any client can choose any RP ID in `allowedRPIDs`. List only RP IDs that your app controls. The browser still accepts an RP ID only on a page that the RP ID belongs to, and verification still checks the origin.
+* An options request, when `rpID` returns a value that `allowedRPIDs` does not list.
+* A verify request, when the challenge has no stored RP ID or `allowedRPIDs` no longer lists it. This can happen to a challenge issued before a configuration change.
+
+The client sets the header. Any client can therefore choose any RP ID in `allowedRPIDs`. List only RP IDs that your app controls. The browser still accepts an RP ID only on a page that the RP ID belongs to, and verification still checks the origin.
 
 Chrome extension pages do not send an `Origin` header on `GET` requests, so the options endpoints need another signal, such as a header set in the extension's `createAuthClient({ fetchOptions: { headers } })`. Per-call `fetchOptions` passed to `signIn.passkey` or `passkey.addPasskey` reach only the verify request, not the options request.
 

@@ -2,4 +2,6 @@
 "@better-auth/passkey": patch
 ---
 
-Pass functions as `rpID` and `expectedRPID` to serve several relying parties from one server, such as a website and a Chrome extension. `rpID` chooses the RP ID for each options request, and verification checks the RP ID stored with that challenge. `expectedRPID` maps the issued RP ID to the RP IDs its response may be bound to. The new `allowedRPIDs` option is required with either function and lists every value they may return. The plugin rejects any other value.
+Pass a function as `rpID` to choose the RP ID for each options request, so one server can serve several relying parties, such as a website and a Chrome extension. The new `allowedRPIDs` option is required with the function and lists every RP ID it may return, and verification checks the RP ID stored with the challenge unless `expectedRPID` is set.
+
+`PasskeyOptions["rpID"]`, also exposed as `options.rpID` on the plugin that `passkey()` returns, can now be a function, so code that reads it as a string must check its type first.

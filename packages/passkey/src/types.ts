@@ -47,17 +47,6 @@ export type PasskeyRPIDResolver = (args: {
 	ctx: GenericEndpointContext;
 }) => Awaitable<string>;
 
-/**
- * Maps the RP ID issued with a challenge to the RP IDs its response may be
- * bound to. `allowedRPIDs` must list every value it returns.
- */
-export type PasskeyExpectedRPIDResolver = (args: {
-	/**
-	 * The RP ID sent in the options for this challenge.
-	 */
-	rpID: string;
-}) => Awaitable<string | readonly string[]>;
-
 export interface PasskeyRegistrationOptions {
 	/**
 	 * COSE algorithms to offer for new credentials, most preferred first.
@@ -147,12 +136,11 @@ export interface PasskeyOptions {
 	 * A unique identifier for your website. 'localhost' is okay for
 	 * local dev
 	 *
-	 * Pass a function to choose it per options request, for example when one
-	 * server serves a website and a Chrome extension. `allowedRPIDs` must list
-	 * every value it returns. The value is stored with the challenge. When
-	 * `expectedRPID` is unset, verification checks that stored RP ID, and an
-	 * `expectedRPID` function receives it. A static `expectedRPID` replaces
-	 * that check.
+	 * Pass a function to choose it for each options request, for example when
+	 * one server serves a website and a Chrome extension. `allowedRPIDs` must
+	 * list every value it returns. The chosen RP ID is stored with the
+	 * challenge, so the verify request cannot choose another one, and
+	 * verification checks it unless `expectedRPID` is set.
 	 *
 	 * @default the hostname of `baseURL`, or "localhost"
 	 */
@@ -166,24 +154,17 @@ export interface PasskeyOptions {
 	 * entry that is empty or only whitespace, throws when the plugin is
 	 * created.
 	 *
-	 * Pass a function to derive it from the `rpID` sent in the options for each
-	 * challenge. That RP ID is stored with the challenge, so the function
-	 * receives it even when the verify request reaches another host.
-	 * `allowedRPIDs` must list every value it returns.
-	 *
 	 * @default the `rpID` sent in the options
 	 */
-	expectedRPID?:
-		| string
-		| readonly string[]
-		| PasskeyExpectedRPIDResolver
-		| undefined;
+	expectedRPID?: string | readonly string[] | undefined;
 	/**
-	 * Every RP ID that an `rpID` or `expectedRPID` function may return.
-	 * Required when either option is a function. The plugin rejects a request
-	 * when a function returns a value this list does not include. An empty
-	 * list, or an entry that is empty or only whitespace, throws when the
-	 * plugin is created.
+	 * Every RP ID that an `rpID` function may return. Required with an `rpID`
+	 * function; without one, setting it throws when the plugin is created.
+	 * The plugin rejects an options request when the function returns a value
+	 * this list does not include, and a verification when the list no longer
+	 * includes the RP ID stored with the challenge. To accept responses bound
+	 * to other RP IDs, use `expectedRPID`. An empty list, or an entry that is
+	 * empty or only whitespace, throws when the plugin is created.
 	 */
 	allowedRPIDs?: readonly string[] | undefined;
 	/**
@@ -199,9 +180,8 @@ export interface PasskeyOptions {
 	 * @default the origin of `baseURL`, plus a frontend origin listed exactly in
 	 * `trustedOrigins`. When a wildcard in `baseURL.allowedHosts` covers a set
 	 * `rpID`, any `expectedRPID`, or any of `allowedRPIDs`, the default is the
-	 * origin the credential
-	 * reports, if an exact `allowedHosts` entry, the `fallback`, or
-	 * `trustedOrigins` lists it exactly.
+	 * origin the credential reports, if an exact `allowedHosts` entry, the
+	 * `fallback`, or `trustedOrigins` lists it exactly.
 	 */
 	origin?: (string | string[] | null) | undefined;
 	/**

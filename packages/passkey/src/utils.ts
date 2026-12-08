@@ -22,7 +22,7 @@ const isAllowedRPID = (
  * The RP ID to send in the options, or `null` when an `rpID` function returns
  * a value that `allowedRPIDs` does not list.
  */
-export async function resolveRpID(
+export async function resolveRPID(
 	options: PasskeyOptions,
 	ctx: GenericEndpointContext,
 	baseURL: string | undefined,
@@ -35,64 +35,39 @@ export async function resolveRpID(
 }
 
 /**
- * Whether a challenge records the RP ID issued with its options. An `rpID`
- * function can choose another RP ID for the verify request, and an
- * `expectedRPID` function must receive the issued one, which a default `rpID`
- * resolved from the verify request's host may not be.
+ * The RP ID a challenge was issued for. An `rpID` function's choice is stored
+ * with the challenge and read back, so the verify request cannot choose
+ * another one, and `allowedRPIDs` must still list it. A static or default
+ * `rpID` is resolved again.
  */
-export const storesIssuedRPID = (options: PasskeyOptions) =>
-	typeof options.rpID === "function" ||
-	typeof options.expectedRPID === "function";
-
-/**
- * The RP ID a challenge was issued for. When the challenge records it, it is
- * read back, so the verify request cannot change it, and a challenge without
- * one is rejected (`null`). Otherwise the static or default `rpID` is
- * resolved again, as before.
- */
-export function getIssuedRPID(
+function getIssuedRPID(
 	options: PasskeyOptions,
 	baseURL: string | undefined,
 	storedRPID: string | undefined,
 ): string | null {
-	if (!storesIssuedRPID(options)) {
+	if (typeof options.rpID !== "function") {
 		return getRpID(options, baseURL);
 	}
-	if (typeof options.rpID === "function") {
-		return isAllowedRPID(options, storedRPID) ? storedRPID : null;
-	}
-	return storedRPID || null;
+	return isAllowedRPID(options, storedRPID) ? storedRPID : null;
 }
 
 /**
- * The RP IDs a ceremony response may be bound to, or `null` when an
- * `expectedRPID` function returns no value or one that `allowedRPIDs` does not
- * list. The verifier skips the RP ID check for an empty value, which is also
- * why the plugin rejects an empty static `expectedRPID` when it is created.
+ * The RP IDs a ceremony response may be bound to, or `null` when the RP ID
+ * stored with the challenge is missing or `allowedRPIDs` no longer lists it.
+ * The plugin rejects an empty `expectedRPID` when it is created, because the
+ * verifier skips the RP ID check for an empty value.
  */
-export async function getExpectedRPID(
+export function getExpectedRPID(
 	options: PasskeyOptions,
-	issuedRPID: string,
-): Promise<string | string[] | null> {
+	baseURL: string | undefined,
+	storedRPID: string | undefined,
+): string | string[] | null {
+	const issuedRPID = getIssuedRPID(options, baseURL, storedRPID);
 	const { expectedRPID } = options;
-	if (expectedRPID === undefined) {
+	if (!issuedRPID || expectedRPID === undefined) {
 		return issuedRPID;
 	}
-	if (typeof expectedRPID === "string") {
-		return expectedRPID;
-	}
-	if (typeof expectedRPID !== "function") {
-		return [...expectedRPID];
-	}
-	// Callers without type checking can return nothing, which is rejected.
-	const resolved: string | readonly string[] | undefined = await expectedRPID({
-		rpID: issuedRPID,
-	});
-	const rpIDs =
-		typeof resolved === "string" ? [resolved] : [...(resolved ?? [])];
-	return rpIDs.length > 0 && rpIDs.every((rpID) => isAllowedRPID(options, rpID))
-		? rpIDs
-		: null;
+	return typeof expectedRPID === "string" ? expectedRPID : [...expectedRPID];
 }
 
 /**
@@ -170,9 +145,8 @@ function getReportedOrigin(clientDataJSON: unknown): string | null {
  * A wildcard allowed host can resolve to any sibling under a shared RP ID,
  * and every sibling can produce assertions for it, so the request host cannot
  * stand in for the relying party's origin there. Every RP ID the verifier
- * can accept counts: a set `rpID`, each static `expectedRPID`, and each of
- * `allowedRPIDs`, which bounds what an `rpID` or `expectedRPID` function
- * returns.
+ * can accept counts: a set `rpID`, each `expectedRPID`, and each of
+ * `allowedRPIDs`, which bounds what an `rpID` function returns.
  */
 export function wildcardHostCoversRpID(
 	options: Pick<PasskeyOptions, "rpID" | "expectedRPID" | "allowedRPIDs">,
@@ -185,7 +159,7 @@ export function wildcardHostCoversRpID(
 	const normalize = (host: string) => host.toLowerCase().replace(/\.$/, "");
 	const rpIDs = [
 		typeof options.rpID === "string" ? options.rpID : undefined,
-		typeof options.expectedRPID === "function" ? [] : options.expectedRPID,
+		options.expectedRPID,
 		options.allowedRPIDs,
 	]
 		.flat()

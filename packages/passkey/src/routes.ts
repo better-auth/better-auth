@@ -40,13 +40,7 @@ import type {
 	PasskeyRegistrationUser,
 	WebAuthnChallengeValue,
 } from "./types";
-import {
-	getExpectedOrigins,
-	getExpectedRPID,
-	getIssuedRPID,
-	resolveRpID,
-	storesIssuedRPID,
-} from "./utils";
+import { getExpectedOrigins, getExpectedRPID, resolveRPID } from "./utils";
 
 type PasskeyCeremony = "registration" | "authentication";
 
@@ -61,8 +55,8 @@ type StoredChallengeValue = WebAuthnChallengeValue & {
 		| { type: "session"; tokenHash: string }
 		| { type: "resolver" };
 	/**
-	 * The RP ID issued with the options, recorded when `rpID` or `expectedRPID`
-	 * is a function, so the verify request cannot choose another one.
+	 * The RP ID an `rpID` function chose for the options, so the verify request
+	 * cannot choose another one.
 	 */
 	rpID?: string;
 };
@@ -112,6 +106,11 @@ const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
 		"INTERNAL_SERVER_ERROR",
 		PASSKEY_ERROR_CODES.ORIGIN_NOT_CONFIGURED,
 	);
+};
+
+const rpIDNotAllowed = (ctx: GenericEndpointContext) => {
+	ctx.context.logger.error(PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED.message);
+	return APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED);
 };
 
 /**
@@ -373,12 +372,9 @@ export const generatePasskeyRegistrationOptions = (
 				typeof ctx.context.options.baseURL === "string"
 					? ctx.context.options.baseURL
 					: undefined;
-			const rpID = await resolveRpID(opts, ctx, baseURLString);
+			const rpID = await resolveRPID(opts, ctx, baseURLString);
 			if (!rpID) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED,
-				);
+				throw rpIDNotAllowed(ctx);
 			}
 			const options = await generateRegistrationOptions({
 				supportedAlgorithmIDs: opts.registration?.supportedAlgorithmIDs && [
@@ -423,7 +419,7 @@ export const generatePasskeyRegistrationOptions = (
 							sessionToken,
 						),
 						expectedChallenge: options.challenge,
-						rpID: storesIssuedRPID(opts) ? rpID : undefined,
+						rpID: typeof opts.rpID === "function" ? rpID : undefined,
 						userData: {
 							id: user.id,
 							name: user.name,
@@ -577,12 +573,9 @@ export const generatePasskeyAuthenticationOptions = (
 				opts.authentication?.extensions,
 				ctx,
 			);
-			const rpID = await resolveRpID(opts, ctx, baseURLString);
+			const rpID = await resolveRPID(opts, ctx, baseURLString);
 			if (!rpID) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED,
-				);
+				throw rpIDNotAllowed(ctx);
 			}
 			const options = await generateAuthenticationOptions({
 				rpID,
@@ -602,7 +595,7 @@ export const generatePasskeyAuthenticationOptions = (
 			const data = {
 				type: "authentication",
 				expectedChallenge: options.challenge,
-				rpID: storesIssuedRPID(opts) ? rpID : undefined,
+				rpID: typeof opts.rpID === "function" ? rpID : undefined,
 				userData: {
 					id: session?.user.id || "",
 				},
@@ -783,14 +776,13 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					typeof ctx.context.options.baseURL === "string"
 						? ctx.context.options.baseURL
 						: undefined;
-				const issuedRPID = getIssuedRPID(options, verifyBaseURL, storedRPID);
-				const expectedRPID =
-					issuedRPID && (await getExpectedRPID(options, issuedRPID));
+				const expectedRPID = getExpectedRPID(
+					options,
+					verifyBaseURL,
+					storedRPID,
+				);
 				if (!expectedRPID) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
-					);
+					throw rpIDNotAllowed(ctx);
 				}
 				// The verifier throws on a rejected response (origin, user verification),
 				// which is a client error, not a server failure.
@@ -1055,14 +1047,9 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 					typeof ctx.context.options.baseURL === "string"
 						? ctx.context.options.baseURL
 						: undefined;
-				const issuedRPID = getIssuedRPID(options, authBaseURL, storedRPID);
-				const expectedRPID =
-					issuedRPID && (await getExpectedRPID(options, issuedRPID));
+				const expectedRPID = getExpectedRPID(options, authBaseURL, storedRPID);
 				if (!expectedRPID) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
-					);
+					throw rpIDNotAllowed(ctx);
 				}
 				const verification = await verifyAuthenticationResponse({
 					response: resp as AuthenticationResponseJSON,
