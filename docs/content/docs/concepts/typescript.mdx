@@ -162,6 +162,6 @@ on Node.js. If you see `TS2307: Cannot find module 'bun:sqlite'`, you can set
 ```
 
 TypeScript will still check your application code. This setting skips checking
-declaration files. Follow [issue #11143](https://github.com/better-auth/better-auth/issues/11143)
+all declaration files, so it can also hide type errors in other dependencies. Follow [issue #11143](https://github.com/better-auth/better-auth/issues/11143)
 for progress on checking Better Auth's declarations without types for unused
 runtimes.
