@@ -1,4 +1,5 @@
 import type { SecondaryStorage } from "@better-auth/core/db";
+import { safeJSONParse } from "@better-auth/core/utils/json";
 import type Redis from "ioredis";
 
 export interface RedisStorageConfig {
@@ -51,6 +52,19 @@ local value = redis.call("INCR", KEYS[1])
 if value == 1 then
   redis.call("EXPIRE", KEYS[1], ARGV[1])
 end
+return value
+`;
+	// cspell:words cjson pttl psetex
+	const advanceSessionGenerationScript = `
+local stored = redis.call("GET", KEYS[1])
+local generation = { epoch = ARGV[1], seq = 0 }
+if stored then
+  generation = cjson.decode(stored)
+end
+generation.seq = generation.seq + 1
+local value = cjson.encode(generation)
+local ttl = math.max(redis.call("PTTL", KEYS[1]), tonumber(ARGV[2]))
+redis.call("PSETEX", KEYS[1], ttl, value)
 return value
 `;
 
@@ -126,12 +140,39 @@ return value
 			return Number(value);
 		},
 
+		async advanceSessionGeneration(
+			key: string,
+			initialEpoch: string,
+			ttl: number,
+		) {
+			const ttlMs = Math.ceil(ttl * 1000);
+			if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
+				throw new TypeError(
+					"Redis session generation ttl must be positive and finite",
+				);
+			}
+			const value = await client.eval(
+				advanceSessionGenerationScript,
+				1,
+				prefixKey(key),
+				initialEpoch,
+				ttlMs,
+			);
+			const generation = safeJSONParse<{ epoch: string; seq: number }>(value);
+			if (!generation) throw new TypeError("Invalid Redis session generation");
+			return generation;
+		},
+
 		async set(key: string, value: string, ttl?: number | undefined) {
 			const prefixedKey = prefixKey(key);
-			if (ttl !== undefined && ttl > 0) {
-				await client.setex(prefixedKey, ttl, value);
-			} else {
+			if (ttl === undefined) {
 				await client.set(prefixedKey, value);
+			} else if (!Number.isFinite(ttl)) {
+				throw new TypeError("Redis storage set ttl must be a finite number");
+			} else if (ttl <= 0) {
+				await client.del(prefixedKey);
+			} else {
+				await client.setex(prefixedKey, Math.ceil(ttl), value);
 			}
 		},
 

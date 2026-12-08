@@ -1,7 +1,67 @@
+import type Redis from "ioredis";
 import { describe, expect, it, vi } from "vitest";
 import { redisStorage } from "../src/redis-storage";
 
 describe("redisStorage", () => {
+	it("advances the session generation using one atomic command", async () => {
+		const evalScript = vi.fn().mockResolvedValue('{"epoch":"current","seq":5}');
+		const storage = redisStorage({
+			client: { eval: evalScript } as unknown as Redis,
+		});
+
+		await expect(
+			storage.advanceSessionGeneration("generation", "initial", 600),
+		).resolves.toEqual({ epoch: "current", seq: 5 });
+		expect(evalScript).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining('redis.call("PSETEX", KEYS[1], ttl, value)'),
+			1,
+			"better-auth:generation",
+			"initial",
+			600_000,
+		);
+	});
+
+	it("sets a bounded TTL for fractional seconds and preserves an omitted TTL", async () => {
+		const set = vi.fn();
+		const setex = vi.fn();
+		const storage = redisStorage({
+			client: { set, setex } as unknown as Redis,
+		});
+
+		await storage.set("session", "cached", 0.1);
+		await storage.set("persistent", "value");
+
+		expect(setex).toHaveBeenCalledWith("better-auth:session", 1, "cached");
+		expect(set).toHaveBeenCalledExactlyOnceWith(
+			"better-auth:persistent",
+			"value",
+		);
+	});
+
+	it("expires non-positive TTLs and rejects non-finite TTLs", async () => {
+		const set = vi.fn();
+		const setex = vi.fn();
+		const del = vi.fn();
+		const storage = redisStorage({
+			client: { set, setex, del } as unknown as Redis,
+		});
+
+		await storage.set("session", "cached", 0);
+		await storage.set("session", "cached", -1);
+		for (const ttl of [NaN, Infinity, -Infinity]) {
+			await expect(storage.set("session", "cached", ttl)).rejects.toThrow(
+				TypeError,
+			);
+		}
+
+		expect(del.mock.calls).toEqual([
+			["better-auth:session"],
+			["better-auth:session"],
+		]);
+		expect(set).not.toHaveBeenCalled();
+		expect(setex).not.toHaveBeenCalled();
+	});
+
 	it("uses GETDEL when it is supported", async () => {
 		const callMock = vi.fn().mockResolvedValue("stored-value");
 		const evalMock = vi.fn();

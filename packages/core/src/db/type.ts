@@ -341,6 +341,19 @@ export interface SecondaryStorage {
 	 * in one distributed-safe operation.
 	 */
 	increment: (key: string, ttl: number) => Awaitable<number>;
+	/**
+	 * Atomically advances a session generation. On a missing key, stores
+	 * `{ epoch: initialEpoch, seq: 1 }`. Otherwise, preserves the epoch and
+	 * increments its sequence. Stores the result as JSON and returns it.
+	 * The key must retain at least `ttl` seconds of lifetime without shortening
+	 * an existing expiry. Implement this to order bulk revocations across
+	 * processes that share the store.
+	 */
+	advanceSessionGeneration?: (
+		key: string,
+		initialEpoch: string,
+		ttl: number,
+	) => Awaitable<{ epoch: string; seq: number }>;
 	set: (
 		/**
 		 * Key to store

@@ -156,10 +156,23 @@ interface SecondaryStorage {
   get: (key: string) => Promise<unknown>;
   getAndDelete: (key: string) => Promise<unknown>;
   increment: (key: string, ttl: number) => Promise<number>;
+  advanceSessionGeneration?: (
+    key: string,
+    initialEpoch: string,
+    ttl: number,
+  ) => Promise<{ epoch: string; seq: number }>;
   set: (key: string, value: string, ttl?: number) => Promise<void>;
   delete: (key: string) => Promise<void>;
 }
 ```
+
+The official Redis storage adapter advances session generations atomically
+across processes that share the store. A custom adapter can implement
+`advanceSessionGeneration` for the same ordering guarantee. In a single
+operation, initialize a missing key to `{ epoch: initialEpoch, seq: 1 }` or
+increment the existing sequence while keeping its epoch. Store the result as
+JSON, keep the key alive for at least `ttl` seconds, and return the new value.
+Existing custom adapters can continue to use their current methods.
 
 Then, provide your implementation to the `betterAuth` function:
 
