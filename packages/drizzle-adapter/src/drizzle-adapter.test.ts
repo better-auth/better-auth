@@ -729,6 +729,83 @@ describe("drizzle-adapter", () => {
 			expect(Object.keys(calls.set ?? {})).toEqual(["b"]);
 		});
 
+		it("resolves guarded chained aliases to the same column in WHERE and SET", async () => {
+			const table = pgTable("user", {
+				id: text("id"),
+				name: text("name"),
+				email: text("email"),
+				emailVerified: boolean("emailVerified"),
+				image: text("image"),
+				occupancy: integer("occupancy"),
+				legacyOccupancy: integer("legacyOccupancy"),
+				createdAt: timestamp("createdAt"),
+				updatedAt: timestamp("updatedAt"),
+			});
+			const { db, calls } = createIncrementDb([
+				{ id: "user-1", occupancy: 4, legacyOccupancy: 0 },
+			]);
+			db._.fullSchema.user = table;
+			// Logical `memberCount` maps to column `occupancy`, and logical
+			// `occupancy` maps to column `legacyOccupancy`. The factory already
+			// maps `where.field` from `memberCount` to `occupancy`; mapping it
+			// again in `convertWhereClause` would check `legacyOccupancy` while
+			// `SET` updates `occupancy`.
+			const adapter = adapterFactory(db, { provider: "sqlite" })({
+				secret: defaultSecret,
+				user: {
+					additionalFields: {
+						memberCount: {
+							type: "number",
+							required: false,
+							fieldName: "occupancy",
+						},
+						occupancy: {
+							type: "number",
+							required: false,
+							fieldName: "legacyOccupancy",
+						},
+					},
+				},
+			});
+
+			const result = await adapter.incrementOne<{
+				id: string;
+				memberCount: number;
+				occupancy: number;
+			}>({
+				model: "user",
+				where: [
+					{ field: "id", value: "user-1" },
+					{ field: "memberCount", value: 10, operator: "lt" },
+				],
+				increment: { memberCount: 1 },
+			});
+
+			expect(result).toEqual({
+				id: "user-1",
+				memberCount: 4,
+				occupancy: 0,
+			});
+			expect(Object.keys(calls.set ?? {})).toEqual(["occupancy"]);
+			const setExpr = calls.set?.occupancy;
+			expect(is(setExpr, SQL)).toBe(true);
+			const setChunks = flattenSqlChunks(setExpr as SQL);
+			expect(setChunks).toContain(table.occupancy);
+			expect(setChunks).not.toContain(table.legacyOccupancy);
+
+			const selectGuard = calls.selectGuard?.[0];
+			expect(is(selectGuard, SQL)).toBe(true);
+			const selectChunks = flattenSqlChunks(selectGuard as SQL);
+			expect(selectChunks).toContain(table.occupancy);
+			expect(selectChunks).not.toContain(table.legacyOccupancy);
+
+			const updateGuard = calls.whereArgs?.[0];
+			expect(is(updateGuard, SQL)).toBe(true);
+			const updateChunks = flattenSqlChunks(updateGuard as SQL);
+			expect(updateChunks).toContain(table.occupancy);
+			expect(updateChunks).not.toContain(table.legacyOccupancy);
+		});
+
 		it("returns null when the guard matches no row", async () => {
 			const { db } = createIncrementDb([]);
 			const adapter = createAdapter(db);

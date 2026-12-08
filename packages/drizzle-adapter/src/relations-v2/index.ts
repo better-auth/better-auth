@@ -545,9 +545,16 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					? fetchInserted(db)
 					: db.transaction(fetchInserted);
 			};
-			function resolveColumn(model: string, modelKey: string, w: Where) {
+			function resolveColumn(
+				model: string,
+				modelKey: string,
+				w: Where,
+				fieldsAlreadyMapped = false,
+			) {
 				const schemaModel = getSchema(model);
-				const field = getFieldName({ model: modelKey, field: w.field });
+				const field = fieldsAlreadyMapped
+					? w.field
+					: getFieldName({ model: modelKey, field: w.field });
 				if (!schemaModel[field]) {
 					throw new BetterAuthError(
 						`The field "${w.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
@@ -560,6 +567,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				where: Where[],
 				model: string,
 				modelKey: string,
+				fieldsAlreadyMapped = false,
 			) {
 				if (!where) return [];
 				if (where.length === 1) {
@@ -567,7 +575,12 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					if (!w) {
 						return [];
 					}
-					const { column } = resolveColumn(model, modelKey, w);
+					const { column } = resolveColumn(
+						model,
+						modelKey,
+						w,
+						fieldsAlreadyMapped,
+					);
 					return [applyWhereOperator(column, w, w.field, config.provider)];
 				}
 				const andGroup = where.filter(
@@ -577,13 +590,23 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 
 				const andClause = and(
 					...andGroup.map((w) => {
-						const { column } = resolveColumn(model, modelKey, w);
+						const { column } = resolveColumn(
+							model,
+							modelKey,
+							w,
+							fieldsAlreadyMapped,
+						);
 						return applyWhereOperator(column, w, w.field, config.provider);
 					}),
 				);
 				const orClause = or(
 					...orGroup.map((w) => {
-						const { column } = resolveColumn(model, modelKey, w);
+						const { column } = resolveColumn(
+							model,
+							modelKey,
+							w,
+							fieldsAlreadyMapped,
+						);
 						return applyWhereOperator(column, w, w.field, config.provider);
 					}),
 				);
@@ -1107,7 +1130,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				},
 				async incrementOne({ model, modelKey = model, where, increment, set }) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey);
+					const clause = convertWhereClause(where, model, modelKey, true);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 

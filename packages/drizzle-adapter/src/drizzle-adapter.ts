@@ -397,13 +397,16 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				where: Where[],
 				model: string,
 				modelKey: string,
+				fieldsAlreadyMapped = false,
 			) {
 				const schemaModel = getSchema(model);
 				const resolveFieldName = (where: Where) => {
-					const field = getFieldName({
-						model: modelKey,
-						field: where.field,
-					});
+					const field = fieldsAlreadyMapped
+						? where.field
+						: getFieldName({
+								model: modelKey,
+								field: where.field,
+							});
 					if (!is(schemaModel[field], Column)) {
 						throw new BetterAuthError(
 							`The field "${where.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
@@ -1173,7 +1176,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				},
 				async incrementOne({ model, modelKey = model, where, increment, set }) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey);
+					const clause = convertWhereClause(where, model, modelKey, true);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 
