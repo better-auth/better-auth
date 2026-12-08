@@ -26,11 +26,40 @@ import type { passkey } from ".";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import type { Passkey } from "./types";
 import { PACKAGE_VERSION } from "./version";
+import { mapAuthenticationError } from "./webauthn-error";
 
 type AddPasskeyResponse = Passkey & {
 	session?: Session;
 	user?: User;
 };
+
+type SignInPasskeyOptions = {
+	extensions?: AuthenticationExtensionsClientInputs;
+	returnWebAuthnResponse?: boolean;
+	fetchOptions?: ClientFetchOption;
+} & (
+	| {
+			autoFill?: false | undefined;
+			/**
+			 * Narrows the browser's credential picker to these credentials. Each
+			 * `id` is a base64url credential ID without padding, for example one captured from a
+			 * previous sign-in with `returnWebAuthnResponse`.
+			 *
+			 * This is a client-side hint. The server does not enforce it: any
+			 * passkey registered for your app can still complete the sign-in, and
+			 * the server signs in the owner of the credential the user selects.
+			 *
+			 * The list can only narrow the server's `allowCredentials`, never
+			 * widen it. An empty array applies no filter.
+			 */
+			allowCredentials?: PublicKeyCredentialRequestOptionsJSON["allowCredentials"];
+	  }
+	| {
+			/** Conditional UI. Cannot be combined with `allowCredentials`. */
+			autoFill: true;
+			allowCredentials?: never;
+	  }
+);
 
 export const getPasskeyActions = (
 	$fetch: BetterFetch,
@@ -43,14 +72,7 @@ export const getPasskeyActions = (
 	},
 ) => {
 	const signInPasskey = async (
-		opts?:
-			| {
-					autoFill?: boolean;
-					extensions?: AuthenticationExtensionsClientInputs;
-					returnWebAuthnResponse?: boolean;
-					fetchOptions?: ClientFetchOption;
-			  }
-			| undefined,
+		opts?: SignInPasskeyOptions | undefined,
 		options?: ClientFetchOption | undefined,
 	) => {
 		const response = await $fetch<PublicKeyCredentialRequestOptionsJSON>(
@@ -70,20 +92,56 @@ export const getPasskeyActions = (
 						...(opts?.extensions || {}),
 					}
 				: undefined;
+		let allowCredentials = response.data.allowCredentials;
+		const requested = opts?.autoFill ? undefined : opts?.allowCredentials;
+		if (requested?.length) {
+			if (allowCredentials?.length) {
+				const requestedIds = new Set(requested.map((c) => c.id));
+				allowCredentials = allowCredentials.filter((c) =>
+					requestedIds.has(c.id),
+				);
+				if (!allowCredentials.length) {
+					return {
+						data: null,
+						error: {
+							code: "NO_MATCHING_CREDENTIAL",
+							message: PASSKEY_ERROR_CODES.NO_MATCHING_CREDENTIAL.message,
+							status: 400,
+							statusText: "BAD_REQUEST",
+						},
+					};
+				}
+			} else {
+				allowCredentials = requested;
+			}
+		}
 		let res: AuthenticationResponseJSON;
 		try {
 			res = await startAuthentication({
 				optionsJSON: {
 					...response.data,
 					extensions: mergedExtensions,
+					allowCredentials,
 				},
 				useBrowserAutofill: opts?.autoFill,
 			});
 		} catch (err) {
+			const code = mapAuthenticationError(err);
+			if (!code && err instanceof WebAuthnError) {
+				return {
+					data: null,
+					error: {
+						code: err.code,
+						message: err.message,
+						status: 400,
+						statusText: "BAD_REQUEST",
+					},
+				};
+			}
 			return {
 				data: null,
 				error: {
-					code: err instanceof WebAuthnError ? err.code : "AUTH_CANCELLED",
+					code: "AUTH_CANCELLED",
 					message: PASSKEY_ERROR_CODES.AUTH_CANCELLED.message,
 					status: 400,
 					statusText: "BAD_REQUEST",
@@ -183,9 +241,6 @@ export const getPasskeyActions = (
 				query: {
 					...(opts?.authenticatorAttachment && {
 						authenticatorAttachment: opts.authenticatorAttachment,
-					}),
-					...(opts?.name && {
-						name: opts.name,
 					}),
 					...(opts?.context && {
 						context: opts.context,
