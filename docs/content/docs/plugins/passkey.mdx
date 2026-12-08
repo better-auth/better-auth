@@ -173,7 +173,7 @@ To add or register a passkey make sure a user is authenticated and then call the
 
 ### Handle passkey errors
 
-`signIn.passkey` returns `AUTH_CANCELLED` when the passkey prompt is dismissed, times out, or the ceremony is aborted (for example, superseded by another passkey request). Compare `error.code` against the keys of `authClient.$ERROR_CODES`.
+`signIn.passkey` returns `AUTH_CANCELLED` when the passkey prompt is dismissed, times out, or the ceremony is aborted (for example, superseded by another passkey request). It also returns `AUTH_CANCELLED` for errors that do not come from WebAuthn, such as a failed verification request, so the code does not always mean the user cancelled. Compare `error.code` against the keys of `authClient.$ERROR_CODES`.
 
 Other WebAuthn failures, such as `ERROR_INVALID_RP_ID`, are returned with the SimpleWebAuthn code and message unchanged.
 
