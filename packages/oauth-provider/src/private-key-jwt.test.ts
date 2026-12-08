@@ -31,6 +31,11 @@ import {
 	verifyClientAssertion,
 } from "./utils/client-assertion";
 
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
+
 describe("private_key_jwt authentication", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const customIssuer = "https://issuer.example.com";
@@ -443,15 +448,12 @@ describe("private_key_jwt authentication", async () => {
 		const clientId = "https://ml-dsa.example.com/client.json";
 		const audience = "https://ml-dsa-provider.example.com/oauth2/token";
 
-		async function setupMlDsaClient(
+		async function createVerifier(
+			publicJwk: JWK,
 			assertionSigningAlgorithms?: OAuthOptions<
 				Scope[]
 			>["assertionSigningAlgorithms"],
 		) {
-			const { publicKey, privateKey } = await generateKeyPair("ML-DSA-65", {
-				extractable: true,
-			});
-			const publicJwk = await exportJWK(publicKey);
 			const provider = await createDiscoveredClientVerifier({
 				baseURL: new URL(audience).origin,
 				clientId,
@@ -469,16 +471,9 @@ describe("private_key_jwt authentication", async () => {
 				jwksUri: "https://ml-dsa.example.com/jwks.json",
 				assertionSigningAlgorithms,
 			});
-			const assertion = await signDiscoveredClientAssertion({
-				alg: "ML-DSA-65",
-				audience,
-				clientId,
-				key: privateKey,
-				keyId: "pq",
-			});
 			return {
 				logger: provider.ctx.context.logger,
-				verify: () =>
+				verify: (assertion: string) =>
 					verifyClientAssertion(
 						provider.ctx,
 						provider.opts,
@@ -490,40 +485,99 @@ describe("private_key_jwt authentication", async () => {
 			};
 		}
 
-		it("verifies an ML-DSA-65 assertion when the algorithm is enabled", async () => {
-			const client = await setupMlDsaClient(["ML-DSA-65"]);
-
-			await expect(client.verify()).resolves.toMatchObject({ clientId });
-		});
-
-		it("rejects an ML-DSA-65 assertion by default", async () => {
-			const client = await setupMlDsaClient();
-
-			await expect(client.verify()).rejects.toMatchObject({
-				body: {
-					error: "invalid_client",
-					error_description:
-						"unsupported assertion signing algorithm: ML-DSA-65",
-				},
+		async function signMlDsaAssertion() {
+			const { publicKey, privateKey } = await generateKeyPair("ML-DSA-65", {
+				extractable: true,
 			});
-		});
+			return {
+				publicJwk: await exportJWK(publicKey),
+				assertion: await signDiscoveredClientAssertion({
+					alg: "ML-DSA-65",
+					audience,
+					clientId,
+					key: privateKey,
+					keyId: "pq",
+				}),
+			};
+		}
 
-		it("logs when the runtime's WebCrypto cannot import ML-DSA keys", async () => {
-			const client = await setupMlDsaClient(["ML-DSA-65"]);
-			const logError = vi.spyOn(client.logger, "error");
-			vi.spyOn(crypto.subtle, "importKey").mockRejectedValueOnce(
-				new DOMException("Unrecognized algorithm name", "NotSupportedError"),
-			);
+		it.skipIf(!mlDsaSupported)(
+			"verifies an ML-DSA-65 assertion when the algorithm is enabled",
+			async () => {
+				const { publicJwk, assertion } = await signMlDsaAssertion();
+				const verifier = await createVerifier(publicJwk, ["ML-DSA-65"]);
 
-			await expect(client.verify()).rejects.toMatchObject({
-				body: {
-					error_description: "client assertion signature verification failed",
-				},
-			});
-			expect(logError).toHaveBeenCalledWith(
-				"oauth-provider cannot verify ML-DSA-65 client assertions because this runtime's WebCrypto does not implement it",
-			);
-		});
+				await expect(verifier.verify(assertion)).resolves.toMatchObject({
+					clientId,
+				});
+			},
+		);
+
+		it.skipIf(!mlDsaSupported)(
+			"rejects an ML-DSA-65 assertion by default",
+			async () => {
+				const { publicJwk, assertion } = await signMlDsaAssertion();
+				const verifier = await createVerifier(publicJwk);
+
+				await expect(verifier.verify(assertion)).rejects.toMatchObject({
+					body: {
+						error: "invalid_client",
+						error_description:
+							"unsupported assertion signing algorithm: ML-DSA-65",
+					},
+				});
+			},
+		);
+
+		/**
+		 * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
+		 */
+		it.runIf(!mlDsaSupported)(
+			"logs when the runtime's WebCrypto cannot import ML-DSA keys",
+			async () => {
+				const verifier = await createVerifier(
+					{
+						kty: "AKP",
+						alg: "ML-DSA-65",
+						pub: "public",
+					},
+					["ML-DSA-65"],
+				);
+				const logError = vi
+					.spyOn(verifier.logger, "error")
+					.mockImplementation(() => {});
+				const now = Math.floor(Date.now() / 1000);
+				// Importing the key fails before the signature is checked.
+				const assertion = [
+					{
+						alg: "ML-DSA-65",
+						kid: "pq",
+					},
+					{
+						iss: clientId,
+						sub: clientId,
+						aud: audience,
+						iat: now,
+						exp: now + 120,
+						jti: crypto.randomUUID(),
+					},
+				]
+					.map((part) =>
+						Buffer.from(JSON.stringify(part)).toString("base64url"),
+					)
+					.concat("signature")
+					.join(".");
+
+				await expect(verifier.verify(assertion)).rejects.toMatchObject({
+					body: {
+						error_description: "client assertion signature verification failed",
+					},
+				});
+				expect(logError).toHaveBeenCalledWith(
+					"oauth-provider cannot verify ML-DSA-65 client assertions because this runtime's WebCrypto does not implement it",
+				);
+			},
+		);
 	});
 
 	describe("jwks_uri fetch sharing", () => {
