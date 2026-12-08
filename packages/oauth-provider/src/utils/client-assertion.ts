@@ -595,7 +595,14 @@ async function fetchClientJwks(
 	client: SchemaClient<Scope[]>,
 ): Promise<JSONWebKeySet> {
 	if (client.jwks) {
-		return JSON.parse(client.jwks) as JSONWebKeySet;
+		const result = validatePublicClientJwks(JSON.parse(client.jwks));
+		if (!result.valid) {
+			throw new APIError("BAD_REQUEST", {
+				error_description: result.error,
+				error: "invalid_client",
+			});
+		}
+		return result.jwks;
 	}
 
 	if (!client.jwksUri) {

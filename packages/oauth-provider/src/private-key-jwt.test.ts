@@ -1212,6 +1212,55 @@ describe("private_key_jwt authentication", async () => {
 		expect(tokens.data?.token_type).toBe("Bearer");
 	});
 
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc7517#section-5
+	 */
+	it("verifies with an inline jwks key when the set also holds keys it cannot use", async () => {
+		const mixedClient = (await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+				token_endpoint_auth_method: "private_key_jwt",
+				jwks: {
+					keys: [
+						{
+							kty: "RSA",
+							n: rsaPublicJwk.n,
+						},
+						{
+							...rsaPublicJwk,
+							alg: "RS256",
+						},
+					],
+				},
+			},
+		}))!;
+		const codeVerifier = generateRandomString(32);
+		const code = await getAuthCode(mixedClient.client_id, codeVerifier);
+		const now = Math.floor(Date.now() / 1000);
+		// Without a kid, both RSA keys are candidates unless the unusable one is skipped.
+		const assertion = await new SignJWT({})
+			.setProtectedHeader({ alg: "RS256" })
+			.setIssuer(mixedClient.client_id)
+			.setSubject(mixedClient.client_id)
+			.setAudience(tokenEndpoint)
+			.setIssuedAt(now)
+			.setExpirationTime(now + 120)
+			.setJti(crypto.randomUUID())
+			.sign(rsaPrivateKey);
+
+		const tokens = await exchangeCodeForTokens({
+			clientId: mixedClient.client_id,
+			code,
+			codeVerifier,
+			assertion,
+		});
+
+		expect(tokens.data?.access_token).toBeDefined();
+	});
+
 	it("should accept the configured issuer as a token audience", async () => {
 		const codeVerifier = generateRandomString(32);
 		const code = await getAuthCode(assertionClient.client_id, codeVerifier);
