@@ -70,6 +70,9 @@ function isPrismaNotFoundError(e: any): boolean {
 
 // Bounds the retries of a NULL-safe increment that keeps losing races.
 const MAX_INCREMENT_ATTEMPTS = 5;
+// Bounds exhaustive NULL-state enumeration inside a MySQL transaction where
+// REPEATABLE READ prevents fresh snapshot reads.
+const MAX_STALE_READ_ENUM_COUNTERS = 4;
 
 type PrismaClientInternal = {
 	$transaction: (
@@ -869,14 +872,6 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							? { OR: [{ [field]: null }, { [field]: { isSet: false } }] }
 							: { [field]: null };
 					const isNotNull = (field: string) => ({ [field]: { not: null } });
-					// Every combination of NULL counters, starting with none.
-					const nullCounterStates = nullableCounters.reduce<string[][]>(
-						(states, field) => [
-							...states,
-							...states.map((state) => [...state, field]),
-						],
-						[[]],
-					);
 					const staleReads = inTransaction && config.provider === "mysql";
 					const withConditions = (
 						uniqueWhere: Record<string, unknown>,
@@ -908,6 +903,28 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							if (isPrismaNotFoundError(e)) return null;
 							throw e;
 						}
+					};
+					const updateWithNullMask = (
+						client: PrismaClientInternal,
+						uniqueWhere: Record<string, unknown>,
+						nullCounters: readonly string[],
+					) => {
+						// Start each NULL counter at its delta and increment the rest.
+						const rowData = { ...data };
+						for (const field of nullCounters) {
+							rowData[field] = increment[field];
+						}
+						const nullSet = new Set(nullCounters);
+						return updateRow(
+							client,
+							withConditions(
+								uniqueWhere,
+								nullableCounters.map((field) =>
+									nullSet.has(field) ? isNull(field) : isNotNull(field),
+								),
+							),
+							rowData,
+						);
 					};
 					// The guarded single-row where, or null when no row matches.
 					const resolveTargetWhere = async (
@@ -954,43 +971,104 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							const uniqueWhere = await resolveTargetWhere(client);
 							return uniqueWhere ? updateRow(client, uniqueWhere, data) : null;
 						}
+						if (staleReads) {
+							const uniqueWhere = await resolveTargetWhere(client);
+							if (!uniqueWhere) return null;
+							// A MySQL transaction opened by the caller reads from its
+							// first snapshot, which can still show a row whose guard a
+							// concurrent write broke. For a small number of nullable
+							// counters, try each NULL state directly without relying on
+							// stale reads; the first guarded write locks the row, so no
+							// state matching means the guard no longer matches.
+							if (nullableCounters.length <= MAX_STALE_READ_ENUM_COUNTERS) {
+								const stateCount = 1 << nullableCounters.length;
+								for (let mask = 0; mask < stateCount; mask++) {
+									const nullCounters: string[] = [];
+									for (let i = 0; i < nullableCounters.length; i++) {
+										if ((mask & (1 << i)) !== 0) {
+											nullCounters.push(nullableCounters[i]!);
+										}
+									}
+									const updated = await updateWithNullMask(
+										client,
+										uniqueWhere,
+										nullCounters,
+									);
+									if (updated) return updated;
+								}
+								return null;
+							}
+							// With many nullable counters, avoid 2^N updates: try
+							// all-non-null, then all-null, then fall back to a single
+							// snapshot-guided mask. Under MySQL REPEATABLE READ,
+							// findFirst returns the same snapshot on every read, so a
+							// miss means either the guard broke or the snapshot is stale.
+							const allNonNull = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								[],
+							);
+							if (allNonNull) return allNonNull;
+							const allNull = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								nullableCounters,
+							);
+							if (allNull) return allNull;
+							const current = await client[model]!.findFirst({
+								where: uniqueWhere,
+							});
+							if (!current) return null;
+							const nullCounters = nullableCounters.filter(
+								(field) => current[field] == null,
+							);
+							if (
+								nullCounters.length === 0 ||
+								nullCounters.length === nullableCounters.length
+							) {
+								return null;
+							}
+							return updateWithNullMask(client, uniqueWhere, nullCounters);
+						}
 						// Each write is one guarded statement evaluated by the database
-						// against the current row, so neither the value written nor the
-						// choice of write depends on an earlier read.
+						// against the current row, so no attempt writes back a value
+						// read earlier. Use a read only after the all-non-null fast
+						// path misses so the number of writes stays O(1) regardless of
+						// how many nullable counters are incremented.
 						for (let attempt = 0; attempt < MAX_INCREMENT_ATTEMPTS; attempt++) {
 							const uniqueWhere = await resolveTargetWhere(client);
 							if (!uniqueWhere) return null;
-							for (const nullCounters of nullCounterStates) {
-								// Start each NULL counter at its delta and increment the rest.
-								const rowData = { ...data };
-								for (const field of nullCounters) {
-									rowData[field] = increment[field];
-								}
-								const updated = await updateRow(
-									client,
-									withConditions(
-										uniqueWhere,
-										nullableCounters.map((field) =>
-											nullCounters.includes(field)
-												? isNull(field)
-												: isNotNull(field),
-										),
-									),
-									rowData,
-								);
-								if (updated) return updated;
-							}
-							// A MySQL transaction opened by the caller reads from its
-							// first snapshot, which can still show a row whose guard a
-							// concurrent write broke. Its first guarded write above
-							// locked the row, so no state of the counters matching means
-							// the guard no longer matches.
-							if (staleReads) return null;
-							// Otherwise a counter changed state between writes: retry
-							// while the guarded row still exists.
-							if (!(await client[model]!.findFirst({ where: uniqueWhere }))) {
-								return null;
-							}
+							// Usual case: every nullable counter already holds a number.
+							const incremented = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								[],
+							);
+							if (incremented) return incremented;
+							const current = await client[model]!.findFirst({
+								where: uniqueWhere,
+							});
+							if (!current) return null;
+							const nullCounters = nullableCounters.filter(
+								(field) => current[field] == null,
+							);
+							// A counter became non-null after the first write: retry it.
+							if (nullCounters.length === 0) continue;
+							const initialized = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								nullCounters,
+							);
+							if (initialized) return initialized;
+						}
+						// Exhausted attempts can also mean the guard stopped matching,
+						// which is a normal miss rather than contention.
+						const uniqueWhere = await resolveTargetWhere(client);
+						if (
+							!uniqueWhere ||
+							!(await client[model]!.findFirst({ where: uniqueWhere }))
+						) {
+							return null;
 						}
 						throw new BetterAuthError(
 							"The Prisma adapter could not complete an atomic increment due to contention. Retry the operation.",

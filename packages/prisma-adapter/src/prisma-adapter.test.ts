@@ -1049,9 +1049,10 @@ describe("prisma-adapter", () => {
 			});
 
 			expect(result).toEqual({ id: "counter-id", lastRefill: 1 });
-			// The first write only matches a non-null counter; the second writes
-			// the delta only while the counter is still NULL.
-			expect(findFirst).not.toHaveBeenCalled();
+			// The first write only matches a non-null counter; after it misses,
+			// the read determines the NULL mask and the second write initializes
+			// the counter while it is still NULL.
+			expect(findFirst).toHaveBeenCalledTimes(1);
 			expect(update).toHaveBeenCalledTimes(2);
 			expect(update).toHaveBeenNthCalledWith(1, {
 				where: { id: "counter-id", AND: [{ lastRefill: { not: null } }] },
@@ -1207,9 +1208,164 @@ describe("prisma-adapter", () => {
 					increment: { lastRefill: 1 },
 				}),
 			).resolves.toBeNull();
-			// Both NULL states of the counter are tried in each of the five attempts.
-			expect(update).toHaveBeenCalledTimes(10);
+			expect(update).toHaveBeenCalledTimes(5);
 			expect(findFirst).toHaveBeenCalledTimes(5);
+		});
+
+		it("increments many NULL nullable counters in bounded writes", async () => {
+			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
+			const additionalFields = Object.fromEntries(
+				counterNames.map((name) => [
+					name,
+					{ type: "number" as const, required: false },
+				]),
+			);
+			const increment = Object.fromEntries(
+				counterNames.map((name, i) => [name, i + 1]),
+			);
+			const nullRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name) => [name, null]),
+			]);
+			const updatedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name, i) => [name, i + 1]),
+			]);
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce(updatedRow);
+			const findFirst = vi.fn().mockResolvedValue(nullRow);
+			const adapter = prismaAdapter(
+				{ $transaction: vi.fn(), verification: { findFirst, update } } as never,
+				{ provider: "sqlite" },
+			)({
+				verification: { additionalFields },
+			} as BetterAuthOptions);
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment,
+			});
+
+			expect(result).toEqual(updatedRow);
+			// Fast-path all-non-null write misses once, then one findFirst-guided
+			// write initializes all 10 NULL counters (2 writes, not 2^10 = 1024).
+			expect(update).toHaveBeenCalledTimes(2);
+			expect(findFirst).toHaveBeenCalledTimes(1);
+			expect(update).toHaveBeenNthCalledWith(2, {
+				where: {
+					id: "counter-id",
+					AND: counterNames.map((name) => ({ [name]: null })),
+				},
+				data: increment,
+			});
+		});
+
+		it("bounds writes for many nullable counters inside a MySQL transaction", async () => {
+			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
+			const additionalFields = Object.fromEntries(
+				counterNames.map((name) => [
+					name,
+					{ type: "number" as const, required: false },
+				]),
+			);
+			const increment = Object.fromEntries(
+				counterNames.map((name) => [name, 1]),
+			);
+			const updatedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name) => [name, 1]),
+			]);
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce(updatedRow);
+			const findFirst = vi.fn();
+			const transaction = vi.fn(async (cb) =>
+				cb({ verification: { findFirst, update } }),
+			);
+			const adapter = prismaAdapter({ $transaction: transaction } as never, {
+				provider: "mysql",
+				transaction: true,
+			})({
+				verification: { additionalFields },
+			} as BetterAuthOptions);
+
+			const result = await adapter.transaction((trx) =>
+				trx.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment,
+				}),
+			);
+
+			expect(result).toEqual(updatedRow);
+			// All-non-null misses, then all-null succeeds in 2 writes without 2^N
+			// enumeration or stale snapshot reads.
+			expect(update).toHaveBeenCalledTimes(2);
+			expect(findFirst).not.toHaveBeenCalled();
+		});
+
+		it("falls back to a bounded snapshot mask for many mixed counters in a MySQL transaction", async () => {
+			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
+			const additionalFields = Object.fromEntries(
+				counterNames.map((name) => [
+					name,
+					{ type: "number" as const, required: false },
+				]),
+			);
+			const increment = Object.fromEntries(
+				counterNames.map((name) => [name, 1]),
+			);
+			const mixedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name, i) => [name, i < 5 ? null : 2]),
+			]);
+			const updatedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name, i) => [name, i < 5 ? 1 : 3]),
+			]);
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce(updatedRow);
+			const findFirst = vi.fn().mockResolvedValue(mixedRow);
+			const transaction = vi.fn(async (cb) =>
+				cb({ verification: { findFirst, update } }),
+			);
+			const adapter = prismaAdapter({ $transaction: transaction } as never, {
+				provider: "mysql",
+				transaction: true,
+			})({
+				verification: { additionalFields },
+			} as BetterAuthOptions);
+
+			const result = await adapter.transaction((trx) =>
+				trx.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment,
+				}),
+			);
+
+			expect(result).toEqual(updatedRow);
+			// All-non-null, all-null, then exact snapshot-guided mask (3 writes).
+			expect(update).toHaveBeenCalledTimes(3);
+			expect(findFirst).toHaveBeenCalledTimes(1);
+			expect(update).toHaveBeenNthCalledWith(3, {
+				where: {
+					id: "counter-id",
+					AND: counterNames.map((name, i) =>
+						i < 5 ? { [name]: null } : { [name]: { not: null } },
+					),
+				},
+				data: Object.fromEntries(
+					counterNames.map((name, i) => [name, i < 5 ? 1 : { increment: 1 }]),
+				),
+			});
 		});
 
 		it("throws when a matching row keeps losing every attempt", async () => {
