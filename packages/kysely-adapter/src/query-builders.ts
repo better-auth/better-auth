@@ -3,19 +3,29 @@ import type { KyselyDatabaseType } from "./types";
 
 /**
  * Escape `\`, `%`, and `_` so they are literals under `ESCAPE '\'`.
+ * On MSSQL, `[` is also a LIKE wildcard and is escaped the same way.
  */
 export function escapeLikePattern(
 	value: string | number | boolean | string[] | number[] | Date | null,
+	dbType?: KyselyDatabaseType,
 ): string {
-	return String(value)
+	let escaped = String(value)
 		.replace(/\\/g, "\\\\")
 		.replace(/%/g, "\\%")
 		.replace(/_/g, "\\_");
+	if (dbType === "mssql") {
+		escaped = escaped.replace(/\[/g, "\\[");
+	}
+	return escaped;
 }
 
 /**
  * LIKE/ILIKE with an explicit backslash escape character so callers can match a
- * literal `%` or `_`.
+ * literal `%` or `_`. SQLite has no default LIKE escape, so the ESCAPE clause is
+ * always supplied. The escape character is passed as a bound parameter.
+ *
+ * This does not support MySQL's `NO_BACKSLASH_ESCAPES` sql_mode, under which the
+ * bound backslash is rejected as a two-character ESCAPE argument.
  */
 export function escapedLike(
 	columnRef: string,

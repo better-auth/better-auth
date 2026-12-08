@@ -387,7 +387,7 @@ export const kyselyAdapter = (
 						}
 
 						if (operator === "contains") {
-							const pattern = `%${escapeLikePattern(value)}%`;
+							const pattern = `%${escapeLikePattern(value, config?.type)}%`;
 							if (isInsensitive && typeof value === "string") {
 								return escapedLike(f, pattern, config?.type, "insensitive");
 							}
@@ -395,7 +395,7 @@ export const kyselyAdapter = (
 						}
 
 						if (operator === "starts_with") {
-							const pattern = `${escapeLikePattern(value)}%`;
+							const pattern = `${escapeLikePattern(value, config?.type)}%`;
 							if (isInsensitive && typeof value === "string") {
 								return escapedLike(f, pattern, config?.type, "insensitive");
 							}
@@ -403,7 +403,7 @@ export const kyselyAdapter = (
 						}
 
 						if (operator === "ends_with") {
-							const pattern = `%${escapeLikePattern(value)}`;
+							const pattern = `%${escapeLikePattern(value, config?.type)}`;
 							if (isInsensitive && typeof value === "string") {
 								return escapedLike(f, pattern, config?.type, "insensitive");
 							}

@@ -520,7 +520,7 @@ export const createAdapterFactory =
 				operator = "eq",
 				mode = "sensitive",
 			} = clause;
-			if (operator === "in") {
+			if (operator === "in" || operator === "not_in") {
 				if (!Array.isArray(value)) {
 					throw new BetterAuthError("Value must be an array");
 				}
@@ -684,7 +684,13 @@ export const createAdapterFactory =
 				throw new BetterAuthError("whereExpr must be an object");
 			}
 			if ("kind" in expr) {
-				if ("field" in expr) {
+				if (
+					"field" in expr ||
+					"value" in expr ||
+					"operator" in expr ||
+					"mode" in expr ||
+					"connector" in expr
+				) {
 					throw new BetterAuthError(
 						"whereExpr groups cannot include leaf keys",
 					);

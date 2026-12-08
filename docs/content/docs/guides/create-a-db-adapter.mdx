@@ -467,7 +467,7 @@ const { execute } = await testAdapter({
   },
   tests: [
     normalTestSuite(),
-    compoundWhereTestSuite(),
+    // compoundWhereTestSuite(), // add only when supportsCompoundWhere is true
   ],
   async onFinish() {
     // Optional: cleanup after all tests (e.g., delete a DB file)
@@ -528,7 +528,7 @@ Your methods receive a cleaned tree: field names are already mapped, values are 
 The tree is a leaf or a group:
 
 * Leaf: `{ field, value, operator?, mode? }`. Same operators as a flat `Where` predicate (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `not_in`, `contains`, `starts_with`, `ends_with`). No `kind`, `connector`, `condition`, or `conditions`. Escape `contains` / `starts_with` / `ends_with` the same way you do for flat `where`.
-* `AND` / `OR`: `{ kind: "AND" | "OR", conditions: WhereExpr[] }`. Non-empty `conditions`. The factory flattens a one-child group to that child, so a `whereExpr` argument may be a leaf.
+* `AND` / `OR`: `{ kind: "AND" | "OR", conditions: WhereExpr[] }`. Non-empty `conditions`. The factory flattens a one-child group to that child, so a `whereExpr` argument may be a leaf. Trees are limited to eight levels of nesting; deeper trees are rejected.
 * `NOT`: `{ kind: "NOT", condition: WhereExpr }` (`condition`, not `conditions`). `NOT` uses the same null matching as `ne` on that adapter: SQL drops NULL, while Mongo and the memory adapter include missing or null values.
 
 `join` is unchanged. Apply the tree to the primary model, then join related rows.
@@ -573,12 +573,26 @@ In-memory adapters should call `matchWhereExpr` from `better-auth/adapters` inst
 ```ts
 import { matchWhereExpr } from "better-auth/adapters";
 
-findMany: async ({ model, whereExpr, limit }) => {
-  const rows = db[model] as Record<string, unknown>[];
-  if (!whereExpr) {
-    return rows.slice(0, limit);
+function matchFlatWhere(
+  row: Record<string, unknown>,
+  where: Array<{ connector?: "AND" | "OR" } & Parameters<typeof matchWhereExpr>[1]>,
+) {
+  let result = matchWhereExpr(row, where[0]!);
+  for (const clause of where) {
+    const matched = matchWhereExpr(row, clause);
+    result = clause.connector === "OR" ? result || matched : result && matched;
   }
-  return rows.filter((row) => matchWhereExpr(row, whereExpr)).slice(0, limit);
+  return result;
+}
+
+findMany: async ({ model, where, whereExpr, limit }) => {
+  const rows = db[model] as Record<string, unknown>[];
+  const matched = whereExpr
+    ? rows.filter((row) => matchWhereExpr(row, whereExpr))
+    : where?.length
+      ? rows.filter((row) => matchFlatWhere(row, where))
+      : rows;
+  return matched.slice(0, limit);
 };
 ```
 

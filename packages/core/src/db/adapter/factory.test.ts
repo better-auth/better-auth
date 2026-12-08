@@ -1203,6 +1203,43 @@ describe("createAdapterFactory whereExpr", () => {
 				} as WhereExpr,
 			}),
 		).rejects.toThrow("leaf keys");
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					kind: "OR",
+					value: "token",
+					conditions: [leaf],
+				} as WhereExpr,
+			}),
+		).rejects.toThrow("leaf keys");
+	});
+
+	it("throws when in or not_in is not an array", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter(),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					field: "identifier",
+					operator: "in",
+					value: "token",
+				},
+			}),
+		).rejects.toThrow("array");
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					field: "identifier",
+					operator: "not_in",
+					value: "token",
+				},
+			}),
+		).rejects.toThrow("array");
 	});
 
 	it("throws on an unknown kind", async () => {
