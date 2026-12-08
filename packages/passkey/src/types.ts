@@ -132,6 +132,18 @@ export interface PasskeyOptions {
 	 */
 	rpID?: string | undefined;
 	/**
+	 * The RP ID, or list of RP IDs, that a registration or authentication
+	 * response may be bound to. Set it when the RP ID hash in the
+	 * authenticator data differs from the `rpID` sent in the options: a
+	 * Chrome extension page sends its bare extension ID as `rpID`, but the
+	 * hash is of `chrome-extension://<id>`. An empty list, or a string or
+	 * entry that is empty or only whitespace, throws when the plugin is
+	 * created.
+	 *
+	 * @default the `rpID` sent in the options
+	 */
+	expectedRPID?: string | readonly string[] | undefined;
+	/**
 	 * Human-readable title for your website
 	 *
 	 * @default "Better Auth"
@@ -142,8 +154,8 @@ export interface PasskeyOptions {
 	 * run, without a trailing `/`.
 	 *
 	 * @default the origin of `baseURL`, plus a frontend origin listed exactly in
-	 * `trustedOrigins`. When `rpID` is set and a wildcard in
-	 * `baseURL.allowedHosts` covers it, the default is the origin the credential
+	 * `trustedOrigins`. When a wildcard in `baseURL.allowedHosts` covers a set
+	 * `rpID` or any `expectedRPID`, the default is the origin the credential
 	 * reports, if an exact `allowedHosts` entry, the `fallback`, or
 	 * `trustedOrigins` lists it exactly.
 	 */
