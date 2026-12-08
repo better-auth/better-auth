@@ -479,7 +479,7 @@ execute();
 
 The `testAdapter` function handles the test lifecycle for you, including running migrations before tests and cleaning up all tables after tests complete.
 
-If you set `supportsCompoundWhere: true`, include `compoundWhereTestSuite()`. It skips unless that flag is `true`. The suite checks nested `AND` / `OR` isolation, `NOT` against `ne` on nullable fields, `contains` escaping, joins on the primary model, and that passing both `where` and `whereExpr` throws.
+If you set `supportsCompoundWhere: true`, include `compoundWhereTestSuite()`. The suite fails unless that flag is `true`. It checks nested `AND` / `OR` isolation, `NOT` against `ne` on nullable fields, `contains` escaping, joins on the primary model, and that passing both `where` and `whereExpr` throws.
 
 <Callout type="info">
   In v1.4, adapter tests used `runAdapterTest` and `runNumberIdAdapterTest` from `better-auth/adapters/test`. That export has been removed in v1.5. Use `@better-auth/test-utils/adapter` instead.
@@ -568,7 +568,23 @@ function convertWhereExpr(expr) {
 
 `and`, `or`, `not`, and `toPredicate` are your database's equivalents. `toPredicate` must handle every leaf operator, including LIKE or regex escaping.
 
-After you opt in, include `compoundWhereTestSuite` from `@better-auth/test-utils/adapter` in your adapter tests.
+In-memory adapters should call `matchWhereExpr` from `better-auth/adapters` instead of reimplementing operators. It uses the same null, missing-field, and insensitive-string rules as the memory adapter. Use it on the `whereExpr` branch; keep the flat `where` path from [`findMany`](#findmany-method).
+
+```ts
+import { matchWhereExpr } from "better-auth/adapters";
+
+findMany: async ({ model, whereExpr, limit }) => {
+  const rows = db[model] as Record<string, unknown>[];
+  if (!whereExpr) {
+    return rows.slice(0, limit);
+  }
+  return rows.filter((row) => matchWhereExpr(row, whereExpr)).slice(0, limit);
+};
+```
+
+Import `WhereExpr` and `CleanedWhereExpr` from the same module when you type trees. The factory sends `CleanedWhereExpr`; `WhereExpr` is the caller-facing input.
+
+After you opt in, include `compoundWhereTestSuite` from `@better-auth/test-utils/adapter` in your adapter tests. Do not include it until `supportsCompoundWhere` is `true`.
 
 ### `supportsDates`
 

@@ -27,17 +27,6 @@ export const compoundWhereTestSuite = createTestSuite(
 		},
 	},
 	({ adapter, generate }) => {
-		const skipUnlessSupported = (skip: {
-			(note?: string): never;
-			(condition: boolean, note?: string): void;
-		}) => {
-			if (adapter.options?.adapterConfig.supportsCompoundWhere !== true) {
-				skip(
-					`Skipping test: ${adapter.options?.adapterConfig.adapterName} does not set supportsCompoundWhere`,
-				);
-			}
-		};
-
 		const seed = async () => {
 			const rows: Array<{
 				status: string;
@@ -83,79 +72,73 @@ export const compoundWhereTestSuite = createTestSuite(
 		};
 
 		return {
-			"compound-where - AND with nested OR returns only matching rows": async ({
-				skip,
-			}) => {
-				skipUnlessSupported(skip);
-				const created = await seed();
-				const result = await adapter.findMany<CompoundUser>({
-					model: "user",
-					whereExpr: activeAdminOrEditor,
-				});
-				const names = result.map((row) => row.name).sort();
-				expect(names).toEqual(["active-admin", "active-editor"]);
-				const found = await adapter.findOne<CompoundUser>({
-					model: "user",
-					whereExpr: { field: "email", value: created[0]!.email },
-				});
-				expect(found?.role).toBe("admin");
+			"compound-where - requires supportsCompoundWhere": async () => {
+				expect(adapter.options?.adapterConfig.supportsCompoundWhere).toBe(true);
 			},
-			"compound-where - isolation excludes OR matches that fail AND": async ({
-				skip,
-			}) => {
-				skipUnlessSupported(skip);
-				await seed();
-				const result = await adapter.findMany<CompoundUser>({
-					model: "user",
-					whereExpr: activeAdminOrEditor,
-				});
-				expect(result.some((row) => row.status === "inactive")).toBe(false);
-				expect(result.some((row) => row.role === "viewer")).toBe(false);
-				expect(result).toHaveLength(2);
-			},
-			"compound-where - count equals the union size including overlap": async ({
-				skip,
-			}) => {
-				skipUnlessSupported(skip);
-				await seed();
-				const whereExpr: WhereExpr = {
-					kind: "OR",
-					conditions: [
-						{ field: "status", value: "active" },
-						{ field: "role", value: "admin" },
-					],
-				};
-				const rows = await adapter.findMany<CompoundUser>({
-					model: "user",
-					whereExpr,
-				});
-				const count = await adapter.count({
-					model: "user",
-					whereExpr,
-				});
-				const names = new Set(rows.map((row) => row.name));
-				expect(names.has("active-admin")).toBe(true);
-				expect(count).toBe(names.size);
-				expect(count).toBe(4);
-			},
-			"compound-where - sortBy with offset and limit slices the union": async ({
-				skip,
-			}) => {
-				skipUnlessSupported(skip);
-				await seed();
-				const page = await adapter.findMany<CompoundUser>({
-					model: "user",
-					whereExpr: activeAdminOrEditor,
-					sortBy: { field: "name", direction: "asc" },
-					offset: 1,
-					limit: 1,
-				});
-				expect(page).toHaveLength(1);
-				expect(page[0]?.name).toBe("active-editor");
-			},
+			"compound-where - AND with nested OR returns only matching rows":
+				async () => {
+					const created = await seed();
+					const result = await adapter.findMany<CompoundUser>({
+						model: "user",
+						whereExpr: activeAdminOrEditor,
+					});
+					const names = result.map((row) => row.name).sort();
+					expect(names).toEqual(["active-admin", "active-editor"]);
+					const found = await adapter.findOne<CompoundUser>({
+						model: "user",
+						whereExpr: { field: "email", value: created[0]!.email },
+					});
+					expect(found?.role).toBe("admin");
+				},
+			"compound-where - isolation excludes OR matches that fail AND":
+				async () => {
+					await seed();
+					const result = await adapter.findMany<CompoundUser>({
+						model: "user",
+						whereExpr: activeAdminOrEditor,
+					});
+					expect(result.some((row) => row.status === "inactive")).toBe(false);
+					expect(result.some((row) => row.role === "viewer")).toBe(false);
+					expect(result).toHaveLength(2);
+				},
+			"compound-where - count equals the union size including overlap":
+				async () => {
+					await seed();
+					const whereExpr: WhereExpr = {
+						kind: "OR",
+						conditions: [
+							{ field: "status", value: "active" },
+							{ field: "role", value: "admin" },
+						],
+					};
+					const rows = await adapter.findMany<CompoundUser>({
+						model: "user",
+						whereExpr,
+					});
+					const count = await adapter.count({
+						model: "user",
+						whereExpr,
+					});
+					const names = new Set(rows.map((row) => row.name));
+					expect(names.has("active-admin")).toBe(true);
+					expect(count).toBe(names.size);
+					expect(count).toBe(4);
+				},
+			"compound-where - sortBy with offset and limit slices the union":
+				async () => {
+					await seed();
+					const page = await adapter.findMany<CompoundUser>({
+						model: "user",
+						whereExpr: activeAdminOrEditor,
+						sortBy: { field: "name", direction: "asc" },
+						offset: 1,
+						limit: 1,
+					});
+					expect(page).toHaveLength(1);
+					expect(page[0]?.name).toBe("active-editor");
+				},
 			"compound-where - contains inside OR keeps LIKE or regex escaping":
 				async ({ skip }) => {
-					skipUnlessSupported(skip);
 					const adapterOptions = adapter.options as
 						| {
 								provider?: string;
@@ -204,8 +187,7 @@ export const compoundWhereTestSuite = createTestSuite(
 						"wild-underscore@example.com",
 					]);
 				},
-			"compound-where - nested OR of AND groups": async ({ skip }) => {
-				skipUnlessSupported(skip);
+			"compound-where - nested OR of AND groups": async () => {
 				await seed();
 				const result = await adapter.findMany<CompoundUser>({
 					model: "user",
@@ -230,8 +212,7 @@ export const compoundWhereTestSuite = createTestSuite(
 					"inactive-editor",
 				]);
 			},
-			"compound-where - NOT of a group": async ({ skip }) => {
-				skipUnlessSupported(skip);
+			"compound-where - NOT of a group": async () => {
 				await seed();
 				const result = await adapter.findMany<CompoundUser>({
 					model: "user",
@@ -249,10 +230,7 @@ export const compoundWhereTestSuite = createTestSuite(
 				expect(result.map((row) => row.role)).toEqual(["viewer"]);
 				expect(result[0]?.name).toBe("active-viewer");
 			},
-			"compound-where - NOT of eq matches ne on a nullable field": async ({
-				skip,
-			}) => {
-				skipUnlessSupported(skip);
+			"compound-where - NOT of eq matches ne on a nullable field": async () => {
 				const created = await seed();
 				await adapter.update({
 					model: "user",
@@ -281,8 +259,7 @@ export const compoundWhereTestSuite = createTestSuite(
 				expect(notX.some((row) => row.id === created[0]!.id)).toBe(false);
 				expect(notX.some((row) => row.id === created[1]!.id)).toBe(true);
 			},
-			"compound-where - in inside OR": async ({ skip }) => {
-				skipUnlessSupported(skip);
+			"compound-where - in inside OR": async () => {
 				await seed();
 				const result = await adapter.findMany<CompoundUser>({
 					model: "user",
@@ -305,8 +282,7 @@ export const compoundWhereTestSuite = createTestSuite(
 					"inactive-editor",
 				]);
 			},
-			"compound-where - join with contains in the tree": async ({ skip }) => {
-				skipUnlessSupported(skip);
+			"compound-where - join with contains in the tree": async () => {
 				const created = await seed();
 				const admin = created[0]!;
 				await adapter.create<Session>({
@@ -339,8 +315,7 @@ export const compoundWhereTestSuite = createTestSuite(
 				expect(result[0]?.session).toHaveLength(1);
 				expect(result[0]?.session[0]?.userId).toBe(admin.id);
 			},
-			"compound-where - both where and whereExpr throw": async ({ skip }) => {
-				skipUnlessSupported(skip);
+			"compound-where - both where and whereExpr throw": async () => {
 				await expect(
 					adapter.findMany({
 						model: "user",

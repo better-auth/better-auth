@@ -1,8 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { BetterAuthOptions } from "../../types";
 import { createAdapterFactory } from "./factory";
-import type { CleanedWhere, CustomAdapter, Where, WhereExpr } from "./index";
+import type {
+	CleanedWhere,
+	CleanedWhereExpr,
+	CustomAdapter,
+	Where,
+	WhereExpr,
+} from "./index";
 import { MAX_WHERE_EXPR_DEPTH } from "./where-expr";
 
 function createCustomAdapter(
@@ -466,14 +472,12 @@ describe("legacy adapter atomic fallbacks", () => {
 			incrementOne: undefined,
 			findOne: async <T>({
 				where = [],
-			}: {
-				where?: CleanedWhere[] | undefined;
-			}) =>
+			}: Parameters<CustomAdapter["findOne"]>[0]) =>
 				(db
 					.prepare(
-						`SELECT * FROM verification WHERE ${condition(where)} LIMIT 1`,
+						`SELECT * FROM verification WHERE ${condition(where ?? [])} LIMIT 1`,
 					)
-					.get(...values(where)) ?? null) as T | null,
+					.get(...values(where ?? [])) ?? null) as T | null,
 			deleteMany: async ({ where }: { where: CleanedWhere[] }) =>
 				Number(
 					db
@@ -703,7 +707,7 @@ describe("legacy adapter atomic fallbacks", () => {
 	}) => {
 		const { raw, first, db } = setup(onTestFinished);
 		const read = raw.findOne;
-		raw.findOne = async <T>(args: { where?: CleanedWhere[] | undefined }) =>
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) =>
 			({
 				...(await read<Record<string, unknown>>(args)),
 				counter: 9007199254740993n,
@@ -730,7 +734,7 @@ describe("legacy adapter atomic fallbacks", () => {
 	}) => {
 		const { raw, first, second, db } = setup(onTestFinished);
 		const find = raw.findOne;
-		raw.findOne = async <T>(args: { where?: CleanedWhere[] | undefined }) => {
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) => {
 			const row = await find<Record<string, unknown>>(args);
 			if (row?.counter === null) {
 				const { counter: _counter, ...withoutCounter } = row;
@@ -784,7 +788,7 @@ describe("legacy adapter atomic fallbacks", () => {
 		const { raw, first } = setup(onTestFinished);
 		const find = raw.findOne;
 		const time = new Date("2026-01-01T00:00:00Z");
-		raw.findOne = async <T>(args: { where?: CleanedWhere[] | undefined }) => {
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) => {
 			const row = await find<Record<string, unknown>>(args);
 			return row ? ({ ...row, updatedAt: new Date(time) } as T) : null;
 		};
@@ -816,7 +820,7 @@ describe("legacy adapter atomic fallbacks", () => {
 	}) => {
 		const { raw, first, db } = setup(onTestFinished);
 		const find = raw.findOne;
-		raw.findOne = async <T>(args: { where?: CleanedWhere[] | undefined }) => {
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) => {
 			const row = await find<Record<string, unknown>>(args);
 			return row
 				? ({ ...row, metadata: { locale: "en" }, tags: ["test"] } as T)
@@ -1215,5 +1219,29 @@ describe("createAdapterFactory whereExpr", () => {
 				} as unknown as WhereExpr,
 			}),
 		).rejects.toThrow("Unknown whereExpr kind");
+	});
+
+	it("types CustomAdapter reads as where or whereExpr, not both", () => {
+		type FindOneArgs = Parameters<CustomAdapter["findOne"]>[0];
+		type ListArgs = Parameters<CustomAdapter["findMany"]>[0];
+		expectTypeOf<{
+			model: string;
+			where: CleanedWhere[];
+			whereExpr: CleanedWhereExpr;
+		}>().not.toMatchTypeOf<FindOneArgs>();
+		expectTypeOf<{
+			model: string;
+			where: CleanedWhere[];
+			whereExpr: CleanedWhereExpr;
+			limit: number;
+		}>().not.toMatchTypeOf<ListArgs>();
+		expectTypeOf<{
+			model: string;
+			whereExpr: CleanedWhereExpr;
+		}>().toMatchTypeOf<FindOneArgs>();
+		expectTypeOf<{
+			model: string;
+			where: CleanedWhere[];
+		}>().toMatchTypeOf<FindOneArgs>();
 	});
 });

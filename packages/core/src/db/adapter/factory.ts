@@ -21,6 +21,8 @@ import type {
 	CleanedWhere,
 	CleanedWhereExpr,
 	CleanedWherePredicate,
+	CustomAdapterFindOneWhere,
+	CustomAdapterListReadWhere,
 	DBAdapter,
 	DBTransactionAdapter,
 	JoinConfig,
@@ -799,15 +801,22 @@ export const createAdapterFactory =
 			};
 		};
 
-		const customReadWhere = (
+		const customListReadWhere = (
 			resolved: ResolvedReadWhere,
-		):
-			| { where: CleanedWhere[] | undefined }
-			| { whereExpr: CleanedWhereExpr } => {
+		): CustomAdapterListReadWhere => {
 			if (resolved.type === "tree") {
 				return { whereExpr: resolved.whereExpr };
 			}
 			return { where: resolved.where };
+		};
+
+		const customFindOneWhere = (
+			resolved: ResolvedReadWhere,
+		): CustomAdapterFindOneWhere => {
+			if (resolved.type === "tree") {
+				return { whereExpr: resolved.whereExpr };
+			}
+			return { where: resolved.where ?? [] };
 		};
 
 		const transformJoinClause = (
@@ -1354,7 +1363,7 @@ export const createAdapterFactory =
 						adapterInstance.findOne<T>({
 							model,
 							modelKey,
-							...customReadWhere(readWhere),
+							...customFindOneWhere(readWhere),
 							select,
 							join: passJoinToAdapter ? join : undefined,
 						}),
@@ -1451,7 +1460,7 @@ export const createAdapterFactory =
 						adapterInstance.findMany<T>({
 							model,
 							modelKey,
-							...customReadWhere(readWhere),
+							...customListReadWhere(readWhere),
 							limit: limit,
 							select,
 							sortBy,
@@ -1778,7 +1787,7 @@ export const createAdapterFactory =
 						adapterInstance.count({
 							model,
 							modelKey,
-							...customReadWhere(readWhere),
+							...customListReadWhere(readWhere),
 						}),
 				);
 				debugLog(

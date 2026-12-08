@@ -724,7 +724,7 @@ A Better Auth 1.8 authorization server accepts only its issuer as the audience b
 
 `findOne`, `findMany`, and `count` can take a nested `whereExpr` boolean tree. The factory never sends it unless your adapter sets `supportsCompoundWhere: true`. Existing adapters that leave the flag unset keep receiving only flat `where` lists.
 
-**What to do:** nothing unless you need nested boolean reads. To opt in, walk `AND`, `OR`, `NOT`, and leaf predicates as one predicate, set `supportsCompoundWhere: true`, and run `compoundWhereTestSuite`. See [Create a Database Adapter](/docs/guides/create-a-db-adapter#supportscompoundwhere).
+**What to do:** nothing unless you need nested boolean reads. To opt in, walk `AND`, `OR`, `NOT`, and leaf predicates as one predicate, set `supportsCompoundWhere: true`, and run `compoundWhereTestSuite`. In-memory adapters should use `matchWhereExpr` from `better-auth/adapters` for that walk. See [Create a Database Adapter](/docs/guides/create-a-db-adapter#supportscompoundwhere).
 
 ***
 

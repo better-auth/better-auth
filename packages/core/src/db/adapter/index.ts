@@ -597,6 +597,22 @@ export type CleanedWhereExpr =
 	| { kind: "OR"; conditions: CleanedWhereExpr[] }
 	| { kind: "NOT"; condition: CleanedWhereExpr };
 
+/**
+ * Cleaned `findMany` / `count` selector. The factory sends `where` or
+ * `whereExpr`, never both, and omits the unused key.
+ */
+export type CustomAdapterListReadWhere =
+	| { where?: CleanedWhere[] | undefined; whereExpr?: never }
+	| { where?: never; whereExpr: CleanedWhereExpr };
+
+/**
+ * Cleaned `findOne` selector. Same exclusivity as
+ * {@link CustomAdapterListReadWhere}, but a selector is required.
+ */
+export type CustomAdapterFindOneWhere =
+	| { where: CleanedWhere[]; whereExpr?: never }
+	| { where?: never; whereExpr: CleanedWhereExpr };
+
 export type ModelTarget = {
 	/**
 	 * The physical model or table name used by the database adapter.
@@ -629,36 +645,21 @@ export interface CustomAdapter {
 			update: Record<string, any>;
 		},
 	) => Promise<number>;
-	findOne: <T>({
-		model,
-		where,
-		whereExpr,
-		select,
-		join,
-	}: ModelTarget & {
-		where?: CleanedWhere[] | undefined;
-		whereExpr?: CleanedWhereExpr | undefined;
-		select?: string[] | undefined;
-		join?: JoinConfig | undefined;
-	}) => Promise<T | null>;
-	findMany: <T>({
-		model,
-		where,
-		whereExpr,
-		limit,
-		select,
-		sortBy,
-		offset,
-		join,
-	}: ModelTarget & {
-		where?: CleanedWhere[] | undefined;
-		whereExpr?: CleanedWhereExpr | undefined;
-		limit: number;
-		select?: string[] | undefined;
-		sortBy?: { field: string; direction: "asc" | "desc" } | undefined;
-		offset?: number | undefined;
-		join?: JoinConfig | undefined;
-	}) => Promise<T[]>;
+	findOne: <T>(
+		data: ModelTarget & {
+			select?: string[] | undefined;
+			join?: JoinConfig | undefined;
+		} & CustomAdapterFindOneWhere,
+	) => Promise<T | null>;
+	findMany: <T>(
+		data: ModelTarget & {
+			limit: number;
+			select?: string[] | undefined;
+			sortBy?: { field: string; direction: "asc" | "desc" } | undefined;
+			offset?: number | undefined;
+			join?: JoinConfig | undefined;
+		} & CustomAdapterListReadWhere,
+	) => Promise<T[]>;
 	delete: ({
 		model,
 		where,
@@ -703,14 +704,7 @@ export interface CustomAdapter {
 			set?: Record<string, unknown> | undefined;
 		},
 	) => Promise<T | null>;
-	count: ({
-		model,
-		where,
-		whereExpr,
-	}: ModelTarget & {
-		where?: CleanedWhere[] | undefined;
-		whereExpr?: CleanedWhereExpr | undefined;
-	}) => Promise<number>;
+	count: (data: ModelTarget & CustomAdapterListReadWhere) => Promise<number>;
 	createSchema?:
 		| ((props: {
 				/**
