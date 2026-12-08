@@ -790,11 +790,21 @@ describe("matchesOriginPattern", () => {
 	);
 
 	it("rejects custom-scheme userinfo under a host-only wildcard", () => {
+		const longPath = "/a".repeat(10_000);
 		expect(
 			matchesOriginPattern("app://api.example.com/cb", "*.example.com"),
 		).toBe(true);
 		expect(
+			matchesOriginPattern(`app://api.example.com${longPath}`, "*.example.com"),
+		).toBe(true);
+		expect(
 			matchesOriginPattern("app://user@api.example.com/cb", "*.example.com"),
+		).toBe(false);
+		expect(
+			matchesOriginPattern(
+				`app://user@api.example.com${longPath}`,
+				"*.example.com",
+			),
 		).toBe(false);
 	});
 

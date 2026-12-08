@@ -47,7 +47,11 @@ const normalizePath = (path: string): string => {
  * host); the path is percent-decoded and resolved so traversal cannot bypass
  * a path-pinned pattern.
  */
-const parseCustomSchemeOrigin = (value: string, wildcardPattern = false) => {
+const parseCustomSchemeOrigin = (
+	value: string,
+	wildcardPattern = false,
+	includePath = true,
+) => {
 	if (CONTROL_CHARACTER_PATTERN.test(value)) {
 		return null;
 	}
@@ -71,8 +75,11 @@ const parseCustomSchemeOrigin = (value: string, wildcardPattern = false) => {
 			rest = rest.slice(authorityEnd);
 		}
 	}
-	const pathEnd = rest.search(wildcardPattern ? /#/ : /[?#]/);
-	const path = normalizePath(pathEnd === -1 ? rest : rest.slice(0, pathEnd));
+	let path = "";
+	if (includePath) {
+		const pathEnd = rest.search(wildcardPattern ? /#/ : /[?#]/);
+		path = normalizePath(pathEnd === -1 ? rest : rest.slice(0, pathEnd));
+	}
 	return { scheme, authority: authority.toLowerCase(), path };
 };
 /**
@@ -126,19 +133,22 @@ export const matchesOriginPattern = (
 		return settings?.allowRelativePaths === true && isSafeRelativeURL(url);
 	}
 
+	// Check if pattern contains wildcard characters (*, **, or ?)
+	const hasWildcard = pattern.includes("*") || pattern.includes("?");
+	const isHostOnlyWildcard = hasWildcard && !pattern.includes("://");
 	const protocol = getProtocol(url);
 	const isHTTPOrigin =
 		protocol === "http:" || protocol === "https:" || !protocol;
 	// Userinfo is never part of an app origin, and no pattern, including a
 	// host-only wildcard, may reach past it to match the real host.
-	const parsed = isHTTPOrigin ? null : parseCustomSchemeOrigin(url);
+	const parsed = isHTTPOrigin
+		? null
+		: parseCustomSchemeOrigin(url, false, !isHostOnlyWildcard);
 	if (!isHTTPOrigin && (!parsed || parsed.authority.includes("@"))) {
 		return false;
 	}
 
-	// Check if pattern contains wildcard characters (*, **, or ?)
-	const hasWildcard = pattern.includes("*") || pattern.includes("?");
-	if (hasWildcard && !pattern.includes("://")) {
+	if (isHostOnlyWildcard) {
 		const host = getHost(url);
 		if (!host) {
 			return false;
