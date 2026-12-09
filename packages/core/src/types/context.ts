@@ -109,6 +109,16 @@ export type CookieCacheSigner = {
 	} | null>;
 };
 
+export type UserWriteOptions = {
+	/**
+	 * Runs after every `before` database hook has merged its changes and
+	 * immediately before the user row is written. Throwing aborts the write.
+	 */
+	validateWrite?:
+		| ((data: Record<string, unknown>) => void | Promise<void>)
+		| undefined;
+};
+
 export interface InternalAdapter<
 	_Options extends BetterAuthOptions = BetterAuthOptions,
 > {
@@ -127,6 +137,7 @@ export interface InternalAdapter<
 		 * runs the `user.validateUserInfo` gate.
 		 */
 		source: UserProvisioningSource,
+		options?: UserWriteOptions | undefined,
 	): Promise<T & User>;
 
 	createAccount<T extends Record<string, any>>(
@@ -238,6 +249,7 @@ export interface InternalAdapter<
 	updateUser<T extends Record<string, any>>(
 		userId: string,
 		data: Partial<User> & Record<string, any>,
+		options?: UserWriteOptions | undefined,
 	): Promise<User & T>;
 
 	updateUserByEmail<T extends Record<string, any>>(
