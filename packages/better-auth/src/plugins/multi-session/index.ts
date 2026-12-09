@@ -8,6 +8,7 @@ import { APIError, sessionMiddleware } from "../../api";
 import {
 	deleteSessionCookie,
 	expireCookie,
+	getSignedCookie,
 	parseCookies,
 	parseSetCookieHeader,
 	SECURE_COOKIE_PREFIX,
@@ -91,10 +92,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 						await Promise.all(
 							Object.entries(cookies)
 								.filter(([key]) => isMultiSessionCookie(key))
-								.map(
-									async ([key]) =>
-										await ctx.getSignedCookie(key, ctx.context.secret),
-								),
+								.map(async ([key]) => await getSignedCookie(ctx, key)),
 						)
 					).filter((v) => typeof v === "string");
 
@@ -172,9 +170,9 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					const multiSessionCookieName = `${
 						ctx.context.authCookies.sessionToken.name
 					}_multi-${sessionToken.toLowerCase()}`;
-					const sessionCookie = await ctx.getSignedCookie(
+					const sessionCookie = await getSignedCookie(
+						ctx,
 						multiSessionCookieName,
-						ctx.context.secret,
 					);
 					if (!sessionCookie) {
 						throw APIError.from(
@@ -256,9 +254,9 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					const multiSessionCookieName = `${
 						ctx.context.authCookies.sessionToken.name
 					}_multi-${sessionToken.toLowerCase()}`;
-					const sessionCookie = await ctx.getSignedCookie(
+					const sessionCookie = await getSignedCookie(
+						ctx,
 						multiSessionCookieName,
-						ctx.context.secret,
 					);
 					if (!sessionCookie) {
 						throw APIError.from(
@@ -286,10 +284,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 							await Promise.all(
 								Object.entries(cookies)
 									.filter(([key]) => isMultiSessionCookie(key))
-									.map(
-										async ([key]) =>
-											await ctx.getSignedCookie(key, ctx.context.secret),
-									),
+									.map(async ([key]) => await getSignedCookie(ctx, key)),
 							)
 						).filter((v) => typeof v === "string");
 						const internalAdapter = ctx.context.internalAdapter;
@@ -343,7 +338,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 
 						const tokensToDelete: string[] = [];
 						for (const key of multiSessionKeys) {
-							const token = await ctx.getSignedCookie(key, ctx.context.secret);
+							const token = await getSignedCookie(ctx, key);
 							if (!token) continue;
 							const session =
 								await ctx.context.internalAdapter.findSession(token);
@@ -386,10 +381,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 						const verifiedTokens = (
 							await Promise.all(
 								multiSessionKeys.map(async (key) => {
-									const verifiedToken = await ctx.getSignedCookie(
-										key,
-										ctx.context.secret,
-									);
+									const verifiedToken = await getSignedCookie(ctx, key);
 									if (verifiedToken) {
 										expireCookie(ctx, {
 											name: key
