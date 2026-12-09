@@ -221,7 +221,7 @@ interface GenericOAuthConfig {
   ) => string | number | Promise<string | number>;
   discoveryUrl?: string;
   requireIdTokenVerification?: boolean;
-  idTokenSignedResponseAlg?: string;
+  idTokenSignedResponseAlg?: string; // a JWS algorithm, such as "RS256" or "HS256"
   authorizationUrl?: string;
   tokenUrl?: string;
   userInfoUrl?: string;

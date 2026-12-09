@@ -6374,8 +6374,9 @@ describe("oauth2", async () => {
 					.setIssuedAt()
 					.setExpirationTime("5m")
 					.sign(key);
-			const hs256 = (secret = hmacSecret) =>
-				issueIdToken("HS256", new TextEncoder().encode(secret));
+			const hmac = (alg: string, secret: string) =>
+				issueIdToken(alg, new TextEncoder().encode(secret));
+			const hs256 = (secret = hmacSecret) => hmac("HS256", secret);
 			const rs256 = () => issueIdToken("RS256", privateKey, "rs");
 			// The OAuth callback verifies the token response's ID token here.
 			const verify = (idToken: string) => {
@@ -6386,7 +6387,7 @@ describe("oauth2", async () => {
 				auth.api.signInSocial({
 					body: { provider: providerId, idToken: { token } },
 				});
-			return { idp, log, provider, hs256, rs256, verify, signIn };
+			return { idp, log, provider, hmac, hs256, rs256, verify, signIn };
 		}
 
 		it("verifies HS256 ID tokens with the client secret when idTokenSignedResponseAlg is HS256", async () => {
@@ -6436,7 +6437,7 @@ describe("oauth2", async () => {
 			["HS384", 48],
 			["HS512", 64],
 		] as const)(
-			"skips a provider whose client secret is shorter than %s needs",
+			"requires a client secret of the %s key size",
 			async (alg, bytes) => {
 				const discovery = { id_token_signing_alg_values_supported: [alg] };
 				const short = await hmacProvider(
@@ -6452,12 +6453,16 @@ describe("oauth2", async () => {
 					"error",
 					expect.stringContaining(`must be at least ${bytes} bytes long`),
 				);
+				const secret = "s".repeat(bytes);
 				const enough = await hmacProvider(
 					`enough-${alg.toLowerCase()}`,
-					{ idTokenSignedResponseAlg: alg, clientSecret: "s".repeat(bytes) },
+					{ idTokenSignedResponseAlg: alg, clientSecret: secret },
 					discovery,
 				);
-				expect(enough.provider).toBeDefined();
+				const idToken = await enough.hmac(alg, secret);
+				expect((await enough.verify(idToken))?.user.email).toBe(
+					"hmac@test.com",
+				);
 			},
 		);
 
