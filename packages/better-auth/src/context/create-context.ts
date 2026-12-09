@@ -65,14 +65,14 @@ function validateSecret(
 ): void {
 	const isDefaultSecret = secret === DEFAULT_SECRET;
 
-	if (isTest()) {
-		return;
-	}
-
 	if (isDefaultSecret && isProduction) {
 		throw new BetterAuthError(
 			"You are using the default secret. Please set `BETTER_AUTH_SECRET` in your environment variables or pass `secret` in your auth config.",
 		);
+	}
+
+	if (isTest()) {
+		return;
 	}
 
 	if (!secret) {
@@ -181,6 +181,9 @@ Most of the features of Better Auth will not work correctly.`,
 	let secretConfig: string | SecretConfig;
 
 	if (secretsArray) {
+		if (isProduction && options.secret === DEFAULT_SECRET) {
+			validateSecret(options.secret, logger);
+		}
 		validateSecretsArray(secretsArray, logger);
 		secret = secretsArray[0]!.value;
 		secretConfig = buildSecretConfig(secretsArray, legacySecret);
