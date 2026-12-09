@@ -29,7 +29,7 @@ import {
 	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "better-auth/api";
-import { setSessionCookie } from "better-auth/cookies";
+import { getSignedCookie, setSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import type { OpenAPIParameter } from "better-call";
 import * as z from "zod";
@@ -241,10 +241,7 @@ async function verifyAssertion(
 	const webAuthnCookie = ctx.context.createAuthCookie(
 		options.advanced.webAuthnChallengeCookie,
 	);
-	const verificationToken = await ctx.getSignedCookie(
-		webAuthnCookie.name,
-		ctx.context.secret,
-	);
+	const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
 	if (!verificationToken) {
 		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
 	}
@@ -1176,10 +1173,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 			const webAuthnCookie = ctx.context.createAuthCookie(
 				options.advanced.webAuthnChallengeCookie,
 			);
-			const verificationToken = await ctx.getSignedCookie(
-				webAuthnCookie.name,
-				ctx.context.secret,
-			);
+			const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
 			if (!verificationToken) {
 				throw APIError.from(
 					"BAD_REQUEST",
