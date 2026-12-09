@@ -185,6 +185,35 @@ When you return `clientAssertion`, Better Auth sends your JWT unchanged without 
   * Return an assertion issued elsewhere, such as a workload identity token, only for providers you control.
 </Callout>
 
+## Encrypt client secrets
+
+By default, each provider's `clientSecret` is stored as plain text in the `oidcConfig` column. To encrypt it, set `storeClientSecret` to `"encrypted"`. Better Auth then encrypts the secret with a key derived from your Better Auth secret and decrypts it only to call the IdP's token endpoint.
+
+```ts title="auth.ts"
+sso({
+	storeClientSecret: "encrypted", // [!code highlight]
+});
+```
+
+To use your own key management service instead, pass `encrypt` and `decrypt` functions. `encrypt` receives the secret and returns the string to store. `decrypt` receives that string and returns the secret.
+
+```ts title="auth.ts"
+sso({
+	storeClientSecret: {
+		encrypt: (clientSecret) => kms.encrypt(clientSecret), // [!code highlight]
+		decrypt: (storedSecret) => kms.decrypt(storedSecret), // [!code highlight]
+	},
+});
+```
+
+The setting applies when a provider is registered and when its OIDC config is updated. Secrets that are already stored keep working, whichever way they were stored:
+
+* **Plain-text secrets** stay plain text until the provider's OIDC config is next updated through `updateSSOProvider`, which stores the secret the new way.
+* **Encrypted secrets** stay readable if you turn encryption off, as long as you keep the Better Auth secret that encrypted them. When you rotate it, keep the old version in [`secrets`](/docs/reference/options#secrets).
+* **Custom-encrypted secrets** need your `decrypt` function. Without it, sign-in with that provider fails until you update the provider with a new `clientSecret`.
+
+`storeClientSecret` covers the OIDC client secret only. SAML private keys in `samlConfig` are stored as given.
+
 ## Shared redirect URI
 
 To make every OIDC provider share one callback, set `redirectURI` to a path appended to `baseURL` or to a full URL that routes to this server. Without it, each provider has its own callback at `/sso/callback/{providerId}`.

@@ -462,6 +462,29 @@ export type ResolvePrivateKeyResult =
 
 export interface SSOOptions {
 	/**
+	 * How OIDC client secrets are stored in the `oidcConfig` column.
+	 *
+	 * - `"plain"`: stored as given.
+	 * - `"encrypted"`: encrypted with a key derived from the Better Auth secret.
+	 * - `{ encrypt, decrypt }`: encrypted with your own functions, such as a
+	 *   key management service.
+	 *
+	 * The setting applies when a provider is registered or its OIDC config is
+	 * updated. Secrets stored earlier stay readable, whichever way they were
+	 * stored, as long as the key or `decrypt` function that wrote them is still
+	 * configured.
+	 *
+	 * @default "plain"
+	 */
+	storeClientSecret?:
+		| "plain"
+		| "encrypted"
+		| {
+				encrypt: (clientSecret: string) => Awaitable<string>;
+				decrypt: (storedSecret: string) => Awaitable<string>;
+		  }
+		| undefined;
+	/**
 	 * Resolve a verified provider identity to a Better Auth user.
 	 *
 	 * For OIDC, `accountKey` is derived from the validated ID Token. For SAML,
