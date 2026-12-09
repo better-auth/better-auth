@@ -437,6 +437,27 @@ describe("trusted origins", () => {
 			},
 		);
 
+		it.for([
+			["http://192.168.*.*\\/**", "http://192.168.attacker.com"],
+			["http://192.168.*.*\\/**", "http://192.168.1.20"],
+			["http://\\192.168.*.*", "http://192.168.attacker.com"],
+			["http://\\192.168.*.*", "http://192.168.1.20"],
+			["http://192.168.*.*\\x", "http://192.168.attacker.tax"],
+			["192.168.*.*\\/**", "https://192.168.attacker.com"],
+			["https://*.example.com\\x", "https://api.example.comx"],
+			["exp://192.168.*.*\\:*/**", "exp://192.168.attacker.com:80/--/"],
+			["exp://192.168.*.*\\:*/**", "exp://192.168.1.20:8081/--/"],
+		] as const)(
+			"never matches a wildcard pattern whose host contains a backslash for %s and %s",
+			async ([pattern, url]) => {
+				const { isTrustedOrigin } = await createAuthTestInstance({
+					trustedOrigins: [pattern],
+				});
+
+				await expect(isTrustedOrigin(url)).resolves.toBe(false);
+			},
+		);
+
 		it("should reject URLs where the host extends the trusted pattern", async () => {
 			const { isTrustedOrigin } = await createAuthTestInstance({
 				trustedOrigins: ["myapp://callback"],

@@ -391,6 +391,19 @@ describe("matchesHostPattern", () => {
 		});
 	});
 
+	it.for([
+		["192.168.example.com", "192.168.*.*\\"],
+		["192.168.example.com", "\\192.168.*.*"],
+		["192.168.1.20", "\\192.168.*.*"],
+		["192.168.example.tax", "192.168.*.*\\x"],
+		["api.example.comx", "*.example.com\\x"],
+	] as const)(
+		"never matches a wildcard pattern whose host contains a backslash for %s and %s",
+		([host, pattern]) => {
+			expect(matchesHostPattern(host, pattern)).toBe(false);
+		},
+	);
+
 	it("should not match an overlong host against a wildcard", () => {
 		expect(
 			matchesHostPattern(`${"a".repeat(5_000)}.vercel.app`, "*.vercel.app"),
