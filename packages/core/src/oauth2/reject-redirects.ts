@@ -10,6 +10,7 @@ const httpRedirectStatuses = new Set([301, 302, 303, 307, 308]);
  * exchange, token refresh, userinfo, and provider key-set fetches).
  */
 export const DEFAULT_OAUTH_FETCH_TIMEOUT_MS = 10_000;
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Whether a response from a `redirect: "manual"` fetch is a redirect.
@@ -40,7 +41,10 @@ export async function withOAuthTimeout<T>(
 	callerSignal: AbortSignal | null | undefined,
 	run: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
-	const effectiveTimeout = timeoutMs ?? DEFAULT_OAUTH_FETCH_TIMEOUT_MS;
+	const effectiveTimeout =
+		timeoutMs === undefined || Number.isNaN(timeoutMs) || timeoutMs < 0
+			? DEFAULT_OAUTH_FETCH_TIMEOUT_MS
+			: Math.min(timeoutMs, MAX_SET_TIMEOUT_MS);
 	const controller = new AbortController();
 	const timer =
 		effectiveTimeout > 0
