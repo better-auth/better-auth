@@ -782,11 +782,12 @@ test.describe("Next.js token exchange demo (RFC 8693)", () => {
 
 		await test.step("a self-registered client the user never approved cannot exchange the user's token", async () => {
 			// The demo links every DCR client to <BASE>/api/mcp
-			// (clientRegistrationDefaultResources) and to nothing else, so this
-			// client counts as a resource server for the token's audience but may
-			// not target the downstream API. Aimed at the MCP resource itself, it
-			// passes the target check and is stopped by the consent rule. The unit
-			// tests cover a client that is outside the token's audience.
+			// (clientRegistrationDefaultResources). A link does not make the
+			// client a server of the resource: only clients in the resource's
+			// `serverClientIds` may exchange tokens issued to other clients, so
+			// the subject_token is rejected whichever resource the client targets.
+			// The unit tests cover the target and consent rules for a designated
+			// resource server.
 			const deputy = await registerClient(browserContext.request, {
 				client_name: "Unrelated confidential exchanger",
 				token_endpoint_auth_method: "client_secret_basic",
@@ -797,23 +798,24 @@ test.describe("Next.js token exchange demo (RFC 8693)", () => {
 				client_id: readString(deputy, "client_id"),
 				client_secret: readString(deputy, "client_secret"),
 			};
-			const unlinkedTarget = await exchange(
-				"self-registered client targets an unlinked resource",
-				"RFC 8693 §2.2.2, RFC 8707 §2",
-				exchangeForm(subjectToken),
-				deputyCredentials,
-			);
-			expectOAuthError(unlinkedTarget, 400, "invalid_target");
-			const withoutConsent = await exchange(
-				"self-registered client without the user's consent",
-				"RFC 8693 §2.2.2, §5",
-				exchangeForm(subjectToken, { resource: runtime.mcpResource }),
-				deputyCredentials,
-			);
-			expectOAuthError(withoutConsent, 400, "invalid_request");
-			expect(String(withoutConsent.body.error_description)).toContain(
-				"consented",
-			);
+			for (const [name, form] of [
+				["the downstream API", exchangeForm(subjectToken)],
+				[
+					"the MCP resource it is linked to",
+					exchangeForm(subjectToken, { resource: runtime.mcpResource }),
+				],
+			] as const) {
+				const response = await exchange(
+					`self-registered client targets ${name}`,
+					"RFC 8693 §2.2.2",
+					form,
+					deputyCredentials,
+				);
+				expectOAuthError(response, 400, "invalid_request");
+				expect(String(response.body.error_description)).toContain(
+					"subject_token is invalid",
+				);
+			}
 		});
 
 		await test.step("public clients cannot use the grant (RFC 8693 §2.1)", async () => {

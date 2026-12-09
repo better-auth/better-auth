@@ -563,3 +563,61 @@ describe("id_token claim input — sessionId", async () => {
 	// `OAuthClaimExtensionInput.sessionId` documents the absence for grants with
 	// no user session.
 });
+
+describe("introspection authorization — configured resources without stored rows", () => {
+	const identifier = "https://api.example.com/config-only-rs";
+
+	it("authorizes a resource server listed in config without a stored row, and rejects the same identifier configured as a string", async () => {
+		const configuredEntry = {
+			identifier,
+			serverClientIds: [] as string[],
+		};
+		const configuredHarness = await bootHarness({
+			resources: [configuredEntry],
+		});
+		const issuerClient = await configuredHarness.registerClient();
+		const rsClient = await configuredHarness.registerClient();
+		configuredEntry.serverClientIds.push(rsClient.client_id!);
+
+		const configuredCtx = await configuredHarness.auth.$context;
+		expect(
+			await configuredCtx.adapter.findOne({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+			}),
+		).toBeNull();
+
+		const configuredToken = await configuredHarness.mintToken(issuerClient, {
+			resource: identifier,
+		});
+		const allowedIntrospection = await configuredHarness.introspect({
+			token: configuredToken,
+			client_id: rsClient.client_id,
+			client_secret: rsClient.client_secret,
+		});
+		expect(allowedIntrospection.data?.active).toBe(true);
+
+		const stringHarness = await bootHarness({
+			resources: [identifier],
+		});
+		const stringIssuer = await stringHarness.registerClient();
+		const stringCaller = await stringHarness.registerClient();
+		const stringCtx = await stringHarness.auth.$context;
+		expect(
+			await stringCtx.adapter.findOne({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+			}),
+		).toBeNull();
+
+		const stringToken = await stringHarness.mintToken(stringIssuer, {
+			resource: identifier,
+		});
+		const deniedIntrospection = await stringHarness.introspect({
+			token: stringToken,
+			client_id: stringCaller.client_id,
+			client_secret: stringCaller.client_secret,
+		});
+		expect(deniedIntrospection.data).toEqual({ active: false });
+	});
+});

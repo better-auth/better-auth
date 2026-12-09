@@ -595,6 +595,11 @@ async function assertClientLinkedToResources(
  * Disabled resources still count, because their issued tokens keep verifying
  * until they expire.
  *
+ * Reads the rows directly rather than through {@link getResource} so the
+ * per-adapter cache is skipped: another instance may have updated or removed a
+ * designation while this instance holds a stale row. Each fresh row is still
+ * combined with its configured `resources` entry.
+ *
  * @internal
  */
 export async function isClientResourceServerForAnyAudience(
@@ -607,10 +612,26 @@ export async function isClientResourceServerForAnyAudience(
 	if (identifiers.length === 0 || identifiers.length > MAX_AUD_VALUES) {
 		return false;
 	}
-	const rows = await Promise.all(
-		identifiers.map((identifier) => getResource(ctx, opts, identifier)),
+	const rows = await ctx.context.adapter.findMany<OAuthResource>({
+		model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
+		where: [{ field: "identifier", operator: "in", value: identifiers }],
+		limit: identifiers.length,
+	});
+	const rowByIdentifier = new Map(
+		(rows ?? []).map((row) => [row.identifier, row]),
 	);
-	return rows.some((row) => row?.serverClientIds?.includes(clientId) === true);
+	for (const identifier of identifiers) {
+		const configured = await lookupConfiguredResource(opts, identifier);
+		if (configured.status === "invalid") continue;
+		const combined = combineResource(
+			rowByIdentifier.get(identifier) ?? null,
+			configured.status === "valid" ? configured.entry : null,
+		);
+		if (combined?.serverClientIds?.includes(clientId) === true) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**

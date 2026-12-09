@@ -1747,4 +1747,40 @@ describe("resource serverClientIds", () => {
 		expect(tokenRes.error).toBeNull();
 		expect(tokenRes.data?.scope).toBe("read write");
 	});
+
+	it("reads a legacy row without the column as [] and accepts it back through PATCH", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		const ctx = await instance.auth.$context;
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Legacy",
+				allowedScopes: [],
+				disabled: false,
+				policyVersion: 1,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		const raw = await ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+		});
+		expect(raw?.serverClientIds ?? null).toBeNull();
+
+		const fetched = (await instance.auth.api.adminGetOAuthResource({
+			params: { identifier },
+			headers,
+		})) as OAuthResource;
+		expect(fetched.serverClientIds).toEqual([]);
+
+		const updated = (await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier },
+			body: { serverClientIds: fetched.serverClientIds ?? undefined },
+			headers,
+		})) as OAuthResource;
+		expect(updated.serverClientIds).toEqual([]);
+	});
 });
