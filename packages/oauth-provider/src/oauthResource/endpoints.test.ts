@@ -603,7 +603,11 @@ describe("resource admin CRUD — signingAlgorithm validation (bug #10)", () => 
 			"EdDSA",
 			"Ed25519",
 			"ES256",
+			"ES384",
 			"ES512",
+			"ML-DSA-44",
+			"ML-DSA-65",
+			"ML-DSA-87",
 			"PS256",
 			"RS256",
 		] as const;
