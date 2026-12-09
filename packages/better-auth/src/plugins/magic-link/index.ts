@@ -15,6 +15,7 @@ import {
 	revokeUnprovenAccountAccess,
 } from "../../db";
 import { isAPIError } from "../../utils/is-api-error";
+import { trimTrailingSlashes } from "../../utils/url";
 import { PACKAGE_VERSION } from "../../version";
 import { defaultKeyHasher } from "./utils";
 
@@ -282,9 +283,10 @@ export const magicLink = (options: MagicLinkOptions) => {
 						);
 					}
 					const realBaseURL = new URL(ctx.context.baseURL);
-					const pathname =
-						realBaseURL.pathname === "/" ? "" : realBaseURL.pathname;
-					const basePath = pathname ? "" : ctx.context.options.basePath || "";
+					const pathname = trimTrailingSlashes(realBaseURL.pathname);
+					const basePath = pathname
+						? ""
+						: trimTrailingSlashes(ctx.context.options.basePath || "");
 					const url = new URL(
 						`${pathname}${basePath}/magic-link/verify`,
 						realBaseURL.origin,

@@ -12,6 +12,7 @@ import {
 	decodeJwt,
 	exportJWK,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
 	SignJWT,
 } from "jose";
@@ -1169,13 +1170,16 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		if (!token) {
 			throw new Error("Cookie-cache JWT not found");
 		}
+		// The stored RSA key signs RS256, so a PS256 header must not be honored.
+		const { alg: _, ...rsaPrivateJwk } = await exportJWK(rsaKey.privateKey);
+		const pssKey = await importJWK(rsaPrivateJwk, "PS256");
 		const headerSigned = await new SignJWT(decodeJwt(token))
 			.setProtectedHeader({
-				alg: "RS256",
+				alg: "PS256",
 				kid: "rsa-key-without-alg",
 				typ: SESSION_COOKIE_JWT_TYPE,
 			})
-			.sign(rsaKey.privateKey);
+			.sign(pssKey);
 		const ctx = { context: await auth.$context } as GenericEndpointContext;
 		const signer = createCookieCacheSigner(jwtOptions);
 

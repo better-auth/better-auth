@@ -3,14 +3,27 @@ import { betterFetch } from "@better-fetch/fetch";
 import { createAuthClient } from "better-auth/client";
 import { organization } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
-import { createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify } from "jose";
+import {
+	createLocalJWKSet,
+	decodeProtectedHeader,
+	exportJWK,
+	exportPKCS8,
+	generateKeyPair,
+	jwtVerify,
+} from "jose";
 import { OAuth2Server } from "oauth2-mock-server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getAuthStateVerificationIdentifier } from "../../better-auth/src/state";
 import { sso } from ".";
 import { ssoClient } from "./client";
+import type { SSOOptions } from "./types";
 
 const server = new OAuth2Server();
+
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
 
 describe("SSO", async () => {
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
@@ -1729,11 +1742,13 @@ describe("OIDC SSO with private_key_jwt", async () => {
 	let publicJwk: JsonWebKey;
 	let capturedTokenRequest: Record<string, any> | undefined;
 
-	const resolvePrivateKey = vi.fn(async ({ keyId }: { keyId?: string }) => ({
-		privateKeyJwk: privateJwk,
-		kid: keyId,
-		algorithm: "RS256",
-	}));
+	const resolvePrivateKey = vi.fn<NonNullable<SSOOptions["resolvePrivateKey"]>>(
+		async ({ keyId }) => ({
+			privateKeyJwk: privateJwk,
+			kid: keyId,
+			algorithm: "RS256",
+		}),
+	);
 
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
 		await getTestInstance({
@@ -1935,6 +1950,71 @@ describe("OIDC SSO with private_key_jwt", async () => {
 		const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
 		expect(callbackURL).toContain("error_description=no_private_key_available");
 	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9964
+	 */
+	it.skipIf(!mlDsaSupported)(
+		"should sign the client assertion with an ML-DSA privateKeyAlgorithm",
+		async () => {
+			const { privateKey, publicKey } = await generateKeyPair("ML-DSA-65", {
+				extractable: true,
+			});
+			const privateKeyPem = await exportPKCS8(privateKey);
+			const { headers } = await signInWithTestUser();
+			await auth.api.registerSSOProvider({
+				headers,
+				body: {
+					issuer: server.issuer.url!,
+					domain: "ml-dsa.private-key-jwt.com",
+					providerId: "private-key-jwt-ml-dsa-provider",
+					oidcConfig: {
+						clientId: "private-key-jwt-ml-dsa-client",
+						authorizationEndpoint: `${server.issuer.url}/authorize`,
+						tokenEndpoint: `${server.issuer.url}/token`,
+						jwksEndpoint: `${server.issuer.url}/jwks`,
+						discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
+						tokenEndpointAuthentication: "private_key_jwt",
+						privateKeyId: "ml-dsa-key",
+						privateKeyAlgorithm: "ML-DSA-65",
+						mapping: {
+							email: "email",
+							emailVerified: "email_verified",
+							name: "name",
+						},
+					},
+				},
+			});
+			resolvePrivateKey.mockResolvedValueOnce({ privateKeyPem });
+			capturedTokenRequest = undefined;
+
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId: "private-key-jwt-ml-dsa-provider",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: cookieSetter(signInHeaders),
+				},
+			});
+			await simulateOAuthFlow(res.url, signInHeaders);
+
+			const tokenReq = capturedTokenRequest! as unknown as Record<
+				string,
+				unknown
+			>;
+			const assertion = tokenReq.client_assertion as string;
+			expect(decodeProtectedHeader(assertion)).toMatchObject({
+				alg: "ML-DSA-65",
+				kid: "ml-dsa-key",
+			});
+			const { payload } = await jwtVerify(assertion, publicKey, {
+				algorithms: ["ML-DSA-65"],
+				audience: `${server.issuer.url}/token`,
+			});
+			expect(payload.iss).toBe("private-key-jwt-ml-dsa-client");
+		},
+	);
 });
 
 /**
