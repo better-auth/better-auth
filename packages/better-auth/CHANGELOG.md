@@ -1,5 +1,39 @@
 # better-auth
 
+## 1.8.0-beta.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @better-auth/core@1.8.0-beta.13
+  - @better-auth/drizzle-adapter@1.8.0-beta.13
+  - @better-auth/kysely-adapter@1.8.0-beta.13
+  - @better-auth/memory-adapter@1.8.0-beta.13
+  - @better-auth/mongo-adapter@1.8.0-beta.13
+  - @better-auth/prisma-adapter@1.8.0-beta.13
+  - @better-auth/telemetry@1.8.0-beta.13
+
+## 1.8.0-beta.12
+
+### Minor Changes
+
+- [#12948](https://github.com/better-auth/better-auth/pull/12948) [`ca1a3bd`](https://github.com/better-auth/better-auth/commit/ca1a3bd4a59efe55f63ae3f9c19ac80077682fa2) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - With a server-side session store, generating two-factor backup codes now requires a session that is still active in the store, like the other sensitive routes, so sessions created from API keys with `enableSessionForAPIKeys` are refused.
+
+### Patch Changes
+
+- The server-issued ID token nonce endpoint, which One Tap also uses, now fails with `FAILED_TO_CREATE_VERIFICATION` when a `verification.create.before` hook keeps the nonce from being stored, instead of returning a nonce that sign-in would reject.
+
+- Phone number sign-in for an account with an unverified number now fails with `FAILED_TO_CREATE_VERIFICATION` when a `verification.create.before` hook keeps the credential proof from being stored. Before, it sent a verification code that could not complete the sign-in.
+
+- Updated dependencies []:
+  - @better-auth/core@1.8.0-beta.12
+  - @better-auth/drizzle-adapter@1.8.0-beta.12
+  - @better-auth/kysely-adapter@1.8.0-beta.12
+  - @better-auth/memory-adapter@1.8.0-beta.12
+  - @better-auth/mongo-adapter@1.8.0-beta.12
+  - @better-auth/prisma-adapter@1.8.0-beta.12
+  - @better-auth/telemetry@1.8.0-beta.12
+
 ## 1.8.0-beta.11
 
 ### Minor Changes
@@ -262,6 +296,109 @@
   - @better-auth/mongo-adapter@1.8.0-beta.0
   - @better-auth/prisma-adapter@1.8.0-beta.0
   - @better-auth/telemetry@1.8.0-beta.0
+
+## 1.7.30
+
+### Patch Changes
+
+- [#13027](https://github.com/better-auth/better-auth/pull/13027) [`bb3c77a`](https://github.com/better-auth/better-auth/commit/bb3c77a8736673b608a7559514a5c8e8b428dae9) Thanks [@bytaesu](https://github.com/bytaesu)! - Admin `updateUser` no longer rejects a user's unchanged username as already taken when the username plugin is enabled. Giving another user the acting admin's username now returns `USERNAME_IS_ALREADY_TAKEN` instead of a database error.
+
+- [#13095](https://github.com/better-auth/better-auth/pull/13095) [`e87420a`](https://github.com/better-auth/better-auth/commit/e87420a8f01b80044bbb69c6e88bd530bc396c58) Thanks [@bytaesu](https://github.com/bytaesu)! - The JWT plugin's JWKS endpoint no longer adds the configured `crv` to RSA keys.
+
+- [#13094](https://github.com/better-auth/better-auth/pull/13094) [`4061450`](https://github.com/better-auth/better-auth/commit/40614505f7b193d2b21ae645023483aeb58d7659) Thanks [@bytaesu](https://github.com/bytaesu)! - JWT plugin EdDSA and ECDSA keys created before v1.7.0 now keep their algorithm when `jwks.keyPairConfig.alg` changes, so signing no longer fails, tokens they signed keep verifying, and the JWKS endpoint labels them correctly.
+
+- [#13047](https://github.com/better-auth/better-auth/pull/13047) [`e87736b`](https://github.com/better-auth/better-auth/commit/e87736b97ade5423cd9b6d1d4adf756defbefdcc) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Sending phone number and email OTPs no longer fails with `Model "verification" not found in schema` when verification values are stored only in secondary storage (for example Redis).
+
+- [#13048](https://github.com/better-auth/better-auth/pull/13048) [`b7cae67`](https://github.com/better-auth/better-auth/commit/b7cae67d4eb8bf667e540e3ed0dddbc269db277d) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Apps that store verification only in secondary storage no longer 500 when a flow reserves a verification value. The operation now fails with the documented error that database-backed verification storage is required.
+
+- Updated dependencies [[`8ef56c6`](https://github.com/better-auth/better-auth/commit/8ef56c6d96cb984c0ba75a0255d2e62a46e57981)]:
+  - @better-auth/core@1.7.30
+  - @better-auth/drizzle-adapter@1.7.30
+  - @better-auth/kysely-adapter@1.7.30
+  - @better-auth/memory-adapter@1.7.30
+  - @better-auth/mongo-adapter@1.7.30
+  - @better-auth/prisma-adapter@1.7.30
+  - @better-auth/telemetry@1.7.30
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12959](https://github.com/better-auth/better-auth/pull/12959) [`017a985`](https://github.com/better-auth/better-auth/commit/017a985eea43bb3294661d70eaa5750eabfe9c4c) Thanks [@bytaesu](https://github.com/bytaesu)! - Sign-up no longer fails, or stores a wrong value, when the request includes an `input: false` field whose `defaultValue` is a function.
+
+- [#12962](https://github.com/better-auth/better-auth/pull/12962) [`59da7fb`](https://github.com/better-auth/better-auth/commit/59da7fbdcf522be816254e006237f2eb1f736bc6) Thanks [@bytaesu](https://github.com/bytaesu)! - `oneTap({ disableSignUp: true })` was ignored and `/one-tap/callback` still created new users. It now closes sign-up, and `disableSignup` stays as a deprecated alias.
+
+- [#12952](https://github.com/better-auth/better-auth/pull/12952) [`b87f41f`](https://github.com/better-auth/better-auth/commit/b87f41f1ae8007bc94c71cd7488ea5a3df3d9f0f) Thanks [@bytaesu](https://github.com/bytaesu)! - Organization dynamic role names are now trimmed when created or renamed, and names that are empty or contain a comma are rejected with `INVALID_ROLE_NAME`.
+
+- [#12956](https://github.com/better-auth/better-auth/pull/12956) [`61bfa16`](https://github.com/better-auth/better-auth/commit/61bfa16c5a5af3a444e33c61dcc280c99a30b723) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Email OTP and phone number codes resent while a wrong guess was being checked are no longer replaced by the old code when verification lives only in secondary storage.
+
+- [#12975](https://github.com/better-auth/better-auth/pull/12975) [`fcd3cbf`](https://github.com/better-auth/better-auth/commit/fcd3cbf4a71f8d19b295383b10a44f829e3e80c5) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - With `resendStrategy: "reuse"`, an email OTP resend no longer repeats a code that was used or removed before the resend could extend its expiry. It sends a new code instead.
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Email OTP and phone number OTP no longer send a code when a `verification.create.before` database hook returns `false`. Before, the code was sent even though it was never stored, so every attempt to use it failed with `INVALID_OTP`.
+
+  - Sign-in codes, phone verification codes, and the server-only `createVerificationOTP` now fail with `FAILED_TO_CREATE_VERIFICATION` (HTTP 500).
+  - Endpoints whose reply hides whether an account exists send nothing and return their usual reply. This covers password reset, email verification, change email, and sign-in codes when `disableSignUp` is set.
+  - With `sendVerificationOnSignUp`, sign-up still succeeds without sending a code, and the error is logged. The user can request a new code later.
+
+- [#12975](https://github.com/better-auth/better-auth/pull/12975) [`fcd3cbf`](https://github.com/better-auth/better-auth/commit/fcd3cbf4a71f8d19b295383b10a44f829e3e80c5) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Email OTP and phone number OTP no longer send a code when a `verification.update.before` database hook blocks it from replacing an earlier code. Before, a send that overlapped an earlier one could deliver a code that was never stored, so it always failed with `INVALID_OTP`. The send now fails with `FAILED_TO_CREATE_VERIFICATION`, or returns the usual reply on endpoints that hide whether an account exists.
+
+- [#12969](https://github.com/better-auth/better-auth/pull/12969) [`a55ade9`](https://github.com/better-auth/better-auth/commit/a55ade9c4f3737a367f7cbff2dbb5f8b1e7494d1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - When secondary storage fails, Better Auth logs and rethrows the error without the keys and values it was called with, so session tokens and cached sessions no longer reach application logs. The error keeps its name, message, and properties, such as the Redis command name, except where they contain one of those keys or values.
+
+- [#12956](https://github.com/better-auth/better-auth/pull/12956) [`61bfa16`](https://github.com/better-auth/better-auth/commit/61bfa16c5a5af3a444e33c61dcc280c99a30b723) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Two-factor OTP codes resent while a wrong guess was being checked are no longer rejected in favor of the old code.
+
+- [#12955](https://github.com/better-auth/better-auth/pull/12955) [`6b883ac`](https://github.com/better-auth/better-auth/commit/6b883aca559598c756a0999523a508be20ab281a) Thanks [@bytaesu](https://github.com/bytaesu)! - Two-factor enable, disable and enrollment now keep the original sign-in time when they replace the session, even after a password check, so the replacement is only as fresh as the session it replaces for `session.freshAge`.
+
+- [#12975](https://github.com/better-auth/better-auth/pull/12975) [`fcd3cbf`](https://github.com/better-auth/better-auth/commit/fcd3cbf4a71f8d19b295383b10a44f829e3e80c5) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `update.after` database hooks no longer run when an update matches no record. Before, they ran with `null`, although their type promises the updated record, so hooks that read a field, such as the Stripe plugin's user hook, could throw.
+
+- [#12975](https://github.com/better-auth/better-auth/pull/12975) [`fcd3cbf`](https://github.com/better-auth/better-auth/commit/fcd3cbf4a71f8d19b295383b10a44f829e3e80c5) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `verification.update` database hooks now run when verification values are kept in secondary storage, as `verification.create` hooks already did. With `verification.storeInDatabase`, secondary storage now changes only after the database update succeeds, so an update that a hook blocks or that finds no row leaves both stores with the same value.
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Magic link, password reset, account deletion, one-time token, SIWE nonce, two-factor OTP, and two-factor sign-in no longer hand out a link, code, token, or challenge when a `verification.create.before` database hook returns `false`. Before, they sent something that could never be verified. Most of these endpoints now fail with `FAILED_TO_CREATE_VERIFICATION` (HTTP 500). Password reset sends no email and returns its usual reply, so it still does not reveal whether the account exists. Sign-in still succeeds when the hook vetoes an optional record: a trusted device is not trusted, and the `set-ott` header is left out.
+
+- Updated dependencies [[`55513e8`](https://github.com/better-auth/better-auth/commit/55513e8533862f3f50efafc626d61ec927ae1728), [`55513e8`](https://github.com/better-auth/better-auth/commit/55513e8533862f3f50efafc626d61ec927ae1728), [`23adcb1`](https://github.com/better-auth/better-auth/commit/23adcb11d77b085b94c58cda78766ffda278d36d), [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a), [`a55ade9`](https://github.com/better-auth/better-auth/commit/a55ade9c4f3737a367f7cbff2dbb5f8b1e7494d1), [`fcd3cbf`](https://github.com/better-auth/better-auth/commit/fcd3cbf4a71f8d19b295383b10a44f829e3e80c5)]:
+  - @better-auth/core@1.7.29
+  - @better-auth/drizzle-adapter@1.7.29
+  - @better-auth/kysely-adapter@1.7.29
+  - @better-auth/memory-adapter@1.7.29
+  - @better-auth/mongo-adapter@1.7.29
+  - @better-auth/prisma-adapter@1.7.29
+  - @better-auth/telemetry@1.7.29
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12806](https://github.com/better-auth/better-auth/pull/12806) [`47a77c0`](https://github.com/better-auth/better-auth/commit/47a77c0fd36b89db20019ecb60223471e6b6f794) Thanks [@bytaesu](https://github.com/bytaesu)! - Revoked sessions are now removed from secondary storage even when a database `after` hook throws during password reset or user deletion. Before, they could stay valid until they expired.
+
+- [#12858](https://github.com/better-auth/better-auth/pull/12858) [`7e229f0`](https://github.com/better-auth/better-auth/commit/7e229f009731969ed183860feddcd58e62b70ad7) Thanks [@bytaesu](https://github.com/bytaesu)! - Deleting a user no longer reports success when a database read fails, a `user.delete.before` hook vetoes the delete, or the database skips it without an error. A failed read now surfaces as an error. A veto or a skipped delete answers `FAILED_TO_DELETE_USER` and keeps the user's sessions and accounts, on databases with transactions for a skipped delete. `user.delete.before` now runs before the session and account deletes.
+
+- [#12853](https://github.com/better-auth/better-auth/pull/12853) [`2ba7622`](https://github.com/better-auth/better-auth/commit/2ba762276c39db0ed5e5de3e8180fd3f85039921) Thanks [@bytaesu](https://github.com/bytaesu)! - Fix `/device/code` returning a 500 on a user or device code collision with the Drizzle adapter. The collision is now retried with a new code, as with the other adapters.
+
+- [#12893](https://github.com/better-auth/better-auth/pull/12893) [`a3a9d2d`](https://github.com/better-auth/better-auth/commit/a3a9d2d53af69725a61c441a4b660520e1a3aa44) Thanks [@bytaesu](https://github.com/bytaesu)! - When two email OTP requests for the same address collide on a database with a unique `verification.identifier`, both emails now carry the same code when it can be read back. Before, the code in one of the emails was rejected as invalid.
+
+- [#12893](https://github.com/better-auth/better-auth/pull/12893) [`a3a9d2d`](https://github.com/better-auth/better-auth/commit/a3a9d2d53af69725a61c441a4b660520e1a3aa44) Thanks [@bytaesu](https://github.com/bytaesu)! - Sending a new email OTP now replaces the earlier code for that address instead of keeping it. Before, a code resent after a wrong guess, or in the same millisecond as another send, could be refused while the earlier code still worked.
+
+- [#12893](https://github.com/better-auth/better-auth/pull/12893) [`a3a9d2d`](https://github.com/better-auth/better-auth/commit/a3a9d2d53af69725a61c441a4b660520e1a3aa44) Thanks [@bytaesu](https://github.com/bytaesu)! - Sending a new phone number OTP now replaces the earlier code for that number instead of keeping it, so a code sent while another one is being checked stays valid.
+
+- [#12893](https://github.com/better-auth/better-auth/pull/12893) [`a3a9d2d`](https://github.com/better-auth/better-auth/commit/a3a9d2d53af69725a61c441a4b660520e1a3aa44) Thanks [@bytaesu](https://github.com/bytaesu)! - Verifying a phone number that no user has, without `signUpOnVerification`, now returns a 400 `PHONE_NUMBER_NOT_EXIST` error instead of a 500.
+
+- [#12858](https://github.com/better-auth/better-auth/pull/12858) [`7e229f0`](https://github.com/better-auth/better-auth/commit/7e229f009731969ed183860feddcd58e62b70ad7) Thanks [@bytaesu](https://github.com/bytaesu)! - `/revoke-session` and `/admin/revoke-user-session` no longer report success when the session survives, such as when a `session.delete.before` hook vetoes the delete or the database read before the delete fails.
+
+- [#12858](https://github.com/better-auth/better-auth/pull/12858) [`7e229f0`](https://github.com/better-auth/better-auth/commit/7e229f009731969ed183860feddcd58e62b70ad7) Thanks [@bytaesu](https://github.com/bytaesu)! - Revoking all of a user's sessions now fails when `secondaryStorage` cannot clean up the cached sessions, after the remaining delete hooks have run. Previously the call reported success, and the cached sessions could keep working until they expired.
+
+- [#12858](https://github.com/better-auth/better-auth/pull/12858) [`7e229f0`](https://github.com/better-auth/better-auth/commit/7e229f009731969ed183860feddcd58e62b70ad7) Thanks [@bytaesu](https://github.com/bytaesu)! - A session cached in `secondaryStorage` without its user no longer breaks `getSession`. The user is now read from the database, where `getSession` previously failed for every request until the cached session expired.
+
+- [#12907](https://github.com/better-auth/better-auth/pull/12907) [`d079059`](https://github.com/better-auth/better-auth/commit/d079059d51db859d53b6606bbf4cf4ae9cec57dc) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `generateBackupCodes` refreshes store-backed sessions before checking whether two-factor authentication is enabled. A session cached before enrollment can now generate backup codes, and a revoked session is rejected even while its cookie is still cached.
+
+- [#12860](https://github.com/better-auth/better-auth/pull/12860) [`3011e5c`](https://github.com/better-auth/better-auth/commit/3011e5ccb6cf3d27f37f8b5bf6bf5b9891a2367a) Thanks [@bytaesu](https://github.com/bytaesu)! - The `username` plugin now checks usernames on `/update-user` against the session the endpoint resolved, so re-sending your own username with a bearer token no longer fails as already taken. Signed-out `/update-user` calls with a taken username now return 401 like other signed-out calls.
+
+- Updated dependencies [[`47a77c0`](https://github.com/better-auth/better-auth/commit/47a77c0fd36b89db20019ecb60223471e6b6f794), [`7e229f0`](https://github.com/better-auth/better-auth/commit/7e229f009731969ed183860feddcd58e62b70ad7), [`35df753`](https://github.com/better-auth/better-auth/commit/35df7535de4064fa7b5a116eacd08aa97a41fb28), [`ddec4d7`](https://github.com/better-auth/better-auth/commit/ddec4d7c4630681eb18fec2284fd80ea02f50291), [`7e229f0`](https://github.com/better-auth/better-auth/commit/7e229f009731969ed183860feddcd58e62b70ad7), [`a879d3d`](https://github.com/better-auth/better-auth/commit/a879d3daa2e778d8ce4b13f4028c4519d017fa1b)]:
+  - @better-auth/core@1.7.28
+  - @better-auth/drizzle-adapter@1.7.28
+  - @better-auth/kysely-adapter@1.7.28
+  - @better-auth/memory-adapter@1.7.28
+  - @better-auth/mongo-adapter@1.7.28
+  - @better-auth/prisma-adapter@1.7.28
+  - @better-auth/telemetry@1.7.28
 
 ## 1.7.27
 

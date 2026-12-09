@@ -1,5 +1,9 @@
 # @better-auth/kysely-adapter
 
+## 1.8.0-beta.13
+
+## 1.8.0-beta.12
+
 ## 1.8.0-beta.11
 
 ## 1.8.0-beta.10
@@ -28,6 +32,12 @@
 
 - Updated dependencies []:
   - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
 
 ## 1.7.27
 

@@ -1,5 +1,17 @@
 # @better-auth/passkey
 
+## 1.8.0-beta.13
+
+### Minor Changes
+
+- [#13125](https://github.com/better-auth/better-auth/pull/13125) [`a6f5fd7`](https://github.com/better-auth/better-auth/commit/a6f5fd72f14530f1d31cf9f7ef37e9423d0c3c57) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The passkey plugin now uses SimpleWebAuthn 14, which requires Node.js 22 or newer (Deno 2.4 or newer) and offers ML-DSA-44 first when the runtime supports it. Configuring an ML-DSA algorithm on an unsupported runtime throws when you create the plugin.
+
+  New registrations using ES384, ES512, PS256, PS384, PS512, RS384, RS512, or RS1 now require an explicit `registration.supportedAlgorithmIDs` list that includes the credential's algorithm. Existing passkeys can still sign in.
+
+  For credential transports, replace `AuthenticatorTransportFuture` imports from `@better-auth/passkey/client` with `AuthenticatorTransport` or use `string[]` for transport lists.
+
+## 1.8.0-beta.12
+
 ## 1.8.0-beta.11
 
 ## 1.8.0-beta.10
@@ -35,6 +47,20 @@
 - Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1)]:
   - better-auth@1.8.0-beta.0
   - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+### Patch Changes
+
+- [#13123](https://github.com/better-auth/better-auth/pull/13123) [`cbade91`](https://github.com/better-auth/better-auth/commit/cbade91dd47176b22a071147249b82e8ce465dfa) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Set `registration.supportedAlgorithmIDs` to choose which algorithms to offer for new passkeys, in preference order. Registration rejects credentials that use an algorithm outside your list.
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey registration and authentication options are no longer returned when a `verification.create.before` database hook returns `false` for the challenge record. Both endpoints now fail with `FAILED_TO_CREATE_VERIFICATION` (HTTP 500) instead of returning a challenge that verification would reject.
+
+## 1.7.28
 
 ## 1.7.27
 

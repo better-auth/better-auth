@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import type {
 	AuthenticationExtensionsClientInputs,
 	AuthenticationResponseJSON,
+	COSEAlgorithmIdentifier,
 	CredentialDeviceType,
 	RegistrationResponseJSON,
 	VerifiedAuthenticationResponse,
@@ -38,6 +39,17 @@ export type PasskeyExtensionsResolver =
 	  }) => Awaitable<AuthenticationExtensionsClientInputs | undefined>);
 
 export interface PasskeyRegistrationOptions {
+	/**
+	 * COSE algorithms to offer for new credentials, most preferred first.
+	 * Registration verification accepts only algorithms in this list when set.
+	 * Existing passkeys can still sign in with any algorithm the server can verify.
+	 * By default, registration offers and accepts EdDSA, ES256, and RS256.
+	 * On runtimes that support ML-DSA, ML-DSA-44 is also included and preferred.
+	 * An empty list, duplicate IDs, or algorithms the verifier does not implement
+	 * (such as ES256K) throw when the plugin is created.
+	 * Configuring ML-DSA also throws at plugin creation if the runtime lacks support.
+	 */
+	supportedAlgorithmIDs?: readonly COSEAlgorithmIdentifier[] | undefined;
 	/**
 	 * Require an authenticated session for passkey registration.
 	 *

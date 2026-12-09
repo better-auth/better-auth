@@ -21,9 +21,15 @@ import {
 	jwtRevocationMarker,
 	markGrantRevoked,
 	notifyTokenRevoked,
+	revocationNotRecorded,
 } from "./token-lookup";
 import type { OAuthOptions, OAuthRefreshToken, Scope } from "./types";
-import { challengeHeaders, getAuthEndpointUrl, isPublicClient } from "./utils";
+import {
+	BASIC_CHALLENGE,
+	challengeHeaders,
+	getAuthEndpointUrl,
+	isPublicClient,
+} from "./utils";
 
 /**
  * Revocation follows RFC 7009
@@ -59,10 +65,11 @@ async function revokeJwtAccessToken(
 	}
 	const marker = jwtRevocationMarker(opts, payload);
 	if (marker) {
-		await ctx.context.internalAdapter.createVerificationValue({
+		const stored = await ctx.context.internalAdapter.createVerificationValue({
 			...marker,
 			value: payload.azp,
 		});
+		if (!stored) revocationNotRecorded();
 		await notifyTokenRevoked(opts, {
 			type: "access_token",
 			reason: "revocation_request",
@@ -229,7 +236,7 @@ export async function revokeEndpoint(
 				error_description: "missing required credentials",
 				error: "invalid_client",
 			},
-			challengeHeaders("Basic"),
+			challengeHeaders(BASIC_CHALLENGE),
 		);
 	}
 

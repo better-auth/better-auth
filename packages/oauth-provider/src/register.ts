@@ -3,6 +3,7 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { isLoopbackHost, isLoopbackIP } from "@better-auth/core/utils/host";
 import {
 	INSECURE_REDIRECT_URI_MESSAGE,
@@ -27,6 +28,7 @@ import {
 	isExtensionTokenEndpointAuthMethod,
 	validateExtensionClientMetadata,
 } from "./extensions";
+import { getIdTokenSigningAlgorithms } from "./metadata";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
@@ -50,6 +52,7 @@ import { clientRegistrationRequestSchema } from "./types/zod";
 import {
 	challengeHeaders,
 	deriveSectorIdentifier,
+	getJwtPlugin,
 	isInsecureRedirectUriAllowed,
 	isRedirectUriTransportAllowed,
 	parseClientMetadata,
@@ -170,6 +173,7 @@ const METADATA_DOCUMENT_CLIENT_FIELDS = [
 	"requirePushedAuthorizationRequests",
 	"responseTypes",
 	"dpopBoundAccessTokens",
+	"idTokenSignedResponseAlg",
 ] as const satisfies readonly (keyof SchemaClient<Scope[]>)[];
 
 /**
@@ -878,6 +882,22 @@ export async function checkOAuthClient(
 		}
 	}
 
+	const idTokenSigningAlg = clientWithDefaults.id_token_signed_response_alg;
+	if (idTokenSigningAlg !== undefined) {
+		const supported: string[] = getIdTokenSigningAlgorithms(
+			opts,
+			opts.disableJwtPlugin || !settings?.ctx
+				? undefined
+				: getJwtPlugin(settings.ctx.context).options,
+		);
+		if (!supported.includes(idTokenSigningAlg)) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description: `id_token_signed_response_alg must be one of ${supported.join(", ")}`,
+			});
+		}
+	}
+
 	// Check requested application scopes
 	const requestedScopes = (clientWithDefaults?.scope as string | undefined)
 		?.split(" ")
@@ -1457,7 +1477,7 @@ async function persistOAuthClientRegistration(
 				} catch (error) {
 					if (
 						input.registrationSource === "clientMetadataDocument" &&
-						isUniqueConstraintError(error)
+						isUniqueViolation(error)
 					) {
 						throw {
 							[CLIENT_REGISTRATION_COLLISION]: true,
@@ -1496,7 +1516,7 @@ async function persistOAuthClientRegistration(
 				} catch (error) {
 					if (
 						input.registrationSource === "clientMetadataDocument" &&
-						isUniqueConstraintError(error)
+						isUniqueViolation(error)
 					) {
 						throw {
 							[CLIENT_REGISTRATION_COLLISION]: true,
@@ -1705,65 +1725,6 @@ export async function registerClientMetadataDocument(
 	}
 }
 
-function isUniqueConstraintError(
-	error: unknown,
-	depth = 0,
-	seen = new Set<unknown>(),
-): boolean {
-	if (!error || typeof error !== "object" || depth > 4 || seen.has(error)) {
-		return false;
-	}
-	seen.add(error);
-	const candidate = error as {
-		code?: unknown;
-		errcode?: unknown;
-		errno?: unknown;
-		number?: unknown;
-		name?: unknown;
-		message?: unknown;
-		cause?: unknown;
-	};
-	const identifiers = [
-		candidate.code,
-		candidate.errcode,
-		candidate.errno,
-		candidate.number,
-	];
-	if (
-		identifiers.some((identifier) =>
-			[
-				"1062",
-				"11000",
-				"2067",
-				"23505",
-				"2601",
-				"2627",
-				"ER_DUP_ENTRY",
-				"P2002",
-				"SQLITE_CONSTRAINT_UNIQUE",
-			].includes(String(identifier)),
-		)
-	) {
-		return true;
-	}
-	if (
-		candidate.name === "MongoServerError" &&
-		(candidate.code === 11000 || candidate.code === "11000")
-	) {
-		return true;
-	}
-	if (
-		typeof candidate.message === "string" &&
-		/(?:duplicate|unique constraint|unique key)/i.test(candidate.message)
-	) {
-		return true;
-	}
-	if ("cause" in candidate && candidate.cause) {
-		return isUniqueConstraintError(candidate.cause, depth + 1, seen);
-	}
-	return false;
-}
-
 export function createOAuthClientEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -1895,6 +1856,7 @@ export function oauthToSchema(
 		dpop_bound_access_tokens: dpopBoundAccessTokens,
 		require_pushed_authorization_requests: requirePushedAuthorizationRequests,
 		subject_type: subjectType,
+		id_token_signed_response_alg: idTokenSignedResponseAlg,
 		reference_id: referenceId,
 		metadata: inputMetadata,
 	} = input;
@@ -1967,6 +1929,9 @@ export function oauthToSchema(
 		dpopBoundAccessTokens,
 		requirePushedAuthorizationRequests,
 		subjectType,
+		idTokenSignedResponseAlg: idTokenSignedResponseAlg as
+			| SchemaClient<Scope[]>["idTokenSignedResponseAlg"]
+			| undefined,
 		referenceId,
 		metadata,
 	};
@@ -2022,6 +1987,7 @@ export function schemaToOAuth(input: SchemaClient<Scope[]>): OAuthClient {
 		dpopBoundAccessTokens,
 		requirePushedAuthorizationRequests,
 		subjectType,
+		idTokenSignedResponseAlg,
 		referenceId,
 		metadata, // in JSON format
 	} = input;
@@ -2087,6 +2053,7 @@ export function schemaToOAuth(input: SchemaClient<Scope[]>): OAuthClient {
 		require_pushed_authorization_requests:
 			requirePushedAuthorizationRequests ?? undefined,
 		subject_type: subjectType ?? undefined,
+		id_token_signed_response_alg: idTokenSignedResponseAlg ?? undefined,
 		reference_id: referenceId ?? undefined,
 	};
 }

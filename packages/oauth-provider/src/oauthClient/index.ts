@@ -69,6 +69,7 @@ export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 				// RFC 9126 §6: client accepts authorization requests only through PAR.
 				require_pushed_authorization_requests: z.boolean().optional(),
 				subject_type: z.enum(["public", "pairwise"]).optional(),
+				id_token_signed_response_alg: z.string().trim().min(1).optional(),
 				metadata: z.record(z.string(), z.unknown()).optional(),
 			}),
 			metadata: {
@@ -533,6 +534,7 @@ export const adminUpdateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 					backchannel_logout_session_required: z.boolean().optional(),
 					frontchannel_logout_uri: SafeUrlSchema.nullable().optional(),
 					frontchannel_logout_session_required: z.boolean().optional(),
+					id_token_signed_response_alg: z.string().trim().min(1).optional(),
 					// token_endpoint_auth_method is immutable because changing the
 					// registered authentication method also changes credential handling.
 					application_type: z.enum(["web", "native"]).optional(),
@@ -596,6 +598,7 @@ export const updateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 					backchannel_logout_session_required: z.boolean().optional(),
 					frontchannel_logout_uri: SafeUrlSchema.nullable().optional(),
 					frontchannel_logout_session_required: z.boolean().optional(),
+					id_token_signed_response_alg: z.string().trim().min(1).optional(),
 					// token_endpoint_auth_method is immutable because changing the
 					// registered authentication method also changes credential handling.
 					application_type: z.enum(["web", "native"]).optional(),

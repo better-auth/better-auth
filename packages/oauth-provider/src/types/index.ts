@@ -3520,6 +3520,8 @@ export interface SchemaClient<
 	enableEndSession?: boolean;
 	/** Subject identifier type: "public" (default) or "pairwise" */
 	subjectType?: "public" | "pairwise";
+	/** Algorithm for this client's ID tokens and logout tokens */
+	idTokenSignedResponseAlg?: JWSAlgorithms | "HS256";
 	/**
 	 * Pairwise sector, set by the server when the client is created. `null`
 	 * for clients created before sectors were stored; those keep the sector

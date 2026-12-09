@@ -1,5 +1,9 @@
 # @better-auth/stripe
 
+## 1.8.0-beta.13
+
+## 1.8.0-beta.12
+
 ## 1.8.0-beta.11
 
 ## 1.8.0-beta.10
@@ -29,6 +33,16 @@
 - Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1)]:
   - better-auth@1.8.0-beta.0
   - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12930](https://github.com/better-auth/better-auth/pull/12930) [`34ae0ce`](https://github.com/better-auth/better-auth/commit/34ae0cedfdd3fcf276715a0e27daaf2cd5308e4a) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Stripe subscription lookups now filter `active` and `trialing` status in the database instead of loading every row for a reference and filtering in memory. List, checkout, cancel, restore, billing-portal, and trial-eligibility paths no longer miss the current or past-trial subscription once canceled history exceeds the adapter `findMany` cap.
 
 ## 1.7.27
 

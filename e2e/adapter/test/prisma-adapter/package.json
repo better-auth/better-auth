@@ -18,7 +18,6 @@
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
     "better-auth": "workspace:*",
-    "better-sqlite3": "^12.11.1",
     "prisma": "^7.10.1"
   }
 }

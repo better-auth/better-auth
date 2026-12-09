@@ -44,6 +44,7 @@ const OAUTH_CLIENT_RECORD_FIELDS = {
 	skipConsent: true,
 	enableEndSession: true,
 	subjectType: true,
+	idTokenSignedResponseAlg: true,
 	sectorIdentifier: true,
 	referenceId: true,
 	metadata: true,
@@ -92,6 +93,7 @@ const OAUTH_CLIENT_WIRE_FIELD_NAMES = [
 	"dpop_bound_access_tokens",
 	"require_pushed_authorization_requests",
 	"subject_type",
+	"id_token_signed_response_alg",
 	"reference_id",
 ] as const;
 
@@ -143,6 +145,7 @@ const CIMD_FORBIDDEN_SERVER_FIELD_NAMES = new Set([
 	"dpopBoundAccessTokens",
 	"requirePushedAuthorizationRequests",
 	"subjectType",
+	"idTokenSignedResponseAlg",
 ]);
 
 export function isForbiddenCimdClientMetadataField(field: string): boolean {

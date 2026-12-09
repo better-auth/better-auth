@@ -11,7 +11,7 @@ import { generateCodeChallenge, getConfirmationJkt } from "better-auth/oauth2";
 import { resolveSigningKey, signJWT, toExpJWT } from "better-auth/plugins";
 import type { Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
-import { base64url, decodeProtectedHeader, SignJWT } from "jose";
+import { decodeProtectedHeader, SignJWT } from "jose";
 import type * as z from "zod";
 import {
 	LEVEL_0_ACR,
@@ -54,6 +54,8 @@ import {
 import type { ResolvedResourcePolicy } from "./resources";
 import { resolveResourcePolicy } from "./resources";
 import { getSupportedClaims, STANDARD_CLAIM_NAMES } from "./standard-claims";
+import type { TokenHashDigest } from "./token-hash";
+import { computeTokenHash, resolveTokenHashDigest } from "./token-hash";
 import {
 	authorizationCodeGrantId,
 	DEFAULT_ACCESS_TOKEN_EXPIRES_IN,
@@ -413,28 +415,30 @@ async function createJwtAccessToken(
 }
 
 /**
- * Computes an OIDC hash (at_hash, c_hash) per OIDC Core §3.1.3.6.
- * Hashes the token, takes the left half, and base64url-encodes it.
+ * Computes an ID Token hash claim (`at_hash`, `c_hash`): hashes the token,
+ * takes the left half, and base64url-encodes it.
+ *
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#CodeIDToken
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
  */
 async function computeOidcHash(
 	token: string,
 	signingAlg: string,
 ): Promise<string> {
-	let hashAlg: string;
-	if (signingAlg === "EdDSA") {
-		hashAlg = "SHA-512";
-	} else if (signingAlg.endsWith("384")) {
-		hashAlg = "SHA-384";
-	} else if (signingAlg.endsWith("512")) {
-		hashAlg = "SHA-512";
-	} else {
-		hashAlg = "SHA-256";
-	}
-
-	const digest = new Uint8Array(
-		await crypto.subtle.digest(hashAlg, new TextEncoder().encode(token)),
-	);
-	return base64url.encode(digest.slice(0, digest.length / 2));
+	// ML-DSA hashes with SHAKE256. Other algorithms keep the digest chosen from
+	// the algorithm name, which matches the draft for every built-in key type.
+	const mlDsaDigest = signingAlg.startsWith("ML-DSA-")
+		? resolveTokenHashDigest({ alg: signingAlg })
+		: undefined;
+	const digest: TokenHashDigest = mlDsaDigest ?? {
+		name:
+			signingAlg === "EdDSA" || signingAlg.endsWith("512")
+				? "SHA-512"
+				: signingAlg.endsWith("384")
+					? "SHA-384"
+					: "SHA-256",
+	};
+	return computeTokenHash(token, digest);
 }
 
 /**
@@ -476,16 +480,30 @@ async function createIdToken(
 		? undefined
 		: getJwtPlugin(ctx.context).options;
 
+	// Registration accepts only algorithms the JWT plugin is configured for.
+	// Rows without a selection read back as null.
+	const registeredAlg = client.idTokenSignedResponseAlg ?? undefined;
+	const clientSigningAlg =
+		opts.disableJwtPlugin || registeredAlg === "HS256"
+			? undefined
+			: registeredAlg;
+
 	// Resolve the signing key once: used for both at_hash and signing
 	const resolvedKey =
 		!opts.disableJwtPlugin && !jwtPluginOptions?.jwt?.sign
-			? await resolveSigningKey(ctx, jwtPluginOptions)
+			? await resolveSigningKey(
+					ctx,
+					jwtPluginOptions,
+					clientSigningAlg ? { signingAlgorithm: clientSigningAlg } : undefined,
+				)
 			: undefined;
 
 	// For custom signer, alg is guaranteed set by JWT plugin init validation
 	const signingAlg = opts.disableJwtPlugin
 		? "HS256"
-		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
+		: (resolvedKey?.alg ??
+			clientSigningAlg ??
+			jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
 	const atHash = accessToken
 		? await computeOidcHash(accessToken, signingAlg)
 		: undefined;
@@ -499,7 +517,10 @@ async function createIdToken(
 		...ID_TOKEN_SCOPE_CLAIM_GUARDS,
 		auth_time: authTimeSec,
 		acr: authenticationContext?.acr ?? LEVEL_0_ACR,
-		amr: authenticationContext?.amr,
+		// Adapters with list columns read an omitted amr back as [].
+		amr: authenticationContext?.amr?.length
+			? authenticationContext.amr
+			: undefined,
 		...customClaims,
 		at_hash: atHash,
 		iss: getIssuer(ctx, opts),
@@ -538,6 +559,7 @@ async function createIdToken(
 				options: jwtPluginOptions,
 				payload,
 				resolvedKey: resolvedKey ?? undefined,
+				signingAlgorithm: clientSigningAlg,
 			});
 
 	// When using a custom jwt.sign callback, validate that the actual
@@ -548,8 +570,8 @@ async function createIdToken(
 			throw new APIError("INTERNAL_SERVER_ERROR", {
 				error_description:
 					`ID token signed with "${header.alg}" but at_hash was computed ` +
-					`for "${signingAlg}". Ensure jwt.sign uses the algorithm ` +
-					`declared in keyPairConfig.alg.`,
+					`for "${signingAlg}". Ensure jwt.sign uses the requested ` +
+					`signingAlgorithm, or keyPairConfig.alg when none is requested.`,
 				error: "server_error",
 			});
 		}
@@ -1036,7 +1058,7 @@ async function recordConsumedAuthorizationCode(
 	>,
 ) {
 	try {
-		await ctx.context.internalAdapter.createVerificationValue({
+		const stored = await ctx.context.internalAdapter.createVerificationValue({
 			identifier: consumedAuthorizationCodeIdentifier(authorizationCodeId),
 			value: JSON.stringify({
 				clientId: query.client_id,
@@ -1045,6 +1067,11 @@ async function recordConsumedAuthorizationCode(
 			} satisfies z.infer<typeof consumedAuthorizationCodeSchema>),
 			expiresAt: consumedAuthorizationCodeExpiresAt(opts),
 		});
+		if (!stored) {
+			ctx.context.logger.error(
+				"consumed authorization code record vetoed by a verification hook; a replay of this code will not revoke its grant",
+			);
+		}
 	} catch (error) {
 		ctx.context.logger.error(
 			"failed to record consumed authorization code",
@@ -3115,6 +3142,13 @@ async function handleRefreshTokenGrant(
 				resources: resources ?? refreshToken.resources,
 			});
 		}
+		// Resource policy is left out so a resource changed since issuance cannot
+		// block reuse detection.
+		await resolveDpopTokenBinding(ctx, opts, {
+			client,
+			grantIssuance: { dpopBoundAccessTokensRequired: false },
+			refreshToken,
+		});
 		await invalidateRefreshFamily(
 			ctx,
 			opts,

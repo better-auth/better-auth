@@ -150,7 +150,7 @@ describe("oauth back-channel logout", async () => {
 				pairwiseSecret: "test-backchannel-pairwise-secret-32-chars",
 				scopes,
 			}),
-			jwt(),
+			jwt({ jwks: { keyPairConfigs: [{ alg: "ES256" }] } }),
 			{
 				id: "transactional-session-revocation-test",
 				endpoints: {
@@ -295,6 +295,7 @@ describe("oauth back-channel logout", async () => {
 			backchannel_logout_uri: string | undefined;
 			backchannel_logout_session_required: boolean;
 			subject_type: "pairwise" | "public";
+			id_token_signed_response_alg: "ES256";
 		}> = {},
 	) {
 		const response = await auth.api.adminCreateOAuthClient({
@@ -428,6 +429,28 @@ describe("oauth back-channel logout", async () => {
 		if (!session) throw new Error("Expected an active test session");
 		return session.session.token;
 	}
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
+	 */
+	it("signs the logout token with the client's ID token algorithm", async () => {
+		const oauthClient = await registerClient({
+			id_token_signed_response_alg: "ES256",
+		});
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+		await waitForDispatches();
+
+		expect(rp.received).toHaveLength(1);
+		const { keys } = await auth.api.getJwks();
+		const { protectedHeader } = await jwtVerify(
+			rp.received[0]!.logoutToken!,
+			createLocalJWKSet({ keys: keys as any }),
+		);
+		expect(protectedHeader.alg).toBe("ES256");
+		expect(protectedHeader.typ).toBe("logout+jwt");
+	});
 
 	it("dispatches a conformant logout token when the session is signed out", async () => {
 		const oauthClient = await registerClient();
@@ -612,6 +635,14 @@ describe("oauth back-channel logout", async () => {
 		);
 		expect(narrowedRow).toBeDefined();
 
+		const liveOfflineIds = (rows: RefreshRow[]) =>
+			rows
+				.filter((row) => row.scopes.includes("offline_access") && !row.revoked)
+				.map((row) => row.id)
+				.sort();
+		const offlineBefore = liveOfflineIds(refreshBefore);
+		expect(offlineBefore.length).toBeGreaterThan(0);
+
 		await client.signOut({ fetchOptions: { headers } });
 		await waitForDispatches();
 
@@ -627,11 +658,7 @@ describe("oauth back-channel logout", async () => {
 		expect(
 			refreshAfter.find((t) => t.id === narrowedRow!.id)?.revoked,
 		).toBeInstanceOf(Date);
-		// Offline access refresh tokens must survive (spec §2.7)
-		const offlineAfter = refreshAfter.filter(
-			(t) => t.scopes.includes("offline_access") && !t.revoked,
-		);
-		expect(offlineAfter.length).toBeGreaterThan(0);
+		expect(liveOfflineIds(refreshAfter)).toEqual(offlineBefore);
 	});
 
 	it("revokes access tokens on session end even when no refresh token was issued", async () => {
