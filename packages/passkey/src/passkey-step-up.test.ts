@@ -156,16 +156,14 @@ describe("passkey step-up", () => {
 		expect(result.error).toMatchObject({ code: "NO_PASSKEYS_REGISTERED" });
 	});
 
-	it("is not reachable over HTTP", async () => {
-		const { client, headers } = await setup();
+	it("is registered on auth.api with no HTTP route", async () => {
+		const { auth } = await setup();
+		const endpoint = auth.api.verifyPasskeyStepUp as unknown as {
+			path?: string;
+		};
 
-		const result = await client.$fetch("/passkey/verify-step-up", {
-			method: "POST",
-			headers,
-			body: { response: {} },
-		});
-
-		expect(result.error?.status).toBe(404);
+		expect(endpoint).toBeTypeOf("function");
+		expect(endpoint.path).toBeFalsy();
 	});
 
 	it("rejects another user's passkey and leaves its counter unchanged", async () => {

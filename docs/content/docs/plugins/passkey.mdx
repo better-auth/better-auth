@@ -325,7 +325,7 @@ export async function POST(request: Request) {
 
 When the route passes `action`, the confirmation must have been requested for the same action, or the call throws `STEP_UP_ACTION_MISMATCH`. Use it so a confirmation for one action cannot be spent on another.
 
-The route must receive the cookies of the request that started the prompt, so serve it from the same site as the Better Auth handler. A confirmation does not make the session count as fresh, so endpoints that check session age, such as `deleteUser`, still apply `session.freshAge`.
+The route must receive the session cookie and the passkey challenge cookie that the prompt set. Serve it from the same host as the Better Auth handler, or enable `advanced.crossSubDomainCookies` when it runs on another subdomain. A confirmation does not make the session count as fresh, so endpoints that check session age, such as `deleteUser`, still apply `session.freshAge`.
 
 ### Extensions
 
