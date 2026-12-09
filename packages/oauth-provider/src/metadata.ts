@@ -39,6 +39,9 @@ export function authServerMetadata(
 		endpoint_auth_methods_supported?: TokenEndpointAuthMethod[];
 		jwt_disabled?: boolean;
 		dpop_signing_alg_values_supported?: JWSAlgorithms[];
+		endpoint_auth_signing_alg_values_supported?: OAuthOptions<
+			Scope[]
+		>["assertionSigningAlgorithms"];
 	},
 ) {
 	const baseURL = ctx.context.baseURL;
@@ -53,6 +56,10 @@ export function authServerMetadata(
 			"client_secret_basic",
 			"client_secret_post",
 			"private_key_jwt",
+		];
+	const endpointAuthSigningAlgorithms =
+		overrides?.endpoint_auth_signing_alg_values_supported ?? [
+			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 		];
 	const metadata: AuthServerMetadata = {
 		scopes_supported: overrides?.scopes_supported,
@@ -80,18 +87,16 @@ export function authServerMetadata(
 			"refresh_token",
 		],
 		token_endpoint_auth_methods_supported: tokenEndpointAuthMethods,
-		token_endpoint_auth_signing_alg_values_supported: [
-			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-		],
+		token_endpoint_auth_signing_alg_values_supported:
+			endpointAuthSigningAlgorithms,
 		introspection_endpoint_auth_methods_supported:
 			overrides?.endpoint_auth_methods_supported ?? [
 				"client_secret_basic",
 				"client_secret_post",
 				"private_key_jwt",
 			],
-		introspection_endpoint_auth_signing_alg_values_supported: [
-			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-		],
+		introspection_endpoint_auth_signing_alg_values_supported:
+			endpointAuthSigningAlgorithms,
 		revocation_endpoint_auth_methods_supported: [
 			...(tokenEndpointAuthMethods.includes("none")
 				? (["none"] satisfies TokenEndpointAuthMethod[])
@@ -102,9 +107,8 @@ export function authServerMetadata(
 				"private_key_jwt",
 			]),
 		],
-		revocation_endpoint_auth_signing_alg_values_supported: [
-			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-		],
+		revocation_endpoint_auth_signing_alg_values_supported:
+			endpointAuthSigningAlgorithms,
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
 		dpop_signing_alg_values_supported:
@@ -153,6 +157,7 @@ function buildAuthServerMetadata(
 		endpoint_auth_methods_supported: getSupportedAuthMethods(opts),
 		jwt_disabled: opts.disableJwtPlugin,
 		dpop_signing_alg_values_supported: opts.dpop?.signingAlgorithms,
+		endpoint_auth_signing_alg_values_supported: opts.assertionSigningAlgorithms,
 	});
 	return { jwtPluginOptions, clientDiscoveries, authMetadata };
 }

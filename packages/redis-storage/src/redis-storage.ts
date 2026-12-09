@@ -53,9 +53,34 @@ if value == 1 then
 end
 return value
 `;
+	// Compares and writes in one script so no other client can write between
+	// the read and the write. ARGV: expects-value flag, expected, value, ttl.
+	const compareAndSetScript = `
+local current = redis.call("GET", KEYS[1])
+if ARGV[1] == "1" then
+  if current ~= ARGV[2] then return 0 end
+elseif current then
+  return 0
+end
+if ARGV[4] then
+  redis.call("SET", KEYS[1], ARGV[3], "EX", ARGV[4])
+else
+  redis.call("SET", KEYS[1], ARGV[3])
+end
+return 1
+`;
 
 	const prefixKey = (key: string): string => {
 		return `${keyPrefix}${key}`;
+	};
+	// A positive TTL rounds up to whole seconds so a value never expires early.
+	// A missing or non-positive TTL stores the value without an expiry.
+	const expirySeconds = (ttl: number | undefined) => {
+		if (ttl === undefined) return undefined;
+		if (!Number.isFinite(ttl)) {
+			throw new TypeError("Redis storage ttl must be a finite number");
+		}
+		return ttl > 0 ? Math.ceil(ttl) : undefined;
 	};
 	const isUnknownCommandError = (error: unknown) =>
 		error instanceof Error &&
@@ -126,12 +151,33 @@ return value
 			return Number(value);
 		},
 
+		async compareAndSet(
+			key: string,
+			expected: string | null,
+			value: string,
+			ttl?: number | undefined,
+		) {
+			const seconds = expirySeconds(ttl);
+			const result = await client.eval(
+				compareAndSetScript,
+				1,
+				prefixKey(key),
+				expected === null ? "0" : "1",
+				expected ?? "",
+				value,
+				...(seconds === undefined ? [] : [seconds]),
+			);
+			// ioredis returns "1" instead of 1 when `stringNumbers` is enabled.
+			return Number(result) === 1;
+		},
+
 		async set(key: string, value: string, ttl?: number | undefined) {
 			const prefixedKey = prefixKey(key);
-			if (ttl !== undefined && ttl > 0) {
-				await client.setex(prefixedKey, ttl, value);
-			} else {
+			const seconds = expirySeconds(ttl);
+			if (seconds === undefined) {
 				await client.set(prefixedKey, value);
+			} else {
+				await client.setex(prefixedKey, seconds, value);
 			}
 		},
 

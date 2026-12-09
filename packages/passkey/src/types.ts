@@ -5,6 +5,7 @@ import type {
 	COSEAlgorithmIdentifier,
 	CredentialDeviceType,
 	RegistrationResponseJSON,
+	UserVerificationRequirement,
 	VerifiedAuthenticationResponse,
 	VerifiedRegistrationResponse,
 } from "@simplewebauthn/server";
@@ -38,6 +39,14 @@ export type PasskeyExtensionsResolver =
 			ctx: GenericEndpointContext;
 	  }) => Awaitable<AuthenticationExtensionsClientInputs | undefined>);
 
+/**
+ * Chooses the RP ID for one options request, for example from a header the
+ * client sends. `allowedRPIDs` must list every value it returns.
+ */
+export type PasskeyRPIDResolver = (args: {
+	ctx: GenericEndpointContext;
+}) => Awaitable<string>;
+
 export interface PasskeyRegistrationOptions {
 	/**
 	 * COSE algorithms to offer for new credentials, most preferred first.
@@ -48,6 +57,14 @@ export interface PasskeyRegistrationOptions {
 	 * SimpleWebAuthn throw when the plugin is created.
 	 */
 	supportedAlgorithmIDs?: readonly COSEAlgorithmIdentifier[] | undefined;
+	/**
+	 * User verification (biometric or PIN) to request when registering a
+	 * passkey. With `"required"`, registration rejects a credential created
+	 * without user verification.
+	 *
+	 * @default authenticatorSelection.userVerification, or `"preferred"`
+	 */
+	userVerification?: UserVerificationRequirement | undefined;
 	/**
 	 * Require an authenticated session for passkey registration.
 	 *
@@ -87,9 +104,39 @@ export interface PasskeyRegistrationOptions {
 	 * Optional WebAuthn extensions to include in registration options.
 	 */
 	extensions?: PasskeyExtensionsResolver | undefined;
+	/**
+	 * Return the WebAuthn user handle for the user registering a passkey.
+	 * The value must be a string of 1 to 64 bytes in UTF-8. Any other value
+	 * fails the options request with a 500 `INVALID_USER_HANDLE` error.
+	 *
+	 * Return a stable value, so a password manager can replace a user's
+	 * existing passkey instead of saving a second entry. The most private
+	 * choice is a random value generated once per user and stored. `user.id`
+	 * also works, but the handle is visible in the registration options,
+	 * including to a caller that starts a passkey-first registration without a
+	 * session. The handle must not contain personal information, such as an
+	 * email or username.
+	 *
+	 * @default a random handle for every registration
+	 * @see https://www.w3.org/TR/webauthn-3/#dom-publickeycredentialuserentity-id
+	 */
+	getUserHandle?:
+		| ((args: {
+				ctx: GenericEndpointContext;
+				user: PasskeyRegistrationUser;
+		  }) => Awaitable<string>)
+		| undefined;
 }
 
 export interface PasskeyAuthenticationOptions {
+	/**
+	 * User verification (biometric or PIN) to request when signing in with a
+	 * passkey. With `"required"`, sign-in rejects an assertion made without user
+	 * verification.
+	 *
+	 * @default authenticatorSelection.userVerification, or `"preferred"`
+	 */
+	userVerification?: UserVerificationRequirement | undefined;
 	/**
 	 * Optional WebAuthn extensions to include in authentication options.
 	 */
@@ -111,9 +158,37 @@ export interface PasskeyOptions {
 	 * A unique identifier for your website. 'localhost' is okay for
 	 * local dev
 	 *
-	 * @default "localhost"
+	 * Pass a function to choose it for each options request, for example when
+	 * one server serves a website and a Chrome extension. `allowedRPIDs` must
+	 * list every value it returns. The chosen RP ID is stored with the
+	 * challenge, so the verify request cannot choose another one, and
+	 * verification checks it unless `expectedRPID` is set.
+	 *
+	 * @default the hostname of `baseURL`, or "localhost"
 	 */
-	rpID?: string | undefined;
+	rpID?: string | PasskeyRPIDResolver | undefined;
+	/**
+	 * The RP ID, or list of RP IDs, that a registration or authentication
+	 * response may be bound to. Set it when the RP ID hash in the
+	 * authenticator data differs from the `rpID` sent in the options: a
+	 * Chrome extension page sends its bare extension ID as `rpID`, but the
+	 * hash is of `chrome-extension://<id>`. An empty list, or a string or
+	 * entry that is empty or only whitespace, throws when the plugin is
+	 * created.
+	 *
+	 * @default the `rpID` sent in the options
+	 */
+	expectedRPID?: string | readonly string[] | undefined;
+	/**
+	 * Every RP ID that an `rpID` function may return. Required with an `rpID`
+	 * function; without one, setting it throws when the plugin is created.
+	 * The plugin rejects an options request when the function returns a value
+	 * this list does not include, and a verification when the list no longer
+	 * includes the RP ID stored with the challenge. To accept responses bound
+	 * to other RP IDs, use `expectedRPID`. An empty list, or an entry that is
+	 * empty or only whitespace, throws when the plugin is created.
+	 */
+	allowedRPIDs?: readonly string[] | undefined;
 	/**
 	 * Human-readable title for your website
 	 *
@@ -125,15 +200,17 @@ export interface PasskeyOptions {
 	 * run, without a trailing `/`.
 	 *
 	 * @default the origin of `baseURL`, plus a frontend origin listed exactly in
-	 * `trustedOrigins`. When `rpID` is set and a wildcard in
-	 * `baseURL.allowedHosts` covers it, the default is the origin the credential
-	 * reports, if an exact `allowedHosts` entry, the `fallback`, or
-	 * `trustedOrigins` lists it exactly.
+	 * `trustedOrigins`. When a wildcard in `baseURL.allowedHosts` covers a set
+	 * `rpID`, any `expectedRPID`, or any of `allowedRPIDs`, the default is the
+	 * origin the credential reports, if an exact `allowedHosts` entry, the
+	 * `fallback`, or `trustedOrigins` lists it exactly.
 	 */
 	origin?: (string | string[] | null) | undefined;
 	/**
 	 * Allow customization of the authenticatorSelection options
-	 * during passkey registration.
+	 * during passkey registration. Its `userVerification` also applies to
+	 * sign-in. `registration.userVerification` overrides it for registration
+	 * only. To change it for sign-in, set `authentication.userVerification`.
 	 */
 	authenticatorSelection?: AuthenticatorSelectionCriteria | undefined;
 	/**
