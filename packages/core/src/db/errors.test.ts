@@ -360,6 +360,15 @@ describe("isValueTooLong", () => {
 				'target: app.-.primary: vttablet: rpc error: code = InvalidArgument desc = Data too long for column \'id\' at row 1 (errno 1406) (sqlstate 22001) (CallerID: app): Sql: "insert into verification(id) values (:vtg1)", BindVars: {vtg1: "type:VARCHAR value:\\"x\\""}',
 			),
 		],
+		[
+			"a Vitess error with a null code",
+			Object.assign(
+				new Error(
+					"vttablet: rpc error: code = InvalidArgument desc = Data too long for column 'id' at row 1 (errno 1406) (sqlstate 22001)",
+				),
+				{ code: null },
+			),
+		],
 	])("detects %s", (_, error) => {
 		expect(isValueTooLong(error)).toBe(true);
 	});

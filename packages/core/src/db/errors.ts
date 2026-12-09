@@ -101,7 +101,7 @@ function hasValueTooLong(error: unknown, seen: Set<object>): boolean {
 		return hasValueTooLong(cause, seen);
 	}
 	return (
-		code === undefined &&
+		(code === undefined || code === null) &&
 		typeof message === "string" &&
 		VITESS_VALUE_TOO_LONG_PATTERN.test(message)
 	);
