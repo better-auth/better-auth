@@ -181,6 +181,24 @@ async function storeChallenge(
 }
 
 /**
+ * Saves a verified signature counter. Only a larger value is written, so a
+ * concurrent verification that finishes later cannot move it back.
+ */
+const saveCounter = (
+	ctx: GenericEndpointContext,
+	passkey: Passkey,
+	newCounter: number,
+) =>
+	ctx.context.adapter.updateMany({
+		model: "passkey",
+		where: [
+			{ field: "id", value: passkey.id },
+			{ field: "counter", operator: "lt", value: newCounter },
+		],
+		update: { counter: newCounter },
+	});
+
+/**
  * Verifies a passkey assertion against the challenge in the signed cookie,
  * which it consumes. `findPasskey` decides which credentials can answer, and
  * `checkChallenge` rejects a challenge before any passkey is read.
@@ -1160,18 +1178,11 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 					});
 				}
 
-				await ctx.context.adapter.update<Passkey>({
-					model: "passkey",
-					where: [
-						{
-							field: "id",
-							value: passkey.id,
-						},
-					],
-					update: {
-						counter: verification.authenticationInfo.newCounter,
-					},
-				});
+				await saveCounter(
+					ctx,
+					passkey,
+					verification.authenticationInfo.newCounter,
+				);
 				const s = await ctx.context.internalAdapter.createSession(
 					passkey.userId,
 				);
@@ -1310,7 +1321,7 @@ export const generatePasskeyStepUpOptions = (
  * `auth.api.verifyPasskeyStepUp`
  *
  * Verifies that the signed-in user confirmed an action with one of their
- * passkeys, without creating or changing a session. Call it from the server
+ * passkeys, without creating a session. Call it from the server
  * route that performs the action, with the request headers and the response
  * from `authClient.passkey.stepUp`. It throws an `APIError` when the
  * confirmation fails, and each confirmation can be verified once.
@@ -1388,13 +1399,11 @@ export const verifyPasskeyStepUp = (options: RequiredPassKeyOptions) =>
 					clientData: response,
 					action: challenge.action,
 				});
-				await ctx.context.adapter.update<Passkey>({
-					model: "passkey",
-					where: [{ field: "id", value: passkey.id }],
-					update: {
-						counter: verification.authenticationInfo.newCounter,
-					},
-				});
+				await saveCounter(
+					ctx,
+					passkey,
+					verification.authenticationInfo.newCounter,
+				);
 			} catch (e) {
 				if (isAPIError(e)) throw e;
 				ctx.context.logger.error("Failed to verify passkey step-up", e);

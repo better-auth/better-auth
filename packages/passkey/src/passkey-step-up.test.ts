@@ -139,6 +139,37 @@ describe("passkey step-up", () => {
 		).toBe("CHALLENGE_NOT_FOUND");
 	});
 
+	it("does not move the counter back past a concurrent confirmation", async () => {
+		let raiseCounter = async () => {};
+		const { auth, headers, registerPasskey, requestStepUp, findPasskey } =
+			await setup({
+				stepUp: { afterVerification: () => raiseCounter() },
+			});
+		const authenticator = await registerPasskey(headers);
+		const stored = (await findPasskey(authenticator.id))!;
+		const { adapter } = await auth.$context;
+		raiseCounter = async () => {
+			await adapter.update({
+				model: "passkey",
+				where: [{ field: "id", value: stored.id }],
+				update: { counter: 10 },
+			});
+		};
+		const options = await requestStepUp(headers);
+
+		await auth.api.verifyPasskeyStepUp({
+			headers,
+			body: {
+				response: await authenticator.assert(options.data!.challenge, {
+					origin: ORIGIN,
+					userVerified: true,
+				}),
+			},
+		});
+
+		expect((await findPasskey(authenticator.id))?.counter).toBe(10);
+	});
+
 	it("requires a session to request options", async () => {
 		const { requestStepUp } = await setup();
 

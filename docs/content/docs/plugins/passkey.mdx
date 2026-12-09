@@ -274,7 +274,7 @@ The list only narrows the picker. When the server already returned its own `allo
 
 ### Confirm an action with a passkey
 
-To ask a signed-in user to confirm a sensitive action, such as closing their account, with one of their passkeys, call `passkey.stepUp` on the client. It prompts for one of the user's passkeys and returns the passkey response without creating or changing a session. Send that response with the action's request, and verify it in the server route that performs the action.
+To ask a signed-in user to confirm a sensitive action, such as closing their account, with one of their passkeys, call `passkey.stepUp` on the client. It prompts for one of the user's passkeys and returns the passkey response without signing the user in again or creating a session. Send that response with the action's request, and verify it in the server route that performs the action.
 
 <APIMethod path="/passkey/step-up" method="POST" isClientOnly>
   ```ts
