@@ -3,6 +3,7 @@ import {
 	decodeJwt,
 	decodeProtectedHeader,
 	exportJWK,
+	exportPKCS8,
 	generateKeyPair,
 	jwtVerify,
 } from "jose";
@@ -11,6 +12,11 @@ import {
 	createPrivateKeyJwtClientAssertionGetter,
 	signPrivateKeyJwtClientAssertion,
 } from "./client-assertion";
+
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
 
 describe("signPrivateKeyJwtClientAssertion", () => {
 	const clientId = "test-client-id";
@@ -280,5 +286,52 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 		expect(payload.iss).toBe(clientId);
 		expect(payload.sub).toBe(clientId);
 		expect(payload.aud).toBe(tokenEndpoint);
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9964
+	 */
+	describe.skipIf(!mlDsaSupported)("ML-DSA", () => {
+		it("signs with the algorithm of an ML-DSA JWK", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("ML-DSA-65", {
+				extractable: true,
+			});
+			const privateKeyJwk = await exportJWK(privateKey);
+
+			const assertion = await signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk,
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("ML-DSA-65");
+			const { payload } = await jwtVerify(assertion, publicKey, {
+				algorithms: ["ML-DSA-65"],
+			});
+			expect(payload.iss).toBe(clientId);
+		});
+
+		it("signs with an ML-DSA PKCS#8 key", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("ML-DSA-87", {
+				extractable: true,
+			});
+			const privateKeyPem = await exportPKCS8(privateKey);
+
+			const getClientAssertion = createPrivateKeyJwtClientAssertionGetter({
+				privateKeyPem,
+				algorithm: "ML-DSA-87",
+			});
+			const assertion = await getClientAssertion({
+				clientId,
+				tokenEndpoint,
+				grantType: "authorization_code",
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("ML-DSA-87");
+			const { payload } = await jwtVerify(assertion, publicKey, {
+				algorithms: ["ML-DSA-87"],
+			});
+			expect(payload.sub).toBe(clientId);
+		});
 	});
 });
