@@ -101,7 +101,7 @@ In a request for several resources, the granted scopes are narrowed to the inter
 The resources you configure are written to the `oauthResource` table at startup. Set `resourceSeedMode` to choose what happens to a row that already exists:
 
 * `insertOnly` (default): only adds missing rows, so edits made through the admin endpoints survive restarts.
-* `merge`: adds missing rows and updates the fields present in the config. In `merge` seed mode, omitting `allowedScopes` preserves the existing row's allowlist; to clear an existing allowlist, use the admin update endpoint with `allowedScopes: null` (persisted as `[]`), or re-seed using `overwrite` mode.
+* `merge`: adds missing rows and updates the fields present in the config. Leaving out `allowedScopes` keeps the existing row's allowlist. Set `allowedScopes: null` to remove it.
 * `overwrite`: replaces existing rows with the config values.
 
 Each instance reads the table once per configured resource to seed it. If you build Better Auth per request, for example on Cloudflare Workers with a database client per request, those reads run on every request. Set `resourceSeedScope: "process"` to remember each seeded entry for the life of the process instead, as long as every instance in the process uses the same database.
@@ -153,7 +153,7 @@ await auth.api.adminLinkClientResource({
 
 Deleting a resource makes introspection report its tokens as inactive, while `disabled: true` only stops new issuance. If your API verifies JWTs locally with the JWKS, it keeps accepting them until they expire. Use [introspection](/docs/plugins/oauth-provider/resource-server#introspection) if you need deletion to cut off access immediately. To attach resources during dynamic registration, see [Resources for registered clients](/docs/plugins/oauth-provider/clients#resources-for-registered-clients).
 
-See the [1.8 upgrade guide](/docs/guides/1-8-upgrade-guide#resource-allowedscopes-preserves-legacy-empty-allowlists) for how to identify legacy empty allowlists and review resources written by 1.8.0-beta.11 through 1.8.0-beta.13.
+See the [1.8 upgrade guide](/docs/guides/1-8-upgrade-guide#resource-allowedscopes-rejects-empty-lists) for how to identify legacy empty allowlists and review resources written by 1.8.0-beta.11 through 1.8.0-beta.13.
 
 ## Lifetimes
 

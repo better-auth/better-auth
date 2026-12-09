@@ -234,7 +234,7 @@ export const schema = {
 				type: "string",
 				required: false,
 			},
-			// Scope allowlist — when non-null, requested scopes must intersect.
+			// Scope allowlist. `policyVersion` decides what an empty list means.
 			allowedScopes: {
 				type: "string[]",
 				required: false,

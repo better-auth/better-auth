@@ -696,8 +696,15 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11725
 	 */
-	it("treats future policyVersion >= 2 with empty allowedScopes as unrestricted", async () => {
-		const identifier = "https://api.example.com/future-version-empty";
+	it.each([
+		{ label: "an unknown policy version", allowedScopes: [], policyVersion: 3 },
+		{
+			label: "a stored value that is not a list",
+			allowedScopes: JSON.stringify("read"),
+			policyVersion: 2,
+		},
+	])("fails closed for $label", async ({ allowedScopes, policyVersion }) => {
+		const identifier = `https://api.example.com/unreadable-${policyVersion}`;
 		const { ctx, opts } = await bootProvider({
 			enforcePerClientResources: true,
 		});
@@ -705,21 +712,27 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 			model: "oauthResource",
 			data: {
 				identifier,
-				name: "Future version resource",
-				allowedScopes: [],
-				policyVersion: 3,
+				name: "Unreadable policy resource",
+				allowedScopes,
+				policyVersion,
 				createdAt: new Date(),
 				updatedAt: new Date(),
 			},
 		});
-		await seedClientLink(ctx, "future-version-client", identifier);
+		await seedClientLink(ctx, `unreadable-client-${policyVersion}`, identifier);
 
-		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
-			resource: identifier,
-			clientId: "future-version-client",
-			requestedScopes: ["read", "write"],
+		await expect(
+			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
+				resource: identifier,
+				clientId: `unreadable-client-${policyVersion}`,
+				requestedScopes: ["read"],
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_scope",
+				error_description: `none of the requested scopes are allowed for resource ${identifier}`,
+			},
 		});
-		expect(policy.effectiveScopes).toEqual(["read", "write"]);
 	});
 
 	it("skips linkage check when enforcement is explicitly off", async () => {

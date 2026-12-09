@@ -542,17 +542,35 @@ jwt({
 });
 ```
 
-### Resource `allowedScopes` preserves legacy empty allowlists
+### Resource `allowedScopes` rejects empty lists
 
-A resource with a legacy empty allowlist still denies every scope with `invalid_scope`. You can upgrade from 1.7 or 1.8.0-beta.10 without changing those rows. An older `null` value still allows every requested scope when the adapter returns it as `null`. Some adapters return those values as `[]` instead. Those rows continue to deny every scope until you explicitly set their policy.
+This applies if you set `allowedScopes: []` on a resource, in your `resources` config or through the admin endpoints, or if you read the `oauthResource` table directly. In 1.7, an empty list denied every scope with `invalid_scope`. 1.8 rejects an empty list as input:
 
-* Use `disabled: true` in place of `allowedScopes: []` in your config. Empty lists are rejected in config and in admin create and update requests. For an existing resource, set `disabled: true` with `adminUpdateOAuthResource` or use config with `resourceSeedMode: "merge"` or `"overwrite"`. New token requests for a disabled resource fail with `invalid_target`. Already-issued access tokens remain valid until they expire.
-* `adminListOAuthResources` and `adminGetOAuthResource` return `[]` for a legacy empty allowlist and `null` for an unrestricted resource. Omit `allowedScopes` on a partial update to preserve the current policy. Pass a non-empty list to restrict scopes to that list, or pass `null` to explicitly remove the restriction.
-* Newly created unrestricted resources and resources re-seeded in `"overwrite"` mode without `allowedScopes` store `allowedScopes: []` with `policyVersion: 2`. In `"merge"` mode, an existing row gets this representation only when `allowedScopes: null` is explicit, and `"insertOnly"` leaves existing rows unchanged. This works on adapters that cannot store `null` in list columns, including Prisma on PostgreSQL, CockroachDB, and MongoDB. No database migration is required. If you read the table directly, treat `null` as unrestricted and interpret an empty list according to `policyVersion`.
+* A `resources` entry with `allowedScopes: []` makes `oauthProvider()` throw at startup.
+* `adminCreateOAuthResource` and `adminUpdateOAuthResource` reject `allowedScopes: []` with `400`.
 
-**If you ran 1.8.0-beta.11 through 1.8.0-beta.13:** Those releases stored unrestricted resources as empty lists at policy version 1. Those rows now fail closed and deny every scope with `invalid_scope` until re-saved with `allowedScopes: null`. Use the admin list to find them and confirm each resource's intended policy. For resources that should be unrestricted, set `allowedScopes: null` with `adminUpdateOAuthResource`. You can also set `allowedScopes: null` in config in `"merge"` mode. `"overwrite"` mode already reapplies the full configured policy, where omission means unrestricted. `"insertOnly"` preserves existing rows. This applies to the resource `mcp()` adds as well.
+Resources that 1.7 stored with an empty list keep denying every scope, and no database migration is needed. `adminListOAuthResources` and `adminGetOAuthResource` return `allowedScopes: []` for these resources and `null` for a resource with no restriction. A client that sends a fetched resource back to `adminUpdateOAuthResource` unchanged gets `400` for such a resource. Leave `allowedScopes` out of the update to keep the stored policy.
 
-Complete the rollout before relying on consistent behavior across instances. A 1.8 process that creates or resets an unrestricted resource stores `[]` at `policyVersion: 2`, which 1.7 and 1.8.0-beta.10 instances deny. Until every instance runs 1.8, give such a resource an explicit non-empty `allowedScopes` list, which every version enforces the same way, or delay creating it. 1.7 and 1.8.0-beta.10 interpret every stored empty list as denying every scope. 1.8.0-beta.11 through 1.8.0-beta.13 interpret every stored empty list as unrestricted.
+**What to do:** replace `allowedScopes: []` in your config with `disabled: true`. A token request for a disabled resource fails with `invalid_target`. Access tokens already issued for it keep verifying until they expire. For a resource that already exists, set `disabled: true` with `adminUpdateOAuthResource`. A `disabled: true` in config reaches an existing row only with `resourceSeedMode: "merge"` or `"overwrite"`. To remove a scope restriction, pass `allowedScopes: null`.
+
+1.8 stores a resource with no scope restriction as `allowedScopes: []` with `policyVersion: 2`. This lets adapters that cannot store `null` in a list column, such as Prisma on PostgreSQL or MongoDB, persist it. Every write of `allowedScopes` records `policyVersion: 2`. If you read the table directly, treat these values as follows:
+
+* `null`: no restriction.
+* `[]` at `policyVersion: 2`: no restriction.
+* `[]` at any other `policyVersion`, or with none: denies every scope.
+
+**While 1.7 and 1.8 processes share a database:**
+
+* A resource that a 1.8 process creates or resets without scopes denies every scope on 1.7. Until every instance runs 1.8, give such a resource an explicit non-empty `allowedScopes`.
+* Don't set `allowedScopes: []` on a row that 1.8 has written, from a 1.7 process or with SQL. 1.7 leaves the row at `policyVersion: 2`, so 1.8 reads the empty list as no restriction. Set `disabled: true` instead, which both versions refuse.
+
+**If you ran 1.8.0-beta.11 through 1.8.0-beta.13:** those betas read every stored empty list as no restriction. They also stored new unrestricted resources as `[]` at `policyVersion: 1`, which looks the same as a 1.7 resource that denies every scope. 1.8 therefore denies every scope for those resources, including the one `mcp()` adds. Don't run those betas alongside 1.8. To restore the resources you meant to leave unrestricted:
+
+1. List your resources with `adminListOAuthResources`. The affected ones return `allowedScopes: []`.
+2. For each resource that should allow every scope, call `adminUpdateOAuthResource` with `allowedScopes: null`. Setting `allowedScopes: null` in config with `resourceSeedMode: "merge"` does the same. An update that leaves out `allowedScopes`, and the default `insertOnly` seed, keep the resource denying every scope.
+3. If the resource is in `cachedResources`, restart your other instances. An admin update clears the cache only in the process that handled it.
+
+A resource that 1.7 stored with an empty list allowed every scope while a beta ran. Review the tokens issued for it during that time.
 
 ### Extension and API authors
 

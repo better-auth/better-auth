@@ -929,13 +929,13 @@ export const oauthResourceTableFields = [
   { name: "accessTokenFormat", type: "string", description: "`jwt` or `opaque`", isOptional: true },
   { name: "signingAlgorithm", type: "string", description: "JWS algorithm for access tokens", isOptional: true },
   { name: "signingKeyId", type: "string", description: "Signing key ID for access tokens", isOptional: true },
-  { name: "allowedScopes", type: "string[]", description: "Scopes allowed for this resource. Requested scopes are narrowed to this set. `null` means unrestricted. In storage, `[]` means unrestricted at policy version 2 or higher and denies every scope at version 1.", isOptional: true },
+  { name: "allowedScopes", type: "string[]", description: "Scopes allowed for this resource. Requested scopes are narrowed to this set. `null` means unrestricted. In storage, `[]` means unrestricted at policy version 2 and denies every scope at any other version.", isOptional: true },
   { name: "customClaims", type: "json", description: "Claims added to access tokens. Reserved names are stripped.", isOptional: true },
   { name: "dpopBoundAccessTokensRequired", type: "boolean", description: "Whether access tokens must be DPoP-bound. Defaults to `false`.", isOptional: true },
   { name: "disabled", type: "boolean", description: "Stops new issuance. Existing tokens verify until they expire. Defaults to `false`.", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time", isOptional: true },
   { name: "updatedAt", type: "Date", description: "Last update time", isOptional: true },
-  { name: "policyVersion", type: "number", description: "Policy format version. Defaults to `1`.", isOptional: true },
+  { name: "policyVersion", type: "number", description: "Storage format of `allowedScopes`. Defaults to `1`; every write of `allowedScopes` records `2`.", isOptional: true },
   { name: "metadata", type: "json", description: "Additional resource metadata", isOptional: true },
 ];
 
