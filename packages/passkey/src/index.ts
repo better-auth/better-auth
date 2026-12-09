@@ -97,7 +97,10 @@ function assertRPIDOptions(options: PasskeyOptions | undefined) {
 export const passkey = (options?: PasskeyOptions | undefined) => {
 	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
 	assertRPIDOptions(options);
-	if (options?.stepUp?.enabled && !options.stepUp.authorizeFirstPasskey) {
+	if (
+		options?.stepUp?.enabled &&
+		typeof options.stepUp.authorizeFirstPasskey !== "function"
+	) {
 		throw new BetterAuthError(
 			"passkey: stepUp.authorizeFirstPasskey is required when stepUp.enabled is true. It decides whether a signed-in user may add their first passkey.",
 		);

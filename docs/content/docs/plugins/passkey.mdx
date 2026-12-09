@@ -294,7 +294,7 @@ passkey({
 });
 ```
 
-Without `enabled`, the prompt and `verifyPasskeyStepUp` fail with `STEP_UP_NOT_ENABLED`. Enabling confirmations also [protects passkey changes](#confirmations-to-change-passkeys), so a session alone cannot add a passkey and then confirm with it.
+Without `enabled`, the prompt and `verifyPasskeyStepUp` fail with `STEP_UP_NOT_ENABLED`. Enabling confirmations also [protects passkey changes](#confirmations-to-change-passkeys). As long as `authorizeFirstPasskey` refuses requests without its own proof, a session alone cannot add a passkey and then confirm with it.
 
 <APIMethod path="/passkey/step-up" method="POST" isClientOnly>
   ```ts
@@ -449,10 +449,10 @@ You can delete a passkey by calling `passkey.delete` and providing the passkey I
 
 With `stepUp.enabled`, a passkey can be added only after the user proves something the session alone does not:
 
-* **The first passkey** of a signed-in user needs `stepUp.authorizeFirstPasskey` to return `true`. Otherwise the registration options fail with `FIRST_PASSKEY_AUTHORIZATION_REQUIRED` before the browser prompts. Approve it only after a check the session cannot pass by itself, such as the user re-entering their password or a one-time code in this browser moments ago. Hand that proof to the function as a short-lived signed cookie, or as `context` on `passkey.addPasskey`. A flag such as "signed in recently" does not work, because a stolen session has it too.
+* **The first passkey** of a signed-in user needs `stepUp.authorizeFirstPasskey` to return `true`. Otherwise the registration options fail with `FIRST_PASSKEY_AUTHORIZATION_REQUIRED` before the browser prompts. Approve it only after a check the session cannot pass by itself, such as the user re-entering their password or a one-time code in this browser moments ago. Hand that proof to the function as a short-lived signed cookie, or as a signed, short-lived token bound to the user in `context` on `passkey.addPasskey`, and verify it in the function. The client sends `context`, so a raw value there proves nothing. A flag such as "signed in recently" does not work, because a stolen session has it too.
 * **Every later passkey** needs a confirmation with an existing passkey. The check applies to the user who receives the passkey, so a passkey that `registration.afterVerification` assigns to a user with passkeys is rejected. Confirmations follow `stepUp.userVerification` and include `stepUp.extensions`.
 
-Passkey-first sign-up, where `registration.resolveUser` authorizes the registration instead of a session, skips `authorizeFirstPasskey`. To accept that a session younger than `session.freshAge` can add the first passkey, return `true` unconditionally. Passkeys added before you enabled confirmations were added with only a session.
+Passkey-first sign-up, where `registration.resolveUser` authorizes the registration instead of a session, skips `authorizeFirstPasskey`. To accept that a session younger than `session.freshAge` can add the first passkey, return `true` unconditionally. Passkeys added before you enabled confirmations went through none of these checks.
 
 `passkey.addPasskey` handles the confirmation itself. The registration options then include a `stepUp` challenge, so the browser first prompts for an existing passkey and then creates the new one. If you call `/passkey/verify-registration` without the client plugin, sign the `stepUp` options with an existing passkey and send the response as `stepUp` in the body.
 

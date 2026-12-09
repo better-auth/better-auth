@@ -174,9 +174,12 @@ export interface PasskeyStepUpOptions {
 	 * because a stolen session would then pass every confirmation. Return
 	 * `true` only after the user proved something the session does not, such
 	 * as entering their password or a one-time code in this browser moments
-	 * ago. Pass that proof as a short-lived signed cookie, or as `context` on
-	 * `passkey.addPasskey`. Return `false`, or throw an `APIError`, to refuse
-	 * with `FIRST_PASSKEY_AUTHORIZATION_REQUIRED`.
+	 * ago. Pass that proof as a short-lived signed cookie, or as a signed,
+	 * short-lived token bound to the user in `context` on `passkey.addPasskey`,
+	 * and verify it here: `context` is sent by the client, so a raw value
+	 * proves nothing. Return `false` to refuse with
+	 * `FIRST_PASSKEY_AUTHORIZATION_REQUIRED`, or throw an `APIError` to refuse
+	 * with that error instead.
 	 *
 	 * It runs when the registration options are issued, before the browser
 	 * prompt. Registrations authorized by `registration.resolveUser` instead

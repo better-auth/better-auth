@@ -200,6 +200,11 @@ describe("passkey step-up", () => {
 		expect(() => passkey({ stepUp: { enabled: true } })).toThrow(
 			"stepUp.authorizeFirstPasskey is required",
 		);
+		expect(() =>
+			passkey({
+				stepUp: { enabled: true, authorizeFirstPasskey: true as never },
+			}),
+		).toThrow("stepUp.authorizeFirstPasskey is required");
 	});
 
 	it("does not let a stolen session add a first passkey and confirm with it", async () => {
