@@ -584,13 +584,17 @@ export const twoFactorTotpOptionsType = {
   },
   algorithm: {
     description:
-      'The HMAC hash algorithm for TOTP generation (RFC 6238). Changing this applies to all stored TOTP secrets and invalidates existing enrolled authenticator codes (requiring users to re-enroll or use backup codes). Note that some authenticator apps only support "SHA-1".',
+      'The HMAC hash algorithm for TOTP codes (RFC 6238). It applies to every stored TOTP secret, so changing it stops existing authenticator enrollments from producing valid codes until users enroll again or use backup codes.',
     type: '"SHA-1" | "SHA-256" | "SHA-512"',
     default: '"SHA-1"',
   },
 }
 
 <TypeTable type={twoFactorTotpOptionsType} />
+
+<Callout type="warn">
+  Some authenticator apps ignore `algorithm` and always generate SHA-1 codes. In 2025 tests, these included Microsoft Authenticator, Authy, Duo Mobile, and 1Password. With those apps, enrollment fails because the first code does not verify; with `skipVerificationOnEnable`, the user is enrolled and then cannot sign in. Check the apps your users rely on before choosing `"SHA-256"` or `"SHA-512"`.
+</Callout>
 
 **OTP options**
 
