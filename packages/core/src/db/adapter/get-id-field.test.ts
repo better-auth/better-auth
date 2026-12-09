@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { logger } from "../../env";
 import type { BetterAuthOptions } from "../../types";
 import type { BetterAuthDBSchema } from "../type";
-import { encodeDeterministicId, initGetIdField } from "./get-id-field";
+import {
+	encodeDeterministicId,
+	encodeDeterministicIdCandidates,
+	initGetIdField,
+} from "./get-id-field";
 
 const minimalSchema: BetterAuthDBSchema = {
 	user: {
@@ -268,10 +272,22 @@ describe("encodeDeterministicId", () => {
 		});
 	});
 
-	it("fits the default id in a varchar(36) id column", () => {
-		expect(encodeDeterministicId(digest(1), {})).toBe(
-			"HyYtNDtCSVBXXmVsc3qBiI-WnaSrsrnA",
-		);
+	it("follows a base64url id with the prefix a varchar(36) column keeps", () => {
+		const id = encodeDeterministicId(digest(1), {});
+		expect(encodeDeterministicIdCandidates(digest(1), {})).toEqual([
+			id,
+			id.slice(0, 36),
+		]);
+		expect(id).toHaveLength(43);
+	});
+
+	it("lists only the id when it already fits", () => {
+		const uuidOptions = {
+			advanced: { database: { generateId: "uuid" as const } },
+		};
+		expect(encodeDeterministicIdCandidates(digest(1), uuidOptions)).toEqual([
+			encodeDeterministicId(digest(1), uuidOptions),
+		]);
 	});
 
 	it("formats a uuid when ids are uuids", () => {

@@ -830,7 +830,7 @@ export async function consumeClientAssertion(
 		new TextEncoder().encode(`${namespace}:${payload.jti}`),
 	);
 	const jtiId = encodeDeterministicId(
-		new Uint8Array(jtiDigest),
+		new Uint8Array(jtiDigest).slice(0, 24),
 		ctx.context.options,
 		{ adapter: ctx.context.adapter, model: "oauthClientAssertion" },
 	);

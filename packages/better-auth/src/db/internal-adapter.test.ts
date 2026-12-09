@@ -5,10 +5,12 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { SecondaryStorage } from "@better-auth/core/db";
+import { encodeDeterministicIdCandidates } from "@better-auth/core/db/internal";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import { memoryAdapter } from "@better-auth/memory-adapter";
+import { createHash } from "@better-auth/utils/hash";
 import { Kysely } from "kysely";
 import {
 	afterEach,
@@ -2956,22 +2958,78 @@ describe("internal adapter test", async () => {
 			expect(second).toBe(false);
 		});
 
-		it("treats a marker stored under another id as reserved", async () => {
-			const adapter = await makeAdapter();
-			const expiresAt = new Date(Date.now() + 60_000);
-			await adapter.createVerificationValue({
-				identifier: "reserve:other-id",
-				value: "used",
-				expiresAt,
+		describe("across releases that store the full or short id", () => {
+			async function setup() {
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				const identifier = "reserve:upgrade";
+				const [fullId, shortId] = encodeDeterministicIdCandidates(
+					new Uint8Array(
+						await createHash("SHA-256").digest(
+							new TextEncoder().encode(`reserve:${identifier}`),
+						),
+					),
+					ctx.options,
+					{ adapter: ctx.adapter, model: "verification" },
+				);
+				const insertMarker = (id: string) =>
+					ctx.adapter.create({
+						model: "verification",
+						data: {
+							id,
+							identifier,
+							value: "other-release",
+							expiresAt: new Date(Date.now() + 60_000),
+						},
+						forceAllowId: true,
+					});
+				return { ctx, identifier, fullId, shortId: shortId!, insertMarker };
+			}
+
+			it("stores the full id, so an earlier release collides with it", async () => {
+				const { ctx, identifier, fullId, insertMarker } = await setup();
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+
+				expect(fullId).toHaveLength(43);
+				await expect(insertMarker(fullId)).rejects.toThrow();
 			});
 
-			const reserved = await adapter.reserveVerificationValue({
-				identifier: "reserve:other-id",
-				value: "replayed",
-				expiresAt,
+			it("rejects a marker an earlier release stored under the full id", async () => {
+				const { ctx, identifier, fullId, insertMarker } = await setup();
+				await insertMarker(fullId);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
 			});
 
-			expect(reserved).toBe(false);
+			it("rejects a marker stored under the short id", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				expect(shortId).toHaveLength(36);
+				await insertMarker(shortId);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
 		});
 
 		it("yields exactly one winner under concurrent reserve", async () => {
