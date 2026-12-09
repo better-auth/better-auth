@@ -99,10 +99,7 @@ export function getExpectedOrigins(
 		return nonEmpty(configured.filter((origin) => origin.length > 0));
 	}
 	const reported = getReportedOrigin(clientDataJSON);
-	if (
-		"passkeyWildcardCoversRpID" in ctx.context &&
-		ctx.context.passkeyWildcardCoversRpID
-	) {
+	if (isWildcardCoveringRpID(options, ctx)) {
 		return reported && ctx.context.trustedOrigins.includes(reported)
 			? [reported]
 			: [];
@@ -180,6 +177,36 @@ function matchesFixedWildcard(pattern: string, target: string) {
 	return true;
 }
 
+function isWildcardCoveringRpID(
+	options: PasskeyOptions,
+	ctx: GenericEndpointContext,
+) {
+	if (
+		"passkeyWildcardCoversRpID" in ctx.context &&
+		ctx.context.passkeyWildcardCoversRpID
+	) {
+		return true;
+	}
+	if (
+		!("passkeyDynamicBaseURL" in ctx.context) ||
+		!ctx.context.passkeyDynamicBaseURL ||
+		typeof ctx.context.passkeyDynamicBaseURL !== "object"
+	) {
+		return false;
+	}
+	if (options.rpID || options.expectedRPID || options.allowedRPIDs) {
+		return false;
+	}
+	const baseURLString =
+		typeof ctx.context.options.baseURL === "string"
+			? ctx.context.options.baseURL
+			: undefined;
+	return wildcardHostCoversRpID(
+		{ rpID: getRpID(options, baseURLString) },
+		ctx.context.passkeyDynamicBaseURL as BetterAuthOptions["baseURL"],
+	);
+}
+
 /**
  * A wildcard allowed host can resolve to any sibling host or port under a
  * shared RP ID, and each can produce assertions for it, so the request host
@@ -191,11 +218,24 @@ export function wildcardHostCoversRpID(
 	options: Pick<PasskeyOptions, "rpID" | "expectedRPID" | "allowedRPIDs">,
 	baseURL: BetterAuthOptions["baseURL"],
 ) {
-	if (typeof baseURL !== "object") {
+	if (!baseURL || typeof baseURL !== "object") {
 		return false;
 	}
 	// Host names compare case-insensitively, and a trailing dot names the same host.
 	const normalize = (host: string) => host.toLowerCase().replace(/\.$/, "");
+	const matchesFixedHostForRpID = (hostPattern: string, rpID: string) => {
+		const normalized = normalize(hostPattern);
+		if (normalized.length === rpID.length) {
+			return matchesFixedWildcard(normalized, rpID);
+		}
+		if (normalized.length > rpID.length + 1) {
+			return matchesFixedWildcard(
+				normalized.slice(normalized.length - rpID.length - 1),
+				`.${rpID}`,
+			);
+		}
+		return false;
+	};
 	const rpIDs = [
 		typeof options.rpID === "string" ? options.rpID : undefined,
 		options.expectedRPID,
@@ -231,11 +271,29 @@ export function wildcardHostCoversRpID(
 				if (hostname.length === rpID.length) {
 					return hasPortWildcard && matchesFixedWildcard(hostname, rpID);
 				}
-				if (hostname.length > rpID.length + 1) {
-					return matchesFixedWildcard(
+				if (
+					hostname.length > rpID.length + 1 &&
+					matchesFixedWildcard(
 						hostname.slice(hostname.length - rpID.length - 1),
 						`.${rpID}`,
-					);
+					)
+				) {
+					return true;
+				}
+				if (port === undefined) {
+					for (
+						let i = hostname.indexOf("?", rpID.length);
+						i !== -1 && i < hostname.length - 1;
+						i = hostname.indexOf("?", i + 1)
+					) {
+						const portPart = hostname.slice(i + 1);
+						if (
+							/^[0-9?]+$/.test(portPart) &&
+							matchesFixedHostForRpID(hostname.slice(0, i), rpID)
+						) {
+							return true;
+						}
+					}
 				}
 				return false;
 			}

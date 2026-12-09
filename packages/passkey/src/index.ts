@@ -112,6 +112,10 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 			return {
 				context: {
 					passkeyBaseURLFromRequest: !ctx.options.baseURL,
+					passkeyDynamicBaseURL:
+						ctx.options.baseURL && typeof ctx.options.baseURL === "object"
+							? ctx.options.baseURL
+							: undefined,
 					passkeyWildcardCoversRpID: wildcardHostCoversRpID(
 						opts,
 						ctx.options.baseURL,
