@@ -342,9 +342,9 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					otpOptions.period,
 				);
 				// Some authenticator apps ignore the algorithm in the TOTP URI and
-				// generate SHA-1 codes. Checking only the first code of an enrollment
-				// tells that user why setup fails. The SHA-1 match never verifies or
-				// spends a step, since step records do not include the algorithm.
+				// generate SHA-1 codes. Checking failed codes while the enrollment is
+				// pending tells that user why setup fails. The SHA-1 match never
+				// verifies or spends a step, since step records omit the algorithm.
 				usesSHA1 =
 					steps.length === 0 &&
 					!isSignIn &&
