@@ -441,9 +441,6 @@ describe("private_key_jwt authentication", async () => {
 		).resolves.toMatchObject({ clientId });
 	});
 
-	/**
-	 * @see https://www.rfc-editor.org/rfc/rfc8414#section-2
-	 */
 	it("rejects an assertion signed with an algorithm the provider leaves out", async () => {
 		const clientId = "https://narrowed.example.com/client.json";
 		const audience = "https://narrowed-provider.example.com/oauth2/token";
@@ -2593,5 +2590,49 @@ describe("private_key_jwt registration validation", async () => {
 			asResponse: true,
 		});
 		expect(result.status).toBe(201);
+	});
+});
+
+describe("private_key_jwt clients after narrowing assertionSigningAlgorithms", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance({
+		baseURL: "http://localhost:3002",
+		plugins: [
+			jwt(),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				assertionSigningAlgorithms: ["ES256"],
+			}),
+		],
+	});
+	const { headers, user } = await signInWithTestUser();
+
+	it("still allows edits to a client whose stored keys use a removed algorithm", async () => {
+		const context = await auth.$context;
+		const clientId = crypto.randomUUID();
+		await context.adapter.create<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			data: {
+				clientId,
+				userId: user.id,
+				name: "Registered before narrowing",
+				redirectUris: ["https://example.com/callback"],
+				tokenEndpointAuthMethod: "private_key_jwt",
+				grantTypes: ["authorization_code"],
+				responseTypes: ["code"],
+				jwks: JSON.stringify({
+					keys: [{ kty: "RSA", n: "public-modulus", e: "AQAB" }],
+				}),
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: { client_id: clientId, update: { client_name: "Renamed" } },
+		});
+
+		expect(updated?.client_name).toBe("Renamed");
 	});
 });

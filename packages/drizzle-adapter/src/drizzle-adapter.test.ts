@@ -1,4 +1,4 @@
-import { is, Param, SQL, sql } from "drizzle-orm";
+import { is, Param, SQL, StringChunk, sql } from "drizzle-orm";
 import {
 	boolean,
 	integer,
@@ -353,6 +353,183 @@ describe("drizzle-adapter", () => {
 		});
 	});
 
+	describe.each([
+		{ relations: "Relations v1", adapterFactory: drizzleAdapter },
+		{ relations: "Relations v2", adapterFactory: drizzleRelationsV2Adapter },
+	])("MySQL update re-read ($relations)", ({ adapterFactory }) => {
+		const sessionTable = pgTable("session", {
+			id: text("id"),
+			token: text("token"),
+			userId: text("userId"),
+			ipAddress: text("ipAddress"),
+			userAgent: text("userAgent"),
+			expiresAt: timestamp("expiresAt"),
+			createdAt: timestamp("createdAt"),
+			updatedAt: timestamp("updatedAt"),
+		});
+
+		function createMysqlHarness(
+			row: Record<string, unknown>,
+			executeResult: unknown = [{ affectedRows: 1 }, undefined],
+			unchangedRows: Record<string, unknown>[] = [],
+		) {
+			const selectLimit = vi.fn().mockResolvedValue(unchangedRows);
+			const selectFor = vi.fn().mockReturnValue({ limit: selectLimit });
+			const rereadWhere = vi.fn((..._args: unknown[]) =>
+				Object.assign(Promise.resolve([row]), { for: selectFor }),
+			);
+			const db = {
+				_: { fullSchema: { session: sessionTable } },
+				update: vi.fn().mockReturnValue({
+					set: vi.fn().mockReturnValue({
+						where: vi.fn().mockReturnValue({
+							execute: vi.fn().mockResolvedValue(executeResult),
+						}),
+					}),
+				}),
+				select: vi.fn().mockReturnValue({
+					from: vi.fn().mockReturnValue({ where: rereadWhere }),
+				}),
+			} satisfies DB;
+			const adapter = adapterFactory(db, { provider: "mysql" })({
+				secret: "test-secret-that-is-at-least-32-chars-long!!",
+			});
+			return { adapter, db, rereadWhere, selectFor };
+		}
+
+		it("drops updated gt guard from follow-up SELECT so second-precision timestamps still match", async () => {
+			const now = new Date("2026-01-01T00:00:00.123Z");
+			const newExpiresAt = new Date("2026-01-08T00:00:00.456Z");
+			const row = {
+				id: "session-1",
+				token: "t",
+				expiresAt: new Date("2026-01-08T00:00:00.000Z"),
+			};
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [
+					{ field: "token", value: "t" },
+					{ field: "expiresAt", value: now, operator: "gt" },
+				],
+				update: { expiresAt: newExpiresAt },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toEqual(["t"]);
+			expect(params).not.toContainEqual(now);
+			expect(params).not.toContainEqual(newExpiresAt);
+			expect(sqlText).not.toContain(">");
+			expect(sqlText).toContain("=");
+		});
+
+		it("drops updated lte guard and queries by remaining equality predicate", async () => {
+			const now = new Date("2026-01-01T00:00:00.123Z");
+			const future = new Date("2026-01-08T00:00:00.456Z");
+			const row = { id: "1", token: "tok", expiresAt: future };
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [
+					{ field: "id", value: "1" },
+					{ field: "expiresAt", value: now, operator: "lte" },
+				],
+				update: { expiresAt: future },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toEqual(["1"]);
+			expect(params).not.toContainEqual(now);
+			expect(params).not.toContainEqual(future);
+			expect(sqlText).not.toContain("<=");
+			expect(sqlText).toContain("=");
+		});
+
+		it.each([
+			{
+				label: "mysql2 tuple",
+				executeResult: [{ affectedRows: 0 }, undefined],
+			},
+			{
+				label: "serverless rowsAffected object",
+				executeResult: { rowsAffected: 0 },
+			},
+		])(
+			"checks for an unchanged row under FOR UPDATE and returns null on guard miss when MySQL reports 0 affected rows ($label)",
+			async ({ executeResult }) => {
+				const now = new Date("2026-01-01T00:00:00.123Z");
+				const newExpiresAt = new Date("2026-01-08T00:00:00.456Z");
+				const row = { id: "session-1", token: "t", expiresAt: newExpiresAt };
+				const { adapter, rereadWhere, selectFor } = createMysqlHarness(
+					row,
+					executeResult,
+				);
+
+				const result = await adapter.update({
+					model: "session",
+					where: [
+						{ field: "token", value: "t" },
+						{ field: "expiresAt", value: now, operator: "gt" },
+					],
+					update: { expiresAt: newExpiresAt },
+				});
+
+				expect(result).toBeNull();
+				expect(selectFor).toHaveBeenCalledWith("update");
+				const clauses = rereadWhere.mock.calls[0]! as SQL[];
+				const params = clauses.flatMap(flattenParams);
+				expect(params).toContain("t");
+				expect(params).toContainEqual(now);
+				expect(params).toContainEqual(newExpiresAt);
+			},
+		);
+
+		it("falls back to eq with the new value when omitting a non-equality guard leaves no predicates", async () => {
+			const row = { id: "session-1", token: "new" };
+			const { adapter, rereadWhere } = createMysqlHarness(row);
+
+			const result = await adapter.update({
+				model: "session",
+				where: [{ field: "token", value: "old", operator: "contains" }],
+				update: { token: "new" },
+			});
+
+			expect(result).toEqual(row);
+			const clauses = rereadWhere.mock.calls[0]! as SQL[];
+			const params = clauses.flatMap(flattenParams);
+			const sqlText = clauses.map(flattenSqlText).join(" ");
+			expect(params).toEqual(["new"]);
+			expect(params).not.toContain("%old%");
+			expect(sqlText.toLowerCase()).not.toContain("like");
+			expect(sqlText).toContain("=");
+		});
+
+		function flattenParams(expr: SQL): unknown[] {
+			return expr.queryChunks.flatMap((chunk) => {
+				if (is(chunk, SQL)) return flattenParams(chunk);
+				return is(chunk, Param) ? [chunk.value] : [];
+			});
+		}
+
+		function flattenSqlText(expr: SQL): string {
+			return expr.queryChunks
+				.map((chunk) => {
+					if (is(chunk, SQL)) return flattenSqlText(chunk);
+					if (is(chunk, StringChunk)) return chunk.value.join("");
+					return "";
+				})
+				.join("");
+		}
+	});
+
 	describe("updateMany affected-row count", () => {
 		const defaultSecret = "test-secret-that-is-at-least-32-chars-long!!";
 		const userTable = pgTable("user", {
@@ -601,7 +778,7 @@ describe("drizzle-adapter", () => {
 			});
 		}
 
-		it("compiles each increment to a `column + delta` expression", async () => {
+		it("compiles each increment to a `COALESCE(column, 0) + delta` expression", async () => {
 			const { db, calls } = createIncrementDb([{ id: "user-1", attempts: 4 }]);
 			const adapter = createAdapter(db);
 
@@ -618,11 +795,12 @@ describe("drizzle-adapter", () => {
 			const expr = calls.set?.attempts;
 			expect(is(expr, SQL)).toBe(true);
 			const chunks = (expr as SQL).queryChunks;
-			// The compiled expression embeds the target column, a " + " separator,
-			// and a parameterized delta operand, proving the update is
-			// `attempts + 3` without relying on raw primitive SQL chunks.
+			// The compiled expression embeds the target column inside COALESCE and
+			// a parameterized delta operand, proving the update is
+			// `COALESCE(attempts, 0) + 3` without relying on raw primitive SQL chunks.
+			expect(chunks).toContainEqual({ value: ["COALESCE("] });
 			expect(chunks).toContainEqual(userTable.attempts);
-			expect(chunks).toContainEqual({ value: [" + "] });
+			expect(chunks).toContainEqual({ value: [", 0) + "] });
 			expect(
 				chunks.some((chunk) => is(chunk, Param) && chunk.value === 3),
 			).toBe(true);
@@ -692,6 +870,119 @@ describe("drizzle-adapter", () => {
 			expect(predicate).not.toContainEqual({ value: [" or "] });
 		});
 
+		it("uses the column names the factory already mapped", async () => {
+			const table = pgTable("user", {
+				id: text("id"),
+				name: text("name"),
+				email: text("email"),
+				emailVerified: boolean("emailVerified"),
+				image: text("image"),
+				b: integer("b"),
+				c: integer("c"),
+				createdAt: timestamp("createdAt"),
+				updatedAt: timestamp("updatedAt"),
+			});
+			const { db, calls } = createIncrementDb([{ id: "user-1", b: 1 }]);
+			db._.fullSchema.user = table;
+			// Field `a` is stored in column `b`, which is also the name of field
+			// `b` (stored in column `c`). Mapping `b` a second time would move the
+			// increment to column `c`.
+			const adapter = adapterFactory(db, { provider: "sqlite" })({
+				secret: defaultSecret,
+				user: {
+					additionalFields: {
+						a: { type: "number", required: false, fieldName: "b" },
+						b: { type: "number", required: false, fieldName: "c" },
+					},
+				},
+			});
+
+			await adapter.incrementOne({
+				model: "user",
+				where: [{ field: "id", value: "user-1" }],
+				increment: { a: 1 },
+			});
+
+			expect(Object.keys(calls.set ?? {})).toEqual(["b"]);
+		});
+
+		it("resolves guarded chained aliases to the same column in WHERE and SET", async () => {
+			const table = pgTable("user", {
+				id: text("id"),
+				name: text("name"),
+				email: text("email"),
+				emailVerified: boolean("emailVerified"),
+				image: text("image"),
+				occupancy: integer("occupancy"),
+				legacyOccupancy: integer("legacyOccupancy"),
+				createdAt: timestamp("createdAt"),
+				updatedAt: timestamp("updatedAt"),
+			});
+			const { db, calls } = createIncrementDb([
+				{ id: "user-1", occupancy: 4, legacyOccupancy: 0 },
+			]);
+			db._.fullSchema.user = table;
+			// Logical `memberCount` maps to column `occupancy`, and logical
+			// `occupancy` maps to column `legacyOccupancy`. The factory already
+			// maps `where.field` from `memberCount` to `occupancy`; mapping it
+			// again in `convertWhereClause` would check `legacyOccupancy` while
+			// `SET` updates `occupancy`.
+			const adapter = adapterFactory(db, { provider: "sqlite" })({
+				secret: defaultSecret,
+				user: {
+					additionalFields: {
+						memberCount: {
+							type: "number",
+							required: false,
+							fieldName: "occupancy",
+						},
+						occupancy: {
+							type: "number",
+							required: false,
+							fieldName: "legacyOccupancy",
+						},
+					},
+				},
+			});
+
+			const result = await adapter.incrementOne<{
+				id: string;
+				memberCount: number;
+				occupancy: number;
+			}>({
+				model: "user",
+				where: [
+					{ field: "id", value: "user-1" },
+					{ field: "memberCount", value: 10, operator: "lt" },
+				],
+				increment: { memberCount: 1 },
+			});
+
+			expect(result).toEqual({
+				id: "user-1",
+				memberCount: 4,
+				occupancy: 0,
+			});
+			expect(Object.keys(calls.set ?? {})).toEqual(["occupancy"]);
+			const setExpr = calls.set?.occupancy;
+			expect(is(setExpr, SQL)).toBe(true);
+			const setChunks = flattenSqlChunks(setExpr as SQL);
+			expect(setChunks).toContain(table.occupancy);
+			expect(setChunks).not.toContain(table.legacyOccupancy);
+
+			const selectGuard = calls.selectGuard?.[0];
+			expect(is(selectGuard, SQL)).toBe(true);
+			const selectChunks = flattenSqlChunks(selectGuard as SQL);
+			expect(selectChunks).toContain(table.occupancy);
+			expect(selectChunks).not.toContain(table.legacyOccupancy);
+
+			const updateGuard = calls.whereArgs?.[0];
+			expect(is(updateGuard, SQL)).toBe(true);
+			const updateChunks = flattenSqlChunks(updateGuard as SQL);
+			expect(updateChunks).toContain(table.occupancy);
+			expect(updateChunks).not.toContain(table.legacyOccupancy);
+		});
+
 		it("returns null when the guard matches no row", async () => {
 			const { db } = createIncrementDb([]);
 			const adapter = createAdapter(db);
@@ -704,6 +995,177 @@ describe("drizzle-adapter", () => {
 			});
 
 			expect(result).toBeNull();
+		});
+	});
+
+	describe.each([
+		{ relations: "Relations v1", adapterFactory: drizzleAdapter },
+		{ relations: "Relations v2", adapterFactory: drizzleRelationsV2Adapter },
+	])("guarded single-row writes ($relations)", ({ adapterFactory }) => {
+		const defaultSecret = "test-secret-that-is-at-least-32-chars-long!!";
+		const verificationTable = pgTable("verification", {
+			id: text("id"),
+			identifier: text("identifier"),
+			value: text("value"),
+			expiresAt: timestamp("expiresAt"),
+			createdAt: timestamp("createdAt"),
+			updatedAt: timestamp("updatedAt"),
+		});
+
+		function flattenSqlChunks(expr: SQL): unknown[] {
+			return expr.queryChunks.flatMap((chunk) =>
+				is(chunk, SQL) ? [chunk, ...flattenSqlChunks(chunk)] : [chunk],
+			);
+		}
+
+		/**
+		 * PostgreSQL re-checks a waiting DELETE's own WHERE after a concurrent
+		 * write, but not an uncorrelated subquery's, so the guard has to be on
+		 * the DELETE itself and not only on the subquery that picks the id.
+		 */
+		it("repeats the guard on the DELETE that consumes the row", async () => {
+			const calls: { selectGuard?: unknown[]; deleteWhere?: unknown[] } = {};
+			const targetIds = sql`select id from verification`;
+			const returning = vi.fn().mockResolvedValue([{ id: "v-1" }]);
+			const db = {
+				_: { fullSchema: { verification: verificationTable } },
+				select: vi.fn().mockReturnValue({
+					from: vi.fn().mockReturnValue({
+						where: vi.fn((...args: unknown[]) => {
+							calls.selectGuard = args;
+							return { limit: vi.fn().mockReturnValue(targetIds) };
+						}),
+					}),
+				}),
+				delete: vi.fn().mockReturnValue({
+					where: vi.fn((...args: unknown[]) => {
+						calls.deleteWhere = args;
+						return { returning };
+					}),
+				}),
+			} as never;
+			const adapter = adapterFactory(db, { provider: "pg" })({
+				secret: defaultSecret,
+			});
+
+			const result = await adapter.consumeOne({
+				model: "verification",
+				where: [{ field: "value", value: "user-1" }],
+			});
+
+			expect(result).toEqual({ id: "v-1" });
+			expect(calls.deleteWhere).toHaveLength(1);
+			const predicate = flattenSqlChunks(calls.deleteWhere?.[0] as SQL);
+			expect(predicate).toContain(targetIds);
+			expect(predicate).toContain(calls.selectGuard?.[0]);
+			expect(predicate).toContainEqual({ value: [" and "] });
+			expect(predicate).not.toContainEqual({ value: [" or "] });
+		});
+
+		function createMysqlUpdateDb(
+			driverResult: unknown,
+			rows: { reselected: unknown[]; unchanged: unknown[] },
+		) {
+			const calls: { selectWhere?: unknown[]; selectLock?: unknown } = {};
+			const execute = vi.fn().mockResolvedValue(driverResult);
+			const db = {
+				_: { fullSchema: { verification: verificationTable } },
+				update: vi.fn().mockReturnValue({
+					set: vi.fn().mockReturnValue({
+						where: vi.fn().mockReturnValue({ execute, config: {} }),
+					}),
+				}),
+				select: vi.fn().mockReturnValue({
+					from: vi.fn().mockReturnValue({
+						where: vi.fn((...args: unknown[]) => {
+							calls.selectWhere = args;
+							return Object.assign(Promise.resolve(rows.reselected), {
+								for: vi.fn((strength: unknown) => {
+									calls.selectLock = strength;
+									return {
+										limit: vi.fn().mockResolvedValue(rows.unchanged),
+									};
+								}),
+							});
+						}),
+					}),
+				}),
+			} as never;
+			const adapter = adapterFactory(db, { provider: "mysql" })({
+				secret: defaultSecret,
+			});
+			return { adapter, calls };
+		}
+
+		const guardedUpdate = {
+			model: "verification",
+			where: [
+				{ field: "id", value: "v-1" },
+				{ field: "value", value: "old" },
+			],
+			update: { value: "new" },
+		};
+
+		it("returns null when a guarded MySQL update matches no row", async () => {
+			// Another writer already stored "new" and the row still exists, but the
+			// guard `value = old` no longer holds, so the update matched nothing.
+			const concurrentRow = { id: "v-1", value: "new" };
+			const { adapter, calls } = createMysqlUpdateDb([{ affectedRows: 0 }], {
+				reselected: [concurrentRow],
+				unchanged: [],
+			});
+
+			const result = await adapter.update(guardedUpdate);
+
+			expect(result).toBeNull();
+			// The confirmation read requires the original guard and the assigned
+			// value together, which no row can satisfy for a real transition.
+			const predicate = flattenSqlChunks(calls.selectWhere?.[0] as SQL);
+			expect(
+				predicate.some((chunk) => is(chunk, Param) && chunk.value === "old"),
+			).toBe(true);
+			expect(
+				predicate.some((chunk) => is(chunk, Param) && chunk.value === "new"),
+			).toBe(true);
+		});
+
+		it("returns the row for an idempotent MySQL update reported as 0 changed rows", async () => {
+			const stored = { id: "v-1", value: "same" };
+			const { adapter, calls } = createMysqlUpdateDb([{ affectedRows: 0 }], {
+				reselected: [],
+				unchanged: [stored],
+			});
+
+			const result = await adapter.update({
+				model: "verification",
+				where: [{ field: "id", value: "v-1" }],
+				update: { value: "same" },
+			});
+
+			expect(result).toEqual(stored);
+			// A plain SELECT inside a REPEATABLE READ transaction reads the
+			// snapshot, which can still match a guard the UPDATE found broken.
+			expect(calls.selectLock).toBe("update");
+		});
+
+		it("re-selects the updated row when the MySQL update matched", async () => {
+			const updated = { id: "v-1", value: "new" };
+			const { adapter } = createMysqlUpdateDb([{ affectedRows: 1 }], {
+				reselected: [updated],
+				unchanged: [],
+			});
+
+			await expect(adapter.update(guardedUpdate)).resolves.toEqual(updated);
+		});
+
+		it("keeps the MySQL read-back when the driver reports no row count", async () => {
+			const updated = { id: "v-1", value: "new" };
+			const { adapter } = createMysqlUpdateDb(
+				{},
+				{ reselected: [updated], unchanged: [] },
+			);
+
+			await expect(adapter.update(guardedUpdate)).resolves.toEqual(updated);
 		});
 	});
 });

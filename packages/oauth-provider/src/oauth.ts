@@ -18,7 +18,7 @@ import * as z from "zod";
 import type { AuthorizeEndpointSettings } from "./authorize";
 import { authorizeEndpoint, authorizeRedirectOnError } from "./authorize";
 import { claimsRequestParameterSchema } from "./claims-request";
-import { validateAssertionSigningAlgorithms } from "./client-jwks";
+import { assertValidAssertionSigningAlgorithms } from "./client-jwks";
 import { consentEndpoint } from "./consent";
 import { continueEndpoint } from "./continue";
 import {
@@ -252,9 +252,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 	}
 
 	if (opts.assertionSigningAlgorithms) {
-		opts.assertionSigningAlgorithms = validateAssertionSigningAlgorithms(
-			opts.assertionSigningAlgorithms,
-		);
+		assertValidAssertionSigningAlgorithms(opts.assertionSigningAlgorithms);
 	}
 
 	// TODO: device_code grant also allows for refresh tokens

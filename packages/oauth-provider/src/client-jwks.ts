@@ -1,5 +1,9 @@
 import { BetterAuthError } from "@better-auth/core/error";
-import { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
+import {
+	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
+	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+} from "@better-auth/core/oauth2";
 import { hasPrivateJwkMember } from "@better-auth/core/oauth2/internal";
 import { APIError } from "better-auth/api";
 import type { JSONWebKeySet } from "jose";
@@ -17,40 +21,23 @@ const EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE = {
 	(typeof PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)[number]
 >;
 const OKP_PRIVATE_KEY_JWT_SIGNING_CURVES = ["Ed25519"] as const;
-/**
- * Every JWS algorithm `assertionSigningAlgorithms` can enable.
- *
- * @see https://www.iana.org/assignments/jose/jose.xhtml#web-signature-encryption-algorithms
- */
-export const CLIENT_ASSERTION_SIGNING_ALGORITHMS = [
-	...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-	"ML-DSA-44",
-	"ML-DSA-65",
-	"ML-DSA-87",
-] as const;
-
-export type ClientAssertionSigningAlgorithm =
-	(typeof CLIENT_ASSERTION_SIGNING_ALGORITHMS)[number];
 
 /**
- * Returns a copy of a configured `assertionSigningAlgorithms`, or throws when
- * it is empty, repeats a value, or names an algorithm the provider cannot
- * enable, such as `none` or a MAC algorithm (RFC 8414 §2).
+ * Throws unless `algorithms` is a non-empty list of distinct algorithms the
+ * provider can verify. Rejects `none` and MAC algorithms (RFC 8414 §2).
  */
-export function validateAssertionSigningAlgorithms(
+export function assertValidAssertionSigningAlgorithms(
 	algorithms: readonly string[],
-): ClientAssertionSigningAlgorithm[] {
+) {
 	if (algorithms.length === 0) {
 		throw new BetterAuthError("assertionSigningAlgorithms cannot be empty");
 	}
-	const seen = new Set<ClientAssertionSigningAlgorithm>();
-	for (const value of algorithms) {
-		const algorithm = CLIENT_ASSERTION_SIGNING_ALGORITHMS.find(
-			(candidate) => candidate === value,
-		);
-		if (!algorithm) {
+	const supported: readonly string[] = CLIENT_ASSERTION_SIGNING_ALGORITHMS;
+	const seen = new Set<string>();
+	for (const algorithm of algorithms) {
+		if (!supported.includes(algorithm)) {
 			throw new BetterAuthError(
-				`assertionSigningAlgorithms does not support ${value}. Use one of ${CLIENT_ASSERTION_SIGNING_ALGORITHMS.join(", ")}.`,
+				`assertionSigningAlgorithms does not support ${algorithm}. Use one of ${supported.join(", ")}.`,
 			);
 		}
 		if (seen.has(algorithm)) {
@@ -60,20 +47,15 @@ export function validateAssertionSigningAlgorithms(
 		}
 		seen.add(algorithm);
 	}
-	return [...seen];
 }
 
-/**
- * The algorithms the provider accepts on `private_key_jwt` assertions, as a
- * new array each call so no caller can change the provider's policy.
- */
+/** The algorithms the provider accepts on `private_key_jwt` assertions. */
 export function getAssertionSigningAlgorithms(options: {
 	assertionSigningAlgorithms?: readonly ClientAssertionSigningAlgorithm[];
-}): ClientAssertionSigningAlgorithm[] {
-	return [
-		...(options.assertionSigningAlgorithms ??
-			PRIVATE_KEY_JWT_SIGNING_ALGORITHMS),
-	];
+}): readonly ClientAssertionSigningAlgorithm[] {
+	return (
+		options.assertionSigningAlgorithms ?? PRIVATE_KEY_JWT_SIGNING_ALGORITHMS
+	);
 }
 
 export type PublicClientJwksValidationResult =

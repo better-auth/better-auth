@@ -409,6 +409,36 @@ describe("passkey expected origin", () => {
 			allowedRPIDs: ["extension-id", "localhost"],
 			covers: true,
 		},
+		{ allowedHosts: ["*ample.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["ex*ample.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["*.ex*ample.com"], rpID: "example.com", covers: true },
+		{
+			allowedHosts: ["*ample.com"],
+			rpID: undefined,
+			expectedRPID: "example.com",
+			covers: true,
+		},
+		{
+			allowedHosts: ["*ample.com"],
+			rpID: undefined,
+			allowedRPIDs: ["example.com"],
+			covers: true,
+		},
+		{ allowedHosts: ["*.ample.com"], rpID: "example.com", covers: false },
+		{
+			allowedHosts: ["*.ample.com"],
+			rpID: undefined,
+			expectedRPID: "example.com",
+			covers: false,
+		},
+		{ allowedHosts: ["*.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["*.sub.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["sub*.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["example.*"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["e?ample.com"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["example.co?"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["?.example.com"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["sub.?xample.com"], rpID: "example.com", covers: true },
 	])(
 		"treats allowedHosts $allowedHosts as covering rpID $rpID, expectedRPID $expectedRPID, or allowedRPIDs $allowedRPIDs: $covers",
 		({
@@ -584,6 +614,58 @@ describe("passkey origin under a wildcard allowed host", () => {
 		expect(status).toBe(400);
 		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
 	});
+
+	it("rejects a sibling origin when a partial-label wildcard allowed host covers expectedRPID", async () => {
+		const instance = await getTestInstance({
+			plugins: [passkey({ expectedRPID: "localhost" })],
+			baseURL: {
+				allowedHosts: ["localhost:3000", "*alhost:3000"],
+				protocol: "http",
+			},
+			trustedOrigins: async (request) =>
+				request?.headers.get("origin") === TENANT_ORIGIN ? [TENANT_ORIGIN] : [],
+		});
+		const { status } = await verifyAuthenticationFrom(instance, SIBLING_ORIGIN);
+		expect(status).toBe(400);
+		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
+	});
+
+	it.for(["e?ample.com", "example.co?"])(
+		"accepts https://example.com when fixed-length ? wildcard %s cannot match subdomains of rpID",
+		async (allowedHost) => {
+			const origin = "https://example.com";
+			const instance = await getTestInstance({
+				plugins: [passkey({ rpID: "example.com" })],
+				baseURL: {
+					allowedHosts: [allowedHost],
+					protocol: "https",
+				},
+			});
+			const headers = new Headers();
+			await prepareAuthentication(instance, headers, origin);
+			headers.set("origin", origin);
+			headers.set("content-type", "application/json");
+			const res = await instance.customFetchImpl(
+				`${origin}/api/auth/passkey/verify-authentication`,
+				{
+					method: "POST",
+					headers,
+					body: JSON.stringify({
+						response: {
+							...mockAuthenticationResponse,
+							response: {
+								...mockAuthenticationResponse.response,
+								clientDataJSON: encodeClientData(origin),
+							},
+						},
+					}),
+				},
+			);
+			expect(res.status).toBe(200);
+			const call = serverMocks.verifyAuthenticationResponse.mock.calls[0]![0];
+			expect(call.expectedOrigin).toEqual([origin]);
+		},
+	);
 
 	it("accepts a vouched tenant origin for registration", async () => {
 		const instance = await createTenantInstance();

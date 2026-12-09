@@ -55,12 +55,10 @@ export function authServerMetadata(
 			"client_secret_post",
 			"private_key_jwt",
 		];
-	// Each field gets its own copy: the configured list is the verifier's policy.
-	const endpointAuthSigningAlgorithms = () =>
-		getAssertionSigningAlgorithms({
-			assertionSigningAlgorithms:
-				overrides?.endpoint_auth_signing_alg_values_supported,
-		});
+	const endpointAuthSigningAlgorithms = getAssertionSigningAlgorithms({
+		assertionSigningAlgorithms:
+			overrides?.endpoint_auth_signing_alg_values_supported,
+	});
 	const metadata: AuthServerMetadata = {
 		scopes_supported: overrides?.scopes_supported,
 		issuer: validateIssuerUrl(opts?.jwt?.issuer ?? baseURL),
@@ -87,16 +85,18 @@ export function authServerMetadata(
 			"refresh_token",
 		],
 		token_endpoint_auth_methods_supported: tokenEndpointAuthMethods,
-		token_endpoint_auth_signing_alg_values_supported:
-			endpointAuthSigningAlgorithms(),
+		token_endpoint_auth_signing_alg_values_supported: [
+			...endpointAuthSigningAlgorithms,
+		],
 		introspection_endpoint_auth_methods_supported:
 			overrides?.endpoint_auth_methods_supported ?? [
 				"client_secret_basic",
 				"client_secret_post",
 				"private_key_jwt",
 			],
-		introspection_endpoint_auth_signing_alg_values_supported:
-			endpointAuthSigningAlgorithms(),
+		introspection_endpoint_auth_signing_alg_values_supported: [
+			...endpointAuthSigningAlgorithms,
+		],
 		revocation_endpoint_auth_methods_supported: [
 			...(tokenEndpointAuthMethods.includes("none")
 				? (["none"] satisfies TokenEndpointAuthMethod[])
@@ -107,8 +107,9 @@ export function authServerMetadata(
 				"private_key_jwt",
 			]),
 		],
-		revocation_endpoint_auth_signing_alg_values_supported:
-			endpointAuthSigningAlgorithms(),
+		revocation_endpoint_auth_signing_alg_values_supported: [
+			...endpointAuthSigningAlgorithms,
+		],
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
 		dpop_signing_alg_values_supported:

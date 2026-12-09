@@ -498,6 +498,40 @@ describe("roblox provider", () => {
 		expect(url.searchParams.get("custom")).toBe("value");
 		expect(url.searchParams.get("scope")).toBe("openid profile");
 	});
+
+	describe("PKCE", () => {
+		it("adds the S256 code challenge to the authorization URL", async () => {
+			const provider = roblox({ ...credentials });
+			const url = await provider.createAuthorizationURL(baseInput);
+			expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+			expect(url.searchParams.get("code_challenge")).toBe(
+				await generateCodeChallenge(baseVerifier),
+			);
+		});
+
+		it("sends the code verifier in the token request", async () => {
+			mockedBetterFetch.mockResolvedValueOnce({
+				data: {
+					access_token: "access-token",
+					refresh_token: "refresh-token",
+					token_type: "Bearer",
+					expires_in: 900,
+				},
+				error: null,
+			});
+
+			const provider = roblox({ ...credentials });
+			await provider.validateAuthorizationCode({
+				code: "auth-code",
+				codeVerifier: baseVerifier,
+				redirectURI: baseCallback,
+			});
+
+			const [, init] = mockedBetterFetch.mock.calls[0] ?? [];
+			const body = init?.body as URLSearchParams;
+			expect(body.get("code_verifier")).toBe(baseVerifier);
+		});
+	});
 });
 
 describe("slack provider", () => {

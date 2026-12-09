@@ -933,7 +933,7 @@ export async function verifyClientAssertion(
 			error: "invalid_client",
 		});
 	}
-	const algorithms: string[] = getAssertionSigningAlgorithms(opts);
+	const algorithms: string[] = [...getAssertionSigningAlgorithms(opts)];
 	if (!header.alg || !algorithms.includes(header.alg)) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: `unsupported assertion signing algorithm: ${header.alg}`,

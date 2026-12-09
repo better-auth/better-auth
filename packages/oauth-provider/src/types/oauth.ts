@@ -1,5 +1,5 @@
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms } from "better-auth/plugins";
-import type { ClientAssertionSigningAlgorithm } from "../client-jwks";
 import type { Prompt } from ".";
 
 /**

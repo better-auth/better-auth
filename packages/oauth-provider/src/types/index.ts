@@ -1,8 +1,8 @@
 import type { GenericEndpointContext, LiteralString } from "@better-auth/core";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type { InferOptionSchema, Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
-import type { ClientAssertionSigningAlgorithm } from "../client-jwks";
 import type { schema } from "../schema";
 import type { Awaitable } from "./helpers";
 import type {

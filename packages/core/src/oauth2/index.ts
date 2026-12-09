@@ -7,10 +7,12 @@ export type {
 	ClientAssertionContext,
 	ClientAssertionGetter,
 	ClientAssertionGrantType,
+	ClientAssertionSigningAlgorithm,
 	PrivateKeyJwtClientAssertionGetterOptions,
 	PrivateKeyJwtSigningAlgorithm,
 } from "./client-assertion";
 export {
+	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 	CLIENT_ASSERTION_TYPE,
 	createPrivateKeyJwtClientAssertionGetter,
 	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,

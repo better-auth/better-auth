@@ -466,6 +466,8 @@ export async function checkOAuthClient(
 		/** Discovery that owns a `clientMetadataDocument` registration. */
 		clientDiscoveryId?: string;
 		ctx?: GenericEndpointContext;
+		/** Whether `private_key_jwt` keys must work with `assertionSigningAlgorithms`. */
+		checkKeyAlgorithms?: boolean;
 	},
 ) {
 	const isClientMetadataDocument =
@@ -767,7 +769,8 @@ export async function checkOAuthClient(
 		if (clientWithDefaults.jwks) {
 			assertValidClientJwks(
 				clientWithDefaults.jwks,
-				tokenEndpointAuthMethod === "private_key_jwt"
+				tokenEndpointAuthMethod === "private_key_jwt" &&
+					settings?.checkKeyAlgorithms !== false
 					? getAssertionSigningAlgorithms(opts)
 					: undefined,
 			);

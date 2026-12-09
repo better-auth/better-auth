@@ -325,6 +325,9 @@ export async function updateClientEndpoint(
 				? "clientMetadataDocument"
 				: undefined,
 			clientDiscoveryId: client.clientDiscoveryId ?? undefined,
+			// Updates cannot change jwks or the auth method, so the stored keys
+			// keep working even after assertionSigningAlgorithms narrows.
+			checkKeyAlgorithms: false,
 		},
 	);
 

@@ -1,4 +1,4 @@
-import type { JWTHeaderParameters } from "jose";
+import type { JWK, JWTHeaderParameters } from "jose";
 import { importJWK, importPKCS8, SignJWT } from "jose";
 import type { Awaitable } from "../types";
 
@@ -19,16 +19,31 @@ export const PRIVATE_KEY_JWT_SIGNING_ALGORITHMS = [
 export type PrivateKeyJwtSigningAlgorithm =
 	(typeof PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)[number];
 
+/**
+ * Every JWS algorithm a `private_key_jwt` client assertion can be signed with.
+ *
+ * @see https://www.iana.org/assignments/jose/jose.xhtml#web-signature-encryption-algorithms
+ */
+export const CLIENT_ASSERTION_SIGNING_ALGORITHMS = [
+	...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+	"ML-DSA-44",
+	"ML-DSA-65",
+	"ML-DSA-87",
+] as const;
+
+export type ClientAssertionSigningAlgorithm =
+	(typeof CLIENT_ASSERTION_SIGNING_ALGORITHMS)[number];
+
 function assertSupportedPrivateKeyJwtAlgorithm(
 	candidate: string,
-): asserts candidate is PrivateKeyJwtSigningAlgorithm {
+): asserts candidate is ClientAssertionSigningAlgorithm {
 	if (
-		!(PRIVATE_KEY_JWT_SIGNING_ALGORITHMS as readonly string[]).includes(
+		!(CLIENT_ASSERTION_SIGNING_ALGORITHMS as readonly string[]).includes(
 			candidate,
 		)
 	) {
 		throw new Error(
-			`Unsupported private_key_jwt signing algorithm: ${candidate}. Use one of ${PRIVATE_KEY_JWT_SIGNING_ALGORITHMS.join(", ")}.`,
+			`Unsupported private_key_jwt signing algorithm: ${candidate}. Use one of ${CLIENT_ASSERTION_SIGNING_ALGORITHMS.join(", ")}.`,
 		);
 	}
 }
@@ -42,10 +57,10 @@ function assertSupportedPrivateKeyJwtAlgorithm(
  * agree when both are set.
  */
 function resolveValidPrivateKeyJwtOptions(options: {
-	privateKeyJwk?: JsonWebKey;
+	privateKeyJwk?: JWK;
 	privateKeyPem?: string;
-	algorithm?: PrivateKeyJwtSigningAlgorithm;
-}): PrivateKeyJwtSigningAlgorithm {
+	algorithm?: ClientAssertionSigningAlgorithm;
+}): ClientAssertionSigningAlgorithm {
 	if (!options.privateKeyJwk && !options.privateKeyPem) {
 		throw new Error(
 			"private_key_jwt requires either privateKeyJwk or privateKeyPem",
@@ -90,13 +105,13 @@ export type ClientAssertionGetter = (
 
 export interface PrivateKeyJwtClientAssertionGetterOptions {
 	/** Private key in JWK format for signing. */
-	privateKeyJwk?: JsonWebKey;
+	privateKeyJwk?: JWK;
 	/** Private key in PKCS#8 PEM format for signing. */
 	privateKeyPem?: string;
 	/** Key ID to include in the JWT header. */
 	kid?: string;
 	/** Asymmetric signing algorithm. Symmetric algorithms (HS256) and "none" are not allowed. @default "RS256" */
-	algorithm?: PrivateKeyJwtSigningAlgorithm;
+	algorithm?: ClientAssertionSigningAlgorithm;
 	/** Assertion lifetime in seconds. @default 120 */
 	expiresIn?: number;
 }
@@ -124,10 +139,10 @@ export async function signPrivateKeyJwtClientAssertion({
 }: {
 	clientId: string;
 	tokenEndpoint: string;
-	privateKeyJwk?: JsonWebKey;
+	privateKeyJwk?: JWK;
 	privateKeyPem?: string;
 	kid?: string;
-	algorithm?: PrivateKeyJwtSigningAlgorithm;
+	algorithm?: ClientAssertionSigningAlgorithm;
 	expiresIn?: number;
 }): Promise<string> {
 	const resolvedAlg = resolveValidPrivateKeyJwtOptions({
@@ -136,9 +151,7 @@ export async function signPrivateKeyJwtClientAssertion({
 		algorithm,
 	});
 	// Fall back to the JWK-embedded kid when not explicitly provided (RFC 7517).
-	// JsonWebKey types include alg but not kid; access kid via index.
-	const jwk = privateKeyJwk as Record<string, unknown> | undefined;
-	const resolvedKid = kid ?? (jwk?.kid as string | undefined);
+	const resolvedKid = kid ?? privateKeyJwk?.kid;
 
 	const key: Awaited<ReturnType<typeof importJWK>> = privateKeyJwk
 		? await importJWK(privateKeyJwk, resolvedAlg)
