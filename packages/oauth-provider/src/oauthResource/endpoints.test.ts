@@ -760,3 +760,64 @@ describe("path-param decoding for URI-valued identifiers", () => {
 		});
 	});
 });
+
+/**
+ * A later release reads an empty `allowedScopes` as no restriction only at a
+ * newer `policyVersion`. Writing the list must record the version it was
+ * written in, so an empty list stays a denial for every reader.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/11725
+ */
+describe("adminUpdateOAuthResource records the policy version of allowedScopes", () => {
+	const identifier = "https://api.example.com/admin-policy-version";
+
+	const bootAtNewerPolicyVersion = async () => {
+		const instance = await boot({
+			resources: [{ identifier, allowedScopes: ["a"] }],
+		});
+		await instance.ctx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+			update: { policyVersion: 2 },
+		});
+		const headers = await signedInHeaders(instance);
+		return { ...instance, headers };
+	};
+
+	const readRow = (instance: Awaited<ReturnType<typeof boot>>) =>
+		instance.ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+		});
+
+	it("writes policy version 1 with the allowlist", async () => {
+		const instance = await bootAtNewerPolicyVersion();
+
+		await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier },
+			body: { allowedScopes: [] },
+			headers: instance.headers,
+		});
+
+		expect(await readRow(instance)).toMatchObject({
+			allowedScopes: [],
+			policyVersion: 1,
+		});
+	});
+
+	it("keeps the stored policy version when allowedScopes is omitted", async () => {
+		const instance = await bootAtNewerPolicyVersion();
+
+		await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier },
+			body: { name: "Renamed" },
+			headers: instance.headers,
+		});
+
+		expect(await readRow(instance)).toMatchObject({
+			name: "Renamed",
+			allowedScopes: ["a"],
+			policyVersion: 2,
+		});
+	});
+});

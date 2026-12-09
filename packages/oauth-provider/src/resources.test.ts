@@ -459,3 +459,58 @@ describe("getResource + cache", () => {
 		}
 	});
 });
+
+/**
+ * A later release reads an empty `allowedScopes` as no restriction only at a
+ * newer `policyVersion`. Writing the list must record the version it was
+ * written in, so an empty list stays a denial for every reader.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/11725
+ */
+describe("seedResources merge mode records the policy version of allowedScopes", () => {
+	const identifier = "https://api.example.com/merge-policy-version";
+
+	const bootAtNewerPolicyVersion = async () => {
+		const instance = await bootWithResourcesOption({
+			resources: [{ identifier, allowedScopes: ["a"] }],
+		});
+		const ctx = await instance.auth.$context;
+		await ctx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+			update: { policyVersion: 2 },
+		});
+		return { ...instance, ctx };
+	};
+
+	const mergeSeed = (ctx: AuthContext, allowedScopes?: string[]) =>
+		seedResources(ctx, {
+			loginPage: "/login",
+			consentPage: "/consent",
+			resources: [{ identifier, name: "Merged", allowedScopes }],
+			resourceSeedMode: "merge",
+		} as OAuthOptions<Scope[]>);
+
+	it("writes policy version 1 with the allowlist", async () => {
+		const { auth, ctx } = await bootAtNewerPolicyVersion();
+
+		await mergeSeed(ctx as unknown as AuthContext, []);
+
+		expect(await readResource(auth, identifier)).toMatchObject({
+			allowedScopes: [],
+			policyVersion: 1,
+		});
+	});
+
+	it("keeps the stored policy version when allowedScopes is omitted", async () => {
+		const { auth, ctx } = await bootAtNewerPolicyVersion();
+
+		await mergeSeed(ctx as unknown as AuthContext);
+
+		expect(await readResource(auth, identifier)).toMatchObject({
+			name: "Merged",
+			allowedScopes: ["a"],
+			policyVersion: 2,
+		});
+	});
+});

@@ -777,6 +777,16 @@ export function collectResourceInputs(
 }
 
 /**
+ * Policy version recorded with every write of `allowedScopes`. In this
+ * version an empty list denies every scope. Later releases read an empty
+ * list as no restriction only at a newer version, so a write here must not
+ * leave a newer version on the row.
+ *
+ * @internal
+ */
+export const RESOURCE_POLICY_VERSION = 1;
+
+/**
  * Builds the row payload sent to the adapter for a seed insert. All policy
  * columns default to `null` (= inherit plugin default at issuance time)
  * when the input doesn't specify a value.
@@ -795,7 +805,7 @@ function buildSeedRow(input: OAuthResourceInput, now: Date) {
 		customClaims: input.customClaims ?? null,
 		dpopBoundAccessTokensRequired: input.dpopBoundAccessTokensRequired ?? false,
 		disabled: input.disabled ?? false,
-		policyVersion: 1,
+		policyVersion: RESOURCE_POLICY_VERSION,
 		metadata: input.metadata ?? null,
 		createdAt: now,
 		updatedAt: now,
@@ -832,8 +842,10 @@ function buildSeedUpdate(
 		update.signingAlgorithm = input.signingAlgorithm;
 	if (input.signingKeyId !== undefined)
 		update.signingKeyId = input.signingKeyId;
-	if (input.allowedScopes !== undefined)
+	if (input.allowedScopes !== undefined) {
 		update.allowedScopes = input.allowedScopes;
+		update.policyVersion = RESOURCE_POLICY_VERSION;
+	}
 	if (input.customClaims !== undefined)
 		update.customClaims = input.customClaims;
 	if (input.dpopBoundAccessTokensRequired !== undefined) {

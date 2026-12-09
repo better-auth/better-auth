@@ -1,7 +1,11 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError, getSessionFromCtx } from "better-auth/api";
-import { assertIdentifierValid, invalidateResourceCache } from "../resources";
+import {
+	assertIdentifierValid,
+	invalidateResourceCache,
+	RESOURCE_POLICY_VERSION,
+} from "../resources";
 import type {
 	OAuthOptions,
 	OAuthResource,
@@ -68,7 +72,7 @@ function buildResourceRow(input: OAuthResourceInput, now: Date) {
 		customClaims: input.customClaims ?? null,
 		dpopBoundAccessTokensRequired: input.dpopBoundAccessTokensRequired ?? false,
 		disabled: input.disabled ?? false,
-		policyVersion: 1,
+		policyVersion: RESOURCE_POLICY_VERSION,
 		metadata: input.metadata ?? null,
 		createdAt: now,
 		updatedAt: now,
@@ -194,6 +198,9 @@ export async function updateResourceEndpoint(
 		if (Object.prototype.hasOwnProperty.call(ctx.body, key)) {
 			update[key] = ctx.body[key];
 		}
+	}
+	if (Object.prototype.hasOwnProperty.call(update, "allowedScopes")) {
+		update.policyVersion = RESOURCE_POLICY_VERSION;
 	}
 
 	await ctx.context.adapter.update<OAuthResource>({
