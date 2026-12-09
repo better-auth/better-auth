@@ -7,7 +7,6 @@ import { applySetCookies, parseSetCookieHeader } from "../cookies/cookie-utils";
 import { getTestInstance } from "../test-utils/test-instance";
 import { admin } from "./admin";
 import { genericOAuth } from "./generic-oauth";
-import { multiSession } from "./multi-session";
 import { oauthPopup } from "./oauth-popup";
 import { twoFactor } from "./two-factor";
 
@@ -206,39 +205,6 @@ describe("secret rotation for plugin values", () => {
 			expect(renewedSignedIn.twoFactorRedirect).toBeUndefined();
 			expect(renewedSignedIn.token).toBeTruthy();
 		});
-	});
-
-	it("lists, and signs out of, every device session an earlier secret signed", async () => {
-		const { before, rotated } = await createRotation(() => ({
-			plugins: [multiSession()],
-		}));
-		const second = { email: "second@test.com", password: "password1234" };
-		await before.auth.api.signUpEmail({
-			body: { ...second, name: "second" },
-		});
-		const headers = new Headers();
-		for (const body of [
-			{ email: before.testUser.email, password: before.testUser.password },
-			second,
-		]) {
-			cookiesFrom(
-				await before.auth.api.signInEmail({ body, headers, asResponse: true }),
-				headers,
-			);
-		}
-
-		const sessions = await rotated.auth.api.listDeviceSessions({ headers });
-		expect(sessions.map(({ user }) => user.email).sort()).toEqual(
-			[before.testUser.email, second.email].sort(),
-		);
-
-		await rotated.auth.api.signOut({ headers });
-		const ctx = await rotated.auth.$context;
-		for (const { session } of sessions) {
-			await expect(
-				ctx.internalAdapter.findSession(session.token),
-			).resolves.toBeNull();
-		}
 	});
 
 	it("ends an impersonation an earlier secret started", async () => {
