@@ -16,7 +16,10 @@ import {
 	tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { encodeDeterministicId } from "@better-auth/core/db/internal";
+import {
+	encodeDeterministicIdCandidates,
+	isValueTooLong,
+} from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
 import {
@@ -1983,6 +1986,10 @@ export const createInternalAdapter = (
 		 * The database path is atomic: the primary key turns the INSERT into the
 		 * first-writer-wins gate, and a duplicate is detected portably by
 		 * re-reading the row rather than matching adapter-specific errors.
+		 * The full id is tried first so markers keep colliding with releases that
+		 * store it. The 36-character id is checked before and inserted only when
+		 * the id column rejects the full id as too long, as a CLI-generated
+		 * `varchar(36)` column does on MySQL and SQL Server.
 		 * Secondary-storage-only verification cannot enforce the deterministic
 		 * primary-key gate, so this operation fails closed unless verification is
 		 * backed by the database.
@@ -2003,7 +2010,7 @@ export const createInternalAdapter = (
 				);
 			}
 
-			const reservationId = encodeDeterministicId(
+			const [fullId, shortId] = encodeDeterministicIdCandidates(
 				new Uint8Array(
 					await createHash("SHA-256").digest(
 						new TextEncoder().encode("reserve:" + data.identifier),
@@ -2020,12 +2027,17 @@ export const createInternalAdapter = (
 				data.identifier,
 				storageOption,
 			);
+			const findMarker = (id: string) =>
+				adapter.findOne<Verification>({
+					model: "verification",
+					where: [{ field: "id", value: id }],
+				});
 
-			try {
-				await adapter.create({
+			const createMarker = (id: string) =>
+				adapter.create({
 					model: "verification",
 					data: {
-						id: reservationId,
+						id,
 						identifier: storedIdentifier,
 						value: data.value,
 						expiresAt: data.expiresAt,
@@ -2034,16 +2046,47 @@ export const createInternalAdapter = (
 					},
 					forceAllowId: true,
 				});
+
+			// A column widened while short-id markers are still valid would
+			// otherwise accept the full id beside them.
+			if (shortId && (await findMarker(shortId))) return false;
+
+			let reservationId = fullId;
+			try {
+				const created = await createMarker(fullId);
+				if (created) {
+					reservationId = created.id;
+				} else if (shortId) {
+					// MySQL without strict mode stores the full id truncated to the
+					// short id, so its read-back by the full id finds no row.
+					reservationId = shortId;
+				}
 			} catch (error) {
-				// A create error is ambiguous across adapters: confirm it was a
-				// duplicate (the row exists) rather than a real failure before
-				// reporting "lost".
-				const existing = await adapter.findOne<Verification>({
-					model: "verification",
-					where: [{ field: "id", value: reservationId }],
-				});
-				if (existing) return false;
-				throw error;
+				// Only a column too narrow for the full id moves to the short id.
+				// No copy can have stored the full id there. After any other
+				// failure, such as a busy database, a concurrent copy may hold the
+				// full id, so reserving the short id could let both copies win.
+				if (shortId && isValueTooLong(error)) {
+					reservationId = shortId;
+					try {
+						await createMarker(shortId);
+					} catch (shortError) {
+						if (await findMarker(shortId)) return false;
+						throw shortError;
+					}
+				} else {
+					// A create error is ambiguous across adapters: confirm it was a
+					// duplicate (the row exists) rather than a real failure before
+					// reporting "lost". MySQL without strict mode collides on the
+					// truncated short id.
+					if (
+						(await findMarker(fullId)) ||
+						(shortId && (await findMarker(shortId)))
+					) {
+						return false;
+					}
+					throw error;
+				}
 			}
 
 			if (secondaryStorage) {
