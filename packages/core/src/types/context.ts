@@ -316,6 +316,12 @@ export interface InternalAdapter<
 	 * wins. The database path is atomic via the primary key. Secondary-storage-only
 	 * verification is not supported for reservation and runtime implementations
 	 * should fail closed unless verification is backed by the database.
+	 *
+	 * The marker commits outside any transaction opened with
+	 * `runWithTransaction`, so a rollback of the caller's work does not release
+	 * it. Reserve before opening a transaction: on a store with a single
+	 * connection, a reservation inside a transaction waits for the connection
+	 * that transaction holds.
 	 */
 	reserveVerificationValue(data: {
 		identifier: string;

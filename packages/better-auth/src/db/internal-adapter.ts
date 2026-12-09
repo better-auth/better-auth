@@ -16,7 +16,10 @@ import {
 	tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { encodeDeterministicId } from "@better-auth/core/db/internal";
+import {
+	encodeDeterministicId,
+	isUniqueViolation,
+} from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
 import {
@@ -1981,8 +1984,8 @@ export const createInternalAdapter = (
 		 * encoded by `encodeDeterministicId` so the configured id strategy keeps
 		 * it; see its note on `generateId: "serial"`).
 		 * The database path is atomic: the primary key turns the INSERT into the
-		 * first-writer-wins gate, and a duplicate is detected portably by
-		 * re-reading the row rather than matching adapter-specific errors.
+		 * first-writer-wins gate. A recognized unique violation reports the
+		 * duplicate; any other insert error is confirmed by re-reading the row.
 		 * Secondary-storage-only verification cannot enforce the deterministic
 		 * primary-key gate, so this operation fails closed unless verification is
 		 * backed by the database.
@@ -1991,6 +1994,12 @@ export const createInternalAdapter = (
 		 * duplicate primary key on insert, which every real database enforces. The
 		 * in-memory adapter does not enforce primary-key uniqueness, so reservation
 		 * is best-effort there (it is intended for development and tests).
+		 *
+		 * The marker is written through the base adapter, outside any transaction
+		 * opened with `runWithTransaction`, so it commits on its own and survives
+		 * a rollback of the caller's work. Reserve before opening a transaction:
+		 * on a store with a single connection, a reservation inside a transaction
+		 * waits for the connection that transaction holds.
 		 */
 		reserveVerificationValue: async (data: {
 			identifier: string;
@@ -2035,13 +2044,18 @@ export const createInternalAdapter = (
 					forceAllowId: true,
 				});
 			} catch (error) {
-				// A create error is ambiguous across adapters: confirm it was a
-				// duplicate (the row exists) rather than a real failure before
-				// reporting "lost".
-				const existing = await adapter.findOne<Verification>({
-					model: "verification",
-					where: [{ field: "id", value: reservationId }],
-				});
+				// A lock holder may delete its row before a lookup could confirm
+				// the duplicate, so a recognized key conflict decides on its own.
+				if (isUniqueViolation(error)) return false;
+				// Other adapters report duplicates in their own shape: confirm the
+				// row exists before reporting "lost", and keep the insert error when
+				// the lookup cannot tell.
+				const existing = await adapter
+					.findOne<Verification>({
+						model: "verification",
+						where: [{ field: "id", value: reservationId }],
+					})
+					.catch(() => null);
 				if (existing) return false;
 				throw error;
 			}

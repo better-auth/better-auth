@@ -3032,6 +3032,94 @@ describe("internal adapter test", async () => {
 			).rejects.toThrow(/requires database-backed verification storage/);
 		});
 
+		async function makeContext() {
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			return init(opts);
+		}
+
+		it("returns false when the holder releases the marker before the duplicate is confirmed", async () => {
+			const ctx = await makeContext();
+			const reserve = () =>
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:released-lock",
+					value: "holder",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+			expect(await reserve()).toBe(true);
+
+			// The holder deletes its marker between the contender's failed insert
+			// and any follow-up read.
+			const create = ctx.adapter.create.bind(ctx.adapter);
+			vi.spyOn(ctx.adapter, "create").mockImplementation(async (args) => {
+				try {
+					return await create(args);
+				} catch (error) {
+					await ctx.internalAdapter.deleteVerificationByIdentifier(
+						"reserve:released-lock",
+					);
+					throw error;
+				}
+			});
+
+			expect(await reserve()).toBe(false);
+			expect(
+				await ctx.internalAdapter.findVerificationValue(
+					"reserve:released-lock",
+				),
+			).toBeNull();
+		});
+
+		it("rethrows the insert error when the duplicate lookup also fails", async () => {
+			const ctx = await makeContext();
+			const insertError = new Error("insert failed");
+			vi.spyOn(ctx.adapter, "create").mockRejectedValue(insertError);
+			vi.spyOn(ctx.adapter, "findOne").mockRejectedValue(
+				new Error("lookup failed"),
+			);
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:insert-error",
+					value: "jti",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toBe(insertError);
+		});
+
+		it("commits the marker outside the caller's transaction", async () => {
+			const ctx = await makeContext();
+			// A transaction handle that fails every write, as a PostgreSQL
+			// transaction does after a failed statement.
+			const aborted = new Error("current transaction is aborted");
+			const trx = {
+				...ctx.adapter,
+				create: () => Promise.reject(aborted),
+				findOne: () => Promise.reject(aborted),
+			};
+			vi.spyOn(ctx.adapter, "transaction").mockImplementation((callback) =>
+				callback(trx as Parameters<typeof callback>[0]),
+			);
+			const reserve = () =>
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:in-transaction",
+					value: "jti",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+
+			const rolledBack = new Error("roll back the caller's work");
+			await expect(
+				runWithTransaction(ctx.adapter, async () => {
+					expect(await reserve()).toBe(true);
+					expect(await reserve()).toBe(false);
+					throw rolledBack;
+				}),
+			).rejects.toBe(rolledBack);
+			expect(await reserve()).toBe(false);
+		});
+
 		/**
 		 * @see https://github.com/better-auth/better-auth/issues/10624
 		 */
