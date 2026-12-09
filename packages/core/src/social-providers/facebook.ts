@@ -10,8 +10,8 @@ import {
 	validateAuthorizationCode,
 } from "../oauth2";
 import {
-	DEFAULT_OAUTH_FETCH_TIMEOUT_MS,
 	fetchRefusingRedirects,
+	withOAuthTimeout,
 } from "../oauth2/reject-redirects";
 export interface FacebookGraphProfile {
 	id: string;
@@ -173,6 +173,7 @@ export const facebook = (options: FacebookOptions) => {
 							clientId: options.clientId,
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
+							timeout: options.timeout,
 						},
 						tokenEndpoint:
 							"https://graph.facebook.com/v24.0/oauth/access_token",
@@ -258,15 +259,20 @@ export const facebook = (options: FacebookOptions) => {
 				"picture",
 				...(options?.fields || []),
 			];
-			const { data: profile, error } = await betterFetch<FacebookGraphProfile>(
-				"https://graph.facebook.com/me?fields=" + fields.join(","),
-				{
-					auth: {
-						type: "Bearer",
-						token: accessToken,
-					},
-					timeout: options?.timeout ?? DEFAULT_OAUTH_FETCH_TIMEOUT_MS,
-				},
+			const { data: profile, error } = await withOAuthTimeout(
+				options?.timeout,
+				undefined,
+				(signal) =>
+					betterFetch<FacebookGraphProfile>(
+						"https://graph.facebook.com/me?fields=" + fields.join(","),
+						{
+							auth: {
+								type: "Bearer",
+								token: accessToken,
+							},
+							signal,
+						},
+					),
 			);
 			if (error) {
 				return null;

@@ -349,7 +349,8 @@ export type ProviderOptions<Profile extends object = object> = {
 	disableIdTokenSignIn?: boolean | undefined;
 	/**
 	 * Request timeout in milliseconds for server-side OAuth requests
-	 * (token exchange, token refresh, and userinfo fetches).
+	 * (token exchange, token refresh, client-credentials, and provider
+	 * key-set/profile fetches that forward it).
 	 *
 	 * @default 10000
 	 */
