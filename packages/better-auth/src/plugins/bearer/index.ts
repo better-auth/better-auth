@@ -5,6 +5,7 @@ import { serializeSignedCookie } from "better-call";
 import { parseSetCookieHeader } from "../../cookies";
 import { setRequestCookie } from "../../cookies/cookie-utils";
 import { verifyWithSecrets } from "../../crypto";
+import { getHmacKey } from "../../crypto/hmac-key";
 import { PACKAGE_VERSION } from "../../version";
 
 declare module "@better-auth/core" {
@@ -91,7 +92,7 @@ export const bearer = (options?: BearerOptions | undefined) => {
 								try {
 									return (
 										(await createHMAC("SHA-256", "base64urlnopad").verify(
-											secret,
+											await getHmacKey(secret),
 											value!,
 											signature!,
 										)) || false
