@@ -11,7 +11,14 @@ async function setup(options?: PasskeyOptions) {
 	const instance = await getTestInstance({
 		baseURL: ORIGIN,
 		plugins: [
-			passkey({ ...options, stepUp: { enabled: true, ...options?.stepUp } }),
+			passkey({
+				...options,
+				stepUp: {
+					enabled: true,
+					authorizeFirstPasskey: async () => true,
+					...options?.stepUp,
+				},
+			}),
 		],
 	});
 	const { auth, client, cookieSetter } = instance;
@@ -187,6 +194,91 @@ describe("passkey step-up", () => {
 
 		expect(result.error?.status).toBe(400);
 		expect(result.error).toMatchObject({ code: "NO_PASSKEYS_REGISTERED" });
+	});
+
+	it("requires authorizeFirstPasskey when confirmations are enabled", () => {
+		expect(() => passkey({ stepUp: { enabled: true } })).toThrow(
+			"stepUp.authorizeFirstPasskey is required",
+		);
+	});
+
+	it("does not let a stolen session add a first passkey and confirm with it", async () => {
+		const authorizeFirstPasskey = vi.fn(async () => false);
+		const { client, cookieSetter, headers, user, requestStepUp, context } =
+			await setup({ stepUp: { authorizeFirstPasskey } });
+
+		const options = await client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		expect(options.error).toMatchObject({
+			code: "FIRST_PASSKEY_AUTHORIZATION_REQUIRED",
+			status: 403,
+		});
+		expect(authorizeFirstPasskey).toHaveBeenCalledOnce();
+		expect(
+			await context.adapter.count({
+				model: "passkey",
+				where: [{ field: "userId", value: user.id }],
+			}),
+		).toBe(0);
+		expect((await requestStepUp(headers)).error).toMatchObject({
+			code: "NO_PASSKEYS_REGISTERED",
+		});
+	});
+
+	it("passes the user and context to authorizeFirstPasskey", async () => {
+		const authorizeFirstPasskey = vi.fn(async () => true);
+		const { client, cookieSetter, headers, user, registerPasskey } =
+			await setup({ stepUp: { authorizeFirstPasskey } });
+
+		await client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			query: { context: "signed-proof" },
+			onResponse: cookieSetter(headers),
+		});
+		expect(authorizeFirstPasskey).toHaveBeenCalledWith(
+			expect.objectContaining({
+				user: expect.objectContaining({ id: user.id }),
+				context: "signed-proof",
+			}),
+		);
+
+		await registerPasskey(headers);
+		const calls = authorizeFirstPasskey.mock.calls.length;
+		const second = await client.$fetch<{ stepUp?: unknown }>(
+			"/passkey/generate-register-options",
+			{ method: "GET", headers, onResponse: cookieSetter(headers) },
+		);
+		expect(second.data?.stepUp).toBeDefined();
+		expect(authorizeFirstPasskey.mock.calls.length).toBe(calls);
+	});
+
+	it("skips authorizeFirstPasskey for a registration resolveUser authorizes", async () => {
+		const authorizeFirstPasskey = vi.fn(async () => false);
+		const { client, cookieSetter } = await setup({
+			stepUp: { authorizeFirstPasskey },
+			registration: {
+				requireSession: false,
+				resolveUser: async () => ({ id: "new-user", name: "new-user" }),
+			},
+		});
+		const anonymous = new Headers({ origin: ORIGIN });
+
+		const options = await client.$fetch<{ challenge: string }>(
+			"/passkey/generate-register-options",
+			{
+				method: "GET",
+				headers: anonymous,
+				onResponse: cookieSetter(anonymous),
+			},
+		);
+
+		expect(options.error).toBeNull();
+		expect(options.data?.challenge).toBeTruthy();
+		expect(authorizeFirstPasskey).not.toHaveBeenCalled();
 	});
 
 	it("keeps confirmations off by default", async () => {
