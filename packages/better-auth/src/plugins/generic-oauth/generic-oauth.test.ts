@@ -6496,6 +6496,27 @@ describe("oauth2", async () => {
 			expect((await verify(await hs256()))?.user.email).toBe("hmac@test.com");
 		});
 
+		it("fails initialization when idTokenSignedResponseAlg is set without discoveryUrl", async () => {
+			await expect(
+				getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "static-idp",
+									clientId,
+									clientSecret: hmacSecret,
+									authorizationUrl: "https://static-idp.test/authorize",
+									tokenUrl: "https://static-idp.test/token",
+									idTokenSignedResponseAlg: "HS256",
+								},
+							],
+						}),
+					],
+				}),
+			).rejects.toThrow('Provider "static-idp": requires verified ID tokens');
+		});
+
 		it("skips a provider with idTokenSignedResponseAlg when discovery has no jwks_uri", async () => {
 			const { provider } = await hmacProvider(
 				"no-jwks-idp",

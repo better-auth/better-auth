@@ -1,6 +1,5 @@
 import type { Awaitable } from "@better-auth/core";
 import type {
-	ClientAssertionSigningAlgorithm,
 	OAuth2Tokens,
 	OAuth2UserInfo,
 	OAuthAccountKeyContext,
@@ -9,12 +8,24 @@ import type {
 	TokenEndpointAuth,
 } from "@better-auth/core/oauth2";
 
-/** JWS algorithms a provider can sign ID tokens with (RFC 7518 §3.1). */
+/**
+ * JWS algorithms a provider can sign ID tokens with: those in RFC 7518 §3.1,
+ * plus EdDSA (RFC 8037 §3.1).
+ */
 type IdTokenSigningAlgorithm =
-	| ClientAssertionSigningAlgorithm
 	| "HS256"
 	| "HS384"
-	| "HS512";
+	| "HS512"
+	| "RS256"
+	| "RS384"
+	| "RS512"
+	| "ES256"
+	| "ES384"
+	| "ES512"
+	| "PS256"
+	| "PS384"
+	| "PS512"
+	| "EdDSA";
 
 /** Raw profile returned by a Generic OAuth provider. */
 export type GenericOAuthUserInfo = Omit<OAuth2UserInfo, "id"> & {
