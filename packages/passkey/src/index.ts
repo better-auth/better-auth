@@ -9,10 +9,12 @@ import {
 	deletePasskey,
 	generatePasskeyAuthenticationOptions,
 	generatePasskeyRegistrationOptions,
+	generatePasskeyStepUpOptions,
 	listPasskeys,
 	updatePasskey,
 	verifyPasskeyAuthentication,
 	verifyPasskeyRegistration,
+	verifyPasskeyStepUp,
 } from "./routes";
 import { schema } from "./schema";
 import type { Passkey, PasskeyOptions } from "./types";
@@ -134,8 +136,12 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 				}),
 			verifyPasskeyRegistration: verifyPasskeyRegistration(opts),
 			verifyPasskeyAuthentication: verifyPasskeyAuthentication(opts),
+			generatePasskeyStepUpOptions: generatePasskeyStepUpOptions(opts, {
+				maxAgeInSeconds: MAX_AGE_IN_SECONDS,
+			}),
+			verifyPasskeyStepUp: verifyPasskeyStepUp(opts),
 			listPasskeys,
-			deletePasskey,
+			deletePasskey: deletePasskey(opts),
 			updatePasskey,
 		},
 		schema: mergeSchema(schema, options?.schema),

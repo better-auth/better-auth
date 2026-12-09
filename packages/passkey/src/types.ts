@@ -153,6 +153,51 @@ export interface PasskeyAuthenticationOptions {
 		| undefined;
 }
 
+export interface PasskeyStepUpOptions {
+	/**
+	 * Let signed-in users confirm actions with a passkey. A user who already
+	 * has a passkey must then confirm with one of them before adding or
+	 * deleting a passkey, so a session alone cannot add a passkey that passes
+	 * confirmations. A user who loses every passkey cannot change them while
+	 * this is on, so give them a recovery path, such as deleting their
+	 * passkeys after they verify another way.
+	 *
+	 * @default false
+	 */
+	enabled?: boolean | undefined;
+	/**
+	 * User verification (biometric or PIN) to request and enforce when a
+	 * signed-in user confirms an action with a passkey. With `"preferred"` or
+	 * `"discouraged"`, a security key without a PIN can confirm, which proves
+	 * only that the key is present.
+	 *
+	 * @default "required"
+	 */
+	userVerification?: UserVerificationRequirement | undefined;
+	/**
+	 * Optional WebAuthn extensions to include in step-up options.
+	 */
+	extensions?: PasskeyExtensionsResolver | undefined;
+	/**
+	 * Called after a passkey confirms an action and before its signature
+	 * counter is saved. Throw an `APIError` to reject the confirmation.
+	 * Confirmations to add or delete a passkey use the actions `"add-passkey"`
+	 * and `"delete-passkey"`.
+	 */
+	afterVerification?:
+		| ((args: {
+				ctx: GenericEndpointContext;
+				verification: VerifiedAuthenticationResponse;
+				passkey: Passkey;
+				clientData: AuthenticationResponseJSON;
+				/**
+				 * The action the options were requested for, if any.
+				 */
+				action: string | undefined;
+		  }) => Awaitable<void>)
+		| undefined;
+}
+
 export interface PasskeyOptions {
 	/**
 	 * A unique identifier for your website. 'localhost' is okay for
@@ -238,6 +283,10 @@ export interface PasskeyOptions {
 	 * Authentication behavior overrides
 	 */
 	authentication?: PasskeyAuthenticationOptions | undefined;
+	/**
+	 * Behavior when a signed-in user confirms a sensitive action with a passkey
+	 */
+	stepUp?: PasskeyStepUpOptions | undefined;
 }
 
 export type Passkey = {
