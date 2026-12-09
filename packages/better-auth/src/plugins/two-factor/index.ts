@@ -16,7 +16,6 @@ import {
 	sessionMiddleware,
 } from "../../api";
 import { deleteSessionCookie, expireCookie } from "../../cookies";
-import { symmetricEncrypt } from "../../crypto";
 import { generateRandomString } from "../../crypto/random";
 import { mergeSchema } from "../../db/schema";
 import { shouldRequirePassword, validatePassword } from "../../utils/password";
@@ -32,7 +31,7 @@ import { TWO_FACTOR_ERROR_CODES } from "./error-code";
 import { otp2fa } from "./otp";
 import { schema } from "./schema";
 import { replaceSession } from "./session";
-import { resolveTOTPOptions, totp2fa } from "./totp";
+import { encodeTOTPSecret, resolveTOTPOptions, totp2fa } from "./totp";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -338,10 +337,11 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						backupCodeOptions,
 					);
 					const secret = generateRandomString(32);
-					const encryptedSecret = await symmetricEncrypt({
-						key: ctx.context.secretConfig,
-						data: secret,
-					});
+					const encryptedSecret = await encodeTOTPSecret(
+						ctx,
+						secret,
+						options?.totpOptions,
+					);
 					if (options?.skipVerificationOnEnable) {
 						const updatedUser = await ctx.context.internalAdapter.updateUser(
 							user.id,
