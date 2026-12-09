@@ -32,7 +32,22 @@ import {
 } from "vitest";
 import * as z from "zod";
 import { oauthProviderClient } from "./client";
+import { checkBackchannelLogoutTarget } from "./logout";
 import { oauthProvider } from "./oauth";
+
+const { lookupMock } = vi.hoisted(() => ({
+	lookupMock:
+		vi.fn<
+			(
+				hostname: string,
+				options?: { all?: boolean },
+			) => Promise<Array<{ address: string; family: number }>>
+		>(),
+}));
+
+vi.mock("node:dns/promises", () => ({
+	lookup: lookupMock,
+}));
 
 interface ReceivedLogoutRequest {
 	contentType: string | undefined;
@@ -108,6 +123,7 @@ describe("oauth back-channel logout", async () => {
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: baseUrl,
+		trustedOrigins: ["https://trusted-rp.example.com"],
 		database: memoryAdapter(database),
 		databaseHooks: {
 			session: {
@@ -232,6 +248,8 @@ describe("oauth back-channel logout", async () => {
 	});
 	beforeEach(async () => {
 		shouldVetoSessionDeletion = false;
+		lookupMock.mockReset();
+		lookupMock.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
 		rp = await startMockRp();
 		const networkFetch = globalThis.fetch.bind(globalThis);
 		vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
@@ -241,11 +259,17 @@ describe("oauth back-channel logout", async () => {
 					: input instanceof URL
 						? input.href
 						: input.url;
-			if (requestedUrl.startsWith(rp.publicUrl)) {
-				return networkFetch(
-					`${rp.url}${requestedUrl.slice(rp.publicUrl.length)}`,
-					init,
-				);
+			for (const prefix of [
+				rp.publicUrl,
+				"https://93.184.216.34",
+				"https://trusted-rp.example.com",
+			]) {
+				if (requestedUrl.startsWith(prefix)) {
+					return networkFetch(
+						`${rp.url}${requestedUrl.slice(prefix.length)}`,
+						init,
+					);
+				}
 			}
 			return networkFetch(input, init);
 		});
@@ -726,6 +750,83 @@ describe("oauth back-channel logout", async () => {
 				expect(token.revoked).toBeInstanceOf(Date);
 			}
 		}
+	});
+
+	it("skips delivery when the host resolves to a loopback or private address and still revokes tokens", async () => {
+		lookupMock.mockResolvedValue([
+			{ address: "93.184.216.34", family: 4 },
+			{ address: "127.0.0.1", family: 4 },
+		]);
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(0);
+		const tokens = await readClientTokenRevocation(oauthClient.client_id);
+		expect(tokens.accessTokens.length).toBeGreaterThan(0);
+		for (const token of tokens.accessTokens) {
+			expect(token.revoked).toBeInstanceOf(Date);
+		}
+	});
+
+	it("skips delivery when DNS lookup fails", async () => {
+		lookupMock.mockRejectedValue(
+			Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }),
+		);
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(0);
+		const tokens = await readClientTokenRevocation(oauthClient.client_id);
+		expect(tokens.accessTokens.length).toBeGreaterThan(0);
+		for (const token of tokens.accessTokens) {
+			expect(token.revoked).toBeInstanceOf(Date);
+		}
+	});
+
+	it("delivers normally to a public IP literal without DNS lookup", async () => {
+		const oauthClient = await registerClient({
+			backchannel_logout_uri: "https://93.184.216.34/logout/backchannel",
+		});
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+		await waitForDispatches();
+
+		expect(rp.received).toHaveLength(1);
+		expect(lookupMock).not.toHaveBeenCalled();
+	});
+
+	it("skips cleanly without hanging when the abort signal is already aborted", async () => {
+		lookupMock.mockImplementation(() => new Promise(() => {}));
+		const ctx = await auth.$context;
+
+		const rejection = await checkBackchannelLogoutTarget(
+			"https://rp.example.com/logout/backchannel",
+			ctx,
+			AbortSignal.abort(),
+		);
+
+		expect(rejection).toContain("aborted");
+		expect(lookupMock).not.toHaveBeenCalled();
+	});
+
+	it("skips DNS resolution for a trusted origin", async () => {
+		lookupMock.mockResolvedValue([{ address: "10.0.0.1", family: 4 }]);
+		const oauthClient = await registerClient({
+			backchannel_logout_uri:
+				"https://trusted-rp.example.com/logout/backchannel",
+		});
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+		await waitForDispatches();
+
+		expect(rp.received).toHaveLength(1);
+		expect(lookupMock).not.toHaveBeenCalled();
 	});
 });
 
