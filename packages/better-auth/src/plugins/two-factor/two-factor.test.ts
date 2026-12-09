@@ -1466,6 +1466,92 @@ describe("trust device server-side validation", async () => {
 	});
 });
 
+describe("trusted device rotation", () => {
+	it("lets one concurrent sign-in skip the second factor per trusted-device cookie", async () => {
+		let OTP = "";
+		const { auth, signInWithTestUser, testUser } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					delete: {
+						// Yield between the read and the delete, as a networked driver does.
+						before: () => new Promise((resolve) => setTimeout(resolve, 5)),
+					},
+				},
+			},
+			plugins: [
+				twoFactor({
+					otpOptions: {
+						sendOTP({ otp }) {
+							OTP = otp;
+						},
+					},
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.enableTwoFactor({
+			body: { password: testUser.password, method: "otp" },
+			headers,
+		});
+		const challenge = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			asResponse: true,
+		});
+		const challengeHeaders = convertSetCookieToCookie(challenge.headers);
+		await auth.api.sendTwoFactorOTP({ headers: challengeHeaders, body: {} });
+		const verified = await auth.api.verifyTwoFactorOTP({
+			headers: challengeHeaders,
+			body: { code: OTP, trustDevice: true },
+			asResponse: true,
+		});
+		const trustCookie = parseSetCookieHeader(
+			verified.headers.get("set-cookie") ?? "",
+		).get("better-auth.trust_device")?.value;
+		expect(trustCookie).toBeTruthy();
+
+		const signIn = () =>
+			auth.handler(
+				new Request("http://localhost:3000/api/auth/sign-in/email", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						origin: "http://localhost:3000",
+						cookie: `better-auth.trust_device=${trustCookie}`,
+					},
+					body: JSON.stringify({
+						email: testUser.email,
+						password: testUser.password,
+					}),
+				}),
+			);
+		const responses = await Promise.all(Array.from({ length: 8 }, signIn));
+
+		expect(responses.map((response) => response.status)).toEqual(
+			Array(8).fill(200),
+		);
+		const bodies: { twoFactorRedirect?: boolean }[] = await Promise.all(
+			responses.map((response) => response.json()),
+		);
+		const challenged = bodies.filter((body) => body.twoFactorRedirect);
+		expect(challenged).toHaveLength(7);
+		const skipped = responses.filter(
+			(response) =>
+				parseSetCookieHeader(response.headers.get("set-cookie") ?? "").get(
+					"better-auth.session_token",
+				)?.value,
+		);
+		expect(skipped).toHaveLength(1);
+		const ctx = await auth.$context;
+		const verifications = await ctx.adapter.findMany<{ identifier: string }>({
+			model: "verification",
+		});
+		const trustRecords = verifications.filter(({ identifier }) =>
+			identifier.startsWith("trust-device-"),
+		);
+		expect(trustRecords).toHaveLength(1);
+	});
+});
+
 describe("trustDeviceMaxAge", async () => {
 	const customMaxAge = 7 * 24 * 60 * 60; // 7 days instead of default 30
 
