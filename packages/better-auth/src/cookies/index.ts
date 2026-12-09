@@ -15,6 +15,7 @@ import { binary } from "@better-auth/utils/binary";
 import { createHMAC } from "@better-auth/utils/hmac";
 import type { CookieOptions } from "better-call";
 import type { JSONWebKeySet, JWTPayload } from "jose";
+import { isSessionOutsideStore } from "../api/state/session-source";
 import { shouldBindAccountCookieToSessionUser } from "../context/store-capabilities";
 import {
 	signJWT as signSecretJWT,
@@ -165,6 +166,11 @@ export async function setCookieCache(
 	if (!ctx.context.options.session?.cookieCache?.enabled) {
 		return;
 	}
+	// A session built outside the store is authenticated on every request, and
+	// a cached copy would outlive its credential.
+	if (await isSessionOutsideStore(session.session.token)) {
+		return;
+	}
 
 	const filteredSession = filterOutputFields(
 		session.session,
@@ -275,6 +281,34 @@ export async function setCookieCache(
 	}
 }
 
+async function verifyCompactCookieCache(value: string, secret: string) {
+	const text = binary.decode(base64Url.decode(value));
+	const parsed = parseCompactCookieCache(safeJSONParse(text));
+	if (!parsed) {
+		return null;
+	}
+	// The signature covers the payload as serialized after parsing, so only
+	// text that serializes back unchanged carries the values that were signed.
+	const serialized = JSON.stringify({
+		session: parsed.session,
+		expiresAt: parsed.expiresAt,
+		signature: parsed.signature,
+	});
+	if (serialized !== text) {
+		return null;
+	}
+
+	const valid = await createHMAC("SHA-256", "base64urlnopad").verify(
+		secret,
+		JSON.stringify({
+			...parsed.session,
+			expiresAt: parsed.expiresAt,
+		}),
+		parsed.signature,
+	);
+	return valid ? parsed : null;
+}
+
 export async function decodeCookieCache(
 	ctx: GenericEndpointContext,
 	value: string,
@@ -325,22 +359,8 @@ export async function decodeCookieCache(
 		};
 	}
 
-	const parsed = parseCompactCookieCache(
-		safeJSONParse(binary.decode(base64Url.decode(value))),
-	);
+	const parsed = await verifyCompactCookieCache(value, ctx.context.secret);
 	if (!parsed) {
-		return null;
-	}
-
-	const valid = await createHMAC("SHA-256", "base64urlnopad").verify(
-		ctx.context.secret,
-		JSON.stringify({
-			...parsed.session,
-			expiresAt: parsed.expiresAt,
-		}),
-		parsed.signature,
-	);
-	if (!valid) {
 		return null;
 	}
 
@@ -362,6 +382,11 @@ export async function setSessionCookie(
 	dontRememberMe?: boolean | undefined,
 	overrides?: Partial<CookieOptions> | undefined,
 ) {
+	// A session built outside the store, such as one from an API key, lasts
+	// only for the request that authenticated it.
+	if (await isSessionOutsideStore(session.session.token)) {
+		return;
+	}
 	const dontRememberMeCookie = await ctx.getSignedCookie(
 		ctx.context.authCookies.dontRememberToken.name,
 		ctx.context.secret,
@@ -740,21 +765,11 @@ export const getCookieCache = async <
 				);
 			}
 			// Use compact strategy (or legacy base64-hmac)
-			const sessionDataPayload = parseCompactCookieCache(
-				safeJSONParse(binary.decode(base64Url.decode(sessionData))),
+			const sessionDataPayload = await verifyCompactCookieCache(
+				sessionData,
+				secret,
 			);
 			if (!sessionDataPayload) {
-				return null;
-			}
-			const isValid = await createHMAC("SHA-256", "base64urlnopad").verify(
-				secret,
-				JSON.stringify({
-					...sessionDataPayload.session,
-					expiresAt: sessionDataPayload.expiresAt,
-				}),
-				sessionDataPayload.signature,
-			);
-			if (!isValid) {
 				return null;
 			}
 			const payload = parseCookieCachePayload(sessionDataPayload.session);
