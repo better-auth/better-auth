@@ -29,7 +29,12 @@ import { createInternalAdapter } from "../db/internal-adapter";
 import { DEFAULT_SECRET } from "../utils/constants";
 import { isPromise } from "../utils/is-promise";
 import { checkPassword } from "../utils/password";
-import { getBaseURL, isDynamicBaseURLConfig } from "../utils/url";
+import {
+	getBaseURL,
+	getConfiguredBaseURL,
+	getOrigin,
+	isDynamicBaseURLConfig,
+} from "../utils/url";
 import {
 	getInternalPlugins,
 	getTrustedOrigins,
@@ -146,12 +151,18 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 		}
 	}
 
-	const baseURL = isDynamicConfig
+	const configuredBaseURL = isDynamicConfig
 		? undefined
-		: getBaseURL(
+		: getConfiguredBaseURL(
 				typeof options.baseURL === "string" ? options.baseURL : undefined,
 				options.basePath,
 			);
+
+	const baseURL =
+		configuredBaseURL ||
+		(isDynamicConfig
+			? undefined
+			: getBaseURL(undefined, options.basePath, undefined, false));
 
 	if (!baseURL && !isDynamicConfig) {
 		logger.warn(
@@ -287,12 +298,24 @@ Most of the features of Better Auth will not work correctly.`,
 
 	const hasPluginFn = (id: string) => pluginIds.has(id);
 
-	const trustedOrigins = await getTrustedOrigins(options);
+	const initialTrustedOrigins = options.trustedOrigins;
+	const initialBaseURL = options.baseURL;
+	const { trustedOrigins, configuredTrustedOrigins } = await getTrustedOrigins(
+		isDynamicConfig ? options : { ...options, baseURL: configuredBaseURL },
+	);
+	if (baseURL && !configuredBaseURL) {
+		trustedOrigins.unshift(new URL(baseURL).origin);
+	}
 	const trustedProviders = await getTrustedProviders(options);
 
 	const ctx: AuthContext = {
 		appName: options.appName || "Better Auth",
 		baseURL: baseURL || "",
+		baseURLSource: isDynamicConfig
+			? "dynamic-allowed"
+			: configuredBaseURL
+				? "configured"
+				: "inferred",
 		version: getBetterAuthVersion(),
 		socialProviders: providers,
 		options,
@@ -304,13 +327,13 @@ Most of the features of Better Auth will not work correctly.`,
 		},
 		tables,
 		trustedOrigins,
+		configuredTrustedOrigins,
 		trustedProviders,
-		isTrustedOrigin(
-			url: string,
-			settings?: {
-				allowRelativePaths: boolean;
-			},
-		) {
+		isConfiguredTrustedOrigin(url) {
+			const origin = getOrigin(url);
+			return origin !== null && this.configuredTrustedOrigins.includes(origin);
+		},
+		isTrustedOrigin(url, settings) {
 			return this.trustedOrigins.some((origin) =>
 				matchesOriginPattern(url, origin, settings),
 			);
@@ -442,6 +465,28 @@ Most of the features of Better Auth will not work correctly.`,
 	const initOrPromise = runPluginInit(ctx);
 	if (isPromise(initOrPromise)) {
 		await initOrPromise;
+	}
+
+	if (
+		ctx.options.trustedOrigins !== initialTrustedOrigins ||
+		ctx.options.baseURL !== initialBaseURL
+	) {
+		const refreshedOrigins = await getTrustedOrigins(
+			isDynamicBaseURLConfig(ctx.options.baseURL)
+				? ctx.options
+				: {
+						...ctx.options,
+						baseURL:
+							ctx.options.baseURL !== initialBaseURL
+								? ctx.options.baseURL
+								: configuredBaseURL,
+					},
+		);
+		if (baseURL && !configuredBaseURL) {
+			refreshedOrigins.trustedOrigins.unshift(new URL(baseURL).origin);
+		}
+		ctx.trustedOrigins = refreshedOrigins.trustedOrigins;
+		ctx.configuredTrustedOrigins = refreshedOrigins.configuredTrustedOrigins;
 	}
 
 	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);

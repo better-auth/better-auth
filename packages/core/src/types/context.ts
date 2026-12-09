@@ -392,7 +392,13 @@ export type AuthContext<Options extends BetterAuthOptions = BetterAuthOptions> =
 	PluginContext<Options> &
 		InfoContext & {
 			options: Options;
+			/** @internal */
+			baseURLSource: "configured" | "dynamic-allowed" | "inferred";
 			trustedOrigins: string[];
+			/** @internal */
+			configuredTrustedOrigins: string[];
+			/** @internal Checks origins authorized by configuration. */
+			isConfiguredTrustedOrigin: (url: string) => boolean;
 			/**
 			 * Resolved list of trusted providers for account linking.
 			 * Populated from "account.accountLinking.trustedProviders" (supports static array or async function).
