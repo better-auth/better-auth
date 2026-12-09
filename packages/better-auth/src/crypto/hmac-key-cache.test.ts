@@ -138,7 +138,11 @@ describe("HMAC key cache", () => {
 		const token = await new SignJWT({ sub: "b" })
 			.setProtectedHeader({ alg: "HS384" })
 			.sign(new TextEncoder().encode(secret));
+		const spy = vi.spyOn(crypto.subtle, "importKey");
 		expect((await verifyJWT<{ sub: string }>(token, secret))?.sub).toBe("b");
+		expect((await verifyJWT<{ sub: string }>(token, secret))?.sub).toBe("b");
+		// jose imports the raw secret for each HS384 verification.
+		expect(hmacImports(spy)).toHaveLength(2);
 		expect(await verifyJWT(token, secretOf("other"))).toBeNull();
 	});
 });

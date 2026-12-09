@@ -2,4 +2,4 @@
 "better-auth": patch
 ---
 
-Signing and verifying cookies, tokens, and links no longer re-imports the secret on every request.
+Better Auth now reuses the key it imports from a string secret, instead of importing it again each time it signs or verifies a cookie, token, or link.
