@@ -1,4 +1,8 @@
+// cspell:ignore COSEALG
 import type { BetterAuthPlugin } from "@better-auth/core";
+import { BetterAuthError } from "@better-auth/core/error";
+import { supportedCOSEAlgorithmIdentifiers } from "@simplewebauthn/server";
+import { cose } from "@simplewebauthn/server/helpers";
 import { mergeSchema } from "better-auth/db";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import {
@@ -31,7 +35,66 @@ export { PASSKEY_ERROR_CODES } from "./error-codes";
 
 const MAX_AGE_IN_SECONDS = 60 * 5; // 5 minutes
 
+// The SimpleWebAuthn registration defaults omit ES384, which its EC2 verifier supports.
+const { COSEALG } = cose;
+const verifiableAlgorithmIDs = [
+	...supportedCOSEAlgorithmIdentifiers,
+	COSEALG.ES384,
+];
+
+function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
+	if (ids === undefined) return;
+	// With attestation "none", registration only checks the algorithm ID, so an
+	// ID the verifier cannot handle would store passkeys that can never sign in.
+	const unsupported = ids.filter((id) => !verifiableAlgorithmIDs.includes(id));
+	if (ids.length === 0 || unsupported.length > 0) {
+		throw new BetterAuthError(
+			`passkey: registration.supportedAlgorithmIDs must list one or more of ${verifiableAlgorithmIDs.join(", ")}${unsupported.length > 0 ? `; unsupported: ${unsupported.join(", ")}` : ""}`,
+		);
+	}
+	if (new Set(ids).size !== ids.length) {
+		throw new BetterAuthError(
+			"passkey: registration.supportedAlgorithmIDs must not repeat an algorithm",
+		);
+	}
+}
+
+function assertRPIDOptions(options: PasskeyOptions | undefined) {
+	const { rpID, expectedRPID, allowedRPIDs } = options ?? {};
+	const isRPID = (value: unknown) =>
+		typeof value === "string" && !!value.trim();
+	const isRPIDList = (value: unknown) =>
+		Array.isArray(value) && value.length > 0 && value.every(isRPID);
+	// The verifier skips the RP ID check for an empty value.
+	if (
+		expectedRPID !== undefined &&
+		!isRPID(expectedRPID) &&
+		!isRPIDList(expectedRPID)
+	) {
+		throw new BetterAuthError(
+			"passkey: expectedRPID must be a non-empty RP ID or a list of non-empty RP IDs",
+		);
+	}
+	if (allowedRPIDs !== undefined && !isRPIDList(allowedRPIDs)) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs must list one or more non-empty RP IDs",
+		);
+	}
+	if (typeof rpID === "function" && allowedRPIDs === undefined) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs must list every RP ID that the rpID function can return",
+		);
+	}
+	if (typeof rpID !== "function" && allowedRPIDs !== undefined) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs applies only when rpID is a function. To accept responses bound to other RP IDs, use expectedRPID",
+		);
+	}
+}
+
 export const passkey = (options?: PasskeyOptions | undefined) => {
+	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
+	assertRPIDOptions(options);
 	const opts = {
 		origin: null,
 		...options,

@@ -1,3 +1,4 @@
+import type { BetterAuthOptions } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import type { Db } from "mongodb";
 import {
@@ -481,7 +482,7 @@ describe("mongodb-adapter", () => {
 
 	const rateLimitOptions = { rateLimit: { storage: "database" } } as any;
 
-	it("incrementOne applies $inc and $set atomically against the guard filter", async () => {
+	it("incrementOne applies increments and assignments atomically against the guard filter", async () => {
 		const findOneAndUpdate = vi.fn(async () => ({
 			value: { _id: "counter-id", count: 4, lastRequest: 1700000000000 },
 		}));
@@ -508,7 +509,14 @@ describe("mongodb-adapter", () => {
 		});
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
 			{ count: { $lt: 5 } },
-			{ $inc: { count: 1 }, $set: { lastRequest: 1700000000000 } },
+			[
+				{
+					$set: {
+						lastRequest: { $literal: 1700000000000 },
+						count: { $add: [{ $ifNull: ["$count", 0] }, 1] },
+					},
+				},
+			],
 			expect.objectContaining({
 				returnDocument: "after",
 				includeResultMetadata: true,
@@ -516,7 +524,7 @@ describe("mongodb-adapter", () => {
 		);
 	});
 
-	it("incrementOne omits $set when no absolute assignments are provided", async () => {
+	it("incrementOne treats a null or missing counter as 0", async () => {
 		const findOneAndUpdate = vi.fn(async () => ({
 			value: { _id: "counter-id", count: 11 },
 		}));
@@ -535,13 +543,102 @@ describe("mongodb-adapter", () => {
 			increment: { count: 1 },
 		});
 
+		// `$inc` fails on an explicit null; `$ifNull` starts null and missing
+		// counters from 0 in the same atomic update.
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
 			{ key: "a" },
-			{ $inc: { count: 1 } },
+			[{ $set: { count: { $add: [{ $ifNull: ["$count", 0] }, 1] } } }],
 			expect.anything(),
 		);
-		const updateArg = (findOneAndUpdate.mock.calls[0] as any[])[1];
-		expect(updateArg).not.toHaveProperty("$set");
+	});
+
+	it("incrementOne keeps $-prefixed assignment values literal", async () => {
+		const findOneAndUpdate = vi.fn(async () => ({
+			value: { _id: "counter-id", count: 1 },
+		}));
+		const db = {
+			collection: vi.fn(() => ({ findOneAndUpdate })),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })(
+			rateLimitOptions,
+		);
+
+		await adapter.incrementOne({
+			model: "rateLimit",
+			where: [{ field: "key", value: "a" }],
+			increment: { count: 1 },
+			set: { key: "$count" },
+		});
+
+		expect(findOneAndUpdate).toHaveBeenCalledWith(
+			{ key: "a" },
+			[{ $set: expect.objectContaining({ key: { $literal: "$count" } }) }],
+			expect.anything(),
+		);
+	});
+
+	it("updateMany reports matched documents even when no value changed", async () => {
+		const updateMany = vi.fn(async () => ({
+			matchedCount: 1,
+			modifiedCount: 0,
+		}));
+		const db = {
+			collection: vi.fn(() => ({ updateMany })),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })(
+			rateLimitOptions,
+		);
+
+		const count = await adapter.updateMany({
+			model: "rateLimit",
+			where: [{ field: "key", value: "a" }],
+			update: { count: 1 },
+		});
+
+		expect(count).toBe(1);
+	});
+
+	it("incrementOne increments a field mapped to a dotted path", async () => {
+		const findOneAndUpdate = vi.fn(async () => ({
+			value: { _id: "user-id", stats: { logins: 3 } },
+		}));
+		const db = {
+			collection: vi.fn(() => ({
+				createIndex: vi.fn(async () => "index"),
+				findOneAndUpdate,
+			})),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			user: {
+				additionalFields: {
+					logins: {
+						type: "number",
+						required: false,
+						fieldName: "stats.logins",
+					},
+				},
+			},
+		} satisfies BetterAuthOptions);
+
+		await adapter.incrementOne({
+			model: "user",
+			where: [{ field: "email", value: "user@example.com" }],
+			increment: { logins: 1 },
+		});
+
+		expect(findOneAndUpdate).toHaveBeenCalledWith(
+			{ email: "user@example.com" },
+			[
+				{
+					$set: {
+						"stats.logins": {
+							$add: [{ $ifNull: ["$stats.logins", 0] }, 1],
+						},
+					},
+				},
+			],
+			expect.anything(),
+		);
 	});
 
 	it("incrementOne omits $inc for guarded set-only updates", async () => {

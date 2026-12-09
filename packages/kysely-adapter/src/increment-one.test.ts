@@ -94,11 +94,13 @@ describe("kysely incrementOne native", () => {
 		expect(result?.used).toBe(1);
 
 		// The native path issues a single self-referential UPDATE
-		// (`set field = field + delta`) with RETURNING, not the fallback's
-		// SELECT-then-UPDATE pair.
+		// (`set field = COALESCE(field, 0) + delta`) with RETURNING, not the
+		// fallback's SELECT-then-UPDATE pair.
 		const updates = executedSql.filter((sql) => sql.startsWith("update"));
 		expect(updates).toHaveLength(1);
-		expect(updates[0]).toMatch(/"remaining"\s*=\s*"remaining"\s*\+/i);
+		expect(updates[0]).toMatch(
+			/"remaining"\s*=\s*COALESCE\("remaining",\s*0\)\s*\+/i,
+		);
 		expect(updates[0]).toMatch(/returning/i);
 		expect(executedSql.some((sql) => sql.startsWith("select"))).toBe(false);
 
@@ -225,5 +227,33 @@ describe("kysely incrementOne native", () => {
 			.executeTakeFirst();
 		expect(row?.remaining).toBe(0);
 		expect(row?.used).toBe(4);
+	});
+
+	it("increments a NULL counter from 0", async () => {
+		await db
+			.insertInto("counters")
+			.values({
+				id: "n",
+				name: "nullable",
+				remaining: 3,
+				used: null as unknown as number,
+				status: "open",
+			})
+			.execute();
+		const adapter = buildAdapter();
+
+		const result = await adapter.incrementOne<CountersTable>({
+			model: "counters",
+			where: [{ field: "name", value: "nullable" }],
+			increment: { used: 1 },
+		});
+
+		expect(result?.used).toBe(1);
+		const row = await db
+			.selectFrom("counters")
+			.selectAll()
+			.where("name", "=", "nullable")
+			.executeTakeFirst();
+		expect(row?.used).toBe(1);
 	});
 });

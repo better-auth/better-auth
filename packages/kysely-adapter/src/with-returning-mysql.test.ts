@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type { BetterAuthOptions } from "@better-auth/core";
-import { Kysely } from "kysely";
+import type { KyselyPlugin } from "kysely";
+import { Kysely, SelectQueryNode, UpdateQueryNode } from "kysely";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { kyselyAdapter } from "./kysely-adapter";
 import { NodeSqliteDialect } from "./node-sqlite-dialect";
@@ -38,6 +39,38 @@ const options: BetterAuthOptions = {
 
 let sqlite: DatabaseSync;
 let db: Kysely<TestDatabase>;
+let reportChangedRows = false;
+/** Whether each SELECT, in order, carried a lock clause before it was dropped. */
+let selectLocks: boolean[] = [];
+
+/**
+ * Lets the MySQL code paths run on SQLite. SQLite has no `FOR UPDATE`, so the
+ * lock clause is dropped, which is safe on a single connection. With
+ * `reportChangedRows`, every UPDATE reports 0 affected rows, as MySQL does
+ * without `CLIENT_FOUND_ROWS` (`-FOUND_ROWS`, PlanetScale) when the predicate
+ * matched but no value changed. Tests enable it only for such no-op writes.
+ */
+const mysqlOnSqlite: KyselyPlugin = (() => {
+	const updates = new WeakSet<object>();
+	return {
+		transformQuery({ node, queryId }) {
+			if (UpdateQueryNode.is(node)) updates.add(queryId);
+			if (SelectQueryNode.is(node)) {
+				selectLocks.push(Boolean(node.endModifiers?.length));
+			}
+			if (SelectQueryNode.is(node) && node.endModifiers) {
+				return { ...node, endModifiers: undefined };
+			}
+			return node;
+		},
+		async transformResult({ result, queryId }) {
+			if (reportChangedRows && updates.has(queryId)) {
+				return { ...result, numAffectedRows: BigInt(0) };
+			}
+			return result;
+		},
+	};
+})();
 
 function buildAdapter() {
 	return kyselyAdapter(db as unknown as Kysely<any>, { type: "mysql" })(
@@ -54,7 +87,10 @@ beforeEach(() => {
 		.run();
 	db = new Kysely<TestDatabase>({
 		dialect: new NodeSqliteDialect({ database: sqlite }),
+		plugins: [mysqlOnSqlite],
 	});
+	reportChangedRows = false;
+	selectLocks = [];
 });
 
 afterEach(async () => {
@@ -262,5 +298,87 @@ describe("kysely withReturning mysql update", () => {
 		for (const row of rows) {
 			expect(row.clientId).toBe("c1");
 		}
+	});
+});
+
+describe("kysely mysql writes with changed-row counts", () => {
+	it("returns the row for an idempotent update reported as 0 changed rows", async () => {
+		await db
+			.insertInto("tokens")
+			.values({ id: "a", revoked: null, clientId: "c1" })
+			.execute();
+		reportChangedRows = true;
+
+		const result = await buildAdapter().update<TokensTable>({
+			model: "tokens",
+			where: [{ field: "id", value: "a" }],
+			update: { clientId: "c1" },
+		});
+
+		expect(result).toMatchObject({ id: "a", clientId: "c1" });
+		// A plain SELECT inside a REPEATABLE READ transaction reads the snapshot,
+		// which can still match a guard the UPDATE already found broken.
+		expect(selectLocks).toEqual([true]);
+	});
+
+	it("returns null for a guarded update that missed, even if the id still exists", async () => {
+		await db
+			.insertInto("tokens")
+			.values({ id: "a", revoked: "2024-01-01T00:00:00.000Z", clientId: "c1" })
+			.execute();
+		reportChangedRows = true;
+
+		const result = await buildAdapter().update<TokensTable>({
+			model: "tokens",
+			where: [
+				{ field: "id", value: "a" },
+				{ field: "revoked", operator: "eq", value: null },
+			],
+			update: { revoked: "2024-01-01T00:00:00.000Z" },
+		});
+
+		expect(result).toBeNull();
+	});
+
+	it("returns the row for an idempotent set-only incrementOne", async () => {
+		await db
+			.insertInto("tokens")
+			.values({ id: "a", revoked: null, clientId: "c1" })
+			.execute();
+		reportChangedRows = true;
+
+		const result = await buildAdapter().incrementOne<TokensTable>({
+			model: "tokens",
+			where: [{ field: "id", value: "a" }],
+			increment: {},
+			set: { clientId: "c1" },
+		});
+
+		expect(result).toMatchObject({ id: "a", clientId: "c1" });
+	});
+
+	it("returns null from incrementOne when the guard does not match", async () => {
+		await db
+			.insertInto("tokens")
+			.values({ id: "a", revoked: "2024-01-01T00:00:00.000Z", clientId: "c1" })
+			.execute();
+
+		const result = await buildAdapter().incrementOne<TokensTable>({
+			model: "tokens",
+			where: [
+				{ field: "id", value: "a" },
+				{ field: "revoked", operator: "eq", value: null },
+			],
+			increment: {},
+			set: { revoked: "2099-01-01T00:00:00.000Z" },
+		});
+
+		expect(result).toBeNull();
+		const row = await db
+			.selectFrom("tokens")
+			.selectAll()
+			.where("id", "=", "a")
+			.executeTakeFirst();
+		expect(row?.revoked).toBe("2024-01-01T00:00:00.000Z");
 	});
 });
