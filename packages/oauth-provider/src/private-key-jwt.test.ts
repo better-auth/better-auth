@@ -441,6 +441,46 @@ describe("private_key_jwt authentication", async () => {
 		).resolves.toMatchObject({ clientId });
 	});
 
+	it("rejects an assertion signed with an algorithm the provider leaves out", async () => {
+		const clientId = "https://narrowed.example.com/client.json";
+		const audience = "https://narrowed-provider.example.com/oauth2/token";
+		const { publicKey, privateKey } = await generateKeyPair("RS256");
+		const provider = await createDiscoveredClientVerifier({
+			baseURL: new URL(audience).origin,
+			clientId,
+			clientDiscoveryId: "narrowed-discovery",
+			fetchClientMetadataResource: vi.fn().mockResolvedValue(
+				Response.json({
+					keys: [{ ...(await exportJWK(publicKey)), kid: "rsa" }],
+				}),
+			),
+			jwksUri: "https://narrowed.example.com/jwks.json",
+			assertionSigningAlgorithms: ["ES256"],
+		});
+		const assertion = await signDiscoveredClientAssertion({
+			audience,
+			clientId,
+			key: privateKey,
+			keyId: "rsa",
+		});
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				assertion,
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				audience,
+			),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description: "unsupported assertion signing algorithm: RS256",
+			},
+		});
+	});
+
 	/**
 	 * @see https://www.rfc-editor.org/rfc/rfc9964
 	 */
@@ -2517,6 +2557,26 @@ describe("private_key_jwt registration validation", async () => {
 		expect(result.status).toBeGreaterThanOrEqual(400);
 	});
 
+	it("should reject private_key_jwt keys that no accepted algorithm can use", async () => {
+		const result = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: ["https://example.com/callback"],
+				token_endpoint_auth_method: "private_key_jwt",
+				jwks: {
+					keys: [{ kty: "AKP", alg: "ML-DSA-65", pub: "public" }],
+				},
+			},
+			asResponse: true,
+		});
+		expect(result.status).toBe(400);
+		expect(await result.json()).toMatchObject({
+			error: "invalid_client_metadata",
+			error_description:
+				"jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve",
+		});
+	});
+
 	it("should accept jwks on client_secret clients", async () => {
 		const result = await auth.api.adminCreateOAuthClient({
 			headers,
@@ -2530,5 +2590,49 @@ describe("private_key_jwt registration validation", async () => {
 			asResponse: true,
 		});
 		expect(result.status).toBe(201);
+	});
+});
+
+describe("private_key_jwt clients after narrowing assertionSigningAlgorithms", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance({
+		baseURL: "http://localhost:3002",
+		plugins: [
+			jwt(),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				assertionSigningAlgorithms: ["ES256"],
+			}),
+		],
+	});
+	const { headers, user } = await signInWithTestUser();
+
+	it("still allows edits to a client whose stored keys use a removed algorithm", async () => {
+		const context = await auth.$context;
+		const clientId = crypto.randomUUID();
+		await context.adapter.create<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			data: {
+				clientId,
+				userId: user.id,
+				name: "Registered before narrowing",
+				redirectUris: ["https://example.com/callback"],
+				tokenEndpointAuthMethod: "private_key_jwt",
+				grantTypes: ["authorization_code"],
+				responseTypes: ["code"],
+				jwks: JSON.stringify({
+					keys: [{ kty: "RSA", n: "public-modulus", e: "AQAB" }],
+				}),
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: { client_id: clientId, update: { client_name: "Renamed" } },
+		});
+
+		expect(updated?.client_name).toBe("Renamed");
 	});
 });
