@@ -95,6 +95,14 @@ export async function verifyIdToken(
 		config.jwks,
 		getIdTokenVerifyOptions(config),
 	);
+	const { aud, azp } = verified.payload;
+	if (
+		Array.isArray(aud) &&
+		aud.length > 1 &&
+		(typeof azp !== "string" || ![config.audience].flat().includes(azp))
+	) {
+		throw new Error("OIDC ID token authorized party does not match the client");
+	}
 	if (
 		nonce &&
 		!(await nonceMatches(verified.payload.nonce, nonce, config.nonceComparison))

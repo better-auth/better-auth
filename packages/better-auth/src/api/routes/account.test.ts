@@ -8,6 +8,7 @@ import type {
 	CognitoProfile,
 	GoogleProfile,
 } from "@better-auth/core/social-providers";
+import { SignJWT } from "jose";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import type { MockInstance } from "vitest";
@@ -3951,4 +3952,40 @@ describe("provider getAccountFields", async () => {
 			},
 		);
 	});
+});
+
+it("rejects an ID token whose subject differs from the provider profile", async () => {
+	const token = await new SignJWT({ sub: "token-subject" })
+		.setProtectedHeader({ alg: "HS256" })
+		.sign(new Uint8Array(32));
+	const getUserInfo = vi.fn();
+	const { auth, signInWithTestUser } = await getTestInstance({
+		socialProviders: {
+			google: {
+				clientId: "test",
+				clientSecret: "test",
+				verifyIdToken: async (value) => value === token,
+				getUserInfo,
+			},
+		},
+	});
+	const { headers, user } = await signInWithTestUser();
+	getUserInfo.mockResolvedValue({
+		user: { name: "Profile", email: user.email, emailVerified: true },
+		data: { sub: "profile-subject" },
+	});
+	await expect(
+		auth.api.linkSocialAccount({
+			headers,
+			body: {
+				provider: "google",
+				idToken: { token, accessToken: "profile-access" },
+			},
+		}),
+	).rejects.toMatchObject({
+		body: { code: BASE_ERROR_CODES.INVALID_TOKEN.code },
+	});
+	expect(getUserInfo).toHaveBeenCalledWith(
+		expect.objectContaining({ accessToken: "profile-access" }),
+	);
 });

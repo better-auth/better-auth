@@ -24,6 +24,7 @@ import { parseAccountOutput } from "../../db/schema";
 import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
+import { hasMismatchedIdTokenSubject } from "../../oauth2/id-token-subject";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
 import {
@@ -312,6 +313,12 @@ export const linkSocialAccount = createAuthEndpoint(
 				);
 			}
 
+			if (
+				!provider.getUserInfoFromIdToken &&
+				hasMismatchedIdTokenSubject(token, linkingUserInfo.data)
+			) {
+				throw APIError.from("UNAUTHORIZED", BASE_ERROR_CODES.INVALID_TOKEN);
+			}
 			if (!linkingUserInfo.user.email) {
 				c.context.logger.error(
 					missingEmailLogMessage(c.body.provider, { source: "id_token" }),
