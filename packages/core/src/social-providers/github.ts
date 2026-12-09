@@ -6,7 +6,10 @@ import {
 	getOAuth2Tokens,
 	refreshAccessToken,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
+import {
+	fetchRefusingRedirects,
+	withOAuthTimeout,
+} from "../oauth2/reject-redirects";
 import { authorizationCodeRequest } from "../oauth2/validate-authorization-code";
 
 export interface GithubProfile {
@@ -130,6 +133,7 @@ export const github = (options: GithubOptions) => {
 							clientId: options.clientId,
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
+							timeout: options.timeout,
 						},
 						tokenEndpoint,
 					});
@@ -138,31 +142,40 @@ export const github = (options: GithubOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<GithubProfile>(
-				"https://api.github.com/user",
-				{
-					headers: {
-						"User-Agent": "better-auth",
-						authorization: `Bearer ${token.accessToken}`,
-					},
-				},
+			const { data: profile, error } = await withOAuthTimeout(
+				options.timeout,
+				undefined,
+				(signal) =>
+					betterFetch<GithubProfile>("https://api.github.com/user", {
+						headers: {
+							"User-Agent": "better-auth",
+							authorization: `Bearer ${token.accessToken}`,
+						},
+						signal,
+					}),
 			);
 			if (error) {
 				return null;
 			}
-			const { data: emails } = await betterFetch<
-				{
-					email: string;
-					primary: boolean;
-					verified: boolean;
-					visibility: "public" | "private";
-				}[]
-			>("https://api.github.com/user/emails", {
-				headers: {
-					Authorization: `Bearer ${token.accessToken}`,
-					"User-Agent": "better-auth",
-				},
-			});
+			const { data: emails } = await withOAuthTimeout(
+				options.timeout,
+				undefined,
+				(signal) =>
+					betterFetch<
+						{
+							email: string;
+							primary: boolean;
+							verified: boolean;
+							visibility: "public" | "private";
+						}[]
+					>("https://api.github.com/user/emails", {
+						headers: {
+							Authorization: `Bearer ${token.accessToken}`,
+							"User-Agent": "better-auth",
+						},
+						signal,
+					}),
+			);
 
 			if (!profile.email && emails) {
 				profile.email = (emails.find((e) => e.primary) ?? emails[0])

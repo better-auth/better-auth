@@ -79,7 +79,48 @@ describe("validateAuthorizationCode timeout", () => {
 						),
 					),
 				]),
-			).rejects.not.toThrow("validateAuthorizationCode hung");
+			).rejects.toThrow(/timed out/i);
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	it("aborts when the token endpoint sends headers and stalls the response body", async () => {
+		const server = http.createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.flushHeaders();
+			// Intentionally never end the response body.
+		});
+		await new Promise<void>((resolve) =>
+			server.listen(0, "127.0.0.1", () => resolve()),
+		);
+		const address = server.address();
+		if (!address || typeof address === "string") {
+			throw new Error("Expected numeric server port");
+		}
+
+		try {
+			await expect(
+				Promise.race([
+					validateAuthorizationCode({
+						code: "auth-code",
+						redirectURI: "http://localhost:3000/api/auth/callback/test",
+						options: {
+							clientId: "test-client",
+							clientSecret: "test-secret",
+							timeout: 50,
+						},
+						tokenEndpoint: `http://127.0.0.1:${address.port}/token`,
+					}),
+					new Promise((_, reject) =>
+						setTimeout(
+							() => reject(new Error("validateAuthorizationCode hung")),
+							1_000,
+						),
+					),
+				]),
+			).rejects.toThrow(/timed out/i);
 		} finally {
 			server.closeAllConnections();
 			await new Promise<void>((resolve) => server.close(() => resolve()));
