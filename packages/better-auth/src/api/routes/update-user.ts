@@ -11,6 +11,7 @@ import { deleteSessionCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput } from "../../types";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
@@ -550,6 +551,7 @@ export const deleteUser = createAuthEndpoint(
 		}
 
 		if (ctx.context.options.user.deleteUser?.sendDeleteAccountVerification) {
+			assertCredentialLinkAuthority(ctx.context);
 			const token = generateRandomString(32, "0-9", "a-z");
 			const verification =
 				await ctx.context.internalAdapter.createVerificationValue({
@@ -780,6 +782,10 @@ export const changeEmail = createAuthEndpoint(
 			throw APIError.fromStatus("BAD_REQUEST", {
 				message: "Verification email isn't enabled",
 			});
+		}
+
+		if (canSendVerification) {
+			assertCredentialLinkAuthority(ctx.context);
 		}
 
 		const existingUser =

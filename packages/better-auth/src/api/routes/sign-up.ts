@@ -12,6 +12,7 @@ import { setSessionCookie } from "../../cookies";
 import { parseUserInput } from "../../db";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { isAPIError } from "../../utils/is-api-error";
 import {
 	assertPasswordNotTooLong,
@@ -404,6 +405,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					const request = safeCloneRequest(ctx.request);
 					await queueAfterTransactionHook(
 						async () => {
+							assertCredentialLinkAuthority(ctx.context);
 							const token = await createEmailVerificationToken(
 								ctx.context.secret,
 								createdUser.email,

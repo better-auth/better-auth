@@ -24,6 +24,7 @@ import {
 import { handleOAuthUserInfo } from "../../oauth2/link-account";
 import { getOAuthCallbackPath } from "../../oauth2/utils";
 import { generateIdTokenNonce, generateState } from "../../utils";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { assertPasswordNotTooLong } from "../../utils/password";
 import { safeCloneRequest } from "../../utils/request";
 import { formCsrfMiddleware } from "../middlewares/origin-check";
@@ -588,6 +589,7 @@ export const signInEmail = <O extends BetterAuthOptions>() =>
 				}
 
 				if (ctx.context.options?.emailVerification?.sendOnSignIn) {
+					assertCredentialLinkAuthority(ctx.context);
 					const token = await createEmailVerificationToken(
 						ctx.context.secret,
 						user.email,

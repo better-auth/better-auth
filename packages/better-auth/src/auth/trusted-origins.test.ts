@@ -630,7 +630,7 @@ describe("trusted origins", () => {
 	 */
 	describe("dynamic baseURL protocol option", () => {
 		it("should add http:// origins when protocol is 'http'", async () => {
-			const origins = await getTrustedOrigins({
+			const { trustedOrigins: origins } = await getTrustedOrigins({
 				baseURL: {
 					allowedHosts: ["staging.example.com", "dev.example.local"],
 					protocol: "http",
@@ -645,7 +645,7 @@ describe("trusted origins", () => {
 		});
 
 		it("should add only https:// origins when protocol is 'https'", async () => {
-			const origins = await getTrustedOrigins({
+			const { trustedOrigins: origins } = await getTrustedOrigins({
 				baseURL: {
 					allowedHosts: ["staging.example.com", "app.example.com"],
 					protocol: "https",
@@ -658,7 +658,7 @@ describe("trusted origins", () => {
 		});
 
 		it("should add both http:// and https:// origins when protocol is 'auto'", async () => {
-			const origins = await getTrustedOrigins({
+			const { trustedOrigins: origins } = await getTrustedOrigins({
 				baseURL: {
 					allowedHosts: ["staging.example.com"],
 					protocol: "auto",
@@ -669,7 +669,7 @@ describe("trusted origins", () => {
 		});
 
 		it("should default to https:// with http:// for loopback when protocol is undefined", async () => {
-			const origins = await getTrustedOrigins({
+			const { trustedOrigins: origins } = await getTrustedOrigins({
 				baseURL: {
 					allowedHosts: ["staging.example.com", "localhost:3000"],
 				},
@@ -681,7 +681,7 @@ describe("trusted origins", () => {
 		});
 
 		it("should still allow hosts with explicit protocol in the host string", async () => {
-			const origins = await getTrustedOrigins({
+			const { trustedOrigins: origins } = await getTrustedOrigins({
 				baseURL: {
 					allowedHosts: [
 						"http://already-specified.example.com",
@@ -695,7 +695,7 @@ describe("trusted origins", () => {
 		});
 
 		it("should add http:// for loopback hosts even when protocol is 'https'", async () => {
-			const origins = await getTrustedOrigins({
+			const { trustedOrigins: origins } = await getTrustedOrigins({
 				baseURL: {
 					allowedHosts: ["localhost:3000", "127.0.0.1:8080"],
 					protocol: "https",
@@ -916,4 +916,64 @@ describe("origin patterns in requests", () => {
 			code: "INVALID_ORIGIN",
 		});
 	});
+});
+
+describe("operator-configured origins", () => {
+	it.each([
+		{ trustedOrigins: ["https://configured.example"], grantsAuthority: true },
+		{ trustedOrigins: ["https://*.example"], grantsAuthority: false },
+		{
+			trustedOrigins: () => ["https://configured.example"],
+			grantsAuthority: false,
+		},
+		{
+			trustedOrigins: ["https://configured.example"],
+			pluginOrigins: () => ["https://app.example"],
+			grantsAuthority: true,
+		},
+	])(
+		"requires an exact static origin (grants authority: $grantsAuthority)",
+		async ({ trustedOrigins, pluginOrigins, grantsAuthority }) => {
+			const { auth } = await getTestInstance({
+				baseURL: undefined,
+				trustedOrigins,
+				plugins: [
+					{
+						id: "origin-authority",
+						init: () => ({ options: { trustedOrigins: pluginOrigins } }),
+						endpoints: {
+							originAuthority: createAuthEndpoint(
+								"/origin-authority",
+								{ method: "GET" },
+								async ({ context }) => ({
+									source: context.baseURLSource,
+									request: context.isTrustedOrigin("https://app.example"),
+									configured: context.isTrustedOrigin(
+										"https://configured.example",
+									),
+									configuredAuthority: context.isConfiguredTrustedOrigin(
+										"https://configured.example",
+									),
+									requestAuthority: context.isConfiguredTrustedOrigin(
+										"https://app.example",
+									),
+								}),
+							),
+						},
+					},
+				],
+			});
+			const response = await auth.handler(
+				new Request("https://app.example/api/auth/origin-authority"),
+			);
+			expect(response.status).toBe(200);
+			expect(await response.json()).toEqual({
+				source: "inferred",
+				request: true,
+				configured: true,
+				configuredAuthority: grantsAuthority,
+				requestAuthority: false,
+			});
+		},
+	);
 });

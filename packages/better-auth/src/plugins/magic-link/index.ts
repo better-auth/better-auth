@@ -14,6 +14,7 @@ import {
 	parseUserOutput,
 	revokeUnprovenAccountAccess,
 } from "../../db";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { isAPIError } from "../../utils/is-api-error";
 import { trimTrailingSlashes } from "../../utils/url";
 import { PACKAGE_VERSION } from "../../version";
@@ -258,6 +259,7 @@ export const magicLink = (options: MagicLinkOptions) => {
 					},
 				},
 				async (ctx) => {
+					assertCredentialLinkAuthority(ctx.context);
 					const { email, metadata } = ctx.body;
 
 					const verificationToken = opts?.generateToken
