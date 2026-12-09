@@ -21,6 +21,7 @@ import {
 	missingEmailLogMessage,
 	OAUTH_CALLBACK_ERROR_CODES,
 } from "../../oauth2/errors";
+import { hasMismatchedIdTokenSubject } from "../../oauth2/id-token-subject";
 import { handleOAuthUserInfo } from "../../oauth2/link-account";
 import { getOAuthCallbackPath } from "../../oauth2/utils";
 import { generateIdTokenNonce, generateState } from "../../utils";
@@ -311,6 +312,12 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 						"UNAUTHORIZED",
 						BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO,
 					);
+				}
+				if (
+					!provider.getUserInfoFromIdToken &&
+					hasMismatchedIdTokenSubject(token, userInfo.data)
+				) {
+					throw APIError.from("UNAUTHORIZED", BASE_ERROR_CODES.INVALID_TOKEN);
 				}
 				if (!userInfo.user.email) {
 					c.context.logger.error(
