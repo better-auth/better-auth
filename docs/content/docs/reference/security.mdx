@@ -20,7 +20,7 @@ Better Auth also signs values that the browser stores, such as the session cooki
 
 ### Rotating a secret
 
-If you have not set `secrets` yet, first set it on every server with your current secret as its only entry, for example `[{ version: 1, value: "<current secret>" }]`. Servers keep signing with the same secret.
+If you have not set `secrets` yet, first set it with your current secret as its only entry, for example `[{ version: 1, value: "<current secret>" }]`. Deploy this change to every server at the same time. Servers keep signing with the same secret, but new encrypted data uses a versioned format that a server without `secrets` cannot decrypt.
 
 To rotate a secret without signing users out:
 
