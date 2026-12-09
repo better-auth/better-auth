@@ -436,6 +436,14 @@ describe("passkey expected origin", () => {
 		{ allowedHosts: ["sub*.example.com"], rpID: "example.com", covers: true },
 		{ allowedHosts: ["example.*"], rpID: "example.com", covers: true },
 		{ allowedHosts: ["e?ample.com"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["e?ample.com:443"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["e?ample.com:*"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["example.com:*"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["app.example.com:*"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["example.com:844?"], rpID: "example.com", covers: true },
+		{ allowedHosts: ["other.com:*"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["?.com:*"], rpID: "example.com", covers: false },
+		{ allowedHosts: ["?.ample.com:*"], rpID: "example.com", covers: false },
 		{ allowedHosts: ["example.co?"], rpID: "example.com", covers: false },
 		{ allowedHosts: ["?.example.com"], rpID: "example.com", covers: true },
 		{ allowedHosts: ["sub.?xample.com"], rpID: "example.com", covers: true },
@@ -666,6 +674,40 @@ describe("passkey origin under a wildcard allowed host", () => {
 			expect(call.expectedOrigin).toEqual([origin]);
 		},
 	);
+
+	it("rejects an untrusted port origin when a port-wildcard allowed host covers rpID", async () => {
+		const untrustedPortOrigin = "https://example.com:8443";
+		const instance = await getTestInstance({
+			plugins: [passkey({ rpID: "example.com" })],
+			baseURL: {
+				allowedHosts: ["example.com", "e?ample.com:*"],
+				protocol: "https",
+			},
+			trustedOrigins: ["https://example.com"],
+		});
+		const headers = new Headers();
+		await prepareAuthentication(instance, headers, untrustedPortOrigin);
+		headers.set("origin", untrustedPortOrigin);
+		headers.set("content-type", "application/json");
+		const res = await instance.customFetchImpl(
+			`${untrustedPortOrigin}/api/auth/passkey/verify-authentication`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					response: {
+						...mockAuthenticationResponse,
+						response: {
+							...mockAuthenticationResponse.response,
+							clientDataJSON: encodeClientData(untrustedPortOrigin),
+						},
+					},
+				}),
+			},
+		);
+		expect(res.status).toBe(400);
+		expect(serverMocks.verifyAuthenticationResponse).not.toHaveBeenCalled();
+	});
 
 	it("accepts a vouched tenant origin for registration", async () => {
 		const instance = await createTenantInstance();

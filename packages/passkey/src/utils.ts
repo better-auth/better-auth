@@ -141,11 +141,38 @@ function getReportedOrigin(clientDataJSON: unknown): string | null {
 	return typeof clientData?.origin === "string" ? clientData.origin : null;
 }
 
+function splitHostAndPort(authority: string): {
+	host: string;
+	port: string | undefined;
+} {
+	if (authority.startsWith("[")) {
+		const closingBracket = authority.indexOf("]");
+		if (closingBracket !== -1) {
+			return {
+				host: authority.slice(0, closingBracket + 1),
+				port:
+					authority[closingBracket + 1] === ":"
+						? authority.slice(closingBracket + 2)
+						: undefined,
+			};
+		}
+		return { host: authority, port: undefined };
+	}
+	const colonIndex = authority.lastIndexOf(":");
+	if (colonIndex === -1) {
+		return { host: authority, port: undefined };
+	}
+	return {
+		host: authority.slice(0, colonIndex),
+		port: authority.slice(colonIndex + 1),
+	};
+}
+
 /**
- * A wildcard allowed host can resolve to any sibling under a shared RP ID,
- * and every sibling can produce assertions for it, so the request host cannot
- * stand in for the relying party's origin there. Every RP ID the verifier
- * can accept counts: a set `rpID`, each `expectedRPID`, and each of
+ * A wildcard allowed host can resolve to any sibling host or port under a
+ * shared RP ID, and each can produce assertions for it, so the request host
+ * cannot stand in for the relying party's origin there. Every RP ID the
+ * verifier can accept counts: a set `rpID`, each `expectedRPID`, and each of
  * `allowedRPIDs`, which bounds what an `rpID` function returns.
  */
 export function wildcardHostCoversRpID(
@@ -166,21 +193,33 @@ export function wildcardHostCoversRpID(
 		.filter((rpID): rpID is string => !!rpID)
 		.map(normalize);
 	return baseURL.allowedHosts.some((pattern) => {
-		const hostname = normalize(
-			pattern.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[:/]/)[0] ?? "",
-		);
+		const authority =
+			pattern.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0] ?? "";
+		const { host, port } = splitHostAndPort(authority);
+		const hostname = normalize(host);
+		const hasPortWildcard =
+			port !== undefined && (port.includes("*") || port.includes("?"));
 		const wildcard = Math.max(
 			hostname.lastIndexOf("*"),
 			hostname.lastIndexOf("?"),
 		);
 		if (wildcard === -1) {
-			return false;
+			if (!hasPortWildcard) {
+				return false;
+			}
+			return rpIDs.some(
+				(rpID) => hostname === rpID || hostname.endsWith(`.${rpID}`),
+			);
 		}
 		const hasStar = hostname.includes("*");
 		const atLabelBoundary = hostname[wildcard + 1] === ".";
 		const suffix = hostname.slice(wildcard + 1).replace(/^\./, "");
 		return rpIDs.some((rpID) => {
-			if (!hasStar && hostname.length <= rpID.length + 1) {
+			if (
+				!hasStar &&
+				hostname.length <= rpID.length + 1 &&
+				(!hasPortWildcard || hostname.length !== rpID.length)
+			) {
 				return false;
 			}
 			return (
