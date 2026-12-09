@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import { createAuthorizationURL } from "better-auth/oauth2";
@@ -13,8 +12,10 @@ const authServerBaseUrl = "http://localhost:3000";
 const redirectUri = "http://localhost:5000/api/auth/callback/test";
 const oauthScopes = ["leer", "offline_access"];
 
-function sha256Base64Url(value: string) {
-	return createHash("sha256").update(value).digest("base64url");
+// Stands in for an operator's hash function; the tests only check that
+// the provider stores and compares its output.
+function customHash(value: string) {
+	return `custom:${value.split("").reverse().join("")}`;
 }
 
 async function createInstance(
@@ -57,7 +58,7 @@ describe("hashed client secrets without the JWT plugin", () => {
 		{ name: '"hashed"', storeClientSecret: "hashed" as const },
 		{
 			name: "{ hash }",
-			storeClientSecret: { hash: sha256Base64Url },
+			storeClientSecret: { hash: customHash },
 		},
 	])(
 		"starts with $name storage when openid is not configured",
@@ -83,7 +84,7 @@ describe("hashed client secrets without the JWT plugin", () => {
 	it("authenticates an introspection client by its hashed secret", async () => {
 		const { auth, client, db, headers } = await createInstance({
 			scopes: oauthScopes,
-			storeClientSecret: { hash: sha256Base64Url },
+			storeClientSecret: { hash: customHash },
 		});
 		const oauthClient = await auth.api.adminCreateOAuthClient({
 			headers,
@@ -99,9 +100,7 @@ describe("hashed client secrets without the JWT plugin", () => {
 			model: "oauthClient",
 			where: [{ field: "clientId", value: oauthClient.client_id }],
 		});
-		expect(stored?.clientSecret).toBe(
-			sha256Base64Url(oauthClient.client_secret),
-		);
+		expect(stored?.clientSecret).toBe(customHash(oauthClient.client_secret));
 
 		const tokens = await client.oauth2.token(
 			{
