@@ -3563,72 +3563,80 @@ describe("trusted device on a custom-gated sign-in path", async () => {
 	});
 });
 
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc6238#appendix-B
+ */
 describe("totpOptions.algorithm", () => {
-	it.each([
-		{ algorithm: "SHA-256" as const, uriAlgorithm: "SHA256" },
-		{ algorithm: "SHA-512" as const, uriAlgorithm: "SHA512" },
-	])(
-		"should generate, expose in URI, and verify TOTP using $algorithm",
-		async ({ algorithm, uriAlgorithm }) => {
-			const { auth, signInWithTestUser, testUser } = await getTestInstance({
-				secret: DEFAULT_SECRET,
-				plugins: [
-					twoFactor({
-						totpOptions: {
-							algorithm,
-						},
-					}),
-				],
-			});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
 
-			const { headers } = await signInWithTestUser();
+	it.for([
+		{
+			algorithm: "SHA-1",
+			uriAlgorithm: null,
+			seed: "12345678901234567890",
+			code: "69279037",
+		},
+		{
+			algorithm: "SHA-256",
+			uriAlgorithm: "SHA256",
+			seed: "12345678901234567890123456789012",
+			code: "90698825",
+		},
+		{
+			algorithm: "SHA-512",
+			uriAlgorithm: "SHA512",
+			seed: "1234567890123456789012345678901234567890123456789012345678901234",
+			code: "38618901",
+		},
+	] as const)(
+		"generates, exposes, and verifies the RFC 6238 vector for $algorithm",
+		async ({ algorithm, uriAlgorithm, seed, code }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(2_000_000_000 * 1000);
+			const { auth, db, signInWithTestUser, testUser } = await getTestInstance({
+				secret: DEFAULT_SECRET,
+				plugins: [twoFactor({ totpOptions: { algorithm, digits: 8 } })],
+			});
+			const { headers, user } = await signInWithTestUser();
 			const enabled = await auth.api.enableTwoFactor({
 				body: { password: testUser.password },
 				headers,
 			});
-			expect(enabled.method).toBe("totp");
 			if (enabled.method !== "totp") {
 				throw new Error("Expected TOTP enable response");
 			}
-			const enableUrl = new URL(enabled.totpURI);
-			expect(enableUrl.searchParams.get("algorithm")).toBe(uriAlgorithm);
+			expect(new URL(enabled.totpURI).searchParams.get("algorithm")).toBe(
+				uriAlgorithm,
+			);
 
-			const uriRes = await auth.api.getTOTPURI({
+			await db.update({
+				model: "twoFactor",
+				update: {
+					secret: await symmetricEncrypt({ key: DEFAULT_SECRET, data: seed }),
+				},
+				where: [{ field: "userId", value: user.id }],
+			});
+			const { totpURI } = await auth.api.getTOTPURI({
 				body: { password: testUser.password },
 				headers,
 			});
-			const fetchedUrl = new URL(uriRes.totpURI);
-			expect(fetchedUrl.searchParams.get("algorithm")).toBe(uriAlgorithm);
+			expect(new URL(totpURI).searchParams.get("algorithm")).toBe(uriAlgorithm);
 
-			const rawSecret = base32.decode(enableUrl.searchParams.get("secret")!);
 			const generated = await auth.api.generateTOTP({
-				body: {
-					secret: new TextDecoder().decode(rawSecret),
-				},
+				body: { secret: seed },
 			});
-			const expectedCode = await createOTP(rawSecret, {
-				hash: algorithm,
-			}).totp();
-			expect(generated.code).toBe(expectedCode);
+			expect(generated.code).toBe(code);
 
-			// Code generated with SHA-1 must be rejected when SHA-256/SHA-512 is configured
-			const sha1Code = await createOTP(rawSecret, {
-				hash: "SHA-1",
-			}).totp();
-			if (sha1Code !== expectedCode) {
+			if (algorithm !== "SHA-1") {
+				const sha1Code = await createOTP(seed, { digits: 8 }).totp();
 				await expect(
-					auth.api.verifyTOTP({
-						body: { code: sha1Code },
-						headers,
-					}),
+					auth.api.verifyTOTP({ body: { code: sha1Code }, headers }),
 				).rejects.toThrow();
 			}
 
-			// Valid code for the configured algorithm succeeds
-			const verified = await auth.api.verifyTOTP({
-				body: { code: expectedCode },
-				headers,
-			});
+			const verified = await auth.api.verifyTOTP({ body: { code }, headers });
 			expect(verified.token).toBeDefined();
 		},
 	);

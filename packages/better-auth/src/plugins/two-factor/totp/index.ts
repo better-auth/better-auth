@@ -44,6 +44,10 @@ export type TOTPOptions = {
 	period?: number | undefined;
 	/**
 	 * Hash algorithm for HMAC-based TOTP generation (RFC 6238).
+	 *
+	 * Applies to every stored secret. Changing it stops existing
+	 * authenticator enrollments from producing valid codes, so users must
+	 * enroll again. Some authenticator apps support only SHA-1.
 	 * @default "SHA-1"
 	 */
 	algorithm?: TOTPAlgorithm | undefined;
