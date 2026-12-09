@@ -123,6 +123,8 @@ await fetch("/api/auth/token", {
 
 When you call `getSession` method, a JWT is returned in the `set-auth-jwt` header, which you can use to send to your services directly.
 
+When `getSession` answers from the cookie cache and sessions are stored in a database or secondary storage, the plugin first checks that the session still exists there. If the session was revoked, the response omits the header.
+
 ```ts
 import { authClient } from "@/lib/auth-client"
 

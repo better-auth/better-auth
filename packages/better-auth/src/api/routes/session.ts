@@ -24,6 +24,7 @@ import { parseSessionOutput, parseUserOutput } from "../../db";
 import type { Prettify, Session, User } from "../../types";
 import { getDate } from "../../utils/date";
 import { isAPIError } from "../../utils/is-api-error";
+import { getSessionSource, recordSessionSource } from "../state/session-source";
 import { getShouldSkipSessionRefresh } from "../state/should-session-refresh";
 
 export const getSession = <Option extends BetterAuthOptions>() =>
@@ -135,6 +136,10 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 				 */
 				if (sessionDataPayload?.session) {
 					const session = sessionDataPayload.session;
+					// Without a server-side store the signed cookie is the session record.
+					const cookieSource = hasServerSessionStore(ctx.context.options)
+						? "cookie-cache"
+						: "stateless-cookie";
 
 					let shouldExpireCookieCache =
 						session.session.token !== sessionCookieToken;
@@ -178,6 +183,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						if (cookieRefreshCache === false) {
 							// If refreshCache is disabled, return the session from cookie as-is
 							ctx.context.session = session;
+							await recordSessionSource(session.session.token, cookieSource);
 							// Parse session and user to ensure additionalFields are included
 							// Rehydrate date fields from JSON strings before parsing
 							const parsedSession = parseSessionOutput(ctx.context.options, {
@@ -253,6 +259,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 								session: parsedRefreshedSession,
 								user: parsedRefreshedUser,
 							};
+							await recordSessionSource(session.session.token, cookieSource);
 							return ctx.json({
 								session: parsedRefreshedSession,
 								user: parsedRefreshedUser,
@@ -278,6 +285,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							session: parsedSession,
 							user: parsedUser,
 						};
+						await recordSessionSource(session.session.token, cookieSource);
 						return ctx.json({
 							session: parsedSession,
 							user: parsedUser,
@@ -306,6 +314,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					return ctx.json(null);
 				}
 				ctx.context.session = session;
+				await recordSessionSource(session.session.token, "store");
 				/**
 				 * We don't need to update the session if the user doesn't want to be remembered
 				 * or if the session refresh is disabled
@@ -465,14 +474,41 @@ export const getSessionFromCtx = async <
 		| {
 				disableCookieCache?: boolean;
 				disableRefresh?: boolean;
+				/**
+				 * Accept a session a plugin built without a session-store row, such
+				 * as an API-key session, when `disableCookieCache` is `true`.
+				 * Without it, such a read returns `null` for these sessions.
+				 */
+				allowOutsideStore?: boolean;
 		  }
 		| undefined,
 ) => {
 	if (ctx.context.session) {
-		return ctx.context.session as {
+		const memoized = ctx.context.session as {
 			session: S & Session;
 			user: U & User;
 		};
+		const isStrict =
+			config?.disableCookieCache || ctx.query?.disableCookieCache;
+		if (!isStrict) {
+			return memoized;
+		}
+		// A strict read reuses the request session only when it came from the
+		// store, or from the signed cookie when no store exists. A hook or plugin
+		// may have memoized a cookie-cache snapshot that outlived a revocation.
+		const source = await getSessionSource(memoized.session?.token);
+		if (source === "plugin-synthetic") {
+			return config?.disableCookieCache && !config.allowOutsideStore
+				? null
+				: memoized;
+		}
+		if (source === "store" || !isStateful(ctx)) {
+			return memoized;
+		}
+		// Revalidate once against the store. The earlier read already handled
+		// refresh, so this one must not refresh or rewrite cookies again.
+		ctx.context.session = null;
+		config = { ...config, disableRefresh: true };
 	}
 
 	const session = await getSession()({
@@ -526,22 +562,38 @@ export const getSessionFromCtx = async <
 /**
  * Reads the session from the source that can authorize sensitive work.
  *
- * Stateful deployments must re-read the server-side session store because an
+ * Stateful deployments reuse the request session only when it was read from
+ * the server-side session store, and otherwise re-read the store, because an
  * earlier hook may have populated `ctx.context.session` from cookie cache.
  * Stateless deployments keep the signed cookie as the session record.
+ *
+ * Sessions a plugin built without a session-store row, such as API-key
+ * sessions, are rejected unless `allowOutsideStore` is `true`.
  */
 export const getAuthoritativeSessionFromCtx = async <
 	U extends Record<string, any> = Record<string, any>,
 	S extends Record<string, any> = Record<string, any>,
 >(
 	ctx: GenericEndpointContext,
+	options?: { allowOutsideStore?: boolean } | undefined,
 ) => {
+	const allowOutsideStore = options?.allowOutsideStore === true;
 	if (!isStateful(ctx)) {
-		return getSessionFromCtx<U, S>(ctx);
+		const session = await getSessionFromCtx<U, S>(ctx);
+		if (
+			session &&
+			!allowOutsideStore &&
+			(await getSessionSource(session.session.token)) === "plugin-synthetic"
+		) {
+			return null;
+		}
+		return session;
 	}
 
-	ctx.context.session = null;
-	return getSessionFromCtx<U, S>(ctx, { disableCookieCache: true });
+	return getSessionFromCtx<U, S>(ctx, {
+		disableCookieCache: true,
+		allowOutsideStore,
+	});
 };
 
 /**
@@ -602,7 +654,9 @@ export const requestOnlySessionMiddleware = createAuthMiddleware(
  * is set to 0
  */
 export const freshSessionMiddleware = createAuthMiddleware(async (ctx) => {
-	const session = await getSessionFromCtx(ctx);
+	// Fresh routes expose or remove credentials, so a revoked cached session or
+	// an API-key session, whose `createdAt` is always now, must not pass.
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	if (!session?.session) {
 		throw APIError.from("UNAUTHORIZED", {
 			message: "Unauthorized",
