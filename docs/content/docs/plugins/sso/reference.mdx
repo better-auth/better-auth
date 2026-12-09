@@ -75,9 +75,9 @@ One OIDC callback for every provider, as a path or a full URL. See [Shared redir
 
 `resolvePrivateKey` <span className="opacity-70">`({ providerId, keyId, issuer }) => Promise<{ privateKeyJwk?, privateKeyPem?, kid?, algorithm? } | { clientAssertion }>`</span>
 
-Returns the signing key for `private_key_jwt`, so keys stay out of the database. Registering a `private_key_jwt` provider fails without it. See [Token endpoint authentication](/docs/plugins/sso/oidc#token-endpoint-authentication).
+Returns either the signing key or a client assertion for `private_key_jwt`, so keys stay out of the database. Registering a `private_key_jwt` provider fails without it. See [Token endpoint authentication](/docs/plugins/sso/oidc#token-endpoint-authentication).
 
-To sign the assertion yourself, return `clientAssertion` instead, a function that receives `{ clientId, tokenEndpoint, grantType }` and returns the JWT. Better Auth does not check that JWT, and returning it together with key material fails sign-in. See [Custom client assertion](/docs/plugins/sso/oidc#custom-client-assertion).
+To sign the assertion yourself, return `clientAssertion` instead of key material. It is a function that receives `{ clientId, tokenEndpoint, grantType }` and returns the JWT. Better Auth does not check that JWT. Returning it together with `privateKeyJwk` or `privateKeyPem` fails sign-in. See [Custom client assertion](/docs/plugins/sso/oidc#custom-client-assertion).
 
 `guardProviderMutation` <span className="opacity-70">`(input, context) => Awaitable<void>`</span>
 
