@@ -3066,7 +3066,8 @@ describe("internal adapter test", async () => {
 			it("falls back to the short id when the full id is too long", async () => {
 				const { ctx, identifier, shortId, cachedId } = await setup();
 				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(tooLong());
-				// The column cannot hold the full id, so no copy stored it.
+				// The column cannot hold the full id, so no copy stored it, and only
+				// the short id is looked up.
 				const findOne = vi.spyOn(ctx.adapter, "findOne");
 
 				expect(
@@ -3076,13 +3077,14 @@ describe("internal adapter test", async () => {
 						expiresAt: new Date(Date.now() + 60_000),
 					}),
 				).toBe(true);
+				expect(findOne).toHaveBeenCalledOnce();
+				expect(findOne.mock.calls[0]![0].where[0]!.value).toBe(shortId);
 				expect(
 					await ctx.adapter.findOne({
 						model: "verification",
 						where: [{ field: "id", value: shortId }],
 					}),
 				).not.toBeNull();
-				expect(findOne).toHaveBeenCalledOnce();
 				expect(cachedId()).toBe(shortId);
 			});
 
@@ -3116,6 +3118,36 @@ describe("internal adapter test", async () => {
 					await insertMarker(shortId);
 					return null;
 				});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("rejects a short-id marker after the id column is widened", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				await insertMarker(shortId);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
+			it("caches the id the database returns", async () => {
+				const { ctx, identifier, shortId, cachedId } = await setup();
+				const create = ctx.adapter.create;
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce((args) =>
+					create({ ...args, data: { ...args.data, id: shortId } }),
+				);
 
 				expect(
 					await ctx.internalAdapter.reserveVerificationValue({

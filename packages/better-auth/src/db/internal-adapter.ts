@@ -1986,12 +1986,20 @@ export const createInternalAdapter = (
 					forceAllowId: true,
 				});
 
+			// A column widened while short-id markers are still valid would
+			// otherwise accept the full id beside them.
+			if (shortId && (await findMarker(shortId))) return false;
+
 			let reservationId = fullId;
 			try {
 				const created = await createMarker(fullId);
-				// MySQL without strict mode stores the full id truncated to the
-				// short id, so its read-back by the full id finds no row.
-				if (!created && shortId) reservationId = shortId;
+				if (created) {
+					reservationId = created.id;
+				} else if (shortId) {
+					// MySQL without strict mode stores the full id truncated to the
+					// short id, so its read-back by the full id finds no row.
+					reservationId = shortId;
+				}
 			} catch (error) {
 				// Only a column too narrow for the full id moves to the short id.
 				// No copy can have stored the full id there. After any other

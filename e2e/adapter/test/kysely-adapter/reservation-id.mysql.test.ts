@@ -82,8 +82,6 @@ async function setup(sqlMode: string, table: string) {
 /**
  * Generated MySQL schemas store ids in `varchar(36)`, shorter than the
  * 43-character id a reservation derives from its identifier.
- *
- * @see https://github.com/better-auth/better-auth/issues/12943
  */
 describe.for([
 	{ name: "strict", sqlMode: "STRICT_TRANS_TABLES", table: "reserve_strict" },

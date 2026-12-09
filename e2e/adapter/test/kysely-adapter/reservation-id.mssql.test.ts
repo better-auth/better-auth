@@ -99,8 +99,6 @@ async function setup() {
 /**
  * Generated SQL Server schemas store ids in `varchar(36)`, shorter than the
  * 43-character id a reservation derives from its identifier.
- *
- * @see https://github.com/better-auth/better-auth/issues/12943
  */
 describe("reservations on a SQL Server varchar(36) id", () => {
 	it("recognizes the truncation error an earlier release failed with", async () => {
