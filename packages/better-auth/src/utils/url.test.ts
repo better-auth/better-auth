@@ -397,6 +397,7 @@ describe("matchesHostPattern", () => {
 		["192.168.1.20", "\\192.168.*.*"],
 		["192.168.example.tax", "192.168.*.*\\x"],
 		["api.example.comx", "*.example.com\\x"],
+		["[2001:db8::1]", "[2001:db8::*\\]"],
 	] as const)(
 		"never matches a wildcard pattern whose host contains a backslash for %s and %s",
 		([host, pattern]) => {

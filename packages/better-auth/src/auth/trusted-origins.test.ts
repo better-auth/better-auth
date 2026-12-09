@@ -447,6 +447,7 @@ describe("trusted origins", () => {
 			["https://*.example.com\\x", "https://api.example.comx"],
 			["exp://192.168.*.*\\:*/**", "exp://192.168.attacker.com:80/--/"],
 			["exp://192.168.*.*\\:*/**", "exp://192.168.1.20:8081/--/"],
+			["http://[2001:db8::*\\]", "http://[2001:db8::1]"],
 		] as const)(
 			"never matches a wildcard pattern whose host contains a backslash for %s and %s",
 			async ([pattern, url]) => {
