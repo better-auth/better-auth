@@ -2566,3 +2566,63 @@ describe("compact cookie cache signature", () => {
 		expect(await getCookieCache(editedHeaders, config)).toBeNull();
 	});
 });
+
+describe("cookie cache lifetime without rememberMe", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it.for([
+		{ name: "compact", strategy: "compact", maxAge: 10, plugins: [] },
+		{ name: "compact", strategy: "compact", maxAge: 120, plugins: [] },
+		{ name: "jwt", strategy: "jwt", maxAge: 10, plugins: [] },
+		{ name: "jwe", strategy: "jwe", maxAge: 10, plugins: [] },
+		{
+			name: "JWKS-signed jwt",
+			strategy: "jwt",
+			maxAge: 10,
+			plugins: [jwt({ sessionCookieCache: true })],
+		},
+	] as const)(
+		"should expire the $name payload after cookieCache.maxAge ($maxAge s)",
+		async ({ strategy, maxAge, plugins }) => {
+			const { auth, client, testUser, cookieSetter } = await getTestInstance({
+				session: {
+					cookieCache: {
+						enabled: true,
+						strategy,
+						maxAge,
+					},
+				},
+				plugins: [...plugins],
+			});
+			const headers = new Headers();
+			const signedInAt = Date.now();
+			await client.signIn.email(
+				{
+					email: testUser.email,
+					password: testUser.password,
+					rememberMe: false,
+				},
+				{
+					onSuccess: cookieSetter(headers),
+				},
+			);
+			const issuedAt = Date.now();
+			const session = await auth.api.getSession({ headers });
+			expect(session?.user.email).toBe(testUser.email);
+
+			const ctx = await auth.$context;
+			await ctx.internalAdapter.deleteSession(session!.session.token);
+
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(signedInAt + (maxAge - 1) * 1000);
+			const cached = await auth.api.getSession({ headers });
+			expect(cached?.user.email).toBe(testUser.email);
+
+			vi.setSystemTime(issuedAt + (maxAge + 1) * 1000);
+			const expired = await auth.api.getSession({ headers });
+			expect(expired).toBeNull();
+		},
+	);
+});
