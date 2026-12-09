@@ -3040,36 +3040,56 @@ describe("internal adapter test", async () => {
 			return init(opts);
 		}
 
-		it("returns false when the holder releases the marker before the duplicate is confirmed", async () => {
+		it("takes over a marker the holder released before the duplicate was confirmed", async () => {
 			const ctx = await makeContext();
-			const reserve = () =>
+			const reserve = (value: string) =>
 				ctx.internalAdapter.reserveVerificationValue({
 					identifier: "reserve:released-lock",
-					value: "holder",
+					value,
 					expiresAt: new Date(Date.now() + 60_000),
 				});
-			expect(await reserve()).toBe(true);
+			expect(await reserve("holder")).toBe(true);
 
 			// The holder deletes its marker between the contender's failed insert
-			// and any follow-up read.
+			// and the follow-up read.
 			const create = ctx.adapter.create.bind(ctx.adapter);
+			let released = false;
 			vi.spyOn(ctx.adapter, "create").mockImplementation(async (args) => {
 				try {
 					return await create(args);
 				} catch (error) {
-					await ctx.internalAdapter.deleteVerificationByIdentifier(
-						"reserve:released-lock",
-					);
+					if (!released) {
+						released = true;
+						await ctx.internalAdapter.deleteVerificationByIdentifier(
+							"reserve:released-lock",
+						);
+					}
 					throw error;
 				}
 			});
 
-			expect(await reserve()).toBe(false);
-			expect(
-				await ctx.internalAdapter.findVerificationValue(
-					"reserve:released-lock",
-				),
-			).toBeNull();
+			expect(await reserve("contender")).toBe(true);
+			const marker = await ctx.internalAdapter.findVerificationValue(
+				"reserve:released-lock",
+			);
+			expect(marker?.value).toBe("contender");
+		});
+
+		it("rethrows a unique violation that the reservation row does not explain", async () => {
+			const ctx = await makeContext();
+			// A unique index other than the primary key rejects the insert.
+			const conflict = Object.assign(new Error("unique constraint failed"), {
+				code: "23505",
+			});
+			vi.spyOn(ctx.adapter, "create").mockRejectedValue(conflict);
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:other-constraint",
+					value: "jti",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toBe(conflict);
 		});
 
 		it("rethrows the insert error when the duplicate lookup also fails", async () => {

@@ -16,10 +16,7 @@ import {
 	tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import {
-	encodeDeterministicId,
-	isUniqueViolation,
-} from "@better-auth/core/db/internal";
+import { encodeDeterministicId } from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
 import {
@@ -1984,8 +1981,9 @@ export const createInternalAdapter = (
 		 * encoded by `encodeDeterministicId` so the configured id strategy keeps
 		 * it; see its note on `generateId: "serial"`).
 		 * The database path is atomic: the primary key turns the INSERT into the
-		 * first-writer-wins gate. A recognized unique violation reports the
-		 * duplicate; any other insert error is confirmed by re-reading the row.
+		 * first-writer-wins gate. A failed insert reports a duplicate only when
+		 * re-reading finds the row; when the row is already gone, the insert is
+		 * tried once more.
 		 * Secondary-storage-only verification cannot enforce the deterministic
 		 * primary-key gate, so this operation fails closed unless verification is
 		 * backed by the database.
@@ -2030,8 +2028,8 @@ export const createInternalAdapter = (
 				storageOption,
 			);
 
-			try {
-				await adapter.create({
+			const insert = () =>
+				adapter.create({
 					model: "verification",
 					data: {
 						id: reservationId,
@@ -2043,21 +2041,27 @@ export const createInternalAdapter = (
 					},
 					forceAllowId: true,
 				});
-			} catch (error) {
-				// A lock holder may delete its row before a lookup could confirm
-				// the duplicate, so a recognized key conflict decides on its own.
-				if (isUniqueViolation(error)) return false;
-				// Other adapters report duplicates in their own shape: confirm the
-				// row exists before reporting "lost", and keep the insert error when
-				// the lookup cannot tell.
-				const existing = await adapter
+			const isTaken = () =>
+				adapter
 					.findOne<Verification>({
 						model: "verification",
 						where: [{ field: "id", value: reservationId }],
 					})
-					.catch(() => null);
-				if (existing) return false;
-				throw error;
+					.then(Boolean, () => false);
+			try {
+				await insert();
+			} catch (error) {
+				// A create error is ambiguous across adapters: report "lost" only
+				// when the row exists. A holder may delete its row between the
+				// failed insert and the lookup, so try the insert once more before
+				// reporting the original error.
+				if (await isTaken()) return false;
+				try {
+					await insert();
+				} catch {
+					if (await isTaken()) return false;
+					throw error;
+				}
 			}
 
 			if (secondaryStorage) {
