@@ -734,9 +734,12 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 				);
 				if (response && typeof response === "object" && "data" in response) {
 					// Allow the hook to modify the role
+					const hookRole = response.data.role
+						? parseRoles(response.data.role)
+						: undefined;
 					const updatedMember = await adapter.updateMember(
 						ctx.body.memberId,
-						response.data.role || newRole,
+						hookRole || newRole,
 					);
 					if (!updatedMember) {
 						throw APIError.from(

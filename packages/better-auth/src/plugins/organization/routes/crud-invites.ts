@@ -590,6 +590,12 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 						...invitationData,
 						...response.data,
 					};
+					if (
+						typeof invitationData.role === "string" ||
+						Array.isArray(invitationData.role)
+					) {
+						invitationData.role = parseRoles(invitationData.role) || roles;
+					}
 				}
 			}
 
