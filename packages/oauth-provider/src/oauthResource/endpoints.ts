@@ -199,7 +199,8 @@ export async function updateResourceEndpoint(
 			update[key] = ctx.body[key];
 		}
 	}
-	if (Object.prototype.hasOwnProperty.call(update, "allowedScopes")) {
+	// The adapter drops `undefined` values, so only a written list records it.
+	if (update.allowedScopes !== undefined) {
 		update.policyVersion = RESOURCE_POLICY_VERSION;
 	}
 

@@ -805,19 +805,25 @@ describe("adminUpdateOAuthResource records the policy version of allowedScopes",
 		});
 	});
 
-	it("keeps the stored policy version when allowedScopes is omitted", async () => {
-		const instance = await bootAtNewerPolicyVersion();
+	it.each([
+		{ label: "omitted", body: { name: "Renamed" } },
+		{ label: "undefined", body: { name: "Renamed", allowedScopes: undefined } },
+	])(
+		"keeps the stored policy version when allowedScopes is $label",
+		async ({ body }) => {
+			const instance = await bootAtNewerPolicyVersion();
 
-		await instance.auth.api.adminUpdateOAuthResource({
-			params: { identifier },
-			body: { name: "Renamed" },
-			headers: instance.headers,
-		});
+			await instance.auth.api.adminUpdateOAuthResource({
+				params: { identifier },
+				body,
+				headers: instance.headers,
+			});
 
-		expect(await readRow(instance)).toMatchObject({
-			name: "Renamed",
-			allowedScopes: ["a"],
-			policyVersion: 2,
-		});
-	});
+			expect(await readRow(instance)).toMatchObject({
+				name: "Renamed",
+				allowedScopes: ["a"],
+				policyVersion: 2,
+			});
+		},
+	);
 });

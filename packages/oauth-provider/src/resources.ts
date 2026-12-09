@@ -818,7 +818,8 @@ function buildSeedRow(input: OAuthResourceInput, now: Date) {
  * - `overwrite` mode replaces every policy column with the input value
  *   (omitted fields fall back to `null` to clear stale state).
  * - `merge` mode updates only fields present in the input — admin edits to
- *   other fields are preserved.
+ *   other fields are preserved. Writing `allowedScopes` also writes
+ *   `policyVersion`.
  */
 function buildSeedUpdate(
 	input: OAuthResourceInput,
