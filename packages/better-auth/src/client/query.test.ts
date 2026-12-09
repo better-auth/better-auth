@@ -1111,4 +1111,51 @@ describe("useAuthQuery - error handling", () => {
 		expect(fetchCount).toBe(1);
 		unsub();
 	});
+
+	it("should revalidate on first mount when a hydrated session has needsRefresh set", async () => {
+		const methods: string[] = [];
+		const $fetch = createFetch({
+			baseURL: "http://localhost:3000",
+			customFetchImpl: async (_url, init) => {
+				const method = init?.method ?? "GET";
+				methods.push(method);
+				if (method === "POST") {
+					return new Response(
+						JSON.stringify({
+							user: { id: "1", email: "renewed@test.com" },
+							session: {
+								id: "session-1",
+								expiresAt: new Date(Date.now() + 120_000),
+							},
+						}),
+					);
+				}
+				return new Response(
+					JSON.stringify({
+						needsRefresh: true,
+						user: { id: "1", email: "hydrated@test.com" },
+						session: {
+							id: "session-1",
+							expiresAt: new Date(Date.now() + 60_000),
+						},
+					}),
+				);
+			},
+		});
+		const { session } = getSessionAtom($fetch);
+		hydrateSessionAtom(session, {
+			needsRefresh: true,
+			user: { id: "1", email: "hydrated@test.com" },
+			session: {
+				id: "session-1",
+				expiresAt: new Date(Date.now() + 60_000),
+			},
+		} as any);
+
+		const unsub = session.listen(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(methods).toEqual(["GET", "POST"]);
+		expect(session.value.data?.user.email).toBe("renewed@test.com");
+		unsub();
+	});
 });

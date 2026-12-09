@@ -42,7 +42,7 @@ export function hydrateSessionAtom(
 		error: null,
 		isPending: false,
 	});
-	if (sessionAtom.value.data !== null) {
+	if (sessionAtom.value.data !== null && !sessionAtom.value.data.needsRefresh) {
 		markSessionFresh.get(sessionAtom)?.();
 	}
 }
