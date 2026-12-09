@@ -1986,8 +1986,8 @@ export const createInternalAdapter = (
 		 * it; see its note on `generateId: "serial"`).
 		 * The database path is atomic: the primary key turns the INSERT into the
 		 * first-writer-wins gate. A failed insert reports a duplicate only when
-		 * re-reading finds the row; when the row is already gone, the insert is
-		 * tried once more.
+		 * re-reading finds the row. When a key conflict leaves no row, because
+		 * its holder already released it, the insert is retried up to three times.
 		 * The full id is tried first so markers keep colliding with releases that
 		 * store it. The 36-character id is checked before and inserted only when
 		 * the id column rejects the full id as too long, as a CLI-generated
