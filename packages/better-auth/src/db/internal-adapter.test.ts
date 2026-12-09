@@ -3172,11 +3172,16 @@ describe("internal adapter test", async () => {
 				expect(cachedId()).toBe(fullId);
 			});
 
-			it("rejects a short-id marker when the full id is too long", async () => {
+			it("rejects a short id another request stores while the full id is too long", async () => {
 				const { ctx, identifier, shortId, insertMarker } = await setup();
 				expect(shortId).toHaveLength(36);
-				await insertMarker(shortId);
-				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(tooLong());
+				// The other request wins after the short-id lookup, before the retry.
+				const create = vi
+					.spyOn(ctx.adapter, "create")
+					.mockImplementationOnce(async () => {
+						await insertMarker(shortId);
+						throw tooLong();
+					});
 
 				expect(
 					await ctx.internalAdapter.reserveVerificationValue({
@@ -3185,6 +3190,8 @@ describe("internal adapter test", async () => {
 						expiresAt: new Date(Date.now() + 60_000),
 					}),
 				).toBe(false);
+				// The full id, the other request's short id, and the retry.
+				expect(create).toHaveBeenCalledTimes(3);
 			});
 		});
 
