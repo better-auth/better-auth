@@ -568,7 +568,7 @@ function convertWhereExpr(expr) {
 
 `and`, `or`, `not`, and `toPredicate` are your database's equivalents. `toPredicate` must handle every leaf operator, including LIKE or regex escaping.
 
-In-memory adapters should call `matchWhereExpr` from `better-auth/adapters` instead of reimplementing operators. It uses the same null, missing-field, and insensitive-string rules as the memory adapter. Use it on the `whereExpr` branch; keep the flat `where` path from [`findMany`](#findmany-method).
+In-memory adapters should call `matchWhereExpr` from `better-auth/adapters` instead of reimplementing operators. It uses the same null, missing-field, and insensitive-string rules as the memory adapter. Use it on the `whereExpr` branch. For flat `where`, `connector` is a bucket flag: every `AND` clause must match, and if any `OR` clauses exist at least one of those must match.
 
 ```ts
 import { matchWhereExpr } from "better-auth/adapters";
@@ -577,12 +577,13 @@ function matchFlatWhere(
   row: Record<string, unknown>,
   where: Array<{ connector?: "AND" | "OR" } & Parameters<typeof matchWhereExpr>[1]>,
 ) {
-  let result = matchWhereExpr(row, where[0]!);
-  for (const clause of where) {
-    const matched = matchWhereExpr(row, clause);
-    result = clause.connector === "OR" ? result || matched : result && matched;
-  }
-  return result;
+  const and = where.filter((clause) => clause.connector !== "OR");
+  const or = where.filter((clause) => clause.connector === "OR");
+  const andOk =
+    and.length === 0 || and.every((clause) => matchWhereExpr(row, clause));
+  const orOk =
+    or.length === 0 || or.some((clause) => matchWhereExpr(row, clause));
+  return andOk && orOk;
 }
 
 findMany: async ({ model, where, whereExpr, limit }) => {
