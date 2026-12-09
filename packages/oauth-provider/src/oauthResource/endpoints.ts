@@ -226,6 +226,7 @@ export async function updateResourceEndpoint(
 		"allowedScopes",
 		"customClaims",
 		"dpopBoundAccessTokensRequired",
+		"serverClientIds",
 		"disabled",
 		"metadata",
 	];

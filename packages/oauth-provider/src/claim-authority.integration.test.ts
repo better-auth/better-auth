@@ -163,6 +163,18 @@ async function bootHarness(
 		});
 	};
 
+	/** Lists `clientId` in the resource's `serverClientIds`. */
+	const designateResourceServer = async (
+		clientId: string,
+		identifier: string,
+	) => {
+		await auth.api.adminUpdateOAuthResource({
+			headers,
+			params: { identifier },
+			body: { serverClientIds: [clientId] },
+		});
+	};
+
 	return {
 		auth,
 		client,
@@ -172,6 +184,7 @@ async function bootHarness(
 		mintToken,
 		introspect,
 		linkClientToResource,
+		designateResourceServer,
 	};
 }
 
@@ -260,20 +273,24 @@ describe("opaque introspection — per-resource customClaims parity", async () =
  */
 describe("introspection authorization (#8267)", async () => {
 	// RFC 7662 §2.1/§4: the introspecting client need not be the issuer. A
-	// resource server linked to one of the token's audience resources may
-	// introspect it; an unlinked client cannot. Tokens with no resource
+	// designated resource server (`serverClientIds`) of one of the token's
+	// audience resources may introspect it; any other client cannot, even one
+	// linked to the resource to request its own tokens. Tokens with no resource
 	// audience stay issuer-only.
 	const resource = "https://api.example.com/rs-8267";
 	const harness = await bootHarness({ resources: [resource] });
 	let issuerClientA: OAuthClient;
 	let resourceServerB: OAuthClient;
 	let unrelatedClientC: OAuthClient;
+	let consumerClientD: OAuthClient;
 
 	beforeAll(async () => {
 		issuerClientA = await harness.registerClient();
 		resourceServerB = await harness.registerClient();
 		unrelatedClientC = await harness.registerClient();
-		await harness.linkClientToResource(resourceServerB.client_id!, resource);
+		consumerClientD = await harness.registerClient();
+		await harness.designateResourceServer(resourceServerB.client_id!, resource);
+		await harness.linkClientToResource(consumerClientD.client_id!, resource);
 	});
 
 	it("lets the issuer introspect its own resource-bound token", async () => {
@@ -286,7 +303,7 @@ describe("introspection authorization (#8267)", async () => {
 		expect(introspection.data?.active).toBe(true);
 	});
 
-	it("lets a resource server linked to the audience introspect the token", async () => {
+	it("lets a designated resource server of the audience introspect the token", async () => {
 		const token = await harness.mintToken(issuerClientA, { resource });
 		const introspection = await harness.introspect({
 			token,
@@ -306,6 +323,16 @@ describe("introspection authorization (#8267)", async () => {
 		expect(introspection.data?.active).toBe(false);
 	});
 
+	it("reports inactive to a client linked to the audience only as a consumer", async () => {
+		const token = await harness.mintToken(issuerClientA, { resource });
+		const introspection = await harness.introspect({
+			token,
+			client_id: consumerClientD.client_id,
+			client_secret: consumerClientD.client_secret,
+		});
+		expect(introspection.data).toEqual({ active: false });
+	});
+
 	it("keeps a token with no resource audience issuer-only", async () => {
 		const token = await harness.mintToken(issuerClientA);
 		// The issuer still sees it as active.
@@ -316,7 +343,7 @@ describe("introspection authorization (#8267)", async () => {
 		});
 		expect(issuerView.data?.active).toBe(true);
 
-		// A non-issuer (even the linked resource server B) cannot introspect a
+		// A non-issuer (even the designated resource server B) cannot introspect a
 		// token that carries no resource audience.
 		const nonIssuerView = await harness.introspect({
 			token,
@@ -413,10 +440,10 @@ describe("introspection authorization (#8267) — opaque tokens", async () => {
 		issuerClientA = await harness.registerClient();
 		resourceServerB = await harness.registerClient();
 		unrelatedClientC = await harness.registerClient();
-		await harness.linkClientToResource(resourceServerB.client_id!, resource);
+		await harness.designateResourceServer(resourceServerB.client_id!, resource);
 	});
 
-	it("lets a linked resource server introspect an opaque resource-bound token", async () => {
+	it("lets a designated resource server introspect an opaque resource-bound token", async () => {
 		const token = await harness.mintToken(issuerClientA, { resource });
 		const introspection = await harness.introspect({
 			token,
@@ -434,6 +461,23 @@ describe("introspection authorization (#8267) — opaque tokens", async () => {
 			client_secret: unrelatedClientC.client_secret,
 		});
 		expect(introspection.data?.active).toBe(false);
+	});
+
+	// Disabling a resource blocks new issuance only; its resource server keeps
+	// verifying the tokens already issued for it.
+	it("keeps letting the resource server introspect after the resource is disabled", async () => {
+		const token = await harness.mintToken(issuerClientA, { resource });
+		await harness.auth.api.adminUpdateOAuthResource({
+			headers: harness.headers,
+			params: { identifier: resource },
+			body: { disabled: true },
+		});
+		const introspection = await harness.introspect({
+			token,
+			client_id: resourceServerB.client_id,
+			client_secret: resourceServerB.client_secret,
+		});
+		expect(introspection.data?.active).toBe(true);
 	});
 });
 
@@ -453,10 +497,10 @@ describe("introspection — pairwise sub across clients", async () => {
 	beforeAll(async () => {
 		issuerClient = await harness.registerClient({ subject_type: "pairwise" });
 		resourceServer = await harness.registerClient();
-		await harness.linkClientToResource(resourceServer.client_id!, resource);
+		await harness.designateResourceServer(resourceServer.client_id!, resource);
 	});
 
-	it("returns the issuing client's pairwise sub to a linked resource server", async () => {
+	it("returns the issuing client's pairwise sub to a designated resource server", async () => {
 		const token = await harness.mintToken(issuerClient, { resource });
 
 		const issuerView = await harness.introspect({

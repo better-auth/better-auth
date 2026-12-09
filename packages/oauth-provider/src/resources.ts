@@ -587,31 +587,30 @@ async function assertClientLinkedToResources(
 }
 
 /**
- * Returns `true` when `clientId` is linked, via the `oauthClientResource` join
- * table, to at least one of `resourceIdentifiers`. Authorizes cross-client token
- * introspection (RFC 7662 §2.1/§4): a resource server may introspect a token
- * whose audience it serves, even when a different client issued the token.
+ * Returns `true` when `clientId` is listed in `serverClientIds` of at least one
+ * of `resourceIdentifiers`. This authorizes acting on a token issued to another
+ * client, such as cross-client introspection (RFC 7662 §2.1/§4) or token
+ * exchange. A consumer link in `oauthClientResource` never grants it.
+ *
+ * Disabled resources still count, because their issued tokens keep verifying
+ * until they expire.
  *
  * @internal
  */
-export async function isClientLinkedToAnyResource(
+export async function isClientResourceServerForAnyAudience(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	clientId: string,
 	resourceIdentifiers: string[],
 ): Promise<boolean> {
-	if (resourceIdentifiers.length === 0) return false;
-	const modelName =
-		opts.schema?.oauthClientResource?.modelName ?? "oauthClientResource";
-	const links = await ctx.context.adapter.findMany<OAuthClientResource>({
-		model: modelName,
-		where: [
-			{ field: "clientId", value: clientId },
-			{ field: "resourceId", operator: "in", value: resourceIdentifiers },
-		],
-		limit: 1,
-	});
-	return (links?.length ?? 0) > 0;
+	const identifiers = [...new Set(resourceIdentifiers)];
+	if (identifiers.length === 0 || identifiers.length > MAX_AUD_VALUES) {
+		return false;
+	}
+	const rows = await Promise.all(
+		identifiers.map((identifier) => getResource(ctx, opts, identifier)),
+	);
+	return rows.some((row) => row?.serverClientIds?.includes(clientId) === true);
 }
 
 /**
@@ -927,6 +926,9 @@ export function combineResource(
 		combined.dpopBoundAccessTokensRequired =
 			entry.dpopBoundAccessTokensRequired;
 	}
+	if (entry.serverClientIds !== undefined) {
+		combined.serverClientIds = entry.serverClientIds;
+	}
 	if (entry.disabled !== undefined) {
 		combined.disabled = entry.disabled;
 	}
@@ -1084,6 +1086,7 @@ export function buildResourceRow(
 		allowedScopes: input.allowedScopes ?? [],
 		customClaims: input.customClaims ?? null,
 		dpopBoundAccessTokensRequired: input.dpopBoundAccessTokensRequired ?? false,
+		serverClientIds: input.serverClientIds ?? [],
 		disabled: input.disabled ?? false,
 		configManaged: options?.configManaged ?? false,
 		policyVersion: RESOURCE_POLICY_VERSION,

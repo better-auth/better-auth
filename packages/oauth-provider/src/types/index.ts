@@ -3228,6 +3228,11 @@ export interface OAuthResource {
 	 */
 	dpopBoundAccessTokensRequired?: boolean;
 	/**
+	 * Client IDs of the resource servers that serve this resource. Stored as
+	 * `[]` when none are designated.
+	 */
+	serverClientIds?: string[] | null;
+	/**
 	 * Disabled → no new issuance for this resource; existing tokens still verify
 	 * until natural expiry. Compare to delete, which hard-rejects existing tokens.
 	 */
@@ -3292,6 +3297,17 @@ export interface OAuthResourceInput {
 	allowedScopes?: string[] | null;
 	customClaims?: Record<string, unknown>;
 	dpopBoundAccessTokensRequired?: boolean;
+	/**
+	 * Client IDs of the resource servers that serve this resource. A listed
+	 * client may introspect tokens issued to other clients for this resource
+	 * and exchange them with `oauthTokenExchange()`. Linking a client to the
+	 * resource for its own token requests does not grant this.
+	 *
+	 * Set only through this option or the admin resource endpoints.
+	 *
+	 * @default []
+	 */
+	serverClientIds?: string[];
 	disabled?: boolean;
 	metadata?: Record<string, unknown>;
 }

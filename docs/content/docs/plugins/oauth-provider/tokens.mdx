@@ -88,7 +88,18 @@ A string uses the plugin defaults. An object sets per-resource policy:
 | `signingKeyId`                  | Key ID to sign this resource's access tokens with.                                                  |
 | `customClaims`                  | Claims added to every access token for this resource. Reserved JWT claims are stripped.             |
 | `dpopBoundAccessTokensRequired` | Issue only [DPoP](#dpop)-bound tokens for this resource.                                            |
+| `serverClientIds`               | Client IDs of the resource servers that serve this resource. Defaults to `[]`.                      |
 | `disabled`                      | Stop issuing tokens for this resource. Tokens already issued still verify until they expire.        |
+
+A client listed in `serverClientIds` is a server of the resource, not only a client of it. It can [introspect](/docs/plugins/oauth-provider/resource-server#introspection) tokens issued to other clients for the resource, and [exchange](#token-exchange) them. Linking a client to the resource does not grant this. Only an admin sets `serverClientIds`, through this option or the admin resource endpoints. Dynamic registration, CIMD, `clientRegistrationDefaultResources`, and `adminLinkClientResource` never change it. When `serverClientIds` is set in `resources`, it overrides the stored value on each request; omit it from `resources` to edit it through the admin endpoints. Client IDs are usually generated, so set the field after you register the resource server:
+
+```ts title="designate-resource-server.ts"
+await auth.api.adminUpdateOAuthResource({
+  headers,
+  params: { identifier: "https://api.example.com/mcp" },
+  body: { serverClientIds: [mcpServer.client_id] },
+});
+```
 
 In a request for several resources, a `signingAlgorithm` or `signingKeyId` set on one of them applies to the whole token, and resources without one do not conflict with it. The request fails with `invalid_request` only when two resources set different values, because one token carries one signature. To fix it, set the same value on both resources, or leave it unset on one of them.
 
@@ -873,22 +884,28 @@ Register the exchanging service as a confidential client with `TOKEN_EXCHANGE_GR
 ```ts title="register-exchanging-client.ts"
 import { TOKEN_EXCHANGE_GRANT_TYPE } from "@better-auth/oauth-provider";
 
-await auth.api.adminCreateOAuthClient({
+const mcpServer = await auth.api.adminCreateOAuthClient({
   headers,
   body: {
     client_name: "MCP server",
     grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
     token_endpoint_auth_method: "client_secret_basic",
     scope: "read write",
-    resources: ["https://mcp.example.com", "https://api.example.com"],
+    resources: ["https://api.example.com"],
     skip_consent: true,
   },
 });
+
+await auth.api.adminUpdateOAuthResource({
+  headers,
+  params: { identifier: "https://mcp.example.com" },
+  body: { serverClientIds: [mcpServer.client_id] },
+});
 ```
 
-The client's linked [resources](#resources) do two jobs here:
+The two [resources](#resources) play different roles:
 
-* Linking `https://mcp.example.com` lets the client exchange tokens whose audience is that resource, which are the tokens it receives. It can exchange them even when they are DPoP-bound to another client. See [Exchange DPoP-bound tokens](#exchange-dpop-bound-tokens).
+* Listing the client in `serverClientIds` of `https://mcp.example.com` makes it the server of that resource. It can then exchange the tokens other clients received for that resource. A link to the resource is not enough. For tokens that are DPoP-bound to another client, see [Exchange DPoP-bound tokens](#exchange-dpop-bound-tokens).
 * Linking `https://api.example.com` lets the client request tokens for that resource.
 
 `skip_consent` decides whether the user must have approved the exchanging client:
@@ -945,7 +962,7 @@ oauthTokenExchange({
 
 A DPoP key ([RFC 9449](https://datatracker.ietf.org/doc/html/rfc9449)) held by the app then stands in for its secret. The provider accepts an exchange from a public client registered for the token-exchange grant only when all of these hold:
 
-* The subject token was issued to that same client. A token whose audience the client is linked to is not enough.
+* The subject token was issued to that same client. A token for a resource that lists the client in `serverClientIds` is not enough.
 * The subject token is DPoP-bound. Get one by sending a DPoP proof with the token request that redeems the authorization code, or any other way listed under [DPoP](#dpop).
 * The request carries a DPoP proof from the subject token's key.
 * The request has no `actor_token`.
@@ -1105,12 +1122,13 @@ The provider ignores the fields `sub`, `sub_profile`, `iss`, and `act` and logs 
 
 ### Exchange DPoP-bound tokens
 
-[DPoP](#dpop) stops anyone without the client's private key from using a leaked token at your API, as long as the API verifies the proof. When the client the token was issued to exchanges it, the exchanged token stays bound to the same key. A service in the token's audience can also exchange it, without that key.
+[DPoP](#dpop) stops anyone without the client's private key from using a leaked token at your API, as long as the API verifies the proof. When the client the token was issued to exchanges it, the exchanged token stays bound to the same key. A resource server of the token's audience can also exchange it, without that key, and the exchanged token is bound to the resource server's own key.
 
 The exchange request decides how the exchanged token is bound:
 
 * If the request carries a `DPoP` proof, the exchanged token is bound to that key and `token_type` is `DPoP`.
 * A proof is required when the exchanging client or the target resource requires DPoP-bound tokens. It is also required when a client exchanges its own DPoP-bound token.
+* A resource server that exchanges another client's sender-constrained token needs a proof, or a `confirmation` as described next, unless you set `allowBearerDowngrade`.
 * Otherwise, an exchange without a proof returns a bearer token.
 
 A [`clientAuthentication` strategy](/docs/plugins/oauth-provider/reference#provider-extensions) can prove a key itself and return it as `confirmation`. The exchanged token is then bound to that confirmation instead of a proof, and no DPoP proof is required.
@@ -1118,7 +1136,7 @@ A [`clientAuthentication` strategy](/docs/plugins/oauth-provider/reference#provi
 When the subject token is DPoP-bound, the rules depend on who exchanges it:
 
 * **The client the token was issued to** must prove the same key. It sends a proof signed by that key, as it does for a refresh, or its `clientAuthentication` strategy returns that key as `confirmation`. The exchanged token stays bound to that key. A request with neither a proof nor a `confirmation` fails with `invalid_dpop_proof`. So does a proof or `confirmation` with another key.
-* **A service in the token's audience**, such as the MCP server that received it, does not hold the client's key. If the service sends its own proof, the exchanged token is bound to the service's key. If it sends no proof and none is required, the exchanged token is a bearer token.
+* **A resource server of the token's audience**, such as the MCP server that received it, does not hold the client's key. It sends its own proof, or its `clientAuthentication` strategy returns a `confirmation`, and the exchanged token is bound to that key. A request with neither fails with `invalid_dpop_proof`.
 
 A subject token can also be bound by another mechanism, such as an mTLS certificate in `cnf["x5t#S256"]` that came from a strategy's `confirmation`. When the client the token was issued to exchanges it, its strategy must return the same `confirmation` again. The exchanged token then stays bound to that certificate. The exchange fails with `invalid_request` in any of these cases:
 
@@ -1126,7 +1144,7 @@ A subject token can also be bound by another mechanism, such as an mTLS certific
 * The strategy returns no `confirmation`. A DPoP proof does not replace it.
 * The token's `cnf` uses a method the server does not recognize.
 
-A service in the token's audience is treated as for a DPoP-bound token. The exchanged token is bound to the service's own proof or `confirmation`, or is a bearer token when the service sends neither and none is required.
+A resource server of the token's audience is treated as for a DPoP-bound token. The exchanged token is bound to the resource server's own proof or `confirmation`, and a request with neither fails with `invalid_dpop_proof`.
 
 An [actor token](#delegate-to-an-actor) is always the exchanging client's own token. When it is bound to a key, the request must prove the same key:
 
@@ -1135,12 +1153,17 @@ An [actor token](#delegate-to-an-actor) is always the exchanging client's own to
 
 The exchanged token is then bound to that key.
 
-A service that passes the [exchange rules](#exchange-rules) does not need the client's key. It can turn each DPoP-bound token it receives into a token for the APIs it is linked to. To keep those tokens DPoP-bound, require a proof in either of these ways:
+If the APIs behind a resource server accept only bearer tokens and the resource server cannot hold a key, set `allowBearerDowngrade`. A resource server that sends no proof and no `confirmation` then gets a bearer token for another client's sender-constrained token:
 
-* Register the service with `dpop_bound_access_tokens: true`. Every token request from the service then needs a proof, including its exchanges.
-* Set `dpopBoundAccessTokensRequired: true` on the target resource. Every client then needs a proof to get tokens for that resource.
+```ts title="auth.ts"
+oauthTokenExchange({
+  allowBearerDowngrade: true,
+});
+```
 
-To refuse these exchanges instead, accept a sender-constrained subject token, such as a DPoP-bound one, only from the client it was issued to:
+A bearer token works for anyone who holds it, so use this only when the resource server keeps exchanged tokens as safe as its own credentials. A proof is still required when the resource server is registered with `dpop_bound_access_tokens: true`, or when the target resource sets `dpopBoundAccessTokensRequired: true`.
+
+To refuse a resource server's exchange of a sender-constrained token entirely, accept such a subject token, such as a DPoP-bound one, only from the client it was issued to:
 
 ```ts title="auth.ts"
 oauthTokenExchange({
@@ -1155,18 +1178,19 @@ A refused exchange fails with `invalid_request`.
 
 The provider applies these rules to every exchange, before your `allowExchange` policy:
 
-| Rule                                                                                                                                                        | Why                                                                                                                 |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| The client is registered for the token-exchange grant and is confidential, or is a public client allowed by [`publicClients`](#exchange-as-a-public-client) | Someone who only holds a leaked token cannot exchange it                                                            |
-| The subject token is an access token this server issued to a user                                                                                           | Tokens from other issuers and machine tokens from `client_credentials` are rejected                                 |
-| The subject token carries no `authorization_details`                                                                                                        | The exchanged token would drop the details the user approved, which the resource server must receive (RFC 9396 §9)  |
-| The client is the subject token's client, or is linked to a resource in the token's audience                                                                | A client cannot exchange a token that was never sent to it                                                          |
-| A client that exchanges its own sender-constrained token proves the same binding: the same DPoP key, or the same strategy `confirmation`                    | An exchange cannot remove or replace the client's binding                                                           |
-| The requested scopes are a subset of the subject token's scopes and the client's registered scopes. `openid` and `offline_access` are never exchanged       | An exchange cannot add access. An exchange is not a sign-in                                                         |
-| Each target resource is registered and enabled, and linked to the client while `enforcePerClientResources` is on (the default)                              | The client's resource policy still applies, including each resource's `allowedScopes`                               |
-| A client that does not skip consent needs a stored consent covering the scopes and resources                                                                | The user must have approved this client for this access                                                             |
-| The exchanged token expires no later than the subject token and carries the subject token's session (`sid`)                                                 | Repeated exchanges cannot extend access, and once the session ends, introspection reports exchanged tokens inactive |
-| No refresh token or ID token is issued                                                                                                                      | The service must exchange again when the token expires                                                              |
+| Rule                                                                                                                                                                | Why                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| The client is registered for the token-exchange grant and is confidential, or is a public client allowed by [`publicClients`](#exchange-as-a-public-client)         | Someone who only holds a leaked token cannot exchange it                                                                              |
+| The subject token is an access token this server issued to a user                                                                                                   | Tokens from other issuers and machine tokens from `client_credentials` are rejected                                                   |
+| The subject token carries no `authorization_details`                                                                                                                | The exchanged token would drop the details the user approved, which the resource server must receive (RFC 9396 §9)                    |
+| The client is the subject token's client, or is listed in `serverClientIds` of a resource in the token's audience                                                   | A client cannot exchange a token that was never sent to it. Linking a client to a resource does not make it a server of that resource |
+| A client that exchanges its own sender-constrained token proves the same binding: the same DPoP key, or the same strategy `confirmation`                            | An exchange cannot remove or replace the client's binding                                                                             |
+| A resource server that exchanges another client's sender-constrained token proves its own DPoP key or strategy `confirmation`, unless `allowBearerDowngrade` is set | An exchange cannot turn a sender-constrained token into a bearer token                                                                |
+| The requested scopes are a subset of the subject token's scopes and the client's registered scopes. `openid` and `offline_access` are never exchanged               | An exchange cannot add access. An exchange is not a sign-in                                                                           |
+| Each target resource is registered and enabled, and linked to the client while `enforcePerClientResources` is on (the default)                                      | The client's resource policy still applies, including each resource's `allowedScopes`                                                 |
+| A client that does not skip consent needs a stored consent covering the scopes and resources                                                                        | The user must have approved this client for this access                                                                               |
+| The exchanged token expires no later than the subject token and carries the subject token's session (`sid`)                                                         | Repeated exchanges cannot extend access, and once the session ends, introspection reports exchanged tokens inactive                   |
+| No refresh token or ID token is issued                                                                                                                              | The service must exchange again when the token expires                                                                                |
 
 Scope names are global across resources. A `read` scope on the MCP server and a `read` scope on the API are the same scope, so restrict what a resource accepts with its `allowedScopes`.
 
@@ -1175,7 +1199,7 @@ Scope names are global across resources. A `read` scope on the MCP server and a 
 A token exchange fails with one of these errors:
 
 * `invalid_request` (400), when any of these applies:
-  * The subject token is missing or invalid.
+  * The subject token is missing or invalid, including a token issued to another client when the requesting client is not in `serverClientIds` of a resource in its audience.
   * `subject_token_type` is unsupported.
   * The request sends only one of `actor_token` and `actor_token_type`.
   * `actor_token_type` is not `urn:ietf:params:oauth:token-type:access_token`.
@@ -1207,6 +1231,7 @@ A token exchange fails with one of these errors:
   * The client exchanges its own DPoP-bound token with a proof, or a strategy `confirmation`, for another key.
   * A DPoP-bound actor token comes without a proof from its key, and the client's strategy `confirmation` does not prove that key either.
   * The subject token and the actor token are both the client's own and are bound to different keys.
+  * A resource server exchanges another client's sender-constrained token with neither a proof nor a strategy `confirmation`, and `allowBearerDowngrade` is not set.
 
 ### Keep the organization the user approved
 

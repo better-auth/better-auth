@@ -250,6 +250,12 @@ export const schema = {
 				required: false,
 				defaultValue: false,
 			},
+			// Clients that serve this resource: they may introspect and exchange
+			// tokens issued to other clients for it. Written only by admins.
+			serverClientIds: {
+				type: "string[]",
+				required: false,
+			},
 			// Lifecycle: disabled → no new issuance, existing tokens still verify.
 			disabled: {
 				type: "boolean",

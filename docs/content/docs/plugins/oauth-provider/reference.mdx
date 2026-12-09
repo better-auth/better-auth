@@ -924,6 +924,7 @@ export const oauthResourceTableFields = [
   { name: "allowedScopes", type: "string[]", description: "Scopes allowed for this resource. Requested scopes are narrowed to this set. `null` or a missing value means no restriction. In storage, `[]` means unrestricted at policy version 2 and denies every scope at any other version.", isOptional: true },
   { name: "customClaims", type: "json", description: "Claims added to access tokens. Reserved names are stripped.", isOptional: true },
   { name: "dpopBoundAccessTokensRequired", type: "boolean", description: "Whether access tokens must be DPoP-bound. Defaults to `false`.", isOptional: true },
+  { name: "serverClientIds", type: "string[]", description: "Client IDs of the resource servers that serve this resource. They can introspect and exchange tokens issued to other clients for it. Stored as `[]` when none are set.", isOptional: true },
   { name: "disabled", type: "boolean", description: "Stops new issuance. Existing tokens verify until they expire. Defaults to `false`.", isOptional: true },
   { name: "configManaged", type: "boolean", description: "True for placeholder rows created automatically for configured `resources` entries. Removing the entry disables the row until it is deleted. Setting `disabled: false` on it through `adminUpdateOAuthResource` re-enables it, clears this flag, and hands the row over to admin management. Defaults to `false`.", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time", isOptional: true },

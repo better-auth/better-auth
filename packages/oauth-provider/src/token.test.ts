@@ -3763,12 +3763,10 @@ describe("oauth token - client_credentials", async () => {
 		});
 		if (!resourceServer.client_secret)
 			throw new Error("missing resource server secret");
-		await auth.api.adminLinkClientResource({
+		await auth.api.adminUpdateOAuthResource({
 			headers,
-			params: {
-				identifier: encodeURIComponent(validResource),
-				client_id: resourceServer.client_id,
-			},
+			params: { identifier: validResource },
+			body: { serverClientIds: [resourceServer.client_id] },
 		});
 		const introspect = () =>
 			client.oauth2.introspect(
