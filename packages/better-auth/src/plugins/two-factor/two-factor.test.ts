@@ -2187,11 +2187,15 @@ describe("TOTP secret storage", async () => {
 
 		it("should reject a code that does not match the stored secret", async () => {
 			const row = await getRow();
-			const valid = await createOTP(
-				await storeSecret.decrypt(row.secret),
-			).totp();
-			// Derived from the valid code so it cannot coincide with it.
-			const wrong = String((Number(valid) + 1) % 1_000_000).padStart(6, "0");
+			const otp = createOTP(await storeSecret.decrypt(row.secret));
+			const step = Math.floor(Date.now() / 30_000);
+			// Verification accepts the previous, current, and next step.
+			const accepted = await Promise.all(
+				[step - 1, step, step + 1].map((s) => otp.hotp(s)),
+			);
+			const wrong = ["000000", "111111", "222222", "333333"].find(
+				(code) => !accepted.includes(code),
+			)!;
 			const res = await auth.api.verifyTOTP({
 				body: { code: wrong },
 				headers,
