@@ -86,6 +86,24 @@ type PendingRevocation = {
 const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
 const REVOCATION_GENERATION_MAX_ATTEMPTS = 10;
 
+const RESERVED_SESSION_STORAGE_PREFIXES = [
+	"active-sessions-",
+	"revoked-sessions-before-",
+	"revoked-sessions-gen-",
+	"revoked-session-",
+	"pending-session-",
+	"verification:",
+	"dpop-proof:",
+	"api-key:",
+] as const;
+
+function isReservedSessionStorageKey(token: string): boolean {
+	if (!token) return true;
+	return RESERVED_SESSION_STORAGE_PREFIXES.some((prefix) =>
+		token.startsWith(prefix),
+	);
+}
+
 export const createInternalAdapter = (
 	adapter: DBAdapter<BetterAuthOptions>,
 	ctx: {
@@ -195,16 +213,22 @@ export const createInternalAdapter = (
 		);
 	}
 
-	async function getCachedSession(token: string) {
+	async function readCachedSession(key: string) {
 		const cached = safeJSONParse<CachedSession>(
-			await secondaryStorage?.get(token),
+			await secondaryStorage?.get(key),
 		);
 		return cached?.session ? cached : null;
+	}
+
+	async function getCachedSession(token: string) {
+		if (isReservedSessionStorageKey(token)) return null;
+		return readCachedSession(token);
 	}
 
 	async function writeCachedSession(cached: CachedSession, index = false) {
 		if (!secondaryStorage) return false;
 		const { session } = cached;
+		if (isReservedSessionStorageKey(session.token)) return false;
 		if (await isRevokedSession(cached)) return false;
 		const now = Date.now();
 		const expiresAt = new Date(session.expiresAt).getTime();
@@ -422,6 +446,7 @@ export const createInternalAdapter = (
 
 	async function isRevokedSession({ session, revocation }: CachedSession) {
 		if (!secondaryStorage) return false;
+		if (isReservedSessionStorageKey(session.token)) return true;
 		if (await secondaryStorage.get(tombstoneKey(session.token))) return true;
 		if (revocation === undefined) {
 			const cutoff = Number(
@@ -440,6 +465,7 @@ export const createInternalAdapter = (
 		if (!secondaryStorage) return;
 		const byUser = new Map<string, Set<string>>();
 		for (const token of new Set(tokens)) {
+			if (isReservedSessionStorageKey(token)) continue;
 			const cached = await getCachedSession(token);
 			const ttl = cached
 				? getSessionTTLSeconds(new Date(cached.session.expiresAt))
@@ -493,7 +519,11 @@ export const createInternalAdapter = (
 		);
 		pending.generation = await advanceRevocationGeneration(userId, ttl + 300);
 
-		const deletedTokens = new Set(references.map((session) => session.token));
+		const deletedTokens = new Set(
+			references
+				.map((session) => session.token)
+				.filter((token) => !isReservedSessionStorageKey(token)),
+		);
 		for (const token of deletedTokens) {
 			await secondaryStorage.delete(token);
 		}
@@ -743,7 +773,12 @@ export const createInternalAdapter = (
 				const sessions: Session[] = [];
 
 				for (const { token, expiresAt } of list) {
-					if (expiresAt <= now || seenTokens.has(token)) continue;
+					if (
+						expiresAt <= now ||
+						seenTokens.has(token) ||
+						isReservedSessionStorageKey(token)
+					)
+						continue;
 					seenTokens.add(token);
 
 					const data = await secondaryStorage.get(token);
@@ -963,7 +998,7 @@ export const createInternalAdapter = (
 											)
 												return;
 											const cached = stage
-												? await getCachedSession(stageKey)
+												? await readCachedSession(stageKey)
 												: { session, user };
 											if (!cached) return;
 											await writeCachedSession(
@@ -1010,6 +1045,7 @@ export const createInternalAdapter = (
 			user: User & Record<string, any>;
 		} | null> => {
 			if (secondaryStorage) {
+				if (isReservedSessionStorageKey(token)) return null;
 				const sessionStringified = await secondaryStorage.get(token);
 				// When preserveSessionInDatabase is enabled, revoked sessions
 				// remain in the database for audit purposes. Skip the database
@@ -1108,6 +1144,7 @@ export const createInternalAdapter = (
 			}[] = [];
 			if (secondaryStorage) {
 				for (const token of uniqueTokens) {
+					if (isReservedSessionStorageKey(token)) continue;
 					const raw = await secondaryStorage.get(token);
 					if (!raw) {
 						if (
@@ -1205,6 +1242,7 @@ export const createInternalAdapter = (
 			const where: Where[] = [{ field: "token", value: sessionToken }];
 			if (!secondaryStorage)
 				return updateWithHooks<Session>(session, where, "session");
+			if (isReservedSessionStorageKey(sessionToken)) return null;
 
 			const cached = await getCachedSession(sessionToken);
 			if (
@@ -1279,6 +1317,7 @@ export const createInternalAdapter = (
 			return mirrored ? updated : null;
 		},
 		deleteSession: async (token: string) => {
+			if (secondaryStorage && isReservedSessionStorageKey(token)) return;
 			const where: Where[] = [{ field: "token", value: token }];
 			if (!secondaryStorage) {
 				await deleteWithHooks(where, "session");
@@ -1356,16 +1395,19 @@ export const createInternalAdapter = (
 			await deleteSessionRows(userId, revokeCachedSessions);
 		},
 		deleteSessions: async (sessionTokens: string[]) => {
-			if (!sessionTokens.length) return;
+			const tokens = secondaryStorage
+				? sessionTokens.filter((token) => !isReservedSessionStorageKey(token))
+				: sessionTokens;
+			if (!tokens.length) return;
 			const where: Where[] = [
-				{ field: "token", value: sessionTokens, operator: "in" },
+				{ field: "token", value: tokens, operator: "in" },
 			];
 			if (!secondaryStorage) {
 				await deleteManyWithHooks(where, "session");
 			} else if (!options.session?.storeSessionInDatabase) {
-				await deleteCachedSessions(sessionTokens);
+				await deleteCachedSessions(tokens);
 			} else {
-				const onDeleted = () => queueCachedSessionDeletion(sessionTokens);
+				const onDeleted = () => queueCachedSessionDeletion(tokens);
 				if (options.session?.preserveSessionInDatabase) {
 					await endPreservedSessions(where, onDeleted);
 				} else {

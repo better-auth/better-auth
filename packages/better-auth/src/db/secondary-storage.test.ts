@@ -7,6 +7,7 @@ import { admin } from "../plugins/admin/admin";
 import { adminClient } from "../plugins/admin/client";
 import { anonymous } from "../plugins/anonymous";
 import { anonymousClient } from "../plugins/anonymous/client";
+import { bearer } from "../plugins/bearer";
 import { deviceAuthorization } from "../plugins/device-authorization";
 import { getTestInstance } from "../test-utils/test-instance";
 
@@ -2470,4 +2471,122 @@ describe("secondary storage - revocation when an earlier after hook throws", () 
 			expect(await internalAdapter.findSession(concurrent.token)).toBeNull();
 		},
 	);
+});
+
+describe("secondary storage - reserved metadata key isolation", () => {
+	it("does not delete revocation or index metadata via sign-out bearer tokens", async () => {
+		const store = new Map<string, string>();
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			plugins: [bearer()],
+		});
+		const { internalAdapter } = await auth.$context;
+		const { headers: firstHeaders, user } = await signInWithTestUser();
+		const firstSession = await client.getSession({
+			fetchOptions: { headers: firstHeaders },
+		});
+		const revokedToken = firstSession.data!.session.token;
+
+		// Simulate an unindexed session entry whose revocation relies on the
+		// generation/cutoff metadata keys.
+		store.delete(`active-sessions-${user.id}`);
+		await internalAdapter.deleteUserSessions(user.id);
+
+		const genKey = `revoked-sessions-gen-${user.id}`;
+		const beforeKey = `revoked-sessions-before-${user.id}`;
+		const activeKey = `active-sessions-${user.id}`;
+		const genValue = store.get(genKey);
+		const beforeValue = store.get(beforeKey);
+		expect(genValue).toBeDefined();
+		expect(beforeValue).toBeDefined();
+
+		// Create a new active session so active-sessions-<userId> is populated.
+		await signInWithTestUser();
+		const activeValue = store.get(activeKey);
+		expect(activeValue).toBeDefined();
+
+		// Calling /sign-out with reserved metadata keys as bearer tokens must not
+		// remove or tombstone those keys.
+		for (const reservedKey of [genKey, beforeKey, activeKey]) {
+			const res = await client.signOut({
+				fetchOptions: {
+					headers: {
+						Authorization: `Bearer ${reservedKey}`,
+					},
+				},
+			});
+			expect(res.error).toBeNull();
+			expect(store.has(`revoked-session-${reservedKey}`)).toBe(false);
+		}
+
+		expect(store.get(genKey)).toBe(genValue);
+		expect(store.get(beforeKey)).toBe(beforeValue);
+		expect(store.get(activeKey)).toBe(activeValue);
+
+		// The previously revoked session must remain rejected.
+		const revokedResult = await client.getSession({
+			fetchOptions: {
+				headers: {
+					Authorization: `Bearer ${revokedToken}`,
+				},
+			},
+		});
+		expect(revokedResult.data).toBeNull();
+	});
+
+	it("ignores reserved metadata keys in deleteSession and deleteSessions", async () => {
+		const store = new Map<string, string>();
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		const session = await internalAdapter.createSession(user.id);
+
+		await internalAdapter.deleteUserSessions(user.id);
+		await internalAdapter.deleteSession(session.token);
+
+		const beforeKey = `revoked-sessions-before-${user.id}`;
+		const genKey = `revoked-sessions-gen-${user.id}`;
+		const tombstone = `revoked-session-${session.token}`;
+		const pendingKey = `pending-session-${session.token}`;
+		const verificationKey = "verification:test-identifier";
+		store.set(pendingKey, JSON.stringify({ session, user }));
+		store.set(verificationKey, JSON.stringify({ id: "v1", value: "abc" }));
+
+		const beforeValue = store.get(beforeKey);
+		const genValue = store.get(genKey);
+		const tombstoneValue = store.get(tombstone);
+		expect(beforeValue).toBeDefined();
+		expect(genValue).toBeDefined();
+		expect(tombstoneValue).toBe("1");
+
+		await internalAdapter.deleteSession(beforeKey);
+		await internalAdapter.deleteSession(tombstone);
+		await internalAdapter.deleteSessions([genKey, pendingKey, verificationKey]);
+
+		expect(store.get(beforeKey)).toBe(beforeValue);
+		expect(store.get(genKey)).toBe(genValue);
+		expect(store.get(tombstone)).toBe(tombstoneValue);
+		expect(store.get(pendingKey)).toBeDefined();
+		expect(store.get(verificationKey)).toBeDefined();
+
+		for (const key of [
+			beforeKey,
+			genKey,
+			tombstone,
+			pendingKey,
+			verificationKey,
+		]) {
+			expect(store.has(`revoked-session-${key}`)).toBe(false);
+		}
+
+		expect(await internalAdapter.findSession(pendingKey)).toBeNull();
+		expect(await internalAdapter.findSessions([pendingKey, genKey])).toEqual(
+			[],
+		);
+		expect(
+			await internalAdapter.updateSession(pendingKey, { ipAddress: "1.2.3.4" }),
+		).toBeNull();
+	});
 });
