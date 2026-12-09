@@ -505,7 +505,9 @@ export const auth = betterAuth({
 
 ### `encryptOAuthTokens`
 
-Encrypt OAuth tokens before storing them in the database. Default: `false`.
+Encrypt the access token, refresh token, and ID token of each OAuth account before storing them in the database. Default: `false`.
+
+Better Auth decrypts these tokens when it returns them, such as from `getAccessToken` and `refreshToken`, and when it sends the ID token to a provider as the logout hint. Tokens stored in plain text, such as those saved before you turned the option on, still work and are replaced with encrypted values when the provider issues new ones. If your own code reads these columns directly, decrypt them first.
 
 ### `updateAccountOnSignIn`
 
