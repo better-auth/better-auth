@@ -2,4 +2,4 @@
 "better-auth": patch
 ---
 
-Email OTP now rejects a stored code it cannot decrypt as an invalid code, with `storeOTP: "encrypted"` or a custom `decrypt` function. Before, the request failed with a server error, for example for a code stored before encryption was turned on.
+Email OTP no longer fails with a server error when it cannot decrypt a stored code, with `storeOTP: "encrypted"` or a custom `{ encrypt, decrypt }` pair. Verifying that code now returns an invalid-code error, and requesting a new code replaces it. This can happen, for example, to a code stored before encryption was turned on.

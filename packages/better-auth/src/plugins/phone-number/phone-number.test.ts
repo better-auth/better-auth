@@ -3017,6 +3017,54 @@ describe("phone-number storeOTP", () => {
 		expect(await storedValue(identifier)).toBeUndefined();
 	});
 
+	it("reports an expired code when the code expires during the comparison", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const number = "+15550001009";
+		let expireOnHash = false;
+		const { client, sent } = await setup({
+			async hash(otp) {
+				if (expireOnHash) vi.setSystemTime(Date.now() + 10 * 60 * 1000);
+				return `custom:hash:${btoa(otp)}`;
+			},
+		});
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+		expireOnHash = true;
+
+		const res = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: sent[0]!,
+		});
+
+		expect(res.error?.code).toBe("OTP_EXPIRED");
+	});
+
+	it("rejects a spent code without hashing the submitted code", async () => {
+		const number = "+15550001010";
+		const identifier = `phone-number-otp-${number}`;
+		const hashed: string[] = [];
+		const { client, ctx, sent, storedValue } = await setup({
+			async hash(otp) {
+				hashed.push(otp);
+				return `custom:hash:${btoa(otp)}`;
+			},
+		});
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+		const stored = await storedValue(identifier);
+		await ctx.internalAdapter.updateVerificationByIdentifier(identifier, {
+			value: stored!.replace(/:0$/, ":3"),
+		});
+		hashed.length = 0;
+
+		const res = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: sent[0]!,
+		});
+
+		expect(res.error?.status).toBe(403);
+		expect(res.error?.code).toBe("TOO_MANY_ATTEMPTS");
+		expect(hashed).toEqual([]);
+	});
+
 	it.for(storageModes)(
 		"sends only a usable code when concurrent sends collide with %s",
 		async ([, storeOTP]) => {
