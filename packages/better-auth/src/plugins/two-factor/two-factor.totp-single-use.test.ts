@@ -9,6 +9,7 @@ import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
+import type { TOTPAlgorithm } from "./totp";
 import type { TwoFactorTable } from "./types";
 
 function createSecondaryStorage(): SecondaryStorage {
@@ -34,11 +35,14 @@ function createSecondaryStorage(): SecondaryStorage {
 	};
 }
 
-async function setup(options: Partial<BetterAuthOptions> = {}) {
+async function setup(
+	options: Partial<BetterAuthOptions> = {},
+	algorithm?: TOTPAlgorithm,
+) {
 	const { auth, signInWithTestUser, testUser } = await getTestInstance({
 		secret: DEFAULT_SECRET,
 		...options,
-		plugins: [twoFactor()],
+		plugins: [twoFactor({ totpOptions: { algorithm } })],
 	});
 	const { headers, user } = await signInWithTestUser();
 	await auth.api.enableTwoFactor({
@@ -57,7 +61,9 @@ async function setup(options: Partial<BetterAuthOptions> = {}) {
 
 	/** The code for the time step `offset` steps from the current one. */
 	function codeAt(offset: number) {
-		return createOTP(secret).hotp(Math.floor(Date.now() / 30_000) + offset);
+		return createOTP(secret, { hash: algorithm }).hotp(
+			Math.floor(Date.now() / 30_000) + offset,
+		);
 	}
 
 	function verify(code: string, requestHeaders: Headers) {
@@ -183,6 +189,17 @@ describe("TOTP codes verify only once", () => {
 
 		expect((await verify(previous, await startChallenge())).status).toBe(200);
 		await expectInvalidCode(await verify(previous, await startChallenge()));
+	});
+
+	it("rejects a reused code with the SHA-256 algorithm", async () => {
+		const { codeAt, verify, startChallenge } = await setup({}, "SHA-256");
+		const code = await codeAt(0);
+
+		expect((await verify(code, await startChallenge())).status).toBe(200);
+		await expectInvalidCode(await verify(code, await startChallenge()));
+		expect((await verify(await codeAt(1), await startChallenge())).status).toBe(
+			200,
+		);
 	});
 
 	it("spends every step that shares the accepted code", async () => {
