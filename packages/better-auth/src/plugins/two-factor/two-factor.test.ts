@@ -3641,3 +3641,114 @@ describe("totpOptions.algorithm", () => {
 		},
 	);
 });
+
+/**
+ * @see https://datatracker.ietf.org/doc/html/draft-linuxgemini-otpauth-uri-03
+ */
+describe("TOTP enrollment with an authenticator that ignores the algorithm", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	async function enrollWithSeed(
+		options: Parameters<typeof twoFactor>[0] = {
+			totpOptions: { algorithm: "SHA-256" },
+		},
+	) {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(2_000_000_000 * 1000);
+		const seed = "12345678901234567890123456789012";
+		const instance = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [twoFactor(options)],
+		});
+		const signIn = await instance.signInWithTestUser();
+		const { user } = signIn;
+		const enabled = await instance.auth.api.enableTwoFactor({
+			body: { password: instance.testUser.password },
+			headers: signIn.headers,
+			asResponse: true,
+		});
+		// Enabling may replace the session, so use the cookies it set.
+		const headers = new Headers(signIn.headers);
+		applySetCookies(headers, enabled.headers.getSetCookie());
+		await instance.db.update({
+			model: "twoFactor",
+			update: {
+				secret: await symmetricEncrypt({ key: DEFAULT_SECRET, data: seed }),
+			},
+			where: [{ field: "userId", value: user.id }],
+		});
+		const readRow = () =>
+			instance.db.findOne<TwoFactorTable>({
+				model: "twoFactor",
+				where: [{ field: "userId", value: user.id }],
+			});
+		return { ...instance, headers, seed, readRow };
+	}
+
+	it("reports a SHA-1 code at enrollment and keeps the step for the right code", async () => {
+		const { auth, headers, seed, readRow } = await enrollWithSeed();
+		const sha1Code = await createOTP(seed).totp();
+		const sha256Code = await createOTP(seed, { hash: "SHA-256" }).totp();
+		expect(sha1Code).not.toBe(sha256Code);
+
+		const mismatch = await auth.api
+			.verifyTOTP({ body: { code: sha1Code }, headers })
+			.catch((error: unknown) => error);
+		expect(mismatch).toBeInstanceOf(APIError);
+		expect(mismatch).toMatchObject({
+			statusCode: 401,
+			body: { code: "TOTP_ALGORITHM_MISMATCH" },
+		});
+		expect((await readRow())?.verified).toBe(false);
+
+		const verified = await auth.api.verifyTOTP({
+			body: { code: sha256Code },
+			headers,
+		});
+		expect(verified.token).toBeDefined();
+		expect((await readRow())?.verified).toBe(true);
+	});
+
+	it("reports a wrong code as invalid", async () => {
+		const { auth, headers, seed } = await enrollWithSeed();
+		const sha1Code = await createOTP(seed).totp();
+		const sha256Code = await createOTP(seed, { hash: "SHA-256" }).totp();
+		const wrongCode = ["000000", "111111", "222222"].find(
+			(code) => code !== sha1Code && code !== sha256Code,
+		)!;
+
+		await expect(
+			auth.api.verifyTOTP({ body: { code: wrongCode }, headers }),
+		).rejects.toMatchObject({ body: { code: "INVALID_CODE" } });
+	});
+
+	it("does not check SHA-1 when SHA-1 is configured", async () => {
+		const { auth, headers, seed } = await enrollWithSeed({
+			totpOptions: { algorithm: "SHA-1" },
+		});
+		const sha256Code = await createOTP(seed, { hash: "SHA-256" }).totp();
+		expect(sha256Code).not.toBe(await createOTP(seed).totp());
+
+		await expect(
+			auth.api.verifyTOTP({ body: { code: sha256Code }, headers }),
+		).rejects.toMatchObject({ body: { code: "INVALID_CODE" } });
+	});
+
+	it("does not check SHA-1 once TOTP is enrolled", async () => {
+		const { auth, headers, seed, readRow } = await enrollWithSeed({
+			totpOptions: { algorithm: "SHA-256" },
+			skipVerificationOnEnable: true,
+		});
+		expect((await readRow())?.verified).toBe(true);
+		const sha1Code = await createOTP(seed).totp();
+		expect(sha1Code).not.toBe(
+			await createOTP(seed, { hash: "SHA-256" }).totp(),
+		);
+
+		await expect(
+			auth.api.verifyTOTP({ body: { code: sha1Code }, headers }),
+		).rejects.toMatchObject({ body: { code: "INVALID_CODE" } });
+	});
+});
