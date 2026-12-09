@@ -2092,6 +2092,85 @@ describe("limits past the default findMany limit", () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12053
+ */
+describe("owner checks past the default findMany limit", () => {
+	async function createOrganizationWithLateOwner() {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ membershipLimit: 2 })],
+		});
+		const { adapter } = await auth.$context;
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Organization", slug: "organization" },
+		});
+		const addMember = async (name: string, role: string) => {
+			const user = await adapter.create<{ id: string }>({
+				model: "user",
+				data: { email: `${name}@example.com`, name },
+			});
+			return adapter.create<{ id: string }>({
+				model: "member",
+				data: {
+					organizationId: org.id,
+					userId: user.id,
+					role,
+					createdAt: new Date(),
+				},
+			});
+		};
+		await addMember("first", "member");
+		await addMember("second", "member");
+		const lateOwner = await addMember("late-owner", "owner");
+		return {
+			auth,
+			headers,
+			organizationId: org.id,
+			ownMemberId: org.members[0]!.id,
+			lateOwnerId: lateOwner.id,
+		};
+	}
+
+	it("lets an owner remove another owner listed after other members", async () => {
+		const { auth, headers, organizationId, lateOwnerId } =
+			await createOrganizationWithLateOwner();
+
+		const result = await auth.api.removeMember({
+			headers,
+			body: { organizationId, memberIdOrEmail: lateOwnerId },
+		});
+
+		expect(result?.member).toMatchObject({ id: lateOwnerId, role: "owner" });
+	});
+
+	it("lets an owner leave when another owner is listed after other members", async () => {
+		const { auth, headers, organizationId, ownMemberId } =
+			await createOrganizationWithLateOwner();
+
+		const result = await auth.api.leaveOrganization({
+			headers,
+			body: { organizationId },
+		});
+
+		expect(result).toMatchObject({ id: ownMemberId });
+	});
+
+	it("lets an owner give up the owner role when another owner is listed after other members", async () => {
+		const { auth, headers, organizationId, ownMemberId } =
+			await createOrganizationWithLateOwner();
+
+		const result = await auth.api.updateMemberRole({
+			headers,
+			body: { organizationId, memberId: ownMemberId, role: "admin" },
+		});
+
+		expect(result).toMatchObject({ role: "admin" });
+	});
+});
+
 describe("cancel pending invitations on re-invite", async () => {
 	const { customFetchImpl, signInWithTestUser } = await getTestInstance({
 		plugins: [
