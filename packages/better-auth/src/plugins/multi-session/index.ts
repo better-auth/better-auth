@@ -485,7 +485,13 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 								attributes: ctx.context.authCookies.sessionToken.attributes,
 							});
 						}
-						const tokensToDelete = tokens.filter((token) => !kept.has(token));
+						// The batch read skips sessions it fails to read, and such a
+						// session may belong to another device.
+						const read = new Set((stored ?? []).map((s) => s.session.token));
+						const tokensToDelete = tokens.filter(
+							(token) =>
+								!kept.has(token) && (!checksSessions || read.has(token)),
+						);
 						if (tokensToDelete.length > 0) {
 							await ctx.context.internalAdapter.deleteSessions(tokensToDelete);
 						}

@@ -350,6 +350,17 @@ describe("plugin validateSession", () => {
 			expect(await internalAdapter.findSession(firstToken)).not.toBeNull();
 		});
 
+		it("keeps another session that the batch read skips", async () => {
+			const { auth, headers, firstToken, secondToken } = await signInTwoUsers();
+			const { internalAdapter } = await auth.$context;
+			vi.spyOn(internalAdapter, "findSessions").mockResolvedValueOnce([]);
+
+			const response = await auth.api.signOut({ headers, asResponse: true });
+			expect(response.status).toBe(200);
+			expect(await internalAdapter.findSession(secondToken)).toBeNull();
+			expect(await internalAdapter.findSession(firstToken)).not.toBeNull();
+		});
+
 		it("keeps the other sessions and their cookies when they cannot be read", async () => {
 			const { auth, headers, firstToken, secondToken } = await signInTwoUsers();
 			const { internalAdapter } = await auth.$context;
