@@ -1726,15 +1726,25 @@ export const createInternalAdapter = (
 					model: "reservation",
 					where: [{ field: "key", value: key }],
 				}));
-			try {
-				await insert();
-			} catch {
-				// The unique index on `key` rejected the insert, or the insert failed
-				// for another reason. An expired holder gives way: the delete only
-				// matches an expired row, so it never removes a live reservation, and
-				// the retried insert passes the same unique index.
-				// Concurrent reclaims of one row can deadlock on MySQL, which aborts
-				// one of them. The aborted caller continues as if it reclaimed nothing.
+			// The unique index on `key` picks the winner. A failed insert means the
+			// index rejected it or the statement failed for another reason, such as
+			// a MySQL deadlock between concurrent reclaims of one expired row, which
+			// aborts one statement per deadlock. Error codes differ across adapters,
+			// so a conflict is confirmed by reading the row instead.
+			const maxAttempts = 3;
+			for (let attempt = 1; ; attempt++) {
+				try {
+					await insert();
+					break;
+				} catch (error) {
+					if (attempt === maxAttempts) {
+						if (await isReserved()) return false;
+						throw error;
+					}
+				}
+				// An expired holder gives way. The delete only matches an expired row,
+				// so it never removes a live reservation. A deadlocked delete counts
+				// as reclaiming nothing.
 				const reclaimed = await adapter
 					.deleteMany({
 						model: "reservation",
@@ -1744,17 +1754,9 @@ export const createInternalAdapter = (
 						],
 					})
 					.catch(() => 0);
-				// Error codes differ across adapters, so confirm the conflict by
-				// reading the row instead. With no holder left, another caller may have
-				// reclaimed the expired row first, so retry once either way and let the
-				// unique index pick the winner.
+				// With no expired row reclaimed, a remaining row is a live holder.
+				// Otherwise another caller may be mid-reclaim, so try again.
 				if (reclaimed === 0 && (await isReserved())) return false;
-				try {
-					await insert();
-				} catch (retryError) {
-					if (await isReserved()) return false;
-					throw retryError;
-				}
 			}
 			await deleteExpiredReservations();
 			return true;
