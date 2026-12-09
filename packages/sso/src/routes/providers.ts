@@ -19,7 +19,12 @@ import {
 	mapDiscoveryErrorToAPIError,
 	validateOIDCEndpointUrls,
 } from "../oidc";
-import { readOIDCConfig, serializeOIDCConfig } from "../oidc/client-secret";
+import {
+	migrateOIDCConfig,
+	readOIDCConfig,
+	serializeOIDCConfig,
+	UNREADABLE_CLIENT_SECRET,
+} from "../oidc/client-secret";
 import { computeSSOProviderReference } from "../provider-reference";
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
@@ -1175,3 +1180,127 @@ export const deleteSSOProvider = (options?: SSOOptions) => {
 		},
 	);
 };
+
+const DEFAULT_MIGRATION_BATCH_SIZE = 100;
+const MAX_MIGRATION_BATCH_SIZE = 1000;
+
+const migrateSSOClientSecretsBodySchema = z.object({
+	/**
+	 * Report what would change without writing.
+	 */
+	dryRun: z.boolean().optional(),
+	/**
+	 * Providers to scan in this call. Defaults to 100, at most 1000.
+	 */
+	limit: z.number().int().min(1).max(MAX_MIGRATION_BATCH_SIZE).optional(),
+	/**
+	 * `nextCursor` from the previous call.
+	 */
+	cursor: z.string().min(1).optional(),
+});
+
+type ClientSecretMigrationFailure = {
+	providerId: string;
+	reason: "unreadable_secret" | "invalid_config" | "error";
+};
+
+/**
+ * Stores every OIDC client secret the way `storeClientSecret` is currently
+ * set, including re-encrypting with the current Better Auth secret version.
+ * Server only. Call it repeatedly with `nextCursor` until it returns `null`.
+ */
+export const migrateSSOClientSecrets = (options?: SSOOptions) => {
+	return createAuthEndpoint.serverOnly(
+		{
+			method: "POST",
+			body: migrateSSOClientSecretsBodySchema,
+		},
+		async (ctx) => {
+			const limit = ctx.body.limit ?? DEFAULT_MIGRATION_BATCH_SIZE;
+			const dryRun = ctx.body.dryRun ?? false;
+			const providers = await ctx.context.adapter.findMany<SSOProviderRecord>({
+				model: "ssoProvider",
+				where: ctx.body.cursor
+					? [{ field: "providerId", operator: "gt", value: ctx.body.cursor }]
+					: [],
+				sortBy: { field: "providerId", direction: "asc" },
+				limit,
+			});
+
+			let migrated = 0;
+			let unchanged = 0;
+			const failed: ClientSecretMigrationFailure[] = [];
+			for (const provider of providers) {
+				let outcome:
+					| "migrated"
+					| "unchanged"
+					| ClientSecretMigrationFailure["reason"];
+				try {
+					outcome = await migrateProviderClientSecret(
+						ctx.context,
+						options,
+						provider,
+						dryRun,
+					);
+				} catch (error) {
+					outcome =
+						isAPIError(error) && error.body?.code === UNREADABLE_CLIENT_SECRET
+							? "unreadable_secret"
+							: "error";
+					if (outcome === "error") {
+						ctx.context.logger.error(
+							`Failed to migrate the OIDC client secret of SSO provider "${provider.providerId}"`,
+							error,
+						);
+					}
+				}
+				if (outcome === "migrated") migrated++;
+				else if (outcome === "unchanged") unchanged++;
+				else failed.push({ providerId: provider.providerId, reason: outcome });
+			}
+
+			return ctx.json({
+				scanned: providers.length,
+				migrated,
+				unchanged,
+				failed,
+				nextCursor:
+					providers.length === limit ? providers.at(-1)!.providerId : null,
+			});
+		},
+	);
+};
+
+async function migrateProviderClientSecret(
+	context: AuthContext,
+	options: SSOOptions | undefined,
+	provider: SSOProviderRecord,
+	dryRun: boolean,
+): Promise<"migrated" | "unchanged" | "invalid_config"> {
+	if (dryRun) {
+		const result = await migrateOIDCConfig(
+			context,
+			options,
+			provider.oidcConfig as string | null | undefined,
+		);
+		return result.status;
+	}
+	return runWithTransaction(context.adapter, async () => {
+		// Re-read under the row lock so a concurrent update is not overwritten.
+		const locked = await lockSSOProviderRow(context, provider);
+		if (!locked) return "unchanged";
+		const result = await migrateOIDCConfig(
+			context,
+			options,
+			locked.oidcConfig as string | null | undefined,
+		);
+		if (result.status !== "migrated") return result.status;
+		const trx = await getCurrentAdapter(context.adapter);
+		await trx.update({
+			model: "ssoProvider",
+			where: [{ field: "id", value: locked.id }],
+			update: { oidcConfig: result.oidcConfig },
+		});
+		return "migrated";
+	});
+}

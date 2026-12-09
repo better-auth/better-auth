@@ -530,3 +530,196 @@ describe("storeClientSecret", () => {
 		).rejects.toMatchObject({ status: "BAD_REQUEST" });
 	});
 });
+
+describe("migrateSSOClientSecrets", () => {
+	const SECRET_V1 = "migration-secret-version-1-0123456789";
+	const SECRET_V2 = "migration-secret-version-2-0123456789";
+
+	async function registerProviders(
+		db: Record<string, Record<string, unknown>[]>,
+		options: SSOOptions,
+		providers: Array<{ providerId: string; clientSecret: string }>,
+		secrets?: Array<{ version: number; value: string }>,
+	) {
+		const instance = await createInstance(db, options, { secrets });
+		const { headers } = await instance.signInWithTestUser();
+		for (const { providerId, clientSecret } of providers) {
+			await instance.auth.api.registerSSOProvider({
+				body: {
+					issuer,
+					domain: "client-secret.test",
+					providerId,
+					oidcConfig: oidcConfig(clientSecret),
+				},
+				headers,
+			});
+		}
+	}
+
+	it("encrypts plaintext secrets of every owner without a session, once", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		await registerProviders(db, { storeClientSecret: "plain" }, [
+			{ providerId: "first-provider", clientSecret: "first-secret" },
+			{ providerId: "second-provider", clientSecret: "second-secret" },
+		]);
+		db.ssoProvider![1]!.userId = "another-owner";
+
+		const encrypted = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+		const result = await encrypted.auth.api.migrateSSOClientSecrets({
+			body: {},
+		});
+		expect(result).toEqual({
+			scanned: 2,
+			migrated: 2,
+			unchanged: 0,
+			failed: [],
+			nextCursor: null,
+		});
+		for (const providerId of ["first-provider", "second-provider"]) {
+			expect(JSON.parse(storedOIDCConfig(db, providerId)).clientSecret).toEqual(
+				{ v: 1, codec: "better-auth", value: expect.any(String) },
+			);
+		}
+
+		const rerun = await encrypted.auth.api.migrateSSOClientSecrets({
+			body: {},
+		});
+		expect(rerun).toMatchObject({ migrated: 0, unchanged: 2 });
+
+		expect(await signInThroughProvider(encrypted, "second-provider")).toContain(
+			"/dashboard",
+		);
+		expect(tokenRequestSecrets).toEqual(["second-secret"]);
+	});
+
+	it("re-encrypts with the current secret version so a retired version can be removed", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		await registerProviders(
+			db,
+			{ storeClientSecret: "encrypted" },
+			[{ providerId: "rotated-provider", clientSecret: "rotated-secret" }],
+			[{ version: 1, value: SECRET_V1 }],
+		);
+		const storedValue = () =>
+			JSON.parse(storedOIDCConfig(db, "rotated-provider")).clientSecret
+				.value as string;
+		expect(storedValue().startsWith("$ba$1$")).toBe(true);
+
+		const rotated = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{
+				disableTestUser: true,
+				secrets: [
+					{ version: 2, value: SECRET_V2 },
+					{ version: 1, value: SECRET_V1 },
+				],
+			},
+		);
+		expect(
+			await rotated.auth.api.migrateSSOClientSecrets({ body: {} }),
+		).toMatchObject({ migrated: 1, failed: [] });
+		expect(storedValue().startsWith("$ba$2$")).toBe(true);
+
+		const retired = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true, secrets: [{ version: 2, value: SECRET_V2 }] },
+		);
+		expect(await signInThroughProvider(retired, "rotated-provider")).toContain(
+			"/dashboard",
+		);
+		expect(tokenRequestSecrets).toEqual(["rotated-secret"]);
+	});
+
+	it("reports unreadable secrets, pages with a cursor, and writes nothing in a dry run", async () => {
+		const db = createDatabase();
+		await registerProviders(db, { storeClientSecret: "plain" }, [
+			{ providerId: "a-custom-provider", clientSecret: "custom-secret" },
+			{ providerId: "b-plain-provider", clientSecret: "plain-secret" },
+		]);
+		const customRow = db.ssoProvider!.find(
+			(row) => row.providerId === "a-custom-provider",
+		)!;
+		customRow.oidcConfig = JSON.stringify({
+			...JSON.parse(customRow.oidcConfig as string),
+			clientSecret: { v: 1, codec: "custom", value: "kms:custom-secret" },
+		});
+		const before = db.ssoProvider!.map((row) => row.oidcConfig);
+
+		const encrypted = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+		const dryRun = await encrypted.auth.api.migrateSSOClientSecrets({
+			body: { dryRun: true },
+		});
+		expect(dryRun).toEqual({
+			scanned: 2,
+			migrated: 1,
+			unchanged: 0,
+			failed: [
+				{ providerId: "a-custom-provider", reason: "unreadable_secret" },
+			],
+			nextCursor: null,
+		});
+		expect(db.ssoProvider!.map((row) => row.oidcConfig)).toEqual(before);
+
+		const firstPage = await encrypted.auth.api.migrateSSOClientSecrets({
+			body: { limit: 1 },
+		});
+		expect(firstPage).toMatchObject({
+			scanned: 1,
+			migrated: 0,
+			failed: [
+				{ providerId: "a-custom-provider", reason: "unreadable_secret" },
+			],
+			nextCursor: "a-custom-provider",
+		});
+		const secondPage = await encrypted.auth.api.migrateSSOClientSecrets({
+			body: { limit: 1, cursor: firstPage.nextCursor! },
+		});
+		expect(secondPage).toMatchObject({
+			scanned: 1,
+			migrated: 1,
+			failed: [],
+			nextCursor: "b-plain-provider",
+		});
+		expect(storedOIDCConfig(db, "b-plain-provider")).not.toContain(
+			"plain-secret",
+		);
+		expect(storedOIDCConfig(db, "a-custom-provider")).toBe(before[0]);
+		expect(
+			await encrypted.auth.api.migrateSSOClientSecrets({
+				body: { limit: 1, cursor: secondPage.nextCursor! },
+			}),
+		).toMatchObject({ scanned: 0, nextCursor: null });
+	});
+
+	it("leaves secrets stored by custom functions to the key service", async () => {
+		const db = createDatabase();
+		const custom = {
+			storeClientSecret: {
+				encrypt: (secret: string) => `kms:${secret}`,
+				decrypt: vi.fn((stored: string) => stored.slice("kms:".length)),
+			},
+		};
+		await registerProviders(db, custom, [
+			{ providerId: "custom-provider", clientSecret: "custom-secret" },
+		]);
+		const instance = await createInstance(db, custom, {
+			disableTestUser: true,
+		});
+		expect(
+			await instance.auth.api.migrateSSOClientSecrets({ body: {} }),
+		).toMatchObject({ migrated: 0, unchanged: 1 });
+		expect(custom.storeClientSecret.decrypt).not.toHaveBeenCalled();
+	});
+});

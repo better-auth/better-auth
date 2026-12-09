@@ -2,6 +2,7 @@ import type { AuthContext } from "@better-auth/core";
 import { APIError } from "better-auth/api";
 import {
 	deriveEncryptionKey,
+	parseEnvelope,
 	symmetricDecrypt,
 	symmetricEncrypt,
 } from "better-auth/crypto";
@@ -173,4 +174,68 @@ export async function serializeOIDCConfig(
 		...rest,
 		clientSecret: await protectClientSecret(context, options, clientSecret),
 	} satisfies StoredOIDCConfig);
+}
+
+/**
+ * Whether a stored client secret is already in the form `storeClientSecret`
+ * selects, including the current Better Auth secret version.
+ */
+function isStoredAsConfigured(
+	context: SecretContext,
+	options: SSOOptions | undefined,
+	stored: unknown,
+): boolean {
+	const method = options?.storeClientSecret ?? "plain";
+	if (typeof stored === "string") return method === "plain";
+	if (!isStoredClientSecret(stored) || method === "plain") return false;
+	if (typeof method === "object") return stored.codec === "custom";
+	if (stored.codec !== "better-auth") return false;
+	const key = context.secretConfig;
+	return (
+		typeof key === "string" ||
+		parseEnvelope(stored.value)?.version === key.currentVersion
+	);
+}
+
+/**
+ * Stores the client secret of a stored `oidcConfig` again as
+ * `storeClientSecret` selects. Throws when the secret cannot be read or
+ * stored.
+ */
+export async function migrateOIDCConfig(
+	context: SecretContext,
+	options: SSOOptions | undefined,
+	stored: string | StoredOIDCConfig | null | undefined,
+): Promise<
+	| { status: "unchanged" }
+	| { status: "invalid_config" }
+	| { status: "migrated"; oidcConfig: string }
+> {
+	if (!stored) return { status: "unchanged" };
+	let config: StoredOIDCConfig | null;
+	try {
+		config = safeJsonParse<StoredOIDCConfig>(stored);
+	} catch {
+		return { status: "invalid_config" };
+	}
+	if (!config || typeof config !== "object") {
+		return { status: "invalid_config" };
+	}
+	const { clientSecret, ...rest } = config;
+	if (
+		clientSecret === undefined ||
+		clientSecret === null ||
+		clientSecret === "" ||
+		isStoredAsConfigured(context, options, clientSecret)
+	) {
+		return { status: "unchanged" };
+	}
+	const revealed = await revealClientSecret(context, options, clientSecret);
+	return {
+		status: "migrated",
+		oidcConfig: await serializeOIDCConfig(context, options, {
+			...rest,
+			clientSecret: revealed,
+		}),
+	};
 }
