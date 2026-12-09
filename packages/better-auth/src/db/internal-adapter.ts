@@ -18,6 +18,7 @@ import {
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import {
 	encodeDeterministicIdCandidates,
+	isUniqueViolation,
 	isValueTooLong,
 } from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
@@ -2059,7 +2060,9 @@ export const createInternalAdapter = (
 			if (shortId && (await findMarker(shortId))) return false;
 
 			let reservationId = fullId;
-			const recordCreated = (created: Verification | null) => {
+			const recordCreated = (
+				created: Awaited<ReturnType<typeof createMarker>> | null,
+			) => {
 				if (created) {
 					reservationId = created.id;
 				} else if (shortId) {
@@ -2069,9 +2072,9 @@ export const createInternalAdapter = (
 				}
 			};
 			// A create error is ambiguous across adapters: report "lost" only when
-			// one of `markerIds` exists. A holder may delete its marker between the
-			// failed insert and the lookup, so insert once more before reporting
-			// the original error.
+			// one of `markerIds` exists. A holder may delete its marker between a
+			// key conflict and the lookup, so a unique violation with no marker
+			// left inserts once more before the original error is reported.
 			const createAfterFailure = async (
 				id: string,
 				error: unknown,
@@ -2084,6 +2087,7 @@ export const createInternalAdapter = (
 					return false;
 				};
 				if (await isTaken()) return false;
+				if (!isUniqueViolation(error)) throw error;
 				try {
 					recordCreated(await createMarker(id));
 					return true;

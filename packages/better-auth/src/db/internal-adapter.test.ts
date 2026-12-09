@@ -3334,10 +3334,12 @@ describe("internal adapter test", async () => {
 		it("rethrows the insert error when the duplicate lookup also fails", async () => {
 			const ctx = await makeContext();
 			const insertError = new Error("insert failed");
-			vi.spyOn(ctx.adapter, "create").mockRejectedValue(insertError);
-			vi.spyOn(ctx.adapter, "findOne").mockRejectedValue(
-				new Error("lookup failed"),
-			);
+			vi.spyOn(ctx.adapter, "create").mockImplementation(async () => {
+				vi.spyOn(ctx.adapter, "findOne").mockRejectedValue(
+					new Error("lookup failed"),
+				);
+				throw insertError;
+			});
 
 			await expect(
 				ctx.internalAdapter.reserveVerificationValue({
