@@ -469,3 +469,284 @@ describe("passkey step-up", () => {
 		});
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/8071
+ */
+describe("stepUp.requireForPasskeyChanges", () => {
+	const guarded = { stepUp: { requireForPasskeyChanges: true } };
+
+	const requestRegistration = async (
+		instance: Awaited<ReturnType<typeof setup>>,
+		headers: Headers,
+	) => {
+		const options = await instance.client.$fetch<{
+			challenge: string;
+			stepUp?: { challenge: string; allowCredentials: { id: string }[] };
+		}>("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: instance.cookieSetter(headers),
+		});
+		expect(options.error).toBeNull();
+		return options.data!;
+	};
+
+	const verifyRegistration = (
+		instance: Awaited<ReturnType<typeof setup>>,
+		headers: Headers,
+		body: Record<string, unknown>,
+	) =>
+		instance.client.$fetch<Passkey>("/passkey/verify-registration", {
+			method: "POST",
+			headers,
+			body,
+		});
+
+	const countPasskeys = (
+		instance: Awaited<ReturnType<typeof setup>>,
+		userId: string,
+	) =>
+		instance.context.adapter.count({
+			model: "passkey",
+			where: [{ field: "userId", value: userId }],
+		});
+
+	it("adds the first passkey without a confirmation", async () => {
+		const instance = await setup(guarded);
+		const options = await requestRegistration(instance, instance.headers);
+		expect(options.stepUp).toBeUndefined();
+		const authenticator = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, instance.headers, {
+			response: authenticator.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+		expect(result.error).toBeNull();
+	});
+
+	it("rejects another passkey without a confirmation", async () => {
+		const instance = await setup(guarded);
+		await instance.registerPasskey(instance.headers);
+		const options = await requestRegistration(instance, instance.headers);
+		expect(options.stepUp?.challenge).toBeTruthy();
+
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, instance.headers, {
+			response: second.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+
+		expect(result.error).toMatchObject({ code: "STEP_UP_REQUIRED" });
+		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
+	});
+
+	it("adds another passkey after an existing one confirms", async () => {
+		const instance = await setup(guarded);
+		const first = await instance.registerPasskey(instance.headers);
+		const options = await requestRegistration(instance, instance.headers);
+		expect(options.stepUp?.allowCredentials.map((c) => c.id)).toEqual([
+			first.id,
+		]);
+
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, instance.headers, {
+			response: second.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+			stepUp: await first.assert(options.stepUp!.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+
+		expect(result.error).toBeNull();
+		expect(await countPasskeys(instance, instance.user.id)).toBe(2);
+		expect((await instance.findPasskey(first.id))?.counter).toBe(1);
+	});
+
+	it("rejects a confirmation signed over another challenge", async () => {
+		const instance = await setup(guarded);
+		const first = await instance.registerPasskey(instance.headers);
+		const options = await requestRegistration(instance, instance.headers);
+
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, instance.headers, {
+			response: second.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+			stepUp: await first.assert(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+
+		expect(result.error?.status).toBe(400);
+		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
+	});
+
+	it("rejects a confirmation without user verification", async () => {
+		const instance = await setup(guarded);
+		const first = await instance.registerPasskey(instance.headers);
+		const options = await requestRegistration(instance, instance.headers);
+
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, instance.headers, {
+			response: second.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+			stepUp: await first.assert(options.stepUp!.challenge, {
+				origin: ORIGIN,
+				userVerified: false,
+			}),
+		});
+
+		expect(result.error?.status).toBe(400);
+		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
+	});
+
+	it("rejects a confirmation from another user's passkey", async () => {
+		const instance = await setup(guarded);
+		await instance.registerPasskey(instance.headers);
+
+		await instance.client.signUp.email({
+			email: "other@test.com",
+			password: "test123456",
+			name: "Other",
+		});
+		const other = await instance.signIn("other@test.com", "test123456");
+		const otherPasskey = await instance.registerPasskey(other.headers);
+		const otherCounter = (await instance.findPasskey(otherPasskey.id))?.counter;
+
+		const options = await requestRegistration(instance, instance.headers);
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, instance.headers, {
+			response: second.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+			stepUp: await otherPasskey.assert(options.stepUp!.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+
+		expect(result.error).toMatchObject({ code: "PASSKEY_NOT_FOUND" });
+		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
+		expect((await instance.findPasskey(otherPasskey.id))?.counter).toBe(
+			otherCounter,
+		);
+	});
+
+	it("passes the add-passkey action to afterVerification", async () => {
+		const afterVerification = vi.fn();
+		const instance = await setup({
+			stepUp: { requireForPasskeyChanges: true, afterVerification },
+		});
+		const first = await instance.registerPasskey(instance.headers);
+		const options = await requestRegistration(instance, instance.headers);
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, instance.headers, {
+			response: second.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+			stepUp: await first.assert(options.stepUp!.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+		expect(result.error).toBeNull();
+		expect(afterVerification).toHaveBeenCalledWith(
+			expect.objectContaining({ action: "add-passkey" }),
+		);
+	});
+
+	it("rejects deleting a passkey without a confirmation", async () => {
+		const instance = await setup(guarded);
+		const first = await instance.registerPasskey(instance.headers);
+		const stored = await instance.findPasskey(first.id);
+
+		const result = await instance.client.$fetch("/passkey/delete-passkey", {
+			method: "POST",
+			headers: instance.headers,
+			body: { id: stored!.id },
+		});
+
+		expect(result.error).toMatchObject({ code: "STEP_UP_REQUIRED" });
+		expect(await instance.findPasskey(first.id)).not.toBeNull();
+	});
+
+	it("deletes a passkey after a confirmation for delete-passkey", async () => {
+		const instance = await setup(guarded);
+		const first = await instance.registerPasskey(instance.headers);
+		const stored = await instance.findPasskey(first.id);
+		const options = await instance.requestStepUp(
+			instance.headers,
+			"delete-passkey",
+		);
+
+		const result = await instance.client.$fetch("/passkey/delete-passkey", {
+			method: "POST",
+			headers: instance.headers,
+			body: {
+				id: stored!.id,
+				stepUp: await first.assert(options.data!.challenge, {
+					origin: ORIGIN,
+					userVerified: true,
+				}),
+			},
+		});
+
+		expect(result.error).toBeNull();
+		expect(await instance.findPasskey(first.id)).toBeNull();
+	});
+
+	it("rejects deleting a passkey with a confirmation for another action", async () => {
+		const instance = await setup(guarded);
+		const first = await instance.registerPasskey(instance.headers);
+		const stored = await instance.findPasskey(first.id);
+		const options = await instance.requestStepUp(
+			instance.headers,
+			"close-account",
+		);
+
+		const result = await instance.client.$fetch("/passkey/delete-passkey", {
+			method: "POST",
+			headers: instance.headers,
+			body: {
+				id: stored!.id,
+				stepUp: await first.assert(options.data!.challenge, {
+					origin: ORIGIN,
+					userVerified: true,
+				}),
+			},
+		});
+
+		expect(result.error).toMatchObject({ code: "STEP_UP_ACTION_MISMATCH" });
+		expect(await instance.findPasskey(first.id)).not.toBeNull();
+	});
+
+	it("does not ask for a confirmation when the option is off", async () => {
+		const instance = await setup();
+		await instance.registerPasskey(instance.headers);
+		const options = await requestRegistration(instance, instance.headers);
+		expect(options.stepUp).toBeUndefined();
+		const second = await instance.registerPasskey(instance.headers);
+		expect(await countPasskeys(instance, instance.user.id)).toBe(2);
+		const stored = await instance.findPasskey(second.id);
+		const deleted = await instance.client.$fetch("/passkey/delete-passkey", {
+			method: "POST",
+			headers: instance.headers,
+			body: { id: stored!.id },
+		});
+		expect(deleted.error).toBeNull();
+		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
+	});
+});

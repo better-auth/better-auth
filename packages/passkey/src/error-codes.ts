@@ -24,6 +24,7 @@ export const PASSKEY_ERROR_CODES = defineErrorCodes({
 	RESOLVED_USER_INVALID: "Resolved user is invalid",
 	RP_ID_NOT_ALLOWED: "The RP ID for this request is not listed in allowedRPIDs",
 	NO_PASSKEYS_REGISTERED: "The user has no registered passkeys",
+	STEP_UP_REQUIRED: "Confirm with one of your passkeys to change your passkeys",
 	STEP_UP_ACTION_MISMATCH:
 		"The passkey confirmation was requested for a different action",
 	INVALID_USER_HANDLE: "Passkey user handle must be a string of 1 to 64 bytes",

@@ -283,36 +283,46 @@ export const getPasskeyActions = (
 			| undefined,
 		fetchOpts?: ClientFetchOption | undefined,
 	) => {
-		const options = await $fetch<PublicKeyCredentialCreationOptionsJSON>(
-			"/passkey/generate-register-options",
-			{
-				method: "GET",
-				query: {
-					...(opts?.authenticatorAttachment && {
-						authenticatorAttachment: opts.authenticatorAttachment,
-					}),
-					...(opts?.context && {
-						context: opts.context,
-					}),
-				},
-				throw: false,
+		const options = await $fetch<
+			PublicKeyCredentialCreationOptionsJSON & {
+				stepUp?: PublicKeyCredentialRequestOptionsJSON;
+			}
+		>("/passkey/generate-register-options", {
+			method: "GET",
+			query: {
+				...(opts?.authenticatorAttachment && {
+					authenticatorAttachment: opts.authenticatorAttachment,
+				}),
+				...(opts?.context && {
+					context: opts.context,
+				}),
 			},
-		);
+			throw: false,
+		});
 
 		if (!options.data) {
 			return options;
 		}
+		const { stepUp: stepUpOptions, ...creationOptions } = options.data;
+		let stepUp: AuthenticationResponseJSON | undefined;
+		if (stepUpOptions) {
+			try {
+				stepUp = await startAuthentication({ optionsJSON: stepUpOptions });
+			} catch (err) {
+				return authenticationErrorResult(err);
+			}
+		}
 		try {
 			const mergedExtensions =
-				options.data.extensions || opts?.extensions
+				creationOptions.extensions || opts?.extensions
 					? {
-							...(options.data.extensions || {}),
+							...(creationOptions.extensions || {}),
 							...(opts?.extensions || {}),
 						}
 					: undefined;
 			const res = await startRegistration({
 				optionsJSON: {
-					...options.data,
+					...creationOptions,
 					extensions: mergedExtensions,
 				},
 				useAutoRegister: opts?.useAutoRegister,
@@ -329,6 +339,7 @@ export const getPasskeyActions = (
 						...(opts?.createSession && {
 							createSession: true,
 						}),
+						...(stepUp && { stepUp }),
 					},
 					method: "POST",
 					throw: false,

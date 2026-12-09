@@ -137,7 +137,7 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 			}),
 			verifyPasskeyStepUp: verifyPasskeyStepUp(opts),
 			listPasskeys,
-			deletePasskey,
+			deletePasskey: deletePasskey(opts),
 			updatePasskey,
 		},
 		schema: mergeSchema(schema, options?.schema),

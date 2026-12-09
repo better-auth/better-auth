@@ -168,8 +168,19 @@ export interface PasskeyStepUpOptions {
 	 */
 	extensions?: PasskeyExtensionsResolver | undefined;
 	/**
+	 * Require a user who already has a passkey to confirm with one of them
+	 * before adding or deleting a passkey. Without it, anyone holding a
+	 * session can delete the user's passkeys, and a session younger than
+	 * `session.freshAge` can add a passkey that then passes confirmations.
+	 *
+	 * @default false
+	 */
+	requireForPasskeyChanges?: boolean | undefined;
+	/**
 	 * Called after a passkey confirms an action and before its signature
 	 * counter is saved. Throw an `APIError` to reject the confirmation.
+	 * Confirmations required by `requireForPasskeyChanges` use the actions
+	 * `"add-passkey"` and `"delete-passkey"`.
 	 */
 	afterVerification?:
 		| ((args: {
