@@ -797,7 +797,7 @@ export async function listApiKeys(
 		// Rebuild from DB truth:
 		// per-key entries fan out,
 		// ref list is written last with the full id set.
-		if (storage && dbKeys.length > 0) {
+		if (storage && dbKeys.length > 0 && dbKeys.length === total) {
 			await mapConcurrent(
 				dbKeys,
 				(apiKey) =>
