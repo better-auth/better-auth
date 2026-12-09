@@ -4492,6 +4492,93 @@ describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11348
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
+ */
+describe("ID tokens signed with the fully-specified Ed25519 algorithm", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { auth, client, signInWithTestUser } = await getTestInstance(
+		{
+			baseURL: authServerBaseUrl,
+			plugins: [
+				jwt({
+					jwks: { keyPairConfig: { alg: "Ed25519" } },
+					jwt: { issuer: authServerBaseUrl },
+				}),
+				oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+			],
+		},
+		{ clientOptions: { plugins: [oauthProviderClient()] } },
+	);
+	const { headers } = await signInWithTestUser();
+
+	it("advertises Ed25519 in discovery", async () => {
+		const metadata = await auth.api.getOpenIdConfig();
+		expect(metadata.id_token_signing_alg_values_supported).toEqual(["Ed25519"]);
+	});
+
+	it("hashes the access token with SHA-512", async () => {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			headers,
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<{
+			access_token: string;
+			id_token: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+
+		const idToken = tokens.data!.id_token;
+		const { protectedHeader, payload } = await jwtVerify(
+			idToken,
+			createLocalJWKSet(await auth.api.getJwks()),
+			{ algorithms: ["Ed25519"] },
+		);
+		expect(protectedHeader.alg).toBe("Ed25519");
+		const digest = createHash("sha512")
+			.update(tokens.data!.access_token, "ascii")
+			.digest();
+		expect(payload.at_hash).toBe(base64url.encode(digest.subarray(0, 32)));
+	});
+});
+
 describe("at_hash in id tokens", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const rpBaseUrl = "http://localhost:5000";

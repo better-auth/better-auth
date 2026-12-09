@@ -42,6 +42,9 @@ export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 	) {
 		return jwk.alg;
 	}
+	if (jwk.kty === "OKP" && jwk.crv === "Ed25519" && jwk.alg === "Ed25519") {
+		return jwk.alg;
+	}
 	const curveAlg = jwk.crv ? ALG_BY_CURVE[jwk.crv] : undefined;
 	if (curveAlg) return curveAlg;
 	const defaultAlg = getDefaultKeyAlg(options);

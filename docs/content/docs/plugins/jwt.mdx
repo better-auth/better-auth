@@ -480,6 +480,15 @@ jwt({
   * Available options: `Ed25519`
   * Default: `Ed25519`
 
+#### Ed25519
+
+* EdDSA with the Ed25519 curve, under its fully-specified name
+* No additional properties
+
+`Ed25519` is the [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) name for EdDSA over the Ed25519 curve, which RFC 9864 recommends over the deprecated `EdDSA`. Tokens carry `"alg": "Ed25519"` in their header, and the JWKS publishes the key with the same `alg`. Verifiers compare the two names exactly, so a verifier that accepts only `EdDSA` rejects these tokens. Check that the services verifying your tokens accept `Ed25519` before you switch.
+
+On an existing deployment, switching from `EdDSA` to `Ed25519` takes effect with a new key. The plugin keeps signing with its current `EdDSA` key until that key expires under [`rotationInterval`](#key-rotation), then creates an `Ed25519` key. Tokens signed with the old key keep verifying while that key remains in the JWKS. A key stored without an `alg` stays on `EdDSA`.
+
 #### ES256
 
 * ECDSA with the P-256 curve
