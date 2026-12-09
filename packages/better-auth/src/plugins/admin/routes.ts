@@ -408,19 +408,13 @@ export const createUser = <O extends AdminOptions>(opts: O) =>
 				const user = await ctx.context.internalAdapter.createUser<UserWithRole>(
 					createData,
 					{ method: "admin" },
-					session
-						? {
-								validateWrite: createAdminWriteGuard(
-									ctx.context.options,
-									opts,
-									{
-										operation: "create",
-										session,
-										authorized: createData,
-									},
-								),
-							}
-						: undefined,
+					{
+						validateWrite: createAdminWriteGuard(ctx.context.options, opts, {
+							operation: "create",
+							session,
+							authorized: createData,
+						}),
+					},
 				);
 
 				if (!user) {

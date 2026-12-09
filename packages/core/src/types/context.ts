@@ -112,10 +112,16 @@ export type CookieCacheSigner = {
 export type UserWriteOptions = {
 	/**
 	 * Runs after every `before` database hook has merged its changes and
-	 * immediately before the user row is written. Throwing aborts the write.
+	 * immediately before the user row is written. Throwing aborts the write;
+	 * returning an object replaces the write payload with the normalized data.
 	 */
 	validateWrite?:
-		| ((data: Record<string, unknown>) => void | Promise<void>)
+		| ((
+				data: Record<string, unknown>,
+		  ) =>
+				| Record<string, unknown>
+				| void
+				| Promise<Record<string, unknown> | void>)
 		| undefined;
 };
 

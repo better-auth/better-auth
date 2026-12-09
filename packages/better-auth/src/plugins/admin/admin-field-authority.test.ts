@@ -49,7 +49,7 @@ describe("admin field authority across create-user and update-user", async () =>
 	const { auth, signInWithUser } = await getTestInstance(
 		{
 			plugins: [
-				admin({ roles, adminUserIds: ["reserved-admin-id"] }),
+				admin({ roles, adminUserIds: ["reserved-admin-id", "9001"] }),
 				twoFactor(),
 				billingFixture(),
 			],
@@ -167,27 +167,31 @@ describe("admin field authority across create-user and update-user", async () =>
 			},
 		);
 
-		it("rejects an id listed in adminUserIds but keeps ordinary ids", async () => {
-			const email = nextEmail();
-			await expect(
-				auth.api.createUser({
-					body: {
-						email,
-						name: "New User",
-						data: { id: "reserved-admin-id" },
-					},
-					headers: creatorHeaders,
-				}),
-			).rejects.toMatchObject({
-				status: "FORBIDDEN",
-				body: { code: "YOU_ARE_NOT_ALLOWED_TO_USE_AN_ADMIN_USER_ID" },
-			});
-			expect(
-				await ctx.internalAdapter.findUserById("reserved-admin-id"),
-			).toBeNull();
+		it("rejects an id listed in adminUserIds (including numeric ids) but keeps ordinary ids", async () => {
+			for (const id of ["reserved-admin-id", 9001]) {
+				const email = nextEmail();
+				await expect(
+					auth.api.createUser({
+						body: {
+							email,
+							name: "New User",
+							data: { id },
+						},
+						headers: creatorHeaders,
+					}),
+				).rejects.toMatchObject({
+					status: "FORBIDDEN",
+					body: { code: "YOU_ARE_NOT_ALLOWED_TO_USE_AN_ADMIN_USER_ID" },
+				});
+				expect(await ctx.internalAdapter.findUserById(String(id))).toBeNull();
+			}
 
 			const { user } = await auth.api.createUser({
-				body: { email, name: "New User", data: { id: "provisioned-id-1" } },
+				body: {
+					email: nextEmail(),
+					name: "New User",
+					data: { id: "provisioned-id-1" },
+				},
 				headers: creatorHeaders,
 			});
 			expect(user.id).toBe("provisioned-id-1");
@@ -265,8 +269,34 @@ describe("admin field authority across create-user and update-user", async () =>
 			},
 		);
 
+		it("persists normalized role and banExpires added by create.before hook", async () => {
+			hookChanges.create = {
+				role: ["admin", "user"],
+				banned: true,
+				banExpires: "2099-01-01T00:00:00.000Z",
+			};
+			const { user } = await auth.api.createUser({
+				body: { email: nextEmail(), name: "Hook Normalized" },
+				headers: adminHeaders,
+			});
+			const stored = (await ctx.internalAdapter.findUserById(user.id)) as {
+				role: string;
+				banned: boolean;
+				banExpires: Date;
+			} | null;
+			expect(stored?.role).toBe("admin,user");
+			expect(stored?.banned).toBe(true);
+			expect(stored?.banExpires).toBeInstanceOf(Date);
+			expect(stored?.banExpires.toISOString()).toBe("2099-01-01T00:00:00.000Z");
+		});
+
 		it("keeps full authority for a session-less server call", async () => {
-			hookChanges.create = { supportNote: "from-hook" };
+			hookChanges.create = {
+				supportNote: "from-hook",
+				role: ["admin", "user"],
+				banned: true,
+				banExpires: "2099-01-01T00:00:00.000Z",
+			};
 			const { user } = await auth.api.createUser({
 				body: {
 					email: nextEmail(),
@@ -279,14 +309,34 @@ describe("admin field authority across create-user and update-user", async () =>
 					},
 				},
 			});
-			const stored = await ctx.internalAdapter.findUserById(user.id);
+			const stored = (await ctx.internalAdapter.findUserById(user.id)) as {
+				banExpires: Date;
+			} | null;
 			expect(stored).toMatchObject({
 				id: "reserved-admin-id",
 				emailVerified: true,
 				twoFactorEnabled: true,
 				stripeCustomerId: "cus_seeded",
 				supportNote: "from-hook",
+				role: "admin,user",
+				banned: true,
 			});
+			expect(stored?.banExpires).toBeInstanceOf(Date);
+			expect(stored?.banExpires.toISOString()).toBe("2099-01-01T00:00:00.000Z");
+		});
+
+		it("still validates hook-provided values on a session-less server call", async () => {
+			hookChanges.create = { banExpires: "not-a-date" };
+			const email = nextEmail();
+			await expect(
+				auth.api.createUser({
+					body: { email, name: "Invalid Hook Value" },
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: { code: "INVALID_BAN_VALUE" },
+			});
+			expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
 		});
 	});
 
@@ -386,6 +436,28 @@ describe("admin field authority across create-user and update-user", async () =>
 				);
 			},
 		);
+
+		it("persists normalized role and banExpires added by update.before hook", async () => {
+			const target = await createTarget();
+			hookChanges.update = {
+				role: ["admin", "user"],
+				banned: true,
+				banExpires: "2099-01-01T00:00:00.000Z",
+			};
+			await auth.api.adminUpdateUser({
+				body: { userId: target.id, data: { name: "Hook Updated" } },
+				headers: adminHeaders,
+			});
+			const stored = (await ctx.internalAdapter.findUserById(target.id)) as {
+				role: string;
+				banned: boolean;
+				banExpires: Date;
+			} | null;
+			expect(stored?.role).toBe("admin,user");
+			expect(stored?.banned).toBe(true);
+			expect(stored?.banExpires).toBeInstanceOf(Date);
+			expect(stored?.banExpires.toISOString()).toBe("2099-01-01T00:00:00.000Z");
+		});
 
 		it("revokes sessions when an authorized hook bans the user", async () => {
 			const email = nextEmail();

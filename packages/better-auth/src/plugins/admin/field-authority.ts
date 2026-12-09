@@ -133,8 +133,8 @@ export function assertAdminFieldAuthority(
 		// server call may provision a user with one.
 		if (
 			session &&
-			typeof data.id === "string" &&
-			opts.adminUserIds?.includes(data.id)
+			(typeof data.id === "string" || typeof data.id === "number") &&
+			opts.adminUserIds?.some((id) => String(id) === String(data.id))
 		) {
 			throw APIError.from(
 				"FORBIDDEN",
@@ -241,13 +241,13 @@ function isSameValue(a: unknown, b: unknown) {
 /**
  * Builds the `validateWrite` check that re-applies the field-authority matrix
  * to whatever `databaseHooks.user.{create,update}.before` added or changed, so
- * a hook cannot write a field the session could not write directly.
+ * a hook cannot write a field the session could not write directly and any
+ * hook-provided values are validated and normalized before persistence.
  */
 export function createAdminWriteGuard(
 	options: BetterAuthOptions,
 	opts: AdminOptions,
 	input: Omit<FieldAuthorityInput, "data"> & {
-		session: AdminPrincipal;
 		authorized: Record<string, unknown>;
 		onFinalData?: ((data: Record<string, unknown>) => void) | undefined;
 	},
@@ -262,14 +262,20 @@ export function createAdminWriteGuard(
 				hookChanges[key] = value;
 			}
 		}
+		let normalizedData = finalData;
 		if (Object.keys(hookChanges).length > 0) {
-			assertAdminFieldAuthority(options, opts, {
+			const normalizedChanges = assertAdminFieldAuthority(options, opts, {
 				operation: input.operation,
 				session: input.session,
 				targetUserId: input.targetUserId,
 				data: hookChanges,
 			});
+			normalizedData = {
+				...finalData,
+				...normalizedChanges,
+			};
 		}
-		input.onFinalData?.(finalData);
+		input.onFinalData?.(normalizedData);
+		return normalizedData;
 	};
 }

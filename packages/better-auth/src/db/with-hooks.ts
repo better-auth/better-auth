@@ -67,7 +67,10 @@ export function getWithHooks(
 			}
 		}
 
-		await validateWrite?.(actualData);
+		const validated = await validateWrite?.(actualData);
+		if (validated) {
+			actualData = validated as T;
+		}
 
 		let created: any = null;
 		if (!customCreateFn || customCreateFn.executeMainFn) {
@@ -147,7 +150,10 @@ export function getWithHooks(
 			}
 		}
 
-		await validateWrite?.(actualData);
+		const validated = await validateWrite?.(actualData);
+		if (validated) {
+			actualData = validated;
+		}
 
 		const customUpdated = customUpdateFn?.fn
 			? await customUpdateFn.fn(actualData)
