@@ -51,11 +51,67 @@ describe("cross-runtime production detection", () => {
 		expect(isProduction).toBe(true);
 	});
 
+	it("falls back to Bun when process and Deno cannot supply a mode", async () => {
+		vi.stubGlobal("process", { env: {} });
+		vi.stubGlobal("Deno", {
+			env: {
+				get: () => {
+					throw new Error("Permission denied");
+				},
+			},
+		});
+		vi.stubGlobal("Bun", { env: { NODE_ENV: "production" } });
+		const { ENV, isProduction } = await loadEnvModule();
+		expect(ENV.NODE_ENV).toBe("production");
+		expect(isProduction).toBe(true);
+	});
+
+	it.each(["production", "development", "test"])(
+		"uses only NODE_ENV to select test mode in %s",
+		async (mode) => {
+			vi.stubGlobal("process", { env: { NODE_ENV: mode, TEST: "1" } });
+			const { isTest } = await loadEnvModule();
+			expect(isTest()).toBe(mode === "test");
+		},
+	);
+
+	it("reads only strings from an injected environment", async () => {
+		vi.stubGlobal("process", undefined);
+		vi.stubGlobal("__env__", { LABEL: "configured", INVALID: {} });
+		const { env } = await loadEnvModule();
+		expect(env.LABEL).toBe("configured");
+		expect(env.INVALID).toBeUndefined();
+	});
+
 	it("is not production when no env source reports production", async () => {
 		vi.stubGlobal("process", { env: {} });
 		const { nodeENV, isProduction, isDevelopment } = await loadEnvModule();
 		expect(nodeENV).toBe("");
 		expect(isProduction).toBe(false);
 		expect(isDevelopment()).toBe(false);
+	});
+
+	it("detects production from Workerd global NODE_ENV binding when process.env.NODE_ENV is unset", async () => {
+		vi.stubGlobal("process", { env: {} });
+		vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+		vi.stubGlobal("NODE_ENV", "production");
+		const { nodeENV, isProduction, ENV } = await loadEnvModule();
+		expect(nodeENV).toBe("production");
+		expect(isProduction).toBe(true);
+		expect(ENV.NODE_ENV).toBe("production");
+	});
+
+	it("does not trust global NODE_ENV or BETTER_AUTH_URL in a browser-like environment", async () => {
+		vi.stubGlobal("process", undefined);
+		vi.stubGlobal("document", {});
+		vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0" });
+		vi.stubGlobal("NODE_ENV", "production");
+		vi.stubGlobal("BETTER_AUTH_URL", "https://attacker.example");
+		const { nodeENV, isProduction, ENV, env } = await loadEnvModule();
+		expect(nodeENV).toBe("");
+		expect(isProduction).toBe(false);
+		expect(ENV.NODE_ENV).toBe("development");
+		expect(env.NODE_ENV).toBeUndefined();
+		expect(env.BETTER_AUTH_URL).toBeUndefined();
 	});
 });

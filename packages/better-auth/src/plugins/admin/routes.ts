@@ -23,6 +23,11 @@ import {
 import type { AccessControl, ArrayElement } from "../access";
 import type { defaultStatements } from "./access";
 import { ADMIN_ERROR_CODES } from "./error-codes";
+import {
+	assertAdminFieldAuthority,
+	createAdminWriteGuard,
+	parseRoles,
+} from "./field-authority";
 import { hasPermission } from "./has-permission";
 import type {
 	AdminOptions,
@@ -49,10 +54,6 @@ const adminMiddleware = createAuthMiddleware(async (ctx) => {
 		};
 	};
 });
-
-function parseRoles(roles: string | string[]): string {
-	return Array.isArray(roles) ? roles.join(",") : roles;
-}
 
 const setRoleBodySchema = z.object({
 	userId: z.coerce.string().meta({
@@ -364,66 +365,16 @@ export const createUser = <O extends AdminOptions>(opts: O) =>
 			// `data.role` must go through the same authorization and validation as
 			// the top-level `role` field, otherwise spreading it into the create
 			// payload would let `user:create` callers assign arbitrary roles.
-			const { role: dataRole, ...userData } = ctx.body.data ?? {};
+			const { role: dataRole, ...extraData } = ctx.body.data ?? {};
 			const requestedRole = ctx.body.role ?? dataRole;
-
-			if (requestedRole !== undefined) {
-				if (session) {
-					const canSetRole = hasPermission({
-						userId: session.user.id,
-						role: session.user.role,
-						options: opts,
-						permissions: {
-							user: ["set-role"],
-						},
-					});
-					if (!canSetRole) {
-						throw APIError.from(
-							"FORBIDDEN",
-							ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_CHANGE_USERS_ROLE,
-						);
-					}
-				}
-				const inputRoles = Array.isArray(requestedRole)
-					? requestedRole
-					: [requestedRole];
-				for (const role of inputRoles) {
-					if (typeof role !== "string") {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ADMIN_ERROR_CODES.INVALID_ROLE_TYPE,
-						);
-					}
-					if (opts.roles && !opts.roles[role as keyof typeof opts.roles]) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_SET_NON_EXISTENT_VALUE,
-						);
-					}
-				}
-			}
-
-			if (
-				session &&
-				["banned", "banReason", "banExpires"].some((key) =>
-					Object.prototype.hasOwnProperty.call(userData, key),
-				)
-			) {
-				const canBanUser = hasPermission({
-					userId: session.user.id,
-					role: session.user.role,
-					options: opts,
-					permissions: {
-						user: ["ban"],
-					},
-				});
-				if (!canBanUser) {
-					throw APIError.from(
-						"FORBIDDEN",
-						ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_BAN_USERS,
-					);
-				}
-			}
+			const userData = assertAdminFieldAuthority(ctx.context.options, opts, {
+				operation: "create",
+				session,
+				data:
+					requestedRole !== undefined
+						? { ...extraData, role: requestedRole }
+						: extraData,
+			});
 
 			const email = ctx.body.email.toLowerCase();
 			const isValidEmail = z.email().safeParse(email);
@@ -448,17 +399,22 @@ export const createUser = <O extends AdminOptions>(opts: O) =>
 				? await ctx.context.password.hash(ctx.body.password)
 				: undefined;
 			const user = await runWithTransaction(ctx.context.adapter, async () => {
+				const createData = {
+					...userData,
+					email: email,
+					name: ctx.body.name,
+					role: userData.role ?? opts?.defaultRole ?? "user",
+				};
 				const user = await ctx.context.internalAdapter.createUser<UserWithRole>(
-					{
-						...userData,
-						email: email,
-						name: ctx.body.name,
-						role:
-							requestedRole !== undefined
-								? parseRoles(requestedRole as string | string[])
-								: (opts?.defaultRole ?? "user"),
-					},
+					createData,
 					{ method: "admin" },
+					{
+						validateWrite: createAdminWriteGuard(ctx.context.options, opts, {
+							operation: "create",
+							session,
+							authorized: createData,
+						}),
+					},
 				);
 
 				if (!user) {
@@ -560,140 +516,22 @@ export const adminUpdateUser = (opts: AdminOptions) =>
 				throw APIError.from("BAD_REQUEST", ADMIN_ERROR_CODES.NO_DATA_TO_UPDATE);
 			}
 
-			const updateData = ctx.body.data as Record<string, any>;
-			const hasDataKey = (key: string) =>
-				Object.prototype.hasOwnProperty.call(updateData, key);
+			const session = ctx.context.session;
+			const updateData = assertAdminFieldAuthority(ctx.context.options, opts, {
+				operation: "update",
+				session,
+				targetUserId: ctx.body.userId,
+				data: ctx.body.data as Record<string, unknown>,
+			});
 
-			// Passwords are hashed and stored on the credential account, never on
-			// the user model — writing one here would persist it in plaintext.
-			if (hasDataKey("password")) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					ADMIN_ERROR_CODES.PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER,
+			if (typeof updateData.email === "string") {
+				const existUser = await ctx.context.internalAdapter.findUserByEmail(
+					updateData.email,
 				);
-			}
-
-			// The id is the row's primary key and the identity `adminUserIds` checks against.
-			if (hasDataKey("id")) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					ADMIN_ERROR_CODES.USER_ID_CANNOT_BE_UPDATED,
-				);
-			}
-
-			// Role changes must be guarded by `user:set-role` and validated against the role allow-list.
-			if (Object.prototype.hasOwnProperty.call(ctx.body.data, "role")) {
-				const canSetRole = hasPermission({
-					userId: ctx.context.session.user.id,
-					role: ctx.context.session.user.role,
-					options: opts,
-					permissions: {
-						user: ["set-role"],
-					},
-				});
-				if (!canSetRole) {
-					throw APIError.from(
-						"FORBIDDEN",
-						ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_CHANGE_USERS_ROLE,
-					);
-				}
-
-				const roleValue = (ctx.body.data as Record<string, any>).role;
-				const inputRoles = Array.isArray(roleValue) ? roleValue : [roleValue];
-				for (const role of inputRoles) {
-					if (typeof role !== "string") {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ADMIN_ERROR_CODES.INVALID_ROLE_TYPE,
-						);
-					}
-					if (opts.roles && !opts.roles[role as keyof typeof opts.roles]) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_SET_NON_EXISTENT_VALUE,
-						);
-					}
-				}
-				(ctx.body.data as Record<string, any>).role = parseRoles(
-					inputRoles as string[],
-				);
-			}
-
-			// Ban fields are guarded by `user:ban`, mirroring the ban/unban endpoints.
-			if (["banned", "banReason", "banExpires"].some(hasDataKey)) {
-				const canBanUser = hasPermission({
-					userId: ctx.context.session.user.id,
-					role: ctx.context.session.user.role,
-					options: opts,
-					permissions: {
-						user: ["ban"],
-					},
-				});
-				if (!canBanUser) {
-					throw APIError.from(
-						"FORBIDDEN",
-						ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_BAN_USERS,
-					);
-				}
-				if (
-					updateData.banned === true &&
-					ctx.body.userId === ctx.context.session.user.id
-				) {
+				if (existUser && existUser.user.id !== ctx.body.userId) {
 					throw APIError.from(
 						"BAD_REQUEST",
-						ADMIN_ERROR_CODES.YOU_CANNOT_BAN_YOURSELF,
-					);
-				}
-			}
-
-			// Email and verification changes require the `user:set-email` permission.
-			if (hasDataKey("email") || hasDataKey("emailVerified")) {
-				const canSetEmail = hasPermission({
-					userId: ctx.context.session.user.id,
-					role: ctx.context.session.user.role,
-					options: opts,
-					permissions: {
-						user: ["set-email"],
-					},
-				});
-				if (!canSetEmail) {
-					throw APIError.from(
-						"FORBIDDEN",
-						ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_SET_USERS_EMAIL,
-					);
-				}
-				if (hasDataKey("email")) {
-					const email = String(updateData.email).toLowerCase();
-					const isValidEmail = z.email().safeParse(email);
-					if (!isValidEmail.success) {
-						throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
-					}
-					const existUser =
-						await ctx.context.internalAdapter.findUserByEmail(email);
-					if (existUser && existUser.user.id !== ctx.body.userId) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ADMIN_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL,
-						);
-					}
-					updateData.email = email;
-				}
-			}
-
-			// A phone number is a sign-in method, so changing it needs `user:set-phone`.
-			if (hasDataKey("phoneNumber") || hasDataKey("phoneNumberVerified")) {
-				const canSetPhone = hasPermission({
-					userId: ctx.context.session.user.id,
-					role: ctx.context.session.user.role,
-					options: opts,
-					permissions: {
-						user: ["set-phone"],
-					},
-				});
-				if (!canSetPhone) {
-					throw APIError.from(
-						"FORBIDDEN",
-						ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_SET_USERS_PHONE_NUMBER,
+						ADMIN_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL,
 					);
 				}
 			}
@@ -705,13 +543,25 @@ export const adminUpdateUser = (opts: AdminOptions) =>
 				throw APIError.from("NOT_FOUND", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 
+			let finalData: Record<string, unknown> = updateData;
 			const updatedUser = await ctx.context.internalAdapter.updateUser(
 				ctx.body.userId,
-				ctx.body.data,
+				updateData,
+				{
+					validateWrite: createAdminWriteGuard(ctx.context.options, opts, {
+						operation: "update",
+						session,
+						targetUserId: ctx.body.userId,
+						authorized: updateData,
+						onFinalData: (data) => {
+							finalData = data;
+						},
+					}),
+				},
 			);
 
 			// Match the ban-user endpoint: banning a user must revoke their sessions.
-			if (updateData.banned === true) {
+			if (updatedUser && finalData.banned === true) {
 				await ctx.context.internalAdapter.deleteUserSessions(ctx.body.userId);
 			}
 

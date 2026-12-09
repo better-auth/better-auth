@@ -31,6 +31,11 @@ import {
 	verifyClientAssertion,
 } from "./utils/client-assertion";
 
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
+
 describe("private_key_jwt authentication", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const customIssuer = "https://issuer.example.com";
@@ -240,6 +245,9 @@ describe("private_key_jwt authentication", async () => {
 		fetchClientMetadataResource: ClientMetadataResourceFetch;
 		jwksUri: string;
 		assertionClockTolerance?: number;
+		assertionSigningAlgorithms?: OAuthOptions<
+			Scope[]
+		>["assertionSigningAlgorithms"];
 	}) {
 		const opts = {
 			loginPage: "/login",
@@ -247,6 +255,7 @@ describe("private_key_jwt authentication", async () => {
 			...(input.assertionClockTolerance != null
 				? { assertionClockTolerance: input.assertionClockTolerance }
 				: {}),
+			assertionSigningAlgorithms: input.assertionSigningAlgorithms,
 			extensions: [
 				{
 					clientDiscovery: {
@@ -291,6 +300,7 @@ describe("private_key_jwt authentication", async () => {
 	}
 
 	async function signDiscoveredClientAssertion(input: {
+		alg?: string;
 		audience: string;
 		clientId: string;
 		key: CryptoKey;
@@ -300,7 +310,7 @@ describe("private_key_jwt authentication", async () => {
 	}) {
 		const now = Math.floor(Date.now() / 1000);
 		const builder = new SignJWT({})
-			.setProtectedHeader({ alg: "RS256", kid: input.keyId })
+			.setProtectedHeader({ alg: input.alg ?? "RS256", kid: input.keyId })
 			.setIssuer(input.clientId)
 			.setSubject(input.clientId)
 			.setAudience(input.audience)
@@ -386,6 +396,228 @@ describe("private_key_jwt authentication", async () => {
 
 		expect(transportA).toHaveBeenCalledTimes(1);
 		expect(transportB).toHaveBeenCalledTimes(1);
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc7517#section-5
+	 */
+	it("verifies with a jwks_uri key when the set also holds keys it cannot use", async () => {
+		const clientId = "https://mixed-keys.example.com/client.json";
+		const audience = "https://mixed-keys-provider.example.com/oauth2/token";
+		const { publicKey, privateKey } = await generateKeyPair("RS256", {
+			extractable: true,
+		});
+		const rsaJwk = await exportJWK(publicKey);
+		const provider = await createDiscoveredClientVerifier({
+			baseURL: new URL(audience).origin,
+			clientId,
+			clientDiscoveryId: "mixed-keys-discovery",
+			fetchClientMetadataResource: vi.fn().mockResolvedValue(
+				Response.json({
+					keys: [
+						{ kty: "OKP", crv: "X25519", x: "public-x", kid: "x25519" },
+						{ ...rsaJwk, kid: "rsa", alg: "RS256" },
+					],
+				}),
+			),
+			jwksUri: "https://mixed-keys.example.com/jwks.json",
+		});
+		const assertion = await signDiscoveredClientAssertion({
+			audience,
+			clientId,
+			key: privateKey,
+			keyId: "rsa",
+		});
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				assertion,
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				audience,
+			),
+		).resolves.toMatchObject({ clientId });
+	});
+
+	it("rejects an assertion signed with an algorithm the provider leaves out", async () => {
+		const clientId = "https://narrowed.example.com/client.json";
+		const audience = "https://narrowed-provider.example.com/oauth2/token";
+		const { publicKey, privateKey } = await generateKeyPair("RS256");
+		const provider = await createDiscoveredClientVerifier({
+			baseURL: new URL(audience).origin,
+			clientId,
+			clientDiscoveryId: "narrowed-discovery",
+			fetchClientMetadataResource: vi.fn().mockResolvedValue(
+				Response.json({
+					keys: [{ ...(await exportJWK(publicKey)), kid: "rsa" }],
+				}),
+			),
+			jwksUri: "https://narrowed.example.com/jwks.json",
+			assertionSigningAlgorithms: ["ES256"],
+		});
+		const assertion = await signDiscoveredClientAssertion({
+			audience,
+			clientId,
+			key: privateKey,
+			keyId: "rsa",
+		});
+
+		await expect(
+			verifyClientAssertion(
+				provider.ctx,
+				provider.opts,
+				assertion,
+				CLIENT_ASSERTION_TYPE,
+				clientId,
+				audience,
+			),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client",
+				error_description: "unsupported assertion signing algorithm: RS256",
+			},
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9964
+	 */
+	describe("ML-DSA client assertions", () => {
+		const clientId = "https://ml-dsa.example.com/client.json";
+		const audience = "https://ml-dsa-provider.example.com/oauth2/token";
+
+		async function createVerifier(
+			publicJwk: JWK,
+			assertionSigningAlgorithms?: OAuthOptions<
+				Scope[]
+			>["assertionSigningAlgorithms"],
+		) {
+			const provider = await createDiscoveredClientVerifier({
+				baseURL: new URL(audience).origin,
+				clientId,
+				clientDiscoveryId: "ml-dsa-discovery",
+				fetchClientMetadataResource: vi.fn().mockResolvedValue(
+					Response.json({
+						keys: [
+							{
+								...publicJwk,
+								kid: "pq",
+							},
+						],
+					}),
+				),
+				jwksUri: "https://ml-dsa.example.com/jwks.json",
+				assertionSigningAlgorithms,
+			});
+			return {
+				logger: provider.ctx.context.logger,
+				verify: (assertion: string) =>
+					verifyClientAssertion(
+						provider.ctx,
+						provider.opts,
+						assertion,
+						CLIENT_ASSERTION_TYPE,
+						clientId,
+						audience,
+					),
+			};
+		}
+
+		async function signMlDsaAssertion() {
+			const { publicKey, privateKey } = await generateKeyPair("ML-DSA-65", {
+				extractable: true,
+			});
+			return {
+				publicJwk: await exportJWK(publicKey),
+				assertion: await signDiscoveredClientAssertion({
+					alg: "ML-DSA-65",
+					audience,
+					clientId,
+					key: privateKey,
+					keyId: "pq",
+				}),
+			};
+		}
+
+		it.skipIf(!mlDsaSupported)(
+			"verifies an ML-DSA-65 assertion when the algorithm is enabled",
+			async () => {
+				const { publicJwk, assertion } = await signMlDsaAssertion();
+				const verifier = await createVerifier(publicJwk, ["ML-DSA-65"]);
+
+				await expect(verifier.verify(assertion)).resolves.toMatchObject({
+					clientId,
+				});
+			},
+		);
+
+		it.skipIf(!mlDsaSupported)(
+			"rejects an ML-DSA-65 assertion by default",
+			async () => {
+				const { publicJwk, assertion } = await signMlDsaAssertion();
+				const verifier = await createVerifier(publicJwk);
+
+				await expect(verifier.verify(assertion)).rejects.toMatchObject({
+					body: {
+						error: "invalid_client",
+						error_description:
+							"unsupported assertion signing algorithm: ML-DSA-65",
+					},
+				});
+			},
+		);
+
+		/**
+		 * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
+		 */
+		it.runIf(!mlDsaSupported)(
+			"logs when the runtime's WebCrypto cannot import ML-DSA keys",
+			async () => {
+				const verifier = await createVerifier(
+					{
+						kty: "AKP",
+						alg: "ML-DSA-65",
+						pub: "public",
+					},
+					["ML-DSA-65"],
+				);
+				const logError = vi
+					.spyOn(verifier.logger, "error")
+					.mockImplementation(() => {});
+				const now = Math.floor(Date.now() / 1000);
+				// Importing the key fails before the signature is checked.
+				const assertion = [
+					{
+						alg: "ML-DSA-65",
+						kid: "pq",
+					},
+					{
+						iss: clientId,
+						sub: clientId,
+						aud: audience,
+						iat: now,
+						exp: now + 120,
+						jti: crypto.randomUUID(),
+					},
+				]
+					.map((part) =>
+						Buffer.from(JSON.stringify(part)).toString("base64url"),
+					)
+					.concat("signature")
+					.join(".");
+
+				await expect(verifier.verify(assertion)).rejects.toMatchObject({
+					body: {
+						error_description: "client assertion signature verification failed",
+					},
+				});
+				expect(logError).toHaveBeenCalledWith(
+					"oauth-provider cannot verify ML-DSA-65 client assertions because this runtime's WebCrypto does not implement it",
+				);
+			},
+		);
 	});
 
 	describe("jwks_uri fetch sharing", () => {
@@ -1167,6 +1399,55 @@ describe("private_key_jwt authentication", async () => {
 
 		expect(tokens.data?.access_token).toBeDefined();
 		expect(tokens.data?.token_type).toBe("Bearer");
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc7517#section-5
+	 */
+	it("verifies with an inline jwks key when the set also holds keys it cannot use", async () => {
+		const mixedClient = (await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+				token_endpoint_auth_method: "private_key_jwt",
+				jwks: {
+					keys: [
+						{
+							kty: "RSA",
+							n: rsaPublicJwk.n,
+						},
+						{
+							...rsaPublicJwk,
+							alg: "RS256",
+						},
+					],
+				},
+			},
+		}))!;
+		const codeVerifier = generateRandomString(32);
+		const code = await getAuthCode(mixedClient.client_id, codeVerifier);
+		const now = Math.floor(Date.now() / 1000);
+		// Without a kid, both RSA keys are candidates unless the unusable one is skipped.
+		const assertion = await new SignJWT({})
+			.setProtectedHeader({ alg: "RS256" })
+			.setIssuer(mixedClient.client_id)
+			.setSubject(mixedClient.client_id)
+			.setAudience(tokenEndpoint)
+			.setIssuedAt(now)
+			.setExpirationTime(now + 120)
+			.setJti(crypto.randomUUID())
+			.sign(rsaPrivateKey);
+
+		const tokens = await exchangeCodeForTokens({
+			clientId: mixedClient.client_id,
+			code,
+			codeVerifier,
+			assertion,
+		});
+
+		expect(tokens.data?.access_token).toBeDefined();
 	});
 
 	it("should accept the configured issuer as a token audience", async () => {
@@ -2276,6 +2557,26 @@ describe("private_key_jwt registration validation", async () => {
 		expect(result.status).toBeGreaterThanOrEqual(400);
 	});
 
+	it("should reject private_key_jwt keys that no accepted algorithm can use", async () => {
+		const result = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: ["https://example.com/callback"],
+				token_endpoint_auth_method: "private_key_jwt",
+				jwks: {
+					keys: [{ kty: "AKP", alg: "ML-DSA-65", pub: "public" }],
+				},
+			},
+			asResponse: true,
+		});
+		expect(result.status).toBe(400);
+		expect(await result.json()).toMatchObject({
+			error: "invalid_client_metadata",
+			error_description:
+				"jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve",
+		});
+	});
+
 	it("should accept jwks on client_secret clients", async () => {
 		const result = await auth.api.adminCreateOAuthClient({
 			headers,
@@ -2289,5 +2590,49 @@ describe("private_key_jwt registration validation", async () => {
 			asResponse: true,
 		});
 		expect(result.status).toBe(201);
+	});
+});
+
+describe("private_key_jwt clients after narrowing assertionSigningAlgorithms", async () => {
+	const { auth, signInWithTestUser } = await getTestInstance({
+		baseURL: "http://localhost:3002",
+		plugins: [
+			jwt(),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				assertionSigningAlgorithms: ["ES256"],
+			}),
+		],
+	});
+	const { headers, user } = await signInWithTestUser();
+
+	it("still allows edits to a client whose stored keys use a removed algorithm", async () => {
+		const context = await auth.$context;
+		const clientId = crypto.randomUUID();
+		await context.adapter.create<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			data: {
+				clientId,
+				userId: user.id,
+				name: "Registered before narrowing",
+				redirectUris: ["https://example.com/callback"],
+				tokenEndpointAuthMethod: "private_key_jwt",
+				grantTypes: ["authorization_code"],
+				responseTypes: ["code"],
+				jwks: JSON.stringify({
+					keys: [{ kty: "RSA", n: "public-modulus", e: "AQAB" }],
+				}),
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: { client_id: clientId, update: { client_name: "Renamed" } },
+		});
+
+		expect(updated?.client_name).toBe("Renamed");
 	});
 });

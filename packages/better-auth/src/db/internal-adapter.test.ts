@@ -5,10 +5,12 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { SecondaryStorage } from "@better-auth/core/db";
+import { encodeDeterministicIdCandidates } from "@better-auth/core/db/internal";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import { memoryAdapter } from "@better-auth/memory-adapter";
+import { createHash } from "@better-auth/utils/hash";
 import { Kysely } from "kysely";
 import {
 	afterEach,
@@ -752,7 +754,11 @@ describe("internal adapter test", async () => {
 		expect(hookUserCreateAfter).toHaveBeenCalledOnce();
 	});
 
-	it("should calculate TTL correctly with Math.floor for secondary storage", async () => {
+	it("rounds positive session TTLs up in secondary storage", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
 		const mockStorage = new Map<
 			string,
 			{ value: string; ttl?: number | undefined }
@@ -815,7 +821,6 @@ describe("internal adapter test", async () => {
 
 		// Test case 1: Session with fractional seconds in TTL
 		const expiresAt = new Date(Date.now() + 3599500); // 59 minutes and 59.5 seconds from now
-		const expectedTTL = Math.floor(3599500 / 1000); // Should be 3599 seconds (rounded down)
 
 		const session = {
 			userId: testUser.id,
@@ -845,12 +850,10 @@ describe("internal adapter test", async () => {
 			name: "Updated Name",
 		});
 
-		// The TTL should be properly rounded down
 		const lastTTL = capturedTTLs[capturedTTLs.length - 1];
-		expect(lastTTL).toBeLessThanOrEqual(expectedTTL);
-		expect(lastTTL).toBeGreaterThanOrEqual(expectedTTL - 1); // Allow for 1 second of test execution time
+		expect(lastTTL).toBe(3600);
 
-		// Test case 2: Very small TTL (less than 1 second should round to 0)
+		// Test case 2: less than one second remaining.
 		capturedTTLs.length = 0; // Clear array
 		const almostExpiredSession = {
 			...session,
@@ -877,8 +880,7 @@ describe("internal adapter test", async () => {
 			name: "Updated Again",
 		});
 
-		// Should be rounded down to 0
-		expect(capturedTTLs.at(-1)).toBe(0);
+		expect(capturedTTLs.at(-1)).toBe(1);
 
 		// Test case 3: Large TTL with fractional component
 		capturedTTLs.length = 0; // Clear array
@@ -907,10 +909,7 @@ describe("internal adapter test", async () => {
 			name: "Final Update",
 		});
 
-		// Should be rounded down to 7199
-		const finalTTL = capturedTTLs.at(-1);
-		expect(finalTTL).toBeLessThanOrEqual(7199);
-		expect(finalTTL).toBeGreaterThanOrEqual(7198); // Allow for test execution time
+		expect(capturedTTLs.at(-1)).toBe(7200);
 	});
 
 	it("should create on secondary storage", async () => {
@@ -1075,7 +1074,7 @@ describe("internal adapter test", async () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10992
 	 */
-	it("does not store the active-sessions list with a zero ttl", async () => {
+	it("keeps a sub-second session in the index until it expires", async () => {
 		const store = new Map<string, string>();
 		const ttls = new Map<string, number>();
 		const { client, testUser, signInWithTestUser, sessionSetter } =
@@ -1105,7 +1104,6 @@ describe("internal adapter test", async () => {
 			},
 		});
 
-		// The surviving session has less than a second left, so its ttl floors to 0.
 		vi.setSystemTime(firstExpiry - 300);
 		await client.revokeSession({
 			token: second.data!.token,
@@ -1114,7 +1112,7 @@ describe("internal adapter test", async () => {
 			},
 		});
 
-		expect(ttls.get(listKey)).toBeUndefined();
+		expect(ttls.get(listKey)).toBe(1);
 	});
 
 	it("should delete a single account", async () => {
@@ -1544,13 +1542,16 @@ describe("internal adapter test", async () => {
 				const session = await testCtx.internalAdapter.createSession(user.id);
 
 				expect(testMap.has(previousSession.token)).toBe(true);
-				expect(testMap.has(session.token)).toBe(true);
+				expect(testMap.has(session.token)).toBe(false);
 				return session;
 			},
 		);
 
 		expect(testMap.has(previousSession.token)).toBe(false);
 		expect(testMap.has(replacementSession.token)).toBe(true);
+		expect(testMap.has(`pending-session-${replacementSession.token}`)).toBe(
+			false,
+		);
 		expect(
 			safeJSONParse<{ token: string }[]>(
 				testMap.get(`active-sessions-${user.id}`) ?? "[]",
@@ -2955,6 +2956,243 @@ describe("internal adapter test", async () => {
 				expiresAt: new Date(Date.now() + 60_000),
 			});
 			expect(second).toBe(false);
+		});
+
+		describe("across releases that store the full or short id", () => {
+			async function setup() {
+				const store = new Map<string, string>();
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: { storeInDatabase: true },
+					secondaryStorage: createStringSecondaryStorage(store),
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				const identifier = "reserve:upgrade";
+				const [fullId, shortId] = encodeDeterministicIdCandidates(
+					new Uint8Array(
+						await createHash("SHA-256").digest(
+							new TextEncoder().encode(`reserve:${identifier}`),
+						),
+					),
+					ctx.options,
+					{ adapter: ctx.adapter, model: "verification" },
+				);
+				const insertMarker = (id: string) =>
+					ctx.adapter.create({
+						model: "verification",
+						data: {
+							id,
+							identifier,
+							value: "other-release",
+							expiresAt: new Date(Date.now() + 60_000),
+						},
+						forceAllowId: true,
+					});
+				const cachedId = () =>
+					safeJSONParse<{ id: string }>(
+						store.get(`verification:${identifier}`) ?? "",
+					)?.id;
+				return {
+					ctx,
+					identifier,
+					fullId,
+					shortId: shortId!,
+					insertMarker,
+					cachedId,
+				};
+			}
+
+			it("stores the full id, so an earlier release collides with it", async () => {
+				const { ctx, identifier, fullId, insertMarker } = await setup();
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+
+				expect(fullId).toHaveLength(43);
+				await expect(insertMarker(fullId)).rejects.toThrow();
+			});
+
+			it("rejects a marker an earlier release stored under the full id", async () => {
+				const { ctx, identifier, fullId, insertMarker } = await setup();
+				await insertMarker(fullId);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
+			it("does not fall back to the short id after another failure", async () => {
+				const { ctx, identifier, shortId } = await setup();
+				const busy = Object.assign(new Error("database is locked"), {
+					code: "SQLITE_BUSY",
+				});
+				const create = vi
+					.spyOn(ctx.adapter, "create")
+					.mockRejectedValueOnce(busy);
+
+				await expect(
+					ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).rejects.toBe(busy);
+
+				expect(create).toHaveBeenCalledOnce();
+				expect(
+					await ctx.adapter.findOne({
+						model: "verification",
+						where: [{ field: "id", value: shortId }],
+					}),
+				).toBeNull();
+			});
+
+			const tooLong = () =>
+				Object.assign(new Error("Data too long for column 'id'"), {
+					code: "ER_DATA_TOO_LONG",
+					errno: 1406,
+				});
+
+			it("falls back to the short id when the full id is too long", async () => {
+				const { ctx, identifier, shortId, cachedId } = await setup();
+				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(tooLong());
+				// The column cannot hold the full id, so no copy stored it, and only
+				// the short id is looked up.
+				const findOne = vi.spyOn(ctx.adapter, "findOne");
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(findOne).toHaveBeenCalledOnce();
+				expect(findOne.mock.calls[0]![0].where[0]!.value).toBe(shortId);
+				expect(
+					await ctx.adapter.findOne({
+						model: "verification",
+						where: [{ field: "id", value: shortId }],
+					}),
+				).not.toBeNull();
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("rejects a duplicate that MySQL truncated to the short id", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				// A concurrent copy won, and MySQL without strict mode stored it
+				// truncated to the short id.
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce(async () => {
+					await insertMarker(shortId);
+					throw Object.assign(new Error("Duplicate entry"), {
+						code: "ER_DUP_ENTRY",
+						errno: 1062,
+					});
+				});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
+			it("caches the short id that MySQL stored after truncating the full id", async () => {
+				const { ctx, identifier, shortId, insertMarker, cachedId } =
+					await setup();
+				// MySQL without strict mode stores the truncated id, and the
+				// adapter's read-back by the full id finds no row.
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce(async () => {
+					await insertMarker(shortId);
+					return null;
+				});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("rejects a short-id marker after the id column is widened", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				await insertMarker(shortId);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
+			it("caches the id the database returns", async () => {
+				const { ctx, identifier, shortId, cachedId } = await setup();
+				const create = ctx.adapter.create;
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce((args) =>
+					create({ ...args, data: { ...args.data, id: shortId } }),
+				);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("caches the full id when the database stores it", async () => {
+				const { ctx, identifier, fullId, cachedId } = await setup();
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(fullId);
+			});
+
+			it("rejects a short id another request stores while the full id is too long", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				expect(shortId).toHaveLength(36);
+				// The other request wins after the short-id lookup, before the retry.
+				const create = vi
+					.spyOn(ctx.adapter, "create")
+					.mockImplementationOnce(async () => {
+						await insertMarker(shortId);
+						throw tooLong();
+					});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+				// The full id, the other request's short id, and the retry.
+				expect(create).toHaveBeenCalledTimes(3);
+			});
 		});
 
 		it("yields exactly one winner under concurrent reserve", async () => {

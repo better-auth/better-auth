@@ -10,9 +10,12 @@ describe("prisma-adapter", () => {
 
 	// incrementOne mutates numeric counters; declare the fields it touches on an
 	// existing model so the factory's where/input transforms recognize them.
-	const createCounterAdapter = (prisma: Record<string, unknown>) =>
+	const createCounterAdapter = (
+		prisma: Record<string, unknown>,
+		provider: "sqlite" | "mysql" = "sqlite",
+	) =>
 		prismaAdapter(prisma as never, {
-			provider: "sqlite",
+			provider,
 		})({
 			verification: {
 				additionalFields: {
@@ -995,5 +998,591 @@ describe("prisma-adapter", () => {
 		});
 
 		expect(transaction).toHaveBeenCalledTimes(1);
+	});
+
+	describe("incrementOne on a nullable counter", () => {
+		const notFound = () =>
+			Object.assign(new Error("Record to update not found."), {
+				code: "P2025",
+			});
+
+		it("increments a non-null counter in one guarded write", async () => {
+			const update = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: 3 });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst: vi.fn(), update },
+			});
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment: { lastRefill: 1 },
+			});
+
+			expect(result).toEqual({ id: "counter-id", lastRefill: 3 });
+			expect(update).toHaveBeenCalledOnce();
+			expect(update).toHaveBeenCalledWith({
+				where: { id: "counter-id", AND: [{ lastRefill: { not: null } }] },
+				data: { lastRefill: { increment: 1 } },
+			});
+		});
+
+		it("starts a NULL counter at the delta", async () => {
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 });
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: null });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst, update },
+			});
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment: { lastRefill: 1 },
+			});
+
+			expect(result).toEqual({ id: "counter-id", lastRefill: 1 });
+			// The first write only matches a non-null counter; after it misses,
+			// the read determines the NULL mask and the second write initializes
+			// the counter while it is still NULL.
+			expect(findFirst).toHaveBeenCalledTimes(1);
+			expect(update).toHaveBeenCalledTimes(2);
+			expect(update).toHaveBeenNthCalledWith(1, {
+				where: { id: "counter-id", AND: [{ lastRefill: { not: null } }] },
+				data: { lastRefill: { increment: 1 } },
+			});
+			expect(update).toHaveBeenNthCalledWith(2, {
+				where: { id: "counter-id", AND: [{ lastRefill: null }] },
+				data: { lastRefill: 1 },
+			});
+		});
+
+		it("finds a nullable counter by its column when it shares another field's name", async () => {
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce({ id: "counter-id", remaining: 1 });
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", remaining: null });
+			// The nullable `refill` is stored in the column `remaining`, which is
+			// also the name of the required field stored in `remainingCount`.
+			const adapter = prismaAdapter(
+				{ $transaction: vi.fn(), verification: { findFirst, update } } as never,
+				{ provider: "sqlite" },
+			)({
+				verification: {
+					additionalFields: {
+						refill: { type: "number", required: false, fieldName: "remaining" },
+						remaining: { type: "number", fieldName: "remainingCount" },
+					},
+				},
+			} as BetterAuthOptions);
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment: { refill: 1 },
+			});
+
+			expect(result).toMatchObject({ id: "counter-id", refill: 1 });
+			expect(update).toHaveBeenNthCalledWith(1, {
+				where: { id: "counter-id", AND: [{ remaining: { not: null } }] },
+				data: { remaining: { increment: 1 } },
+			});
+			expect(update).toHaveBeenNthCalledWith(2, {
+				where: { id: "counter-id", AND: [{ remaining: null }] },
+				data: { remaining: 1 },
+			});
+		});
+
+		it("reads fresh rows on MySQL so a broken guard is a miss, not contention", async () => {
+			const updateMany = vi.fn().mockResolvedValue({ count: 0 });
+			const txClient = {
+				verification: {
+					findFirst: vi
+						.fn()
+						.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+						.mockResolvedValue(null),
+					updateMany,
+				},
+			};
+			const transaction = vi.fn(async (cb) => cb(txClient));
+			const adapter = createCounterAdapter(
+				{ $transaction: transaction, verification: {} },
+				"mysql",
+			);
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "identifier", value: "token" }],
+					increment: { lastRefill: 1 },
+				}),
+			).resolves.toBeNull();
+			// REPEATABLE READ would keep returning the first snapshot's row, so
+			// every retry would lose and the call would report contention.
+			expect(transaction).toHaveBeenCalledWith(expect.any(Function), {
+				isolationLevel: "ReadCommitted",
+			});
+		});
+
+		it("returns null inside a MySQL transaction whose snapshot still shows a broken guard", async () => {
+			const updateMany = vi.fn().mockResolvedValue({ count: 0 });
+			const update = vi.fn();
+			// REPEATABLE READ keeps serving the row as the transaction first saw
+			// it, after a concurrent write broke the guard.
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: 1 });
+			const transaction = vi.fn(async (cb) =>
+				cb({ verification: { findFirst, update, updateMany } }),
+			);
+			const adapter = prismaAdapter({ $transaction: transaction } as never, {
+				provider: "mysql",
+				transaction: true,
+			})({
+				verification: {
+					additionalFields: {
+						lastRefill: { type: "number", required: false },
+					},
+				},
+			} as BetterAuthOptions);
+
+			const result = await adapter.transaction((trx) =>
+				trx.incrementOne({
+					model: "verification",
+					where: [{ field: "identifier", value: "token" }],
+					increment: { lastRefill: 1 },
+				}),
+			);
+
+			expect(result).toBeNull();
+			expect(transaction).toHaveBeenCalledOnce();
+			// One write per NULL state of the counter decides the miss via
+			// updateMany's affected row count; update() is never called.
+			expect(update).not.toHaveBeenCalled();
+			expect(updateMany).toHaveBeenCalledTimes(2);
+			expect(updateMany).toHaveBeenNthCalledWith(1, {
+				where: {
+					id: "counter-id",
+					identifier: "token",
+					AND: [{ lastRefill: { not: null } }],
+				},
+				data: { lastRefill: { increment: 1 } },
+			});
+			expect(updateMany).toHaveBeenNthCalledWith(2, {
+				where: {
+					id: "counter-id",
+					identifier: "token",
+					AND: [{ lastRefill: null }],
+				},
+				data: { lastRefill: 1 },
+			});
+		});
+
+		it("returns null when the guard stops matching after earlier attempts lost", async () => {
+			const update = vi.fn().mockRejectedValue(notFound());
+			// The row still matches after the first four attempts, then is gone.
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue(null)
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 })
+				.mockResolvedValueOnce({ id: "counter-id", lastRefill: 1 });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst, update },
+			});
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment: { lastRefill: 1 },
+				}),
+			).resolves.toBeNull();
+			expect(update).toHaveBeenCalledTimes(5);
+			expect(findFirst).toHaveBeenCalledTimes(5);
+		});
+
+		it("increments many NULL nullable counters in bounded writes", async () => {
+			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
+			const additionalFields = Object.fromEntries(
+				counterNames.map((name) => [
+					name,
+					{ type: "number" as const, required: false },
+				]),
+			);
+			const increment = Object.fromEntries(
+				counterNames.map((name, i) => [name, i + 1]),
+			);
+			const nullRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name) => [name, null]),
+			]);
+			const updatedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name, i) => [name, i + 1]),
+			]);
+			const update = vi
+				.fn()
+				.mockRejectedValueOnce(notFound())
+				.mockResolvedValueOnce(updatedRow);
+			const findFirst = vi.fn().mockResolvedValue(nullRow);
+			const adapter = prismaAdapter(
+				{ $transaction: vi.fn(), verification: { findFirst, update } } as never,
+				{ provider: "sqlite" },
+			)({
+				verification: { additionalFields },
+			} as BetterAuthOptions);
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "id", value: "counter-id" }],
+				increment,
+			});
+
+			expect(result).toEqual(updatedRow);
+			// Fast-path all-non-null write misses once, then one findFirst-guided
+			// write initializes all 10 NULL counters (2 writes, not 2^10 = 1024).
+			expect(update).toHaveBeenCalledTimes(2);
+			expect(findFirst).toHaveBeenCalledTimes(1);
+			expect(update).toHaveBeenNthCalledWith(2, {
+				where: {
+					id: "counter-id",
+					AND: counterNames.map((name) => ({ [name]: null })),
+				},
+				data: increment,
+			});
+		});
+
+		it("bounds writes for many nullable counters inside a MySQL transaction", async () => {
+			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
+			const additionalFields = Object.fromEntries(
+				counterNames.map((name) => [
+					name,
+					{ type: "number" as const, required: false },
+				]),
+			);
+			const increment = Object.fromEntries(
+				counterNames.map((name) => [name, 1]),
+			);
+			const updatedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name) => [name, 1]),
+			]);
+			const updateMany = vi
+				.fn()
+				.mockResolvedValueOnce({ count: 0 })
+				.mockResolvedValueOnce({ count: 1 });
+			const findFirst = vi.fn().mockResolvedValueOnce(updatedRow);
+			const transaction = vi.fn(async (cb) =>
+				cb({ verification: { findFirst, updateMany } }),
+			);
+			const adapter = prismaAdapter({ $transaction: transaction } as never, {
+				provider: "mysql",
+				transaction: true,
+			})({
+				verification: { additionalFields },
+			} as BetterAuthOptions);
+
+			const result = await adapter.transaction((trx) =>
+				trx.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment,
+				}),
+			);
+
+			expect(result).toEqual(updatedRow);
+			// All-non-null misses, then all-null succeeds in 2 writes without 2^N
+			// enumeration, and reads the mutated row by primary key.
+			expect(updateMany).toHaveBeenCalledTimes(2);
+			expect(findFirst).toHaveBeenCalledTimes(1);
+			expect(findFirst).toHaveBeenCalledWith({
+				where: { id: "counter-id" },
+			});
+		});
+
+		it("falls back to a bounded snapshot mask for many mixed counters in a MySQL transaction", async () => {
+			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
+			const additionalFields = Object.fromEntries(
+				counterNames.map((name) => [
+					name,
+					{ type: "number" as const, required: false },
+				]),
+			);
+			const increment = Object.fromEntries(
+				counterNames.map((name) => [name, 1]),
+			);
+			const mixedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name, i) => [name, i < 5 ? null : 2]),
+			]);
+			const updatedRow = Object.fromEntries([
+				["id", "counter-id"],
+				...counterNames.map((name, i) => [name, i < 5 ? 1 : 3]),
+			]);
+			const updateMany = vi
+				.fn()
+				.mockResolvedValueOnce({ count: 0 })
+				.mockResolvedValueOnce({ count: 0 })
+				.mockResolvedValueOnce({ count: 1 });
+			const findFirst = vi
+				.fn()
+				.mockResolvedValueOnce(mixedRow)
+				.mockResolvedValueOnce(updatedRow);
+			const transaction = vi.fn(async (cb) =>
+				cb({ verification: { findFirst, updateMany } }),
+			);
+			const adapter = prismaAdapter({ $transaction: transaction } as never, {
+				provider: "mysql",
+				transaction: true,
+			})({
+				verification: { additionalFields },
+			} as BetterAuthOptions);
+
+			const result = await adapter.transaction((trx) =>
+				trx.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment,
+				}),
+			);
+
+			expect(result).toEqual(updatedRow);
+			// All-non-null, all-null, then exact snapshot-guided mask (3 writes),
+			// followed by a primary-key read of the mutated row.
+			expect(updateMany).toHaveBeenCalledTimes(3);
+			expect(findFirst).toHaveBeenCalledTimes(2);
+			expect(findFirst).toHaveBeenNthCalledWith(2, {
+				where: { id: "counter-id" },
+			});
+			expect(updateMany).toHaveBeenNthCalledWith(3, {
+				where: {
+					id: "counter-id",
+					AND: counterNames.map((name, i) =>
+						i < 5 ? { [name]: null } : { [name]: { not: null } },
+					),
+				},
+				data: Object.fromEntries(
+					counterNames.map((name, i) => [name, i < 5 ? 1 : { increment: 1 }]),
+				),
+			});
+		});
+
+		it("uses updateMany on MySQL so a 0-row guarded update returns null even when a stale snapshot still sees the row", async () => {
+			const staleRow = { id: "counter-id", identifier: "open", remaining: 5 };
+			const updateMany = vi.fn().mockResolvedValue({ count: 0 });
+			const update = vi.fn().mockResolvedValue(staleRow);
+			const findFirst = vi.fn().mockResolvedValue(staleRow);
+			const transaction = vi.fn(async (cb) =>
+				cb({ verification: { findFirst, update, updateMany } }),
+			);
+			const adapter = prismaAdapter({ $transaction: transaction } as never, {
+				provider: "mysql",
+				transaction: true,
+			})({
+				verification: {
+					additionalFields: {
+						remaining: { type: "number", required: true },
+					},
+				},
+			} as BetterAuthOptions);
+
+			const result = await adapter.transaction((trx) =>
+				trx.incrementOne({
+					model: "verification",
+					where: [
+						{ field: "id", value: "counter-id" },
+						{ field: "identifier", value: "open" },
+					],
+					increment: { remaining: 1 },
+				}),
+			);
+
+			expect(result).toBeNull();
+			expect(update).not.toHaveBeenCalled();
+			expect(updateMany).toHaveBeenCalledOnce();
+			expect(updateMany).toHaveBeenCalledWith({
+				where: { id: "counter-id", identifier: "open" },
+				data: { remaining: { increment: 1 } },
+			});
+			expect(findFirst).not.toHaveBeenCalled();
+		});
+
+		it("fetches the mutated row by primary key on MySQL when updateMany affects a row", async () => {
+			const updatedRow = { id: "counter-id", identifier: "open", remaining: 6 };
+			const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+			const findFirst = vi.fn().mockResolvedValue(updatedRow);
+			const adapter = createCounterAdapter(
+				{
+					$transaction: vi.fn(),
+					verification: { findFirst, updateMany },
+				},
+				"mysql",
+			);
+
+			const result = await adapter.incrementOne({
+				model: "verification",
+				where: [
+					{ field: "id", value: "counter-id" },
+					{ field: "identifier", value: "open" },
+				],
+				increment: { remaining: 1 },
+			});
+
+			expect(result).toEqual(updatedRow);
+			expect(updateMany).toHaveBeenCalledWith({
+				where: { id: "counter-id", identifier: "open" },
+				data: { remaining: { increment: 1 } },
+			});
+			expect(findFirst).toHaveBeenCalledWith({
+				where: { id: "counter-id" },
+			});
+		});
+
+		it("throws when a matching row keeps losing every attempt", async () => {
+			const update = vi.fn().mockRejectedValue(notFound());
+			const findFirst = vi
+				.fn()
+				.mockResolvedValue({ id: "counter-id", lastRefill: 1 });
+			const adapter = createCounterAdapter({
+				$transaction: vi.fn(),
+				verification: { findFirst, update },
+			});
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "id", value: "counter-id" }],
+					increment: { lastRefill: 1 },
+				}),
+			).rejects.toThrow(/contention/);
+		});
+	});
+
+	it("incrementOne keeps every equality on the same field", async () => {
+		const update = vi.fn();
+		const adapter = createCounterAdapter({
+			$transaction: vi.fn(),
+			verification: { update },
+		});
+
+		await adapter.incrementOne({
+			model: "verification",
+			where: [
+				{ field: "id", value: "row-1" },
+				{ field: "id", value: "row-2" },
+			],
+			increment: { remaining: 1 },
+		});
+
+		// Replacing `row-1` with `row-2` would update a row the caller excluded.
+		expect(update).toHaveBeenCalledWith({
+			where: { id: "row-1", AND: [{ id: { equals: "row-2" } }] },
+			data: { remaining: { increment: 1 } },
+		});
+	});
+
+	it("consumeOne does not delete by a non-equality id predicate", async () => {
+		const target = { id: "verification-2", identifier: "token" };
+		const txClient = {
+			verification: {
+				findFirst: vi.fn().mockResolvedValue(target),
+				deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+			},
+		};
+		const del = vi.fn();
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(async (cb) => cb(txClient)),
+			verification: { delete: del },
+		});
+
+		const result = await adapter.consumeOne({
+			model: "verification",
+			where: [
+				{ field: "identifier", value: "token" },
+				{ field: "id", value: "verification-1", operator: "ne" },
+			],
+		});
+
+		expect(result).toEqual(target);
+		expect(del).not.toHaveBeenCalled();
+		expect(txClient.verification.deleteMany).toHaveBeenCalledWith({
+			where: {
+				AND: [
+					{ identifier: { equals: "token" } },
+					{ id: { not: { equals: "verification-1" } } },
+					{ id: { equals: "verification-2" } },
+				],
+			},
+		});
+	});
+
+	it("delete with a non-equality id predicate removes only one matching record", async () => {
+		type Row = { id: string; identifier: string };
+		type Filter = Record<string, unknown>;
+		let rows: Row[] = [
+			{ id: "verification-1", identifier: "token" },
+			{ id: "verification-2", identifier: "token" },
+			{ id: "verification-3", identifier: "token" },
+		];
+		// Evaluates the filter shapes the adapter builds for these predicates.
+		const matches = (row: Row, filter: Filter): boolean =>
+			Object.entries(filter).every(([key, condition]) => {
+				if (key === "AND") {
+					return (condition as Filter[]).every((f) => matches(row, f));
+				}
+				const value = row[key as keyof Row];
+				const { equals, not } = condition as {
+					equals?: string;
+					not?: { equals: string };
+				};
+				if (not) return value !== not.equals;
+				return equals === undefined ? value === condition : value === equals;
+			});
+		const verification = {
+			findFirst: vi.fn(
+				async ({ where }: { where: Filter }) =>
+					rows.find((row) => matches(row, where)) ?? null,
+			),
+			deleteMany: vi.fn(async ({ where }: { where: Filter }) => {
+				const remaining = rows.filter((row) => !matches(row, where));
+				const count = rows.length - remaining.length;
+				rows = remaining;
+				return { count };
+			}),
+			delete: vi.fn(),
+		};
+		const adapter = createTestAdapter({
+			$transaction: vi.fn(async (cb) => cb({ verification })),
+			verification,
+		});
+
+		await adapter.delete({
+			model: "verification",
+			where: [
+				{ field: "identifier", value: "token" },
+				{ field: "id", value: "verification-1", operator: "ne" },
+			],
+		});
+
+		// Deleting by `id = verification-1` would remove the excluded record;
+		// a bulk delete would also remove `verification-3`.
+		expect(rows).toEqual([
+			{ id: "verification-1", identifier: "token" },
+			{ id: "verification-3", identifier: "token" },
+		]);
+		expect(verification.delete).not.toHaveBeenCalled();
 	});
 });

@@ -10,6 +10,7 @@ import { setSessionCookie } from "../../cookies";
 import { signJWT } from "../../crypto/jwt";
 import { parseUserOutput } from "../../db/schema";
 import type { User } from "../../types";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { safeCloneRequest } from "../../utils/request";
 import { originCheck } from "../middlewares";
 import { getSessionFromCtx } from "./session";
@@ -56,6 +57,7 @@ export async function sendVerificationEmailFn(
 			BASE_ERROR_CODES.VERIFICATION_EMAIL_NOT_ENABLED,
 		);
 	}
+	assertCredentialLinkAuthority(ctx.context);
 	const token = await createEmailVerificationToken(
 		ctx.context.secret,
 		user.email,
@@ -171,6 +173,7 @@ export const sendVerificationEmail = createAuthEndpoint(
 				BASE_ERROR_CODES.VERIFICATION_EMAIL_NOT_ENABLED,
 			);
 		}
+		assertCredentialLinkAuthority(ctx.context);
 		const { email } = ctx.body;
 		const session = await getSessionFromCtx(ctx);
 		if (!session) {
@@ -346,6 +349,9 @@ export const verifyEmail = createAuthEndpoint(
 				 * User clicks confirmation -> sends verification to new email
 				 */
 				case "change-email-confirmation": {
+					if (ctx.context.options.emailVerification?.sendVerificationEmail) {
+						assertCredentialLinkAuthority(ctx.context);
+					}
 					const newToken = await createEmailVerificationToken(
 						ctx.context.secret,
 						parsed.email,
@@ -430,6 +436,9 @@ export const verifyEmail = createAuthEndpoint(
 				 * - updates email immediately
 				 */
 				default: {
+					if (ctx.context.options.emailVerification?.sendVerificationEmail) {
+						assertCredentialLinkAuthority(ctx.context);
+					}
 					const updatedUser = await ctx.context.internalAdapter.updateUser(
 						boundUser.id,
 						{

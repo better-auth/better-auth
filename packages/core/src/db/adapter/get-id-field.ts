@@ -64,6 +64,31 @@ export function encodeDeterministicId(
 	return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}`;
 }
 
+/**
+ * Lists the ids a derived record may be stored under, in the order to try
+ * them, starting with the `encodeDeterministicId` id that earlier releases
+ * stored.
+ *
+ * A base64url id of a full digest is 43 characters, longer than the
+ * `varchar(36)` id column the CLI generates for MySQL and SQL Server, so it is
+ * followed by its first 36 characters. Those characters are the id those
+ * databases keep when they truncate instead of rejecting, and the id a newer
+ * release stores where the full id is rejected. Every other database keeps the
+ * full id, so releases that predate the shorter id still collide with it.
+ *
+ * @internal Shared by Better Auth packages; not a supported public API.
+ */
+export function encodeDeterministicIdCandidates(
+	...args: Parameters<typeof encodeDeterministicId>
+): [string] | [string, string] {
+	const id = encodeDeterministicId(...args);
+	// A serial id column never holds a derived id, and looking up a string
+	// prefix there fails on databases that type-check the integer.
+	return id.length > 36 && args[1].advanced?.database?.generateId !== "serial"
+		? [id, id.slice(0, 36)]
+		: [id];
+}
+
 export const initGetIdField = ({
 	usePlural,
 	schema,

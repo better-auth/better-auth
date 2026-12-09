@@ -12,6 +12,7 @@ import {
 	resolveDatabaseTableIndexes,
 } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
+import { BetterAuthError } from "@better-auth/core/error";
 import type { ClientSession, Db, Document, MongoClient } from "mongodb";
 import {
 	MongoError,
@@ -982,7 +983,9 @@ export const mongodbAdapter = (
 						},
 						{ session },
 					);
-					return res.modifiedCount;
+					// Report matched documents, like the SQL adapters. `modifiedCount` is
+					// 0 when a matched document already held the assigned values.
+					return res.matchedCount;
 				},
 				async delete({ model, modelKey = model, where }) {
 					retryFieldIndexSetup();
@@ -1010,21 +1013,39 @@ export const mongodbAdapter = (
 					retryFieldIndexSetup();
 					await ensureModelIndexes(model, modelKey);
 					const clause = convertWhereClause({ where, modelKey });
-					// Only include operators that carry fields. An empty `$inc: {}`
-					// errors on MongoDB server < 5.0, and a set-only guarded
-					// transition passes an empty `increment`.
-					const update: {
-						$inc?: Record<string, number>;
-						$set?: Record<string, unknown>;
-					} = {};
-					if (Object.keys(increment).length > 0) {
-						update.$inc = increment;
-					}
-					if (set && Object.keys(set).length > 0) {
-						update.$set = set;
-					}
-					if (!update.$inc && !update.$set) {
+					const assignments = set ?? {};
+					const increments = Object.entries(increment);
+					if (
+						increments.length === 0 &&
+						Object.keys(assignments).length === 0
+					) {
 						return db.collection(model).findOne(clause, { session });
+					}
+					// A set-only guarded transition keeps a plain `$set`, which every
+					// server supports, including those without pipeline updates. `$inc`
+					// fails on an explicit null, so increments use a one-stage pipeline
+					// that treats a null or missing counter as 0. Pipeline updates need
+					// MongoDB 4.2 or later, as the adapter docs state. Pipeline values
+					// are expressions, so every absolute value is wrapped in `$literal`.
+					let update: Document | Document[];
+					if (increments.length === 0) {
+						update = { $set: assignments };
+					} else {
+						const setExpressions: Document = {};
+						for (const [field, value] of Object.entries(assignments)) {
+							setExpressions[field] = { $literal: value };
+						}
+						for (const [field, delta] of increments) {
+							if (field.startsWith("$")) {
+								throw new BetterAuthError(
+									`incrementOne cannot increment the field "${field}" on MongoDB.`,
+								);
+							}
+							setExpressions[field] = {
+								$add: [{ $ifNull: [`$${field}`, 0] }, delta],
+							};
+						}
+						update = [{ $set: setExpressions }];
 					}
 					const res = await db
 						.collection(model)

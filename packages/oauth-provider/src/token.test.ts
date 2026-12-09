@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
@@ -22,6 +23,7 @@ import {
 	base64url,
 	createLocalJWKSet,
 	decodeJwt,
+	decodeProtectedHeader,
 	exportJWK,
 	generateKeyPair,
 	jwtVerify,
@@ -4406,6 +4408,90 @@ describe("scope preservation through authorization code flow", async () => {
 	});
 });
 
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
+
+/**
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
+ */
+describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: { keyPairConfig: { alg: "ML-DSA-65" } },
+				jwt: { issuer: authServerBaseUrl },
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	it("hashes the access token with SHAKE256", async () => {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<{
+			access_token: string;
+			id_token: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+
+		const idToken = tokens.data!.id_token;
+		expect(decodeProtectedHeader(idToken).alg).toBe("ML-DSA-65");
+		const digest = createHash("shake256", { outputLength: 64 })
+			.update(tokens.data!.access_token, "ascii")
+			.digest();
+		expect(decodeJwt(idToken).at_hash).toBe(
+			base64url.encode(digest.subarray(0, 32)),
+		);
+	});
+});
+
 describe("at_hash in id tokens", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const rpBaseUrl = "http://localhost:5000";
@@ -6025,6 +6111,115 @@ describe("oauth token - DPoP", async () => {
 		expect(replay.data?.expires_in).toBeLessThanOrEqual(
 			firstRefresh.data!.expires_in!,
 		);
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9449#section-5
+	 */
+	describe("rotated DPoP-bound refresh token after the reuse interval", () => {
+		async function refreshWithDpop(refreshToken: string, dpopProof?: string) {
+			const { body, headers: reqHeaders } = await refreshAccessTokenRequest({
+				refreshToken,
+				options: {
+					clientId: oauthClient!.client_id,
+					clientSecret: oauthClient!.client_secret!,
+					redirectURI: redirectUri,
+				},
+			});
+			const refreshHeaders = new Headers(reqHeaders);
+			if (dpopProof) refreshHeaders.set("DPoP", dpopProof);
+			return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+				method: "POST",
+				body,
+				headers: refreshHeaders,
+			});
+		}
+
+		async function createProof(
+			dpopKey: Awaited<ReturnType<typeof createDpopKey>>,
+		) {
+			return createDpopProof({
+				privateKey: dpopKey.privateKey,
+				publicJwk: dpopKey.publicJwk,
+				method: "POST",
+				url: tokenEndpoint,
+				jti: generateRandomString(16),
+			});
+		}
+
+		async function rotateOnce() {
+			const dpopKey = await createDpopKey();
+			const { code, codeVerifier } = await authorizeForCode(
+				dpopKey.jkt,
+				jwtResource,
+			);
+			const tokens = await exchangeCode(
+				code,
+				codeVerifier,
+				jwtResource,
+				await createProof(dpopKey),
+			);
+			const rotated = tokens.data!.refresh_token!;
+			const firstRefresh = await refreshWithDpop(
+				rotated,
+				await createProof(dpopKey),
+			);
+			expect(firstRefresh.error).toBeNull();
+			const context = await auth.$context;
+			await context.adapter.update({
+				model: "oauthRefreshToken",
+				where: [
+					{
+						field: "token",
+						value: await storeToken("hashed", rotated, "refresh_token"),
+					},
+				],
+				update: { rotationReplayExpiresAt: new Date(0) },
+			});
+			return {
+				dpopKey,
+				rotated,
+				current: firstRefresh.data!.refresh_token!,
+			};
+		}
+
+		it.for([
+			{ name: "without a proof", withOtherKey: false },
+			{ name: "with a proof from another key", withOtherKey: true },
+		])(
+			"keeps the grant when the token arrives $name",
+			async ({ withOtherKey }) => {
+				const { dpopKey, rotated, current } = await rotateOnce();
+				const otherProof = withOtherKey
+					? await createProof(await createDpopKey())
+					: undefined;
+
+				const reuse = await refreshWithDpop(rotated, otherProof);
+				expect((reuse.error as { error?: string } | null)?.error).toBe(
+					"invalid_dpop_proof",
+				);
+
+				const next = await refreshWithDpop(current, await createProof(dpopKey));
+				expect(next.error).toBeNull();
+				expect(next.data?.token_type).toBe("DPoP");
+				expect(next.data?.refresh_token).toBeDefined();
+				expect(next.data?.refresh_token).not.toBe(current);
+			},
+		);
+
+		it("revokes the family when the token arrives with a proof from its key", async () => {
+			const { dpopKey, rotated, current } = await rotateOnce();
+
+			const reuse = await refreshWithDpop(rotated, await createProof(dpopKey));
+			expect((reuse.error as { error?: string } | null)?.error).toBe(
+				"invalid_grant",
+			);
+
+			const next = await refreshWithDpop(current, await createProof(dpopKey));
+			expect((next.error as { error?: string } | null)?.error).toBe(
+				"invalid_grant",
+			);
+		});
 	});
 
 	it("rejects a replayed DPoP proof at the token endpoint", async () => {

@@ -1,4 +1,5 @@
 import type { GenericEndpointContext, LiteralString } from "@better-auth/core";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type { InferOptionSchema, Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
@@ -867,6 +868,17 @@ export interface OAuthOptions<
 	 */
 	assertionClockTolerance?: number;
 	/**
+	 * JWS algorithms accepted on `private_key_jwt` client assertions, and
+	 * advertised in discovery for the token, introspection, and revocation
+	 * endpoints.
+	 *
+	 * Clients whose keys only use algorithms left out of this list cannot
+	 * authenticate.
+	 *
+	 * @default ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]
+	 */
+	assertionSigningAlgorithms?: ClientAssertionSigningAlgorithm[];
+	/**
 	 * Lets a confidential `private_key_jwt` client replace its own inline `jwks`
 	 * at `POST /oauth2/client/rotate-keys`, authenticated by a client assertion
 	 * signed with one of its current keys. No user session is involved.
@@ -1466,8 +1478,8 @@ export interface OAuthOptions<
 		 *
 		 * Changes only what discovery advertises. It does not change which
 		 * clients the token endpoint accepts, and it does not open
-		 * `POST /oauth2/register`. The introspection and revocation lists are
-		 * not affected.
+		 * `POST /oauth2/register`. The revocation list includes `"none"` exactly
+		 * when this list does. The introspection list is not affected.
 		 *
 		 * @default derived: `"none"` is listed when
 		 * `allowUnauthenticatedClientRegistration` is `true` or an extension

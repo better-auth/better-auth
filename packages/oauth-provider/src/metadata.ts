@@ -1,11 +1,9 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import {
-	DPOP_SIGNING_ALGORITHMS,
-	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-} from "@better-auth/core/oauth2";
+import { DPOP_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins";
 import { LEVEL_0_ACR } from "./authentication-context";
 import { validateIssuerUrl } from "./authorize";
+import { getAssertionSigningAlgorithms } from "./client-jwks";
 import {
 	applyOAuthProviderMetadataExtensions,
 	assertAdvertisedAuthMethodsSupported,
@@ -39,12 +37,28 @@ export function authServerMetadata(
 		endpoint_auth_methods_supported?: TokenEndpointAuthMethod[];
 		jwt_disabled?: boolean;
 		dpop_signing_alg_values_supported?: JWSAlgorithms[];
+		endpoint_auth_signing_alg_values_supported?: OAuthOptions<
+			Scope[]
+		>["assertionSigningAlgorithms"];
 	},
 ) {
 	const baseURL = ctx.context.baseURL;
 	// Back-channel logout requires a verifiable Logout Token, which depends on
 	// the JWT plugin's JWKS. Advertise support only when the plugin is enabled.
 	const backchannelSupported = !overrides?.jwt_disabled;
+	const tokenEndpointAuthMethods: TokenEndpointAuthMethod[] =
+		overrides?.token_endpoint_auth_methods_supported ?? [
+			...(overrides?.public_client_supported
+				? (["none"] satisfies TokenEndpointAuthMethod[])
+				: []),
+			"client_secret_basic",
+			"client_secret_post",
+			"private_key_jwt",
+		];
+	const endpointAuthSigningAlgorithms = getAssertionSigningAlgorithms({
+		assertionSigningAlgorithms:
+			overrides?.endpoint_auth_signing_alg_values_supported,
+	});
 	const metadata: AuthServerMetadata = {
 		scopes_supported: overrides?.scopes_supported,
 		issuer: validateIssuerUrl(opts?.jwt?.issuer ?? baseURL),
@@ -70,17 +84,9 @@ export function authServerMetadata(
 			"client_credentials",
 			"refresh_token",
 		],
-		token_endpoint_auth_methods_supported:
-			overrides?.token_endpoint_auth_methods_supported ?? [
-				...(overrides?.public_client_supported
-					? (["none"] satisfies TokenEndpointAuthMethod[])
-					: []),
-				"client_secret_basic",
-				"client_secret_post",
-				"private_key_jwt",
-			],
+		token_endpoint_auth_methods_supported: tokenEndpointAuthMethods,
 		token_endpoint_auth_signing_alg_values_supported: [
-			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+			...endpointAuthSigningAlgorithms,
 		],
 		introspection_endpoint_auth_methods_supported:
 			overrides?.endpoint_auth_methods_supported ?? [
@@ -89,16 +95,20 @@ export function authServerMetadata(
 				"private_key_jwt",
 			],
 		introspection_endpoint_auth_signing_alg_values_supported: [
-			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+			...endpointAuthSigningAlgorithms,
 		],
-		revocation_endpoint_auth_methods_supported:
-			overrides?.endpoint_auth_methods_supported ?? [
+		revocation_endpoint_auth_methods_supported: [
+			...(tokenEndpointAuthMethods.includes("none")
+				? (["none"] satisfies TokenEndpointAuthMethod[])
+				: []),
+			...(overrides?.endpoint_auth_methods_supported ?? [
 				"client_secret_basic",
 				"client_secret_post",
 				"private_key_jwt",
-			],
+			]),
+		],
 		revocation_endpoint_auth_signing_alg_values_supported: [
-			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+			...endpointAuthSigningAlgorithms,
 		],
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
@@ -148,6 +158,7 @@ function buildAuthServerMetadata(
 		endpoint_auth_methods_supported: getSupportedAuthMethods(opts),
 		jwt_disabled: opts.disableJwtPlugin,
 		dpop_signing_alg_values_supported: opts.dpop?.signingAlgorithms,
+		endpoint_auth_signing_alg_values_supported: opts.assertionSigningAlgorithms,
 	});
 	return { jwtPluginOptions, clientDiscoveries, authMetadata };
 }

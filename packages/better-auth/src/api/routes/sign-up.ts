@@ -12,6 +12,7 @@ import { setSessionCookie } from "../../cookies";
 import { parseUserInput } from "../../db";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { isAPIError } from "../../utils/is-api-error";
 import {
 	assertPasswordNotTooLong,
@@ -225,6 +226,14 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 
 				assertPasswordNotTooShort(ctx, password);
 				assertPasswordNotTooLong(ctx, password);
+				const shouldSendVerificationEmail =
+					ctx.context.options.emailVerification?.sendOnSignUp ??
+					ctx.context.options.emailAndPassword.requireEmailVerification;
+				const sendVerificationEmail =
+					ctx.context.options.emailVerification?.sendVerificationEmail;
+				if (shouldSendVerificationEmail && sendVerificationEmail) {
+					assertCredentialLinkAuthority(ctx.context);
+				}
 				const shouldReturnGenericDuplicateResponse =
 					ctx.context.options.emailAndPassword.requireEmailVerification ||
 					ctx.context.options.emailAndPassword.autoSignIn === false;
@@ -392,11 +401,6 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					accountId: createdUser.id,
 					password: hash,
 				});
-				const shouldSendVerificationEmail =
-					ctx.context.options.emailVerification?.sendOnSignUp ??
-					ctx.context.options.emailAndPassword.requireEmailVerification;
-				const sendVerificationEmail =
-					ctx.context.options.emailVerification?.sendVerificationEmail;
 				if (shouldSendVerificationEmail && sendVerificationEmail) {
 					const callbackURL = body.callbackURL
 						? encodeURIComponent(body.callbackURL)

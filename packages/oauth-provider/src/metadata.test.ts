@@ -1,7 +1,14 @@
-import type { BetterAuthOptions } from "@better-auth/core";
+import { createHash, randomBytes } from "node:crypto";
+import type {
+	BetterAuthOptions,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { createAuthClient } from "better-auth/client";
-import { DPOP_SIGNING_ALGORITHMS } from "better-auth/oauth2";
+import {
+	DPOP_SIGNING_ALGORITHMS,
+	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+} from "better-auth/oauth2";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
@@ -10,11 +17,13 @@ import { oauthProviderClient } from "./client";
 import { oauthProviderResourceClient } from "./client-resource";
 import { extendOAuthProvider } from "./extensions";
 import {
+	authServerMetadata,
 	oauthProviderAuthServerMetadata,
 	oauthProviderOpenIdConfigMetadata,
 } from "./metadata";
 import { oauthProvider } from "./oauth";
 import type { ClientDiscovery, OAuthOptions, Scope } from "./types";
+import type { AuthServerMetadata, OAuthClient } from "./types/oauth";
 
 describe("oauth metadata", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
@@ -170,12 +179,20 @@ describe("oauth metadata", async () => {
 				...confidential,
 			]);
 
-			// The introspection and revocation endpoints never accept public
-			// clients, so they must not gain "none" alongside the token endpoint.
+			// Only the introspection endpoint rejects public clients, so only it
+			// must not gain "none" alongside the token endpoint.
 			expect(openId?.introspection_endpoint_auth_methods_supported).toEqual([
 				...confidential,
 			]);
 			expect(openId?.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
+				...confidential,
+			]);
+			expect(oauth?.introspection_endpoint_auth_methods_supported).toEqual([
+				...confidential,
+			]);
+			expect(oauth?.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
 				...confidential,
 			]);
 
@@ -222,8 +239,14 @@ describe("oauth metadata", async () => {
 			expect(openId?.token_endpoint_auth_methods_supported).toEqual([
 				...confidential,
 			]);
+			expect(openId?.revocation_endpoint_auth_methods_supported).toEqual([
+				...confidential,
+			]);
 			const oauth = await auth.api.getOAuthServerConfig();
 			expect(oauth?.token_endpoint_auth_methods_supported).toEqual([
+				...confidential,
+			]);
+			expect(oauth?.revocation_endpoint_auth_methods_supported).toEqual([
 				...confidential,
 			]);
 		});
@@ -233,9 +256,24 @@ describe("oauth metadata", async () => {
 				oauthProviderConfig: { allowUnauthenticatedClientRegistration: true },
 			});
 
-			const metadata = await auth.api.getOpenIdConfig();
-			expect(metadata?.token_endpoint_auth_methods_supported).toEqual([
+			const openId = await auth.api.getOpenIdConfig();
+			expect(openId?.token_endpoint_auth_methods_supported).toEqual([
 				"none",
+				...confidential,
+			]);
+			expect(openId?.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
+				...confidential,
+			]);
+			expect(openId?.introspection_endpoint_auth_methods_supported).toEqual([
+				...confidential,
+			]);
+			const oauth = await auth.api.getOAuthServerConfig();
+			expect(oauth?.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
+				...confidential,
+			]);
+			expect(oauth?.introspection_endpoint_auth_methods_supported).toEqual([
 				...confidential,
 			]);
 		});
@@ -253,9 +291,41 @@ describe("oauth metadata", async () => {
 				"none",
 				...confidential,
 			]);
+			expect(openId?.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
+				...confidential,
+			]);
 			const oauth = await auth.api.getOAuthServerConfig();
 			expect(oauth?.token_endpoint_auth_methods_supported).toEqual([
 				"none",
+				...confidential,
+			]);
+			expect(oauth?.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
+				...confidential,
+			]);
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12949
+		 */
+		it('should list "none" for revocation exactly when the token list passed to authServerMetadata does', async () => {
+			const { auth } = await createTestInstance();
+			const context = await auth.$context;
+			const ctx = { context } as unknown as GenericEndpointContext;
+
+			const withNone = authServerMetadata(ctx, undefined, {
+				token_endpoint_auth_methods_supported: ["none", ...confidential],
+			});
+			expect(withNone.revocation_endpoint_auth_methods_supported).toEqual([
+				"none",
+				...confidential,
+			]);
+			const withoutNone = authServerMetadata(ctx, undefined, {
+				public_client_supported: true,
+				token_endpoint_auth_methods_supported: [...confidential],
+			});
+			expect(withoutNone.revocation_endpoint_auth_methods_supported).toEqual([
 				...confidential,
 			]);
 		});
@@ -379,6 +449,96 @@ describe("oauth metadata", async () => {
 			expect(metadata?.token_endpoint_auth_methods_supported).toEqual([
 				"attest_jwt",
 			]);
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc8414#section-2
+	 */
+	describe("assertionSigningAlgorithms", () => {
+		it.each<{
+			assertionSigningAlgorithms?: OAuthOptions<
+				Scope[]
+			>["assertionSigningAlgorithms"];
+			advertised: string[];
+		}>([
+			{
+				advertised: [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS],
+			},
+			{
+				assertionSigningAlgorithms: ["ML-DSA-65", "ES256"],
+				advertised: ["ML-DSA-65", "ES256"],
+			},
+		])(
+			"should advertise $advertised for every endpoint that accepts client assertions",
+			async ({ assertionSigningAlgorithms, advertised }) => {
+				const { auth } = await createTestInstance({
+					oauthProviderConfig: { assertionSigningAlgorithms },
+				});
+
+				const metadata = await auth.api.getOAuthServerConfig();
+				expect(metadata).toMatchObject({
+					token_endpoint_auth_signing_alg_values_supported: advertised,
+					introspection_endpoint_auth_signing_alg_values_supported: advertised,
+					revocation_endpoint_auth_signing_alg_values_supported: advertised,
+				});
+			},
+		);
+
+		it("should reject an empty list at startup", () => {
+			expect(() =>
+				getTestInstance({
+					baseURL: authServerBaseUrl,
+					plugins: [
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+							assertionSigningAlgorithms: [],
+						}),
+						jwt(),
+					],
+				}),
+			).toThrowError("assertionSigningAlgorithms cannot be empty");
+		});
+
+		it.each([
+			{
+				algorithms: ["none"],
+				error: "assertionSigningAlgorithms does not support none",
+			},
+			{
+				algorithms: ["HS256"],
+				error: "assertionSigningAlgorithms does not support HS256",
+			},
+			{
+				algorithms: ["ES256", "ES256"],
+				error: "assertionSigningAlgorithms lists ES256 more than once",
+			},
+		])("should reject $algorithms at startup", ({ algorithms, error }) => {
+			expect(() =>
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					assertionSigningAlgorithms: algorithms as OAuthOptions<
+						Scope[]
+					>["assertionSigningAlgorithms"],
+				}),
+			).toThrowError(error);
+		});
+
+		it("should not let a metadata consumer change the accepted algorithms", async () => {
+			const { auth } = await createTestInstance({
+				oauthProviderConfig: { assertionSigningAlgorithms: ["ES256"] },
+			});
+
+			const first = await auth.api.getOAuthServerConfig();
+			first.token_endpoint_auth_signing_alg_values_supported?.push("RS256");
+
+			const second = await auth.api.getOAuthServerConfig();
+			expect(second).toMatchObject({
+				token_endpoint_auth_signing_alg_values_supported: ["ES256"],
+				introspection_endpoint_auth_signing_alg_values_supported: ["ES256"],
+			});
 		});
 	});
 
@@ -857,5 +1017,155 @@ describe("oauth resource metadata", async () => {
 			authorization_servers: [authServerBaseUrl, anotherAuthorizationServer],
 			scopes_supported: ["read:posts", "write:posts"],
 		});
+	});
+});
+
+describe("revocation discovery", () => {
+	const base = "http://localhost:3000";
+	const redirectUri = "http://127.0.0.1:8788/cb";
+
+	function json(body: Record<string, unknown>): RequestInit {
+		return {
+			method: "POST",
+			headers: { "content-type": "application/json", origin: base },
+			body: JSON.stringify(body),
+		};
+	}
+
+	function form(body: Record<string, string>): RequestInit {
+		return {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams(body),
+		};
+	}
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12949
+	 */
+	it('lists "none" for revocation when a public client can revoke its own token', async () => {
+		const { auth } = await getTestInstance(
+			{
+				baseURL: base,
+				emailAndPassword: { enabled: true },
+				plugins: [
+					jwt(),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						allowDynamicClientRegistration: true,
+						allowUnauthenticatedClientRegistration: true,
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+		const call = (path: string, init: RequestInit = {}) =>
+			auth.handler(
+				new Request(base + "/api/auth" + path, { redirect: "manual", ...init }),
+			);
+
+		const signup = await call(
+			"/sign-up/email",
+			json({ email: "a@example.com", password: "password1234", name: "A" }),
+		);
+		expect(signup.status).toBe(200);
+		const cookie = signup.headers
+			.getSetCookie()
+			.map((value) => value.split(";")[0])
+			.join("; ");
+
+		const registration = await call(
+			"/oauth2/register",
+			json({
+				redirect_uris: [redirectUri],
+				token_endpoint_auth_method: "none",
+				application_type: "native",
+				client_name: "repro",
+			}),
+		);
+		expect(registration.status).toBe(201);
+		const client = (await registration.json()) as OAuthClient;
+		expect(client).toMatchObject({
+			client_id: expect.any(String),
+			token_endpoint_auth_method: "none",
+		});
+		expect(client.client_secret ?? null).toBeNull();
+
+		const verifier = randomBytes(32).toString("base64url");
+		const query = new URLSearchParams({
+			response_type: "code",
+			client_id: client.client_id,
+			redirect_uri: redirectUri,
+			scope: "openid",
+			state: "s1",
+			code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+			code_challenge_method: "S256",
+		});
+		const authorization = await call(`/oauth2/authorize?${query}`, {
+			headers: { cookie },
+		});
+		expect(authorization.status).toBe(302);
+		const consentUrl = new URL(authorization.headers.get("location")!, base);
+		expect(consentUrl.pathname).toBe("/consent");
+		const consentRequest = json({
+			accept: true,
+			oauth_query: consentUrl.searchParams.toString(),
+		});
+		const consent = await call("/oauth2/consent", {
+			...consentRequest,
+			headers: { ...consentRequest.headers, cookie },
+		});
+		expect(consent.status).toBe(200);
+		const consentResult = (await consent.json()) as {
+			redirect: boolean;
+			url: string;
+		};
+		expect(consentResult).toMatchObject({
+			redirect: true,
+			url: expect.any(String),
+		});
+		const callback = new URL(consentResult.url);
+		expect(callback.origin + callback.pathname).toBe(redirectUri);
+		expect(callback.searchParams.get("code")).toEqual(expect.any(String));
+
+		const exchange = await call(
+			"/oauth2/token",
+			form({
+				grant_type: "authorization_code",
+				code: callback.searchParams.get("code")!,
+				code_verifier: verifier,
+				redirect_uri: redirectUri,
+				client_id: client.client_id,
+			}),
+		);
+		expect(exchange.status).toBe(200);
+		const token = (await exchange.json()) as {
+			access_token: string;
+			token_type: string;
+		};
+		expect(token).toMatchObject({
+			access_token: expect.any(String),
+			token_type: "Bearer",
+		});
+
+		const discovery = await call("/.well-known/oauth-authorization-server");
+		expect(discovery.status).toBe(200);
+		const metadata = (await discovery.json()) as AuthServerMetadata;
+		expect(metadata.token_endpoint_auth_methods_supported).toContain("none");
+		const userinfo = () =>
+			call("/oauth2/userinfo", {
+				headers: { authorization: `Bearer ${token.access_token}` },
+			});
+		expect((await userinfo()).status).toBe(200);
+		const revoked = await call(
+			"/oauth2/revoke",
+			form({ token: token.access_token, client_id: client.client_id }),
+		);
+		expect(revoked.status).toBe(200);
+		expect((await userinfo()).status).toBe(401);
+		expect(metadata.revocation_endpoint_auth_methods_supported).toContain(
+			"none",
+		);
 	});
 });

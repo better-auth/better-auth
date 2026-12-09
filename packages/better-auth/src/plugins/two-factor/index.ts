@@ -15,7 +15,6 @@ import {
 	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "../../api";
-import { isSessionOutsideStore } from "../../api/state/session-source";
 import { deleteSessionCookie, expireCookie } from "../../cookies";
 import { symmetricEncrypt } from "../../crypto";
 import { generateRandomString } from "../../crypto/random";
@@ -263,12 +262,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 				},
 				async (ctx) => {
 					// Enabling replaces the session, so a cached cookie must not outlive a
-					// revocation. Sessions built outside the store have no row to re-read.
-					const session = (await isSessionOutsideStore(
-						ctx.context.session.session.token,
-					))
-						? ctx.context.session
-						: await getAuthoritativeSessionFromCtx(ctx);
+					// revocation. API-key sessions are verified on every request instead.
+					const session = await getAuthoritativeSessionFromCtx(ctx, {
+						allowOutsideStore: true,
+					});
 					if (!session) {
 						throw APIError.from("UNAUTHORIZED", {
 							message: "Unauthorized",

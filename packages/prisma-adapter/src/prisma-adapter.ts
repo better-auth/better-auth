@@ -68,9 +68,16 @@ function isPrismaNotFoundError(e: any): boolean {
 	return e?.code === "P2025";
 }
 
+// Bounds the retries of a NULL-safe increment that keeps losing races.
+const MAX_INCREMENT_ATTEMPTS = 5;
+// Bounds exhaustive NULL-state enumeration inside a MySQL transaction where
+// REPEATABLE READ prevents fresh snapshot reads.
+const MAX_STALE_READ_ENUM_COUNTERS = 4;
+
 type PrismaClientInternal = {
 	$transaction: (
 		callback: (db: PrismaClient) => Awaitable<any>,
+		options?: { isolationLevel?: string },
 	) => Promise<any>;
 } & {
 	[model: string]: {
@@ -214,6 +221,15 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 				(typeof w.value === "string" ||
 					(Array.isArray(w.value) &&
 						w.value.every((v) => typeof v === "string")));
+			// Only a case-sensitive AND equality on a non-null id can become the
+			// flat `WhereUniqueInput` key that `update()` and `delete()` require.
+			const isIdEquality = (w: Where) =>
+				w.field === "id" &&
+				(w.operator === "eq" || !w.operator) &&
+				w.connector !== "OR" &&
+				w.value !== null &&
+				w.value !== undefined &&
+				!isInsensitiveForPrisma(w);
 			const hasRootUniqueWhereCondition = (
 				model: string,
 				where?: Where[] | undefined,
@@ -383,11 +399,17 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					);
 					const orClause = or.map((w) => buildSingleCondition(w));
 
-					// Extract simple equality AND conditions to root level as flat values
+					// Extract simple equality AND conditions to root level as flat values.
+					// A second equality on the same field stays in AND instead of
+					// replacing the first one.
 					const result: Record<string, any> = {};
 					for (const w of andSimple) {
 						const fieldName = getFieldName({ model, field: w.field });
-						result[fieldName] = w.value;
+						if (fieldName in result) {
+							andComplexClause.push(buildSingleCondition(w));
+						} else {
+							result[fieldName] = w.value;
+						}
 					}
 					// Keep complex AND conditions in AND array
 					if (andComplexClause.length > 0) {
@@ -402,10 +424,10 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 				// Special handling for delete actions: extract id to root level as flat value
 				// Prisma's delete() uses WhereUniqueInput which requires flat values (e.g. { id: "..." })
 				if (action === "delete") {
-					const idCondition = where.find((w) => w.field === "id");
+					const idCondition = where.find(isIdEquality);
 					if (idCondition) {
 						const idFieldName = getFieldName({ model, field: "id" });
-						const remainingWhere = where.filter((w) => w.field !== "id");
+						const remainingWhere = where.filter((w) => w !== idCondition);
 
 						if (remainingWhere.length === 0) {
 							return { [idFieldName]: idCondition.value };
@@ -447,6 +469,42 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					...(andClause.length ? { AND: andClause } : {}),
 					...(orClause.length ? { OR: orClause } : {}),
 				};
+			};
+			// Deletes the first row `where` selects and returns it, or returns null.
+			// The delete repeats `where` with the selected id, so it removes at most
+			// that row and only while it still matches.
+			const deleteSelectedRow = async (
+				client: PrismaClientInternal,
+				model: string,
+				modelKey: string,
+				where: Where[],
+			): Promise<Record<string, unknown> | null> => {
+				const target = await client[model]!.findFirst({
+					where: convertWhereClause({
+						model: modelKey,
+						where,
+						action: "findOne",
+					}),
+				});
+				if (!target) return null;
+				const idField = getFieldName({ model: modelKey, field: "id" });
+				const result = await client[model]!.deleteMany({
+					where: convertWhereClause({
+						model: modelKey,
+						where: [
+							...where,
+							{
+								field: "id",
+								value: target[idField] ?? target.id,
+								operator: "eq",
+								connector: "AND",
+								mode: "sensitive",
+							},
+						],
+						action: "deleteMany",
+					}),
+				});
+				return result?.count > 0 ? target : null;
 			};
 
 			return {
@@ -678,8 +736,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					}
 					// Prisma's delete() requires a WhereUniqueInput (unique/primary key field).
 					// When deleting by non-unique fields (e.g. identifier), fall back to deleteMany.
-					const hasIdField = where?.some((w) => w.field === "id");
-					if (!hasIdField) {
+					if (!where?.some((w) => w.field === "id")) {
 						const whereClause = convertWhereClause({
 							model: modelKey,
 							where,
@@ -688,6 +745,21 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						await db[model].deleteMany({
 							where: whereClause,
 						});
+						return;
+					}
+					// Any other `id` condition, such as `id` not equal to a value, still
+					// deletes a single record: the first one the predicate selects.
+					if (!where.some(isIdEquality)) {
+						const deleteSelected = (tx: PrismaClient) =>
+							deleteSelectedRow(
+								tx as PrismaClientInternal,
+								model,
+								modelKey,
+								where,
+							);
+						await (inTransaction || typeof db.$transaction !== "function"
+							? deleteSelected(db)
+							: db.$transaction(deleteSelected));
 						return;
 					}
 					const whereClause = convertWhereClause({
@@ -732,8 +804,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					// FIXME(consume-one-prisma-locking): Prisma has no portable
 					// row-locking API for findFirst. Add provider-specific locking
 					// when a breaking adapter contract can expose it cleanly.
-					const hasIdField = where?.some((w) => w.field === "id");
-					if (hasIdField) {
+					if (where?.some(isIdEquality)) {
 						const whereClause = convertWhereClause({
 							model: modelKey,
 							where,
@@ -748,39 +819,13 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						}
 					}
 
-					const findWhere = convertWhereClause({
-						model: modelKey,
-						where,
-						action: "findOne",
-					});
-					const claimFromTransaction = async (tx: PrismaClient) => {
-						const target = await (tx as any)[model].findFirst({
-							where: findWhere,
-						});
-						if (!target) return null;
-						try {
-							const result = await (tx as any)[model].deleteMany({
-								where: convertWhereClause({
-									model: modelKey,
-									where: [
-										...(where ?? []),
-										{
-											field: "id",
-											value: (target as any).id,
-											operator: "eq",
-											connector: "AND",
-											mode: "sensitive",
-										},
-									],
-									action: "deleteMany",
-								}),
-							});
-							return result?.count > 0 ? (target as any) : null;
-						} catch (e: any) {
-							if (isPrismaNotFoundError(e)) return null;
-							throw e;
-						}
-					};
+					const claimFromTransaction = (tx: PrismaClient) =>
+						deleteSelectedRow(
+							tx as PrismaClientInternal,
+							model,
+							modelKey,
+							where ?? [],
+						);
 					return inTransaction || typeof db.$transaction !== "function"
 						? claimFromTransaction(db)
 						: db.$transaction(claimFromTransaction);
@@ -808,70 +853,288 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					// transaction and update by id. Either way the original guard stays in
 					// the where, so a racer that invalidated it (e.g. remaining dropped to
 					// 0) yields P2025 and we report no mutation.
-					// Only a case-sensitive AND eq on id can stay a flat key for update().
-					const hasIdField = where?.some(
-						(w) =>
-							w.field === "id" &&
-							(w.operator === "eq" || !w.operator) &&
-							w.connector !== "OR" &&
-							!isInsensitiveForPrisma(w),
+					const hasIdEquality = where?.some(isIdEquality);
+					const idField = getFieldName({ model: modelKey, field: "id" });
+					// `{ increment }` leaves a NULL counter NULL, so counters the
+					// schema allows to be NULL need a separate first write. The keys
+					// are already column names, and one field's column name can be
+					// another field's logical name, so match fields by column.
+					const fields = schema[getDefaultModelName(modelKey)]?.fields ?? {};
+					const nullableCounters = Object.keys(increment).filter((column) =>
+						Object.entries(fields).some(
+							([field, attributes]) =>
+								(attributes.fieldName || field) === column &&
+								attributes.required === false,
+						),
 					);
-					if (hasIdField) {
-						const whereClause = convertWhereClause({
-							model: modelKey,
-							where,
-							action: "update",
-						});
-						try {
-							const row = await db[model].update({
-								where: whereClause,
-								data,
-							});
-							return (row as any) ?? null;
-						} catch (e: any) {
-							if (isPrismaNotFoundError(e)) return null;
-							throw e;
-						}
-					}
-
-					const findWhere = convertWhereClause({
-						model: modelKey,
-						where,
-						action: "findOne",
-					});
-					const mutateInTransaction = async (tx: PrismaClient) => {
-						const target = await (tx as any)[model].findFirst({
-							where: findWhere,
-						});
-						if (!target) return null;
-						try {
-							const row = await (tx as any)[model].update({
-								where: convertWhereClause({
-									model: modelKey,
-									where: [
-										...where,
-										{
-											field: "id",
-											value: (target as any).id,
-											operator: "eq",
-											connector: "AND",
-											mode: "sensitive",
-										},
+					const isNull = (field: string) =>
+						config.provider === "mongodb"
+							? { OR: [{ [field]: null }, { [field]: { isSet: false } }] }
+							: { [field]: null };
+					const isNotNull = (field: string) => ({ [field]: { not: null } });
+					const staleReads = inTransaction && config.provider === "mysql";
+					const withConditions = (
+						uniqueWhere: Record<string, unknown>,
+						conditions: Record<string, unknown>[],
+					) =>
+						conditions.length === 0
+							? uniqueWhere
+							: {
+									...uniqueWhere,
+									AND: [
+										...(Array.isArray(uniqueWhere.AND) ? uniqueWhere.AND : []),
+										...conditions,
 									],
-									action: "update",
-								}),
-								data,
+								};
+
+					const updateRow = async (
+						client: PrismaClientInternal,
+						uniqueWhere: Record<string, unknown>,
+						rowData: Record<string, unknown>,
+						rowId: unknown,
+					): Promise<Record<string, unknown> | null> => {
+						if (
+							config.provider === "mysql" &&
+							typeof client[model]!.updateMany === "function"
+						) {
+							// On MySQL (which lacks RETURNING), Prisma executes `update()` as
+							// SELECT -> UPDATE -> SELECT. Under an ambient REPEATABLE READ
+							// transaction, the pre-check SELECT can hit a stale snapshot and
+							// ignore 0 affected rows from the guarded UPDATE. Checking
+							// `updateMany().count` uses the actual UPDATE row count; when
+							// positive, MySQL's own-writes-visible rule guarantees `findFirst`
+							// by primary key returns the newly mutated row.
+							const result = await client[model]!.updateMany({
+								where: uniqueWhere,
+								data: rowData,
 							});
-							return (row as any) ?? null;
-						} catch (e: any) {
+							if (!result || result.count === 0) return null;
+							return (
+								(await client[model]!.findFirst({
+									where: { [idField]: rowId },
+								})) ?? null
+							);
+						}
+						try {
+							return (
+								(await client[model]!.update({
+									where: uniqueWhere,
+									data: rowData,
+								})) ?? null
+							);
+						} catch (e: unknown) {
 							if (isPrismaNotFoundError(e)) return null;
 							throw e;
 						}
 					};
+					const updateWithNullMask = (
+						client: PrismaClientInternal,
+						uniqueWhere: Record<string, unknown>,
+						nullCounters: readonly string[],
+						rowId: unknown,
+					) => {
+						// Start each NULL counter at its delta and increment the rest.
+						const rowData = { ...data };
+						for (const field of nullCounters) {
+							rowData[field] = increment[field];
+						}
+						const nullSet = new Set(nullCounters);
+						return updateRow(
+							client,
+							withConditions(
+								uniqueWhere,
+								nullableCounters.map((field) =>
+									nullSet.has(field) ? isNull(field) : isNotNull(field),
+								),
+							),
+							rowData,
+							rowId,
+						);
+					};
+					// The guarded single-row where and primary key, or null when no row matches.
+					const resolveTargetWhere = async (
+						client: PrismaClientInternal,
+					): Promise<{
+						uniqueWhere: Record<string, unknown>;
+						rowId: unknown;
+					} | null> => {
+						if (hasIdEquality) {
+							const uniqueWhere = convertWhereClause({
+								model: modelKey,
+								where,
+								action: "update",
+							});
+							if (!uniqueWhere) return null;
+							const idCondition = where?.find(isIdEquality);
+							return {
+								uniqueWhere,
+								rowId: idCondition?.value,
+							};
+						}
+						const target = await client[model]!.findFirst({
+							where: convertWhereClause({
+								model: modelKey,
+								where,
+								action: "findOne",
+							}),
+						});
+						if (!target) return null;
+						const rowId = target[idField] ?? target.id;
+						const uniqueWhere = convertWhereClause({
+							model: modelKey,
+							where: [
+								...where,
+								{
+									field: "id",
+									value: rowId,
+									operator: "eq",
+									connector: "AND",
+									mode: "sensitive",
+								},
+							],
+							action: "update",
+						});
+						return uniqueWhere ? { uniqueWhere, rowId } : null;
+					};
 
-					return inTransaction || typeof db.$transaction !== "function"
-						? mutateInTransaction(db)
-						: db.$transaction(mutateInTransaction);
+					const mutate = async (tx: PrismaClient) => {
+						const client = tx as PrismaClientInternal;
+						if (nullableCounters.length === 0) {
+							const target = await resolveTargetWhere(client);
+							return target
+								? updateRow(client, target.uniqueWhere, data, target.rowId)
+								: null;
+						}
+						if (staleReads) {
+							const target = await resolveTargetWhere(client);
+							if (!target) return null;
+							const { uniqueWhere, rowId } = target;
+							// A MySQL transaction opened by the caller reads from its
+							// first snapshot, which can still show a row whose guard a
+							// concurrent write broke. For a small number of nullable
+							// counters, try each NULL state directly without relying on
+							// stale reads; the first guarded write locks the row, so no
+							// state matching means the guard no longer matches.
+							if (nullableCounters.length <= MAX_STALE_READ_ENUM_COUNTERS) {
+								const stateCount = 1 << nullableCounters.length;
+								for (let mask = 0; mask < stateCount; mask++) {
+									const nullCounters: string[] = [];
+									for (let i = 0; i < nullableCounters.length; i++) {
+										if ((mask & (1 << i)) !== 0) {
+											nullCounters.push(nullableCounters[i]!);
+										}
+									}
+									const updated = await updateWithNullMask(
+										client,
+										uniqueWhere,
+										nullCounters,
+										rowId,
+									);
+									if (updated) return updated;
+								}
+								return null;
+							}
+							// With many nullable counters, avoid 2^N updates: try
+							// all-non-null, then all-null, then fall back to a single
+							// snapshot-guided mask. Under MySQL REPEATABLE READ,
+							// findFirst returns the same snapshot on every read, so a
+							// miss means either the guard broke or the snapshot is stale.
+							const allNonNull = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								[],
+								rowId,
+							);
+							if (allNonNull) return allNonNull;
+							const allNull = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								nullableCounters,
+								rowId,
+							);
+							if (allNull) return allNull;
+							const current = await client[model]!.findFirst({
+								where: uniqueWhere,
+							});
+							if (!current) return null;
+							const nullCounters = nullableCounters.filter(
+								(field) => current[field] == null,
+							);
+							if (
+								nullCounters.length === 0 ||
+								nullCounters.length === nullableCounters.length
+							) {
+								return null;
+							}
+							return updateWithNullMask(
+								client,
+								uniqueWhere,
+								nullCounters,
+								rowId,
+							);
+						}
+						// Each write is one guarded statement evaluated by the database
+						// against the current row, so no attempt writes back a value
+						// read earlier. Use a read only after the all-non-null fast
+						// path misses so the number of writes stays O(1) regardless of
+						// how many nullable counters are incremented.
+						for (let attempt = 0; attempt < MAX_INCREMENT_ATTEMPTS; attempt++) {
+							const target = await resolveTargetWhere(client);
+							if (!target) return null;
+							const { uniqueWhere, rowId } = target;
+							// Usual case: every nullable counter already holds a number.
+							const incremented = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								[],
+								rowId,
+							);
+							if (incremented) return incremented;
+							const current = await client[model]!.findFirst({
+								where: uniqueWhere,
+							});
+							if (!current) return null;
+							const nullCounters = nullableCounters.filter(
+								(field) => current[field] == null,
+							);
+							// A counter became non-null after the first write: retry it.
+							if (nullCounters.length === 0) continue;
+							const initialized = await updateWithNullMask(
+								client,
+								uniqueWhere,
+								nullCounters,
+								rowId,
+							);
+							if (initialized) return initialized;
+						}
+						// Exhausted attempts can also mean the guard stopped matching,
+						// which is a normal miss rather than contention.
+						const target = await resolveTargetWhere(client);
+						if (
+							!target ||
+							!(await client[model]!.findFirst({ where: target.uniqueWhere }))
+						) {
+							return null;
+						}
+						throw new BetterAuthError(
+							"The Prisma adapter could not complete an atomic increment due to contention. Retry the operation.",
+						);
+					};
+
+					if (
+						hasIdEquality ||
+						inTransaction ||
+						typeof db.$transaction !== "function"
+					) {
+						return mutate(db);
+					}
+					// Under MySQL's default REPEATABLE READ, every read in the
+					// transaction sees its first snapshot, so the retry could not see
+					// a concurrent write that broke the guard and would report
+					// contention instead of a miss. READ COMMITTED reads fresh rows.
+					return config.provider === "mysql" && nullableCounters.length > 0
+						? db.$transaction(mutate, { isolationLevel: "ReadCommitted" })
+						: db.$transaction(mutate);
 				},
 				options: {
 					...config,
