@@ -330,7 +330,7 @@ describe("plugin validateSession", () => {
 			expect(await auth.api.listDeviceSessions({ headers })).toHaveLength(2);
 		});
 
-		it("keeps another session and its cookie when its check fails", async () => {
+		it("clears the cookie but keeps another session when its check fails", async () => {
 			const { auth, gate, headers, firstToken, secondToken } =
 				await signInTwoUsers();
 			gate.validateSession.mockImplementation(async ({ session }) => {
@@ -344,7 +344,7 @@ describe("plugin validateSession", () => {
 				response.headers.get("set-cookie") ?? "",
 			);
 			expect(cookies.get(multiCookie(secondToken))?.value).toBe("");
-			expect(cookies.has(multiCookie(firstToken))).toBe(false);
+			expect(cookies.get(multiCookie(firstToken))?.value).toBe("");
 			const { internalAdapter } = await auth.$context;
 			expect(await internalAdapter.findSession(secondToken)).toBeNull();
 			expect(await internalAdapter.findSession(firstToken)).not.toBeNull();
@@ -361,7 +361,7 @@ describe("plugin validateSession", () => {
 			expect(await internalAdapter.findSession(firstToken)).not.toBeNull();
 		});
 
-		it("keeps the other sessions and their cookies when they cannot be read", async () => {
+		it("clears the cookies but keeps the other sessions when they cannot be read", async () => {
 			const { auth, headers, firstToken, secondToken } = await signInTwoUsers();
 			const { internalAdapter } = await auth.$context;
 			vi.spyOn(internalAdapter, "findSessions").mockRejectedValueOnce(
@@ -374,7 +374,7 @@ describe("plugin validateSession", () => {
 				response.headers.get("set-cookie") ?? "",
 			);
 			expect(cookies.get("better-auth.session_token")?.value).toBe("");
-			expect(cookies.has(multiCookie(firstToken))).toBe(false);
+			expect(cookies.get(multiCookie(firstToken))?.value).toBe("");
 			expect(await internalAdapter.findSession(secondToken)).toBeNull();
 			expect(await internalAdapter.findSession(firstToken)).not.toBeNull();
 		});

@@ -18,6 +18,7 @@ import {
 	setSessionCookie,
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
+import { isAPIError } from "../../utils/is-api-error";
 import { PACKAGE_VERSION } from "../../version";
 
 declare module "@better-auth/core" {
@@ -415,6 +416,8 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 				{
 					matcher: (context) => context.path === "/sign-out",
 					handler: createAuthMiddleware(async (ctx) => {
+						// A sign-out that failed changed nothing, so neither does this.
+						if (isAPIError(ctx.context.returned)) return;
 						const cookieHeader = ctx.headers?.get("cookie");
 						if (!cookieHeader) return;
 						const cookies = Object.fromEntries(parseCookies(cookieHeader));
@@ -433,10 +436,23 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 							)
 						).filter((v) => v !== null);
 						if (verified.length === 0) return;
-						// With a plugin that checks sessions per request, a session that
-						// could not be read or checked might belong to another device, so
-						// it and its cookie are left alone. Without such a plugin, every
-						// signed session is deleted even when the read fails.
+						// This browser is signed out of every session it holds.
+						for (const { key } of verified) {
+							expireCookie(ctx, {
+								name: key
+									.toLowerCase()
+									.replace(
+										SECURE_COOKIE_PREFIX.toLowerCase(),
+										SECURE_COOKIE_PREFIX,
+									),
+								attributes: ctx.context.authCookies.sessionToken.attributes,
+							});
+						}
+						// With a plugin that checks sessions per request, only sessions
+						// that were read and accepted are deleted. A session that a plugin
+						// rejects, or that could not be read or checked, might belong to
+						// another device. Without such a plugin, every signed session is
+						// deleted, even when the read fails.
 						const checksSessions = (ctx.context.options.plugins ?? []).some(
 							(plugin) => plugin.validateSession,
 						);
@@ -451,9 +467,7 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 								return null;
 							});
 						if (!stored && checksSessions) return;
-						// A session that a plugin rejects is kept, like in sign-out.
-						const kept = new Set<string>();
-						const uncheckedTokens = new Set<string>();
+						const deletable = new Set<string>();
 						await Promise.all(
 							(stored ?? []).map(async (session) => {
 								const status = await checkSessionForRequest(ctx, session).then(
@@ -466,32 +480,14 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 										return "failed" as const;
 									},
 								);
-								if (status === "rejected") kept.add(session.session.token);
-								if (status === "failed") {
-									kept.add(session.session.token);
-									uncheckedTokens.add(session.session.token);
+								if (status !== "rejected" && status !== "failed") {
+									deletable.add(session.session.token);
 								}
 							}),
 						);
-						for (const { key, token } of verified) {
-							if (uncheckedTokens.has(token)) continue;
-							expireCookie(ctx, {
-								name: key
-									.toLowerCase()
-									.replace(
-										SECURE_COOKIE_PREFIX.toLowerCase(),
-										SECURE_COOKIE_PREFIX,
-									),
-								attributes: ctx.context.authCookies.sessionToken.attributes,
-							});
-						}
-						// The batch read skips sessions it fails to read, and such a
-						// session may belong to another device.
-						const read = new Set((stored ?? []).map((s) => s.session.token));
-						const tokensToDelete = tokens.filter(
-							(token) =>
-								!kept.has(token) && (!checksSessions || read.has(token)),
-						);
+						const tokensToDelete = checksSessions
+							? tokens.filter((token) => deletable.has(token))
+							: tokens;
 						if (tokensToDelete.length > 0) {
 							await ctx.context.internalAdapter.deleteSessions(tokensToDelete);
 						}
