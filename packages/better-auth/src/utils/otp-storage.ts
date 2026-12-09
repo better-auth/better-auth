@@ -22,7 +22,7 @@ export type StoreOTPOption =
 	  };
 
 /** Unsalted SHA-256, encoded as base64url without padding. */
-export async function hashOTP(otp: string) {
+async function hashOTP(otp: string) {
 	const hash = await createHash("SHA-256").digest(
 		new TextEncoder().encode(otp),
 	);
@@ -94,16 +94,18 @@ export async function revealStoredOTP(
 	if (option === undefined || option === "plain") {
 		return storedOtp;
 	}
+	// A value that does not decrypt, such as a code stored before the switch to
+	// encryption or under a retired key, is not a valid code.
 	if (option === "encrypted") {
-		// A value that does not decrypt, such as a code stored before the switch
-		// to encryption or under a retired key, is not a valid code.
 		return await symmetricDecrypt({
 			key: ctx.context.secretConfig,
 			data: storedOtp,
 		}).catch(() => null);
 	}
 	if (typeof option === "object" && "decrypt" in option) {
-		return await option.decrypt(storedOtp);
+		return await Promise.resolve()
+			.then(() => option.decrypt(storedOtp))
+			.catch(() => null);
 	}
 	return null;
 }

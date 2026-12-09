@@ -2779,8 +2779,13 @@ describe("phone-number storeOTP", () => {
 			"a custom encryptor",
 			{
 				encrypt: async (otp: string) => `custom:enc:${btoa(otp)}`,
-				decrypt: async (value: string) =>
-					atob(value.slice("custom:enc:".length)),
+				// Like an authenticated cipher, rejects a value it did not write.
+				decrypt: async (value: string) => {
+					if (!value.startsWith("custom:enc:")) {
+						throw new Error("not a custom ciphertext");
+					}
+					return atob(value.slice("custom:enc:".length));
+				},
 			},
 		],
 	] as const;
@@ -2950,6 +2955,66 @@ describe("phone-number storeOTP", () => {
 		expect(res.error?.status).toBe(400);
 		expect(res.error?.code).toBe("INVALID_OTP");
 		expect(await storedValue(identifier)).toBe(`${code}:1`);
+	});
+
+	it("rejects a code stored before switching to a custom encryptor as invalid", async () => {
+		const { client, ctx, sent, storedValue } = await setup(storageModes[3][1]);
+		const number = "+15550001007";
+		const identifier = `phone-number-otp-${number}`;
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+		const code = sent[0]!;
+		// A custom decryptor that rejects a value it did not write.
+		await ctx.internalAdapter.updateVerificationByIdentifier(identifier, {
+			value: `${code}:0`,
+		});
+
+		const res = await client.phoneNumber.verify({ phoneNumber: number, code });
+
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe("INVALID_OTP");
+		expect(await storedValue(identifier)).toBe(`${code}:1`);
+	});
+
+	it("does not revive a replaced code after a slow wrong guess", async () => {
+		const number = "+15550001008";
+		const identifier = `phone-number-otp-${number}`;
+		const wrongGuess = "wrong-guess";
+		let releaseGuess: () => void = () => {};
+		const guessHeld = new Promise<void>((resolve) => {
+			releaseGuess = resolve;
+		});
+		let guessStarted: () => void = () => {};
+		const guessArrived = new Promise<void>((resolve) => {
+			guessStarted = resolve;
+		});
+		const { client, sent, storedValue } = await setup({
+			async hash(otp) {
+				if (otp === wrongGuess) {
+					guessStarted();
+					await guessHeld;
+				}
+				return `custom:hash:${btoa(otp)}`;
+			},
+		});
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+
+		// A wrong guess at the first code stalls in the hasher while a second
+		// code is sent and used.
+		const guess = client.phoneNumber.verify({
+			phoneNumber: number,
+			code: wrongGuess,
+		});
+		await guessArrived;
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+		const used = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: sent[1]!,
+		});
+		expect(used.data?.status).toBe(true);
+		releaseGuess();
+
+		expect((await guess).error?.code).toBe("INVALID_OTP");
+		expect(await storedValue(identifier)).toBeUndefined();
 	});
 
 	it.for(storageModes)(

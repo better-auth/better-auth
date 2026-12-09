@@ -954,6 +954,16 @@ async function verifyPhoneNumberOTP(
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_EXPIRED);
 	}
 
+	// Compare before consuming. A slow hash or decrypt after the consume would
+	// let a code sent and used meanwhile be followed by a write-back that
+	// revives this one.
+	const [readCode] = splitAtLastColon(existing.value);
+	const readCodeMatches = await matchesStoredOTP(
+		ctx,
+		opts.storeOTP,
+		readCode,
+		providedCode,
+	);
 	const allowedAttempts = opts?.allowedAttempts ?? 3;
 	const consumed =
 		await ctx.context.internalAdapter.consumeVerificationValue(identifier);
@@ -978,7 +988,11 @@ async function verifyPhoneNumberOTP(
 			expiresAt: consumed.expiresAt,
 			createdAt: consumed.createdAt,
 		});
-	if (!(await matchesStoredOTP(ctx, opts.storeOTP, otpValue, providedCode))) {
+	const matches =
+		otpValue === readCode
+			? readCodeMatches
+			: await matchesStoredOTP(ctx, opts.storeOTP, otpValue, providedCode);
+	if (!matches) {
 		await writeBack(`${otpValue}:${attempts + 1}`);
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
 	}
