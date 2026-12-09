@@ -658,6 +658,70 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11725
+	 */
+	it("fails closed when policyVersion is null and allowedScopes is empty", async () => {
+		const identifier = "https://api.example.com/null-version-empty";
+		const { ctx, opts } = await bootProvider({
+			enforcePerClientResources: true,
+		});
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Null version resource",
+				allowedScopes: [],
+				policyVersion: null,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await seedClientLink(ctx, "null-version-client", identifier);
+
+		await expect(
+			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
+				resource: identifier,
+				clientId: "null-version-client",
+				requestedScopes: ["read"],
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_scope",
+				error_description: `none of the requested scopes are allowed for resource ${identifier}`,
+			},
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11725
+	 */
+	it("treats future policyVersion >= 2 with empty allowedScopes as unrestricted", async () => {
+		const identifier = "https://api.example.com/future-version-empty";
+		const { ctx, opts } = await bootProvider({
+			enforcePerClientResources: true,
+		});
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Future version resource",
+				allowedScopes: [],
+				policyVersion: 3,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await seedClientLink(ctx, "future-version-client", identifier);
+
+		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
+			resource: identifier,
+			clientId: "future-version-client",
+			requestedScopes: ["read", "write"],
+		});
+		expect(policy.effectiveScopes).toEqual(["read", "write"]);
+	});
+
 	it("skips linkage check when enforcement is explicitly off", async () => {
 		const id = "https://api.example.com/explicit-off-unlinked";
 		const { ctx, opts } = await bootProvider({

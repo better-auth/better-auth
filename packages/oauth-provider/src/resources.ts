@@ -219,7 +219,7 @@ export interface ResolvedResourcePolicy {
 	 * allowlist, equals `requestedScopes` unchanged.
 	 *
 	 * - A resource without an allowlist contributes no narrowing. An empty
-	 *   stored list means no restriction only at policy version 2.
+	 *   stored list means no restriction only at policy version 2 or higher.
 	 * - A resource whose allowlist excludes every requested scope causes
 	 *   {@link resolveResourcePolicy} to throw `invalid_scope`.
 	 * - Otherwise this is the filtered scope set the token endpoint should
@@ -270,7 +270,10 @@ export function getResourceAllowedScopes({
 	policyVersion,
 }: OAuthResource): string[] | null {
 	if (!Array.isArray(allowedScopes)) return null;
-	if (allowedScopes.length === 0 && policyVersion === RESOURCE_POLICY_VERSION) {
+	if (
+		allowedScopes.length === 0 &&
+		(policyVersion ?? 1) >= RESOURCE_POLICY_VERSION
+	) {
 		return null;
 	}
 	return allowedScopes;
@@ -327,8 +330,9 @@ export async function isAudienceClaimAllowed(
  *    `oauthClientResource`. Unlinked → `invalid_target`.
  * 4. Intersect `requestedScopes` with each resource's `allowedScopes`.
  *    Empty intersection → `invalid_scope`. Resources with a null or undefined
- *    allowlist, or an empty one at policy version 2, contribute no narrowing.
- *    An empty allowlist at policy version 1 denies every scope.
+ *    allowlist, or an empty one at policy version 2 or higher, contribute no
+ *    narrowing. An empty allowlist at policy version 1 (or unset) denies every
+ *    scope.
  * 5. Pick the minimum `accessTokenTtl` across requested resources.
  * 6. Pick signing config — only honored for single-resource requests
  *    (a JWT can only have one signature).

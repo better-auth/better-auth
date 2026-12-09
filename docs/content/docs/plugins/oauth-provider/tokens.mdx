@@ -153,7 +153,7 @@ await auth.api.adminLinkClientResource({
 
 Deleting a resource makes introspection report its tokens as inactive, while `disabled: true` only stops new issuance. If your API verifies JWTs locally with the JWKS, it keeps accepting them until they expire. Use [introspection](/docs/plugins/oauth-provider/resource-server#introspection) if you need deletion to cut off access immediately. To attach resources during dynamic registration, see [Resources for registered clients](/docs/plugins/oauth-provider/clients#resources-for-registered-clients).
 
-See the [1.8 upgrade guide](/docs/guides/1-8-upgrade-guide#resource-allowedscopes-preserves-legacy-empty-allowlists) for how to identify legacy empty allowlists and review resources written by 1.8.0-beta.11.
+See the [1.8 upgrade guide](/docs/guides/1-8-upgrade-guide#resource-allowedscopes-preserves-legacy-empty-allowlists) for how to identify legacy empty allowlists and review resources written by 1.8.0-beta.11 through 1.8.0-beta.13.
 
 ## Lifetimes
 

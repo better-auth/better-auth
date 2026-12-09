@@ -550,9 +550,9 @@ A resource with a legacy empty allowlist still denies every scope with `invalid_
 * `adminListOAuthResources` and `adminGetOAuthResource` return `[]` for a legacy empty allowlist and `null` for an unrestricted resource. Omit `allowedScopes` on a partial update to preserve the current policy. Pass a non-empty list to restrict scopes to that list, or pass `null` to explicitly remove the restriction.
 * Newly created unrestricted resources and resources re-seeded in `"overwrite"` mode without `allowedScopes` store `allowedScopes: []` with `policyVersion: 2`. In `"merge"` mode, an existing row gets this representation only when `allowedScopes: null` is explicit, and `"insertOnly"` leaves existing rows unchanged. This works on adapters that cannot store `null` in list columns, including Prisma on PostgreSQL, CockroachDB, and MongoDB. No database migration is required. If you read the table directly, treat `null` as unrestricted and interpret an empty list according to `policyVersion`.
 
-**If you ran 1.8.0-beta.11:** That release stored unrestricted resources as empty lists at policy version 1. Those rows now deny every scope. Use the admin list to find them and confirm each resource's intended policy. For resources that should be unrestricted, set `allowedScopes: null` with `adminUpdateOAuthResource`. You can also set `allowedScopes: null` in config in `"merge"` mode. `"overwrite"` mode already reapplies the full configured policy, where omission means unrestricted. `"insertOnly"` preserves existing rows. This applies to the resource `mcp()` adds as well.
+**If you ran 1.8.0-beta.11 through 1.8.0-beta.13:** Those releases stored unrestricted resources as empty lists at policy version 1. Those rows now fail closed and deny every scope with `invalid_scope` until re-saved with `allowedScopes: null`. Use the admin list to find them and confirm each resource's intended policy. For resources that should be unrestricted, set `allowedScopes: null` with `adminUpdateOAuthResource`. You can also set `allowedScopes: null` in config in `"merge"` mode. `"overwrite"` mode already reapplies the full configured policy, where omission means unrestricted. `"insertOnly"` preserves existing rows. This applies to the resource `mcp()` adds as well.
 
-Complete the rollout before relying on consistent behavior across instances. A 1.8 process that creates or resets an unrestricted resource stores `[]` at `policyVersion: 2`, which 1.7 and 1.8.0-beta.10 instances deny. Until every instance runs 1.8, give such a resource an explicit non-empty `allowedScopes` list, which every version enforces the same way, or delay creating it. 1.7 and 1.8.0-beta.10 interpret every stored empty list as denying every scope. 1.8.0-beta.11 interprets every stored empty list as unrestricted.
+Complete the rollout before relying on consistent behavior across instances. A 1.8 process that creates or resets an unrestricted resource stores `[]` at `policyVersion: 2`, which 1.7 and 1.8.0-beta.10 instances deny. Until every instance runs 1.8, give such a resource an explicit non-empty `allowedScopes` list, which every version enforces the same way, or delay creating it. 1.7 and 1.8.0-beta.10 interpret every stored empty list as denying every scope. 1.8.0-beta.11 through 1.8.0-beta.13 interpret every stored empty list as unrestricted.
 
 ### Extension and API authors
 
@@ -721,10 +721,10 @@ The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come 
 
 **What to do:**
 
-- Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
-- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
-- To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
-- Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
+* Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+* To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
+* To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
+* Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification
 

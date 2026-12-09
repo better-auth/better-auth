@@ -3241,8 +3241,8 @@ export interface OAuthResource {
 	 * Requested scopes must intersect the allowlist or issuance fails with
 	 * `invalid_scope`. Admin responses return `null` for unrestricted resources
 	 * and `[]` for a legacy empty allowlist. In storage, `null` or `undefined` is
-	 * unrestricted, an empty list at policy version 1 denies every scope, and an
-	 * empty list at policy version 2 is unrestricted.
+	 * unrestricted, an empty list at policy version 1 (or unset) denies every
+	 * scope, and an empty list at policy version 2 or higher is unrestricted.
 	 */
 	allowedScopes?: string[] | null;
 	/**
@@ -3265,7 +3265,8 @@ export interface OAuthResource {
 	updatedAt: Date;
 	/**
 	 * Stored policy format. An empty `allowedScopes` denies every scope in
-	 * version 1 and represents no restriction in version 2.
+	 * version 1 (or when unset) and represents no restriction from version 2
+	 * onward.
 	 */
 	policyVersion: number;
 	/** Open-ended extension data — not yet promoted to columns. */

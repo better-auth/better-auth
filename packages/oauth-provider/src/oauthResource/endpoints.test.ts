@@ -7,6 +7,7 @@ import { oauthProvider } from "../oauth";
 import {
 	invalidateResourceCache,
 	resetSeedStateForTests,
+	resolveResourcePolicy,
 	seedResourcesOnce,
 } from "../resources";
 import type {
@@ -980,7 +981,9 @@ describe("resource allowedScopes — legacy rows and explicit null", () => {
 	 * @see https://github.com/better-auth/better-auth/issues/11725
 	 */
 	it("shows a legacy empty allowlist until an admin explicitly replaces it", async () => {
-		const { auth, ctx, signInWithTestUser } = await boot();
+		const { auth, ctx, opts, signInWithTestUser } = await boot({
+			enforcePerClientResources: false,
+		});
 		const { headers } = await signInWithTestUser();
 		const identifier = "https://api.example.com/legacy-admin-empty";
 		const request = { params: { identifier }, headers };
@@ -1016,6 +1019,16 @@ describe("resource allowedScopes — legacy rows and explicit null", () => {
 			allowedScopes: [],
 			policyVersion: 1,
 		});
+		await expect(
+			resolveResourcePolicy({ context: ctx, body: {} } as never, opts, {
+				resource: identifier,
+				clientId: "client-1",
+				requestedScopes: ["read"],
+			}),
+		).rejects.toMatchObject({
+			body: { error: "invalid_scope" },
+		});
+
 		const unrestricted = await auth.api.adminUpdateOAuthResource({
 			...request,
 			body: { allowedScopes: null },
@@ -1024,6 +1037,49 @@ describe("resource allowedScopes — legacy rows and explicit null", () => {
 			allowedScopes: null,
 			policyVersion: 2,
 		});
+		const policy = await resolveResourcePolicy(
+			{ context: ctx, body: {} } as never,
+			opts,
+			{
+				resource: identifier,
+				clientId: "client-1",
+				requestedScopes: ["read", "write"],
+			},
+		);
+		expect(policy.effectiveScopes).toEqual(["read", "write"]);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11725
+	 */
+	it("serializes a null-policyVersion empty allowlist as [] in admin GET and LIST", async () => {
+		const { auth, ctx, signInWithTestUser } = await boot();
+		const { headers } = await signInWithTestUser();
+		const identifier = "https://api.example.com/null-version-admin-empty";
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Null version resource",
+				allowedScopes: [],
+				policyVersion: null,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const listed = await auth.api.adminListOAuthResources({ headers });
+		expect(listed).toContainEqual(
+			expect.objectContaining({
+				identifier,
+				allowedScopes: [],
+			}),
+		);
+		const fetched = await auth.api.adminGetOAuthResource({
+			params: { identifier },
+			headers,
+		});
+		expect(fetched).toMatchObject({ allowedScopes: [] });
 	});
 
 	/**
