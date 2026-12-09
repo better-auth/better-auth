@@ -3021,6 +3021,63 @@ describe("phone-number storeOTP", () => {
 		expect(await storedValue(identifier)).toBeUndefined();
 	});
 
+	it("does not revive a code replaced while a slow guess was being checked", async () => {
+		const number = "+15550001011";
+		const identifier = `phone-number-otp-${number}`;
+		const wrongGuess = "wrong-guess";
+		const holds: Array<() => void> = [];
+		const arrivals: Array<() => void> = [];
+		const arrived = [0, 1].map(
+			(i) => new Promise<void>((resolve) => (arrivals[i] = resolve)),
+		);
+		let guessHashes = 0;
+		const { client, sent, storedValue } = await setup({
+			async hash(otp) {
+				if (otp === wrongGuess) {
+					const call = guessHashes++;
+					arrivals[call]?.();
+					await new Promise<void>((resolve) => holds.push(resolve));
+				}
+				return `custom:hash:${btoa(otp)}`;
+			},
+		});
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+
+		const guess = client.phoneNumber.verify({
+			phoneNumber: number,
+			code: wrongGuess,
+		});
+		// A resend replaces the first code while the guess is checked against it.
+		await arrived[0];
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+		const replacedCode = sent[1]!;
+		holds[0]!();
+		// If the guess compares again after taking the second code's row, a third
+		// code is sent and used during that comparison.
+		await Promise.race([arrived[1], guess]);
+		const comparedAfterConsume = guessHashes > 1;
+		if (comparedAfterConsume) {
+			await client.phoneNumber.sendOtp({ phoneNumber: number });
+			const used = await client.phoneNumber.verify({
+				phoneNumber: number,
+				code: sent[2]!,
+			});
+			expect(used.data?.status).toBe(true);
+			holds[1]!();
+		}
+		expect((await guess).error?.code).toBe("INVALID_OTP");
+
+		const replaced = await client.phoneNumber.verify({
+			phoneNumber: number,
+			code: replacedCode,
+		});
+		// The guess never checked the second code, so it stays the live code
+		// with no attempt counted. A third code would have replaced it.
+		expect(comparedAfterConsume).toBe(false);
+		expect(replaced.data?.status).toBe(true);
+		expect(await storedValue(identifier)).toBeUndefined();
+	});
+
 	it("reports an expired code when the code expires during the comparison", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const number = "+15550001009";
