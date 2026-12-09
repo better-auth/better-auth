@@ -1,6 +1,11 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError, getSessionFromCtx } from "better-auth/api";
-import { formatErrorURL, getIssuer } from "./authorize";
+import {
+	formatErrorURL,
+	getErrorURL,
+	getIssuer,
+	resolveTrustedRedirectUri,
+} from "./authorize";
 import {
 	filterClaimsRequestUserInfoClaims,
 	getRequestedUserInfoClaims,
@@ -34,11 +39,17 @@ export async function consentEndpoint<Result>(
 		});
 	}
 	const query = new URLSearchParams(_query);
-	const originalRequestedScopes = query.get("scope")?.split(" ") ?? [];
+	const originalRequestedScopeSet = new Set(
+		query.get("scope")?.split(" ").filter(Boolean) ?? [],
+	);
+	const originalRequestedScopes = Array.from(originalRequestedScopeSet);
 	const supportedClaims = getSupportedClaims(opts);
 	const originalRequestedUserInfoClaims = getRequestedUserInfoClaims(
 		query.get("claims"),
 		supportedClaims,
+	);
+	const originalRequestedUserInfoClaimSet = new Set(
+		originalRequestedUserInfoClaims,
 	);
 	const clientId = query.get("client_id");
 	if (!clientId) {
@@ -49,9 +60,14 @@ export async function consentEndpoint<Result>(
 	}
 
 	// Check scopes if received (can only be equal or lesser than originally requested scopes)
-	const requestedScopes = (ctx.body.scope as string | undefined)?.split(" ");
+	const rawRequestedScopes = (ctx.body.scope as string | undefined)
+		?.split(" ")
+		.filter(Boolean);
+	const requestedScopes = rawRequestedScopes
+		? Array.from(new Set(rawRequestedScopes))
+		: undefined;
 	if (requestedScopes) {
-		if (!requestedScopes.every((sc) => originalRequestedScopes?.includes(sc))) {
+		if (!requestedScopes.every((sc) => originalRequestedScopeSet.has(sc))) {
 			throw new APIError("BAD_REQUEST", {
 				error_description: "Scope not originally requested",
 				error: "invalid_request",
@@ -66,7 +82,7 @@ export async function consentEndpoint<Result>(
 	if (
 		acceptedClaims !== undefined &&
 		!acceptedUserInfoClaims.every((claim) =>
-			originalRequestedUserInfoClaims.includes(claim),
+			originalRequestedUserInfoClaimSet.has(claim),
 		)
 	) {
 		throw new APIError("BAD_REQUEST", {
@@ -78,15 +94,23 @@ export async function consentEndpoint<Result>(
 	// Consent not accepted (ensure it's strictly boolean true)
 	const accepted = ctx.body.accept === true;
 	if (!accepted) {
+		const redirectUri = await resolveTrustedRedirectUri(
+			ctx,
+			opts,
+			clientId,
+			query.get("redirect_uri") ?? undefined,
+		);
 		return {
 			redirect: true,
-			url: formatErrorURL(
-				query.get("redirect_uri") ?? "",
-				"access_denied",
-				"User denied access",
-				query.get("state") ?? undefined,
-				getIssuer(ctx, opts),
-			),
+			url: redirectUri
+				? formatErrorURL(
+						redirectUri,
+						"access_denied",
+						"User denied access",
+						query.get("state") ?? undefined,
+						getIssuer(ctx, opts),
+					)
+				: getErrorURL(ctx, "access_denied", "User denied access"),
 		};
 	}
 
@@ -118,7 +142,7 @@ export async function consentEndpoint<Result>(
 		referenceId,
 	);
 	const iat = Math.floor(Date.now() / 1000);
-	const resource = query.getAll("resource");
+	const resource = Array.from(new Set(query.getAll("resource")));
 	const consent: Omit<OAuthConsent<Scope[]>, "id"> = {
 		clientId: clientId,
 		userId: session?.user.id!,

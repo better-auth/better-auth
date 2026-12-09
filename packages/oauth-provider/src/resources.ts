@@ -24,7 +24,11 @@ import { ResourceUriSchema } from "./types/zod";
 export const JWS_ALGORITHMS = [
 	"EdDSA",
 	"ES256",
+	"ES384",
 	"ES512",
+	"ML-DSA-44",
+	"ML-DSA-65",
+	"ML-DSA-87",
 	"PS256",
 	"RS256",
 ] as const;
@@ -639,41 +643,76 @@ function resolveEnforcePerClientResources(
 	return { value: true, source: "default" };
 }
 
+interface ResourceCacheState {
+	entries: Map<string, OAuthResource>;
+	/**
+	 * Monotonic counter incremented on every invalidation for this instance so
+	 * in-flight DB reads that started before a write or clear cannot repopulate
+	 * the cache with stale data.
+	 */
+	epoch: number;
+}
+
 /**
- * In-process cache of {@link OAuthResource} rows, keyed by `identifier`.
+ * In-process cache of {@link OAuthResource} rows, scoped per provider `opts`
+ * instance via a `WeakMap` so separate provider or test instances never share
+ * cached resource policies.
  *
  * Opt-in via {@link OAuthOptions.cachedResources} (same membership-Set pattern
  * as `cachedTrustedClients`). Resources outside the set are looked up from the
  * DB on every request — the safe default for deployments that edit rows
  * through external tooling.
- *
- * Module-scoped so admin CRUD handlers can invalidate from anywhere via
- * {@link invalidateResourceCache}.
  */
-const resourceCache = new Map<string, OAuthResource>();
+let resourceCaches = new WeakMap<object, ResourceCacheState>();
 
-/**
- * Removes an entry from the resource cache. Called by admin CRUD handlers
- * after every write. Pass no argument to clear the entire cache.
- *
- * @internal
- */
-export function invalidateResourceCache(identifier?: string): void {
-	if (identifier === undefined) {
-		resourceCache.clear();
-		return;
+function getResourceCacheState(opts: object): ResourceCacheState {
+	let state = resourceCaches.get(opts);
+	if (!state) {
+		state = {
+			entries: new Map<string, OAuthResource>(),
+			epoch: 0,
+		};
+		resourceCaches.set(opts, state);
 	}
-	resourceCache.delete(identifier);
+	return state;
 }
 
 /**
- * Looks up an {@link OAuthResource} by `identifier`, consulting the in-process
- * cache when the identifier is in {@link OAuthOptions.cachedResources}.
+ * Removes an entry from a provider instance's resource cache and advances its
+ * invalidation epoch so concurrent reads cannot write stale rows back.
+ * Called by admin CRUD handlers after every write. Pass no arguments to reset
+ * all instance caches (for tests), or pass `opts` alone to clear that instance.
+ *
+ * @internal
+ */
+export function invalidateResourceCache(
+	opts?: OAuthOptions<Scope[]>,
+	identifier?: string,
+): void {
+	if (opts === undefined) {
+		resourceCaches = new WeakMap<object, ResourceCacheState>();
+		return;
+	}
+	const state = resourceCaches.get(opts);
+	if (!state) {
+		return;
+	}
+	if (identifier === undefined) {
+		state.entries.clear();
+	} else {
+		state.entries.delete(identifier);
+	}
+	state.epoch += 1;
+}
+
+/**
+ * Looks up an {@link OAuthResource} by `identifier`, consulting the per-instance
+ * in-process cache when the identifier is in {@link OAuthOptions.cachedResources}.
  *
  * Triggers the lazy seed via {@link seedResourcesOnce} on first call — the
  * retry path when the startup seed failed (database unreachable, or
- * migrations run after plugin init). The seed is idempotent and coalesced,
- * so the cost is paid only once per process.
+ * migrations run after plugin init). The seed is idempotent, so once one
+ * call completes, later calls skip it.
  *
  * Returns a defensive copy so callers can't mutate cached state.
  *
@@ -687,18 +726,26 @@ export async function getResource(
 	// TODO(#11725): merge the configured entry here instead of seeding rows.
 	await seedResourcesOnce(ctx.context, opts);
 
-	if (opts.cachedResources?.has(identifier)) {
-		const cached = resourceCache.get(identifier);
+	const shouldCache = Boolean(opts.cachedResources?.has(identifier));
+	const cacheState = shouldCache ? getResourceCacheState(opts) : undefined;
+	if (cacheState) {
+		const cached = cacheState.entries.get(identifier);
 		if (cached) return Object.assign({}, cached);
 	}
+	const startEpoch = cacheState?.epoch ?? 0;
 
 	const dbResource = await ctx.context.adapter.findOne<OAuthResource>({
 		model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
 		where: [{ field: "identifier", value: identifier }],
 	});
 
-	if (dbResource && opts.cachedResources?.has(identifier)) {
-		resourceCache.set(identifier, Object.assign({}, dbResource));
+	if (
+		dbResource &&
+		cacheState &&
+		resourceCaches.get(opts) === cacheState &&
+		cacheState.epoch === startEpoch
+	) {
+		cacheState.entries.set(identifier, Object.assign({}, dbResource));
 	}
 	return dbResource;
 }
@@ -841,37 +888,35 @@ export function logStartupSeedFailure(ctx: AuthContext, error: unknown): void {
 	);
 }
 
-interface SeedState {
-	completed: boolean;
-	promise: Promise<void> | null;
-}
-
 /**
- * Lazy-seed state per adapter and plugin options. A module-level boolean would
+ * Plugin options whose seed completed, per adapter. A module-level boolean would
  * let one Better Auth instance suppress seeding for every later instance in the
  * same process. Endpoint `AuthContext` objects are not guaranteed to be stable
  * across requests, so the adapter identifies the backing store, and the options
  * object separates instances that share an adapter but configure different
  * `resources`.
  */
-let seedStates = new WeakMap<object, WeakMap<object, SeedState>>();
+let seededOptions = new WeakMap<object, WeakSet<object>>();
 
-function getSeedState(
-	ctx: AuthContext,
-	opts: OAuthOptions<Scope[]>,
-): SeedState {
+function getSeededOptions(ctx: AuthContext): WeakSet<object> {
 	const adapterKey = ctx.adapter as object;
-	let byOptions = seedStates.get(adapterKey);
-	if (!byOptions) {
-		byOptions = new WeakMap<object, SeedState>();
-		seedStates.set(adapterKey, byOptions);
+	let seeded = seededOptions.get(adapterKey);
+	if (!seeded) {
+		seeded = new WeakSet<object>();
+		seededOptions.set(adapterKey, seeded);
 	}
-	const existing = byOptions.get(opts);
-	if (existing) return existing;
-	const created: SeedState = { completed: false, promise: null };
-	byOptions.set(opts, created);
-	return created;
+	return seeded;
 }
+
+/**
+ * `resources` entries seeded in this process, for
+ * {@link OAuthOptions.resourceSeedScope} `"process"`. Keyed per entry by what
+ * its seed writes, so instances built per request (each with its own adapter)
+ * share the mark, an entry one instance's `identifierValidator` skipped is
+ * still seeded by another, and a failed seed retries only what didn't finish.
+ * An entry the validator rejects is never marked, so each call checks it again.
+ */
+let seededEntries = new Set<string>();
 
 /**
  * Resets the lazy-seed state. Used by tests to force re-seeding between
@@ -880,7 +925,8 @@ function getSeedState(
  * @internal
  */
 export function resetSeedStateForTests(): void {
-	seedStates = new WeakMap<object, WeakMap<object, SeedState>>();
+	seededOptions = new WeakMap<object, WeakSet<object>>();
+	seededEntries = new Set<string>();
 }
 
 /**
@@ -903,16 +949,20 @@ export function resetSeedStateForTests(): void {
  * the other re-reads the row and treats the failed insert as a no-op.
  *
  * Throws on storage errors, including a missing table. Callers go through
- * {@link seedResourcesOnce}, which resets so the next resource access
- * retries (e.g. after migrations run).
+ * {@link seedResourcesOnce}, which stays incomplete after a failure so the
+ * next resource access retries (e.g. after migrations run).
  *
- * Idempotent: safe to call multiple times.
+ * Idempotent: safe to call multiple times. `isComplete` reports an entry
+ * another seed already finished, which is skipped; `onSeeded` hears each
+ * entry this call finishes.
  *
  * @internal
  */
 export async function seedResources(
 	ctx: AuthContext,
 	opts: OAuthOptions<Scope[]>,
+	isComplete?: (input: OAuthResourceInput) => boolean,
+	onSeeded?: (input: OAuthResourceInput) => void,
 ): Promise<void> {
 	const inputs = collectResourceInputs(opts);
 	if (inputs.length === 0) return;
@@ -921,6 +971,7 @@ export async function seedResources(
 	const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
 
 	for (const rawInput of inputs) {
+		if (isComplete?.(rawInput)) continue;
 		// Apply the same RFC 8707 §2 identifier validation as the admin CRUD
 		// path. A typo in `resources` config should not silently produce a row
 		// the AS will later refuse to issue against — but it shouldn't brick
@@ -963,6 +1014,7 @@ export async function seedResources(
 					model: modelName,
 					data: buildSeedRow(input, now),
 				});
+				onSeeded?.(rawInput);
 				continue;
 			} catch (err) {
 				// A concurrent boot inserted the row between our findOne and create.
@@ -977,21 +1029,29 @@ export async function seedResources(
 
 		// Reached for existing rows, and for a row a concurrent boot inserted,
 		// so `merge` and `overwrite` still apply this config.
-		if (mode === "insertOnly") continue;
+		if (mode === "insertOnly") {
+			onSeeded?.(rawInput);
+			continue;
+		}
+		// Skip once another seed in this process has finished, so a late write
+		// does not undo an edit made since then.
+		if (isComplete?.(rawInput)) continue;
 
 		await ctx.adapter.update({
 			model: modelName,
 			where,
 			update: buildSeedUpdate(input, mode, now),
 		});
+		onSeeded?.(rawInput);
 	}
 }
 
 /**
- * Idempotent, coalesced wrapper around {@link seedResources}, called from
- * plugin `init` and from every resource lookup. The first call runs the
- * seed, concurrent calls await the same promise, and calls after a success
- * are no-ops. A failure resets the state so the next call retries.
+ * Idempotent wrapper around {@link seedResources}, called from plugin `init`
+ * and from every resource lookup. Each call runs its own seed until one
+ * completes, because on Workers a pending seed started by a request that has
+ * ended never settles. The seed tolerates a row a concurrent call inserted.
+ * A failure leaves the state incomplete, so the next call retries.
  *
  * @internal
  */
@@ -999,22 +1059,23 @@ export async function seedResourcesOnce(
 	ctx: AuthContext,
 	opts: OAuthOptions<Scope[]>,
 ): Promise<void> {
-	// Explicit boolean / null comparisons keep Biome's `noMisusedPromises`
-	// rule happy — these are flag variables, not Promise checks.
-	const state = getSeedState(ctx, opts);
-	if (state.completed === true) return;
-	if (state.promise !== null) return state.promise;
-	state.promise = seedResources(ctx, opts)
-		.then(() => {
-			state.completed = true;
-		})
-		.catch((err) => {
-			// Reset so a later call can retry — transient errors shouldn't
-			// permanently disable seeding for the process.
-			state.promise = null;
-			throw err;
-		});
-	return state.promise;
+	if (opts.resourceSeedScope === "process") {
+		const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
+		const mode = opts.resourceSeedMode ?? "insertOnly";
+		const key = (input: OAuthResourceInput) =>
+			JSON.stringify([modelName, mode, input]);
+		await seedResources(
+			ctx,
+			opts,
+			(input) => seededEntries.has(key(input)),
+			(input) => seededEntries.add(key(input)),
+		);
+		return;
+	}
+	const seeded = getSeededOptions(ctx);
+	if (seeded.has(opts)) return;
+	await seedResources(ctx, opts, () => seeded.has(opts));
+	seeded.add(opts);
 }
 
 /**

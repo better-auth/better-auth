@@ -4,6 +4,7 @@ import type {
 	BetterAuthOptions,
 	BetterAuthPlugin,
 } from "@better-auth/core";
+import { redactSecondaryStorageErrors } from "@better-auth/core/db/internal";
 import { env } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import { isLoopbackHost } from "@better-auth/core/utils/host";
@@ -13,12 +14,18 @@ import { createCookieGetter, getCookies } from "../cookies";
 import { createInternalAdapter } from "../db";
 import { isPromise } from "../utils/is-promise";
 import {
-	getBaseURL,
+	getConfiguredBaseURL,
 	getOrigin,
 	isDynamicBaseURLConfig,
 	isRequestLike,
 	resolveBaseURL,
 } from "../utils/url";
+
+type TrustedOriginsResolver = Exclude<
+	NonNullable<BetterAuthOptions["trustedOrigins"]>,
+	string[]
+>;
+const staticOriginsByResolver = new WeakMap<TrustedOriginsResolver, string[]>();
 
 export async function runPluginInit(context: AuthContext) {
 	let options = context.options;
@@ -70,7 +77,7 @@ export async function runPluginInit(context: AuthContext) {
 			(s): s is Exclude<typeof s, string[]> => typeof s === "function",
 		);
 		if (dynamicOrigins.length > 0) {
-			options.trustedOrigins = async (request) => {
+			const resolveTrustedOrigins: TrustedOriginsResolver = async (request) => {
 				const resolved = await Promise.all(
 					dynamicOrigins.map((fn) => fn(request)),
 				);
@@ -78,6 +85,8 @@ export async function runPluginInit(context: AuthContext) {
 					(v): v is string => typeof v === "string" && v !== "",
 				);
 			};
+			staticOriginsByResolver.set(resolveTrustedOrigins, staticOrigins);
+			options.trustedOrigins = resolveTrustedOrigins;
 		} else {
 			options.trustedOrigins = staticOrigins;
 		}
@@ -86,6 +95,19 @@ export async function runPluginInit(context: AuthContext) {
 	// Add the global database hooks last
 	if (options.databaseHooks) {
 		dbHooks.push({ source: "user", hooks: options.databaseHooks });
+	}
+
+	// A plugin can supply the storage through `init`, after the context wrapped
+	// the configured one.
+	if (options.secondaryStorage) {
+		options.secondaryStorage = redactSecondaryStorageErrors(
+			options.secondaryStorage,
+		);
+	}
+	if (context.secondaryStorage) {
+		context.secondaryStorage = redactSecondaryStorageErrors(
+			context.secondaryStorage,
+		);
 	}
 
 	context.internalAdapter = createInternalAdapter(context.adapter, {
@@ -108,8 +130,8 @@ export function getInternalPlugins(options: BetterAuthOptions) {
 export async function getTrustedOrigins(
 	options: BetterAuthOptions,
 	request?: Request,
-): Promise<string[]> {
-	const trustedOrigins: (string | undefined | null)[] = [];
+) {
+	const staticOrigins: string[] = [];
 
 	if (isDynamicBaseURLConfig(options.baseURL)) {
 		const allowedHosts = options.baseURL.allowedHosts;
@@ -117,46 +139,59 @@ export async function getTrustedOrigins(
 		for (const host of allowedHosts) {
 			if (!host.includes("://")) {
 				if (!proto || proto === "https" || proto === "auto") {
-					trustedOrigins.push(`https://${host}`);
+					staticOrigins.push(`https://${host}`);
 				}
 				if (proto === "http" || proto === "auto" || isLoopbackHost(host)) {
-					trustedOrigins.push(`http://${host}`);
+					staticOrigins.push(`http://${host}`);
 				}
 			} else {
-				trustedOrigins.push(host);
+				staticOrigins.push(host);
 			}
 		}
 
 		if (options.baseURL.fallback) {
 			try {
-				trustedOrigins.push(new URL(options.baseURL.fallback).origin);
+				staticOrigins.push(new URL(options.baseURL.fallback).origin);
 			} catch {}
 		}
 	} else {
-		const baseURL = getBaseURL(
+		const baseURL = getConfiguredBaseURL(
 			typeof options.baseURL === "string" ? options.baseURL : undefined,
 			options.basePath,
-			request,
 		);
 		if (baseURL) {
-			trustedOrigins.push(new URL(baseURL).origin);
+			staticOrigins.push(new URL(baseURL).origin);
 		}
 	}
 
-	if (options.trustedOrigins) {
-		if (Array.isArray(options.trustedOrigins)) {
-			trustedOrigins.push(...options.trustedOrigins);
-		}
-		if (typeof options.trustedOrigins === "function") {
-			const validOrigins = await options.trustedOrigins(request);
-			trustedOrigins.push(...validOrigins);
-		}
+	if (Array.isArray(options.trustedOrigins)) {
+		staticOrigins.push(...options.trustedOrigins);
 	}
-	const envTrustedOrigins = env.BETTER_AUTH_TRUSTED_ORIGINS;
-	if (envTrustedOrigins) {
-		trustedOrigins.push(...envTrustedOrigins.split(","));
-	}
-	return trustedOrigins.filter((v): v is string => Boolean(v));
+	const requestOrigins =
+		typeof options.trustedOrigins === "function"
+			? await options.trustedOrigins(request)
+			: [];
+	const envOrigins = env.BETTER_AUTH_TRUSTED_ORIGINS?.split(",") ?? [];
+	const mergedStaticOrigins =
+		typeof options.trustedOrigins === "function"
+			? (staticOriginsByResolver.get(options.trustedOrigins) ?? [])
+			: [];
+
+	return {
+		trustedOrigins: [...staticOrigins, ...requestOrigins, ...envOrigins].filter(
+			(origin): origin is string => Boolean(origin),
+		),
+		configuredTrustedOrigins: [
+			...staticOrigins,
+			...mergedStaticOrigins,
+			...envOrigins,
+		]
+			.filter(
+				(origin) => origin && !origin.includes("*") && !origin.includes("?"),
+			)
+			.map(getOrigin)
+			.filter((origin): origin is string => origin !== null),
+	};
 }
 
 /**
@@ -258,10 +293,12 @@ export async function resolveRequestContext(
 	} else {
 		callbackRequest = undefined;
 	}
-	resolved.trustedOrigins = await getTrustedOrigins(
+	const { trustedOrigins, configuredTrustedOrigins } = await getTrustedOrigins(
 		trustedOriginOptions,
 		callbackRequest,
 	);
+	resolved.trustedOrigins = trustedOrigins;
+	resolved.configuredTrustedOrigins = configuredTrustedOrigins;
 	resolved.trustedProviders = await getTrustedProviders(
 		resolved.options,
 		callbackRequest,

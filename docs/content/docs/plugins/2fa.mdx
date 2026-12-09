@@ -294,6 +294,12 @@ export default function UserCard({ password }: { password: string }){
 
 After the user has entered their 2FA code, you can verify it using `twoFactor.verifyTotp` method. `Better Auth` follows standard practice by accepting TOTP codes from one period before and one after the current code, ensuring users can authenticate even with minor time delays on their end.
 
+Each code verifies only once, as [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238#section-5.2) requires. Once a code is accepted, the same code fails with `INVALID_CODE` on any later sign-in, step-up check, or enrollment, even within its time window. This includes a request that accepts the code and then fails for another reason. The user can enter the next code from their authenticator app. If your app verifies a code and then needs the result again, keep the first result instead of verifying the code a second time.
+
+<Callout>
+  When two requests send the same code at the same moment, only one succeeds if verification values are stored in secondary storage alone, or in a database with the default or `"uuid"` id strategy. With `advanced.database.generateId` set to `"serial"`, `false`, or a function, a reused code is still rejected, but two requests sent at the same moment can both succeed.
+</Callout>
+
 <APIMethod path="/two-factor/verify-totp" method="POST" requireHeaders headersComment="Pass the current request headers so Better Auth can read and set the 2FA/session cookies.">
   ```ts
   type verifyTOTP = {
@@ -323,7 +329,7 @@ const secret = await symmetricEncrypt({
 });
 ```
 
-Remove any spaces from the secret before storing it. Imported secrets must use SHA-1 and the same `digits` and `period` as your TOTP options.
+Remove any spaces from the secret before storing it. Imported secrets must use the same `algorithm`, `digits`, and `period` as your TOTP options.
 
 ### OTP
 
@@ -582,9 +588,19 @@ export const twoFactorTotpOptionsType = {
     type: "number",
     default: 30,
   },
+  algorithm: {
+    description:
+      'The HMAC hash algorithm for TOTP codes (RFC 6238). It applies to every stored TOTP secret, so changing it stops existing authenticator enrollments from producing valid codes. Users must enroll their authenticator again; backup codes still let them sign in meanwhile.',
+    type: '"SHA-1" | "SHA-256" | "SHA-512"',
+    default: '"SHA-1"',
+  },
 }
 
 <TypeTable type={twoFactorTotpOptionsType} />
+
+<Callout type="warn">
+  Some authenticator apps ignore `algorithm` and always generate SHA-1 codes. In 2025 tests, these included Microsoft Authenticator, Authy, Duo Mobile, and 1Password. With those apps, enrollment fails because the first code does not verify; with `skipVerificationOnEnable`, the user is enrolled but their codes never verify, so they can sign in only with a backup code. Check the apps your users rely on before choosing `"SHA-256"` or `"SHA-512"`.
+</Callout>
 
 **OTP options**
 

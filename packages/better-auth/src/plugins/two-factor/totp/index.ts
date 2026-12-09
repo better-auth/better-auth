@@ -4,7 +4,6 @@ import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
 import { sessionMiddleware } from "../../../api";
-import { setSessionCookie } from "../../../cookies";
 import type { SymmetricDecryptOptions } from "../../../crypto";
 import { symmetricDecrypt } from "../../../crypto";
 import { shouldRequirePassword } from "../../../utils/password";
@@ -12,6 +11,7 @@ import { PACKAGE_VERSION } from "../../../version";
 import type { BackupCodeOptions } from "../backup-codes";
 import { DEFAULT_TWO_FACTOR_ALLOWED_ATTEMPTS } from "../constant";
 import { TWO_FACTOR_ERROR_CODES } from "../error-code";
+import { replaceSession } from "../session";
 import type {
 	TwoFactorProvider,
 	TwoFactorTable,
@@ -23,6 +23,9 @@ import {
 	resetTwoFactorFailures,
 	verifyTwoFactor,
 } from "../verify-two-factor";
+import { claimTOTPStep, findTOTPSteps } from "./single-use";
+
+export type TOTPAlgorithm = "SHA-1" | "SHA-256" | "SHA-512";
 
 export type TOTPOptions = {
 	/**
@@ -40,6 +43,15 @@ export type TOTPOptions = {
 	 * @default 30
 	 */
 	period?: number | undefined;
+	/**
+	 * Hash algorithm for HMAC-based TOTP generation (RFC 6238).
+	 *
+	 * Applies to every stored secret. Changing it stops existing
+	 * authenticator enrollments from producing valid codes, so users must
+	 * enroll again. Some authenticator apps support only SHA-1.
+	 * @default "SHA-1"
+	 */
+	algorithm?: TOTPAlgorithm | undefined;
 	/**
 	 * Backup codes configuration
 	 */
@@ -95,12 +107,20 @@ const verifyTOTPBodySchema = z.object({
 		.optional(),
 });
 
-export const totp2fa = (options?: TOTPOptions | undefined) => {
-	const opts = {
-		...options,
+export function resolveTOTPOptions(options?: TOTPOptions | undefined): {
+	digits: 6 | 8;
+	period: number;
+	hash: TOTPAlgorithm;
+} {
+	return {
 		digits: options?.digits || 6,
 		period: options?.period || 30,
+		hash: options?.algorithm || "SHA-1",
 	};
+}
+
+export const totp2fa = (options?: TOTPOptions | undefined) => {
+	const otpOptions = resolveTOTPOptions(options);
 	const passwordSchema = z.string().meta({
 		description: "User password",
 	});
@@ -152,10 +172,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					code: "TOTP_NOT_CONFIGURED",
 				});
 			}
-			const code = await createOTP(ctx.body.secret, {
-				period: opts.period,
-				digits: opts.digits,
-			}).totp();
+			const code = await createOTP(ctx.body.secret, otpOptions).totp();
 			return { code };
 		},
 	);
@@ -231,10 +248,10 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 				}
 				await ctx.context.password.checkPassword(user.id, ctx);
 			}
-			const totpURI = createOTP(secret, {
-				digits: opts.digits,
-				period: opts.period,
-			}).url(options?.issuer || ctx.context.appName, user.email);
+			const totpURI = createOTP(secret, otpOptions).url(
+				options?.issuer || ctx.context.appName,
+				user.email,
+			);
 			return {
 				totpURI,
 			};
@@ -318,10 +335,23 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					key: ctx.context.secretConfig,
 					data: twoFactor.secret,
 				});
-				status = await createOTP(decrypted, {
-					period: opts.period,
-					digits: opts.digits,
-				}).verify(ctx.body.code);
+				const steps = await findTOTPSteps(
+					createOTP(decrypted, otpOptions),
+					ctx.body.code,
+					otpOptions.period,
+				);
+				// A code whose step was already used fails like a wrong code.
+				status = steps.length > 0;
+				for (const step of steps) {
+					status =
+						status &&
+						(await claimTOTPStep(ctx, {
+							twoFactorId: twoFactor.id,
+							userId: user.id,
+							step,
+							period: otpOptions.period,
+						}));
+				}
 			} catch (error) {
 				// A server error before the code is checked must not spend the slot.
 				await attempt?.restore();
@@ -353,17 +383,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 							twoFactorEnabled: true,
 						},
 					);
-					const newSession = await ctx.context.internalAdapter.createSession(
-						user.id,
-						false,
-						activeSession,
-					);
-
-					await setSessionCookie(ctx, {
-						session: newSession,
-						user: updatedUser,
-					});
-					await ctx.context.internalAdapter.deleteSession(activeSession.token);
+					await replaceSession(ctx, activeSession, updatedUser);
 				}
 				// Mark verified only after all session operations succeed.
 				// This keeps the gate on twoFactorEnabled (retry-safe) and ensures

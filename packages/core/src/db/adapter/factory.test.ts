@@ -97,6 +97,50 @@ describe("createAdapterFactory model identity", () => {
 	});
 });
 
+describe("createAdapterFactory fallback join", () => {
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12064
+	 */
+	it("reports a failed join query only through the configured logger", async ({
+		onTestFinished,
+	}) => {
+		const driverError = new Error('select from "user" where id = user-id');
+		const log = vi.fn();
+		const consoleError = vi
+			.spyOn(console, "error")
+			.mockImplementation(() => {});
+		onTestFinished(() => consoleError.mockRestore());
+		const adapter = createAdapterFactory<BetterAuthOptions>({
+			config: { adapterId: "test-adapter" },
+			adapter: () =>
+				createCustomAdapter({
+					findOne: async <T>({
+						model,
+					}: Parameters<CustomAdapter["findOne"]>[0]) => {
+						if (model === "user") throw driverError;
+						return { id: "session-id", userId: "user-id" } as T;
+					},
+				}),
+		})({
+			logger: { log },
+		});
+
+		await expect(
+			adapter.findOne({
+				model: "session",
+				where: [{ field: "id", value: "session-id" }],
+				join: { user: true },
+			}),
+		).rejects.toBe(driverError);
+		expect(log).toHaveBeenCalledWith(
+			"error",
+			expect.any(String),
+			expect.anything(),
+		);
+		expect(consoleError).not.toHaveBeenCalled();
+	});
+});
+
 describe("createAdapterFactory atomic primitives", () => {
 	it("delegates consumeOne to the native adapter with transformed where and output", async () => {
 		const adapter = createTestAdapter({
@@ -240,6 +284,81 @@ describe("createAdapterFactory atomic primitives", () => {
 		).rejects.toThrow(/resolved to an empty update/);
 	});
 
+	it("rejects incrementing and setting the same field before writing", async () => {
+		const incrementOne = vi.fn(async () => null);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ incrementOne }),
+		});
+
+		await expect(
+			adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "identifier", value: "token" }],
+				increment: { attempts: 1 },
+				set: { attempts: 5 },
+			}),
+		).rejects.toThrow(/cannot both increment and set "attempts"/);
+		expect(incrementOne).not.toHaveBeenCalled();
+	});
+
+	it("increments a field whose onUpdate value would set the same column", async () => {
+		const incrementOne = vi.fn(async () => null);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ incrementOne }),
+			options: {
+				verification: {
+					additionalFields: {
+						attempts: {
+							type: "number",
+							required: false,
+							fieldName: "attempt_count",
+							onUpdate: () => 0,
+						},
+					},
+				},
+			},
+		});
+
+		await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "identifier", value: "token" }],
+			increment: { attempts: 1 },
+			set: { value: "next" },
+		});
+
+		expect(incrementOne).toHaveBeenCalledOnce();
+		expect(incrementOne).toHaveBeenCalledWith(
+			expect.objectContaining({
+				increment: { attempt_count: 1 },
+				set: expect.not.objectContaining({ attempt_count: expect.anything() }),
+			}),
+		);
+		expect(incrementOne).toHaveBeenCalledWith(
+			expect.objectContaining({
+				set: expect.objectContaining({ value: "next" }),
+			}),
+		);
+	});
+
+	it.for([Number.POSITIVE_INFINITY, Number.NaN])(
+		"rejects a non-finite delta (%s) before writing",
+		async (delta) => {
+			const incrementOne = vi.fn(async () => null);
+			const adapter = createTestAdapter({
+				adapter: createCustomAdapter({ incrementOne }),
+			});
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "identifier", value: "token" }],
+					increment: { attempts: delta },
+				}),
+			).rejects.toThrow(/finite increments, but "attempts"/);
+			expect(incrementOne).not.toHaveBeenCalled();
+		},
+	);
+
 	it("throws a clear error when updateMany does not return a finite count", async () => {
 		const adapter = createTestAdapter({
 			adapter: createCustomAdapter({
@@ -332,6 +451,46 @@ describe("createAdapterFactory where value coercion", () => {
 				},
 			],
 		]);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/pull/12389#discussion_r4531585767
+ */
+describe("createAdapterFactory serial id where values", () => {
+	it("keeps null for id and reference fields instead of coercing it to 0", async () => {
+		const seenWhere: CleanedWhere[][] = [];
+		const adapter = createAdapterFactory({
+			config: { adapterId: "test-adapter", adapterName: "Test Adapter" },
+			adapter: () =>
+				createCustomAdapter({
+					findMany: async <T>(
+						params: Parameters<CustomAdapter["findMany"]>[0],
+					) => {
+						if (params.where) seenWhere.push(params.where);
+						return [] as T[];
+					},
+				}),
+		})({ advanced: { database: { generateId: "serial" } } });
+
+		await adapter.findMany({
+			model: "session",
+			where: [{ field: "userId", operator: "ne", value: null }],
+		});
+		await adapter.findMany({
+			model: "session",
+			where: [{ field: "userId", value: "2" }],
+		});
+		await adapter.findMany({
+			model: "session",
+			where: [{ field: "id", operator: "ne", value: null }],
+		});
+		await adapter.findMany({
+			model: "session",
+			where: [{ field: "id", value: "3" }],
+		});
+
+		expect(seenWhere.map(([w]) => w!.value)).toEqual([null, 2, null, 3]);
 	});
 });
 
@@ -582,6 +741,22 @@ describe("legacy adapter atomic fallbacks", () => {
 		await expect(
 			first.incrementOne({ ...request, increment: { attempts: 1 } }),
 		).rejects.toThrow(/contention/);
+	});
+	it("returns null when the guard stops matching during the last attempt", async ({
+		onTestFinished,
+	}) => {
+		const { db, raw, first } = setup(onTestFinished);
+		let writes = 0;
+		raw.updateMany = async () => {
+			writes++;
+			// Every write loses; the final one loses because the row is gone.
+			if (writes === 5) db.exec("DELETE FROM verification");
+			return 0;
+		};
+		await expect(
+			first.incrementOne({ ...request, increment: { attempts: 1 } }),
+		).resolves.toBeNull();
+		expect(writes).toBe(5);
 	});
 	it.for([2, -1, 0.5, Number.NaN])(
 		"rejects invalid affected counts (%s)",

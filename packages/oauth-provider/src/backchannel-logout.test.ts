@@ -9,6 +9,7 @@ import {
 import {
 	authorizationCodeRequest,
 	createAuthorizationURL,
+	refreshAccessTokenRequest,
 } from "@better-auth/core/oauth2";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { createAuthClient } from "better-auth/client";
@@ -31,7 +32,22 @@ import {
 } from "vitest";
 import * as z from "zod";
 import { oauthProviderClient } from "./client";
+import { checkBackchannelLogoutTarget } from "./logout";
 import { oauthProvider } from "./oauth";
+
+const { lookupMock } = vi.hoisted(() => ({
+	lookupMock:
+		vi.fn<
+			(
+				hostname: string,
+				options?: { all?: boolean },
+			) => Promise<Array<{ address: string; family: number }>>
+		>(),
+}));
+
+vi.mock("node:dns/promises", () => ({
+	lookup: lookupMock,
+}));
 
 interface ReceivedLogoutRequest {
 	contentType: string | undefined;
@@ -44,7 +60,7 @@ interface ReceivedLogoutRequest {
  * returns a configurable status, with optional artificial latency.
  */
 async function startMockRp(
-	options: { status?: number; delayMs?: number } = {},
+	options: { status?: number; delayMs?: number; location?: string } = {},
 ) {
 	const received: ReceivedLogoutRequest[] = [];
 	const server = createServer((req, res) => {
@@ -63,6 +79,7 @@ async function startMockRp(
 				await new Promise((r) => setTimeout(r, options.delayMs));
 			}
 			res.statusCode = options.status ?? 200;
+			if (options.location) res.setHeader("location", options.location);
 			res.end();
 		});
 	});
@@ -106,6 +123,7 @@ describe("oauth back-channel logout", async () => {
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: baseUrl,
+		trustedOrigins: ["https://trusted-rp.example.com"],
 		database: memoryAdapter(database),
 		databaseHooks: {
 			session: {
@@ -230,6 +248,8 @@ describe("oauth back-channel logout", async () => {
 	});
 	beforeEach(async () => {
 		shouldVetoSessionDeletion = false;
+		lookupMock.mockReset();
+		lookupMock.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
 		rp = await startMockRp();
 		const networkFetch = globalThis.fetch.bind(globalThis);
 		vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
@@ -239,11 +259,17 @@ describe("oauth back-channel logout", async () => {
 					: input instanceof URL
 						? input.href
 						: input.url;
-			if (requestedUrl.startsWith(rp.publicUrl)) {
-				return networkFetch(
-					`${rp.url}${requestedUrl.slice(rp.publicUrl.length)}`,
-					init,
-				);
+			for (const prefix of [
+				rp.publicUrl,
+				"https://93.184.216.34",
+				"https://trusted-rp.example.com",
+			]) {
+				if (requestedUrl.startsWith(prefix)) {
+					return networkFetch(
+						`${rp.url}${requestedUrl.slice(prefix.length)}`,
+						init,
+					);
+				}
 			}
 			return networkFetch(input, init);
 		});
@@ -545,27 +571,46 @@ describe("oauth back-channel logout", async () => {
 		expect(rp.received).toHaveLength(1);
 	});
 
-	it("marks non-offline_access access + refresh tokens revoked, preserves offline_access refresh tokens", async () => {
+	it("revokes access tokens and non-offline_access refresh tokens, and preserves offline_access refresh tokens", async () => {
 		const oauthClient = await registerClient();
+		const tokens = await issueTokens({ client: oauthClient });
+
+		// Narrowing the scope on a refresh leaves a session-bound refresh token
+		// without offline_access.
+		const { body, headers: refreshHeaders } = await refreshAccessTokenRequest({
+			refreshToken: tokens.refresh_token!,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret!,
+				redirectURI: `${rp.url}/callback`,
+			},
+			extraParams: { scope: "openid email profile" },
+		});
+		const narrowed = await client.$fetch<{ refresh_token?: string }>(
+			"/oauth2/token",
+			{ method: "POST", body, headers: refreshHeaders },
+		);
+		expect(narrowed.error).toBeNull();
 		await issueTokens({ client: oauthClient });
 
 		const ctx = await auth.$context;
-
-		const accessBefore = await ctx.adapter.findMany<{ revoked?: Date | null }>({
-			model: "oauthAccessToken",
-			where: [{ field: "clientId", value: oauthClient.client_id }],
-		});
-		const refreshBefore = await ctx.adapter.findMany<{
-			revoked?: Date | null;
-			scopes: string[];
-		}>({
+		type RefreshRow = { id: string; revoked?: Date | null; scopes: string[] };
+		const refreshBefore = await ctx.adapter.findMany<RefreshRow>({
 			model: "oauthRefreshToken",
 			where: [{ field: "clientId", value: oauthClient.client_id }],
 		});
-		expect(accessBefore.length).toBeGreaterThan(0);
-		expect(refreshBefore.length).toBeGreaterThan(0);
-		for (const t of accessBefore) expect(t.revoked ?? null).toBeNull();
-		for (const t of refreshBefore) expect(t.revoked ?? null).toBeNull();
+		const narrowedRow = refreshBefore.find(
+			(t) => !t.scopes.includes("offline_access"),
+		);
+		expect(narrowedRow).toBeDefined();
+
+		const liveOfflineIds = (rows: RefreshRow[]) =>
+			rows
+				.filter((row) => row.scopes.includes("offline_access") && !row.revoked)
+				.map((row) => row.id)
+				.sort();
+		const offlineBefore = liveOfflineIds(refreshBefore);
+		expect(offlineBefore.length).toBeGreaterThan(0);
 
 		await client.signOut({ fetchOptions: { headers } });
 		await waitForDispatches();
@@ -574,22 +619,15 @@ describe("oauth back-channel logout", async () => {
 			model: "oauthAccessToken",
 			where: [{ field: "clientId", value: oauthClient.client_id }],
 		});
-		const refreshAfter = await ctx.adapter.findMany<{
-			revoked?: Date | null;
-			scopes: string[];
-		}>({
+		const refreshAfter = await ctx.adapter.findMany<RefreshRow>({
 			model: "oauthRefreshToken",
 			where: [{ field: "clientId", value: oauthClient.client_id }],
 		});
 		for (const t of accessAfter) expect(t.revoked).toBeInstanceOf(Date);
-		// Offline access refresh tokens must survive (spec §2.7)
-		for (const t of refreshAfter) {
-			if (t.scopes.includes("offline_access")) {
-				expect(t.revoked ?? null).toBeNull();
-			} else {
-				expect(t.revoked).toBeInstanceOf(Date);
-			}
-		}
+		expect(
+			refreshAfter.find((t) => t.id === narrowedRow!.id)?.revoked,
+		).toBeInstanceOf(Date);
+		expect(liveOfflineIds(refreshAfter)).toEqual(offlineBefore);
 	});
 
 	it("revokes access tokens on session end even when no refresh token was issued", async () => {
@@ -654,6 +692,37 @@ describe("oauth back-channel logout", async () => {
 		expect(rp.received).toHaveLength(1);
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11328
+	 */
+	it("delivers the logout token on runtimes without redirect: error", async () => {
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+		// Cloudflare Workers only accepts "follow" and "manual".
+		const routedFetch = globalThis.fetch;
+		vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+			if (init?.redirect !== "manual") {
+				return Promise.reject(new TypeError("Invalid redirect value"));
+			}
+			return routedFetch(input, init);
+		});
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(1);
+	});
+
+	it("does not follow a redirect from the back-channel logout URI", async () => {
+		await rp.close();
+		rp = await startMockRp({ status: 307, location: "/followed" });
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(1);
+	});
+
 	it("isolates a malformed pairwise client from revocation and healthy RP delivery", async () => {
 		const healthyClient = await registerClient();
 		const malformedClient = await registerClient({ subject_type: "pairwise" });
@@ -681,6 +750,83 @@ describe("oauth back-channel logout", async () => {
 				expect(token.revoked).toBeInstanceOf(Date);
 			}
 		}
+	});
+
+	it("skips delivery when the host resolves to a loopback or private address and still revokes tokens", async () => {
+		lookupMock.mockResolvedValue([
+			{ address: "93.184.216.34", family: 4 },
+			{ address: "127.0.0.1", family: 4 },
+		]);
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(0);
+		const tokens = await readClientTokenRevocation(oauthClient.client_id);
+		expect(tokens.accessTokens.length).toBeGreaterThan(0);
+		for (const token of tokens.accessTokens) {
+			expect(token.revoked).toBeInstanceOf(Date);
+		}
+	});
+
+	it("skips delivery when DNS lookup fails", async () => {
+		lookupMock.mockRejectedValue(
+			Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }),
+		);
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(0);
+		const tokens = await readClientTokenRevocation(oauthClient.client_id);
+		expect(tokens.accessTokens.length).toBeGreaterThan(0);
+		for (const token of tokens.accessTokens) {
+			expect(token.revoked).toBeInstanceOf(Date);
+		}
+	});
+
+	it("delivers normally to a public IP literal without DNS lookup", async () => {
+		const oauthClient = await registerClient({
+			backchannel_logout_uri: "https://93.184.216.34/logout/backchannel",
+		});
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+		await waitForDispatches();
+
+		expect(rp.received).toHaveLength(1);
+		expect(lookupMock).not.toHaveBeenCalled();
+	});
+
+	it("skips cleanly without hanging when the abort signal is already aborted", async () => {
+		lookupMock.mockImplementation(() => new Promise(() => {}));
+		const ctx = await auth.$context;
+
+		const rejection = await checkBackchannelLogoutTarget(
+			"https://rp.example.com/logout/backchannel",
+			ctx,
+			AbortSignal.abort(),
+		);
+
+		expect(rejection).toContain("aborted");
+		expect(lookupMock).not.toHaveBeenCalled();
+	});
+
+	it("skips DNS resolution for a trusted origin", async () => {
+		lookupMock.mockResolvedValue([{ address: "10.0.0.1", family: 4 }]);
+		const oauthClient = await registerClient({
+			backchannel_logout_uri:
+				"https://trusted-rp.example.com/logout/backchannel",
+		});
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+		await waitForDispatches();
+
+		expect(rp.received).toHaveLength(1);
+		expect(lookupMock).not.toHaveBeenCalled();
 	});
 });
 

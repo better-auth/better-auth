@@ -3,14 +3,15 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import type { User } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { createEmailVerificationToken } from "../../api";
-import { getSessionFromCtx } from "../../api/routes/session";
 import { setSessionCookie } from "../../cookies";
 import { mergeSchema, parseUserOutput } from "../../db";
 import type { InferOptionSchema } from "../../types/plugins";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { assertPasswordNotTooLong } from "../../utils/password";
 import { PACKAGE_VERSION } from "../../version";
 import { USERNAME_ERROR_CODES as ERROR_CODES } from "./error-codes";
@@ -259,7 +260,7 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 											await validateUsername(
 												username,
 												displayUsername,
-												ctx.adapter,
+												await getCurrentAdapter(ctx.adapter),
 											);
 										}
 
@@ -305,16 +306,52 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 										currentPath &&
 										pathsWithHttpHookValidation.includes(currentPath);
 
+									// The username arrives normalized, and that can be an empty string.
+									if (
+										typeof username === "string" &&
+										currentPath === "/update-user"
+									) {
+										const session = context?.context?.session;
+										const normalizedUsername = normalizer(username);
+										if (
+											options?.immutableUsername &&
+											session?.user.username &&
+											session.user.username !== normalizedUsername
+										) {
+											throw APIError.from(
+												"BAD_REQUEST",
+												ERROR_CODES.USERNAME_IS_IMMUTABLE,
+											);
+										}
+										const adapter = await getCurrentAdapter(ctx.adapter);
+										const existingUser = await adapter.findOne<User>({
+											model: "user",
+											where: [
+												{
+													field: "username",
+													value: normalizedUsername,
+												},
+											],
+										});
+										if (existingUser && existingUser.id !== session?.user.id) {
+											throw APIError.from(
+												"BAD_REQUEST",
+												ERROR_CODES.USERNAME_IS_ALREADY_TAKEN,
+											);
+										}
+									}
+
 									if (username) {
 										if (!skipValidation) {
-											const currentUserId =
-												context?.context?.session?.user?.id ||
-												("id" in user ? (user.id as string) : null);
+											const targetUserId =
+												currentPath === "/admin/update-user"
+													? context?.body.userId
+													: (context?.context.session?.user.id ?? user.id);
 											await validateUsername(
 												username,
 												displayUsername,
-												ctx.adapter,
-												currentUserId,
+												await getCurrentAdapter(ctx.adapter),
+												targetUserId,
 											);
 										}
 
@@ -491,6 +528,7 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 						}
 
 						if (ctx.context.options?.emailVerification?.sendOnSignIn) {
+							assertCredentialLinkAuthority(ctx.context);
 							const token = await createEmailVerificationToken(
 								ctx.context.secret,
 								user.email,
@@ -600,7 +638,7 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 					},
 					handler: createAuthMiddleware(async (ctx) => {
 						if (
-							typeof ctx.body.displayUsername !== "string" ||
+							typeof ctx.body?.displayUsername !== "string" ||
 							ctx.body.username !== undefined
 						) {
 							return;
@@ -621,50 +659,26 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 						);
 					},
 					handler: createAuthMiddleware(async (ctx) => {
-						const username = ctx.body.username;
+						const username = ctx.body?.username;
 
 						if (username !== undefined && typeof username === "string") {
 							const validationError = await validateUsernameValue(username);
 							if (validationError) {
 								throw APIError.from("BAD_REQUEST", validationError);
 							}
-							const normalizedUsername = normalizer(username);
-							const session =
-								ctx.path === "/update-user"
-									? await getSessionFromCtx(ctx)
-									: null;
-
-							if (ctx.path === "/update-user" && options?.immutableUsername) {
-								const hasUsername = !!session?.user.username;
-								const usernamesDiffer =
-									session?.user.username !== normalizedUsername;
-								if (hasUsername && usernamesDiffer) {
-									throw APIError.from(
-										"BAD_REQUEST",
-										ERROR_CODES.USERNAME_IS_IMMUTABLE,
-									);
-								}
-							}
-
-							const existingUser = await ctx.context.adapter.findOne<User>({
-								model: "user",
-								where: [
-									{
-										field: "username",
-										value: normalizedUsername,
-									},
-								],
-							});
-
-							if (ctx.path === "/sign-up/email" && existingUser) {
-								throw APIError.from(
-									"BAD_REQUEST",
-									ERROR_CODES.USERNAME_IS_ALREADY_TAKEN,
-								);
-							}
-
-							if (ctx.path === "/update-user" && existingUser) {
-								if (!session || existingUser.id !== session.user.id) {
+							// `/update-user` checks the username against the session in the
+							// user update hook, where the endpoint has already resolved it.
+							if (ctx.path === "/sign-up/email") {
+								const existingUser = await ctx.context.adapter.findOne<User>({
+									model: "user",
+									where: [
+										{
+											field: "username",
+											value: normalizer(username),
+										},
+									],
+								});
+								if (existingUser) {
 									throw APIError.from(
 										"BAD_REQUEST",
 										ERROR_CODES.USERNAME_IS_ALREADY_TAKEN,
@@ -678,10 +692,10 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 						}
 
 						const displayUsername =
-							typeof ctx.body.displayUsername === "string" &&
+							typeof ctx.body?.displayUsername === "string" &&
 							options?.validationOrder?.displayUsername === "post-normalization"
 								? displayUsernameNormalizer(ctx.body.displayUsername)
-								: ctx.body.displayUsername;
+								: ctx.body?.displayUsername;
 
 						if (
 							displayUsername !== undefined &&
@@ -708,7 +722,7 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 						if (!includeDisplayUsername) {
 							return;
 						}
-						if (ctx.body.username && !ctx.body.displayUsername) {
+						if (ctx.body?.username && !ctx.body.displayUsername) {
 							ctx.body.displayUsername = ctx.body.username;
 						}
 					}),

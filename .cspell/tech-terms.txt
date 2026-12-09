@@ -9,6 +9,7 @@ seqno
 MyISAM
 attnum
 attrelid
+atttypid
 indisunique
 indisvalid
 indexrelid
@@ -84,3 +85,4 @@ styl
 vbscript
 unvalidated
 describedby
+trixie

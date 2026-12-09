@@ -3,6 +3,7 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import * as z from "zod";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { getDate } from "../../utils/date";
 import {
 	assertPasswordNotTooLong,
@@ -101,6 +102,7 @@ export const requestPasswordReset = createAuthEndpoint(
 				code: "RESET_PASSWORD_DISABLED",
 			});
 		}
+		assertCredentialLinkAuthority(ctx.context);
 		const { email, redirectTo } = ctx.body;
 
 		const user = await ctx.context.internalAdapter.findUserByEmail(email, {
@@ -129,11 +131,24 @@ export const requestPasswordReset = createAuthEndpoint(
 			"sec",
 		);
 		const verificationToken = generateId(24);
-		await ctx.context.internalAdapter.createVerificationValue({
-			value: user.user.id,
-			identifier: `reset-password:${verificationToken}`,
-			expiresAt,
-		});
+		const verification =
+			await ctx.context.internalAdapter.createVerificationValue({
+				value: user.user.id,
+				identifier: `reset-password:${verificationToken}`,
+				expiresAt,
+			});
+		// A vetoed token is not sent, and the response matches the one for an
+		// unknown email so it does not reveal that the account exists.
+		if (!verification) {
+			ctx.context.logger.warn(
+				"Reset Password: a verification hook vetoed the reset token",
+			);
+			return ctx.json({
+				status: true,
+				message:
+					"If this email exists in our system, check your email for the reset link",
+			});
+		}
 		const callbackURL = redirectTo ? encodeURIComponent(redirectTo) : "";
 		const url = `${ctx.context.baseURL}/reset-password/${verificationToken}?callbackURL=${callbackURL}`;
 		await ctx.context.runInBackgroundOrAwait(

@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
@@ -217,6 +218,37 @@ describe("session", async () => {
 			status: 403,
 			statusText: "FORBIDDEN",
 			code: "SESSION_NOT_FRESH",
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10716
+	 */
+	it("gets the session when a user field references an app table", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			database: memoryAdapter({
+				user: [],
+				account: [],
+				session: [],
+				verification: [],
+			}),
+			user: {
+				additionalFields: {
+					roleId: {
+						type: "string",
+						required: false,
+						references: {
+							model: "roles",
+							field: "id",
+						},
+					},
+				},
+			},
+		});
+		const { headers } = await signInWithTestUser();
+
+		await expect(auth.api.getSession({ headers })).resolves.toMatchObject({
+			session: { id: expect.any(String) },
 		});
 	});
 
@@ -750,6 +782,95 @@ describe("session", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12301
+ */
+describe("revoke-session when the session is not deleted", () => {
+	// restoreAllMocks would also undo spies other describes create at collection time.
+	const spies: { mockRestore: () => void }[] = [];
+	afterEach(() => {
+		for (const spy of spies.splice(0)) spy.mockRestore();
+	});
+
+	async function revokeFromAnotherDevice(
+		options: Parameters<typeof getTestInstance>[0] = {},
+		beforeRevoke?: (
+			auth: Awaited<ReturnType<typeof getTestInstance>>["auth"],
+		) => void | Promise<void>,
+	) {
+		const { auth, client, signInWithTestUser } = await getTestInstance(options);
+		const actingDevice = await signInWithTestUser();
+		const targetDevice = await signInWithTestUser();
+		const target = await auth.api.getSession({
+			headers: targetDevice.headers,
+		});
+		expect(target?.session.token).toEqual(expect.any(String));
+
+		await beforeRevoke?.(auth);
+		const response = await client.revokeSession({
+			token: target!.session.token,
+			fetchOptions: { headers: actingDevice.headers },
+		});
+		const remaining = await auth.api.getSession({
+			headers: targetDevice.headers,
+		});
+		return { response, remaining };
+	}
+
+	it("does not report success when a delete.before hook vetoes the deletion", async () => {
+		const { response, remaining } = await revokeFromAnotherDevice({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async () => false,
+					},
+				},
+			},
+		});
+
+		expect(remaining).not.toBeNull();
+		expect(response.data?.status).not.toBe(true);
+	});
+
+	it("does not report success when the session lookup before the delete fails", async () => {
+		let failed = false;
+		const { response, remaining } = await revokeFromAnotherDevice(
+			{},
+			async (auth) => {
+				// Fail at the driver so the fault reaches the lookup wherever it runs.
+				const { options } = await auth.$context;
+				const sqlite = options.database as DatabaseSync;
+				const prepare = sqlite.prepare.bind(sqlite);
+				const spy = vi
+					.spyOn(sqlite, "prepare")
+					.mockImplementation((sql: string) => {
+						if (
+							!failed &&
+							sql ===
+								'select "primary".* from (select * from "session" where "session"."token" = ? limit ?) as "primary"'
+						) {
+							failed = true;
+							throw new Error("database read timed out");
+						}
+						return prepare(sql);
+					});
+				spies.push(spy);
+			},
+		);
+
+		expect(failed).toBe(true);
+		expect(remaining).not.toBeNull();
+		expect(response.data?.status).not.toBe(true);
+	});
+
+	it("reports success and ends the session when the deletion succeeds", async () => {
+		const { response, remaining } = await revokeFromAnotherDevice();
+
+		expect(response.data).toMatchObject({ status: true });
+		expect(remaining).toBeNull();
+	});
+});
+
 describe("session storage", async () => {
 	const store = new Map<string, string>();
 	const { client, signInWithTestUser } = await getTestInstance({
@@ -834,7 +955,9 @@ describe("session storage", async () => {
 			expect(res.data?.status).toBe(true);
 			const response = await client.listSessions();
 			expect(response.data).toBe(null);
-			expect(store.size).toBe(0);
+			expect([...store.keys()]).toEqual([
+				`revoked-session-${session.data!.session.token}`,
+			]);
 		});
 	});
 
@@ -946,6 +1069,29 @@ describe("cookie cache", () => {
 		expect(cached.data).toEqual(refreshed.data);
 		expect(findOne).toHaveBeenCalledOnce();
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11690
+	 */
+	it.for(["/revoke-session", "/revoke-sessions"])(
+		"stops serving the caller's cached session after %s",
+		async (path) => {
+			const { client, headers, cookieSetter } = await createCachedSession();
+			const cached = await client.getSession({ fetchOptions: { headers } });
+
+			await client.$fetch(path, {
+				method: "POST",
+				body: {
+					token: cached.data?.session.token,
+				},
+				headers,
+				onSuccess: cookieSetter(headers),
+			});
+
+			const session = await client.getSession({ fetchOptions: { headers } });
+			expect(session.data).toBeNull();
+		},
+	);
 });
 
 describe("cookie cache with JWT strategy", async () => {
@@ -1125,7 +1271,9 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 				refreshCache: false,
 			},
 		},
-		plugins: [jwt({ sessionCookieCache: true })],
+		// The `set-auth-jwt` header re-checks cached sessions against the store,
+		// so it is off to observe the cookie cache alone.
+		plugins: [jwt({ sessionCookieCache: true, disableSettingJwtHeader: true })],
 	});
 	const ctx = await auth.$context;
 
@@ -2456,6 +2604,42 @@ describe("deferSessionRefresh", async () => {
 				method: "POST",
 			}),
 		).rejects.toThrow("POST method requires deferSessionRefresh to be enabled");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10588
+	 */
+	it("should accept a refresh POST whose empty body arrives as a stream", async () => {
+		const { auth, testUser } = await getTestInstance({
+			session: {
+				deferSessionRefresh: true,
+			},
+		});
+		const signInRes = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+			},
+			returnHeaders: true,
+		});
+
+		// Next.js and Nuxt hand a bodyless POST to the handler as an empty stream.
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				method: "POST",
+				headers: {
+					cookie: signInRes.headers.getSetCookie()[0]!,
+				},
+				body: new ReadableStream({
+					start(controller) {
+						controller.close();
+					},
+				}),
+				duplex: "half",
+			} as RequestInit),
+		);
+
+		expect(res.status).toBe(200);
 	});
 
 	it("should not delete expired session on GET when deferSessionRefresh is enabled", async () => {

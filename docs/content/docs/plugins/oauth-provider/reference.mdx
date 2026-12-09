@@ -33,7 +33,7 @@ A step between login and consent, such as choosing an organization. See [Post-lo
 
 `allowPublicClientPrelogin` <span className="opacity-70">`boolean`</span>
 
-Lets `/oauth2/public-client-prelogin` answer before sign-in when the request carries a valid signed `oauth_query`. The signed query does not limit which `client_id` is read, so every enabled client's public fields, including `contacts`, become readable without an account. Defaults to `false`.
+Lets `/oauth2/public-client-prelogin` answer before sign-in when the request carries a valid signed `oauth_query`. The requested `client_id` must match the client in the signed query. Defaults to `false`.
 
 <Accordions>
   <Accordion title="signup options">
@@ -77,9 +77,13 @@ Lets `/oauth2/public-client-prelogin` answer before sign-in when the request car
 
 Scopes clients may request. Without `openid`, the provider is OAuth only. Defaults to `["openid", "profile", "email", "offline_access"]`. See [Scopes](/docs/plugins/oauth-provider/tokens#scopes).
 
-`advertisedMetadata` <span className="opacity-70">`{ scopes_supported?, claims_supported? }`</span>
+`requireOpenId` <span className="opacity-70">`boolean`</span>
 
-Overrides what discovery advertises. Every `scopes_supported` value must be in `scopes`. See [Discovery metadata](/docs/plugins/oauth-provider/openid-connect#discovery-metadata).
+Requires every request to `/oauth2/authorize` to include the `openid` scope, so the provider only serves OpenID Connect requests there. Once the client and `redirect_uri` have been validated, a request without `openid`, or with no `scope` at all, is redirected to the client's `redirect_uri` with `invalid_scope`. The option does not apply to a device authorization request at `/device/code`. Defaults to `false`, where a request without `openid` is served as plain OAuth and a request with no `scope` falls back to the client's registered `scopes`, or to the provider's `scopes` when the client has none. `openid` must be in `scopes`, or the plugin fails at startup.
+
+`advertisedMetadata` <span className="opacity-70">`{ scopes_supported?, claims_supported?, token_endpoint_auth_methods_supported? }`</span>
+
+Overrides what the two discovery documents advertise, and can add values as well as hide them. Every `scopes_supported` value must be in `scopes`. `token_endpoint_auth_methods_supported` lists exactly the methods you set in both discovery documents, and every method must be one the server supports (`none`, the built-in confidential methods, or a method contributed through `extensions` or a companion plugin's `extendOAuthProvider` call). The list cannot be empty or repeat a method, or the plugin fails at startup. An unsupported method throws when discovery metadata is built, because companion plugins register their methods after the provider is created. Unset, `none` is listed when `allowUnauthenticatedClientRegistration` is `true` or an extension contributes client discovery, such as the [CIMD plugin](/docs/plugins/cimd). These options change only what discovery advertises. They do not change which clients the token endpoint accepts, and they do not open `/oauth2/register`. See [Discovery metadata](/docs/plugins/oauth-provider/openid-connect#discovery-metadata).
 
 `customAccessTokenClaims` <span className="opacity-70">`(info) => Awaitable<Record<string, any>>`</span>
 
@@ -110,6 +114,10 @@ Grants the token endpoint accepts. `refresh_token` requires `authorization_code`
 `validateRedirectUri` <span className="opacity-70">`(uri, registeredUris, defaultResult) => Awaitable<boolean>`</span>
 
 Replaces exact redirect URI matching. See [Custom redirect URI validation](/docs/plugins/oauth-provider/clients#custom-redirect-uri-validation).
+
+`allowInsecureRedirectUri` <span className="opacity-70">`(url: URL) => boolean`</span>
+
+Accepts `http` redirect and post-logout redirect URIs that the default policy rejects. See [HTTP redirect URIs](/docs/plugins/oauth-provider/clients#http-redirect-uris).
 
 `cachedTrustedClients` <span className="opacity-70">`Set<string>`</span>
 
@@ -167,6 +175,14 @@ Resources a registration may request. Each must be in `resources`. When both res
 
 Maximum lifetime in seconds of a `private_key_jwt` assertion. Defaults to `300`. See [Private key JWT](/docs/plugins/oauth-provider/clients#private-key-jwt).
 
+`assertionClockTolerance` <span className="opacity-70">`number`</span>
+
+Seconds of clock skew accepted on the `nbf`, `exp`, and `iat` of a `private_key_jwt` assertion. Defaults to `0`, which accepts no skew. Values above `60` are treated as `60`, and negative or non-finite values are treated as `0`. See [Private key JWT](/docs/plugins/oauth-provider/clients#private-key-jwt).
+
+`assertionSigningAlgorithms` <span className="opacity-70">`string[]`</span>
+
+JWS algorithms accepted on `private_key_jwt` assertions and listed in discovery. Defaults to `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, and `EdDSA`. Startup fails for an empty list, a repeated value, or an unsupported algorithm. See [Signing algorithms](/docs/plugins/oauth-provider/clients#signing-algorithms).
+
 `allowClientKeyRotation` <span className="opacity-70">`boolean`</span>
 
 Enables `POST /oauth2/client/rotate-keys`. Startup fails on the memory adapter or with `advanced.database.generateId: "serial"`, which cannot keep assertions single-use. Defaults to `false`. See [Rotating client keys](/docs/plugins/oauth-provider/clients#rotating-client-keys).
@@ -180,6 +196,10 @@ Protected resources seeded into `oauthResource` at startup. See [Resources](/doc
 `resourceSeedMode` <span className="opacity-70">`"insertOnly" | "merge" | "overwrite"`</span>
 
 How seeding treats existing rows: skip them, update only the configured fields, or replace them. Defaults to `"insertOnly"`.
+
+`resourceSeedScope` <span className="opacity-70">`"adapter" | "process"`</span>
+
+How long a finished seed is remembered. `"adapter"` (default) remembers it per database adapter. `"process"` remembers each seeded entry for the life of the process, for apps that build Better Auth per request, such as on Cloudflare Workers. Use `"process"` only when every instance in the process uses the same database.
 
 `enforcePerClientResources` <span className="opacity-70">`boolean`</span>
 
@@ -297,8 +317,8 @@ Paths are relative to your auth base path. "Server-only" endpoints are callable 
 
 | Method       | Path                                                     | Server method                  | Auth                                                   | Server-only |
 | ------------ | -------------------------------------------------------- | ------------------------------ | ------------------------------------------------------ | ----------- |
-| `GET`        | `/.well-known/oauth-authorization-server`                | `getOAuthServerConfig`         | None                                                   | No          |
-| `GET`        | `/.well-known/openid-configuration`                      | `getOpenIdConfig`              | None                                                   | No          |
+| `GET`        | `/.well-known/oauth-authorization-server`                | `getOAuthServerConfig`         | None                                                   | Yes         |
+| `GET`        | `/.well-known/openid-configuration`                      | `getOpenIdConfig`              | None                                                   | Yes         |
 | `GET` `POST` | `/oauth2/authorize`                                      | `oauth2Authorize`              | Session, or redirect to `loginPage`                    | No          |
 | `POST`       | `/oauth2/consent`                                        | `oauth2Consent`                | Session and signed `oauth_query`                       | No          |
 | `POST`       | `/oauth2/continue`                                       | `oauth2Continue`               | Session and signed `oauth_query`                       | No          |
@@ -338,17 +358,38 @@ The provider also serves both well-known documents at their issuer-relative path
 
 Errors use the [RFC 6749 §5.2](https://datatracker.ietf.org/doc/html/rfc6749#section-5.2) format. The built-in grants authenticate the client before they look up the grant, so an unknown `client_id` returns `invalid_client`, not `invalid_grant`.
 
-| Error                    | Status | Returned when                                                                                                                            |
-| ------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `invalid_request`        | 400    | A required request field is missing or malformed.                                                                                        |
-| `invalid_client`         | 400    | Client authentication failed, or the client used a method other than its registered `token_endpoint_auth_method`.                        |
-| `invalid_client`         | 401    | `client_secret_basic` authentication failed. The response carries a `WWW-Authenticate: Basic` challenge.                                 |
-| `invalid_grant`          | 400    | The code, refresh token, or PKCE verifier is invalid, expired, or issued to another client.                                              |
-| `unauthorized_client`    | 400    | The client is not registered for the grant, a public client used `client_credentials`, or the client has no `client_credentials` scopes. |
-| `unsupported_grant_type` | 400    | The grant is not in `grantTypes` and no extension handles it.                                                                            |
-| `invalid_scope`          | 400    | A requested scope is not allowed for the client, or none are allowed for a requested resource.                                           |
-| `invalid_target`         | 400    | A `resource` is unknown, disabled, or not linked to the client while `enforcePerClientResources` is on.                                  |
-| `invalid_dpop_proof`     | 400    | The DPoP proof is missing or invalid for a DPoP-bound client or resource.                                                                |
+Every 401 from an endpoint that authenticates a client or an access token carries a `WWW-Authenticate` challenge, as [RFC 9110 §15.5.2](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2) requires. A client-authentication failure that the endpoint reports as 401 carries `WWW-Authenticate: Basic realm="oauth"` ([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)). If the client sent an `Authorization` header with another scheme, the challenge names that scheme instead. When `allowUnauthenticatedClientRegistration` is off, client registration without a session or an initial access token returns 401 with a bare `Bearer` challenge.
+
+The token endpoint reports most client-authentication failures as 400 with no challenge, as [RFC 6749 §5.2](https://datatracker.ietf.org/doc/html/rfc6749#section-5.2) allows. It returns 401 with a challenge when the client authenticated through the `Authorization` header, and for a `private_key_jwt` assertion from a registered client that fails the JWT library's verification: signature, issuer, subject, audience, expiry, or not-before. Other assertion failures stay 400 with no challenge, such as an unsupported `client_assertion_type` or signing algorithm, a malformed assertion, a `client_id` that does not match the assertion, a client that is unknown, disabled, or not registered for `private_key_jwt`, client keys that are missing or cannot be fetched, a missing `exp`, an `iat` older than `assertionMaxLifetime`, an `exp` further out than `assertionMaxLifetime`, a missing `jti`, and a `jti` that was already used. The `iat` and `exp` limits each allow an extra `assertionClockTolerance` seconds. Every one of them returns the `invalid_client` error code.
+
+The response also lists `WWW-Authenticate` in `Access-Control-Expose-Headers`, so a browser client on another origin can read the challenge. Names that a hook already exposed stay in the list.
+
+The end-session endpoint does not follow the rule that every 401 carries a challenge. It authenticates with `id_token_hint`, not with an HTTP scheme. Its 401 responses carry no `WWW-Authenticate` challenge, although [RFC 9110 §15.5.2](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2) says a 401 response must carry one. The endpoint returns 401 `invalid_client` when the client has not enabled end-session, and 401 `invalid_token` for an invalid hint when no browser confirmation applies. See [RP-initiated logout](/docs/plugins/oauth-provider/openid-connect#rp-initiated-logout).
+
+The token endpoint answers a request with missing client credentials by grant:
+
+* A request that carries no client identity returns `invalid_request`. The identity can come from the form `client_id`, the `Authorization` header, or a `private_key_jwt` assertion.
+* A request that names a confidential client but sends no secret returns `invalid_client` on the `client_credentials` and `refresh_token` grants. A client registered for `private_key_jwt` that sends no valid assertion gets the same error. A valid assertion authenticates the client instead of a secret.
+* On the `authorization_code` grant, a request with a `client_id` but neither a secret, a client assertion, nor a `code_verifier` returns `invalid_request`. The endpoint checks for one of them before it looks up the client. With a `code_verifier` and no secret, a confidential client that sends no secret and no assertion gets `invalid_client`.
+
+[RFC 6749 §5.2](https://datatracker.ietf.org/doc/html/rfc6749#section-5.2) lists "no client authentication included" under `invalid_client`. The `invalid_request` answers depart from that text.
+
+| Error                    | Status | Returned when                                                                                                                                                    |
+| ------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_request`        | 400    | A required request field is missing or malformed.                                                                                                                |
+| `invalid_client`         | 400    | Client authentication failed, or the client used a method other than its registered `token_endpoint_auth_method`.                                                |
+| `invalid_client`         | 401    | `client_secret_basic` authentication failed, or a `private_key_jwt` assertion failed verification. The response carries `WWW-Authenticate: Basic realm="oauth"`. |
+| `invalid_grant`          | 400    | The code, refresh token, or PKCE verifier is invalid, expired, or issued to another client.                                                                      |
+| `invalid_user`           | 400    | The user who approved an authorization code was deleted before the code was exchanged.                                                                           |
+| `unauthorized_client`    | 400    | The client is not registered for the grant, a public client used `client_credentials`, or the client has no `client_credentials` scopes.                         |
+| `unsupported_grant_type` | 400    | The grant is not in `grantTypes` and no extension handles it.                                                                                                    |
+| `invalid_scope`          | 400    | A requested scope is not allowed for the client, or none are allowed for a requested resource.                                                                   |
+| `invalid_target`         | 400    | A `resource` is unknown, disabled, or not linked to the client while `enforcePerClientResources` is on.                                                          |
+| `invalid_dpop_proof`     | 400    | The DPoP proof is missing or invalid for a DPoP-bound client or resource.                                                                                        |
+
+Authorization codes and device codes are single-use, and the token endpoint consumes one only after the request passes validation. A request rejected for its `code_verifier`, `redirect_uri`, `resource`, client, or an invalid DPoP proof leaves the code redeemable until it expires, so the client can retry with a corrected request. The one exception is a DPoP proof whose `jti` was already used: the server records proof `jti` values after it consumes the code, so that request uses up the code and returns `invalid_dpop_proof`.
+
+Presenting an authorization code that was already redeemed returns `invalid_grant` and revokes the tokens issued from it. Two requests that redeem the same authorization code at once are handled the same way: one receives tokens, the other gets `invalid_grant`, and the losing request can revoke the tokens the first one just received.
 
 When `adminCreateOAuthClient` links resources, an invalid identifier fails validation with `VALIDATION_ERROR`, an unknown or disabled resource returns `invalid_target`, and a `resourcePrivileges` denial returns `401`. The call creates nothing in each case.
 
@@ -403,13 +444,26 @@ export const customOAuthExtension = () =>
 ```
 
 * `grants` and `clientAuthentication` must not overlap across extensions. A duplicate grant type, auth method, or assertion type fails at startup. Both are advertised in discovery.
-* `metadata` and `claims` only add keys. A key the provider owns is kept, and a key two extensions contribute resolves to the first one registered. To advertise extension claims, set `advertisedMetadata.claims_supported`.
+* `metadata` and `claims` only add keys. A key the provider owns is kept, and a key two extensions contribute resolves to the first one registered, with a logged warning. To advertise extension claims, set `advertisedMetadata.claims_supported`.
 * A `clientDiscovery` entry has a stable `id` stored as client provenance. Changing it requires migrating the owned clients, and removing it makes them fail closed.
 
 A grant handler receives `provider` (`getClient`, `authenticateClient`, `issueTokens`, `hashToken`, `validateAccessToken`, `requireActiveAccessToken`). Other endpoints get the same object from `getOAuthProviderApi(ctx, opts, grantType?)`. Without `grantType`, `issueTokens` throws. `validateAccessToken` can return an inactive payload; protected endpoints should use `requireActiveAccessToken`, which rejects inactive tokens with a bearer challenge.
 
+`requireActiveAccessToken` checks the token, not the request. For a DPoP-bound token, it returns the payload with the key thumbprint in `cnf.jkt` and does not check a DPoP proof ([RFC 9449 §6.2](https://datatracker.ietf.org/doc/html/rfc9449#section-6.2)). An endpoint that stops there accepts the token from anyone who holds it, without the client's key. After `requireActiveAccessToken` returns, call `enforceDpopBinding` from `better-auth/oauth2` on every request, as the UserInfo endpoint does. For a DPoP-bound token, it requires the `DPoP` scheme and a valid proof signed by the bound key ([RFC 9449 §7.1](https://datatracker.ietf.org/doc/html/rfc9449#section-7.1)).
+
+Pass it the payload, the request's method and `DPoP` header, and:
+
+* `authorization`: the `Authorization` header parsed with `parseAccessTokenAuthorization`. When the header is missing or its `scheme` is neither `Bearer` nor `DPoP`, reject the request before you validate the token. Pass its `token` to `requireActiveAccessToken`, because the proof's `ath` is checked against it.
+* `url`: your `baseURL` plus the part of the request path below its base path. Do not take the host from `request.url` or from forwarded headers. See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
+* `replayStore`: `createDpopReplayStore(ctx.context)`, created on each request. It records each proof where your auth instance keeps verification values, as [Verify access tokens](/docs/plugins/oauth-provider/resource-server#verify-access-tokens) describes. Without a replay store, a captured proof can be sent again within its `proofMaxAgeSeconds`.
+* `proofMaxAgeSeconds` and `signingAlgorithms`: the values from your `dpop` options.
+
+An `auth.api` call has no HTTP request to check a proof against. When `ctx.request` is missing and `getDpopJktFromPayload(payload)` returns a value, reject the call with `invalid_token`.
+
+When `enforceDpopBinding` throws, check the error with `isDpopBindingError`, and rethrow any other error. Wrap a binding error as `new APIError("UNAUTHORIZED", { error: error.code, error_description: error.message })`, pass it to [`createResourceServerChallenge`](/docs/plugins/oauth-provider/resource-server#verify-access-tokens) with your resource identifier and `{ dpopSigningAlgorithms, request: { authorizationHeader: ctx.headers?.get("authorization") } }`, and throw the result. The header form also covers an `auth.api` call, which has no `ctx.request`. Pass errors from `requireActiveAccessToken` through it too, so a client that used the `DPoP` scheme gets a `DPoP` challenge.
+
 <Callout type="warn">
-  `issueTokens` does not check that `scopes`, `user`, or `resources` are allowed for the client. Validate them in your handler before calling it.
+  `issueTokens` applies the provider's resource policy. Each resource must be registered and enabled, and linked to the client while `enforcePerClientResources` is on (the default). Each resource's `allowedScopes` also applies. It does not re-check anything else it is given. Validate the user, the client's registered scopes, and any grant-specific policy in your handler before calling it. Pass `scopes` to `authenticateClient` so a client cannot obtain scopes it was never registered for.
 </Callout>
 
 To bind a token with `cnf` ([RFC 7800 §3](https://datatracker.ietf.org/doc/html/rfc7800#section-3)), pass `confirmation` to `issueTokens` or return it from a `clientAuthentication` strategy. Claim contributors cannot set `cnf`.

@@ -1,3 +1,6 @@
+import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
+import { memoryAdapter } from "@better-auth/memory-adapter";
+import { hex } from "@better-auth/utils/hex";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAuthClient } from "../../client";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -998,5 +1001,145 @@ describe("magic link callback URL encoding", async () => {
 			returnTo: "https://example.com/resume?state=abc&step=2",
 			error: "INVALID_TOKEN",
 		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12071
+ */
+describe("magic link with ObjectId primary keys", () => {
+	const objectId = () => hex.encode(crypto.getRandomValues(new Uint8Array(12)));
+	// Stands in for Prisma on MongoDB with `@default(auto()) @db.ObjectId`:
+	// the database assigns missing ids and rejects any id that is not 24 hex.
+	const rejectNonObjectIds = <T extends DBTransactionAdapter>(
+		adapter: T,
+	): T => ({
+		...adapter,
+		create: (args) => {
+			const id = args.data.id ?? objectId();
+			if (!/^[0-9a-f]{24}$/.test(String(id))) {
+				throw new Error(`Malformed ObjectID: ${id}`);
+			}
+			return adapter.create({
+				...args,
+				data: { ...args.data, id },
+				forceAllowId: true,
+			});
+		},
+	});
+
+	it.each([
+		["database-generated ids", false],
+		["a custom ObjectId generator", () => objectId()],
+	] as const)("signs in an unverified user with %s", async (_, generateId) => {
+		let token = "";
+		const { auth } = await getTestInstance({
+			database: (options) => {
+				const adapter = memoryAdapter({
+					user: [],
+					session: [],
+					account: [],
+					verification: [],
+				})(options);
+				return {
+					...rejectNonObjectIds(adapter),
+					options: { ...adapter.options!, usesObjectIdKey: () => true },
+					transaction: (callback) =>
+						adapter.transaction((trx) => callback(rejectNonObjectIds(trx))),
+				};
+			},
+			advanced: { database: { generateId } },
+			plugins: [
+				magicLink({
+					async sendMagicLink(data) {
+						token = data.token;
+					},
+				}),
+			],
+		});
+		const email = "objectid-unverified@test.com";
+		await auth.api.signUpEmail({
+			body: { email, name: "Unverified", password: "password123" },
+		});
+		await auth.api.signInMagicLink({ body: { email }, headers: new Headers() });
+
+		const result = await auth.api.magicLinkVerify({
+			query: { token },
+			headers: new Headers(),
+		});
+
+		expect(result.user.emailVerified).toBe(true);
+	});
+});
+
+describe("magic link verify URL with basePath", () => {
+	it('builds and verifies the magic link URL when basePath is "/"', async () => {
+		let sent: VerificationEmail = { email: "", token: "", url: "" };
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://example.com",
+			basePath: "/",
+			plugins: [
+				magicLink({
+					async sendMagicLink(data) {
+						sent = data;
+					},
+				}),
+			],
+		});
+
+		const signInResponse = await auth.handler(
+			new Request("https://example.com/sign-in/magic-link", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: testUser.email,
+					callbackURL: "/dashboard",
+				}),
+			}),
+		);
+		expect(signInResponse.status).toBe(200);
+
+		const verifyURL = new URL(sent.url);
+		expect(verifyURL.origin).toBe("https://example.com");
+		expect(verifyURL.pathname).toBe("/magic-link/verify");
+		expect(verifyURL.searchParams.get("token")).toBe(sent.token);
+
+		const verifyResponse = await auth.handler(new Request(sent.url));
+		expect(verifyResponse.status).toBe(302);
+		expect(verifyResponse.headers.get("location")).toBe(
+			"https://example.com/dashboard",
+		);
+		expect(verifyResponse.headers.get("set-cookie")).toBeTruthy();
+	});
+
+	it("normalizes trailing slashes in custom basePath", async () => {
+		let sent: VerificationEmail = { email: "", token: "", url: "" };
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://example.com",
+			basePath: "/auth/",
+			plugins: [
+				magicLink({
+					async sendMagicLink(data) {
+						sent = data;
+					},
+				}),
+			],
+		});
+
+		const signInResponse = await auth.handler(
+			new Request("https://example.com/auth/sign-in/magic-link", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: testUser.email,
+				}),
+			}),
+		);
+		expect(signInResponse.status).toBe(200);
+
+		const verifyURL = new URL(sent.url);
+		expect(verifyURL.origin).toBe("https://example.com");
+		expect(verifyURL.pathname).toBe("/auth/magic-link/verify");
+		expect(verifyURL.searchParams.get("token")).toBe(sent.token);
 	});
 });

@@ -3,6 +3,7 @@ import type {
 	BetterAuthClientPlugin,
 	GenericEndpointContext,
 } from "@better-auth/core";
+import { createAuthMiddleware } from "@better-auth/core/api";
 import { runWithTransaction } from "@better-auth/core/context";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import type { JSONWebKeySet } from "jose";
@@ -11,10 +12,12 @@ import {
 	decodeJwt,
 	exportJWK,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
 	SignJWT,
 } from "jose";
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { getSessionFromCtx } from "../../api";
 import { betterAuth } from "../../auth/full";
 import { createAuthClient } from "../../client";
 import { parseCookies } from "../../cookies/cookie-utils";
@@ -25,8 +28,14 @@ import { inferAdditionalFields } from "../additional-fields/client";
 import { jwt } from ".";
 import { jwtClient } from "./client";
 import { createCookieCacheSigner } from "./cookie-cache";
+import { signJWT } from "./sign";
 import type { JWKOptions, Jwk, JwtOptions } from "./types";
 import { generateExportedKeyPair, toExpJWT } from "./utils";
+
+const mlDsaSupported = await generateKeyPair("ML-DSA-44").then(
+	() => true,
+	() => false,
+);
 
 describe("jwt", async () => {
 	// Testing the default behavior
@@ -60,6 +69,110 @@ describe("jwt", async () => {
 		});
 
 		expect(token.length).toBeGreaterThan(10);
+	});
+
+	it("does not issue a token for an expired session", async () => {
+		const { headers: expiredHeaders } = await signInWithTestUser();
+		const session = await auth.api.getSession({
+			headers: expiredHeaders,
+		});
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateSession(session!.session.token, {
+			expiresAt: new Date(Date.now() - 1000),
+		});
+
+		let token: string | null = null;
+		const result = await client.getSession({
+			fetchOptions: {
+				headers: expiredHeaders,
+				onSuccess(context) {
+					token = context.response.headers.get("set-auth-jwt");
+				},
+			},
+		});
+
+		expect(result.error).toBeNull();
+		expect(result.data).toBeNull();
+		expect(token).toBeNull();
+	});
+
+	it("does not issue a token for a session a before hook loaded and was then revoked", async () => {
+		const { client, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				jwt(),
+				{
+					id: "revoke-in-before-hook",
+					hooks: {
+						before: [
+							{
+								matcher: (ctx) => ctx.path === "/get-session",
+								handler: createAuthMiddleware(async (ctx) => {
+									const session = await getSessionFromCtx(ctx);
+									await ctx.context.internalAdapter.deleteSession(
+										session!.session.token,
+									);
+								}),
+							},
+						],
+					},
+				},
+			],
+		});
+		const { headers } = await signInWithTestUser();
+
+		let token: string | null = null;
+		const result = await client.getSession({
+			fetchOptions: {
+				headers,
+				onSuccess(context) {
+					token = context.response.headers.get("set-auth-jwt");
+				},
+			},
+		});
+
+		expect(result.error).toBeNull();
+		expect(result.data).toBeNull();
+		expect(token).toBeNull();
+	});
+
+	it("does not issue a token when the session is revoked before its refresh", async () => {
+		let revokedToken: string | null = null;
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [jwt()],
+			session: {
+				updateAge: 0,
+			},
+			databaseHooks: {
+				session: {
+					update: {
+						before: async () => {
+							if (!revokedToken) {
+								return;
+							}
+							const ctx = await auth.$context;
+							await ctx.internalAdapter.deleteSession(revokedToken);
+						},
+					},
+				},
+			},
+		});
+		const { headers } = await signInWithTestUser();
+		const session = await auth.api.getSession({
+			headers,
+			query: {
+				disableRefresh: true,
+			},
+		});
+		revokedToken = session!.session.token;
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers,
+			}),
+		);
+
+		expect(response.status).toBe(401);
+		expect(response.headers.get("set-auth-jwt")).toBeNull();
 	});
 
 	it("Client gets a token", async () => {
@@ -121,6 +234,7 @@ describe("jwt", async () => {
 
 	const algorithmsToTest: {
 		keyPairConfig: JWKOptions;
+		skip?: boolean;
 		expectedOutcome: {
 			ec: string;
 			length: number;
@@ -153,6 +267,17 @@ describe("jwt", async () => {
 		},
 		{
 			keyPairConfig: {
+				alg: "ES384",
+			},
+			expectedOutcome: {
+				ec: "EC",
+				length: 64,
+				crv: "P-384",
+				alg: "ES384",
+			},
+		},
+		{
+			keyPairConfig: {
 				alg: "ES512",
 			},
 			expectedOutcome: {
@@ -162,13 +287,18 @@ describe("jwt", async () => {
 				alg: "ES512",
 			},
 		},
+		/**
+		 * `n` lengths are the base64url form of a 3072-bit modulus.
+		 *
+		 * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+		 */
 		{
 			keyPairConfig: {
 				alg: "PS256",
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "PS256",
 			},
 		},
@@ -178,14 +308,54 @@ describe("jwt", async () => {
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "RS256",
+			},
+		},
+		/**
+		 * `pub` lengths are the base64url form of the FIPS 204 public key sizes.
+		 *
+		 * @see https://www.rfc-editor.org/rfc/rfc9964#section-5
+		 * @see https://csrc.nist.gov/pubs/fips/204/final
+		 */
+		{
+			keyPairConfig: {
+				alg: "ML-DSA-44",
+			},
+			skip: !mlDsaSupported,
+			expectedOutcome: {
+				ec: "AKP",
+				length: 1750,
+				alg: "ML-DSA-44",
+			},
+		},
+		{
+			keyPairConfig: {
+				alg: "ML-DSA-65",
+			},
+			skip: !mlDsaSupported,
+			expectedOutcome: {
+				ec: "AKP",
+				length: 2603,
+				alg: "ML-DSA-65",
+			},
+		},
+		{
+			keyPairConfig: {
+				alg: "ML-DSA-87",
+			},
+			skip: !mlDsaSupported,
+			expectedOutcome: {
+				ec: "AKP",
+				length: 3456,
+				alg: "ML-DSA-87",
 			},
 		},
 	];
 
 	for (const algorithm of algorithmsToTest) {
 		const expectedOutcome = algorithm.expectedOutcome;
+		const test = it.skipIf(algorithm.skip);
 		for (const disablePrivateKeyEncryption of [false, true]) {
 			const jwtOptions: JwtOptions = {
 				jwks: {
@@ -212,7 +382,7 @@ describe("jwt", async () => {
 					? " without private key encryption"
 					: "";
 
-				it(`${alg} algorithm${enc} can be used to generate JWKS`, async () => {
+				test(`${alg} algorithm${enc} can be used to generate JWKS`, async () => {
 					// Unit test (JWS Supported key)
 					const { publicWebKey, privateWebKey } =
 						await generateExportedKeyPair(jwtOptions);
@@ -221,6 +391,7 @@ describe("jwt", async () => {
 						if (key.x) expect(key.x).toHaveLength(expectedOutcome.length);
 						if (key.y) expect(key.y).toHaveLength(expectedOutcome.length);
 						if (key.n) expect(key.n).toHaveLength(expectedOutcome.length);
+						if (key.pub) expect(key.pub).toHaveLength(expectedOutcome.length);
 					}
 
 					// Functional test (JWKS)
@@ -235,6 +406,8 @@ describe("jwt", async () => {
 						expect(jwks.keys.at(0)?.y).toHaveLength(expectedOutcome.length);
 					if (jwks.keys.at(0)?.n)
 						expect(jwks?.keys.at(0)?.n).toHaveLength(expectedOutcome.length);
+					if (jwks.keys.at(0)?.pub)
+						expect(jwks.keys.at(0)?.pub).toHaveLength(expectedOutcome.length);
 				});
 
 				const client = createAuthClient({
@@ -248,7 +421,7 @@ describe("jwt", async () => {
 				});
 				let headers: Headers | undefined = undefined;
 
-				it(`${alg} algorithm${enc}: Client can sign in`, async () => {
+				test(`${alg} algorithm${enc}: Client can sign in`, async () => {
 					try {
 						const { headers: heads } = await signInWithTestUser();
 						headers = heads;
@@ -259,7 +432,7 @@ describe("jwt", async () => {
 					}
 				});
 
-				it(`${alg} algorithm${enc}: Client gets a token`, async () => {
+				test(`${alg} algorithm${enc}: Client gets a token`, async () => {
 					const token = await client.token({
 						fetchOptions: {
 							headers,
@@ -269,7 +442,7 @@ describe("jwt", async () => {
 					expect(token.data?.token).toBeDefined();
 				});
 
-				it(`${alg} algorithm${enc}: Client gets a token from session`, async () => {
+				test(`${alg} algorithm${enc}: Client gets a token from session`, async () => {
 					let token = "";
 					await client.getSession({
 						fetchOptions: {
@@ -283,7 +456,7 @@ describe("jwt", async () => {
 					expect(token.length).toBeGreaterThan(10);
 				});
 
-				it(`${alg} algorithm${enc}: Signed tokens can be validated with the JWKS`, async () => {
+				test(`${alg} algorithm${enc}: Signed tokens can be validated with the JWKS`, async () => {
 					const token = await client.token({
 						fetchOptions: {
 							headers,
@@ -298,7 +471,7 @@ describe("jwt", async () => {
 					expect(decoded).toBeDefined();
 				});
 
-				it(`${alg} algorithm${enc}: Should set subject to user id by default`, async () => {
+				test(`${alg} algorithm${enc}: Should set subject to user id by default`, async () => {
 					const token = await client.token({
 						fetchOptions: {
 							headers,
@@ -327,6 +500,9 @@ describe.for([
 	},
 	{
 		alg: "ES256",
+	},
+	{
+		alg: "ES384",
 	},
 	{
 		alg: "ES512",
@@ -994,18 +1170,88 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		if (!token) {
 			throw new Error("Cookie-cache JWT not found");
 		}
+		// The stored RSA key signs RS256, so a PS256 header must not be honored.
+		const { alg: _, ...rsaPrivateJwk } = await exportJWK(rsaKey.privateKey);
+		const pssKey = await importJWK(rsaPrivateJwk, "PS256");
 		const headerSigned = await new SignJWT(decodeJwt(token))
 			.setProtectedHeader({
-				alg: "RS256",
+				alg: "PS256",
 				kid: "rsa-key-without-alg",
 				typ: SESSION_COOKIE_JWT_TYPE,
 			})
-			.sign(rsaKey.privateKey);
+			.sign(pssKey);
 		const ctx = { context: await auth.$context } as GenericEndpointContext;
 		const signer = createCookieCacheSigner(jwtOptions);
 
 		await expect(signer.verify(ctx, token)).resolves.not.toBeNull();
 		await expect(signer.verify(ctx, headerSigned)).resolves.toBeNull();
+	});
+});
+
+describe("jwt - JWKS output", async () => {
+	it("publishes RSA keys without the configured crv", async () => {
+		const options = {
+			jwks: {
+				keyPairConfig: { alg: "EdDSA", crv: "Ed25519" },
+				keyPairConfigs: [{ alg: "RS256" }],
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(options)],
+		});
+		const ctx = { context: await auth.$context } as GenericEndpointContext;
+		await auth.api.signJWT({ body: { payload: { sub: "u1" } } });
+		await signJWT(ctx, {
+			options,
+			payload: { sub: "u1" },
+			signingAlgorithm: "RS256",
+		});
+
+		const jwks = await auth.api.getJwks();
+		const rsaKey = jwks.keys.find((key) => key.kty === "RSA");
+		expect(rsaKey).toMatchObject({ alg: "RS256" });
+		expect(rsaKey).not.toHaveProperty("crv");
+		expect(jwks.keys.find((key) => key.kty === "OKP")).toMatchObject({
+			alg: "EdDSA",
+			crv: "Ed25519",
+		});
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc9964#section-3
+ */
+describe.skipIf(!mlDsaSupported)("jwt - ML-DSA keys", () => {
+	it("publishes an ML-DSA key with only alg, kid, kty, and pub", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })],
+		});
+
+		const { keys } = await auth.api.getJwks();
+
+		expect(keys).toHaveLength(1);
+		expect(Object.keys(keys[0] ?? {}).sort()).toEqual([
+			"alg",
+			"kid",
+			"kty",
+			"pub",
+		]);
+		expect(keys[0]).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
+	});
+});
+
+/**
+ * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
+ */
+describe.runIf(!mlDsaSupported)("jwt - runtimes without ML-DSA", () => {
+	it("surfaces the runtime's NotSupportedError", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [jwt({ jwks: { keyPairConfig: { alg: "ML-DSA-65" } } })],
+		});
+
+		await expect(auth.api.getJwks()).rejects.toMatchObject({
+			name: "NotSupportedError",
+		});
 	});
 });
 
@@ -1053,4 +1299,22 @@ describe("jwt - unresolved issuer and audience", async () => {
 			expect.stringContaining("verifying a JWT without checking its issuer"),
 		);
 	});
+});
+
+/**
+ * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+ */
+it.each<[JWKOptions, number]>([
+	[{ alg: "RS256" }, 3072],
+	[{ alg: "PS256", modulusLength: undefined }, 3072],
+	[{ alg: "RS256", modulusLength: 2048 }, 2048],
+])("generates %o with a %i-bit modulus", async (keyPairConfig, bits) => {
+	const { publicWebKey } = await generateExportedKeyPair({
+		jwks: {
+			keyPairConfig,
+		},
+	});
+	expect(Buffer.from(publicWebKey.n ?? "", "base64url").byteLength * 8).toBe(
+		bits,
+	);
 });

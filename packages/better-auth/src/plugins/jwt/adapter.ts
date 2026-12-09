@@ -4,7 +4,8 @@ import type {
 } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
-import type { Jwk, JwtOptions } from "./types";
+import type { JWK } from "jose";
+import type { JWSAlgorithms, Jwk, JwtOptions } from "./types";
 
 /**
  * Algorithm of the key the plugin generates when `jwks.keyPairConfig` is unset.
@@ -12,11 +13,42 @@ import type { Jwk, JwtOptions } from "./types";
 export const DEFAULT_JWK_ALG = "EdDSA";
 
 /**
- * Algorithm for new keys, and for stored keys saved before the `alg` column
- * existed.
+ * Algorithm for new keys.
  */
 export function getDefaultKeyAlg(options?: JwtOptions | undefined) {
 	return options?.jwks?.keyPairConfig?.alg ?? DEFAULT_JWK_ALG;
+}
+
+const ALG_BY_CURVE: Record<string, JWSAlgorithms> = {
+	Ed25519: "EdDSA",
+	"P-256": "ES256",
+	"P-384": "ES384",
+	"P-521": "ES512",
+};
+
+/**
+ * Algorithm a stored key signs with. Rows saved before the `alg` column carry
+ * it in the key itself, except RSA keys, which fit both RS256 and PS256: they
+ * follow `keyPairConfig.alg` when it is one of those, and RS256 otherwise.
+ */
+export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
+	if (key.alg) return key.alg;
+	const jwk: JWK = JSON.parse(key.publicKey);
+	if (
+		jwk.kty === "AKP" &&
+		(jwk.alg === "ML-DSA-44" ||
+			jwk.alg === "ML-DSA-65" ||
+			jwk.alg === "ML-DSA-87")
+	) {
+		return jwk.alg;
+	}
+	const curveAlg = jwk.crv ? ALG_BY_CURVE[jwk.crv] : undefined;
+	if (curveAlg) return curveAlg;
+	const defaultAlg = getDefaultKeyAlg(options);
+	if (jwk.kty === "RSA" && defaultAlg !== "RS256" && defaultAlg !== "PS256") {
+		return "RS256";
+	}
+	return defaultAlg;
 }
 
 export const getJwksAdapter = (
@@ -81,10 +113,9 @@ export const getJwksAdapter = (
 		 * exists — callers decide whether to mint one or reject.
 		 *
 		 * Legacy rows persisted before the `alg` column existed have
-		 * `alg: null`. Per `schema.ts`, those rows are treated as the
-		 * configured default alg ({@link getDefaultKeyAlg}),
-		 * so deployments that have only legacy rows can still satisfy an
-		 * audience-pinned `signingAlgorithm` matching the default.
+		 * `alg: null` and match the algorithm of their own key
+		 * ({@link getKeyAlg}), so deployments that have only legacy rows can
+		 * still satisfy an audience-pinned `signingAlgorithm`.
 		 *
 		 * Expired keys are filtered out here — see `getLatestKey` for
 		 * rationale.
@@ -99,11 +130,10 @@ export const getJwksAdapter = (
 						model: "jwks",
 					});
 			if (!candidates) return undefined;
-			const configAlg = getDefaultKeyAlg(options);
 			const now = new Date();
 			return candidates
-				.filter((k) => k.alg === alg || (k.alg == null && configAlg === alg))
 				.filter((k) => !k.expiresAt || k.expiresAt > now)
+				.filter((k) => getKeyAlg(k, options) === alg)
 				.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
 		},
 		createJwk: async (ctx: GenericEndpointContext, webKey: Omit<Jwk, "id">) => {

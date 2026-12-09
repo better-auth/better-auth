@@ -139,12 +139,10 @@ function validateProxyHeader(header: string, type: "host" | "proto"): boolean {
 	return false;
 }
 
-export function getBaseURL(
+export function getConfiguredBaseURL(
 	url?: string,
 	path?: string,
-	request?: Request,
 	loadEnv?: boolean,
-	trustedProxyHeaders?: boolean | undefined,
 ) {
 	if (url) {
 		return withPath(url, path);
@@ -163,6 +161,17 @@ export function getBaseURL(
 			return withPath(fromEnv, path);
 		}
 	}
+}
+
+export function getBaseURL(
+	url?: string,
+	path?: string,
+	request?: Request,
+	loadEnv?: boolean,
+	trustedProxyHeaders?: boolean | undefined,
+) {
+	const configuredBaseURL = getConfiguredBaseURL(url, path, loadEnv);
+	if (configuredBaseURL) return configuredBaseURL;
 
 	const fromRequest = request?.headers.get("x-forwarded-host");
 	const fromRequestProto = request?.headers.get("x-forwarded-proto");
@@ -342,6 +351,64 @@ export function getProtocolFromSource(
 	return "https";
 }
 
+const IPV4_RANGE_HOST_PATTERN = /^(?=.*\d)[\d*?.]+$/;
+const IPV4_ADDRESS_PATTERN =
+	/^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+/**
+ * Hosts and origins longer than this are never matched against a wildcard.
+ * DNS names stop at 253 octets, so no real origin comes close.
+ */
+const MAX_WILDCARD_HOST_LENGTH = 4096;
+
+const splitPort = (authority: string) => {
+	const portStart = authority.indexOf(":");
+	return portStart === -1
+		? { host: authority, port: null }
+		: {
+				host: authority.slice(0, portStart),
+				port: authority.slice(portStart + 1),
+			};
+};
+
+/**
+ * Matches an authority (`host` or `host:port`) against a wildcard pattern.
+ *
+ * A pattern host made only of digits, dots, and wildcards (`192.168.*.*`,
+ * `10.*`) names an IPv4 range. It matches only a dotted-decimal IPv4 address,
+ * so `192.168.example.com` is rejected, and the port is matched separately:
+ * `192.168.*.*` accepts no port and `192.168.*.*:*` accepts any port. Other
+ * patterns keep the documented matching, where `*` crosses `.`.
+ *
+ * Kept free of dependencies because this module is part of the client bundle.
+ */
+export function matchesWildcardAuthority(
+	authority: string,
+	pattern: string,
+): boolean {
+	if (authority.length > MAX_WILDCARD_HOST_LENGTH) {
+		return false;
+	}
+	// `\` is never part of an authority, so nothing can match this pattern.
+	if (pattern.includes("\\")) {
+		return false;
+	}
+	const patternParts = splitPort(pattern);
+	if (!IPV4_RANGE_HOST_PATTERN.test(patternParts.host)) {
+		return wildcardMatch(pattern)(authority);
+	}
+	const { host, port } = splitPort(authority);
+	if (
+		!IPV4_ADDRESS_PATTERN.test(host) ||
+		!wildcardMatch(patternParts.host)(host)
+	) {
+		return false;
+	}
+	if (patternParts.port === null || port === null) {
+		return patternParts.port === port;
+	}
+	return wildcardMatch(patternParts.port)(port);
+}
+
 /**
  * Matches a hostname against a host pattern.
  * Supports wildcard patterns like `*.vercel.app` or `preview-*.myapp.com`.
@@ -378,7 +445,7 @@ export const matchesHostPattern = (host: string, pattern: string): boolean => {
 		normalizedPattern.includes("*") || normalizedPattern.includes("?");
 
 	if (hasWildcard) {
-		return wildcardMatch(normalizedPattern)(normalizedHost);
+		return matchesWildcardAuthority(normalizedHost, normalizedPattern);
 	}
 
 	// Exact match (case-insensitive for hostnames)

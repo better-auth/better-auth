@@ -7,10 +7,12 @@ export type {
 	ClientAssertionContext,
 	ClientAssertionGetter,
 	ClientAssertionGrantType,
+	ClientAssertionSigningAlgorithm,
 	PrivateKeyJwtClientAssertionGetterOptions,
 	PrivateKeyJwtSigningAlgorithm,
 } from "./client-assertion";
 export {
+	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 	CLIENT_ASSERTION_TYPE,
 	createPrivateKeyJwtClientAssertionGetter,
 	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
@@ -33,6 +35,7 @@ export type {
 	DpopBindingErrorCode,
 	DpopProofError,
 	DpopProofErrorCode,
+	DpopReplayAuthContext,
 	DpopReplayReservation,
 	DpopReplayReservations,
 	DpopReplayStore,
@@ -90,6 +93,7 @@ export {
 	getOAuth2Tokens,
 	getPrimaryClientId,
 	mergeScopes,
+	parseStringBoolean,
 } from "./utils";
 export {
 	authorizationCodeRequest,

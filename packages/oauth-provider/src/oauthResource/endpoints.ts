@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import { assertIdentifierValid, invalidateResourceCache } from "../resources";
 import type {
@@ -101,8 +102,7 @@ export async function createResourceEndpoint(
 			data: buildResourceRow(input, now),
 		});
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (/unique|duplicate|UNIQUE/i.test(message)) {
+		if (isUniqueViolation(err)) {
 			throw new APIError("BAD_REQUEST", {
 				error: "invalid_request",
 				error_description: `resource ${input.identifier} already exists`,
@@ -116,7 +116,7 @@ export async function createResourceEndpoint(
 			error_description: `resource ${input.identifier} could not be created`,
 		});
 	}
-	invalidateResourceCache(created.identifier);
+	invalidateResourceCache(opts, created.identifier);
 	return ctx.json(created, { status: 201 });
 }
 
@@ -201,7 +201,7 @@ export async function updateResourceEndpoint(
 		where: [{ field: "identifier", value: identifier }],
 		update,
 	});
-	invalidateResourceCache(identifier);
+	invalidateResourceCache(opts, identifier);
 	// `adapter.update` may return `null` or non-fresh data (see the Adapter
 	// contract). Re-fetch the row so the response always reflects what was
 	// persisted rather than serializing a `null` body for a row that exists.
@@ -248,7 +248,7 @@ export async function deleteResourceEndpoint(
 	// Hard-invalidate the cache on delete — RFC open question §1 says
 	// existing tokens for a deleted resource should be cascade-rejected on
 	// next verify, which depends on `getResource` returning null promptly.
-	invalidateResourceCache(identifier);
+	invalidateResourceCache(opts, identifier);
 	return ctx.json({ deleted: true });
 }
 
@@ -304,8 +304,7 @@ export async function linkClientResourceEndpoint(
 			} as never,
 		});
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (/unique|duplicate|UNIQUE/i.test(message)) {
+		if (isUniqueViolation(err)) {
 			return ctx.json({ linked: true, alreadyLinked: true });
 		}
 		throw err;

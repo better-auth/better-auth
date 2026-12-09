@@ -1608,7 +1608,7 @@ export const getNormalTestSuiteTests = (
 					const user = await adapter.create({
 						model: "user",
 						data: {
-							...generate("user"),
+							...(await generate("user")),
 							...data,
 						},
 						forceAllowId: true,
@@ -2199,6 +2199,47 @@ export const getNormalTestSuiteTests = (
 				});
 				expect(after!.image).toBe(image);
 			},
+		// A nullable counter that was never written is NULL (or unset on MongoDB).
+		// Incrementing it must start from 0, while a guard on that NULL counter
+		// still matches nothing, even one that a NULL coalesced to 0 would match.
+		"incrementOne - starts a NULL counter from 0": async () => {
+			await modifyBetterAuthOptions(
+				{
+					user: {
+						additionalFields: {
+							nullableCounter: { type: "number", required: false },
+						},
+					},
+				},
+				true,
+			);
+			type CounterUser = User & { nullableCounter?: number | null };
+			const [user] = await insertRandom("user");
+
+			const guarded = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [
+					{ field: "id", value: user.id },
+					{ field: "nullableCounter", value: 0, operator: "eq" },
+				],
+				increment: { nullableCounter: -1 },
+			});
+			expect(guarded).toBeNull();
+
+			const first = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				increment: { nullableCounter: 2 },
+			});
+			expect(first?.nullableCounter).toBe(2);
+
+			const second = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				increment: { nullableCounter: 1 },
+			});
+			expect(second?.nullableCounter).toBe(3);
+		},
 		"delete - should delete a model": async () => {
 			const [user] = await insertRandom("user");
 			await adapter.delete({
@@ -3217,6 +3258,62 @@ export const getNormalTestSuiteTests = (
 				console.log(findResult);
 			},
 		},
+		/**
+		 * @see https://node-postgres.com/features/types
+		 */
+		"create - should support json arrays": {
+			migrateBetterAuth: {
+				plugins: [
+					{
+						id: "json-array-test",
+						schema: {
+							testModel: {
+								fields: {
+									json: {
+										type: "json",
+										required: true,
+									},
+								},
+							},
+						},
+					} satisfies BetterAuthPlugin,
+				],
+			},
+			test: async () => {
+				const value = [{ type: "payment", amount: 1 }, { nested: [1, 2] }];
+				const result = await adapter.create<{
+					id: string;
+					json: unknown[];
+				}>({
+					model: "testModel",
+					data: { json: value },
+				});
+				expect(result.json).toEqual(value);
+
+				const findResult = await adapter.findOne<{
+					json: unknown[];
+				}>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+				});
+				expect(findResult?.json).toEqual(value);
+
+				const updated = await adapter.update<{ json: unknown[] }>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+					update: { json: ["a", { b: 2 }] },
+				});
+				expect(updated?.json).toEqual(["a", { b: 2 }]);
+
+				const afterUpdate = await adapter.findOne<{
+					json: unknown[];
+				}>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+				});
+				expect(afterUpdate?.json).toEqual(["a", { b: 2 }]);
+			},
+		},
 		"update - should support multiple where conditions under AND connector with unique field":
 			async () => {
 				// This test is specific to Prisma where unique fields must be at root level,
@@ -3375,6 +3472,54 @@ export const getNormalTestSuiteTests = (
 				expect(neIds).toContain(withNull.id); // matched by email OR clause
 				expect(neIds).toContain(targetImage.id);
 				expect(neIds).toContain(otherImage.id);
+			},
+
+		// The adapter factory omits `undefined` fields on create, so a document
+		// store may hold no value at all for an optional field.
+		"findMany - eq and ne operators with null value should treat an unset field as null":
+			async () => {
+				const { image: _, ...withoutImage } = await generate("user");
+				const unset = await adapter.create<User>({
+					model: "user",
+					data: withoutImage,
+					forceAllowId: true,
+				});
+				const withImage = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						image: "https://example.com/avatar.png",
+					},
+					forceAllowId: true,
+				});
+
+				const nullIds = (
+					await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "image", operator: "eq", value: null }],
+					})
+				).map((u) => u.id);
+				expect(nullIds).toContain(unset.id);
+				expect(nullIds).not.toContain(withImage.id);
+
+				const notNullIds = (
+					await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "image", operator: "ne", value: null }],
+					})
+				).map((u) => u.id);
+				expect(notNullIds).not.toContain(unset.id);
+				expect(notNullIds).toContain(withImage.id);
+
+				const updated = await adapter.update<User>({
+					model: "user",
+					where: [
+						{ field: "id", value: unset.id },
+						{ field: "image", operator: "eq", value: null },
+					],
+					update: { name: "unset-where-updated" },
+				});
+				expect(updated?.name).toBe("unset-where-updated");
 			},
 
 		"update - should return updated record when where condition uses null value":

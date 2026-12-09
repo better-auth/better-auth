@@ -3,7 +3,10 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { runWithTransaction } from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { getSessionFromCtx } from "../../../api/routes";
+import {
+	getSessionFromCtx,
+	sensitiveSessionMiddleware,
+} from "../../../api/routes";
 import { setSessionCookie } from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
@@ -143,7 +146,9 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 		{
 			method: "POST",
 			requireHeaders: true,
-			use: [orgMiddleware, orgSessionMiddleware],
+			// An invitation grants lasting membership, so it requires a session read
+			// from the store, and not one built from an API key.
+			use: [orgMiddleware, sensitiveSessionMiddleware, orgSessionMiddleware],
 			body: z.object({
 				...baseInvitationSchema.shape,
 				...additionalFieldsSchema.shape,
@@ -416,7 +421,7 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 						ctx.context.orgOptions.sendInvitationEmail(
 							{
 								id: updatedInvitation.id!,
-								role: updatedInvitation.role! as string,
+								role: updatedInvitation.role as string,
 								email: updatedInvitation.email!.toLowerCase(),
 								organization: organization,
 								inviter: {
@@ -581,10 +586,22 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 					},
 				);
 				if (response && typeof response === "object" && "data" in response) {
+					const hasHookRole =
+						response.data !== undefined &&
+						"role" in response.data &&
+						response.data.role !== undefined;
 					invitationData = {
 						...invitationData,
 						...response.data,
 					};
+					if (
+						typeof invitationData.role === "string" ||
+						Array.isArray(invitationData.role)
+					) {
+						invitationData.role = hasHookRole
+							? parseRoles(invitationData.role)
+							: parseRoles(invitationData.role) || roles;
+					}
 				}
 			}
 
@@ -1204,9 +1221,10 @@ export const getInvitation = <O extends OrganizationOptions>(options: O) =>
 				invitation.status !== "pending" ||
 				invitation.expiresAt < new Date()
 			) {
-				throw APIError.fromStatus("BAD_REQUEST", {
-					message: "Invitation not found!",
-				});
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+				);
 			}
 			if (invitation.email.toLowerCase() !== session.user.email.toLowerCase()) {
 				throw APIError.from(

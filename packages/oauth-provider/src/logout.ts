@@ -1,6 +1,11 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
+import {
+	classifyHost,
+	isPublicRoutableHost,
+} from "@better-auth/core/utils/host";
+import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getJwks } from "better-auth/oauth2";
@@ -10,12 +15,14 @@ import { APIError } from "better-call";
 import type { JWTPayload } from "jose";
 import { compactVerify, createLocalJWKSet, decodeJwt } from "jose";
 import type { OAuthRedirectResult } from "./authorize";
-import { getIssuer, handleRedirect } from "./authorize";
+import { getAcceptedIssuers, handleRedirect } from "./authorize";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
 	decryptStoredClientSecret,
 	getClient,
+	getJwksSource,
 	getJwtPlugin,
+	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
 
@@ -31,6 +38,116 @@ const LOGOUT_TOKEN_LIFETIME_SECONDS = 120;
 // Spec §2.5: "the OP SHOULD NOT retransmit", so a single attempt within the
 // window is enough.
 const BACKCHANNEL_DISPATCH_TIMEOUT_MS = 5_000;
+
+const BACKCHANNEL_DNS_CONCURRENCY = 16;
+let activeDnsLookups = 0;
+const dnsWaiters: Array<() => void> = [];
+
+async function acquireDnsSlot(signal: AbortSignal): Promise<void> {
+	if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+	if (activeDnsLookups < BACKCHANNEL_DNS_CONCURRENCY) {
+		activeDnsLookups++;
+		return;
+	}
+	return new Promise<void>((resolve, reject) => {
+		const onSlot = () => {
+			signal.removeEventListener("abort", onAbort);
+			activeDnsLookups++;
+			resolve();
+		};
+		const onAbort = () => {
+			const idx = dnsWaiters.indexOf(onSlot);
+			if (idx !== -1) dnsWaiters.splice(idx, 1);
+			reject(signal.reason ?? new Error("Aborted"));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		dnsWaiters.push(onSlot);
+	});
+}
+
+function releaseDnsSlot(): void {
+	activeDnsLookups--;
+	dnsWaiters.shift()?.();
+}
+
+async function raceWithAbort<T>(
+	promise: Promise<T>,
+	signal: AbortSignal,
+): Promise<T> {
+	if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+/**
+ * Returns a rejection reason when `uri` must not receive a back-channel logout
+ * POST, or `null` when delivery is allowed.
+ */
+async function checkBackchannelLogoutTarget(
+	uri: string,
+	context: { isTrustedOrigin: (url: string) => boolean },
+	signal: AbortSignal,
+): Promise<string | null> {
+	let parsed: URL;
+	try {
+		parsed = new URL(uri);
+	} catch {
+		return "invalid backchannel_logout_uri";
+	}
+	if (parsed.protocol !== "https:") {
+		return "backchannel_logout_uri must use https";
+	}
+	const host = classifyHost(parsed.hostname);
+	if (host.kind !== "public") {
+		return `non-public host "${parsed.hostname}" (${host.kind})`;
+	}
+	if (host.literal !== "fqdn" || context.isTrustedOrigin(parsed.origin)) {
+		return null;
+	}
+	let dns: typeof import("node:dns/promises");
+	try {
+		dns = await import("node:dns/promises");
+	} catch {
+		return null;
+	}
+	try {
+		await acquireDnsSlot(signal);
+	} catch {
+		return `DNS lookup aborted for "${parsed.hostname}"`;
+	}
+	let resolved: Array<{ address: string }>;
+	const lookupPromise = dns.lookup(parsed.hostname, { all: true });
+	lookupPromise.then(
+		() => releaseDnsSlot(),
+		() => releaseDnsSlot(),
+	);
+	try {
+		resolved = await raceWithAbort(lookupPromise, signal);
+	} catch {
+		return `DNS lookup failed for "${parsed.hostname}"`;
+	}
+	if (resolved.length === 0) {
+		return `DNS lookup returned no addresses for "${parsed.hostname}"`;
+	}
+	for (const { address } of resolved) {
+		if (!isPublicRoutableHost(address)) {
+			return `host "${parsed.hostname}" resolves to non-public address ${address}`;
+		}
+	}
+	return null;
+}
 
 interface TokenRow {
 	id: string;
@@ -107,14 +224,15 @@ async function signLogoutToken(
  * Token identifiers must be captured here because their `sessionId` foreign key
  * is cleared when the session row disappears.
  *
- * Revocation is the stored backstop, not the primary enforcement: introspection
- * and `/userinfo` already treat a token whose session has ended as inactive
- * (see `validateOpaqueAccessToken` / `validateJwtAccessToken`), so a missed
- * `revoked` write cannot keep a session-bound token alive on its own. Access
- * tokens bound to the session are revoked as OP hardening. Refresh tokens
- * follow OIDC Back-Channel Logout 1.0 §2.7: those without `offline_access` are
- * revoked; `offline_access` refresh tokens survive so long-lived API access can
- * outlive the browser session.
+ * Introspection, `/userinfo`, and the refresh grant also check the session at
+ * use, but only while a token still names it: a database that enforces the
+ * foreign key clears `sessionId` when the session row is deleted, and a JWT
+ * access token keeps its `sid` claim. Opaque access tokens and refresh tokens
+ * therefore still depend on this cleanup. Access tokens bound to the session
+ * are revoked as OP hardening. Refresh tokens follow OIDC Back-Channel Logout
+ * 1.0 §2.7: those without `offline_access` are revoked; `offline_access`
+ * refresh tokens survive so long-lived API access can outlive the browser
+ * session.
  *
  * Token revocation runs regardless of the JWT plugin (refresh-token revocation
  * has no dependency on signing). Only Logout Token delivery needs the JWT
@@ -238,8 +356,8 @@ async function applyBackchannelLogoutPlan(
 				})
 			: Promise.resolve(),
 	]);
-	// Session liveness remains authoritative, but operators still need a signal
-	// if the stored revocation backstop drifts from the committed session state.
+	// The refresh grant and introspection check the session at use, but
+	// operators still need a signal when this revocation fails.
 	for (const result of revocations) {
 		if (result.status === "rejected") {
 			ctx.context.logger.error(
@@ -284,6 +402,19 @@ async function deliverBackchannelLogoutTokens(
 	await Promise.allSettled(
 		plan.targets.map(async ({ client, sub }) => {
 			try {
+				const uri = client.backchannelLogoutUri!;
+				const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
+				const rejection = await checkBackchannelLogoutTarget(
+					uri,
+					ctx.context,
+					signal,
+				);
+				if (rejection) {
+					logger.warn(
+						`back-channel logout to client ${client.clientId} skipped: ${rejection}`,
+					);
+					return;
+				}
 				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
 				const token = await signLogoutToken(
 					ctx,
@@ -299,15 +430,16 @@ async function deliverBackchannelLogoutTokens(
 						jti,
 					},
 				);
-				const response = await fetch(client.backchannelLogoutUri!, {
+				const response = await fetch(uri, {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/x-www-form-urlencoded",
 						Accept: "application/json",
 					},
 					body: new URLSearchParams({ logout_token: token }),
-					signal: AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS),
-					redirect: "error",
+					signal,
+					// Not "error": Workers rejects it. The status check refuses 3xx and opaque redirects.
+					redirect: "manual",
 				});
 				// Spec §2.8: RP MUST return 200; many frameworks normalize empty 200
 				// bodies to 204, which is commonly accepted.
@@ -326,7 +458,11 @@ async function deliverBackchannelLogoutTokens(
 	);
 }
 
-export { applyBackchannelLogoutPlan, prepareBackchannelLogoutPlan };
+export {
+	applyBackchannelLogoutPlan,
+	checkBackchannelLogoutTarget,
+	prepareBackchannelLogoutPlan,
+};
 
 const LOGOUT_CONFIRMATION_TTL_SECONDS = 5 * 60;
 const LOGOUT_CONFIRMATION_COOKIE_SUFFIX = ".oauth_logout_confirmation";
@@ -696,11 +832,7 @@ async function verifyLogoutHint(
 				new TextDecoder().decode(verifiedPayload),
 			) as JWTPayload;
 		} else {
-			const jwtPluginOptions = getJwtPlugin(ctx.context).options;
-			const jwksUrl =
-				jwtPluginOptions?.jwks?.remoteUrl ??
-				`${ctx.context.baseURL}${jwtPluginOptions?.jwks?.jwksPath ?? "/jwks"}`;
-			const jwks = await getJwks(hint, { jwksFetch: jwksUrl });
+			const jwks = await getJwks(hint, getJwksSource(ctx));
 			const { payload: verifiedPayload } = await compactVerify(
 				hint,
 				createLocalJWKSet(jwks),
@@ -710,7 +842,12 @@ async function verifyLogoutHint(
 			) as JWTPayload;
 		}
 
-		if (payload.iss !== getIssuer(ctx, opts)) return null;
+		if (
+			typeof payload.iss !== "string" ||
+			!getAcceptedIssuers(ctx, opts).includes(payload.iss)
+		) {
+			return null;
+		}
 		if (!normalizeLogoutAudiences(payload.aud).includes(client.clientId)) {
 			return null;
 		}
@@ -773,6 +910,10 @@ async function getConfirmedLogoutRedirect(
 	if (state.redirectInvalid) return { invalid: true };
 	if (!state.clientId || !state.postLogoutRedirectUri) {
 		return { invalid: false };
+	}
+	// The policy may have changed since the confirmation state was issued.
+	if (!isRedirectUriTransportAllowed(opts, state.postLogoutRedirectUri)) {
+		return { invalid: true };
 	}
 	const client = await getLogoutClient(ctx, opts, state.clientId);
 	if (!client || client.disabled || !client.enableEndSession) {
@@ -891,6 +1032,17 @@ export async function rpInitiatedLogoutEndpoint(
 	const query = (ctx.query ?? {}) as RPInitiatedLogoutRequest;
 	const body = (ctx.body ?? {}) as RPInitiatedLogoutRequest;
 	const request: RPInitiatedLogoutRequest = { ...query, ...body };
+	if (
+		request.post_logout_redirect_uri &&
+		!isRedirectUriTransportAllowed(opts, request.post_logout_redirect_uri)
+	) {
+		return logoutProtocolError(
+			ctx,
+			"BAD_REQUEST",
+			"invalid_request",
+			INSECURE_REDIRECT_URI_MESSAGE,
+		);
+	}
 
 	const currentSession = await getCurrentBrowserSession(ctx);
 	const hasHint = request.id_token_hint !== undefined;
