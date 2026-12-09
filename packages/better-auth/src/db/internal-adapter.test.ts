@@ -3067,6 +3067,27 @@ describe("internal adapter test", async () => {
 				).not.toBeNull();
 			});
 
+			it("rejects a duplicate that MySQL truncated to the short id", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				// A concurrent copy wins between the short-id lookup and the insert,
+				// and MySQL without strict mode stored it truncated.
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce(async () => {
+					await insertMarker(shortId);
+					throw Object.assign(new Error("Duplicate entry"), {
+						code: "ER_DUP_ENTRY",
+						errno: 1062,
+					});
+				});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
 			it("rejects a marker stored under the short id", async () => {
 				const { ctx, identifier, shortId, insertMarker } = await setup();
 				expect(shortId).toHaveLength(36);

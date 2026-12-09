@@ -324,6 +324,16 @@ describe("encodeDeterministicId", () => {
 		expect(warn.mock.calls[0]?.[0]).toMatch(/serial/);
 		warn.mockRestore();
 	});
+
+	it("lists only the full id when ids are database-generated numbers", () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const serialOptions = {
+			advanced: { database: { generateId: "serial" as const } },
+		};
+		expect(encodeDeterministicIdCandidates(digest(1), serialOptions)).toEqual([
+			encodeDeterministicId(digest(1), serialOptions),
+		]);
+	});
 });
 
 describe("transform.output", () => {

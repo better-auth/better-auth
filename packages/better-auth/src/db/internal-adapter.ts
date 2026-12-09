@@ -1995,7 +1995,14 @@ export const createInternalAdapter = (
 				// A create error is ambiguous across adapters: confirm it was a
 				// duplicate (the row exists) rather than a real failure before
 				// reporting "lost".
-				if (await findMarker(fullId)) return false;
+				// MySQL without strict mode stores a too-long id truncated to the
+				// short id, so a duplicate can collide there.
+				if (
+					(await findMarker(fullId)) ||
+					(shortId && (await findMarker(shortId)))
+				) {
+					return false;
+				}
 				// Only a column too narrow for the full id moves to the short id.
 				// After any other failure, such as a busy database, a concurrent
 				// copy may hold the full id, so reserving the short id could let

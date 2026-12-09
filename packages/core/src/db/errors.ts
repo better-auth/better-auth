@@ -76,12 +76,20 @@ const VALUE_TOO_LONG_CODES = new Set([
 	"P2000",
 ]);
 
+// Vitess, which PlanetScale runs, reports the MySQL error number only in its
+// message, ahead of the quoted statement and its bound values. Matching before
+// the first double quote keeps a bound value from imitating the error.
+const VITESS_VALUE_TOO_LONG_PATTERN = /^[^"]*\(errno 1406\)/;
+
 function hasValueTooLong(error: unknown, seen: Set<object>): boolean {
 	if (typeof error !== "object" || error === null || seen.has(error)) {
 		return false;
 	}
 	seen.add(error);
-	const { code, errno, number, cause } = error as Record<string, unknown>;
+	const { code, errno, number, message, cause } = error as Record<
+		string,
+		unknown
+	>;
 	if (
 		[code, errno, number].some((identifier) =>
 			VALUE_TOO_LONG_CODES.has(String(identifier)),
@@ -89,7 +97,14 @@ function hasValueTooLong(error: unknown, seen: Set<object>): boolean {
 	) {
 		return true;
 	}
-	return hasValueTooLong(cause, seen);
+	if (typeof cause === "object" && cause !== null) {
+		return hasValueTooLong(cause, seen);
+	}
+	return (
+		code === undefined &&
+		typeof message === "string" &&
+		VITESS_VALUE_TOO_LONG_PATTERN.test(message)
+	);
 }
 
 /**

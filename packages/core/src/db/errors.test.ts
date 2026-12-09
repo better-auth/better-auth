@@ -354,6 +354,12 @@ describe("isValueTooLong", () => {
 		["PostgreSQL", { code: "22001" }],
 		["Prisma", { code: "P2000" }],
 		["a wrapped driver error", { cause: { errno: 1406 } }],
+		[
+			"PlanetScale",
+			new Error(
+				'target: app.-.primary: vttablet: rpc error: code = InvalidArgument desc = Data too long for column \'id\' at row 1 (errno 1406) (sqlstate 22001) (CallerID: app): Sql: "insert into verification(id) values (:vtg1)", BindVars: {vtg1: "type:VARCHAR value:\\"x\\""}',
+			),
+		],
 	])("detects %s", (_, error) => {
 		expect(isValueTooLong(error)).toBe(true);
 	});
@@ -362,6 +368,18 @@ describe("isValueTooLong", () => {
 		["a duplicate key", { code: "ER_DUP_ENTRY", errno: 1062 }],
 		["a busy SQLite database", { code: "SQLITE_BUSY" }],
 		["a plain error", new Error("Data too long for column 'id'")],
+		[
+			"an error number inside a bound value",
+			new Error(
+				'target: app.-.primary: vttablet: rpc error: code = Unavailable desc = connection reset (CallerID: app): Sql: "insert into verification(identifier) values (:vtg1)", BindVars: {vtg1: "(errno 1406)"}',
+			),
+		],
+		[
+			"a driver code with an error number in its message",
+			Object.assign(new Error("lost connection (errno 1406)"), {
+				code: "ECONNRESET",
+			}),
+		],
 		["a non-object", "1406"],
 	])("ignores %s", (_, error) => {
 		expect(isValueTooLong(error)).toBe(false);

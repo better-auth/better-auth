@@ -82,7 +82,11 @@ export function encodeDeterministicIdCandidates(
 	...args: Parameters<typeof encodeDeterministicId>
 ): [string] | [string, string] {
 	const id = encodeDeterministicId(...args);
-	return id.length > 36 ? [id, id.slice(0, 36)] : [id];
+	// A serial id column never holds a derived id, and looking up a string
+	// prefix there fails on databases that type-check the integer.
+	return id.length > 36 && args[1].advanced?.database?.generateId !== "serial"
+		? [id, id.slice(0, 36)]
+		: [id];
 }
 
 export const initGetIdField = ({
