@@ -957,6 +957,142 @@ describe("account", async () => {
 		});
 	});
 
+	it("returns Facebook account info with a refreshed access token even when the stored opaque idToken is expired, while still rejecting invalid opaque idTokens on sign-in and link", async () => {
+		const debuggedTokens: string[] = [];
+		server.use(
+			http.get("https://graph.facebook.com/debug_token", ({ request }) => {
+				const inputToken = new URL(request.url).searchParams.get("input_token");
+				if (inputToken) {
+					debuggedTokens.push(inputToken);
+				}
+				if (inputToken === "fb-fresh-access-token") {
+					return HttpResponse.json({
+						data: {
+							is_valid: true,
+							app_id: "fb-app-id",
+							user_id: "fb-user-1",
+						},
+					});
+				}
+				if (inputToken === "fb-foreign-id-token") {
+					return HttpResponse.json({
+						data: {
+							is_valid: true,
+							app_id: "other-fb-app",
+							user_id: "fb-user-1",
+						},
+					});
+				}
+				return HttpResponse.json({
+					data: {
+						is_valid: false,
+						app_id: "fb-app-id",
+						user_id: "fb-user-1",
+					},
+				});
+			}),
+			http.get("https://graph.facebook.com/me", ({ request }) => {
+				if (
+					request.headers.get("authorization") !==
+					"Bearer fb-fresh-access-token"
+				) {
+					return HttpResponse.json(
+						{ error: { message: "Invalid OAuth access token." } },
+						{ status: 401 },
+					);
+				}
+				return HttpResponse.json({
+					id: "fb-user-1",
+					name: "Facebook User",
+					email: "fb-user-1@example.com",
+					email_verified: true,
+					picture: {
+						data: {
+							url: "https://graph.facebook.com/fb-user-1/picture",
+							height: 100,
+							width: 100,
+							is_silhouette: false,
+						},
+					},
+				});
+			}),
+		);
+
+		const {
+			auth: fbAuth,
+			client: fbClient,
+			signInWithTestUser: signInFbUser,
+		} = await getTestInstance({
+			socialProviders: {
+				facebook: {
+					clientId: "fb-app-id",
+					clientSecret: "fb-app-secret",
+				},
+			},
+		});
+		const fbContext = await fbAuth.$context;
+		const { runWithUser, user } = await signInFbUser();
+		const fbAccount = await fbContext.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "facebook",
+			accountId: "fb-user-1",
+			accessToken: "fb-fresh-access-token",
+			idToken: "fb-expired-opaque-id-token",
+		});
+
+		await runWithUser(async () => {
+			const info = await fbClient.accountInfo({
+				query: { accountId: fbAccount.id },
+			});
+
+			expect(info.error).toBeNull();
+			expect(info.data).toMatchObject({
+				user: {
+					name: "Facebook User",
+					email: "fb-user-1@example.com",
+					emailVerified: true,
+				},
+				account: {
+					id: fbAccount.id,
+					providerId: "facebook",
+					accountId: "fb-user-1",
+				},
+				data: expect.objectContaining({
+					id: "fb-user-1",
+				}),
+			});
+			expect(debuggedTokens).toEqual(["fb-fresh-access-token"]);
+
+			// Linking with a valid accessToken + invalid/foreign opaque idToken must still fail.
+			const linkRes = await fbClient.linkSocial({
+				provider: "facebook",
+				idToken: {
+					token: "fb-foreign-id-token",
+					accessToken: "fb-fresh-access-token",
+				},
+			});
+			expect(linkRes.data).toBeNull();
+			expect(linkRes.error).toMatchObject({
+				status: 401,
+				code: BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO.code,
+			});
+		});
+
+		// Direct sign-in with a valid accessToken + invalid/foreign opaque idToken must still fail.
+		const signInRes = await fbClient.signIn.social({
+			provider: "facebook",
+			idToken: {
+				token: "fb-foreign-id-token",
+				accessToken: "fb-fresh-access-token",
+			},
+		});
+		expect(signInRes.data).toBeNull();
+		expect(signInRes.error).toMatchObject({
+			status: 401,
+			code: BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO.code,
+		});
+	});
+
 	it("should pass custom scopes to authorization URL", async () => {
 		const { runWithUser: runWithClient2 } = await signInWithTestUser();
 		await runWithClient2(async () => {

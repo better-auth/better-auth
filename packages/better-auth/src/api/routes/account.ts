@@ -1079,9 +1079,14 @@ export const accountInfo = createAuthEndpoint(
 				code: "ACCESS_TOKEN_NOT_FOUND",
 			});
 		}
+		// Facebook validates opaque idTokens via debug_token alongside accessToken.
+		// After an access token refresh, the account row may retain an expired opaque
+		// idToken from initial sign-in; omit it here because /account-info already
+		// authenticates the linked account with its current Graph accessToken.
 		const info = await provider.getUserInfo({
 			...tokens,
 			accessToken: tokens.accessToken,
+			...(provider.id === "facebook" ? { idToken: undefined } : {}),
 		});
 		if (!info) {
 			throw APIError.from(
