@@ -168,6 +168,18 @@ function splitHostAndPort(authority: string): {
 	};
 }
 
+function matchesFixedWildcard(pattern: string, target: string) {
+	if (pattern.length !== target.length) {
+		return false;
+	}
+	for (let i = 0; i < pattern.length; i++) {
+		if (pattern[i] !== "?" && pattern[i] !== target[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /**
  * A wildcard allowed host can resolve to any sibling host or port under a
  * shared RP ID, and each can produce assertions for it, so the request host
@@ -215,11 +227,16 @@ export function wildcardHostCoversRpID(
 		const atLabelBoundary = hostname[wildcard + 1] === ".";
 		const suffix = hostname.slice(wildcard + 1).replace(/^\./, "");
 		return rpIDs.some((rpID) => {
-			if (
-				!hasStar &&
-				hostname.length <= rpID.length + 1 &&
-				(!hasPortWildcard || hostname.length !== rpID.length)
-			) {
+			if (!hasStar) {
+				if (hostname.length === rpID.length) {
+					return hasPortWildcard && matchesFixedWildcard(hostname, rpID);
+				}
+				if (hostname.length > rpID.length + 1) {
+					return matchesFixedWildcard(
+						hostname.slice(hostname.length - rpID.length - 1),
+						`.${rpID}`,
+					);
+				}
 				return false;
 			}
 			return (
