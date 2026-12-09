@@ -61,6 +61,49 @@ type SignInPasskeyOptions = {
 	  }
 );
 
+type StepUpPasskeyOptions = {
+	/**
+	 * The action the user is confirming, such as `"close-account"`. Pass the
+	 * same action to `auth.api.verifyPasskeyStepUp` so the confirmation cannot
+	 * be spent on another action.
+	 */
+	action?: string;
+	extensions?: AuthenticationExtensionsClientInputs;
+	fetchOptions?: ClientFetchOption;
+};
+
+/**
+ * The error result for a failed browser passkey prompt.
+ */
+const authenticationErrorResult = (err: unknown) => {
+	const code = mapAuthenticationError(err);
+	if (!code && err instanceof WebAuthnError) {
+		return {
+			data: null,
+			error: {
+				code: err.code,
+				message: err.message,
+				status: 400,
+				statusText: "BAD_REQUEST",
+			},
+		};
+	}
+	return {
+		data: null,
+		error: {
+			code: "AUTH_CANCELLED",
+			message: PASSKEY_ERROR_CODES.AUTH_CANCELLED.message,
+			status: 400,
+			statusText: "BAD_REQUEST",
+		},
+	};
+};
+
+const mergeExtensions = (
+	server: AuthenticationExtensionsClientInputs | undefined,
+	client: AuthenticationExtensionsClientInputs | undefined,
+) => (server || client ? { ...(server || {}), ...(client || {}) } : undefined);
+
 export const getPasskeyActions = (
 	$fetch: BetterFetch,
 	{
@@ -85,13 +128,10 @@ export const getPasskeyActions = (
 		if (!response.data) {
 			return response;
 		}
-		const mergedExtensions =
-			response.data.extensions || opts?.extensions
-				? {
-						...(response.data.extensions || {}),
-						...(opts?.extensions || {}),
-					}
-				: undefined;
+		const mergedExtensions = mergeExtensions(
+			response.data.extensions,
+			opts?.extensions,
+		);
 		let allowCredentials = response.data.allowCredentials;
 		const requested = opts?.autoFill ? undefined : opts?.allowCredentials;
 		if (requested?.length) {
@@ -126,27 +166,7 @@ export const getPasskeyActions = (
 				useBrowserAutofill: opts?.autoFill,
 			});
 		} catch (err) {
-			const code = mapAuthenticationError(err);
-			if (!code && err instanceof WebAuthnError) {
-				return {
-					data: null,
-					error: {
-						code: err.code,
-						message: err.message,
-						status: 400,
-						statusText: "BAD_REQUEST",
-					},
-				};
-			}
-			return {
-				data: null,
-				error: {
-					code: "AUTH_CANCELLED",
-					message: PASSKEY_ERROR_CODES.AUTH_CANCELLED.message,
-					status: 400,
-					statusText: "BAD_REQUEST",
-				},
-			};
+			return authenticationErrorResult(err);
 		}
 		try {
 			const { clientExtensionResults, ...responseBody } = res;
@@ -189,6 +209,35 @@ export const getPasskeyActions = (
 					statusText: "BAD_REQUEST",
 				},
 			};
+		}
+	};
+
+	const stepUpPasskey = async (opts?: StepUpPasskeyOptions | undefined) => {
+		const options = await $fetch<PublicKeyCredentialRequestOptionsJSON>(
+			"/passkey/generate-step-up-options",
+			{
+				...opts?.fetchOptions,
+				method: "POST",
+				body: opts?.action === undefined ? {} : { action: opts.action },
+				throw: false,
+			},
+		);
+		if (!options.data) {
+			return options;
+		}
+		try {
+			const response = await startAuthentication({
+				optionsJSON: {
+					...options.data,
+					extensions: mergeExtensions(
+						options.data.extensions,
+						opts?.extensions,
+					),
+				},
+			});
+			return { data: { response }, error: null };
+		} catch (err) {
+			return authenticationErrorResult(err);
 		}
 	};
 
@@ -365,6 +414,12 @@ export const getPasskeyActions = (
 			 * Add a passkey to the user account
 			 */
 			addPasskey: registerPasskey,
+			/**
+			 * Ask the signed-in user to confirm an action with one of their
+			 * passkeys. Send `data.response` to the server route that performs
+			 * the action, and verify it there with `auth.api.verifyPasskeyStepUp`.
+			 */
+			stepUp: stepUpPasskey,
 		},
 		/**
 		 * Inferred Internal Types

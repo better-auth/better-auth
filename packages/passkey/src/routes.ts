@@ -42,12 +42,12 @@ import type {
 } from "./types";
 import { getExpectedOrigins, getExpectedRPID, resolveRPID } from "./utils";
 
-type PasskeyCeremony = "registration" | "authentication";
+type PasskeyCeremony = "registration" | "authentication" | "step-up";
 
 /**
  * The stored challenge value tagged with the ceremony that minted it.
- * Registration and authentication share one cookie and one challenge row, so
- * the verifiers must reject a challenge minted by the other ceremony.
+ * Every ceremony shares one cookie and one challenge row, so each verifier
+ * must reject a challenge minted by another ceremony.
  */
 type StoredChallengeValue = WebAuthnChallengeValue & {
 	type?: PasskeyCeremony;
@@ -59,6 +59,14 @@ type StoredChallengeValue = WebAuthnChallengeValue & {
 	 * cannot choose another one.
 	 */
 	rpID?: string;
+	/**
+	 * For step-up, a digest of the session token the options were issued to.
+	 */
+	sessionTokenHash?: string;
+	/**
+	 * For step-up, the action the options were requested for.
+	 */
+	action?: string;
 };
 
 /**
@@ -117,10 +125,162 @@ const rpIDNotAllowed = (ctx: GenericEndpointContext) => {
  * The user verification requirement for one ceremony, both requested in its
  * options and enforced by its verifier.
  */
-const getUserVerification = (opts: PasskeyOptions, ceremony: PasskeyCeremony) =>
-	opts[ceremony]?.userVerification ??
-	opts.authenticatorSelection?.userVerification ??
-	"preferred";
+const getUserVerification = (
+	opts: PasskeyOptions,
+	ceremony: PasskeyCeremony,
+) =>
+	ceremony === "step-up"
+		? (opts.stepUp?.userVerification ?? "required")
+		: (opts[ceremony]?.userVerification ??
+			opts.authenticatorSelection?.userVerification ??
+			"preferred");
+
+const toAllowCredentials = (passkeys: Passkey[]) =>
+	passkeys.map((passkey) => ({
+		id: passkey.credentialID,
+		transports: passkey.transports?.split(
+			",",
+		) as AuthenticatorTransportFuture[],
+	}));
+
+/**
+ * Stores a challenge for a later verify request and points the signed
+ * challenge cookie at it.
+ */
+async function storeChallenge(
+	ctx: GenericEndpointContext,
+	opts: RequiredPassKeyOptions,
+	maxAgeInSeconds: number,
+	data: StoredChallengeValue,
+) {
+	const verificationToken = generateRandomString(32);
+	const webAuthnCookie = ctx.context.createAuthCookie(
+		opts.advanced.webAuthnChallengeCookie,
+	);
+	const verification =
+		await ctx.context.internalAdapter.createVerificationValue({
+			identifier: verificationToken,
+			value: JSON.stringify(data),
+			expiresAt: new Date(Date.now() + maxAgeInSeconds * 1000),
+		});
+	if (!verification) {
+		throw APIError.from(
+			"INTERNAL_SERVER_ERROR",
+			BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+		);
+	}
+	await ctx.setSignedCookie(
+		webAuthnCookie.name,
+		verificationToken,
+		ctx.context.secret,
+		{
+			...webAuthnCookie.attributes,
+			maxAge: maxAgeInSeconds,
+		},
+	);
+}
+
+/**
+ * Verifies a passkey assertion against the challenge in the signed cookie,
+ * which it consumes. `findPasskey` decides which credentials can answer, and
+ * `checkChallenge` rejects a challenge before any passkey is read.
+ */
+async function verifyAssertion(
+	ctx: GenericEndpointContext,
+	options: RequiredPassKeyOptions,
+	{
+		ceremony,
+		response,
+		findPasskey,
+		checkChallenge,
+	}: {
+		ceremony: "authentication" | "step-up";
+		response: AuthenticationResponseJSON;
+		findPasskey: (credentialID: string) => Promise<Passkey | null>;
+		checkChallenge?: (challenge: StoredChallengeValue) => Promise<void>;
+	},
+) {
+	const expectedOrigin = getExpectedOrigins(
+		options,
+		ctx,
+		response?.response?.clientDataJSON,
+	);
+	if (!expectedOrigin) {
+		throw expectedOriginUnavailable(ctx);
+	}
+	if (expectedOrigin.length === 0) {
+		throw APIError.from(
+			"BAD_REQUEST",
+			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+		);
+	}
+	const webAuthnCookie = ctx.context.createAuthCookie(
+		options.advanced.webAuthnChallengeCookie,
+	);
+	const verificationToken = await ctx.getSignedCookie(
+		webAuthnCookie.name,
+		ctx.context.secret,
+	);
+	if (!verificationToken) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	const data =
+		await ctx.context.internalAdapter.consumeVerificationValue(
+			verificationToken,
+		);
+	if (!data) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	const challenge = JSON.parse(data.value) as StoredChallengeValue;
+	if (challenge.type !== ceremony) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	await checkChallenge?.(challenge);
+	const passkey = await findPasskey(response.id);
+	if (!passkey) {
+		throw APIError.from("UNAUTHORIZED", PASSKEY_ERROR_CODES.PASSKEY_NOT_FOUND);
+	}
+	try {
+		const authBaseURL =
+			typeof ctx.context.options.baseURL === "string"
+				? ctx.context.options.baseURL
+				: undefined;
+		const expectedRPID = getExpectedRPID(options, authBaseURL, challenge.rpID);
+		if (!expectedRPID) {
+			throw rpIDNotAllowed(ctx);
+		}
+		const verification = await verifyAuthenticationResponse({
+			response,
+			expectedChallenge: challenge.expectedChallenge,
+			expectedOrigin,
+			expectedRPID,
+			credential: {
+				id: passkey.credentialID,
+				publicKey: base64.decode(passkey.publicKey),
+				counter: passkey.counter,
+				transports: passkey.transports?.split(
+					",",
+				) as AuthenticatorTransportFuture[],
+			},
+			requireUserVerification:
+				getUserVerification(options, ceremony) === "required",
+		});
+		if (!verification.verified) {
+			throw APIError.from(
+				"UNAUTHORIZED",
+				PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+			);
+		}
+		return { challenge, passkey, verification };
+	} catch (e) {
+		if (isAPIError(e)) throw e;
+		ctx.context.logger.error("Failed to verify authentication", e);
+		throw APIError.from(
+			"BAD_REQUEST",
+			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+		);
+	}
+}
 
 const resolveExtensions = async (
 	extensions: PasskeyExtensionsResolver | undefined,
@@ -619,50 +779,17 @@ export const generatePasskeyAuthenticationOptions = (
 				userVerification: getUserVerification(opts, "authentication"),
 				extensions: authenticationExtensions,
 				...(userPasskeys.length
-					? {
-							allowCredentials: userPasskeys.map((passkey) => ({
-								id: passkey.credentialID,
-								transports: passkey.transports?.split(
-									",",
-								) as AuthenticatorTransportFuture[],
-							})),
-						}
+					? { allowCredentials: toAllowCredentials(userPasskeys) }
 					: {}),
 			});
-			const data = {
+			await storeChallenge(ctx, opts, maxAgeInSeconds, {
 				type: "authentication",
 				expectedChallenge: options.challenge,
 				rpID: typeof opts.rpID === "function" ? rpID : undefined,
 				userData: {
 					id: session?.user.id || "",
 				},
-			} satisfies StoredChallengeValue;
-			const verificationToken = generateRandomString(32);
-			const webAuthnCookie = ctx.context.createAuthCookie(
-				opts.advanced.webAuthnChallengeCookie,
-			);
-			const expirationTime = new Date(Date.now() + maxAgeInSeconds * 1000);
-			const verification =
-				await ctx.context.internalAdapter.createVerificationValue({
-					identifier: verificationToken,
-					value: JSON.stringify(data),
-					expiresAt: expirationTime,
-				});
-			if (!verification) {
-				throw APIError.from(
-					"INTERNAL_SERVER_ERROR",
-					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
-				);
-			}
-			await ctx.setSignedCookie(
-				webAuthnCookie.name,
-				verificationToken,
-				ctx.context.secret,
-				{
-					...webAuthnCookie.attributes,
-					maxAge: maxAgeInSeconds,
-				},
-			);
+			});
 			return ctx.json(options, {
 				status: 200,
 			});
@@ -1014,108 +1141,22 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 			},
 		},
 		async (ctx) => {
-			const resp = ctx.body.response;
-			const expectedOrigin = getExpectedOrigins(
-				options,
-				ctx,
-				resp?.response?.clientDataJSON,
-			);
-			if (!expectedOrigin) {
-				throw expectedOriginUnavailable(ctx);
-			}
-			if (expectedOrigin.length === 0) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
-				);
-			}
-			const webAuthnCookie = ctx.context.createAuthCookie(
-				options.advanced.webAuthnChallengeCookie,
-			);
-			const verificationToken = await ctx.getSignedCookie(
-				webAuthnCookie.name,
-				ctx.context.secret,
-			);
-			if (!verificationToken) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
-				);
-			}
-
-			const data =
-				await ctx.context.internalAdapter.consumeVerificationValue(
-					verificationToken,
-				);
-			if (!data) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
-				);
-			}
-			const {
-				type: ceremony,
-				expectedChallenge,
-				rpID: storedRPID,
-			} = JSON.parse(data.value) as StoredChallengeValue;
-			if (ceremony !== "authentication") {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
-				);
-			}
-			const passkey = await ctx.context.adapter.findOne<Passkey>({
-				model: "passkey",
-				where: [
-					{
-						field: "credentialID",
-						value: resp.id,
-					},
-				],
+			const resp = ctx.body.response as AuthenticationResponseJSON;
+			const { passkey, verification } = await verifyAssertion(ctx, options, {
+				ceremony: "authentication",
+				response: resp,
+				findPasskey: (credentialID) =>
+					ctx.context.adapter.findOne<Passkey>({
+						model: "passkey",
+						where: [{ field: "credentialID", value: credentialID }],
+					}),
 			});
-			if (!passkey) {
-				throw APIError.from(
-					"UNAUTHORIZED",
-					PASSKEY_ERROR_CODES.PASSKEY_NOT_FOUND,
-				);
-			}
 			try {
-				const authBaseURL =
-					typeof ctx.context.options.baseURL === "string"
-						? ctx.context.options.baseURL
-						: undefined;
-				const expectedRPID = getExpectedRPID(options, authBaseURL, storedRPID);
-				if (!expectedRPID) {
-					throw rpIDNotAllowed(ctx);
-				}
-				const verification = await verifyAuthenticationResponse({
-					response: resp as AuthenticationResponseJSON,
-					expectedChallenge,
-					expectedOrigin,
-					expectedRPID,
-					credential: {
-						id: passkey.credentialID,
-						publicKey: base64.decode(passkey.publicKey),
-						counter: passkey.counter,
-						transports: passkey.transports?.split(
-							",",
-						) as AuthenticatorTransportFuture[],
-					},
-					requireUserVerification:
-						getUserVerification(options, "authentication") === "required",
-				});
-				const { verified } = verification;
-				if (!verified)
-					throw APIError.from(
-						"UNAUTHORIZED",
-						PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
-					);
-
 				if (options.authentication?.afterVerification) {
 					await options.authentication.afterVerification({
 						ctx,
 						verification,
-						clientData: resp as AuthenticationResponseJSON,
+						clientData: resp,
 					});
 				}
 
@@ -1170,6 +1211,203 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 					PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
 				);
 			}
+		},
+	);
+
+const stepUpActionSchema = z.string().min(1).max(256).meta({
+	description:
+		"The action the user is confirming, such as `close-account`. When the verifier passes an action, it must match.",
+});
+
+/**
+ * ### Endpoint
+ *
+ * POST `/passkey/generate-step-up-options`
+ *
+ * ### API Methods
+ *
+ * **server:**
+ * `auth.api.generatePasskeyStepUpOptions`
+ *
+ * **client:**
+ * `authClient.passkey.stepUp` runs the browser prompt with these options.
+ *
+ * Issues a challenge for the signed-in user to confirm an action with one of
+ * their passkeys. Verify the result with `auth.api.verifyPasskeyStepUp` in the
+ * server route that performs the action.
+ */
+export const generatePasskeyStepUpOptions = (
+	opts: RequiredPassKeyOptions,
+	{ maxAgeInSeconds }: { maxAgeInSeconds: number },
+) =>
+	createAuthEndpoint(
+		"/passkey/generate-step-up-options",
+		{
+			method: "POST",
+			body: z.object({ action: stepUpActionSchema.optional() }).optional(),
+			use: [sensitiveSessionMiddleware],
+			metadata: {
+				openapi: {
+					operationId: "passkeyGenerateStepUpOptions",
+					description:
+						"Generate options for the signed-in user to confirm an action with a passkey",
+					responses: {
+						200: {
+							description:
+								"WebAuthn request options listing the user's passkeys",
+							content: {
+								"application/json": {
+									schema: { type: "object" },
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		async (ctx) => {
+			const { session, user } = ctx.context.session;
+			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
+				model: "passkey",
+				where: [{ field: "userId", value: user.id }],
+			});
+			if (!userPasskeys.length) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					PASSKEY_ERROR_CODES.NO_PASSKEYS_REGISTERED,
+				);
+			}
+			const baseURLString =
+				typeof ctx.context.options.baseURL === "string"
+					? ctx.context.options.baseURL
+					: undefined;
+			const rpID = await resolveRPID(opts, ctx, baseURLString);
+			if (!rpID) {
+				throw rpIDNotAllowed(ctx);
+			}
+			const options = await generateAuthenticationOptions({
+				rpID,
+				userVerification: getUserVerification(opts, "step-up"),
+				extensions: await resolveExtensions(opts.stepUp?.extensions, ctx),
+				allowCredentials: toAllowCredentials(userPasskeys),
+			});
+			await storeChallenge(ctx, opts, maxAgeInSeconds, {
+				type: "step-up",
+				expectedChallenge: options.challenge,
+				rpID: typeof opts.rpID === "function" ? rpID : undefined,
+				userData: { id: user.id },
+				sessionTokenHash: await hashSessionToken(session.token),
+				action: ctx.body?.action,
+			});
+			return ctx.json(options);
+		},
+	);
+
+/**
+ * ### API Methods
+ *
+ * **server:**
+ * `auth.api.verifyPasskeyStepUp`
+ *
+ * Verifies that the signed-in user confirmed an action with one of their
+ * passkeys, without creating or changing a session. Call it from the server
+ * route that performs the action, with the request headers and the response
+ * from `authClient.passkey.stepUp`. It throws an `APIError` when the
+ * confirmation fails, and each confirmation can be verified once.
+ */
+export const verifyPasskeyStepUp = (options: RequiredPassKeyOptions) =>
+	createAuthEndpoint.serverOnly(
+		{
+			method: "POST",
+			body: z.object({
+				response: z.record(z.any(), z.any()),
+				action: stepUpActionSchema.optional(),
+			}),
+			use: [sensitiveSessionMiddleware],
+			metadata: {
+				$Infer: {
+					body: {} as {
+						/**
+						 * The passkey response from `authClient.passkey.stepUp`.
+						 */
+						response: AuthenticationResponseJSON;
+						/**
+						 * The action this route performs. When set, the options
+						 * must have been requested for the same action.
+						 */
+						action?: string | undefined;
+					},
+				},
+			},
+		},
+		async (ctx) => {
+			const { session, user } = ctx.context.session;
+			const response = ctx.body.response as AuthenticationResponseJSON;
+			const { challenge, passkey, verification } = await verifyAssertion(
+				ctx,
+				options,
+				{
+					ceremony: "step-up",
+					response,
+					checkChallenge: async (challenge) => {
+						if (
+							challenge.userData.id !== user.id ||
+							challenge.sessionTokenHash !==
+								(await hashSessionToken(session.token))
+						) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
+							);
+						}
+						if (
+							ctx.body.action !== undefined &&
+							challenge.action !== ctx.body.action
+						) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								PASSKEY_ERROR_CODES.STEP_UP_ACTION_MISMATCH,
+							);
+						}
+					},
+					findPasskey: (credentialID) =>
+						ctx.context.adapter.findOne<Passkey>({
+							model: "passkey",
+							where: [
+								{ field: "credentialID", value: credentialID },
+								{ field: "userId", value: user.id },
+							],
+						}),
+				},
+			);
+			try {
+				await options.stepUp?.afterVerification?.({
+					ctx,
+					verification,
+					passkey,
+					clientData: response,
+					action: challenge.action,
+				});
+				await ctx.context.adapter.update<Passkey>({
+					model: "passkey",
+					where: [{ field: "id", value: passkey.id }],
+					update: {
+						counter: verification.authenticationInfo.newCounter,
+					},
+				});
+			} catch (e) {
+				if (isAPIError(e)) throw e;
+				ctx.context.logger.error("Failed to verify passkey step-up", e);
+				throw APIError.from(
+					"BAD_REQUEST",
+					PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+				);
+			}
+			return ctx.json({
+				userId: user.id,
+				passkeyId: passkey.id,
+				userVerified: verification.authenticationInfo.userVerified,
+			});
 		},
 	);
 

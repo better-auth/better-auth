@@ -174,5 +174,5 @@ export async function createAuthenticator(
 		};
 	};
 
-	return { register, assert };
+	return { id, register, assert };
 }
