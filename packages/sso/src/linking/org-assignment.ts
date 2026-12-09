@@ -18,6 +18,9 @@ export interface OrganizationProvisioningOptions {
 export interface AssignOrganizationFromProviderOptions {
 	user: User;
 	profile: NormalizedSSOProfile;
+	/**
+	 * The provider as `getRole` receives it, from `toCallbackProvider`.
+	 */
 	provider: SSOProvider<SSOOptions>;
 	token?: OAuth2Tokens;
 	provisioningOptions?: OrganizationProvisioningOptions;
@@ -172,7 +175,7 @@ async function assignOrganization(
 			return "no-target";
 		}
 		user = canonicalUser;
-		provider = selectedProvider;
+		provider = toCallbackProvider(selectedProvider);
 		organizationId = selectedProvider.organizationId;
 		userInfo = {};
 		token = undefined;
@@ -207,7 +210,7 @@ async function assignOrganization(
 				user,
 				userInfo,
 				token,
-				provider: toCallbackProvider(provider),
+				provider,
 			})
 		: options.provisioningOptions?.defaultRole || "member";
 

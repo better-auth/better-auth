@@ -59,11 +59,27 @@ describe("toCallbackProvider", () => {
 		}
 	});
 
-	it("passes configs that are already objects through unchanged", () => {
-		const result = toCallbackProvider(provider({ oidcConfig, samlConfig }));
+	it("keeps credentials only in the parsed config of the sign-in protocol", () => {
+		const oidcSignIn = toCallbackProvider(
+			provider({ oidcConfig, samlConfig }),
+			"oidc",
+		);
+		expect(oidcSignIn.oidcConfig).toBe(oidcConfig);
+		expect(JSON.stringify(oidcSignIn.samlConfig)).not.toContain("private-key");
 
-		expect(result.oidcConfig).toBe(oidcConfig);
-		expect(result.samlConfig).toBe(samlConfig);
+		const samlSignIn = toCallbackProvider(
+			provider({ oidcConfig, samlConfig }),
+			"saml",
+		);
+		expect(samlSignIn.samlConfig).toBe(samlConfig);
+		expect(samlSignIn.oidcConfig).not.toHaveProperty("clientSecret");
+		expect(samlSignIn.oidcConfig).toMatchObject({ clientId: "client-id" });
+
+		const noSignIn = JSON.stringify(
+			toCallbackProvider(provider({ oidcConfig, samlConfig })),
+		);
+		expect(noSignIn).not.toContain("client-secret");
+		expect(noSignIn).not.toContain("private-key");
 	});
 
 	it("drops a missing or malformed stored config", () => {

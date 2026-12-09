@@ -1881,6 +1881,7 @@ async function handleOIDCCallback(
 	}
 	const { session, user } = linked.data!;
 
+	const callbackProvider = toCallbackProvider(provider, "oidc");
 	if (
 		options?.provisionUser &&
 		(linked.isRegister || options.provisionUserOnEveryLogin)
@@ -1889,7 +1890,7 @@ async function handleOIDCCallback(
 			user,
 			userInfo: mappedUserInfo,
 			token: tokenResponse,
-			provider: toCallbackProvider(provider),
+			provider: callbackProvider,
 		});
 	}
 
@@ -1903,7 +1904,7 @@ async function handleOIDCCallback(
 			emailVerified: providerUser.emailVerified,
 			rawAttributes: mappedUserInfo,
 		},
-		provider,
+		provider: callbackProvider,
 		token: tokenResponse,
 		provisioningOptions: options?.organizationProvisioning,
 	});

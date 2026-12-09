@@ -832,6 +832,7 @@ export async function processSAMLResponse(
 	}
 
 	const { session, user } = result.data!;
+	const callbackProvider = toCallbackProvider(provider, "saml");
 
 	// 17. Provision user
 	if (
@@ -841,7 +842,7 @@ export async function processSAMLResponse(
 		await options.provisionUser({
 			user: user as User & Record<string, any>,
 			userInfo: mappedUserInfo,
-			provider: toCallbackProvider(provider),
+			provider: callbackProvider,
 		});
 	}
 
@@ -856,7 +857,7 @@ export async function processSAMLResponse(
 			emailVerified: providerUser.emailVerified,
 			rawAttributes: attributes,
 		},
-		provider,
+		provider: callbackProvider,
 		provisioningOptions: options?.organizationProvisioning,
 	});
 
