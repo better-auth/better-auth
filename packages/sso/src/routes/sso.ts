@@ -47,6 +47,7 @@ import {
 	discoverOIDCConfig,
 	ensureRuntimeDiscovery,
 	fetchOIDCEndpoint,
+	getOIDCJWKSCache,
 	mapDiscoveryErrorToAPIError,
 	validateOIDCEndpointUrls,
 	validateOIDCIdToken,
@@ -1605,6 +1606,7 @@ async function handleOIDCCallback(
 			jwksEndpoint,
 			{ audience: config.clientId, issuer: provider.issuer },
 			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
+			getOIDCJWKSCache(ctx.context),
 		).catch((error) => {
 			if (error instanceof DiscoveryError) {
 				return redirectOIDCError("invalid_provider", error.message);
