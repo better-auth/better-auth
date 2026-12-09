@@ -3076,3 +3076,161 @@ describe("admin update-user phone number with default roles", async () => {
 		expect(updated).toMatchObject({ phoneNumber: "+15550000003" });
 	});
 });
+
+describe("adminRoles canonicalization and impersonation role trimming", () => {
+	it("canonicalizes mixed-case and comma-spaced adminRoles at init and enforces them in impersonateUser", async () => {
+		const ac = createAccessControl({
+			user: ["impersonate", "set-role"],
+		} as const);
+		const adminRole = ac.newRole({
+			user: ["impersonate", "set-role"],
+		});
+		const superAdminRole = ac.newRole({
+			user: ["impersonate", "set-role"],
+		});
+		const userRole = ac.newRole({
+			user: [],
+		});
+
+		const { client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					admin({
+						ac,
+						roles: {
+							admin: adminRole,
+							superAdmin: superAdminRole,
+							user: userRole,
+						},
+						adminRoles: "ADMIN, superadmin",
+					}),
+				],
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => {
+								if (user.name === "Caller Admin") {
+									return { data: { ...user, role: "admin" } };
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				testUser: { name: "Caller Admin" },
+				clientOptions: {
+					plugins: [
+						adminClient({
+							ac,
+							roles: {
+								admin: adminRole,
+								superAdmin: superAdminRole,
+								user: userRole,
+							},
+						}),
+					],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+
+		const targetAdmin = await client.signUp.email({
+			email: "canonical-admin-target@test.com",
+			password: "password",
+			name: "Target Admin",
+		});
+		await client.admin.setRole(
+			{ userId: targetAdmin.data!.user.id, role: "admin" },
+			{ headers },
+		);
+
+		const targetSuperAdmin = await client.signUp.email({
+			email: "canonical-superadmin-target@test.com",
+			password: "password",
+			name: "Target SuperAdmin",
+		});
+		await client.admin.setRole(
+			{ userId: targetSuperAdmin.data!.user.id, role: "superAdmin" },
+			{ headers },
+		);
+
+		const resAdmin = await client.admin.impersonateUser(
+			{ userId: targetAdmin.data!.user.id },
+			{ headers },
+		);
+		expect(resAdmin.error?.status).toBe(403);
+		expect(resAdmin.error?.code).toBe("YOU_CANNOT_IMPERSONATE_ADMINS");
+
+		const resSuperAdmin = await client.admin.impersonateUser(
+			{ userId: targetSuperAdmin.data!.user.id },
+			{ headers },
+		);
+		expect(resSuperAdmin.error?.status).toBe(403);
+		expect(resSuperAdmin.error?.code).toBe("YOU_CANNOT_IMPERSONATE_ADMINS");
+	});
+
+	it("canonicalizes mixed-case array adminRoles and trims padded target roles in impersonateUser", async () => {
+		const { auth, client, signInWithTestUser, signInWithUser } =
+			await getTestInstance(
+				{
+					plugins: [
+						admin({
+							adminRoles: [" Admin "],
+						}),
+					],
+					databaseHooks: {
+						user: {
+							create: {
+								before: async (user) => {
+									if (user.name === "Caller Admin") {
+										return { data: { ...user, role: "admin" } };
+									}
+								},
+							},
+						},
+					},
+				},
+				{
+					testUser: { name: "Caller Admin" },
+					clientOptions: {
+						plugins: [adminClient()],
+					},
+				},
+			);
+
+		const { headers } = await signInWithTestUser();
+		const target = await client.signUp.email({
+			email: "padded-admin-target@test.com",
+			password: "password",
+			name: "Padded Admin",
+		});
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateUser(target.data!.user.id, {
+			role: " admin ",
+		});
+
+		const impersonateRes = await client.admin.impersonateUser(
+			{ userId: target.data!.user.id },
+			{ headers },
+		);
+		expect(impersonateRes.error?.status).toBe(403);
+		expect(impersonateRes.error?.code).toBe("YOU_CANNOT_IMPERSONATE_ADMINS");
+
+		// Padded stored roles must still not grant permissions via hasPermission
+		const { headers: paddedHeaders } = await signInWithUser(
+			"padded-admin-target@test.com",
+			"password",
+		);
+		const permRes = await client.admin.hasPermission(
+			{
+				permissions: {
+					user: ["list"],
+				},
+			},
+			{ headers: paddedHeaders },
+		);
+		expect(permRes.data?.success).toBe(false);
+	});
+});

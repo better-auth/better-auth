@@ -1136,11 +1136,9 @@ export const impersonateUser = (opts: AdminOptions) =>
 					? opts.adminRoles
 					: opts.adminRoles?.split(",") || []
 			).map((role) => role.trim());
-			const targetUserRole = (
-				targetUser.role ||
-				opts.defaultRole ||
-				"user"
-			).split(",");
+			const targetUserRole = (targetUser.role || opts.defaultRole || "user")
+				.split(",")
+				.map((role) => role.trim());
 			const isTargetAdmin =
 				targetUserRole.some((role) => adminRoles.includes(role)) ||
 				!!opts.adminUserIds?.includes(targetUser.id);

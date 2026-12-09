@@ -586,10 +586,22 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 					},
 				);
 				if (response && typeof response === "object" && "data" in response) {
+					const hasHookRole =
+						response.data !== undefined &&
+						"role" in response.data &&
+						response.data.role !== undefined;
 					invitationData = {
 						...invitationData,
 						...response.data,
 					};
+					if (
+						typeof invitationData.role === "string" ||
+						Array.isArray(invitationData.role)
+					) {
+						invitationData.role = hasHookRole
+							? parseRoles(invitationData.role)
+							: parseRoles(invitationData.role) || roles;
+					}
 				}
 			}
 
