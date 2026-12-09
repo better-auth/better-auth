@@ -102,7 +102,7 @@ The resources you configure are written to the `oauthResource` table at startup.
 
 * `insertOnly` (default): only adds missing rows, so edits made through the admin endpoints survive restarts.
 * `merge`: adds missing rows and updates the fields present in the config. Leaving out `allowedScopes` keeps the existing row's allowlist. Set `allowedScopes: null` to remove it.
-* `overwrite`: replaces existing rows with the config values.
+* `overwrite`: replaces existing rows with the config values. Leaving out `allowedScopes` removes any stored restriction.
 
 Each instance reads the table once per configured resource to seed it. If you build Better Auth per request, for example on Cloudflare Workers with a database client per request, those reads run on every request. Set `resourceSeedScope: "process"` to remember each seeded entry for the life of the process instead, as long as every instance in the process uses the same database.
 

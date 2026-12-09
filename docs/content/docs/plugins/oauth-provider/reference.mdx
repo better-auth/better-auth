@@ -935,7 +935,7 @@ export const oauthResourceTableFields = [
   { name: "disabled", type: "boolean", description: "Stops new issuance. Existing tokens verify until they expire. Defaults to `false`.", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time", isOptional: true },
   { name: "updatedAt", type: "Date", description: "Last update time", isOptional: true },
-  { name: "policyVersion", type: "number", description: "Storage format of `allowedScopes`. Defaults to `1`; every write of `allowedScopes` records `2`.", isOptional: true },
+  { name: "policyVersion", type: "number", description: "Storage format of `allowedScopes`. Defaults to `1`; 1.8 records `2` on every write of `allowedScopes`.", isOptional: true },
   { name: "metadata", type: "json", description: "Additional resource metadata", isOptional: true },
 ];
 
