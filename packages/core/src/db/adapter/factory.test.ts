@@ -1215,7 +1215,7 @@ describe("createAdapterFactory whereExpr", () => {
 		).rejects.toThrow("leaf keys");
 	});
 
-	it("throws when in or not_in is not an array", async () => {
+	it("throws when in is not an array", async () => {
 		const adapter = createTestAdapter({
 			adapter: createCustomAdapter(),
 			config: { supportsCompoundWhere: true },
@@ -1230,16 +1230,39 @@ describe("createAdapterFactory whereExpr", () => {
 				},
 			}),
 		).rejects.toThrow("array");
-		await expect(
-			adapter.findMany({
-				model: "verification",
-				whereExpr: {
-					field: "identifier",
-					operator: "not_in",
-					value: "token",
-				},
-			}),
-		).rejects.toThrow("array");
+	});
+
+	it("wraps a scalar not_in value as a one-element array", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+			config: { supportsCompoundWhere: true },
+		});
+		await adapter.findMany({
+			model: "verification",
+			where: [{ field: "identifier", operator: "not_in", value: "token" }],
+		});
+		const listPayload = findMany.mock.calls[0]?.[0];
+		expect(listPayload?.where?.[0]?.value).toEqual(["token:findMany"]);
+		await adapter.findMany({
+			model: "verification",
+			whereExpr: {
+				field: "identifier",
+				operator: "not_in",
+				value: "token",
+			},
+		});
+		const treePayload = findMany.mock.calls[1]?.[0];
+		expect(
+			treePayload && "whereExpr" in treePayload
+				? treePayload.whereExpr
+				: undefined,
+		).toMatchObject({
+			operator: "not_in",
+			value: ["token:findMany"],
+		});
 	});
 
 	it("throws on an unknown kind", async () => {

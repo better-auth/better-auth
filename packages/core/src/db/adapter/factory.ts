@@ -520,7 +520,7 @@ export const createAdapterFactory =
 				operator = "eq",
 				mode = "sensitive",
 			} = clause;
-			if (operator === "in" || operator === "not_in") {
+			if (operator === "in") {
 				if (!Array.isArray(value)) {
 					throw new BetterAuthError("Value must be an array");
 				}
@@ -621,6 +621,11 @@ export const createAdapterFactory =
 					options,
 					action,
 				});
+			}
+
+			// Query-string filters often send a single `not_in` value as a scalar.
+			if (operator === "not_in" && !Array.isArray(newValue)) {
+				newValue = [newValue];
 			}
 
 			return {
