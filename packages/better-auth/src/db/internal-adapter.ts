@@ -1721,11 +1721,15 @@ export const createInternalAdapter = (
 					model: "reservation",
 					data: { key, expiresAt: data.expiresAt },
 				});
-			const isReserved = async () =>
-				!!(await adapter.findOne({
+			// Only a live row is a holder. An expired row that a failed reclaim
+			// left behind leads to another attempt, then to the storage error.
+			const isReserved = async () => {
+				const holder = await adapter.findOne<{ expiresAt: Date }>({
 					model: "reservation",
 					where: [{ field: "key", value: key }],
-				}));
+				});
+				return !!holder && new Date(holder.expiresAt).getTime() > Date.now();
+			};
 			// The unique index on `key` picks the winner. A failed insert means the
 			// index rejected it or the statement failed for another reason, such as
 			// a MySQL deadlock between concurrent reclaims of one expired row, which
@@ -1754,8 +1758,8 @@ export const createInternalAdapter = (
 						],
 					})
 					.catch(() => 0);
-				// With no expired row reclaimed, a remaining row is a live holder.
-				// Otherwise another caller may be mid-reclaim, so try again.
+				// A live holder wins. Otherwise another caller may be mid-reclaim,
+				// so try again.
 				if (reclaimed === 0 && (await isReserved())) return false;
 			}
 			await deleteExpiredReservations();

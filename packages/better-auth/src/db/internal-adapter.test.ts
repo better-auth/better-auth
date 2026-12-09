@@ -3167,6 +3167,29 @@ describe("internal adapter test", async () => {
 			expect(await adapter.hasReservation("reserve:handoff")).toBe(true);
 		});
 
+		it("surfaces a failed reclaim instead of treating the expired row as held", async () => {
+			const { ctx, adapter } = await makeContext();
+			await adapter.acquireReservation({
+				key: "reserve:live",
+				expiresAt: inOneMinute(),
+			});
+			await adapter.acquireReservation({
+				key: "reserve:stuck",
+				expiresAt: new Date(Date.now() - 1000),
+			});
+			const deleteSpy = vi
+				.spyOn(ctx.adapter, "deleteMany")
+				.mockRejectedValue(new Error("storage unavailable"));
+
+			const attempt = adapter.acquireReservation({
+				key: "reserve:stuck",
+				expiresAt: inOneMinute(),
+			});
+			await expect(attempt).rejects.toThrow();
+			expect(deleteSpy).toHaveBeenCalledTimes(2);
+			deleteSpy.mockRestore();
+		});
+
 		it("releases a reservation so the key can be reserved again", async () => {
 			const { adapter } = await makeContext();
 			const reserve = () =>
