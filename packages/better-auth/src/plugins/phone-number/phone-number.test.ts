@@ -2766,6 +2766,10 @@ describe("phone number OTP issuance vetoed by a verification hook", () => {
  * @see https://github.com/better-auth/better-auth/issues/11297
  */
 describe("phone-number storeOTP", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	const storageModes = [
 		["hashed", "hashed"],
 		["encrypted", "encrypted"],
