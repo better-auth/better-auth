@@ -1204,5 +1204,8 @@ it("accepts every linked resource past the default findMany limit", async () => 
 		},
 	);
 
-	expect(response.data).toMatchObject({ access_token: expect.any(String) });
+	expect.assert(response.data);
+	expect(decodeJwt(response.data.access_token).aud).toEqual(
+		expect.arrayContaining(resources),
+	);
 });
