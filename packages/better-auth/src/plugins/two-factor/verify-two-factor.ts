@@ -3,6 +3,7 @@ import { APIError } from "@better-auth/core/error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { getAuthoritativeSessionFromCtx } from "../../api";
 import { expireCookie, getSignedCookie, setSessionCookie } from "../../cookies";
+import { getHmacKey } from "../../crypto/hmac-key";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserOutput } from "../../db/schema";
 import {
@@ -120,7 +121,7 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 					 */
 					const trustIdentifier = `trust-device-${generateRandomString(32)}`;
 					const token = await createHMAC("SHA-256", "base64urlnopad").sign(
-						ctx.context.secret,
+						await getHmacKey(ctx.context.secret),
 						`${user.id}!${trustIdentifier}`,
 					);
 					const trustRecord =
