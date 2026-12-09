@@ -1,4 +1,5 @@
-import { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
+import type { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
+import { CLIENT_ASSERTION_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import { hasPrivateJwkMember } from "@better-auth/core/oauth2/internal";
 import { APIError } from "better-auth/api";
 import type { JSONWebKeySet } from "jose";
@@ -16,20 +17,6 @@ const EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE = {
 	(typeof PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)[number]
 >;
 const OKP_PRIVATE_KEY_JWT_SIGNING_CURVES = ["Ed25519"] as const;
-/**
- * Every JWS algorithm `assertionSigningAlgorithms` can enable.
- *
- * @see https://www.iana.org/assignments/jose/jose.xhtml#web-signature-encryption-algorithms
- */
-export const CLIENT_ASSERTION_SIGNING_ALGORITHMS = [
-	...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-	"ML-DSA-44",
-	"ML-DSA-65",
-	"ML-DSA-87",
-] as const;
-
-export type ClientAssertionSigningAlgorithm =
-	(typeof CLIENT_ASSERTION_SIGNING_ALGORITHMS)[number];
 
 export type PublicClientJwksValidationResult =
 	| {
