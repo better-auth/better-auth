@@ -599,7 +599,9 @@ export const twoFactorTotpOptionsType = {
 <TypeTable type={twoFactorTotpOptionsType} />
 
 <Callout type="warn">
-  Some authenticator apps ignore `algorithm` and always generate SHA-1 codes. In 2025 tests, these included Microsoft Authenticator, Authy, Duo Mobile, and 1Password. With those apps, enrollment fails because the first code does not verify; with `skipVerificationOnEnable`, the user is enrolled but their codes never verify, so they can sign in only with a backup code. Check the apps your users rely on before choosing `"SHA-256"` or `"SHA-512"`.
+  Some authenticator apps ignore `algorithm` and always generate SHA-1 codes. In 2025 tests, these included Microsoft Authenticator, Authy, Duo Mobile, and 1Password. With those apps, the first code fails to verify during enrollment. If that code is a valid SHA-1 code, `verifyTOTP` fails with `TOTP_ALGORITHM_MISMATCH` instead of `INVALID_CODE`, so you can tell the user to set up a different authenticator app. The enrollment stays pending, and the user can verify a code from another app without enabling 2FA again.
+
+  With `skipVerificationOnEnable`, there is no enrollment check. The user is enrolled, but their codes never verify, so they can sign in only with a backup code. Check the apps your users rely on before choosing `"SHA-256"` or `"SHA-512"`.
 </Callout>
 
 **OTP options**

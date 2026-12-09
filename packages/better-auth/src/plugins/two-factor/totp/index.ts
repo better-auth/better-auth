@@ -330,6 +330,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 				? await beginAttempt(DEFAULT_TWO_FACTOR_ALLOWED_ATTEMPTS)
 				: null;
 			let status: boolean;
+			let usesSHA1 = false;
 			try {
 				const decrypted = await decryptTOTPSecret({
 					key: ctx.context.secretConfig,
@@ -340,6 +341,22 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 					ctx.body.code,
 					otpOptions.period,
 				);
+				// Some authenticator apps ignore the algorithm in the TOTP URI and
+				// generate SHA-1 codes. Checking only the first code of an enrollment
+				// tells that user why setup fails. The SHA-1 match never verifies or
+				// spends a step, since step records do not include the algorithm.
+				usesSHA1 =
+					steps.length === 0 &&
+					!isSignIn &&
+					twoFactor.verified === false &&
+					otpOptions.hash !== "SHA-1" &&
+					(
+						await findTOTPSteps(
+							createOTP(decrypted, { ...otpOptions, hash: "SHA-1" }),
+							ctx.body.code,
+							otpOptions.period,
+						)
+					).length > 0;
 				// A code whose step was already used fails like a wrong code.
 				status = steps.length > 0;
 				for (const step of steps) {
@@ -362,7 +379,7 @@ export const totp2fa = (options?: TOTPOptions | undefined) => {
 				if (isSignIn) {
 					await recordTwoFactorFailure(ctx, twoFactorTable, twoFactor);
 				}
-				return invalid("INVALID_CODE");
+				return invalid(usesSHA1 ? "TOTP_ALGORITHM_MISMATCH" : "INVALID_CODE");
 			}
 			if (isSignIn) {
 				await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
