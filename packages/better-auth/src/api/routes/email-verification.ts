@@ -4,10 +4,11 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
 import type { JWTPayload, JWTVerifyResult } from "jose";
 import { jwtVerify } from "jose";
-import { JWTExpired } from "jose/errors";
+import { JWSSignatureVerificationFailed, JWTExpired } from "jose/errors";
 import * as z from "zod";
 import { setSessionCookie } from "../../cookies";
 import { signJWT } from "../../crypto/jwt";
+import { verifyWithSecrets } from "../../crypto/secrets";
 import { parseUserOutput } from "../../db/schema";
 import type { User } from "../../types";
 import { assertCredentialLinkAuthority } from "../../utils/credential-link";
@@ -304,13 +305,23 @@ export const verifyEmail = createAuthEndpoint(
 			throw APIError.from("UNAUTHORIZED", error);
 		}
 		const { token } = ctx.query;
-		let jwt: JWTVerifyResult<JWTPayload>;
+		let verified: { value: JWTVerifyResult<JWTPayload> } | null;
 		try {
-			jwt = await jwtVerify(
-				token,
-				new TextEncoder().encode(ctx.context.secret),
-				{
-					algorithms: ["HS256"],
+			verified = await verifyWithSecrets(
+				ctx.context.secretConfig,
+				async (secret) => {
+					try {
+						return await jwtVerify(token, new TextEncoder().encode(secret), {
+							algorithms: ["HS256"],
+						});
+					} catch (e) {
+						// jose checks the signature before the claims, so an expired
+						// token still reports `JWTExpired` for the secret that signed it.
+						if (e instanceof JWSSignatureVerificationFailed) {
+							return false;
+						}
+						throw e;
+					}
 				},
 			);
 		} catch (e) {
@@ -319,6 +330,10 @@ export const verifyEmail = createAuthEndpoint(
 			}
 			return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
 		}
+		if (!verified) {
+			return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);
+		}
+		const jwt = verified.value;
 		const schema = z.object({
 			email: z.email(),
 			updateTo: z.string().optional(),

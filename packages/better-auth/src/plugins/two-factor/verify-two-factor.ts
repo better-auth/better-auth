@@ -2,7 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError } from "@better-auth/core/error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { getAuthoritativeSessionFromCtx } from "../../api";
-import { expireCookie, setSessionCookie } from "../../cookies";
+import { expireCookie, getSignedCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserOutput } from "../../db/schema";
 import {
@@ -33,9 +33,9 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 		const twoFactorCookie = ctx.context.createAuthCookie(
 			TWO_FACTOR_COOKIE_NAME,
 		);
-		const signedTwoFactorCookie = await ctx.getSignedCookie(
+		const signedTwoFactorCookie = await getSignedCookie(
+			ctx,
 			twoFactorCookie.name,
-			ctx.context.secret,
 		);
 		if (!signedTwoFactorCookie) {
 			throw APIError.from(
@@ -65,9 +65,9 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
 			);
 		}
-		const dontRememberMe = await ctx.getSignedCookie(
+		const dontRememberMe = await getSignedCookie(
+			ctx,
 			ctx.context.authCookies.dontRememberToken.name,
-			ctx.context.secret,
 		);
 		return {
 			valid: async (ctx: GenericEndpointContext) => {
