@@ -2674,7 +2674,7 @@ describe("oauth authorize - authorization code vetoed by a verification hook", (
 	});
 });
 
-describe("oauth authorize & consent - linear scope deduplication", () => {
+describe("oauth authorize & consent - repeated scope deduplication", () => {
 	it("deduplicates large repeated scope lists in authorize and consent", async () => {
 		const authServerBaseUrl = "http://localhost:3000";
 		const registeredUri = "https://app.example.com/api/auth/callback";

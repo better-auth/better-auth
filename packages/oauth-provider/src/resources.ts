@@ -646,16 +646,11 @@ function resolveEnforcePerClientResources(
 interface ResourceCacheState {
 	entries: Map<string, OAuthResource>;
 	/**
-	 * Per-identifier invalidation counter. Incremented on every targeted
-	 * invalidation so an in-flight DB read that started before the write cannot
-	 * repopulate the cache with stale data.
+	 * Monotonic counter incremented on every invalidation for this instance so
+	 * in-flight DB reads that started before a write or clear cannot repopulate
+	 * the cache with stale data.
 	 */
-	generations: Map<string, number>;
-	/**
-	 * Monotonic counter incremented on full-cache clears for this instance so
-	 * in-flight reads started before the clear also skip cache population.
-	 */
-	clearEpoch: number;
+	epoch: number;
 }
 
 /**
@@ -675,8 +670,7 @@ function getResourceCacheState(opts: object): ResourceCacheState {
 	if (!state) {
 		state = {
 			entries: new Map<string, OAuthResource>(),
-			generations: new Map<string, number>(),
-			clearEpoch: 0,
+			epoch: 0,
 		};
 		resourceCaches.set(opts, state);
 	}
@@ -685,7 +679,7 @@ function getResourceCacheState(opts: object): ResourceCacheState {
 
 /**
  * Removes an entry from a provider instance's resource cache and advances its
- * invalidation generation so concurrent reads cannot write stale rows back.
+ * invalidation epoch so concurrent reads cannot write stale rows back.
  * Called by admin CRUD handlers after every write. Pass no arguments to reset
  * all instance caches (for tests), or pass `opts` alone to clear that instance.
  *
@@ -699,18 +693,16 @@ export function invalidateResourceCache(
 		resourceCaches = new WeakMap<object, ResourceCacheState>();
 		return;
 	}
-	const state = getResourceCacheState(opts);
-	if (identifier === undefined) {
-		state.entries.clear();
-		state.generations.clear();
-		state.clearEpoch += 1;
+	const state = resourceCaches.get(opts);
+	if (!state) {
 		return;
 	}
-	state.entries.delete(identifier);
-	state.generations.set(
-		identifier,
-		(state.generations.get(identifier) ?? 0) + 1,
-	);
+	if (identifier === undefined) {
+		state.entries.clear();
+	} else {
+		state.entries.delete(identifier);
+	}
+	state.epoch += 1;
 }
 
 /**
@@ -740,8 +732,7 @@ export async function getResource(
 		const cached = cacheState.entries.get(identifier);
 		if (cached) return Object.assign({}, cached);
 	}
-	const startClearEpoch = cacheState?.clearEpoch ?? 0;
-	const startGeneration = cacheState?.generations.get(identifier) ?? 0;
+	const startEpoch = cacheState?.epoch ?? 0;
 
 	const dbResource = await ctx.context.adapter.findOne<OAuthResource>({
 		model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
@@ -752,8 +743,7 @@ export async function getResource(
 		dbResource &&
 		cacheState &&
 		resourceCaches.get(opts) === cacheState &&
-		cacheState.clearEpoch === startClearEpoch &&
-		(cacheState.generations.get(identifier) ?? 0) === startGeneration
+		cacheState.epoch === startEpoch
 	) {
 		cacheState.entries.set(identifier, Object.assign({}, dbResource));
 	}
