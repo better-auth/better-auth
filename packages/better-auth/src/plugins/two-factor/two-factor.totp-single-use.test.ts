@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { BetterAuthOptions } from "@better-auth/core";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { createOTP } from "@better-auth/utils/otp";
@@ -81,7 +82,35 @@ async function setup(options: Partial<BetterAuthOptions> = {}) {
 		return convertSetCookieToCookie(signIn.headers);
 	}
 
-	return { ctx, codeAt, verify, enrollCode, sessionHeaders, startChallenge };
+	return {
+		ctx,
+		secret,
+		codeAt,
+		verify,
+		enrollCode,
+		sessionHeaders,
+		startChallenge,
+	};
+}
+
+/**
+ * Finds the first step from `from` whose six-digit code equals the next
+ * step's code. Synchronous HMAC keeps the one-in-a-million search fast.
+ */
+function findStepSharingNextCode(secret: string, from: number) {
+	const code = (step: number) => {
+		const counter = Buffer.alloc(8);
+		counter.writeBigUInt64BE(BigInt(step));
+		const mac = createHmac("sha1", secret).update(counter).digest();
+		const value = mac.readUInt32BE(mac[19]! & 15) & 0x7fffffff;
+		return String(value % 1_000_000).padStart(6, "0");
+	};
+	let previous = code(from);
+	for (let step = from; ; step++) {
+		const next = code(step + 1);
+		if (previous === next) return step;
+		previous = next;
+	}
 }
 
 function hasSessionCookie(response: Response) {
@@ -156,12 +185,33 @@ describe("TOTP codes verify only once", () => {
 		await expectInvalidCode(await verify(previous, await startChallenge()));
 	});
 
+	it("spends every step that shares the accepted code", async () => {
+		const { secret, verify, startChallenge } = await setup();
+		const step = findStepSharingNextCode(
+			secret,
+			Math.floor(Date.now() / 30_000) + 2,
+		);
+		const code = await createOTP(secret).hotp(step);
+		expect(await createOTP(secret).hotp(step + 1)).toBe(code);
+
+		// During `step + 1` the code matches both `step` and `step + 1`.
+		vi.setSystemTime(new Date((step + 1) * 30_000 + 10_000));
+		expect((await verify(code, await startChallenge())).status).toBe(200);
+
+		// During `step + 2` only `step + 1` is still in the window.
+		vi.setSystemTime(new Date((step + 2) * 30_000 + 10_000));
+		await expectInvalidCode(await verify(code, await startChallenge()));
+	}, 60_000);
+
 	it("lets only one of two concurrent sign-ins with the same code succeed", async () => {
 		const { codeAt, verify, startChallenge } = await setup();
 		const code = await codeAt(0);
-		const [a, b] = [await startChallenge(), await startChallenge()];
+		const [first, second] = [await startChallenge(), await startChallenge()];
 
-		const responses = await Promise.all([verify(code, a), verify(code, b)]);
+		const responses = await Promise.all([
+			verify(code, first),
+			verify(code, second),
+		]);
 
 		expect(responses.map((response) => response.status).sort()).toEqual([
 			200, 401,
@@ -238,9 +288,12 @@ describe("TOTP codes verify only once", () => {
 	it("lets only one of two concurrent sign-ins succeed with secondary storage", async () => {
 		const { codeAt, verify, startChallenge } = await setup(secondaryOnly());
 		const code = await codeAt(0);
-		const [a, b] = [await startChallenge(), await startChallenge()];
+		const [first, second] = [await startChallenge(), await startChallenge()];
 
-		const responses = await Promise.all([verify(code, a), verify(code, b)]);
+		const responses = await Promise.all([
+			verify(code, first),
+			verify(code, second),
+		]);
 
 		expect(responses.map((response) => response.status).sort()).toEqual([
 			200, 401,

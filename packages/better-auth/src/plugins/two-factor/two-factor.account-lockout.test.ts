@@ -78,6 +78,12 @@ function createDbWithoutAtomicMethods() {
 function createTotpCodes(secret: string) {
 	let lastStep = Number.NEGATIVE_INFINITY;
 	return async () => {
+		// Near a step boundary, wait for the next step so the returned code
+		// cannot age out of the window before the request checks it.
+		const remaining = 30_000 - (Date.now() % 30_000);
+		if (remaining < 2_000) {
+			await new Promise((resolve) => setTimeout(resolve, remaining + 50));
+		}
 		const current = Math.floor(Date.now() / 30_000);
 		const step = Math.max(current - 1, lastStep + 1);
 		if (step > current + 1) {

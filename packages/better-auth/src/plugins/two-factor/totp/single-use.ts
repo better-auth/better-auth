@@ -9,25 +9,26 @@ import { constantTimeEqual } from "../../../crypto/buffer";
 const TOTP_WINDOW = 1;
 
 /**
- * Returns the time step whose code equals `code`, or `null` when none of the
- * steps in the window match.
+ * Returns every time step in the window whose code equals `code`, so an
+ * empty array means the code is wrong.
  *
  * Every candidate is computed and compared so the response time does not
- * reveal which step matched. On the rare collision where two steps produce
- * the same code, the earliest step is returned.
+ * reveal which step matched. Two adjacent steps rarely produce the same code;
+ * returning both lets the caller spend both, so the code cannot verify again
+ * under the other step once the window moves.
  */
-export async function findTOTPStep(
+export async function findTOTPSteps(
 	otp: ReturnType<typeof createOTP>,
 	code: string,
 	period: number,
-): Promise<number | null> {
+): Promise<number[]> {
 	const current = Math.floor(Date.now() / (period * 1000));
-	let matched: number | null = null;
+	const matched: number[] = [];
 	for (let offset = -TOTP_WINDOW; offset <= TOTP_WINDOW; offset++) {
 		const step = current + offset;
 		const candidate = await otp.hotp(step);
-		if (constantTimeEqual(code, candidate) && matched === null) {
-			matched = step;
+		if (constantTimeEqual(code, candidate)) {
+			matched.push(step);
 		}
 	}
 	return matched;
