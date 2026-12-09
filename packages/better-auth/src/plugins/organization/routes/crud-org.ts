@@ -135,10 +135,13 @@ export const createOrganization = <O extends OrganizationOptions>(
 			}
 			const adapter = getOrgAdapter<O>(ctx.context, options as O);
 
-			const userOrganizations = await adapter.listOrganizations(user.id);
+			const organizationCount = await ctx.context.adapter.count({
+				model: "member",
+				where: [{ field: "userId", value: user.id }],
+			});
 			const hasReachedOrgLimit =
 				typeof options.organizationLimit === "number"
-					? userOrganizations.length >= options.organizationLimit
+					? organizationCount >= options.organizationLimit
 					: typeof options.organizationLimit === "function"
 						? await options.organizationLimit(user)
 						: false;

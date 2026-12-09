@@ -14,7 +14,7 @@ import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import { hasPermission } from "../has-permission";
-import type { TeamMember } from "../schema";
+import type { Invitation, TeamMember } from "../schema";
 import { teamSchema } from "../schema";
 import type { OrganizationOptions } from "../types";
 
@@ -145,7 +145,10 @@ export const createTeam = <O extends OrganizationOptions>(options: O) => {
 				}
 			}
 
-			const existingTeams = await adapter.listTeams(organizationId);
+			const teamCount = await ctx.context.adapter.count({
+				model: "team",
+				where: [{ field: "organizationId", value: organizationId }],
+			});
 			const maximum =
 				typeof ctx.context.orgOptions.teams?.maximumTeams === "function"
 					? await ctx.context.orgOptions.teams?.maximumTeams(
@@ -157,7 +160,7 @@ export const createTeam = <O extends OrganizationOptions>(options: O) => {
 						)
 					: ctx.context.orgOptions.teams?.maximumTeams;
 
-			const maxTeamsReached = maximum ? existingTeams.length >= maximum : false;
+			const maxTeamsReached = maximum ? teamCount >= maximum : false;
 			if (maxTeamsReached) {
 				throw APIError.from(
 					"BAD_REQUEST",
@@ -352,10 +355,15 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 
 				// Drop the removed team from pending invitations so they stay
 				// acceptable; an emptied list degrades to an org-level invitation.
-				const pendingInvitations = await adapter.findPendingInvitations({
-					organizationId,
-				});
 				const trx = await getCurrentAdapter(ctx.context.adapter);
+				const pendingInvitations = await trx.findMany<Invitation>({
+					model: "invitation",
+					where: [
+						{ field: "organizationId", value: organizationId },
+						{ field: "status", value: "pending" },
+						{ field: "teamId", operator: "contains", value: team.id },
+					],
+				});
 				for (const invitation of pendingInvitations) {
 					if (!("teamId" in invitation) || !invitation.teamId) {
 						continue;

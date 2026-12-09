@@ -376,6 +376,7 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 				}
 				const { members } = await adapter.listMembers({
 					organizationId: organizationId,
+					filter: { field: "role", operator: "contains", value: creatorRole },
 				});
 				const owners = members.filter((member) =>
 					parseRoleList(member.role).includes(creatorRole),
@@ -633,6 +634,11 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 							field: "organizationId",
 							value: organizationId,
 						},
+						{
+							field: "role",
+							operator: "contains",
+							value: creatorRole,
+						},
 					],
 				});
 				const owners = members.filter((member: Member) =>
@@ -887,6 +893,11 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 						{
 							field: "organizationId",
 							value: ctx.body.organizationId,
+						},
+						{
+							field: "role",
+							operator: "contains",
+							value: creatorRole,
 						},
 					],
 				});

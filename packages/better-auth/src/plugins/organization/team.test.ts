@@ -2228,3 +2228,93 @@ describe("accept-invitation validates team capacity before adding the member", a
 		expect(invitationAfter?.status).toBe("rejected");
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12698
+ */
+describe("team checks past the default findMany limit", () => {
+	const teamOptions = {
+		advanced: { database: { defaultFindManyLimit: 2 } },
+	};
+
+	it("refuses a team past maximumTeams", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			...teamOptions,
+			plugins: [
+				organization({
+					teams: {
+						enabled: true,
+						defaultTeam: { enabled: false },
+						maximumTeams: 3,
+					},
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Org", slug: "org" },
+		});
+		const createTeam = (name: string) =>
+			auth.api.createTeam({
+				headers,
+				body: { name, organizationId: org!.id },
+			});
+		await createTeam("first");
+		await createTeam("second");
+		await createTeam("third");
+
+		await expect(createTeam("fourth")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_TEAMS
+				.message,
+		);
+	});
+
+	it("removes a removed member from a team past the default findMany limit", async () => {
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			...teamOptions,
+			plugins: [
+				organization({
+					teams: { enabled: true, defaultTeam: { enabled: false } },
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Org", slug: "org" },
+		});
+		const user = await db.create<{ id: string }>({
+			model: "user",
+			data: { email: "member@test.com", name: "Member" },
+		});
+		const member = await auth.api.addMember({
+			body: { organizationId: org!.id, userId: user.id, role: "member" },
+		});
+		for (const name of ["first", "second"]) {
+			await auth.api.createTeam({
+				headers,
+				body: { name, organizationId: org!.id },
+			});
+		}
+		const lastTeam = await auth.api.createTeam({
+			headers,
+			body: { name: "third", organizationId: org!.id },
+		});
+		await auth.api.addTeamMember({
+			headers,
+			body: { teamId: lastTeam.id, userId: user.id },
+		});
+
+		await auth.api.removeMember({
+			headers,
+			body: { organizationId: org!.id, memberIdOrEmail: member!.id },
+		});
+
+		const teamRows = await db.count({
+			model: "teamMember",
+			where: [{ field: "userId", value: user.id }],
+		});
+		expect(teamRows).toBe(0);
+	});
+});

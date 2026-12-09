@@ -2,6 +2,7 @@ import { APIError } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import type { Prettify } from "better-call";
 import {
+	afterEach,
 	beforeAll,
 	describe,
 	expect,
@@ -2030,6 +2031,64 @@ describe("invitation limit", async () => {
 					ORGANIZATION_ERROR_CODES.INVITATION_LIMIT_REACHED.message,
 				);
 			});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12698
+ */
+describe("limits past the default findMany limit", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("refuses an invitation once the live pending invitations reach the limit", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ invitationLimit: 3, invitationExpiresIn: 60 })],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Organization", slug: "organization" },
+		});
+		const invite = (email: string) =>
+			auth.api.createInvitation({
+				headers,
+				body: { organizationId: org!.id, email, role: "member" },
+			});
+		await invite("expired@example.com");
+		vi.setSystemTime(new Date("2030-01-01T00:01:01.000Z"));
+		for (let i = 0; i < 3; i++) {
+			await invite(`fresh-${i}@example.com`);
+		}
+
+		await expect(invite("overflow@example.com")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.INVITATION_LIMIT_REACHED.message,
+		);
+	});
+
+	it("refuses an organization past a numeric organizationLimit above the default read", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ organizationLimit: 3 })],
+		});
+		const { headers } = await signInWithTestUser();
+		const create = (slug: string) =>
+			auth.api.createOrganization({
+				headers,
+				body: { name: slug, slug },
+			});
+		await create("first");
+		await create("second");
+		await create("third");
+
+		await expect(create("fourth")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES
+				.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS.message,
+		);
 	});
 });
 
