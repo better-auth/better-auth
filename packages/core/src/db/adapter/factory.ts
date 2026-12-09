@@ -625,7 +625,8 @@ export const createAdapterFactory =
 
 			// Query-string filters often send a single `not_in` value as a scalar.
 			if (operator === "not_in" && !Array.isArray(newValue)) {
-				newValue = [newValue];
+				newValue =
+					typeof newValue === "number" ? [newValue] : [String(newValue)];
 			}
 
 			return {
