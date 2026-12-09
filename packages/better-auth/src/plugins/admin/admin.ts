@@ -62,7 +62,7 @@ export const admin = <O extends AdminOptions>(options?: O | undefined) => {
 			)
 				? trimmed
 				: configuredRoleByLower.get(trimmed.toLowerCase());
-			if (canonical) {
+			if (canonical !== undefined) {
 				canonicalAdminRoles.push(canonical);
 			} else {
 				invalidRoles.push(trimmed || role);
