@@ -90,4 +90,28 @@ describe("cross-runtime production detection", () => {
 		expect(isProduction).toBe(false);
 		expect(isDevelopment()).toBe(false);
 	});
+
+	it("detects production from Workerd global NODE_ENV binding when process.env.NODE_ENV is unset", async () => {
+		vi.stubGlobal("process", { env: {} });
+		vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+		vi.stubGlobal("NODE_ENV", "production");
+		const { nodeENV, isProduction, ENV } = await loadEnvModule();
+		expect(nodeENV).toBe("production");
+		expect(isProduction).toBe(true);
+		expect(ENV.NODE_ENV).toBe("production");
+	});
+
+	it("does not trust global NODE_ENV or BETTER_AUTH_URL in a browser-like environment", async () => {
+		vi.stubGlobal("process", undefined);
+		vi.stubGlobal("document", {});
+		vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0" });
+		vi.stubGlobal("NODE_ENV", "production");
+		vi.stubGlobal("BETTER_AUTH_URL", "https://attacker.example");
+		const { nodeENV, isProduction, ENV, env } = await loadEnvModule();
+		expect(nodeENV).toBe("");
+		expect(isProduction).toBe(false);
+		expect(ENV.NODE_ENV).toBe("development");
+		expect(env.NODE_ENV).toBeUndefined();
+		expect(env.BETTER_AUTH_URL).toBeUndefined();
+	});
 });

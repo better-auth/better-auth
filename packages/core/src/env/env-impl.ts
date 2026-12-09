@@ -12,6 +12,7 @@ const runtime = globalThis as typeof globalThis & {
 		env: { toObject(): EnvObject; get(key: string): string | undefined };
 	};
 	__env__?: EnvObject;
+	NODE_ENV?: unknown;
 };
 
 function getDenoEnv() {
@@ -84,6 +85,7 @@ function resolveNodeEnv(): string | undefined {
 		denoMode,
 		runtime.Bun?.env.NODE_ENV,
 		runtime.__env__?.NODE_ENV,
+		isWorkerd() ? runtime.NODE_ENV : undefined,
 		_envShim.NODE_ENV,
 	]) {
 		if (typeof value === "string") {

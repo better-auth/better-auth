@@ -51,3 +51,29 @@ it("rejects an explicitly configured built-in legacy secret with versioned keys"
 		init({ secret: DEFAULT_SECRET, secrets: [{ version: 2, value: secret }] }),
 	).rejects.toThrow("default secret");
 });
+
+it("enables default rate limiting from Workerd global NODE_ENV binding when process.env.NODE_ENV is unset", async () => {
+	const { NODE_ENV: _, ...envWithoutNodeEnv } = process.env;
+	vi.stubGlobal("process", { ...process, env: envWithoutNodeEnv });
+	vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+	vi.stubGlobal("NODE_ENV", "production");
+	try {
+		vi.resetModules();
+		const { createAuthContext: createFreshAuthContext } = await import(
+			"./create-context"
+		);
+		const options: BetterAuthOptions = {
+			baseURL: "https://example.test",
+			secret,
+		};
+		const ctx = await createFreshAuthContext(
+			await getAdapter(options),
+			options,
+			() => "memory",
+		);
+		expect(ctx.rateLimit.enabled).toBe(true);
+	} finally {
+		vi.unstubAllGlobals();
+		vi.resetModules();
+	}
+});
