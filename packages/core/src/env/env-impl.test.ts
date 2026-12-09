@@ -51,6 +51,38 @@ describe("cross-runtime production detection", () => {
 		expect(isProduction).toBe(true);
 	});
 
+	it("falls back to Bun when process and Deno cannot supply a mode", async () => {
+		vi.stubGlobal("process", { env: {} });
+		vi.stubGlobal("Deno", {
+			env: {
+				get: () => {
+					throw new Error("Permission denied");
+				},
+			},
+		});
+		vi.stubGlobal("Bun", { env: { NODE_ENV: "production" } });
+		const { ENV, isProduction } = await loadEnvModule();
+		expect(ENV.NODE_ENV).toBe("production");
+		expect(isProduction).toBe(true);
+	});
+
+	it.each(["production", "development", "test"])(
+		"uses only NODE_ENV to select test mode in %s",
+		async (mode) => {
+			vi.stubGlobal("process", { env: { NODE_ENV: mode, TEST: "1" } });
+			const { isTest } = await loadEnvModule();
+			expect(isTest()).toBe(mode === "test");
+		},
+	);
+
+	it("reads only strings from an injected environment", async () => {
+		vi.stubGlobal("process", undefined);
+		vi.stubGlobal("__env__", { LABEL: "configured", INVALID: {} });
+		const { env } = await loadEnvModule();
+		expect(env.LABEL).toBe("configured");
+		expect(env.INVALID).toBeUndefined();
+	});
+
 	it("is not production when no env source reports production", async () => {
 		vi.stubGlobal("process", { env: {} });
 		const { nodeENV, isProduction, isDevelopment } = await loadEnvModule();
