@@ -1,5 +1,6 @@
 import type { Awaitable } from "@better-auth/core";
 import type {
+	ClientAssertionSigningAlgorithm,
 	OAuth2Tokens,
 	OAuth2UserInfo,
 	OAuthAccountKeyContext,
@@ -7,6 +8,13 @@ import type {
 	OAuthRefreshContext,
 	TokenEndpointAuth,
 } from "@better-auth/core/oauth2";
+
+/** JWS algorithms a provider can sign ID tokens with (RFC 7518 §3.1). */
+type IdTokenSigningAlgorithm =
+	| ClientAssertionSigningAlgorithm
+	| "HS256"
+	| "HS384"
+	| "HS512";
 
 /** Raw profile returned by a Generic OAuth provider. */
 export type GenericOAuthUserInfo = Omit<OAuth2UserInfo, "id"> & {
@@ -64,6 +72,21 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 * @default false
 	 */
 	requireIdTokenVerification?: boolean | undefined;
+	/**
+	 * The algorithm the provider signs this client's ID tokens with, as in the
+	 * client's `id_token_signed_response_alg` registration (OpenID Connect
+	 * Dynamic Client Registration 1.0 §2). When set, ID tokens signed with any
+	 * other algorithm are rejected, and the provider is registered only if
+	 * discovery provides a usable issuer and `jwks_uri` and lists this algorithm.
+	 *
+	 * `HS256`, `HS384`, and `HS512` verify ID tokens with the UTF-8 bytes of
+	 * `clientSecret` (OIDC Core 1.0 §10.1), which must be at least 32, 48, or 64
+	 * bytes long. Anyone who knows the client secret can then create ID tokens
+	 * that sign-in accepts, so set an HMAC algorithm only for a confidential
+	 * client registered with it. Symmetric ID tokens are rejected when this
+	 * option is not set, even if discovery lists them.
+	 */
+	idTokenSignedResponseAlg?: IdTokenSigningAlgorithm | undefined;
 	/**
 	 * URL for the authorization endpoint.
 	 * Optional if using discoveryUrl.

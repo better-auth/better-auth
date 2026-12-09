@@ -96,6 +96,13 @@ const MAX_DISCOVERY_REDIRECTS = 5;
 /** How often an ID token with an unlisted `alg` may re-read discovery (jose's JWKS cooldown is 30s too). */
 const ID_TOKEN_ALGORITHMS_REFRESH_COOLDOWN_MS = 30_000;
 
+/** Minimum key size for each HMAC algorithm: its hash output size (RFC 7518 §3.2). */
+const HMAC_MIN_KEY_BYTES = new Map([
+	["HS256", 32],
+	["HS384", 48],
+	["HS512", 64],
+]);
+
 type PendingDiscovery = Map<string, GenericOAuthConfig>;
 
 /**
@@ -180,16 +187,25 @@ async function fetchDiscovery(
 }
 
 /**
- * Resolves ID token keys from the provider's JWKS for the algorithms its discovery
- * document lists. jose checks its `algorithms` option before it resolves a key, so a
- * list fixed at init would refuse an algorithm the provider lists later until restart.
- * This resolver checks the list itself and re-reads discovery for an unlisted `alg`, at
- * most once per cooldown. Requests never wait on each other's refresh: on Workers, a
- * fetch started by a request that has ended never settles.
+ * Resolves ID token keys. Asymmetric algorithms use the provider's JWKS. HMAC
+ * algorithms use the client secret, so they are accepted only when
+ * `idTokenSignedResponseAlg` names one; discovery listing them is not enough.
+ * When `idTokenSignedResponseAlg` is set, no other algorithm is accepted.
+ *
+ * The algorithm must also be on the discovery list. jose checks its `algorithms`
+ * option before it resolves a key, so a list fixed at init would refuse an algorithm
+ * the provider lists later until restart. This resolver checks the list itself and
+ * re-reads discovery for an unlisted `alg`, at most once per cooldown. Requests never
+ * wait on each other's refresh: on Workers, a fetch started by a request that has
+ * ended never settles.
  */
 function createIdTokenKeyResolver(options: {
 	jwks: JWTVerifyGetKey;
-	algorithms: string[];
+	/** The discovery list, or `undefined` when discovery lists none. */
+	algorithms: string[] | undefined;
+	signedResponseAlg: string | undefined;
+	/** The client secret's UTF-8 bytes, when `signedResponseAlg` is an HMAC algorithm. */
+	hmacKey: Uint8Array | undefined;
 	issuer: string;
 	discoveryUrl: string;
 	discoveryHeaders?: Record<string, string> | undefined;
@@ -211,23 +227,29 @@ function createIdTokenKeyResolver(options: {
 			algorithms = listed;
 		}
 	};
+	const isListed = (alg: string) => !algorithms || algorithms.includes(alg);
 	return async (header, token) => {
-		const alg = header.alg;
+		const alg = header.alg ?? "";
+		const isHmac = HMAC_MIN_KEY_BYTES.has(alg);
+		const permitted = options.signedResponseAlg
+			? alg === options.signedResponseAlg
+			: !isHmac;
 		if (
-			alg &&
-			!algorithms.includes(alg) &&
+			permitted &&
+			!isListed(alg) &&
 			(refreshedAt === undefined ||
 				Date.now() - refreshedAt >= ID_TOKEN_ALGORITHMS_REFRESH_COOLDOWN_MS)
 		) {
 			refreshedAt = Date.now();
 			await refreshAlgorithms();
 		}
-		if (!alg || !algorithms.includes(alg)) {
-			throw new errors.JOSEAlgNotAllowed(
-				'"alg" (Algorithm) Header Parameter value not allowed',
-			);
+		if (alg && permitted && isListed(alg)) {
+			if (!isHmac) return options.jwks(header, token);
+			if (options.hmacKey) return options.hmacKey;
 		}
-		return options.jwks(header, token);
+		throw new errors.JOSEAlgNotAllowed(
+			'"alg" (Algorithm) Header Parameter value not allowed',
+		);
 	};
 }
 
@@ -332,6 +354,19 @@ export const genericOAuth = <const ID extends string>(
 			let isOidc = false;
 			let idTokenConfig: OAuthIdTokenConfig | undefined;
 
+			const signedResponseAlg = c.idTokenSignedResponseAlg;
+			const hmacMinKeyBytes = HMAC_MIN_KEY_BYTES.get(signedResponseAlg ?? "");
+			let hmacKey: Uint8Array | undefined;
+			if (hmacMinKeyBytes) {
+				hmacKey = new TextEncoder().encode(c.clientSecret ?? "");
+				if (hmacKey.length < hmacMinKeyBytes) {
+					ctx.logger.error(
+						`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" verifies ID tokens with clientSecret, which must be at least ${hmacMinKeyBytes} bytes long. Provider skipped.`,
+					);
+					continue;
+				}
+			}
+
 			if (c.discoveryUrl) {
 				const discovered = await fetchDiscovery(
 					c.discoveryUrl,
@@ -351,6 +386,16 @@ export const genericOAuth = <const ID extends string>(
 					issuer = discovered.issuer;
 					const signingAlgs = discovered.id_token_signing_alg_values_supported;
 					isOidc = Array.isArray(signingAlgs) && signingAlgs.length > 0;
+					if (
+						signedResponseAlg &&
+						isOidc &&
+						!signingAlgs?.includes(signedResponseAlg)
+					) {
+						ctx.logger.error(
+							`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" is not in the discovery document's id_token_signing_alg_values_supported. Provider skipped.`,
+						);
+						continue;
+					}
 					if (discovered.jwks_uri && discovered.issuer) {
 						let jwksUrl: URL;
 						try {
@@ -373,16 +418,15 @@ export const genericOAuth = <const ID extends string>(
 						idTokenConfig = {
 							// The resolver enforces the discovery algorithms, so jose gets no
 							// `algorithms` option that would refuse a newly listed one first.
-							jwks:
-								isOidc && signingAlgs
-									? createIdTokenKeyResolver({
-											jwks,
-											algorithms: signingAlgs,
-											issuer: discovered.issuer,
-											discoveryUrl: c.discoveryUrl,
-											discoveryHeaders: c.discoveryHeaders,
-										})
-									: jwks,
+							jwks: createIdTokenKeyResolver({
+								jwks,
+								algorithms: isOidc ? signingAlgs : undefined,
+								signedResponseAlg,
+								hmacKey,
+								issuer: discovered.issuer,
+								discoveryUrl: c.discoveryUrl,
+								discoveryHeaders: c.discoveryHeaders,
+							}),
 							issuer: discovered.issuer,
 							audience: c.clientId,
 						};
@@ -395,7 +439,10 @@ export const genericOAuth = <const ID extends string>(
 					continue;
 				}
 			}
-			if (c.requireIdTokenVerification && !idTokenConfig) {
+			if (
+				(c.requireIdTokenVerification || signedResponseAlg) &&
+				!idTokenConfig
+			) {
 				if (c.discoveryUrl) {
 					ctx.logger.error(
 						`Provider "${c.providerId}": requires verified ID tokens, but discovery did not provide a usable issuer and jwks_uri. Provider skipped.`,

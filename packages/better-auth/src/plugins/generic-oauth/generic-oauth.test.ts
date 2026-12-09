@@ -5,7 +5,7 @@ import type {
 	GenericEndpointContext,
 } from "@better-auth/core";
 import { runWithEndpointContext } from "@better-auth/core/context";
-import { APIError } from "@better-auth/core/error";
+import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { betterFetch } from "@better-fetch/fetch";
 import type { JWK } from "jose";
@@ -6299,6 +6299,196 @@ describe("oauth2", async () => {
 			expect((await firstResult)?.user.email).toBe("rotating@test.com");
 			expect((await verify(later))?.user.email).toBe("rotating@test.com");
 			expect(idp.fetches).toBe(2);
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11121
+	 */
+	describe("HMAC-signed ID tokens", () => {
+		const hmacSecret = "client-secret-of-thirty-two-bytes";
+		// Serves discovery for `${providerId}.test` and a JWKS with one RS256 key,
+		// counting JWKS requests. The JWKS never holds the HMAC key.
+		async function hmacProvider(
+			providerId: string,
+			config: Partial<GenericOAuthConfig> = {},
+			discovery: Record<string, unknown> = {},
+		) {
+			const origin = `https://${providerId}.test`;
+			const idp = { jwksFetches: 0 };
+			const { publicKey, privateKey } = await generateKeyPair("RS256");
+			const jwk = { ...(await exportJWK(publicKey)), alg: "RS256", kid: "rs" };
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, () =>
+					HttpResponse.json({
+						issuer: origin,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+						jwks_uri: `${origin}/jwks`,
+						id_token_signing_alg_values_supported: ["RS256", "HS256"],
+						...discovery,
+					}),
+				),
+				http.get(`${origin}/jwks`, () => {
+					idp.jwksFetches++;
+					return HttpResponse.json({ keys: [jwk] });
+				}),
+			);
+			const log = vi.fn();
+			const { auth } = await getTestInstance(
+				{
+					logger: { log },
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId,
+									clientId,
+									clientSecret: hmacSecret,
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+									...config,
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const provider = (await auth.$context).socialProviders.find(
+				(p) => p.id === providerId,
+			);
+			const issueIdToken = (
+				alg: string,
+				key: CryptoKey | Uint8Array,
+				kid?: string,
+			) =>
+				new SignJWT({
+					email: "hmac@test.com",
+					email_verified: true,
+					name: "HMAC",
+				})
+					.setProtectedHeader(kid ? { alg, kid } : { alg })
+					.setSubject("hmac-user")
+					.setIssuer(origin)
+					.setAudience(clientId)
+					.setIssuedAt()
+					.setExpirationTime("5m")
+					.sign(key);
+			const hs256 = (secret = hmacSecret) =>
+				issueIdToken("HS256", new TextEncoder().encode(secret));
+			const rs256 = () => issueIdToken("RS256", privateKey, "rs");
+			// The OAuth callback verifies the token response's ID token here.
+			const verify = (idToken: string) => {
+				assert(provider);
+				return provider.getUserInfo({ accessToken: "access-token", idToken });
+			};
+			const signIn = (token: string) =>
+				auth.api.signInSocial({
+					body: { provider: providerId, idToken: { token } },
+				});
+			return { idp, log, provider, hs256, rs256, verify, signIn };
+		}
+
+		it("verifies HS256 ID tokens with the client secret when idTokenSignedResponseAlg is HS256", async () => {
+			const { idp, hs256, verify, signIn } = await hmacProvider("hs256-idp", {
+				idTokenSignedResponseAlg: "HS256",
+			});
+			expect((await verify(await hs256()))?.user.email).toBe("hmac@test.com");
+			expect(await signIn(await hs256())).toMatchObject({
+				redirect: false,
+				token: expect.any(String),
+			});
+			expect(idp.jwksFetches).toBe(0);
+		});
+
+		it("rejects HS256 ID tokens without idTokenSignedResponseAlg, even when discovery lists HS256", async () => {
+			const { idp, hs256, rs256, verify, signIn } =
+				await hmacProvider("listed-idp");
+			expect(await verify(await hs256())).toBeNull();
+			await expect(signIn(await hs256())).rejects.toThrow(
+				BASE_ERROR_CODES.INVALID_TOKEN.message,
+			);
+			expect(idp.jwksFetches).toBe(0);
+
+			expect((await verify(await rs256()))?.user.email).toBe("hmac@test.com");
+			expect(idp.jwksFetches).toBe(1);
+		});
+
+		it("rejects HS256 ID tokens signed with another secret", async () => {
+			const { hs256, verify } = await hmacProvider("wrong-secret-idp", {
+				idTokenSignedResponseAlg: "HS256",
+			});
+			expect(
+				await verify(await hs256("another-secret-of-thirty-two-bytes")),
+			).toBeNull();
+		});
+
+		it("rejects ID tokens signed with an algorithm other than idTokenSignedResponseAlg", async () => {
+			const { idp, rs256, verify } = await hmacProvider("pinned-idp", {
+				idTokenSignedResponseAlg: "HS256",
+			});
+			expect(await verify(await rs256())).toBeNull();
+			expect(idp.jwksFetches).toBe(0);
+		});
+
+		it.each([
+			["HS256", 32],
+			["HS384", 48],
+			["HS512", 64],
+		] as const)(
+			"skips a provider whose client secret is shorter than %s needs",
+			async (alg, bytes) => {
+				const discovery = { id_token_signing_alg_values_supported: [alg] };
+				const short = await hmacProvider(
+					`short-${alg.toLowerCase()}`,
+					{
+						idTokenSignedResponseAlg: alg,
+						clientSecret: "s".repeat(bytes - 1),
+					},
+					discovery,
+				);
+				expect(short.provider).toBeUndefined();
+				expect(short.log).toHaveBeenCalledWith(
+					"error",
+					expect.stringContaining(`must be at least ${bytes} bytes long`),
+				);
+				const enough = await hmacProvider(
+					`enough-${alg.toLowerCase()}`,
+					{ idTokenSignedResponseAlg: alg, clientSecret: "s".repeat(bytes) },
+					discovery,
+				);
+				expect(enough.provider).toBeDefined();
+			},
+		);
+
+		it("skips an HS256 provider without a client secret", async () => {
+			const { provider } = await hmacProvider("no-secret-idp", {
+				idTokenSignedResponseAlg: "HS256",
+				clientSecret: undefined,
+			});
+			expect(provider).toBeUndefined();
+		});
+
+		it("skips a provider whose discovery does not list idTokenSignedResponseAlg", async () => {
+			const { provider, log } = await hmacProvider(
+				"unlisted-idp",
+				{ idTokenSignedResponseAlg: "HS256" },
+				{ id_token_signing_alg_values_supported: ["RS256"] },
+			);
+			expect(provider).toBeUndefined();
+			expect(log).toHaveBeenCalledWith(
+				"error",
+				expect.stringContaining("is not in the discovery document"),
+			);
+		});
+
+		it("skips a provider with idTokenSignedResponseAlg when discovery has no jwks_uri", async () => {
+			const { provider } = await hmacProvider(
+				"no-jwks-idp",
+				{ idTokenSignedResponseAlg: "HS256" },
+				{ jwks_uri: undefined },
+			);
+			expect(provider).toBeUndefined();
 		});
 	});
 
