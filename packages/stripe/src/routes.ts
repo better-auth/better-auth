@@ -1312,10 +1312,36 @@ export const cancelSubscription = (options: StripeOptions) => {
 				ctx,
 				subscription.stripeSubscriptionId,
 			);
-			if (!activeSubscription || !isActiveOrTrialing(activeSubscription)) {
+			if (!activeSubscription) {
 				// Stale row: remove only this row, not others sharing the referenceId.
 				await ctx.context.adapter.delete({
 					model: "subscription",
+					where: [
+						{
+							field: "id",
+							value: subscription.id,
+						},
+					],
+				});
+				throw APIError.from(
+					"BAD_REQUEST",
+					STRIPE_ERROR_CODES.SUBSCRIPTION_NOT_FOUND,
+				);
+			}
+			if (!isActiveOrTrialing(activeSubscription)) {
+				// Keep the row: its trial dates decide later trial eligibility.
+				await ctx.context.adapter.update({
+					model: "subscription",
+					update: {
+						...(activeSubscription.trial_start && activeSubscription.trial_end
+							? {
+									trialStart: new Date(activeSubscription.trial_start * 1000),
+									trialEnd: new Date(activeSubscription.trial_end * 1000),
+								}
+							: {}),
+						status: activeSubscription.status,
+						updatedAt: new Date(),
+					},
 					where: [
 						{
 							field: "id",
@@ -1490,6 +1516,12 @@ export const restoreSubscription = (options: StripeOptions) => {
 							code: e.code,
 						});
 					});
+				if (schedule.metadata?.source !== "@better-auth/stripe") {
+					throw APIError.from(
+						"BAD_REQUEST",
+						STRIPE_ERROR_CODES.SUBSCRIPTION_NOT_PENDING_CHANGE,
+					);
+				}
 
 				if (schedule.status === "active") {
 					await client.subscriptionSchedules
