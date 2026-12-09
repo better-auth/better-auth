@@ -264,7 +264,7 @@ await authClient.signIn.passkey({
 });
 ```
 
-The list only narrows the picker. When the server already returned its own `allowCredentials` (for example, for a signed-in user), only the credentials in both lists are offered, and the call returns a `NO_MATCHING_CREDENTIAL` error if none overlap. When the server returned none, your list is used as is. If none of the listed credentials is on the user's device, the browser cannot tell the page, so the call returns `AUTH_CANCELLED` when the user dismisses the prompt or it times out, not `NO_MATCHING_CREDENTIAL`. Omit the option, or pass `[]`, to apply no extra filter.
+The list only narrows the picker. When the server already returned its own `allowCredentials` (for example, for a signed-in user), only the credentials in both lists are offered, and the call returns a `NO_MATCHING_CREDENTIAL` error if none overlap. When the server returned none, your list is used as is. If none of the listed credentials is on the user's device, the browser reports the failure the same way as a dismissed or timed-out prompt, so the call returns `AUTH_CANCELLED`, not `NO_MATCHING_CREDENTIAL`. Omit the option, or pass `[]`, to apply no extra filter.
 
 <Callout type="warn">
   This is a client-side hint, not an access control. The server does not enforce the list: any passkey registered for your app can still complete the sign-in, and the server signs in the owner of the credential the user selects.
