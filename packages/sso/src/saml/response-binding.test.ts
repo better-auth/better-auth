@@ -59,8 +59,129 @@ function validate(xml: string, expectedAudiences = [serviceProviderEntityId]) {
 	return validateSAMLResponseBinding(xml, {
 		expectedAudiences,
 		expectedRecipients: [serviceProviderAcsUrl],
+		clockSkew: 5 * 60 * 1000,
 	});
 }
+
+function buildBearerConfirmations(
+	confirmations: Array<{ recipient: string; notOnOrAfter?: string }>,
+): string {
+	const data = confirmations
+		.map(({ recipient, notOnOrAfter }) => {
+			const notOnOrAfterAttribute =
+				notOnOrAfter === undefined ? "" : ` NotOnOrAfter="${notOnOrAfter}"`;
+			return `
+				<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+					<saml:SubjectConfirmationData Recipient="${recipient}"${notOnOrAfterAttribute} />
+				</saml:SubjectConfirmation>`;
+		})
+		.join("");
+	return `
+		<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+			<saml:Assertion>
+				<saml:Subject>
+					<saml:NameID>user@example.com</saml:NameID>${data}
+				</saml:Subject>
+				<saml:Conditions>
+					${buildAudienceRestrictions([[serviceProviderEntityId]])}
+				</saml:Conditions>
+			</saml:Assertion>
+		</samlp:Response>
+	`;
+}
+
+const minutesFromNow = (minutes: number) =>
+	new Date(Date.now() + minutes * 60 * 1000).toISOString();
+
+/**
+ * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf (§4.1.4.2, §4.1.4.3)
+ */
+describe("validateSAMLResponseBinding bearer NotOnOrAfter", () => {
+	it("returns the bearer NotOnOrAfter", () => {
+		const notOnOrAfter = minutesFromNow(5);
+		expect(
+			validate(
+				buildBearerConfirmations([
+					{ recipient: serviceProviderAcsUrl, notOnOrAfter },
+				]),
+			).bearerNotOnOrAfter,
+		).toBe(new Date(notOnOrAfter).getTime());
+	});
+
+	it("rejects a matching confirmation without NotOnOrAfter", () => {
+		expect(() =>
+			validate(
+				buildBearerConfirmations([{ recipient: serviceProviderAcsUrl }]),
+			),
+		).toThrow(/missing NotOnOrAfter/);
+	});
+
+	it("rejects an unparseable NotOnOrAfter", () => {
+		expect(() =>
+			validate(
+				buildBearerConfirmations([
+					{ recipient: serviceProviderAcsUrl, notOnOrAfter: "not-a-date" },
+				]),
+			),
+		).toThrow(/invalid NotOnOrAfter/);
+	});
+
+	it("accepts NotOnOrAfter that passed within the clock skew", () => {
+		expect(() =>
+			validate(
+				buildBearerConfirmations([
+					{
+						recipient: serviceProviderAcsUrl,
+						notOnOrAfter: minutesFromNow(-4),
+					},
+				]),
+			),
+		).not.toThrow();
+	});
+
+	it("rejects NotOnOrAfter that passed beyond the clock skew", () => {
+		expect(() =>
+			validate(
+				buildBearerConfirmations([
+					{
+						recipient: serviceProviderAcsUrl,
+						notOnOrAfter: minutesFromNow(-6),
+					},
+				]),
+			),
+		).toThrow(/has expired/);
+	});
+
+	it("does not take NotOnOrAfter from a confirmation for another recipient", () => {
+		expect(() =>
+			validate(
+				buildBearerConfirmations([
+					{
+						recipient: "https://other.example.com/sso/acs",
+						notOnOrAfter: minutesFromNow(5),
+					},
+					{ recipient: serviceProviderAcsUrl },
+				]),
+			),
+		).toThrow(/missing NotOnOrAfter/);
+	});
+
+	it("uses the latest unexpired NotOnOrAfter among matching confirmations", () => {
+		const latest = minutesFromNow(30);
+		expect(
+			validate(
+				buildBearerConfirmations([
+					{
+						recipient: serviceProviderAcsUrl,
+						notOnOrAfter: minutesFromNow(-30),
+					},
+					{ recipient: serviceProviderAcsUrl, notOnOrAfter: latest },
+					{ recipient: serviceProviderAcsUrl },
+				]),
+			).bearerNotOnOrAfter,
+		).toBe(new Date(latest).getTime());
+	});
+});
 
 describe("validateSAMLResponseBinding", () => {
 	it("accepts an assertion addressed to this Service Provider", () => {

@@ -13,6 +13,17 @@ type XmlNode = Record<string, unknown>;
 export interface SAMLResponseBindingValidationOptions {
 	expectedAudiences: Array<string | undefined>;
 	expectedRecipients: Array<string | undefined>;
+	/** Tolerance, in milliseconds, applied to bearer `NotOnOrAfter`. */
+	clockSkew: number;
+}
+
+export interface SAMLResponseBinding {
+	/**
+	 * Latest bearer `SubjectConfirmationData/@NotOnOrAfter`, in epoch
+	 * milliseconds, among the confirmations that matched this Service Provider
+	 * and had not expired.
+	 */
+	bearerNotOnOrAfter: number;
 }
 
 function toNode(value: unknown): XmlNode | null {
@@ -308,10 +319,17 @@ function getBearerSubjectConfirmationData(assertion: XmlNode): XmlNode[] {
 		.filter((data): data is XmlNode => !!data);
 }
 
-function validateBearerRecipient(
+/**
+ * A bearer confirmation is satisfied only when one `SubjectConfirmationData`
+ * carries both a matching `Recipient` and an unexpired `NotOnOrAfter`
+ * (SAML Profiles §4.1.4.2, §4.1.4.3). Returns the latest such `NotOnOrAfter`,
+ * which bounds how long the assertion can be delivered.
+ */
+function validateBearerConfirmation(
 	assertion: XmlNode,
 	expectedRecipients: Set<string>,
-): void {
+	clockSkew: number,
+): number {
 	const confirmationData = getBearerSubjectConfirmationData(assertion);
 
 	if (!confirmationData.length) {
@@ -332,13 +350,51 @@ function validateBearerRecipient(
 		});
 	}
 
-	if (!recipients.some((recipient) => expectedRecipients.has(recipient))) {
+	const notOnOrAfterValues = confirmationData
+		.filter((data) => {
+			const recipient = data["@_Recipient"];
+			return typeof recipient === "string" && expectedRecipients.has(recipient);
+		})
+		.map((data) => data["@_NotOnOrAfter"]);
+
+	if (!notOnOrAfterValues.length) {
 		throw new APIError("BAD_REQUEST", {
 			message:
 				"SAML bearer SubjectConfirmationData Recipient does not match this Service Provider",
 			code: "SAML_RECIPIENT_MISMATCH",
 		});
 	}
+
+	const presentValues = notOnOrAfterValues.filter(
+		(value): value is string => typeof value === "string" && !!value,
+	);
+	if (!presentValues.length) {
+		throw new APIError("BAD_REQUEST", {
+			message: "SAML bearer SubjectConfirmationData is missing NotOnOrAfter",
+			code: "SAML_BEARER_NOT_ON_OR_AFTER_MISSING",
+		});
+	}
+
+	const deadlines = presentValues
+		.map((value) => new Date(value).getTime())
+		.filter((deadline) => !Number.isNaN(deadline));
+	if (!deadlines.length) {
+		throw new APIError("BAD_REQUEST", {
+			message:
+				"SAML bearer SubjectConfirmationData has an invalid NotOnOrAfter",
+			code: "SAML_BEARER_NOT_ON_OR_AFTER_INVALID",
+		});
+	}
+
+	const latestDeadline = Math.max(...deadlines);
+	if (Date.now() >= latestDeadline + clockSkew) {
+		throw new APIError("BAD_REQUEST", {
+			message: "SAML bearer SubjectConfirmationData has expired",
+			code: "SAML_BEARER_CONFIRMATION_EXPIRED",
+		});
+	}
+
+	return latestDeadline;
 }
 
 function validateResponseDestination(
@@ -361,7 +417,7 @@ function validateResponseDestination(
 export function validateSAMLResponseBinding(
 	samlContent: string,
 	options: SAMLResponseBindingValidationOptions,
-): void {
+): SAMLResponseBinding {
 	const expectedAudiences = toStringSet(options.expectedAudiences);
 	const expectedRecipients = toStringSet(options.expectedRecipients);
 	const parsed = parseSAMLContent(samlContent);
@@ -369,6 +425,11 @@ export function validateSAMLResponseBinding(
 	const assertion = getAssertionNode(parsed, response);
 
 	validateAudienceRestrictions(assertion, expectedAudiences);
-	validateBearerRecipient(assertion, expectedRecipients);
+	const bearerNotOnOrAfter = validateBearerConfirmation(
+		assertion,
+		expectedRecipients,
+		options.clockSkew,
+	);
 	validateResponseDestination(response, expectedRecipients);
+	return { bearerNotOnOrAfter };
 }
