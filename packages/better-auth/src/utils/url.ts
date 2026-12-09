@@ -379,6 +379,10 @@ export function matchesWildcardAuthority(
 	if (authority.length > MAX_WILDCARD_HOST_LENGTH) {
 		return false;
 	}
+	// `\` is never part of an authority, so nothing can match this pattern.
+	if (pattern.includes("\\")) {
+		return false;
+	}
 	const patternParts = splitPort(pattern);
 	if (!IPV4_RANGE_HOST_PATTERN.test(patternParts.host)) {
 		return wildcardMatch(pattern)(authority);
