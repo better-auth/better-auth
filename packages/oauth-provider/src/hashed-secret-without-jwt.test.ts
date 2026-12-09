@@ -224,7 +224,7 @@ describe("hashed client secrets without the JWT plugin", () => {
 			},
 		});
 		if (!oauthClient?.client_secret) expect.unreachable();
-		const hint = await new SignJWT({ sid: "session-id" })
+		const hint = await new SignJWT({ sid: "session-id", sub: "user-id" })
 			.setProtectedHeader({ alg: "HS256" })
 			.setIssuer(`${authServerBaseUrl}/api/auth`)
 			.setAudience(oauthClient.client_id)
