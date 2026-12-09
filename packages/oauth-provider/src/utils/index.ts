@@ -503,6 +503,21 @@ const defaultHasher = async (value: string) => {
 };
 
 /**
+ * Whether the configured storage can return the original client secret, which
+ * HS256 ID tokens and their logout hints need when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+export function isClientSecretRecoverable(
+	storageMethod: OAuthOptions<Scope[]>["storeClientSecret"],
+) {
+	return (
+		storageMethod === "encrypted" ||
+		(typeof storageMethod === "object" && "decrypt" in storageMethod)
+	);
+}
+
+/**
  * Decrypts a storedClientSecret for signing
  *
  * @internal

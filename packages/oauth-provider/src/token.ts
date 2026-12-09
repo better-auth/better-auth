@@ -64,6 +64,7 @@ import {
 	getClient,
 	getJwtPlugin,
 	getStoredToken,
+	isClientSecretRecoverable,
 	isInvalidJwtError,
 	isPKCERequired,
 	isSessionBoundRefreshToken,
@@ -1281,7 +1282,14 @@ async function createUserTokens(
 		});
 	}
 	const isJwtAccessToken = audienceClaim && !opts.disableJwtPlugin;
-	const isIdToken = user && effectiveScopes.includes("openid");
+	// Without the JWT plugin, ID tokens are signed with the client secret, so
+	// a client whose secret is missing or hashed cannot receive one.
+	const isIdToken =
+		user &&
+		effectiveScopes.includes("openid") &&
+		(!opts.disableJwtPlugin ||
+			(!!client.clientSecret &&
+				isClientSecretRecoverable(opts.storeClientSecret)));
 	const metadata = parseClientMetadata(client.metadata);
 	const additionalIdTokenClaims =
 		isIdToken && user
