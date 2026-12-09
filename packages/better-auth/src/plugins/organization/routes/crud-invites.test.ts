@@ -827,11 +827,11 @@ describe("invitation teamId must belong to the invitation's organization", async
 			body: { teamId: team.id, organizationId: org!.id },
 		});
 
-		const stillNamingTeam = await db.count({
+		const invitation = await db.findOne({
 			model: "invitation",
-			where: [{ field: "teamId", value: team.id }],
+			where: [{ field: "email", value: "c@example.com" }],
 		});
-		expect(stillNamingTeam).toBe(0);
+		expect(invitation).toMatchObject({ status: "pending", teamId: null });
 	});
 
 	it("keeps the remaining teams on a multi-team invitation when one team is removed", async () => {
