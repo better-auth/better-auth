@@ -826,6 +826,7 @@ export const generatePasskeyRegistrationOptions = (
 							rpID,
 							userVerification: getUserVerification(opts, "step-up"),
 							allowCredentials: toAllowCredentials(userPasskeys),
+							extensions: await resolveExtensions(opts.stepUp?.extensions, ctx),
 						})
 					: undefined;
 			const verificationToken = generateRandomString(32);
@@ -1270,8 +1271,24 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						);
 					}
 
-					const pubKey = base64.encode(credential.publicKey);
 					const adapter = await getCurrentAdapter(ctx.context.adapter);
+					// The confirmation covers the user the options were issued for. A
+					// passkey going to another user, or options issued before the user
+					// had a passkey, needs the owner to have no passkeys yet.
+					if (
+						options.stepUp?.requireForPasskeyChanges &&
+						!(stepUpChallenge && targetUserId === userData.id) &&
+						(await adapter.findOne<Passkey>({
+							model: "passkey",
+							where: [{ field: "userId", value: targetUserId }],
+						}))
+					) {
+						throw APIError.from(
+							"FORBIDDEN",
+							PASSKEY_ERROR_CODES.STEP_UP_REQUIRED,
+						);
+					}
+					const pubKey = base64.encode(credential.publicKey);
 					const passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
 						model: "passkey",
 						data: {

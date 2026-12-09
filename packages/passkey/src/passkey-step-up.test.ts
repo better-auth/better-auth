@@ -644,6 +644,65 @@ describe("stepUp.requireForPasskeyChanges", () => {
 		);
 	});
 
+	it("rejects first-passkey options once the user has a passkey", async () => {
+		const instance = await setup(guarded);
+		const staleHeaders = new Headers(instance.headers);
+		const stale = await requestRegistration(instance, staleHeaders);
+		expect(stale.stepUp).toBeUndefined();
+		await instance.registerPasskey(instance.headers);
+
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, staleHeaders, {
+			response: second.register(stale.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+
+		expect(result.error).toMatchObject({ code: "STEP_UP_REQUIRED" });
+		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
+	});
+
+	it("rejects a passkey that afterVerification moves to a user with passkeys", async () => {
+		const owner = { id: "" };
+		const instance = await setup({
+			stepUp: { requireForPasskeyChanges: true },
+			registration: {
+				requireSession: false,
+				resolveUser: async () => ({ id: "pre-auth-user", name: "pre-auth" }),
+				afterVerification: async () => ({ userId: owner.id }),
+			},
+		});
+		owner.id = instance.user.id;
+		await instance.registerPasskey(instance.headers);
+
+		const anonymous = new Headers({ origin: ORIGIN });
+		const options = await requestRegistration(instance, anonymous);
+		expect(options.stepUp).toBeUndefined();
+		const second = await createAuthenticator("localhost");
+		const result = await verifyRegistration(instance, anonymous, {
+			response: second.register(options.challenge, {
+				origin: ORIGIN,
+				userVerified: true,
+			}),
+		});
+
+		expect(result.error).toMatchObject({ code: "STEP_UP_REQUIRED" });
+		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
+	});
+
+	it("includes stepUp.extensions in the registration confirmation", async () => {
+		const instance = await setup({
+			stepUp: {
+				requireForPasskeyChanges: true,
+				extensions: { credProps: true },
+			},
+		});
+		await instance.registerPasskey(instance.headers);
+		const options = await requestRegistration(instance, instance.headers);
+		expect(options.stepUp).toMatchObject({ extensions: { credProps: true } });
+	});
+
 	it("passes the add-passkey action to afterVerification", async () => {
 		const afterVerification = vi.fn();
 		const instance = await setup({

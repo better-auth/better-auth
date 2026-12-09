@@ -425,7 +425,7 @@ You can delete a passkey by calling `passkey.delete` and providing the passkey I
 
 ### Require a confirmation to change passkeys
 
-With `stepUp.requireForPasskeyChanges` enabled, a user who already has a passkey must confirm with one of them before adding or deleting a passkey. A user's first passkey needs no confirmation. Confirmations follow `stepUp.userVerification`.
+With `stepUp.requireForPasskeyChanges` enabled, a user who already has a passkey must confirm with one of them before adding or deleting a passkey. A user's first passkey needs no confirmation. The check applies to the user who receives the passkey, so a passkey that `registration.afterVerification` assigns to a user with passkeys is rejected. Confirmations follow `stepUp.userVerification` and include `stepUp.extensions`.
 
 ```ts title="auth.ts"
 passkey({
