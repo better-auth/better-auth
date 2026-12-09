@@ -1,0 +1,88 @@
+import type { GenericEndpointContext } from "@better-auth/core";
+import type { createOTP } from "@better-auth/utils/otp";
+import { constantTimeEqual } from "../../../crypto/buffer";
+
+/**
+ * Time steps accepted on each side of the current one, matching the default
+ * window of `createOTP(...).verify`.
+ */
+const TOTP_WINDOW = 1;
+
+/**
+ * Returns the time step whose code equals `code`, or `null` when none of the
+ * steps in the window match.
+ *
+ * Every candidate is computed and compared so the response time does not
+ * reveal which step matched. On the rare collision where two steps produce
+ * the same code, the earliest step is returned.
+ */
+export async function findTOTPStep(
+	otp: ReturnType<typeof createOTP>,
+	code: string,
+	period: number,
+): Promise<number | null> {
+	const current = Math.floor(Date.now() / (period * 1000));
+	let matched: number | null = null;
+	for (let offset = -TOTP_WINDOW; offset <= TOTP_WINDOW; offset++) {
+		const step = current + offset;
+		const candidate = await otp.hotp(step);
+		if (constantTimeEqual(code, candidate) && matched === null) {
+			matched = step;
+		}
+	}
+	return matched;
+}
+
+/**
+ * Records that a TOTP time step was used and returns `false` when it was
+ * already recorded, so each code verifies at most once (RFC 6238, section 5.2).
+ *
+ * Secondary-only verification storage records the step with its atomic
+ * `increment`. Database-backed storage reserves a verification row keyed by
+ * the step: with the default or `"uuid"` id strategy the derived primary key
+ * rejects a concurrent duplicate. Other id strategies store ids in columns
+ * whose type is unknown here, so the step is written as an ordinary
+ * verification row and only a later request finds it.
+ */
+export async function claimTOTPStep(
+	ctx: GenericEndpointContext,
+	data: { twoFactorId: string; userId: string; step: number; period: number },
+): Promise<boolean> {
+	const { options, internalAdapter, secondaryStorage } = ctx.context;
+	const identifier = `totp-used:${data.twoFactorId}:${data.step}`;
+	// One period past the end of the acceptance window covers servers whose
+	// clocks run slightly behind.
+	const expiresAt = new Date(
+		(data.step + TOTP_WINDOW + 2) * data.period * 1000,
+	);
+
+	if (secondaryStorage && !options.verification?.storeInDatabase) {
+		const ttl = Math.max(
+			1,
+			Math.ceil((expiresAt.getTime() - Date.now()) / 1000),
+		);
+		return (await secondaryStorage.increment(identifier, ttl)) === 1;
+	}
+
+	// Also catches a sequential reuse on adapters that do not reject a
+	// duplicate primary key, such as the memory adapter.
+	const existing = await internalAdapter.findVerificationValue(identifier);
+	if (existing && new Date(existing.expiresAt).getTime() > Date.now()) {
+		return false;
+	}
+
+	const generateId = options.advanced?.database?.generateId;
+	if (generateId === undefined || generateId === "uuid") {
+		return internalAdapter.reserveVerificationValue({
+			identifier,
+			value: data.userId,
+			expiresAt,
+		});
+	}
+	await internalAdapter.createVerificationValue({
+		identifier,
+		value: data.userId,
+		expiresAt,
+	});
+	return true;
+}

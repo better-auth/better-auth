@@ -403,6 +403,23 @@ describe("two-factor security: chunked session_data is fully scrubbed on 2FA-req
 });
 
 /**
+ * Returns codes for successive unused TOTP steps in the acceptance window,
+ * since each step verifies only once.
+ */
+function createTotpCodes(secret: string) {
+	let lastStep = Number.NEGATIVE_INFINITY;
+	return async () => {
+		const current = Math.floor(Date.now() / 30_000);
+		const step = Math.max(current - 1, lastStep + 1);
+		if (step > current + 1) {
+			throw new Error("no unused TOTP step left in the window");
+		}
+		lastStep = step;
+		return createOTP(secret).hotp(step);
+	};
+}
+
+/**
  * The signed `two_factor` challenge is a single-use, time-bounded credential:
  * exactly one verification may complete it, and only within its expiry window.
  *
@@ -453,8 +470,8 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 		key: DEFAULT_SECRET,
 		data: row!.secret,
 	});
-	const enrollCode = await createOTP(secret).totp();
-	await auth.api.verifyTOTP({ body: { code: enrollCode }, headers });
+	const nextTotp = createTotpCodes(secret);
+	await auth.api.verifyTOTP({ body: { code: await nextTotp() }, headers });
 	const verified = await db.findOne<UserWithTwoFactor>({
 		model: "user",
 		where: [{ field: "id", value: userId }],
@@ -595,7 +612,7 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 	it("two concurrent verifications of the same challenge yield exactly one session", async () => {
 		const challengeHeaders = await startChallenge();
 		const sessionsBefore = await countSessions();
-		const code = await createOTP(secret).totp();
+		const code = await nextTotp();
 
 		const [first, second] = await Promise.all([
 			auth.api.verifyTOTP({
