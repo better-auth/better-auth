@@ -237,6 +237,8 @@ To run your own code when an SSO sign-in creates a user, set `provisionUser`. It
 
 `userInfo` holds the mapped profile, including any `mapping.extraFields`. `token` holds the OIDC tokens and is `undefined` for SAML.
 
+`provider` is the provider record. Its `oidcConfig` and `samlConfig` are objects, or `undefined` when the provider has no config for that protocol. A config the sign-in did not use leaves out its credentials: the OIDC client secret and the SAML private keys.
+
 ```ts title="auth.ts"
 sso({
   provisionUser: async ({ user, userInfo }) => {
@@ -272,7 +274,7 @@ The caller must be a member of the organization, or the call returns `400`. With
 
 Organization provisioning adds SSO users to organizations as members. You need the [organization plugin](/docs/plugins/organization) for it.
 
-* **Sign-in through a provider with an `organizationId`.** The user joins that organization with `defaultRole` (`"member"` by default). When you set `getRole({ user, userInfo, token, provider })`, the user gets the role it returns instead: `"member"` or `"admin"`.
+* **Sign-in through a provider with an `organizationId`.** The user joins that organization with `defaultRole` (`"member"` by default). When you set `getRole({ user, userInfo, token, provider })`, the user gets the role it returns instead: `"member"` or `"admin"`. `getRole` receives `provider` in the same shape as [`provisionUser`](#user-provisioning).
 * **Sign-in through a social provider.** The user joins an organization only when all of these hold:
   * Domain verification is on.
   * The stored user's email is verified.

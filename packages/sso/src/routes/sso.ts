@@ -59,6 +59,7 @@ import {
 	parseSSOProviderReference,
 	SSO_PROVIDER_STATE_KEY,
 } from "../provider-reference";
+import { toCallbackProvider } from "../provider-view";
 import { validateCertSources, validateConfigAlgorithms } from "../saml";
 import { SAML_ERROR_CODES } from "../saml/error-codes";
 import { generateRelayState } from "../saml-state";
@@ -1888,7 +1889,7 @@ async function handleOIDCCallback(
 			user,
 			userInfo: mappedUserInfo,
 			token: tokenResponse,
-			provider,
+			provider: toCallbackProvider(provider),
 		});
 	}
 

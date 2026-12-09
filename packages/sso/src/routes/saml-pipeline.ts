@@ -20,6 +20,7 @@ import {
 	parseSSOProviderReference,
 	SSO_PROVIDER_STATE_KEY,
 } from "../provider-reference";
+import { toCallbackProvider } from "../provider-view";
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
@@ -840,7 +841,7 @@ export async function processSAMLResponse(
 		await options.provisionUser({
 			user: user as User & Record<string, any>,
 			userInfo: mappedUserInfo,
-			provider,
+			provider: toCallbackProvider(provider),
 		});
 	}
 

@@ -1,4 +1,5 @@
 import type { GenericEndpointContext, OAuth2Tokens, User } from "better-auth";
+import { toCallbackProvider } from "../provider-view";
 import type { SSOOptions, SSOProvider } from "../types";
 import { domainMatches, parseProviderDomains } from "../utils";
 import type { NormalizedSSOProfile } from "./types";
@@ -206,7 +207,7 @@ async function assignOrganization(
 				user,
 				userInfo,
 				token,
-				provider,
+				provider: toCallbackProvider(provider),
 			})
 		: options.provisioningOptions?.defaultRole || "member";
 
