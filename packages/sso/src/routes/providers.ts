@@ -5,6 +5,7 @@ import {
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { chunkArray, findAllPages } from "@better-auth/core/db/internal";
 import { filterOutputFields } from "@better-auth/core/utils/db";
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { AuthContext } from "better-auth";
 import {
 	APIError,
@@ -983,7 +984,10 @@ export const updateSSOProvider = (options: SSOOptions) => {
 							// A replaced secret is not decrypted, so a provider whose old
 							// secret is unreadable can still be given a new one.
 							{ decryptSecret: body.oidcConfig.clientSecret === undefined },
-						);
+						).catch((error: unknown) => {
+							if (isAPIError(error)) throw error;
+							return null;
+						});
 						if (!currentOidcConfig) {
 							throw new APIError("BAD_REQUEST", {
 								message:

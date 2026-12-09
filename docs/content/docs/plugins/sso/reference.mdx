@@ -542,7 +542,7 @@ export const ssoProviderTableFields = [
   { name: "id", type: "string", description: "Database ID of the provider", isPrimaryKey: true },
   { name: "issuer", type: "string", description: "OIDC issuer or SAML SP entity ID" },
   { name: "domain", type: "string", description: "Email domain, or several separated by commas" },
-  { name: "oidcConfig", type: "string", description: "OIDC configuration as a JSON string, including the client secret, which is unencrypted unless `storeClientSecret` is set", isOptional: true },
+  { name: "oidcConfig", type: "string", description: "OIDC configuration as a JSON string, including the client secret, which is unencrypted unless `storeClientSecret` is `\"encrypted\"` or custom functions", isOptional: true },
   { name: "samlConfig", type: "string", description: "SAML configuration as a JSON string, including private keys, unencrypted", isOptional: true },
   { name: "userId", type: "string", description: "User who registered the provider", isForeignKey: true, references: { model: "user", field: "id" } },
   { name: "providerId", type: "string", description: "Provider ID used at sign-in and in callback URLs", isUnique: true },

@@ -314,4 +314,34 @@ describe("storeClientSecret", () => {
 		);
 		expect(tokenRequestSecrets).toEqual(["still-readable-secret"]);
 	});
+	it("keeps rejecting updates of a malformed stored OIDC config with a client error", async () => {
+		const db = createDatabase();
+		const instance = await createInstance(db, {
+			storeClientSecret: "encrypted",
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "malformed-provider",
+				oidcConfig: oidcConfig("malformed-client-secret"),
+			},
+			headers,
+		});
+		const row = db.ssoProvider!.find(
+			(p) => p.providerId === "malformed-provider",
+		)!;
+		row.oidcConfig = "{not json";
+
+		await expect(
+			instance.auth.api.updateSSOProvider({
+				body: {
+					providerId: "malformed-provider",
+					oidcConfig: { scopes: ["openid"] },
+				},
+				headers,
+			}),
+		).rejects.toMatchObject({ status: "BAD_REQUEST" });
+	});
 });

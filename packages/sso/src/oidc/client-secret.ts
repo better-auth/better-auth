@@ -26,8 +26,10 @@ type StoredOIDCConfig = Omit<OIDCConfig, "clientSecret"> & {
 
 type SecretContext = Pick<AuthContext, "secretConfig" | "logger">;
 
+export const UNREADABLE_CLIENT_SECRET = "SSO_CLIENT_SECRET_UNREADABLE";
+
 function isStoredClientSecret(value: unknown): value is StoredClientSecret {
-	if (typeof value !== "object" || value === null) return false;
+	if (!value || typeof value !== "object") return false;
 	const record = value as Record<string, unknown>;
 	return (
 		record.v === 1 &&
@@ -50,6 +52,7 @@ function unreadableSecret(
 		...(error === undefined ? [] : [error]),
 	);
 	throw new APIError("INTERNAL_SERVER_ERROR", {
+		code: UNREADABLE_CLIENT_SECRET,
 		message:
 			"The stored OIDC client secret could not be read. Update the provider with a new client secret.",
 	});

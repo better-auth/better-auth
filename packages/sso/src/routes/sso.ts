@@ -55,7 +55,11 @@ import {
 	validateOIDCEndpointUrls,
 	validateOIDCIdToken,
 } from "../oidc";
-import { readOIDCConfig, serializeOIDCConfig } from "../oidc/client-secret";
+import {
+	readOIDCConfig,
+	serializeOIDCConfig,
+	UNREADABLE_CLIENT_SECRET,
+} from "../oidc/client-secret";
 import type { SSOProviderReference } from "../provider-reference";
 import {
 	computeSSOProviderReference,
@@ -1423,7 +1427,7 @@ async function handleOIDCCallback(
 			decryptSecret: true,
 		});
 	} catch (error) {
-		if (isAPIError(error)) {
+		if (isAPIError(error) && error.body?.code === UNREADABLE_CLIENT_SECRET) {
 			return redirectOIDCError("server_error", "client_secret_unavailable");
 		}
 		throw error;
