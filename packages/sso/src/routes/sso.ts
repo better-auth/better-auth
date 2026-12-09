@@ -548,7 +548,8 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 							tokenEndpointAuthentication:
 								body.oidcConfig.tokenEndpointAuthentication,
 						},
-						isTrustedOrigin: (url: string) =>
+						isTrustedOrigin: (url: string) => ctx.context.isTrustedOrigin(url),
+						isConfiguredTrustedOrigin: (url: string) =>
 							ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					});
 				} catch (error) {
@@ -1168,6 +1169,7 @@ export const signInSSO = (options?: SSOOptions) => {
 					config = await ensureRuntimeDiscovery(
 						provider.oidcConfig,
 						provider.issuer,
+						(url) => ctx.context.isTrustedOrigin(url),
 						(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					);
 				} catch (error) {
@@ -1427,6 +1429,7 @@ async function handleOIDCCallback(
 		config = await ensureRuntimeDiscovery(
 			config,
 			provider.issuer,
+			(url) => ctx.context.isTrustedOrigin(url),
 			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 	} catch (error) {
@@ -1975,6 +1978,7 @@ async function bounceIfIdpInitiated(
 		config = await ensureRuntimeDiscovery(
 			config,
 			provider.issuer,
+			(url) => ctx.context.isTrustedOrigin(url),
 			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 	} catch (error) {

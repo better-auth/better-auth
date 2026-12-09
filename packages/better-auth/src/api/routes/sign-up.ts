@@ -226,6 +226,14 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 
 				assertPasswordNotTooShort(ctx, password);
 				assertPasswordNotTooLong(ctx, password);
+				const shouldSendVerificationEmail =
+					ctx.context.options.emailVerification?.sendOnSignUp ??
+					ctx.context.options.emailAndPassword.requireEmailVerification;
+				const sendVerificationEmail =
+					ctx.context.options.emailVerification?.sendVerificationEmail;
+				if (shouldSendVerificationEmail && sendVerificationEmail) {
+					assertCredentialLinkAuthority(ctx.context);
+				}
 				const shouldReturnGenericDuplicateResponse =
 					ctx.context.options.emailAndPassword.requireEmailVerification ||
 					ctx.context.options.emailAndPassword.autoSignIn === false;
@@ -393,11 +401,6 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					accountId: createdUser.id,
 					password: hash,
 				});
-				const shouldSendVerificationEmail =
-					ctx.context.options.emailVerification?.sendOnSignUp ??
-					ctx.context.options.emailAndPassword.requireEmailVerification;
-				const sendVerificationEmail =
-					ctx.context.options.emailVerification?.sendVerificationEmail;
 				if (shouldSendVerificationEmail && sendVerificationEmail) {
 					const callbackURL = body.callbackURL
 						? encodeURIComponent(body.callbackURL)
@@ -405,7 +408,6 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					const request = safeCloneRequest(ctx.request);
 					await queueAfterTransactionHook(
 						async () => {
-							assertCredentialLinkAuthority(ctx.context);
 							const token = await createEmailVerificationToken(
 								ctx.context.secret,
 								createdUser.email,

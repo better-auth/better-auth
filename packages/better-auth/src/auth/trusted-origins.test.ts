@@ -976,4 +976,34 @@ describe("operator-configured origins", () => {
 			});
 		},
 	);
+
+	it("includes static trustedOrigins added during plugin init in configuredTrustedOrigins", async () => {
+		const { auth } = await getTestInstance({
+			baseURL: "https://app.example",
+			trustedOrigins: () => ["https://dynamic.example"],
+			plugins: [
+				{
+					id: "plugin-static-origins",
+					init: () => ({
+						options: {
+							trustedOrigins: ["https://plugin-configured.example"],
+						},
+					}),
+				},
+			],
+		});
+
+		const ctx = await auth.$context;
+		expect(ctx.configuredTrustedOrigins).toContain(
+			"https://plugin-configured.example",
+		);
+		expect(
+			ctx.isConfiguredTrustedOrigin("https://plugin-configured.example"),
+		).toBe(true);
+		expect(ctx.isConfiguredTrustedOrigin("https://dynamic.example")).toBe(
+			false,
+		);
+		expect(ctx.isTrustedOrigin("https://plugin-configured.example")).toBe(true);
+		expect(ctx.isTrustedOrigin("https://dynamic.example")).toBe(true);
+	});
 });

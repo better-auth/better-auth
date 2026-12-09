@@ -62,4 +62,45 @@ describe("credential link authority", () => {
 			}
 		},
 	);
+
+	it("rejects sign-up with sendOnSignUp before creating the user on an inferred production host", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				baseURL: undefined,
+				emailAndPassword: { enabled: true },
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+			},
+			{ disableTestUser: true },
+		);
+		vi.stubEnv("NODE_ENV", "production");
+
+		const email = "new-user@example.com";
+		const origin = "https://app.example";
+		const response = await auth.handler(
+			new Request(`${origin}/api/auth/sign-up/email`, {
+				method: "POST",
+				headers: { "content-type": "application/json", origin },
+				body: JSON.stringify({
+					email,
+					password: "password123",
+					name: "New User",
+				}),
+			}),
+		);
+
+		expect(response.status).toBe(500);
+		expect(await response.json()).toMatchObject({
+			message:
+				"Configure baseURL or allowedHosts to send credential links in production.",
+		});
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.findUserByEmail(email);
+		expect(created).toBeNull();
+	});
 });

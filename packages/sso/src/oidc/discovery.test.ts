@@ -1517,3 +1517,99 @@ describe("fetchOIDCEndpointResponse redirect handling", () => {
 		);
 	});
 });
+
+describe("OIDC discovery configured-origin separation", () => {
+	it("allows public-network discovery via isTrustedOrigin even when isConfiguredTrustedOrigin returns false", async () => {
+		const mockDoc = createMockDiscoveryDocument({
+			issuer: "https://tenant.idp.example.com",
+			authorization_endpoint: "https://tenant.idp.example.com/oauth2/authorize",
+			token_endpoint: "https://tenant.idp.example.com/oauth2/token",
+			jwks_uri: "https://tenant.idp.example.com/.well-known/jwks.json",
+			userinfo_endpoint: "https://tenant.idp.example.com/userinfo",
+		});
+		vi.mocked(betterFetch).mockResolvedValueOnce({
+			data: mockDoc,
+			error: null,
+		});
+
+		const hydrated = await discoverOIDCConfig({
+			issuer: "https://tenant.idp.example.com",
+			isTrustedOrigin: (url) =>
+				url.startsWith("https://tenant.idp.example.com"),
+			isConfiguredTrustedOrigin: () => false,
+		});
+
+		expect(hydrated.authorizationEndpoint).toBe(
+			"https://tenant.idp.example.com/oauth2/authorize",
+		);
+		expect(hydrated.tokenEndpoint).toBe(
+			"https://tenant.idp.example.com/oauth2/token",
+		);
+		expect(hydrated.jwksEndpoint).toBe(
+			"https://tenant.idp.example.com/.well-known/jwks.json",
+		);
+	});
+
+	it("still requires isConfiguredTrustedOrigin to exempt private-network discovery", async () => {
+		await expect(
+			discoverOIDCConfig({
+				issuer: "http://127.0.0.1:8080",
+				isTrustedOrigin: () => true,
+				isConfiguredTrustedOrigin: () => false,
+			}),
+		).rejects.toMatchObject({
+			code: "discovery_private_host",
+		});
+		expect(betterFetch).not.toHaveBeenCalled();
+	});
+
+	it("applies the same public/private split in ensureRuntimeDiscovery", async () => {
+		const mockDoc = createMockDiscoveryDocument({
+			issuer: "https://tenant.idp.example.com",
+			authorization_endpoint: "https://tenant.idp.example.com/oauth2/authorize",
+			token_endpoint: "https://tenant.idp.example.com/oauth2/token",
+			jwks_uri: "https://tenant.idp.example.com/.well-known/jwks.json",
+			userinfo_endpoint: "https://tenant.idp.example.com/userinfo",
+		});
+		vi.mocked(betterFetch).mockResolvedValueOnce({
+			data: mockDoc,
+			error: null,
+		});
+
+		const resolved = await ensureRuntimeDiscovery(
+			{
+				issuer: "https://tenant.idp.example.com",
+				clientId: "client-id",
+				clientSecret: "client-secret",
+				pkce: true,
+				discoveryEndpoint:
+					"https://tenant.idp.example.com/.well-known/openid-configuration",
+			},
+			"https://tenant.idp.example.com",
+			(url) => url.startsWith("https://tenant.idp.example.com"),
+			() => false,
+		);
+
+		expect(resolved.tokenEndpoint).toBe(
+			"https://tenant.idp.example.com/oauth2/token",
+		);
+
+		await expect(
+			ensureRuntimeDiscovery(
+				{
+					issuer: "http://127.0.0.1:8080",
+					clientId: "client-id",
+					clientSecret: "client-secret",
+					pkce: true,
+					discoveryEndpoint:
+						"http://127.0.0.1:8080/.well-known/openid-configuration",
+				},
+				"http://127.0.0.1:8080",
+				() => true,
+				() => false,
+			),
+		).rejects.toMatchObject({
+			code: "discovery_private_host",
+		});
+	});
+});

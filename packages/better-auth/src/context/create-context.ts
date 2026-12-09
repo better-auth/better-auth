@@ -295,6 +295,8 @@ Most of the features of Better Auth will not work correctly.`,
 
 	const hasPluginFn = (id: string) => pluginIds.has(id);
 
+	const initialTrustedOrigins = options.trustedOrigins;
+	const initialBaseURL = options.baseURL;
 	const { trustedOrigins, configuredTrustedOrigins } = await getTrustedOrigins(
 		isDynamicConfig ? options : { ...options, baseURL: configuredBaseURL },
 	);
@@ -460,6 +462,28 @@ Most of the features of Better Auth will not work correctly.`,
 	const initOrPromise = runPluginInit(ctx);
 	if (isPromise(initOrPromise)) {
 		await initOrPromise;
+	}
+
+	if (
+		ctx.options.trustedOrigins !== initialTrustedOrigins ||
+		ctx.options.baseURL !== initialBaseURL
+	) {
+		const refreshedOrigins = await getTrustedOrigins(
+			isDynamicBaseURLConfig(ctx.options.baseURL)
+				? ctx.options
+				: {
+						...ctx.options,
+						baseURL:
+							ctx.options.baseURL !== initialBaseURL
+								? ctx.options.baseURL
+								: configuredBaseURL,
+					},
+		);
+		if (baseURL && !configuredBaseURL) {
+			refreshedOrigins.trustedOrigins.unshift(new URL(baseURL).origin);
+		}
+		ctx.trustedOrigins = refreshedOrigins.trustedOrigins;
+		ctx.configuredTrustedOrigins = refreshedOrigins.configuredTrustedOrigins;
 	}
 
 	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);
