@@ -158,7 +158,7 @@ describe("secret rotation for plugin values", () => {
 		});
 
 		it("trusts a device an earlier secret marked as trusted", async () => {
-			const { before, rotated, unknown, body, challenge } =
+			const { before, rotated, dropped, unknown, body, challenge } =
 				await startTwoFactor();
 			await before.auth.api.sendTwoFactorOTP({ headers: challenge, body: {} });
 			const verified = await before.auth.api.verifyTwoFactorOTP({
@@ -172,6 +172,15 @@ describe("secret rotation for plugin values", () => {
 			expect(trustDevice).toBeTruthy();
 			const cookie = `better-auth.trust_device=${trustDevice}`;
 
+			// A rejected signature leaves the trust record in place, so check the
+			// unknown secret before a successful sign-in replaces the record.
+			const untrusted = await unknown.auth.api.signInEmail({
+				body,
+				headers: new Headers({ cookie }),
+				asResponse: true,
+			});
+			expect((await untrusted.json()).twoFactorRedirect).toBe(true);
+
 			const signIn = await rotated.auth.api.signInEmail({
 				body,
 				headers: new Headers({ cookie }),
@@ -181,12 +190,21 @@ describe("secret rotation for plugin values", () => {
 			expect(signedIn.twoFactorRedirect).toBeUndefined();
 			expect(signedIn.token).toBeTruthy();
 
-			const untrusted = await unknown.auth.api.signInEmail({
+			// The sign-in renews the trusted device with the current secret, so it
+			// stays trusted once the earlier secret is removed.
+			const renewed = parseSetCookieHeader(
+				signIn.headers.get("set-cookie") || "",
+			).get("better-auth.trust_device")?.value;
+			expect(renewed).toBeTruthy();
+			expect(renewed).not.toBe(trustDevice);
+			const renewedSignIn = await dropped.auth.api.signInEmail({
 				body,
-				headers: new Headers({ cookie }),
+				headers: new Headers({ cookie: `better-auth.trust_device=${renewed}` }),
 				asResponse: true,
 			});
-			expect((await untrusted.json()).twoFactorRedirect).toBe(true);
+			const renewedSignedIn = await renewedSignIn.json();
+			expect(renewedSignedIn.twoFactorRedirect).toBeUndefined();
+			expect(renewedSignedIn.token).toBeTruthy();
 		});
 	});
 
