@@ -9,7 +9,10 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
+import {
+	DEFAULT_OAUTH_FETCH_TIMEOUT_MS,
+	fetchRefusingRedirects,
+} from "../oauth2/reject-redirects";
 export interface FacebookGraphProfile {
 	id: string;
 	name: string;
@@ -76,6 +79,7 @@ async function verifyFacebookAccessToken(
 			input_token: accessToken,
 			access_token: appAccessToken,
 		},
+		...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
 	});
 	if (error || !data?.data) {
 		return null;
@@ -261,6 +265,7 @@ export const facebook = (options: FacebookOptions) => {
 						type: "Bearer",
 						token: accessToken,
 					},
+					timeout: options?.timeout ?? DEFAULT_OAUTH_FETCH_TIMEOUT_MS,
 				},
 			);
 			if (error) {

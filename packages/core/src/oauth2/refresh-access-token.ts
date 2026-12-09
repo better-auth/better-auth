@@ -165,6 +165,7 @@ export async function refreshAccessToken({
 		method: "POST",
 		body,
 		headers,
+		...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
 	});
 	if (error) {
 		throw error;

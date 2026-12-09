@@ -348,6 +348,13 @@ export type ProviderOptions<Profile extends object = object> = {
 	 */
 	disableIdTokenSignIn?: boolean | undefined;
 	/**
+	 * Request timeout in milliseconds for server-side OAuth requests
+	 * (token exchange, token refresh, and userinfo fetches).
+	 *
+	 * @default 10000
+	 */
+	timeout?: number | undefined;
+	/**
 	 * verifyIdToken function to verify the id token.
 	 *
 	 * The optional endpoint context exposes request metadata to custom

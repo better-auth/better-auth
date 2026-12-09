@@ -6,6 +6,12 @@ import { BetterAuthError } from "../error";
 const httpRedirectStatuses = new Set([301, 302, 303, 307, 308]);
 
 /**
+ * Default wall-clock timeout (ms) for server-side OAuth requests (token
+ * exchange, token refresh, userinfo, and provider key-set fetches).
+ */
+export const DEFAULT_OAUTH_FETCH_TIMEOUT_MS = 10_000;
+
+/**
  * Whether a response from a `redirect: "manual"` fetch is a redirect.
  *
  * Node/undici exposes the real 3xx status. Spec-compliant runtimes (Cloudflare
@@ -38,8 +44,12 @@ export async function fetchRefusingRedirects<T>(
 ) {
 	let redirected = false;
 	const onError = options?.onError;
+	const timeout =
+		options?.timeout ??
+		(options?.signal ? undefined : DEFAULT_OAUTH_FETCH_TIMEOUT_MS);
 	const result = await betterFetch<T>(url, {
 		...options,
+		...(timeout !== undefined ? { timeout } : {}),
 		redirect: "manual",
 		async onError(context) {
 			if (isRedirectResponse(context.response)) redirected = true;
