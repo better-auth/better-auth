@@ -1803,6 +1803,45 @@ describe("cookie cache refreshCache", () => {
 		},
 	);
 
+	it("keeps a refreshed cache of a session that should not be remembered as a browser-session cookie", async () => {
+		const { auth, testUser } = await getTestInstance({
+			database: undefined,
+			session: {
+				cookieCache: {
+					enabled: true,
+					maxAge: 300,
+					refreshCache: { updateAge: 60 },
+				},
+			},
+		});
+		const signIn = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: false,
+			},
+			returnHeaders: true,
+		});
+		const cookie = signIn.headers
+			.getSetCookie()
+			.map((value) => value.split(";")[0])
+			.join("; ");
+
+		vi.useFakeTimers();
+		await vi.advanceTimersByTimeAsync(241_000);
+		const response = await auth.api.getSession({
+			headers: new Headers({ cookie }),
+			asResponse: true,
+		});
+
+		expect(await response.json()).not.toBeNull();
+		const sessionData = parseSetCookieHeader(
+			response.headers.get("set-cookie") || "",
+		).get("better-auth.session_data");
+		expect(sessionData?.value).toBeTruthy();
+		expect(sessionData?.["max-age"]).toBeUndefined();
+	});
+
 	it("should not refresh cache when refreshCache is disabled (false)", async () => {
 		const {
 			client,
