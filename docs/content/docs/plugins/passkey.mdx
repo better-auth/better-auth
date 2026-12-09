@@ -276,15 +276,25 @@ The list only narrows the picker. When the server already returned its own `allo
 
 To ask a signed-in user to confirm a sensitive action, such as closing their account, with one of their passkeys, call `passkey.stepUp` on the client. It prompts for one of the user's passkeys and returns the passkey response without signing the user in again or creating a session. Send that response with the action's request, and verify it in the server route that performs the action.
 
-Turn confirmations on in the server plugin:
+Turn confirmations on in the server plugin, and decide when a signed-in user may add their first passkey:
 
 ```ts title="auth.ts"
 passkey({
-  stepUp: { enabled: true },
+  stepUp: {
+    enabled: true,
+    authorizeFirstPasskey: async ({ ctx, user }) => {
+      // Set by your own route moments after the user re-entered their password
+      const approvedFor = await ctx.getSignedCookie(
+        "first-passkey-approval",
+        ctx.context.secret,
+      );
+      return approvedFor === user.id;
+    },
+  },
 });
 ```
 
-Without it, the prompt and `verifyPasskeyStepUp` fail with `STEP_UP_NOT_ENABLED`. Enabling confirmations also [protects passkey changes](#confirmations-to-change-passkeys): a user who already has a passkey must confirm with one before adding or deleting a passkey.
+Without `enabled`, the prompt and `verifyPasskeyStepUp` fail with `STEP_UP_NOT_ENABLED`. Enabling confirmations also [protects passkey changes](#confirmations-to-change-passkeys). As long as `authorizeFirstPasskey` refuses requests without its own proof, a session alone cannot add a passkey and then confirm with it.
 
 <APIMethod path="/passkey/step-up" method="POST" isClientOnly>
   ```ts
@@ -339,7 +349,7 @@ The route must receive the session cookie and the passkey challenge cookie that 
 
 A confirmation is only as strong as the user's control over their passkeys. That is why enabling them also [protects passkey changes](#confirmations-to-change-passkeys): someone holding the user's session, but not one of their passkeys, cannot add a passkey of their own and confirm with it.
 
-A user's first passkey needs no confirmation, so a session younger than `session.freshAge` can add it. When a user has no passkey yet, `passkey.stepUp` fails with `NO_PASSKEYS_REGISTERED`. Confirm the action with another factor instead, and treat adding the first passkey as a sensitive action in your app.
+When a user has no passkey yet, `passkey.stepUp` fails with `NO_PASSKEYS_REGISTERED`. Confirm the action with another factor instead.
 
 ### Extensions
 
@@ -437,7 +447,12 @@ You can delete a passkey by calling `passkey.delete` and providing the passkey I
 
 ### Confirmations to change passkeys
 
-With `stepUp.enabled`, a user who already has a passkey must confirm with one of them before adding or deleting a passkey. A user's first passkey needs no confirmation. The check applies to the user who receives the passkey, so a passkey that `registration.afterVerification` assigns to a user with passkeys is rejected. Confirmations follow `stepUp.userVerification` and include `stepUp.extensions`.
+With `stepUp.enabled`, a passkey can be added only after the user proves something the session alone does not:
+
+* **The first passkey** of a signed-in user needs `stepUp.authorizeFirstPasskey` to return `true`. Otherwise the registration options fail with `FIRST_PASSKEY_AUTHORIZATION_REQUIRED` before the browser prompts. Approve it only after a check the session cannot pass by itself, such as the user re-entering their password or a one-time code in this browser moments ago. Hand that proof to the function as a short-lived signed cookie, or as a signed, short-lived token bound to the user in `context` on `passkey.addPasskey`, and verify it in the function. The client sends `context`, so a raw value there proves nothing. A flag such as "signed in recently" does not work, because a stolen session has it too.
+* **Every later passkey** needs a confirmation with an existing passkey. The check applies to the user who receives the passkey, so a passkey that `registration.afterVerification` assigns to a user with passkeys is rejected. Confirmations follow `stepUp.userVerification` and include `stepUp.extensions`.
+
+Passkey-first sign-up, where `registration.resolveUser` authorizes the registration instead of a session, skips `authorizeFirstPasskey`. To accept that a session younger than `session.freshAge` can add the first passkey, return `true` unconditionally. Passkeys added before you enabled confirmations went through none of these checks.
 
 `passkey.addPasskey` handles the confirmation itself. The registration options then include a `stepUp` challenge, so the browser first prompts for an existing passkey and then creates the new one. If you call `/passkey/verify-registration` without the client plugin, sign the `stepUp` options with an existing passkey and send the response as `stepUp` in the body.
 
@@ -743,7 +758,8 @@ A sign-in without user verification proves that someone has the authenticator, n
 
 **stepUp**: Options for [confirming an action with a passkey](#confirm-an-action-with-a-passkey).
 
-* `enabled`: Let signed-in users confirm actions with a passkey. Defaults to `false`. It also requires a user who already has a passkey to confirm with one of them before adding or deleting a passkey. See [Confirmations to change passkeys](#confirmations-to-change-passkeys).
+* `enabled`: Let signed-in users confirm actions with a passkey. Defaults to `false`. It also requires a user who already has a passkey to confirm with one of them before adding or deleting a passkey. A user who loses every passkey cannot change them while this is on, so give them a recovery path before enabling it. See [Confirmations to change passkeys](#confirmations-to-change-passkeys).
+* `authorizeFirstPasskey`: Called with `{ ctx, user, context }` before a signed-in user adds their first passkey. Required when `enabled` is `true`. Return `true` only after a check the session cannot pass by itself.
 * `userVerification`: User verification to request and enforce. Defaults to `required`, so the user unlocks the passkey with a biometric or PIN. With `preferred` or `discouraged`, a security key without a PIN can confirm, which proves only that the key is present.
 * `extensions`: WebAuthn extensions to include in the options, or a function of `{ ctx }` that returns them.
 * `afterVerification`: Called with `{ ctx, verification, passkey, clientData, action }` after the passkey response is verified and before its signature counter is saved. Throw an `APIError` to reject the confirmation, for example to record or limit confirmations. Confirmations to add or delete a passkey use the actions `add-passkey` and `delete-passkey`.
@@ -752,6 +768,7 @@ A sign-in without user verification proves that someone has the authenticator, n
 passkey({
   stepUp: {
     enabled: true,
+    authorizeFirstPasskey: async ({ ctx, user }) => hasApprovedFirstPasskey(ctx, user),
     afterVerification: async ({ passkey, action }) => {
       await audit.log({ userId: passkey.userId, action });
     },

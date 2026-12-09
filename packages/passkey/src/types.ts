@@ -155,16 +155,50 @@ export interface PasskeyAuthenticationOptions {
 
 export interface PasskeyStepUpOptions {
 	/**
-	 * Let signed-in users confirm actions with a passkey. A user who already
-	 * has a passkey must then confirm with one of them before adding or
-	 * deleting a passkey, so a session alone cannot add a passkey that passes
-	 * confirmations. A user who loses every passkey cannot change them while
-	 * this is on, so give them a recovery path, such as deleting their
-	 * passkeys after they verify another way.
+	 * Let signed-in users confirm actions with a passkey. Requires
+	 * `authorizeFirstPasskey`. A user who already has a passkey must confirm
+	 * with one of them before adding or deleting a passkey, and a signed-in
+	 * user's first passkey needs `authorizeFirstPasskey` to approve it. A user
+	 * who loses every passkey cannot change them while this is on, so give
+	 * them a recovery path, such as deleting their passkeys after they verify
+	 * another way.
 	 *
 	 * @default false
 	 */
 	enabled?: boolean | undefined;
+	/**
+	 * Decides whether a signed-in user may add their first passkey. Required
+	 * when `enabled` is `true`.
+	 *
+	 * A session alone must not add the passkey that later confirms actions,
+	 * because a stolen session would then pass every confirmation. Return
+	 * `true` only after the user proved something the session does not, such
+	 * as entering their password or a one-time code in this browser moments
+	 * ago. Pass that proof as a short-lived signed cookie, or as a signed,
+	 * short-lived token bound to the user in `context` on `passkey.addPasskey`,
+	 * and verify it here: `context` is sent by the client, so a raw value
+	 * proves nothing. Return `false` to refuse with
+	 * `FIRST_PASSKEY_AUTHORIZATION_REQUIRED`, or throw an `APIError` to refuse
+	 * with that error instead.
+	 *
+	 * It runs when the registration options are issued, before the browser
+	 * prompt. Registrations authorized by `registration.resolveUser` instead
+	 * of a session skip it. Adding later passkeys needs a confirmation with an
+	 * existing passkey instead.
+	 *
+	 * Return `true` unconditionally to accept that a session younger than
+	 * `session.freshAge` can add the first passkey.
+	 */
+	authorizeFirstPasskey?:
+		| ((args: {
+				ctx: GenericEndpointContext;
+				user: PasskeyRegistrationUser;
+				/**
+				 * The `context` passed to `passkey.addPasskey`, if any.
+				 */
+				context: string | null;
+		  }) => Awaitable<boolean>)
+		| undefined;
 	/**
 	 * User verification (biometric or PIN) to request and enforce when a
 	 * signed-in user confirms an action with a passkey. With `"preferred"` or
