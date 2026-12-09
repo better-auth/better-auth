@@ -16,13 +16,7 @@ import {
 import type { BetterFetchOption } from "@better-fetch/fetch";
 import { betterFetch } from "@better-fetch/fetch";
 import type { JWKSCacheInput } from "jose";
-import {
-	createRemoteJWKSet,
-	customFetch,
-	decodeProtectedHeader,
-	errors,
-	jwksCache,
-} from "jose";
+import { createRemoteJWKSet, customFetch, errors, jwksCache } from "jose";
 import type { OIDCConfig } from "../types";
 import type {
 	DiscoverOIDCConfigParams,
@@ -509,12 +503,12 @@ export async function validateOIDCIdToken(
 	try {
 		verified = await verify();
 	} catch (error) {
-		// jose refetches for an unknown `kid` but not when a token without `kid`
-		// fails against a cached key the provider has replaced. Reload once,
-		// within jose's cooldown; a failed reload keeps the cached keys.
+		// jose refetches for an unknown `kid`, but not when a cached key fails the
+		// signature because the provider replaced it, with or without keeping its
+		// `kid`. Reload once, within jose's cooldown; a failed reload keeps the
+		// cached keys.
 		if (
 			!(error instanceof errors.JWSSignatureVerificationFailed) ||
-			decodeProtectedHeader(token).kid !== undefined ||
 			jwks.coolingDown
 		) {
 			throw error;

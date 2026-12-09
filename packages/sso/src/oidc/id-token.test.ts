@@ -222,7 +222,7 @@ describe("OIDC JWKS caching", async () => {
 	});
 });
 
-describe("OIDC JWKS refresh for tokens without kid", async () => {
+describe("OIDC JWKS refresh after a signature failure", async () => {
 	const issuer = "https://idp.example.com";
 	const clientId = "workforce-client";
 	const endpoint = "https://idp.example.com/jwks";
@@ -274,6 +274,33 @@ describe("OIDC JWKS refresh for tokens without kid", async () => {
 		await expect(
 			validate(await signWithoutKid(second.privateKey), cache),
 		).resolves.toMatchObject({ payload: { sub: "user-1" } });
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("reloads the keys when the provider replaces a key under the same kid", async () => {
+		const sign = (privateKey: CryptoKey) =>
+			new SignJWT({})
+				.setProtectedHeader({ alg: "RS256", kid: "k1" })
+				.setIssuer(issuer)
+				.setAudience(clientId)
+				.setSubject("user-1")
+				.setExpirationTime("5m")
+				.setIssuedAt()
+				.sign(privateKey);
+		let keys = [{ ...firstJwk, kid: "k1" }];
+		const fetchMock = vi.fn(async () => Response.json({ keys }));
+		vi.stubGlobal("fetch", fetchMock);
+		const cache = createOIDCJWKSCache();
+
+		await validate(await sign(first.privateKey), cache);
+		keys = [{ ...secondJwk, kid: "k1" }];
+		vi.setSystemTime(Date.now() + 31_000);
+
+		await expect(
+			validate(await sign(second.privateKey), cache),
+		).resolves.toMatchObject({
+			payload: { sub: "user-1" },
+		});
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
