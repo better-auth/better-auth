@@ -30,6 +30,7 @@ import {
 } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
+import { parseSessionOutput, parseUserOutput } from "better-auth/db";
 import type { OpenAPIParameter } from "better-call";
 import * as z from "zod";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
@@ -948,8 +949,11 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					return ctx.json(
 						{
 							...registration.passkey,
-							session: registration.session,
-							user: registration.user,
+							session: parseSessionOutput(
+								ctx.context.options,
+								registration.session,
+							),
+							user: parseUserOutput(ctx.context.options, registration.user),
 						},
 						{
 							status: 200,
@@ -1155,8 +1159,8 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 
 				return ctx.json(
 					{
-						session: s,
-						user,
+						session: parseSessionOutput(ctx.context.options, s),
+						user: parseUserOutput(ctx.context.options, user),
 					},
 					{
 						status: 200,
