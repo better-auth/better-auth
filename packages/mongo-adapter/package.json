@@ -56,7 +56,7 @@
   "devDependencies": {
     "@better-auth/core": "workspace:*",
     "@better-auth/utils": "catalog:",
-    "mongodb": "^7.1.0",
+    "mongodb": "^7.8.0",
     "tsdown": "catalog:",
     "typescript": "catalog:"
   }
