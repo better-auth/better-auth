@@ -21,6 +21,8 @@ export type SessionData = {
 
 export type SessionAtom = AuthQueryAtom<SessionData>;
 
+const markSessionFresh = new WeakMap<SessionAtom, () => void>();
+
 export function hydrateSessionAtom(
 	sessionAtom: SessionAtom,
 	session: SessionData | null,
@@ -40,6 +42,9 @@ export function hydrateSessionAtom(
 		error: null,
 		isPending: false,
 	});
+	if (sessionAtom.value.data !== null) {
+		markSessionFresh.get(sessionAtom)?.();
+	}
 }
 
 type SessionResponse = (
@@ -222,12 +227,18 @@ export function getSessionAtom(
 		const sessionExpiresAt =
 			expiresAt instanceof Date
 				? expiresAt.getTime()
-				: Number.POSITIVE_INFINITY;
+				: typeof expiresAt === "string"
+					? Date.parse(expiresAt)
+					: Number.POSITIVE_INFINITY;
 		return Math.min(
 			Date.now() + SESSION_MOUNT_DEDUPE_INTERVAL,
 			sessionExpiresAt,
 		);
 	};
+
+	markSessionFresh.set(session, () => {
+		freshUntil = getFreshUntil();
+	});
 
 	const fetchSession = (
 		queryParams?: { query?: SessionQueryParams } | undefined,

@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getGlobalFocusManager } from "./focus-manager";
 import { useAuthQuery } from "./query";
 import { createAuthClient as createReactAuthClient } from "./react";
-import { getSessionAtom } from "./session-atom";
+import { getSessionAtom, hydrateSessionAtom } from "./session-atom";
 import { createAuthClient } from "./solid";
 import { testClientPlugin } from "./test-plugin";
 
@@ -927,5 +927,188 @@ describe("useAuthQuery - error handling", () => {
 		// Only 2 fetches: initial + focus refetch (no double-fetch)
 		expect(fetchCallCount).toBe(2);
 		expect(session().data).toBe(initialData);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13171
+	 */
+	it("should not refetch or rerender on first mount after hydrateSession with a fresh session", async () => {
+		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+		let fetchCount = 0;
+		let renders = 0;
+		const hydratedSession = {
+			user: {
+				id: "1",
+				name: "Hydrated User",
+				email: "hydrated@test.com",
+				emailVerified: true,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+			session: {
+				id: "session-1",
+				userId: "1",
+				expiresAt: new Date(Date.now() + 60_000),
+				token: "token-1",
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		};
+
+		const client = createReactAuthClient({
+			baseURL: "http://localhost:3000",
+			fetchOptions: {
+				customFetchImpl: async () => {
+					fetchCount++;
+					return new Response(JSON.stringify(hydratedSession));
+				},
+			},
+		});
+
+		client.hydrateSession(hydratedSession);
+
+		let observedEmail: string | undefined;
+		const Consumer = () => {
+			const { data } = client.useSession();
+			observedEmail = data?.user.email;
+			renders++;
+			return null;
+		};
+
+		const root = createRoot(document.createElement("div"));
+		await act(async () => {
+			root.render(createElement(Consumer));
+		});
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(0);
+		});
+
+		expect(fetchCount).toBe(0);
+		expect(renders).toBe(1);
+		expect(observedEmail).toBe("hydrated@test.com");
+
+		await act(async () => root.unmount());
+	});
+
+	it("should respect ISO string expiresAt and revalidate expired hydrated sessions on mount", async () => {
+		let futureFetchCount = 0;
+		const futureFetch = createFetch({
+			baseURL: "http://localhost:3000",
+			customFetchImpl: async () => {
+				futureFetchCount++;
+				return new Response(JSON.stringify({ session: null, user: null }));
+			},
+		});
+		const { session: futureSession } = getSessionAtom(futureFetch);
+		hydrateSessionAtom(futureSession, {
+			user: { id: "1", email: "future@test.com" },
+			session: {
+				id: "session-future",
+				expiresAt: new Date(Date.now() + 60_000).toISOString(),
+			},
+		} as any);
+
+		const unsubFuture = futureSession.listen(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(futureFetchCount).toBe(0);
+		unsubFuture();
+
+		let expiredFetchCount = 0;
+		const expiredFetch = createFetch({
+			baseURL: "http://localhost:3000",
+			customFetchImpl: async () => {
+				expiredFetchCount++;
+				return new Response(JSON.stringify({ session: null, user: null }));
+			},
+		});
+		const { session: expiredSession } = getSessionAtom(expiredFetch);
+		hydrateSessionAtom(expiredSession, {
+			user: { id: "1", email: "expired@test.com" },
+			session: {
+				id: "session-expired",
+				expiresAt: new Date(Date.now() - 1_000).toISOString(),
+			},
+		} as any);
+
+		const unsubExpired = expiredSession.listen(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(expiredFetchCount).toBe(1);
+		unsubExpired();
+	});
+
+	it("should revalidate a hydrated session on explicit refetch, signal change, or remount after dedupe window", async () => {
+		let fetchCount = 0;
+		const $fetch = createFetch({
+			baseURL: "http://localhost:3000",
+			customFetchImpl: async () => {
+				fetchCount++;
+				return new Response(
+					JSON.stringify({
+						user: { id: "1", email: "fresh@test.com" },
+						session: {
+							id: "session-1",
+							expiresAt: new Date(Date.now() + 60_000),
+						},
+					}),
+				);
+			},
+		});
+		const { $sessionSignal, session } = getSessionAtom($fetch);
+		hydrateSessionAtom(session, {
+			user: { id: "1", email: "hydrated@test.com" },
+			session: {
+				id: "session-1",
+				expiresAt: new Date(Date.now() + 60_000),
+			},
+		} as any);
+
+		// First mount within dedupe window skips fetch
+		const unsub1 = session.listen(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchCount).toBe(0);
+
+		// Explicit refetch still triggers a network request
+		await session.value.refetch();
+		expect(fetchCount).toBe(1);
+
+		// Unmount past STORE_UNMOUNT_DELAY and remount revalidates
+		unsub1();
+		await vi.advanceTimersByTimeAsync(STORE_UNMOUNT_DELAY);
+		const unsub2 = session.listen(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchCount).toBe(2);
+
+		// Session signal invalidates freshness and triggers refetch
+		$sessionSignal.set(!$sessionSignal.get());
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchCount).toBe(3);
+
+		unsub2();
+	});
+
+	it("should revalidate on first mount if the session signal flips after hydrateSession", async () => {
+		let fetchCount = 0;
+		const $fetch = createFetch({
+			baseURL: "http://localhost:3000",
+			customFetchImpl: async () => {
+				fetchCount++;
+				return new Response(JSON.stringify({ session: null, user: null }));
+			},
+		});
+		const { $sessionSignal, session } = getSessionAtom($fetch);
+		hydrateSessionAtom(session, {
+			user: { id: "1", email: "hydrated@test.com" },
+			session: {
+				id: "session-1",
+				expiresAt: new Date(Date.now() + 60_000),
+			},
+		} as any);
+
+		$sessionSignal.set(!$sessionSignal.get());
+
+		const unsub = session.listen(() => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchCount).toBe(1);
+		unsub();
 	});
 });
