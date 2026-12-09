@@ -2072,9 +2072,10 @@ export const createInternalAdapter = (
 				}
 			};
 			// A create error is ambiguous across adapters: report "lost" only when
-			// one of `markerIds` exists. A holder may delete its marker between a
-			// key conflict and the lookup, so a unique violation with no marker
-			// left inserts once more before the original error is reported.
+			// one of `markerIds` exists. Holders may delete their markers between
+			// a key conflict and the lookup, so a unique violation with no marker
+			// left inserts again. The bound keeps a conflict on another unique
+			// index, which no lookup can explain, surfacing the original error.
 			const createAfterFailure = async (
 				id: string,
 				error: unknown,
@@ -2086,15 +2087,19 @@ export const createInternalAdapter = (
 					}
 					return false;
 				};
-				if (await isTaken()) return false;
-				if (!isUniqueViolation(error)) throw error;
-				try {
-					recordCreated(await createMarker(id));
-					return true;
-				} catch {
+				let lastError = error;
+				for (let attempt = 0; attempt < 3; attempt++) {
 					if (await isTaken()) return false;
-					throw error;
+					if (!isUniqueViolation(lastError)) throw error;
+					try {
+						recordCreated(await createMarker(id));
+						return true;
+					} catch (retryError) {
+						lastError = retryError;
+					}
 				}
+				if (await isTaken()) return false;
+				throw error;
 			};
 			try {
 				recordCreated(await createMarker(fullId));

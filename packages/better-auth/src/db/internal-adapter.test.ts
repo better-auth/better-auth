@@ -3314,6 +3314,42 @@ describe("internal adapter test", async () => {
 			expect(marker?.value).toBe("contender");
 		});
 
+		it("takes over a marker that another contender held and released during the retry", async () => {
+			const ctx = await makeContext();
+			const identifier = "reserve:relayed-lock";
+			const reserve = (value: string) =>
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier,
+					value,
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+			expect(await reserve("first holder")).toBe(true);
+
+			// The first holder releases after the contender's insert fails. A
+			// second holder takes the marker before the contender's retry and
+			// releases it after that retry fails too.
+			const create = ctx.adapter.create.bind(ctx.adapter);
+			let attempts = 0;
+			let failures = 0;
+			vi.spyOn(ctx.adapter, "create").mockImplementation(async (args) => {
+				attempts++;
+				if (attempts === 2) await create(args);
+				try {
+					return await create(args);
+				} catch (error) {
+					failures++;
+					await ctx.internalAdapter.deleteVerificationByIdentifier(identifier);
+					throw error;
+				}
+			});
+
+			expect(await reserve("contender")).toBe(true);
+			expect(failures).toBe(2);
+			const marker =
+				await ctx.internalAdapter.findVerificationValue(identifier);
+			expect(marker?.value).toBe("contender");
+		});
+
 		it("rethrows a unique violation that the reservation row does not explain", async () => {
 			const ctx = await makeContext();
 			// A unique index other than the primary key rejects the insert.
