@@ -6482,6 +6482,15 @@ describe("oauth2", async () => {
 			);
 		});
 
+		it("accepts idTokenSignedResponseAlg when discovery lists no signing algorithms", async () => {
+			const { hs256, verify } = await hmacProvider(
+				"no-list-idp",
+				{ idTokenSignedResponseAlg: "HS256" },
+				{ id_token_signing_alg_values_supported: undefined },
+			);
+			expect((await verify(await hs256()))?.user.email).toBe("hmac@test.com");
+		});
+
 		it("skips a provider with idTokenSignedResponseAlg when discovery has no jwks_uri", async () => {
 			const { provider } = await hmacProvider(
 				"no-jwks-idp",

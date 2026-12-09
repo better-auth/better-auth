@@ -76,8 +76,9 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 * The algorithm the provider signs this client's ID tokens with, as in the
 	 * client's `id_token_signed_response_alg` registration (OpenID Connect
 	 * Dynamic Client Registration 1.0 §2). When set, ID tokens signed with any
-	 * other algorithm are rejected, and the provider is registered only if
-	 * discovery provides a usable issuer and `jwks_uri` and lists this algorithm.
+	 * other algorithm are rejected. The provider is registered only if discovery
+	 * provides a usable issuer and `jwks_uri` and, when it lists ID token signing
+	 * algorithms, includes this one.
 	 *
 	 * `HS256`, `HS384`, and `HS512` verify ID tokens with the UTF-8 bytes of
 	 * `clientSecret` (OIDC Core 1.0 §10.1), which must be at least 32, 48, or 64
