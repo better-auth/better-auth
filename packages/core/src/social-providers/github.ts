@@ -106,6 +106,7 @@ export const github = (options: GithubOptions) => {
 				method: "POST",
 				body: body,
 				headers: requestHeaders,
+				...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
 			});
 
 			if (error) {
