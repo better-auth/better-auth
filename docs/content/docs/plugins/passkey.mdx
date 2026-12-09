@@ -279,15 +279,14 @@ To ask a signed-in user to confirm a sensitive action, such as closing their acc
 Turn confirmations on in the server plugin, and decide when a signed-in user may add their first passkey:
 
 ```ts title="auth.ts"
+import { getSignedCookie } from "better-auth/cookies";
+
 passkey({
   stepUp: {
     enabled: true,
     authorizeFirstPasskey: async ({ ctx, user }) => {
       // Set by your own route moments after the user re-entered their password
-      const approvedFor = await ctx.getSignedCookie(
-        "first-passkey-approval",
-        ctx.context.secret,
-      );
+      const approvedFor = await getSignedCookie(ctx, "first-passkey-approval");
       return approvedFor === user.id;
     },
   },
