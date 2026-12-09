@@ -1679,6 +1679,7 @@ export async function registerClientMetadataDocument(
 				"Client ID Metadata Document clients cannot use a shared secret",
 		});
 	}
+	assertAllowedSelfServiceGrantTypes(opts, input.metadata.grant_types);
 	const toRegistrationInput = (
 		existingClient: SchemaClient<Scope[]> | undefined,
 	) => ({

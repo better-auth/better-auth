@@ -780,55 +780,58 @@ test.describe("Next.js token exchange demo (RFC 8693)", () => {
 			expect(wrongSecret.headers["www-authenticate"]).toBeTruthy();
 		});
 
-		await test.step("a self-registered client the user never approved cannot exchange the user's token", async () => {
-			// The demo links every DCR client to <BASE>/api/mcp
-			// (clientRegistrationDefaultResources) and to nothing else, so this
-			// client counts as a resource server for the token's audience but may
-			// not target the downstream API. Aimed at the MCP resource itself, it
-			// passes the target check and is stopped by the consent rule. The unit
-			// tests cover a client that is outside the token's audience.
-			const deputy = await registerClient(browserContext.request, {
-				client_name: "Unrelated confidential exchanger",
+		await test.step("self-service dynamic registration cannot claim the token exchange grant", async () => {
+			const registration = await browserContext.request.post(
+				`${runtime.baseURL}/api/auth/oauth2/register`,
+				{
+					headers: { origin: runtime.baseURL },
+					data: {
+						client_name: "Unrelated confidential exchanger",
+						token_endpoint_auth_method: "client_secret_basic",
+						grant_types: [TOKEN_EXCHANGE_GRANT],
+						scope: "profile email",
+					},
+				},
+			);
+			const body: unknown = await registration.json();
+			expect(registration.status(), JSON.stringify(body)).toBe(400);
+			expect(body).toMatchObject({
+				error: "invalid_client_metadata",
+			});
+			expect(
+				String(isJSONObject(body) ? body.error_description : ""),
+			).toContain(TOKEN_EXCHANGE_GRANT);
+
+			// A confidential DCR client without the grant is rejected at the token endpoint.
+			const standardClient = await registerClient(browserContext.request, {
+				client_name: "Unrelated confidential client",
+				application_type: "native",
+				redirect_uris: [runtime.callbackURL],
 				token_endpoint_auth_method: "client_secret_basic",
-				grant_types: [TOKEN_EXCHANGE_GRANT],
+				grant_types: ["authorization_code"],
+				response_types: ["code"],
 				scope: "profile email",
 			});
-			const deputyCredentials = {
-				client_id: readString(deputy, "client_id"),
-				client_secret: readString(deputy, "client_secret"),
-			};
-			const unlinkedTarget = await exchange(
-				"self-registered client targets an unlinked resource",
-				"RFC 8693 §2.2.2, RFC 8707 §2",
+			const unauthorized = await exchange(
+				"self-registered confidential client without the token exchange grant",
+				"RFC 8693 §2.2.2, RFC 6749 §5.2",
 				exchangeForm(subjectToken),
-				deputyCredentials,
+				{
+					client_id: readString(standardClient, "client_id"),
+					client_secret: readString(standardClient, "client_secret"),
+				},
 			);
-			expectOAuthError(unlinkedTarget, 400, "invalid_target");
-			const withoutConsent = await exchange(
-				"self-registered client without the user's consent",
-				"RFC 8693 §2.2.2, §5",
-				exchangeForm(subjectToken, { resource: runtime.mcpResource }),
-				deputyCredentials,
-			);
-			expectOAuthError(withoutConsent, 400, "invalid_request");
-			expect(String(withoutConsent.body.error_description)).toContain(
-				"consented",
-			);
+			expectOAuthError(unauthorized, 400, "unauthorized_client");
 		});
 
 		await test.step("public clients cannot use the grant (RFC 8693 §2.1)", async () => {
-			const publicClient = await registerClient(anonymous, {
-				client_name: "Public exchanger",
-				token_endpoint_auth_method: "none",
-				grant_types: [TOKEN_EXCHANGE_GRANT],
-			});
 			const response = await oauthCall(anonymous, {
 				name: "public client presents the grant",
 				rfc: "RFC 8693 §2.1, RFC 6749 §5.2",
 				url: `${runtime.baseURL}/api/auth/oauth2/token`,
 				form: {
 					...exchangeForm(subjectToken),
-					client_id: readString(publicClient, "client_id"),
+					client_id: mcpClientId,
 				},
 			});
 			expect([400, 401]).toContain(response.status);

@@ -344,6 +344,7 @@ describe("oauth-provider extensions", async () => {
 		expect(registerRes.error?.status).toBe(400);
 		expect(registerRes.error).toMatchObject({
 			error: "invalid_client_metadata",
+			error_description: expect.stringContaining(extensionOpaqueGrant),
 		});
 
 		const createRes = await client.$fetch("/oauth2/create-client", {
@@ -356,6 +357,7 @@ describe("oauth-provider extensions", async () => {
 		expect(createRes.error?.status).toBe(400);
 		expect(createRes.error).toMatchObject({
 			error: "invalid_client_metadata",
+			error_description: expect.stringContaining(extensionOpaqueGrant),
 		});
 
 		const baseClient = await auth.api.createOAuthClient({
@@ -378,6 +380,7 @@ describe("oauth-provider extensions", async () => {
 		expect(updateRes.error?.status).toBe(400);
 		expect(updateRes.error).toMatchObject({
 			error: "invalid_client_metadata",
+			error_description: expect.stringContaining(extensionOpaqueGrant),
 		});
 	});
 

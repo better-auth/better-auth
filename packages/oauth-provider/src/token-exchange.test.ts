@@ -1,4 +1,4 @@
-import type { AuthContext } from "@better-auth/core";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { generateRandomString } from "better-auth/crypto";
 import { createAuthorizationURL, deriveDpopJkt } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { extendOAuthProvider } from "./extensions";
 import { getLocalIntrospection } from "./internal";
 import { oauthProvider } from "./oauth";
+import { registerClientMetadataDocument } from "./register";
 import { resetSeedStateForTests, seedResourcesOnce } from "./resources";
 import { createDpopKey, createDpopProof } from "./test-utils/dpop";
 import type { OAuthTokenExchangeOptions } from "./token-exchange";
@@ -3186,6 +3187,60 @@ describe("oauthTokenExchange client registration gating", () => {
 		expect(updateRes.error?.status).toBe(400);
 		expect(updateRes.error).toMatchObject({
 			error: "invalid_client_metadata",
+		});
+	});
+
+	it("rejects TOKEN_EXCHANGE_GRANT_TYPE in client metadata document registration", async () => {
+		const providerPlugin = oauthProvider({
+			loginPage: "/login",
+			consentPage: "/consent",
+			allowDynamicClientRegistration: true,
+			allowUnauthenticatedClientRegistration: true,
+		});
+		const { auth } = await getTestInstance({
+			plugins: [jwt(), providerPlugin, oauthTokenExchange()],
+		});
+		const authCtx = await auth.$context;
+		const endpointCtx = {
+			context: authCtx,
+		} as unknown as GenericEndpointContext;
+
+		await expect(
+			registerClientMetadataDocument(endpointCtx, providerPlugin.options, {
+				clientId: "https://client.example.com/token-exchange-only.json",
+				clientDiscoveryId: "cimd",
+				metadata: {
+					client_id: "https://client.example.com/token-exchange-only.json",
+					token_endpoint_auth_method: "none",
+					grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
+					redirect_uris: [redirectUri],
+				},
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: {
+				error: "invalid_client_metadata",
+				error_description: expect.stringContaining(TOKEN_EXCHANGE_GRANT_TYPE),
+			},
+		});
+
+		await expect(
+			registerClientMetadataDocument(endpointCtx, providerPlugin.options, {
+				clientId: "https://client.example.com/token-exchange-mixed.json",
+				clientDiscoveryId: "cimd",
+				metadata: {
+					client_id: "https://client.example.com/token-exchange-mixed.json",
+					token_endpoint_auth_method: "none",
+					grant_types: ["authorization_code", TOKEN_EXCHANGE_GRANT_TYPE],
+					redirect_uris: [redirectUri],
+				},
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: {
+				error: "invalid_client_metadata",
+				error_description: expect.stringContaining(TOKEN_EXCHANGE_GRANT_TYPE),
+			},
 		});
 	});
 
