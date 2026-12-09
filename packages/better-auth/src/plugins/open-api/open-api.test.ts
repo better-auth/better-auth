@@ -458,7 +458,7 @@ describe("open-api", async () => {
 		const schema = await auth.api.generateOpenAPISchema();
 		const schemas = schema.components.schemas as Record<
 			string,
-			Record<string, any>
+			{ properties: Record<string, unknown> }
 		>;
 
 		expect(schemas["User"]!.properties.plan).toEqual({
