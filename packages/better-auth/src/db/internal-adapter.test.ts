@@ -3080,8 +3080,14 @@ describe("internal adapter test", async () => {
 		});
 
 		it("lets a new caller take a key whose reservation expired", async () => {
-			const { adapter } = await makeContext();
+			const { ctx, adapter } = await makeContext();
 
+			// The first acquire runs the throttled sweep, so the expired row below
+			// survives until the race reclaims it.
+			await adapter.acquireReservation({
+				key: "reserve:live",
+				expiresAt: inOneMinute(),
+			});
 			expect(
 				await adapter.acquireReservation({
 					key: "reserve:expired",
@@ -3089,6 +3095,7 @@ describe("internal adapter test", async () => {
 				}),
 			).toBe(true);
 			expect(await adapter.hasReservation("reserve:expired")).toBe(false);
+			expect(await ctx.adapter.count({ model: "reservation" })).toBe(2);
 
 			const results = await Promise.all(
 				Array.from({ length: 5 }, () =>
@@ -3100,6 +3107,64 @@ describe("internal adapter test", async () => {
 			);
 			expect(results.filter(Boolean)).toHaveLength(1);
 			expect(await adapter.hasReservation("reserve:expired")).toBe(true);
+		});
+
+		it("lets a caller that finds an expired row already reclaimed retry", async () => {
+			const { ctx, adapter } = await makeContext();
+			await adapter.acquireReservation({
+				key: "reserve:live",
+				expiresAt: inOneMinute(),
+			});
+			await adapter.acquireReservation({
+				key: "reserve:handoff",
+				expiresAt: new Date(Date.now() - 1000),
+			});
+			// Both inserts hit the expired row first. Then the caller that reclaims
+			// it waits until the other has found nothing to reclaim and no holder.
+			const create = ctx.adapter.create.bind(ctx.adapter);
+			const deleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
+			let failedInserts = 0;
+			let bothInsertsFailed!: () => void;
+			const insertsFailed = new Promise<void>((resolve) => {
+				bothInsertsFailed = resolve;
+			});
+			let releaseReclaimer!: () => void;
+			const reclaimerHeld = new Promise<void>((resolve) => {
+				releaseReclaimer = resolve;
+			});
+			const createSpy = vi
+				.spyOn(ctx.adapter, "create")
+				.mockImplementation(async (args) => {
+					try {
+						return await create(args);
+					} catch (error) {
+						if (++failedInserts === 2) bothInsertsFailed();
+						throw error;
+					}
+				});
+			const deleteSpy = vi
+				.spyOn(ctx.adapter, "deleteMany")
+				.mockImplementation(async (args) => {
+					await insertsFailed;
+					const deleted = await deleteMany(args);
+					if (deleted > 0) await reclaimerHeld;
+					else setTimeout(releaseReclaimer, 20);
+					return deleted;
+				});
+
+			const results = await Promise.all(
+				Array.from({ length: 2 }, () =>
+					adapter.acquireReservation({
+						key: "reserve:handoff",
+						expiresAt: inOneMinute(),
+					}),
+				),
+			);
+			createSpy.mockRestore();
+			deleteSpy.mockRestore();
+
+			expect(results.filter(Boolean)).toHaveLength(1);
+			expect(await adapter.hasReservation("reserve:handoff")).toBe(true);
 		});
 
 		it("releases a reservation so the key can be reserved again", async () => {

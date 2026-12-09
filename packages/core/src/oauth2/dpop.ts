@@ -133,7 +133,10 @@ export interface DpopReplayAuthContext {
  *
  * Pass the auth context, `await auth.$context`, or its `internalAdapter`.
  * Proofs are recorded as reservations, which live in secondary storage when
- * verification values live there, and otherwise in the database.
+ * verification values live there, and otherwise in the `reservation` table.
+ * Only plugins that reserve values, such as `oauthProvider()`, add that table;
+ * without one, declare `reservationTable` from `better-auth/db` in a plugin
+ * `schema`, or every proof check throws.
  */
 export function createDpopReplayStore(
 	source: DpopReplayAuthContext | DpopReplayReservations,

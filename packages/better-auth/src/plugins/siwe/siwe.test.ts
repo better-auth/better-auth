@@ -575,6 +575,56 @@ describe("siwe", async () => {
 		}
 	});
 
+	it("should release the email claim when the ENS lookup fails", async () => {
+		const claimedEmail = "ens-failure@example.com";
+		const otherWallet = "0x0000000000000000000000000000000000000001";
+		const { client, db } = await getTestInstance(
+			{
+				plugins: [
+					siwe({
+						domain,
+						anonymous: false,
+						async getNonce() {
+							return NONCE;
+						},
+						async verifyMessage({ signature }) {
+							return signature === "valid_signature";
+						},
+						async ensLookup({ walletAddress: address }) {
+							if (address === walletAddress) {
+								throw new Error("ENS resolver unavailable");
+							}
+							return { name: "", avatar: "" };
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: { plugins: [siweClient()] },
+				disableTestUser: true,
+			},
+		);
+
+		await client.siwe.nonce();
+		const failed = await client.siwe.verify({
+			message: siweMessage(),
+			signature: "valid_signature",
+			email: claimedEmail,
+		});
+		expect(failed.error).not.toBeNull();
+
+		// A held claim would push this sign-up onto its wallet email.
+		await client.siwe.nonce();
+		const { error } = await client.siwe.verify({
+			message: siweMessage({ address: otherWallet }),
+			signature: "valid_signature",
+			email: claimedEmail,
+		});
+		expect(error).toBeNull();
+		const users = await db.findMany<{ email: string }>({ model: "user" });
+		expect(users.map((user) => user.email)).toEqual([claimedEmail]);
+	});
+
 	it("should not leave a user behind when creating the SIWE account fails", async () => {
 		const { client, db } = await getTestInstance(
 			{

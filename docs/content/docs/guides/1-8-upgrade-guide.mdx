@@ -29,7 +29,7 @@ Some areas change behavior or types. Use this table to choose the sections that 
 
 ## Schema changes
 
-Some plugins add a table or columns in 1.8. Every setup with one of these plugins needs them, even when the feature that uses a column is off. Every new column is optional, so no data step is needed. Other projects can skip this section.
+Some plugins add a table or columns in 1.8. Every setup with one of these plugins needs them, even when the feature that uses a column is off. The new columns are optional and the new table starts empty, so no data step is needed. Other projects can skip this section.
 
 * `magicLink()`, `emailOTP()`, `siwe()`, `sso()`, `oauthProvider()`, and `mcp()` add the `reservation` table. See [Single-use checks use the `reservation` table](#single-use-checks-use-the-reservation-table).
 * `oauthProvider()` no longer uses the `oauthClientAssertion` table.
@@ -124,11 +124,11 @@ When `secondaryStorage` holds verification values, reservations are kept there t
 
 2. Apply the schema before you deploy 1.8, as [Schema changes](#schema-changes) describes.
 
-3. Plan the switch between versions. A 1.7 instance and a 1.8 instance record used values in different places. A value that one of them accepted can then be accepted once more by the other until the value expires. To avoid this, stop every 1.7 instance before any 1.8 instance takes traffic. Then wait out these windows, measured from when the last 1.7 instance stopped:
+3. Plan the switch between versions. A 1.7 instance and a 1.8 instance record used values in different places. A value that one of them accepted can then be accepted once more by the other until the value expires. To avoid this, stop every 1.7 instance, wait out these windows from the moment the last one stopped, and only then let a 1.8 instance take traffic:
 
-   * DPoP proofs: `proofMaxAgeSeconds`, 5 minutes by default.
-   * `private_key_jwt` client assertions: `assertionMaxLifetime` plus twice `assertionClockTolerance`, 5 minutes by default.
-   * SAML assertions: the longest assertion lifetime your IdPs issue, up to `NotOnOrAfter`, plus `saml.clockSkew` (default 5 minutes). Assertions without `NotOnOrAfter` need 15 minutes. Check your IdP's settings, because Better Auth does not cap `NotOnOrAfter`.
+   * DPoP proofs: `proofMaxAgeSeconds` plus 6 seconds, which covers a proof dated up to 5 seconds ahead. That is 5 minutes and 6 seconds by default.
+   * `private_key_jwt` client assertions: `assertionMaxLifetime` plus twice `assertionClockTolerance`, rounded up to the next second. That is 5 minutes by default.
+   * SAML assertions: the longest assertion lifetime your IdPs issue, up to `NotOnOrAfter`, plus `saml.clockSkew` (default 5 minutes). Check your IdP's settings, because Better Auth does not cap `NotOnOrAfter`. An assertion without `NotOnOrAfter` is remembered for 15 minutes in either version, so no drain covers it. InResponseTo validation, which is on by default, still rejects a second use of a response to a sign-in that your app started.
 
    If you run both versions side by side instead, these values can be accepted twice while both run and for these windows after. Locks are not shared between the versions either, so while both run, two requests can hold the same lock at once, such as the SIWE email claim. The same applies if you roll back from 1.8 to 1.7.
 

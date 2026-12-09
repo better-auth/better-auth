@@ -1728,7 +1728,7 @@ export const createInternalAdapter = (
 				}));
 			try {
 				await insert();
-			} catch (error) {
+			} catch {
 				// The unique index on `key` rejected the insert, or the insert failed
 				// for another reason. An expired holder gives way: the delete only
 				// matches an expired row, so it never removes a live reservation, and
@@ -1740,12 +1740,11 @@ export const createInternalAdapter = (
 						{ field: "expiresAt", operator: "lte", value: new Date() },
 					],
 				});
-				if (reclaimed === 0) {
-					// Error codes differ across adapters, so confirm the conflict by
-					// reading the row instead.
-					if (await isReserved()) return false;
-					throw error;
-				}
+				// Error codes differ across adapters, so confirm the conflict by
+				// reading the row instead. With no holder left, another caller may have
+				// reclaimed the expired row first, so retry once either way and let the
+				// unique index pick the winner.
+				if (reclaimed === 0 && (await isReserved())) return false;
 				try {
 					await insert();
 				} catch (retryError) {

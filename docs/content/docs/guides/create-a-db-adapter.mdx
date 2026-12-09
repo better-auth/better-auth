@@ -461,7 +461,7 @@ execute();
 
 The `testAdapter` function handles the test lifecycle for you, including running migrations before tests and cleaning up all tables after tests complete.
 
-To check that `create` rejects duplicate unique values under concurrent inserts, add `reservationTestSuite()` from the same package to `tests`.
+To check that concurrent reservations of the same key leave exactly one winner, which depends on `create` rejecting duplicate unique values, add `reservationTestSuite()` from the same package to `tests`.
 
 <Callout type="info">
   In v1.4, adapter tests used `runAdapterTest` and `runNumberIdAdapterTest` from `better-auth/adapters/test`. That export has been removed in v1.5. Use `@better-auth/test-utils/adapter` instead.

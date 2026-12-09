@@ -545,8 +545,9 @@ export async function processSAMLResponse(
 
 	// 14. Replay protection
 	// Reserve the assertion id atomically: the first caller proceeds, and every
-	// later caller (including a concurrent submission) is rejected until the
-	// assertion itself expires.
+	// later caller (including a concurrent submission) is rejected until
+	// NotOnOrAfter plus the clock skew, or for DEFAULT_ASSERTION_TTL_MS when the
+	// assertion has no NotOnOrAfter.
 	const issuer = idp.entityMeta.getEntityID();
 	const assertionId = extractAssertionId(samlBindingContent);
 

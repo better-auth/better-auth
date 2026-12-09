@@ -70,13 +70,23 @@ export const reservationTestSuite = createTestSuite(
 			"acquireReservation - one winner when an expired reservation is taken over":
 				async () => {
 					const key = `expired:${crypto.randomUUID()}`;
-					const { internalAdapter } = await (await getAuth()).$context;
+					const { adapter, internalAdapter } = await (await getAuth()).$context;
+					// The first acquire runs the throttled sweep, so the expired row
+					// below survives until the race reclaims it.
+					await internalAdapter.acquireReservation({
+						key: `live:${crypto.randomUUID()}`,
+						expiresAt: new Date(Date.now() + 60_000),
+					});
+					const before = await adapter.count({ model: "reservation" });
 					expect(
 						await internalAdapter.acquireReservation({
 							key,
 							expiresAt: new Date(Date.now() - 1000),
 						}),
 					).toBe(true);
+					expect(await adapter.count({ model: "reservation" })).toBe(
+						before + 1,
+					);
 
 					const results = await race(key, new Date(Date.now() + 60_000));
 

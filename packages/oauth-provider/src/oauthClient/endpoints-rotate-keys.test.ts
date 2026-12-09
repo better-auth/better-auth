@@ -2,6 +2,7 @@ import {
 	CLIENT_ASSERTION_TYPE,
 	signPrivateKeyJwtClientAssertion,
 } from "@better-auth/core/oauth2";
+import { memoryAdapter } from "@better-auth/memory-adapter";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { JWK } from "jose";
@@ -42,13 +43,29 @@ function sign(clientId: string, key: TestKey, audience = rotateURL) {
 }
 
 async function setup(
-	testWith: "sqlite" | "postgres" = "sqlite",
+	testWith: "sqlite" | "postgres" | "memory" = "sqlite",
 	authBaseURL = baseURL,
 	generateId?: "serial" | "uuid",
 ) {
 	const trustedClients = new Set<string>();
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
 		{
+			...(testWith === "memory" && {
+				database: memoryAdapter({
+					account: [],
+					jwks: [],
+					oauthAccessToken: [],
+					oauthClient: [],
+					oauthClientResource: [],
+					oauthConsent: [],
+					oauthRefreshToken: [],
+					oauthResource: [],
+					reservation: [],
+					session: [],
+					user: [],
+					verification: [],
+				}),
+			}),
 			baseURL: authBaseURL,
 			trustedOrigins: ["https://trusted.example.com"],
 			advanced: generateId ? { database: { generateId } } : undefined,
@@ -62,7 +79,7 @@ async function setup(
 				}),
 			],
 		},
-		{ testWith },
+		{ testWith: testWith === "memory" ? "sqlite" : testWith },
 	);
 	const { headers } = await signInWithTestUser();
 	// The issuer is the audience every other client-authentication endpoint
@@ -450,6 +467,10 @@ function storageCases(env: Awaited<ReturnType<typeof setup>>) {
 		expect(await authenticate(clientId, oldKey)).toBe(401);
 	});
 }
+
+describe("client key rotation storage (memory adapter)", async () => {
+	storageCases(await setup("memory"));
+});
 
 describe("client key rotation storage (postgres)", async () => {
 	storageCases(await setup("postgres"));

@@ -256,6 +256,7 @@ const { execute } = await testAdapter({
 	tests: [
 		normalTestSuite(),
 		reservationTestSuite({
+			// The MongoDB adapter rejects numeric ids.
 			disableTests: {
 				"acquireReservation - one winner among concurrent callers (serial ids)": true,
 			},

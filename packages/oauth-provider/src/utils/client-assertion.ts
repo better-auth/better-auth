@@ -966,11 +966,12 @@ async function consumeAssertion(
 	}
 
 	// The reservation is atomic across instances, so concurrent requests with
-	// the same assertion cannot both pass. It lasts until the assertion's `exp`
-	// plus the clock tolerance, after which the assertion is rejected anyway.
+	// the same assertion cannot both pass. It lasts as long as the expiry check
+	// above accepts the assertion. That check floors the current time, so a
+	// fractional `exp` stays accepted until the next whole second.
 	const reserved = await ctx.context.internalAdapter.acquireReservation({
 		key: `oauth-client-assertion:${namespace}:${payload.jti}`,
-		expiresAt: new Date((payload.exp + clockTolerance) * 1000),
+		expiresAt: new Date(Math.ceil(payload.exp + clockTolerance) * 1000),
 	});
 	if (!reserved) {
 		throw new APIError("BAD_REQUEST", {

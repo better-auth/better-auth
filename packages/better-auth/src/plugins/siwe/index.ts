@@ -323,6 +323,12 @@ export const siwe = (options: SIWEPluginOptions) => {
 							// separate authenticated link flow. Land on `next` after main->next sync.
 							let userEmail = walletEmail;
 							let emailClaimIdentifier: string | undefined;
+							const releaseEmailClaim = async () => {
+								if (!emailClaimIdentifier) return;
+								await ctx.context.internalAdapter
+									.releaseReservation(emailClaimIdentifier)
+									.catch(() => {});
+							};
 							if (!isAnon && normalizedEmail) {
 								const identifier = `siwe-email-claim-${normalizedEmail}`;
 								let reserved = false;
@@ -340,17 +346,24 @@ export const siwe = (options: SIWEPluginOptions) => {
 								}
 								if (reserved) {
 									emailClaimIdentifier = identifier;
-									const existingUser =
-										await ctx.context.internalAdapter.findUserByEmail(
-											normalizedEmail,
-										);
+									const existingUser = await ctx.context.internalAdapter
+										.findUserByEmail(normalizedEmail)
+										.catch(async (error: unknown) => {
+											await releaseEmailClaim();
+											throw error;
+										});
 									if (!existingUser) {
 										userEmail = normalizedEmail;
 									}
 								}
 							}
 							const { name, avatar } =
-								(await options.ensLookup?.({ walletAddress })) ?? {};
+								(await options
+									.ensLookup?.({ walletAddress })
+									.catch(async (error: unknown) => {
+										await releaseEmailClaim();
+										throw error;
+									})) ?? {};
 							const createSIWEUser = (email: string) =>
 								runWithTransaction(ctx.context.adapter, async () => {
 									const createdUser =
@@ -411,11 +424,7 @@ export const siwe = (options: SIWEPluginOptions) => {
 								userEmail = walletEmail;
 								user = await createSIWEUser(userEmail);
 							} finally {
-								if (emailClaimIdentifier) {
-									await ctx.context.internalAdapter
-										.releaseReservation(emailClaimIdentifier)
-										.catch(() => {});
-								}
+								await releaseEmailClaim();
 							}
 						} else {
 							// User exists, but check if this specific address/chain combo exists
