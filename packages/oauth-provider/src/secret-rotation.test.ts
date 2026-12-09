@@ -179,7 +179,7 @@ describe("secret rotation for signed OAuth queries", () => {
 		expect(result.body).toMatchObject({ error: "invalid_signature" });
 	});
 
-	it("resumes a sign-in that carries a query signed before the rotation", async () => {
+	it("accepts the signature of a sign-in query signed before the rotation", async () => {
 		const { before, rotated, clientId } = await setup();
 		const query = await signQuery(clientId, secretA.value);
 
