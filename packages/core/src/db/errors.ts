@@ -86,19 +86,33 @@ function hasValueTooLong(error: unknown, seen: Set<object>): boolean {
 		return false;
 	}
 	seen.add(error);
-	const { code, errno, number, message, cause } = error as Record<
-		string,
-		unknown
-	>;
+	// Kysely's SQL Server driver rejects with a plain array when the driver
+	// reports several errors as an AggregateError.
+	if (Array.isArray(error)) {
+		return error.some((entry) => hasValueTooLong(entry, seen));
+	}
+	const {
+		code,
+		errno,
+		number,
+		sqlState,
+		message,
+		cause,
+		errors,
+		originalError,
+	} = error as Record<string, unknown>;
 	if (
-		[code, errno, number].some((identifier) =>
+		[code, errno, number, sqlState].some((identifier) =>
 			VALUE_TOO_LONG_CODES.has(String(identifier)),
 		)
 	) {
 		return true;
 	}
-	if (typeof cause === "object" && cause !== null) {
-		return hasValueTooLong(cause, seen);
+	const nested = [cause, errors, originalError].filter(
+		(value) => typeof value === "object" && value !== null,
+	);
+	if (nested.length > 0) {
+		return nested.some((value) => hasValueTooLong(value, seen));
 	}
 	return (
 		(code === undefined || code === null) &&
@@ -109,7 +123,8 @@ function hasValueTooLong(error: unknown, seen: Set<object>): boolean {
 
 /**
  * Whether a write failed because a value is longer than its column allows,
- * such as a MySQL `varchar(36)` id. Follows `cause` like `isUniqueViolation`.
+ * such as a MySQL `varchar(36)` id. Follows `cause`, `originalError`, and the
+ * errors of an `AggregateError` or an array of errors.
  */
 export function isValueTooLong(error: unknown): boolean {
 	return hasValueTooLong(error, new Set());

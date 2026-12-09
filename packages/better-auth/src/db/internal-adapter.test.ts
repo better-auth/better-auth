@@ -2960,8 +2960,11 @@ describe("internal adapter test", async () => {
 
 		describe("across releases that store the full or short id", () => {
 			async function setup() {
+				const store = new Map<string, string>();
 				const opts = {
 					database: new DatabaseSync(":memory:"),
+					verification: { storeInDatabase: true },
+					secondaryStorage: createStringSecondaryStorage(store),
 				} satisfies BetterAuthOptions;
 				await (await getMigrations(opts)).runMigrations();
 				const ctx = await init(opts);
@@ -2986,7 +2989,18 @@ describe("internal adapter test", async () => {
 						},
 						forceAllowId: true,
 					});
-				return { ctx, identifier, fullId, shortId: shortId!, insertMarker };
+				const cachedId = () =>
+					safeJSONParse<{ id: string }>(
+						store.get(`verification:${identifier}`) ?? "",
+					)?.id;
+				return {
+					ctx,
+					identifier,
+					fullId,
+					shortId: shortId!,
+					insertMarker,
+					cachedId,
+				};
 			}
 
 			it("stores the full id, so an earlier release collides with it", async () => {
@@ -3043,14 +3057,17 @@ describe("internal adapter test", async () => {
 				).toBeNull();
 			});
 
+			const tooLong = () =>
+				Object.assign(new Error("Data too long for column 'id'"), {
+					code: "ER_DATA_TOO_LONG",
+					errno: 1406,
+				});
+
 			it("falls back to the short id when the full id is too long", async () => {
-				const { ctx, identifier, shortId } = await setup();
-				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(
-					Object.assign(new Error("Data too long for column 'id'"), {
-						code: "ER_DATA_TOO_LONG",
-						errno: 1406,
-					}),
-				);
+				const { ctx, identifier, shortId, cachedId } = await setup();
+				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(tooLong());
+				// The column cannot hold the full id, so no copy stored it.
+				const findOne = vi.spyOn(ctx.adapter, "findOne");
 
 				expect(
 					await ctx.internalAdapter.reserveVerificationValue({
@@ -3065,12 +3082,14 @@ describe("internal adapter test", async () => {
 						where: [{ field: "id", value: shortId }],
 					}),
 				).not.toBeNull();
+				expect(findOne).toHaveBeenCalledOnce();
+				expect(cachedId()).toBe(shortId);
 			});
 
 			it("rejects a duplicate that MySQL truncated to the short id", async () => {
 				const { ctx, identifier, shortId, insertMarker } = await setup();
-				// A concurrent copy wins between the short-id lookup and the insert,
-				// and MySQL without strict mode stored it truncated.
+				// A concurrent copy won, and MySQL without strict mode stored it
+				// truncated to the short id.
 				vi.spyOn(ctx.adapter, "create").mockImplementationOnce(async () => {
 					await insertMarker(shortId);
 					throw Object.assign(new Error("Duplicate entry"), {
@@ -3088,10 +3107,44 @@ describe("internal adapter test", async () => {
 				).toBe(false);
 			});
 
-			it("rejects a marker stored under the short id", async () => {
+			it("caches the short id that MySQL stored after truncating the full id", async () => {
+				const { ctx, identifier, shortId, insertMarker, cachedId } =
+					await setup();
+				// MySQL without strict mode stores the truncated id, and the
+				// adapter's read-back by the full id finds no row.
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce(async () => {
+					await insertMarker(shortId);
+					return null;
+				});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("caches the full id when the database stores it", async () => {
+				const { ctx, identifier, fullId, cachedId } = await setup();
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(fullId);
+			});
+
+			it("rejects a short-id marker when the full id is too long", async () => {
 				const { ctx, identifier, shortId, insertMarker } = await setup();
 				expect(shortId).toHaveLength(36);
 				await insertMarker(shortId);
+				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(tooLong());
 
 				expect(
 					await ctx.internalAdapter.reserveVerificationValue({

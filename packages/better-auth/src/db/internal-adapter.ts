@@ -1986,34 +1986,37 @@ export const createInternalAdapter = (
 					forceAllowId: true,
 				});
 
-			if (shortId && (await findMarker(shortId))) return false;
-
 			let reservationId = fullId;
 			try {
-				await createMarker(fullId);
+				const created = await createMarker(fullId);
+				// MySQL without strict mode stores the full id truncated to the
+				// short id, so its read-back by the full id finds no row.
+				if (!created && shortId) reservationId = shortId;
 			} catch (error) {
-				// A create error is ambiguous across adapters: confirm it was a
-				// duplicate (the row exists) rather than a real failure before
-				// reporting "lost".
-				// MySQL without strict mode stores a too-long id truncated to the
-				// short id, so a duplicate can collide there.
-				if (
-					(await findMarker(fullId)) ||
-					(shortId && (await findMarker(shortId)))
-				) {
-					return false;
-				}
 				// Only a column too narrow for the full id moves to the short id.
-				// After any other failure, such as a busy database, a concurrent
-				// copy may hold the full id, so reserving the short id could let
-				// both copies win.
-				if (!shortId || !isValueTooLong(error)) throw error;
-				reservationId = shortId;
-				try {
-					await createMarker(shortId);
-				} catch (shortError) {
-					if (await findMarker(shortId)) return false;
-					throw shortError;
+				// No copy can have stored the full id there. After any other
+				// failure, such as a busy database, a concurrent copy may hold the
+				// full id, so reserving the short id could let both copies win.
+				if (shortId && isValueTooLong(error)) {
+					reservationId = shortId;
+					try {
+						await createMarker(shortId);
+					} catch (shortError) {
+						if (await findMarker(shortId)) return false;
+						throw shortError;
+					}
+				} else {
+					// A create error is ambiguous across adapters: confirm it was a
+					// duplicate (the row exists) rather than a real failure before
+					// reporting "lost". MySQL without strict mode collides on the
+					// truncated short id.
+					if (
+						(await findMarker(fullId)) ||
+						(shortId && (await findMarker(shortId)))
+					) {
+						return false;
+					}
+					throw error;
 				}
 			}
 

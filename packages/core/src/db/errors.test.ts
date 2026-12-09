@@ -354,6 +354,19 @@ describe("isValueTooLong", () => {
 		["PostgreSQL", { code: "22001" }],
 		["Prisma", { code: "P2000" }],
 		["a wrapped driver error", { cause: { errno: 1406 } }],
+		["a MySQL SQLSTATE", { sqlState: "22001" }],
+		[
+			"Kysely's SQL Server error array",
+			[
+				{ number: 2628, message: "String or binary data would be truncated" },
+				{ number: 3621, message: "The statement has been terminated." },
+			],
+		],
+		[
+			"an AggregateError",
+			new AggregateError([{ number: 3621 }, { number: 8152 }]),
+		],
+		["a node-mssql RequestError", { originalError: { number: 2628 } }],
 		[
 			"PlanetScale",
 			new Error(
@@ -390,6 +403,7 @@ describe("isValueTooLong", () => {
 			}),
 		],
 		["a non-object", "1406"],
+		["an array of other errors", [{ number: 3621 }, { code: "SQLITE_BUSY" }]],
 	])("ignores %s", (_, error) => {
 		expect(isValueTooLong(error)).toBe(false);
 	});
