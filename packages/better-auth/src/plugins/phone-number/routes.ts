@@ -3,7 +3,6 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api";
-import { isSessionOutsideStore } from "../../api/state/session-source";
 import { setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserInput } from "../../db";
@@ -558,12 +557,9 @@ export const verifyPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 				// in the store must not pass on its cookie cache alone. A session
 				// built from an API key has no store row; the key is verified on
 				// every request instead.
-				const requestSession = ctx.context.session;
-				const session =
-					requestSession &&
-					(await isSessionOutsideStore(requestSession.session.token))
-						? requestSession
-						: await getAuthoritativeSessionFromCtx(ctx);
+				const session = await getAuthoritativeSessionFromCtx(ctx, {
+					allowOutsideStore: true,
+				});
 				if (!session) {
 					throw APIError.from("UNAUTHORIZED", BASE_ERROR_CODES.USER_NOT_FOUND);
 				}

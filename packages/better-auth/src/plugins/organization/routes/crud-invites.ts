@@ -3,7 +3,10 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { runWithTransaction } from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { getSessionFromCtx } from "../../../api/routes";
+import {
+	getSessionFromCtx,
+	sensitiveSessionMiddleware,
+} from "../../../api/routes";
 import { setSessionCookie } from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
@@ -143,7 +146,9 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 		{
 			method: "POST",
 			requireHeaders: true,
-			use: [orgMiddleware, orgSessionMiddleware],
+			// An invitation grants lasting membership, so it requires a session read
+			// from the store, and not one built from an API key.
+			use: [orgMiddleware, sensitiveSessionMiddleware, orgSessionMiddleware],
 			body: z.object({
 				...baseInvitationSchema.shape,
 				...additionalFieldsSchema.shape,
