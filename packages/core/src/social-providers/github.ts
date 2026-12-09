@@ -157,25 +157,38 @@ export const github = (options: GithubOptions) => {
 			if (error) {
 				return null;
 			}
-			const { data: emails } = await withOAuthTimeout(
-				options.timeout,
-				undefined,
-				(signal) =>
-					betterFetch<
-						{
-							email: string;
-							primary: boolean;
-							verified: boolean;
-							visibility: "public" | "private";
-						}[]
-					>("https://api.github.com/user/emails", {
-						headers: {
-							Authorization: `Bearer ${token.accessToken}`,
-							"User-Agent": "better-auth",
-						},
-						signal,
-					}),
-			);
+			let emails:
+				| {
+						email: string;
+						primary: boolean;
+						verified: boolean;
+						visibility: "public" | "private";
+				  }[]
+				| null = null;
+			try {
+				const emailsRes = await withOAuthTimeout(
+					options.timeout,
+					undefined,
+					(signal) =>
+						betterFetch<
+							{
+								email: string;
+								primary: boolean;
+								verified: boolean;
+								visibility: "public" | "private";
+							}[]
+						>("https://api.github.com/user/emails", {
+							headers: {
+								Authorization: `Bearer ${token.accessToken}`,
+								"User-Agent": "better-auth",
+							},
+							signal,
+						}),
+				);
+				emails = emailsRes.data;
+			} catch {
+				// /user/emails is optional enrichment; keep profile sign-in working if it times out.
+			}
 
 			if (!profile.email && emails) {
 				profile.email = (emails.find((e) => e.primary) ?? emails[0])
