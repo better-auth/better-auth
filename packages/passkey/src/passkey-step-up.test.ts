@@ -189,6 +189,25 @@ describe("passkey step-up", () => {
 		expect(result.error).toMatchObject({ code: "NO_PASSKEYS_REGISTERED" });
 	});
 
+	it("keeps confirmations off by default", async () => {
+		const instance = await getTestInstance({
+			baseURL: ORIGIN,
+			plugins: [passkey()],
+		});
+		const { headers } = await instance.signInWithUser(
+			"test@test.com",
+			"test123456",
+		);
+		headers.set("origin", ORIGIN);
+
+		const options = await instance.client.$fetch(
+			"/passkey/generate-step-up-options",
+			{ method: "POST", headers, body: {} },
+		);
+
+		expect(options.error).toMatchObject({ code: "STEP_UP_NOT_ENABLED" });
+	});
+
 	it("rejects confirmations unless stepUp.enabled is set", async () => {
 		const { auth, headers, registerPasskey, requestStepUp } = await setup({
 			stepUp: { enabled: false },

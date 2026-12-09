@@ -743,7 +743,7 @@ A sign-in without user verification proves that someone has the authenticator, n
 
 **stepUp**: Options for [confirming an action with a passkey](#confirm-an-action-with-a-passkey).
 
-* `enabled`: Let signed-in users confirm actions with a passkey. Defaults to `false`. It also requires a user who already has a passkey to confirm with one of them before adding or deleting a passkey. See [Confirmations to change passkeys](#confirmations-to-change-passkeys).
+* `enabled`: Let signed-in users confirm actions with a passkey. Defaults to `false`. It also requires a user who already has a passkey to confirm with one of them before adding or deleting a passkey. A user's first passkey needs no confirmation. A user who loses every passkey cannot change them while this is on, so give them a recovery path before enabling it. See [Confirmations to change passkeys](#confirmations-to-change-passkeys).
 * `userVerification`: User verification to request and enforce. Defaults to `required`, so the user unlocks the passkey with a biometric or PIN. With `preferred` or `discouraged`, a security key without a PIN can confirm, which proves only that the key is present.
 * `extensions`: WebAuthn extensions to include in the options, or a function of `{ ctx }` that returns them.
 * `afterVerification`: Called with `{ ctx, verification, passkey, clientData, action }` after the passkey response is verified and before its signature counter is saved. Throw an `APIError` to reject the confirmation, for example to record or limit confirmations. Confirmations to add or delete a passkey use the actions `add-passkey` and `delete-passkey`.

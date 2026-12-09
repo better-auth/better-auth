@@ -157,10 +157,12 @@ export interface PasskeyStepUpOptions {
 	/**
 	 * Let signed-in users confirm actions with a passkey. A user who already
 	 * has a passkey must then confirm with one of them before adding or
-	 * deleting a passkey, so a session alone cannot add a passkey that passes
-	 * confirmations. A user who loses every passkey cannot change them while
-	 * this is on, so give them a recovery path, such as deleting their
-	 * passkeys after they verify another way.
+	 * deleting a passkey. A user's first passkey needs no confirmation, so a
+	 * session younger than `session.freshAge` can still add one and confirm
+	 * with it; treat adding the first passkey as a sensitive action. A user
+	 * who loses every passkey cannot change them while this is on, so give
+	 * them a recovery path, such as deleting their passkeys after they verify
+	 * another way.
 	 *
 	 * @default false
 	 */
