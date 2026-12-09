@@ -164,7 +164,9 @@ describe("secret rotation for session cookies", () => {
 		const refreshedToken = parseSetCookieHeader(
 			updated.headers.get("set-cookie") || "",
 		).get("better-auth.session_token");
-		expect(refreshedToken?.value).toBeDefined();
+		expect(decodeURIComponent(refreshedToken?.value ?? "")).toBe(
+			await signedValue(session.session.token, secretB.value),
+		);
 		expect(refreshedToken?.["max-age"]).toBeUndefined();
 	});
 

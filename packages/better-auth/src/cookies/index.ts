@@ -157,8 +157,8 @@ export function getCookies(options: BetterAuthOptions) {
 }
 
 /**
- * Read a signed cookie and verify it against every configured secret, newest
- * first.
+ * Read a signed cookie and verify it against every configured secret, the
+ * current secret first.
  *
  * @internal
  *

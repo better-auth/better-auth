@@ -34,7 +34,8 @@ export function getVerificationSecrets(
 }
 
 /**
- * Verify a signed value against every configured secret, newest first.
+ * Verify a signed value against every configured secret: the current secret
+ * first, then the others in configuration order, then the legacy `secret`.
  *
  * `verify` returns the verified result, `false` when the signature does not
  * match the given secret, or `null` when the value is missing or malformed.
