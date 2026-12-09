@@ -1519,6 +1519,14 @@ describe("fetchOIDCEndpointResponse redirect handling", () => {
 });
 
 describe("OIDC discovery configured-origin separation", () => {
+	const isTenantOrigin = (url: string) => {
+		try {
+			return new URL(url).origin === "https://tenant.idp.example.com";
+		} catch {
+			return false;
+		}
+	};
+
 	it("allows public-network discovery via isTrustedOrigin even when isConfiguredTrustedOrigin returns false", async () => {
 		const mockDoc = createMockDiscoveryDocument({
 			issuer: "https://tenant.idp.example.com",
@@ -1534,8 +1542,7 @@ describe("OIDC discovery configured-origin separation", () => {
 
 		const hydrated = await discoverOIDCConfig({
 			issuer: "https://tenant.idp.example.com",
-			isTrustedOrigin: (url) =>
-				url.startsWith("https://tenant.idp.example.com"),
+			isTrustedOrigin: isTenantOrigin,
 			isConfiguredTrustedOrigin: () => false,
 		});
 
@@ -1586,7 +1593,7 @@ describe("OIDC discovery configured-origin separation", () => {
 					"https://tenant.idp.example.com/.well-known/openid-configuration",
 			},
 			"https://tenant.idp.example.com",
-			(url) => url.startsWith("https://tenant.idp.example.com"),
+			isTenantOrigin,
 			() => false,
 		);
 
