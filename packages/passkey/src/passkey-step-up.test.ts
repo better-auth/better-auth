@@ -10,7 +10,9 @@ const ORIGIN = "http://localhost:3000";
 async function setup(options?: PasskeyOptions) {
 	const instance = await getTestInstance({
 		baseURL: ORIGIN,
-		plugins: [passkey(options)],
+		plugins: [
+			passkey({ ...options, stepUp: { enabled: true, ...options?.stepUp } }),
+		],
 	});
 	const { auth, client, cookieSetter } = instance;
 	const context = await auth.$context;
@@ -185,6 +187,70 @@ describe("passkey step-up", () => {
 
 		expect(result.error?.status).toBe(400);
 		expect(result.error).toMatchObject({ code: "NO_PASSKEYS_REGISTERED" });
+	});
+
+	it("rejects confirmations unless stepUp.enabled is set", async () => {
+		const { auth, headers, registerPasskey, requestStepUp } = await setup({
+			stepUp: { enabled: false },
+		});
+		const authenticator = await registerPasskey(headers);
+
+		const options = await requestStepUp(headers);
+
+		expect(options.error).toMatchObject({ code: "STEP_UP_NOT_ENABLED" });
+		expect(
+			await errorCode(
+				auth.api.verifyPasskeyStepUp({
+					headers,
+					body: {
+						response: await authenticator.assert("unissued-challenge", {
+							origin: ORIGIN,
+							userVerified: true,
+						}),
+					},
+				}),
+			),
+		).toBe("STEP_UP_NOT_ENABLED");
+	});
+
+	it("does not confirm with a passkey a fresh session adds", async () => {
+		const instance = await setup();
+		const { auth, headers, client, cookieSetter, requestStepUp } = instance;
+		const owner = await instance.registerPasskey(headers);
+
+		const rogue = await createAuthenticator("localhost");
+		const registration = await client.$fetch<{ challenge: string }>(
+			"/passkey/generate-register-options",
+			{ method: "GET", headers, onResponse: cookieSetter(headers) },
+		);
+		const added = await client.$fetch("/passkey/verify-registration", {
+			method: "POST",
+			headers,
+			body: {
+				response: rogue.register(registration.data!.challenge, {
+					origin: ORIGIN,
+					userVerified: true,
+				}),
+			},
+		});
+		expect(added.error).toMatchObject({ code: "STEP_UP_REQUIRED" });
+
+		const options = await requestStepUp(headers, "close-account");
+		expect(options.data?.allowCredentials.map((c) => c.id)).toEqual([owner.id]);
+		expect(
+			await errorCode(
+				auth.api.verifyPasskeyStepUp({
+					headers,
+					body: {
+						response: await rogue.assert(options.data!.challenge, {
+							origin: ORIGIN,
+							userVerified: true,
+						}),
+						action: "close-account",
+					},
+				}),
+			),
+		).toBe("PASSKEY_NOT_FOUND");
 	});
 
 	it("is registered on auth.api with no HTTP route", async () => {
@@ -473,9 +539,7 @@ describe("passkey step-up", () => {
 /**
  * @see https://github.com/better-auth/better-auth/issues/8071
  */
-describe("stepUp.requireForPasskeyChanges", () => {
-	const guarded = { stepUp: { requireForPasskeyChanges: true } };
-
+describe("passkey changes with stepUp.enabled", () => {
 	const requestRegistration = async (
 		instance: Awaited<ReturnType<typeof setup>>,
 		headers: Headers,
@@ -513,7 +577,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 		});
 
 	it("adds the first passkey without a confirmation", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const options = await requestRegistration(instance, instance.headers);
 		expect(options.stepUp).toBeUndefined();
 		const authenticator = await createAuthenticator("localhost");
@@ -527,7 +591,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("rejects another passkey without a confirmation", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		await instance.registerPasskey(instance.headers);
 		const options = await requestRegistration(instance, instance.headers);
 		expect(options.stepUp?.challenge).toBeTruthy();
@@ -545,7 +609,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("adds another passkey after an existing one confirms", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const first = await instance.registerPasskey(instance.headers);
 		const options = await requestRegistration(instance, instance.headers);
 		expect(options.stepUp?.allowCredentials.map((c) => c.id)).toEqual([
@@ -570,7 +634,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("rejects a confirmation signed over another challenge", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const first = await instance.registerPasskey(instance.headers);
 		const options = await requestRegistration(instance, instance.headers);
 
@@ -591,7 +655,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("rejects a confirmation without user verification", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const first = await instance.registerPasskey(instance.headers);
 		const options = await requestRegistration(instance, instance.headers);
 
@@ -612,7 +676,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("rejects a confirmation from another user's passkey", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		await instance.registerPasskey(instance.headers);
 
 		await instance.client.signUp.email({
@@ -645,7 +709,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("rejects first-passkey options once the user has a passkey", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const staleHeaders = new Headers(instance.headers);
 		const stale = await requestRegistration(instance, staleHeaders);
 		expect(stale.stepUp).toBeUndefined();
@@ -666,7 +730,6 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	it("rejects a passkey that afterVerification moves to a user with passkeys", async () => {
 		const owner = { id: "" };
 		const instance = await setup({
-			stepUp: { requireForPasskeyChanges: true },
 			registration: {
 				requireSession: false,
 				resolveUser: async () => ({ id: "pre-auth-user", name: "pre-auth" }),
@@ -694,7 +757,6 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	it("includes stepUp.extensions in the registration confirmation", async () => {
 		const instance = await setup({
 			stepUp: {
-				requireForPasskeyChanges: true,
 				extensions: { credProps: true },
 			},
 		});
@@ -706,7 +768,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	it("passes the add-passkey action to afterVerification", async () => {
 		const afterVerification = vi.fn();
 		const instance = await setup({
-			stepUp: { requireForPasskeyChanges: true, afterVerification },
+			stepUp: { afterVerification },
 		});
 		const first = await instance.registerPasskey(instance.headers);
 		const options = await requestRegistration(instance, instance.headers);
@@ -728,7 +790,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("rejects deleting a passkey without a confirmation", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const first = await instance.registerPasskey(instance.headers);
 		const stored = await instance.findPasskey(first.id);
 
@@ -743,7 +805,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("deletes a passkey after a confirmation for delete-passkey", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const first = await instance.registerPasskey(instance.headers);
 		const stored = await instance.findPasskey(first.id);
 		const options = await instance.requestStepUp(
@@ -768,7 +830,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 	});
 
 	it("rejects deleting a passkey with a confirmation for another action", async () => {
-		const instance = await setup(guarded);
+		const instance = await setup();
 		const first = await instance.registerPasskey(instance.headers);
 		const stored = await instance.findPasskey(first.id);
 		const options = await instance.requestStepUp(
@@ -792,8 +854,8 @@ describe("stepUp.requireForPasskeyChanges", () => {
 		expect(await instance.findPasskey(first.id)).not.toBeNull();
 	});
 
-	it("does not ask for a confirmation when the option is off", async () => {
-		const instance = await setup();
+	it("does not ask for a confirmation when step-up is off", async () => {
+		const instance = await setup({ stepUp: { enabled: false } });
 		await instance.registerPasskey(instance.headers);
 		const options = await requestRegistration(instance, instance.headers);
 		expect(options.stepUp).toBeUndefined();

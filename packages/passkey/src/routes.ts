@@ -69,7 +69,7 @@ type StoredChallengeValue = WebAuthnChallengeValue & {
 	 */
 	action?: string;
 	/**
-	 * For a registration under `stepUp.requireForPasskeyChanges`, the
+	 * For a registration with `stepUp.enabled`, the
 	 * challenge an existing passkey of the user must sign first.
 	 */
 	stepUpChallenge?: string;
@@ -313,6 +313,16 @@ async function finishStepUp(
 }
 
 /**
+ * Confirmations count only while passkey changes require one, or a session
+ * alone could add a passkey and confirm with it.
+ */
+function assertStepUpEnabled(options: RequiredPassKeyOptions) {
+	if (!options.stepUp?.enabled) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.STEP_UP_NOT_ENABLED);
+	}
+}
+
+/**
  * Verifies a step-up confirmation requested by the current session through
  * `/passkey/generate-step-up-options`. When `action` is set, the confirmation
  * must have been requested for it.
@@ -376,7 +386,7 @@ async function verifySessionStepUp(
 }
 
 /**
- * Under `stepUp.requireForPasskeyChanges`, checks that one of the user's
+ * With `stepUp.enabled`, checks that one of the user's
  * existing passkeys signed the challenge issued with the registration options.
  */
 async function verifyRegistrationStepUp(
@@ -761,7 +771,7 @@ export const generatePasskeyRegistrationOptions = (
 											stepUp: {
 												type: "object",
 												description:
-													"Authentication options an existing passkey must sign before this one is added. Present only when `stepUp.requireForPasskeyChanges` is enabled and the user already has a passkey.",
+													"Authentication options an existing passkey must sign before this one is added. Present only when `stepUp.enabled` is `true` and the user already has a passkey.",
 												properties: {
 													challenge: { type: "string" },
 													rpId: { type: "string" },
@@ -847,7 +857,7 @@ export const generatePasskeyRegistrationOptions = (
 				extensions: registrationExtensions,
 			});
 			const stepUp =
-				opts.stepUp?.requireForPasskeyChanges && userPasskeys.length
+				opts.stepUp?.enabled && userPasskeys.length
 					? await generateAuthenticationOptions({
 							rpID,
 							userVerification: getUserVerification(opts, "step-up"),
@@ -1302,7 +1312,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					// passkey going to another user, or options issued before the user
 					// had a passkey, needs the owner to have no passkeys yet.
 					if (
-						options.stepUp?.requireForPasskeyChanges &&
+						options.stepUp?.enabled &&
 						!(stepUpChallenge && targetUserId === userData.id) &&
 						(await adapter.findOne<Passkey>({
 							model: "passkey",
@@ -1546,6 +1556,7 @@ export const generatePasskeyStepUpOptions = (
 			},
 		},
 		async (ctx) => {
+			assertStepUpEnabled(opts);
 			const { session, user } = ctx.context.session;
 			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
 				model: "passkey",
@@ -1621,6 +1632,7 @@ export const verifyPasskeyStepUp = (options: RequiredPassKeyOptions) =>
 			},
 		},
 		async (ctx) => {
+			assertStepUpEnabled(options);
 			const { passkey, verification } = await verifySessionStepUp(
 				ctx,
 				options,
@@ -1706,7 +1718,7 @@ const deletePasskeyBodySchema = z.object({
 		.record(z.any(), z.any())
 		.meta({
 			description:
-				'The response from `passkey.stepUp({ action: "delete-passkey" })`, required when `stepUp.requireForPasskeyChanges` is enabled',
+				'The response from `passkey.stepUp({ action: "delete-passkey" })`, required when `stepUp.enabled` is set',
 		})
 		.optional(),
 });
@@ -1769,7 +1781,7 @@ export const deletePasskey = (options: RequiredPassKeyOptions) =>
 			},
 		},
 		async (ctx) => {
-			if (options.stepUp?.requireForPasskeyChanges) {
+			if (options.stepUp?.enabled) {
 				const stepUp = ctx.body.stepUp as
 					| AuthenticationResponseJSON
 					| undefined;

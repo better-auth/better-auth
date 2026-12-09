@@ -23,6 +23,7 @@ export const PASSKEY_ERROR_CODES = defineErrorCodes({
 		"Passkey registration requires either an authenticated session or a resolveUser callback when requireSession is false",
 	RESOLVED_USER_INVALID: "Resolved user is invalid",
 	RP_ID_NOT_ALLOWED: "The RP ID for this request is not listed in allowedRPIDs",
+	STEP_UP_NOT_ENABLED: "Passkey confirmations are not enabled",
 	NO_PASSKEYS_REGISTERED: "The user has no registered passkeys",
 	STEP_UP_REQUIRED: "Confirm with one of your passkeys to change your passkeys",
 	STEP_UP_ACTION_MISMATCH:

@@ -155,6 +155,17 @@ export interface PasskeyAuthenticationOptions {
 
 export interface PasskeyStepUpOptions {
 	/**
+	 * Let signed-in users confirm actions with a passkey. A user who already
+	 * has a passkey must then confirm with one of them before adding or
+	 * deleting a passkey, so a session alone cannot add a passkey that passes
+	 * confirmations. A user who loses every passkey cannot change them while
+	 * this is on, so give them a recovery path, such as deleting their
+	 * passkeys after they verify another way.
+	 *
+	 * @default false
+	 */
+	enabled?: boolean | undefined;
+	/**
 	 * User verification (biometric or PIN) to request and enforce when a
 	 * signed-in user confirms an action with a passkey. With `"preferred"` or
 	 * `"discouraged"`, a security key without a PIN can confirm, which proves
@@ -168,22 +179,10 @@ export interface PasskeyStepUpOptions {
 	 */
 	extensions?: PasskeyExtensionsResolver | undefined;
 	/**
-	 * Require a user who already has a passkey to confirm with one of them
-	 * before adding or deleting a passkey. Without it, anyone holding a
-	 * session can delete the user's passkeys, and a session younger than
-	 * `session.freshAge` can add a passkey that then passes confirmations.
-	 * A user who loses every passkey cannot change them while this is on, so
-	 * give them a recovery path, such as deleting their passkeys after they
-	 * verify another way.
-	 *
-	 * @default false
-	 */
-	requireForPasskeyChanges?: boolean | undefined;
-	/**
 	 * Called after a passkey confirms an action and before its signature
 	 * counter is saved. Throw an `APIError` to reject the confirmation.
-	 * Confirmations required by `requireForPasskeyChanges` use the actions
-	 * `"add-passkey"` and `"delete-passkey"`.
+	 * Confirmations to add or delete a passkey use the actions `"add-passkey"`
+	 * and `"delete-passkey"`.
 	 */
 	afterVerification?:
 		| ((args: {

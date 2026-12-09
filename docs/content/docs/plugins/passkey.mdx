@@ -276,6 +276,16 @@ The list only narrows the picker. When the server already returned its own `allo
 
 To ask a signed-in user to confirm a sensitive action, such as closing their account, with one of their passkeys, call `passkey.stepUp` on the client. It prompts for one of the user's passkeys and returns the passkey response without signing the user in again or creating a session. Send that response with the action's request, and verify it in the server route that performs the action.
 
+Turn confirmations on in the server plugin:
+
+```ts title="auth.ts"
+passkey({
+  stepUp: { enabled: true },
+});
+```
+
+Without it, the prompt and `verifyPasskeyStepUp` fail with `STEP_UP_NOT_ENABLED`. Enabling confirmations also [protects passkey changes](#confirmations-to-change-passkeys): a user who already has a passkey must confirm with one before adding or deleting a passkey.
+
 <APIMethod path="/passkey/step-up" method="POST" isClientOnly>
   ```ts
   type stepUpPasskey = {
@@ -327,7 +337,9 @@ When the route passes `action`, the confirmation must have been requested for th
 
 The route must receive the session cookie and the passkey challenge cookie that the prompt set. Serve it from the same host as the Better Auth handler, or enable `advanced.crossSubDomainCookies` when it runs on another subdomain. A confirmation does not make the session count as fresh, so endpoints that check session age, such as `deleteUser`, still apply `session.freshAge`.
 
-A confirmation is only as strong as the user's control over their passkeys. By default, a session younger than `session.freshAge` can add a passkey and then confirm with it. To close that path, set [`stepUp.requireForPasskeyChanges`](#options) so that a user who already has a passkey must confirm with one before adding or deleting a passkey.
+A confirmation is only as strong as the user's control over their passkeys. That is why enabling them also [protects passkey changes](#confirmations-to-change-passkeys): someone holding the user's session, but not one of their passkeys, cannot add a passkey of their own and confirm with it.
+
+A user's first passkey needs no confirmation, so a session younger than `session.freshAge` can add it. When a user has no passkey yet, `passkey.stepUp` fails with `NO_PASSKEYS_REGISTERED`. Confirm the action with another factor instead, and treat adding the first passkey as a sensitive action in your app.
 
 ### Extensions
 
@@ -416,22 +428,16 @@ You can delete a passkey by calling `passkey.delete` and providing the passkey I
        */
       id: string = "some-passkey-id"
       /**
-       * The response from `passkey.stepUp({ action: "delete-passkey" })`. Required when `stepUp.requireForPasskeyChanges` is enabled.
+       * The response from `passkey.stepUp({ action: "delete-passkey" })`. Required when `stepUp.enabled` is `true`.
        */
       stepUp?: AuthenticationResponseJSON
   }
   ```
 </APIMethod>
 
-### Require a confirmation to change passkeys
+### Confirmations to change passkeys
 
-With `stepUp.requireForPasskeyChanges` enabled, a user who already has a passkey must confirm with one of them before adding or deleting a passkey. A user's first passkey needs no confirmation. The check applies to the user who receives the passkey, so a passkey that `registration.afterVerification` assigns to a user with passkeys is rejected. Confirmations follow `stepUp.userVerification` and include `stepUp.extensions`.
-
-```ts title="auth.ts"
-passkey({
-  stepUp: { requireForPasskeyChanges: true },
-});
-```
+With `stepUp.enabled`, a user who already has a passkey must confirm with one of them before adding or deleting a passkey. A user's first passkey needs no confirmation. The check applies to the user who receives the passkey, so a passkey that `registration.afterVerification` assigns to a user with passkeys is rejected. Confirmations follow `stepUp.userVerification` and include `stepUp.extensions`.
 
 `passkey.addPasskey` handles the confirmation itself. The registration options then include a `stepUp` challenge, so the browser first prompts for an existing passkey and then creates the new one. If you call `/passkey/verify-registration` without the client plugin, sign the `stepUp` options with an existing passkey and send the response as `stepUp` in the body.
 
@@ -448,7 +454,7 @@ await authClient.passkey.deletePasskey({
 });
 ```
 
-Without a confirmation, both requests fail with `STEP_UP_REQUIRED`. A user who has lost every passkey cannot change them while the option is on, so give them a recovery path, such as deleting their passkeys from an admin tool after they verify another way.
+Without a confirmation, both requests fail with `STEP_UP_REQUIRED`. A user who has lost every passkey cannot change them while confirmations are enabled, so give them a recovery path, such as deleting their passkeys from an admin tool after they verify another way.
 
 ### Updating passkey names
 
@@ -737,14 +743,15 @@ A sign-in without user verification proves that someone has the authenticator, n
 
 **stepUp**: Options for [confirming an action with a passkey](#confirm-an-action-with-a-passkey).
 
+* `enabled`: Let signed-in users confirm actions with a passkey. Defaults to `false`. It also requires a user who already has a passkey to confirm with one of them before adding or deleting a passkey. See [Confirmations to change passkeys](#confirmations-to-change-passkeys).
 * `userVerification`: User verification to request and enforce. Defaults to `required`, so the user unlocks the passkey with a biometric or PIN. With `preferred` or `discouraged`, a security key without a PIN can confirm, which proves only that the key is present.
 * `extensions`: WebAuthn extensions to include in the options, or a function of `{ ctx }` that returns them.
-* `requireForPasskeyChanges`: Require a user who already has a passkey to confirm with one of them before adding or deleting a passkey. Defaults to `false`. Turn it on when you confirm actions with a passkey. Otherwise someone holding a session younger than `session.freshAge`, but not the user's passkey, can add a passkey of their own and confirm with it. See [Require a confirmation to change passkeys](#require-a-confirmation-to-change-passkeys).
-* `afterVerification`: Called with `{ ctx, verification, passkey, clientData, action }` after the passkey response is verified and before its signature counter is saved. Throw an `APIError` to reject the confirmation, for example to record or limit confirmations. Confirmations that `requireForPasskeyChanges` asks for use the actions `add-passkey` and `delete-passkey`.
+* `afterVerification`: Called with `{ ctx, verification, passkey, clientData, action }` after the passkey response is verified and before its signature counter is saved. Throw an `APIError` to reject the confirmation, for example to record or limit confirmations. Confirmations to add or delete a passkey use the actions `add-passkey` and `delete-passkey`.
 
 ```ts title="auth.ts"
 passkey({
   stepUp: {
+    enabled: true,
     afterVerification: async ({ passkey, action }) => {
       await audit.log({ userId: passkey.userId, action });
     },
