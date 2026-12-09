@@ -516,15 +516,11 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					],
 				});
 				if (options?.teams?.enabled) {
-					const teamMembers = await adapter.findMany<
-						TeamMember & { team: Team }
-					>({
-						model: "teamMember",
-						where: [{ field: "userId", value: userId }],
-						join: { team: true },
+					const teams = await adapter.findMany<Team>({
+						model: "team",
+						where: [{ field: "organizationId", value: organizationId }],
 					});
-					for (const { team } of teamMembers) {
-						if (team.organizationId !== organizationId) continue;
+					for (const team of teams) {
 						const deleted = await adapter.deleteMany({
 							model: "teamMember",
 							where: [
