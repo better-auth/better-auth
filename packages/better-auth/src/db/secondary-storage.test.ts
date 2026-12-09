@@ -2589,4 +2589,115 @@ describe("secondary storage - reserved metadata key isolation", () => {
 			await internalAdapter.updateSession(pendingKey, { ipAddress: "1.2.3.4" }),
 		).toBeNull();
 	});
+
+	it("does not delete secondary-storage rate-limit entries via sign-out bearer tokens", async () => {
+		const store = new Map<string, string>();
+		const { client, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			plugins: [bearer()],
+			rateLimit: {
+				enabled: true,
+				storage: "secondary-storage",
+				customRules: {
+					"/sign-in/email": {
+						window: 60,
+						max: 2,
+					},
+				},
+			},
+		});
+
+		const noTrustedIpKey = "no-trusted-ip|/sign-in/email";
+		store.set(noTrustedIpKey, "2");
+
+		for (let i = 0; i < 2; i++) {
+			await client.signIn.email({
+				email: testUser.email,
+				password: "wrong-password",
+			});
+		}
+
+		const activeRateLimitKey = [...store.keys()].find(
+			(key) => key !== noTrustedIpKey && key.endsWith("|/sign-in/email"),
+		);
+		expect(activeRateLimitKey).toBeDefined();
+		expect(store.get(activeRateLimitKey!)).toBe("2");
+
+		for (const rateLimitKey of [activeRateLimitKey!, noTrustedIpKey]) {
+			const signOutRes = await client.signOut({
+				fetchOptions: {
+					headers: {
+						Authorization: `Bearer ${rateLimitKey}`,
+					},
+				},
+			});
+			expect(signOutRes.error).toBeNull();
+			expect(store.get(rateLimitKey)).toBe("2");
+			expect(store.has(`revoked-session-${rateLimitKey}`)).toBe(false);
+		}
+
+		const blocked = await client.signIn.email({
+			email: testUser.email,
+			password: testUser.password,
+		});
+		expect(blocked.error?.status).toBe(429);
+	});
+
+	it("rejects reserved storage keys in createSession", async () => {
+		const store = new Map<string, string>();
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+
+		const reservedTokens = [
+			`active-sessions-${user.id}`,
+			`revoked-sessions-gen-${user.id}`,
+			"verification:test-id",
+			"no-trusted-ip|/sign-in/email",
+			"",
+		];
+
+		for (const token of reservedTokens) {
+			const before = token ? store.get(token) : undefined;
+			await expect(
+				internalAdapter.createSession(user.id, false, { token }, true),
+			).rejects.toThrow("reserved secondary-storage key format");
+			if (token) {
+				expect(store.get(token)).toBe(before);
+			}
+		}
+	});
+
+	it("rejects reserved storage keys returned by session.create.before hooks", async () => {
+		const store = new Map<string, string>();
+		let overrideToken = false;
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			databaseHooks: {
+				session: {
+					create: {
+						before: async (session) =>
+							overrideToken
+								? {
+										data: {
+											...session,
+											token: "no-trusted-ip|/sign-in/email",
+										},
+									}
+								: undefined,
+					},
+				},
+			},
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+
+		overrideToken = true;
+		await expect(internalAdapter.createSession(user.id)).rejects.toThrow(
+			"reserved secondary-storage key format",
+		);
+		expect(store.has("no-trusted-ip|/sign-in/email")).toBe(false);
+	});
 });

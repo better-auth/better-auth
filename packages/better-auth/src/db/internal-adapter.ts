@@ -98,7 +98,7 @@ const RESERVED_SESSION_STORAGE_PREFIXES = [
 ] as const;
 
 function isReservedSessionStorageKey(token: string): boolean {
-	if (!token) return true;
+	if (!token || token.includes("|")) return true;
 	return RESERVED_SESSION_STORAGE_PREFIXES.some((prefix) =>
 		token.startsWith(prefix),
 	);
@@ -954,6 +954,11 @@ export const createInternalAdapter = (
 				...defaultAdditionalFields,
 				...(overrideAll ? rest : {}),
 			} satisfies Partial<Session>;
+			if (secondaryStorage && isReservedSessionStorageKey(data.token)) {
+				throw new BetterAuthError(
+					"Session token uses a reserved secondary-storage key format.",
+				);
+			}
 			const generation = secondaryStorage
 				? await getRevocationGeneration(data.userId)
 				: null;
@@ -971,6 +976,11 @@ export const createInternalAdapter = (
 					? {
 							async fn(sessionRecord) {
 								const sessionData = sessionRecord as Session;
+								if (isReservedSessionStorageKey(sessionData.token)) {
+									throw new BetterAuthError(
+										"Session token uses a reserved secondary-storage key format.",
+									);
+								}
 								const session = { ...sessionData, createdAt: data.createdAt };
 								const user = await findUser(session.userId);
 								if (!inTransaction && !deferMirror) {
