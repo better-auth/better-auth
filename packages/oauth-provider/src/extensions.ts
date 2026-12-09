@@ -14,6 +14,7 @@ import type {
 	OAuthClientAuthenticationStrategy,
 	OAuthClientMetadataExtensionInput,
 	OAuthClientRegistrationMetadata,
+	OAuthExtensionGrantHandler,
 	OAuthMetadataExtensionInput,
 	OAuthOptions,
 	OAuthProviderExtension,
@@ -416,12 +417,34 @@ export function getExtensionInteractionRequest(
 export function getExtensionGrantHandler(
 	opts: OAuthOptions<Scope[]>,
 	grantType: GrantType,
-) {
+): OAuthExtensionGrantHandler | undefined {
 	for (const extension of getOAuthProviderExtensions(opts)) {
-		const handler = extension.grants?.[grantType];
-		if (handler) return handler;
+		const grant = extension.grants?.[grantType];
+		if (grant) {
+			return typeof grant === "function" ? grant : grant.handler;
+		}
 	}
 	return undefined;
+}
+
+/**
+ * Whether `grantType` is registered by an extension that does not opt in to
+ * dynamic and self-service client registration.
+ */
+export function isRestrictedExtensionGrantType(
+	opts: OAuthOptions<Scope[]>,
+	grantType: GrantType,
+): boolean {
+	for (const extension of getOAuthProviderExtensions(opts)) {
+		const grant = extension.grants?.[grantType];
+		if (grant !== undefined) {
+			return (
+				typeof grant === "function" ||
+				grant.allowDynamicClientRegistration !== true
+			);
+		}
+	}
+	return false;
 }
 
 function getExtensionTokenEndpointAuthMethods(

@@ -49,50 +49,54 @@ describe("oauth-provider extensions", async () => {
 		init(ctx) {
 			extendOAuthProvider(ctx, {
 				grants: {
-					[extensionGrant]: async ({ ctx, provider }) => {
-						observedCustomParam = (ctx.body as { custom_param?: string })
-							.custom_param;
-						if (!grantUser) {
-							throw new APIError("BAD_REQUEST", {
-								error: "invalid_request",
-								error_description: "test user is not ready",
+					[extensionGrant]: {
+						allowDynamicClientRegistration: true,
+						handler: async ({ ctx, provider }) => {
+							observedCustomParam = (ctx.body as { custom_param?: string })
+								.custom_param;
+							if (!grantUser) {
+								throw new APIError("BAD_REQUEST", {
+									error: "invalid_request",
+									error_description: "test user is not ready",
+								});
+							}
+							const { client, confirmation } =
+								await provider.authenticateClient({
+									scopes: ["openid", "email", "vc"],
+								});
+							return provider.issueTokens({
+								client,
+								scopes: ["openid", "email", "vc"],
+								user: grantUser,
+								resources: [resource],
+								// Forward the confirmation the auth strategy proved.
+								confirmation,
+								accessTokenClaims: {
+									grant_claim: "grant-access",
+									// An `undefined` value is not supplied; the extension's
+									// value stays.
+									undefined_probe: undefined,
+									client_id: "malicious-client",
+								},
+								idTokenClaims: {
+									grant_id_claim: "grant-id",
+									sub: "malicious-sub",
+									auth_time: 0,
+									amr: ["malicious-grant"],
+									azp: "malicious-authorized-party",
+									nbf: 0,
+									jti: "malicious-jti",
+									c_hash: "malicious-code-hash",
+									s_hash: "malicious-state-hash",
+									// Collides with the extension idToken contributor below;
+									// the per-issuance value must win.
+									order_probe: "grant",
+								},
+								tokenResponse: {
+									issued_token_type: "urn:better-auth:test:access_token",
+								},
 							});
-						}
-						const { client, confirmation } = await provider.authenticateClient({
-							scopes: ["openid", "email", "vc"],
-						});
-						return provider.issueTokens({
-							client,
-							scopes: ["openid", "email", "vc"],
-							user: grantUser,
-							resources: [resource],
-							// Forward the confirmation the auth strategy proved.
-							confirmation,
-							accessTokenClaims: {
-								grant_claim: "grant-access",
-								// An `undefined` value is not supplied; the extension's
-								// value stays.
-								undefined_probe: undefined,
-								client_id: "malicious-client",
-							},
-							idTokenClaims: {
-								grant_id_claim: "grant-id",
-								sub: "malicious-sub",
-								auth_time: 0,
-								amr: ["malicious-grant"],
-								azp: "malicious-authorized-party",
-								nbf: 0,
-								jti: "malicious-jti",
-								c_hash: "malicious-code-hash",
-								s_hash: "malicious-state-hash",
-								// Collides with the extension idToken contributor below;
-								// the per-issuance value must win.
-								order_probe: "grant",
-							},
-							tokenResponse: {
-								issued_token_type: "urn:better-auth:test:access_token",
-							},
-						});
+						},
 					},
 					// Issues an opaque access token (no resource -> no audience), so
 					// introspection re-derives extension claims through the resolver
@@ -327,6 +331,54 @@ describe("oauth-provider extensions", async () => {
 		);
 		expect(registeredClient?.redirect_uris).toEqual([]);
 		expect(registeredClient?.response_types).toBeUndefined();
+	});
+
+	it("rejects extension grants without allowDynamicClientRegistration on self-service endpoints", async () => {
+		const registerRes = await client.$fetch("/oauth2/register", {
+			method: "POST",
+			headers,
+			body: {
+				grant_types: [extensionOpaqueGrant],
+			},
+		});
+		expect(registerRes.error?.status).toBe(400);
+		expect(registerRes.error).toMatchObject({
+			error: "invalid_client_metadata",
+		});
+
+		const createRes = await client.$fetch("/oauth2/create-client", {
+			method: "POST",
+			headers,
+			body: {
+				grant_types: [extensionOpaqueGrant],
+			},
+		});
+		expect(createRes.error?.status).toBe(400);
+		expect(createRes.error).toMatchObject({
+			error: "invalid_client_metadata",
+		});
+
+		const baseClient = await auth.api.createOAuthClient({
+			headers,
+			body: {
+				grant_types: ["authorization_code"],
+				redirect_uris: [redirectUri],
+			},
+		});
+		const updateRes = await client.$fetch("/oauth2/update-client", {
+			method: "POST",
+			headers,
+			body: {
+				client_id: baseClient.client_id,
+				update: {
+					grant_types: ["authorization_code", extensionOpaqueGrant],
+				},
+			},
+		});
+		expect(updateRes.error?.status).toBe(400);
+		expect(updateRes.error).toMatchObject({
+			error: "invalid_client_metadata",
+		});
 	});
 
 	it("rejects code response type without authorization code grant", async () => {

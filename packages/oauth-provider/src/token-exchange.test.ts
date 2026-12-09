@@ -3087,3 +3087,154 @@ describe("oauthTokenExchange delegation with pairwise subjects", () => {
 		expect(subjectAsUser.may_act).toEqual({ sub: actorUser.id });
 	});
 });
+
+describe("oauthTokenExchange client registration gating", () => {
+	const redirectUri = "https://rp.example.com/callback";
+
+	async function bootRegistrationInstance() {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			baseURL: "http://localhost:3000",
+			plugins: [
+				jwt(),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					allowDynamicClientRegistration: true,
+					allowUnauthenticatedClientRegistration: true,
+				}),
+				oauthTokenExchange(),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		return { auth, client, headers };
+	}
+
+	it("rejects TOKEN_EXCHANGE_GRANT_TYPE in dynamic client registration", async () => {
+		const { client, headers } = await bootRegistrationInstance();
+
+		const unauthenticated = await client.$fetch("/oauth2/register", {
+			method: "POST",
+			body: {
+				grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
+				redirect_uris: [redirectUri],
+			},
+		});
+		expect(unauthenticated.error?.status).toBe(400);
+		expect(unauthenticated.error).toMatchObject({
+			error: "invalid_client_metadata",
+		});
+
+		const authenticated = await client.$fetch("/oauth2/register", {
+			method: "POST",
+			headers,
+			body: {
+				grant_types: ["authorization_code", TOKEN_EXCHANGE_GRANT_TYPE],
+				redirect_uris: [redirectUri],
+			},
+		});
+		expect(authenticated.error?.status).toBe(400);
+		expect(authenticated.error).toMatchObject({
+			error: "invalid_client_metadata",
+		});
+
+		// Standard grants in DCR remain unaffected.
+		const standard = await client.$fetch("/oauth2/register", {
+			method: "POST",
+			body: {
+				grant_types: ["authorization_code", "refresh_token"],
+				redirect_uris: [redirectUri],
+			},
+		});
+		expect(standard.error).toBeNull();
+		expect(
+			(standard.data as { grant_types?: string[] } | null)?.grant_types,
+		).toEqual(["authorization_code", "refresh_token"]);
+	});
+
+	it("rejects TOKEN_EXCHANGE_GRANT_TYPE in non-admin create-client and update-client", async () => {
+		const { auth, client, headers } = await bootRegistrationInstance();
+
+		const createRes = await client.$fetch("/oauth2/create-client", {
+			method: "POST",
+			headers,
+			body: {
+				grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
+			},
+		});
+		expect(createRes.error?.status).toBe(400);
+		expect(createRes.error).toMatchObject({
+			error: "invalid_client_metadata",
+		});
+
+		const normalClient = await auth.api.createOAuthClient({
+			headers,
+			body: {
+				grant_types: ["authorization_code"],
+				redirect_uris: [redirectUri],
+			},
+		});
+		const updateRes = await client.$fetch("/oauth2/update-client", {
+			method: "POST",
+			headers,
+			body: {
+				client_id: normalClient.client_id,
+				update: {
+					grant_types: ["authorization_code", TOKEN_EXCHANGE_GRANT_TYPE],
+				},
+			},
+		});
+		expect(updateRes.error?.status).toBe(400);
+		expect(updateRes.error).toMatchObject({
+			error: "invalid_client_metadata",
+		});
+	});
+
+	it("allows admin create-client and update-client to configure TOKEN_EXCHANGE_GRANT_TYPE", async () => {
+		const { auth, headers } = await bootRegistrationInstance();
+
+		const created = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
+			},
+		});
+		expect(created.grant_types).toEqual([TOKEN_EXCHANGE_GRANT_TYPE]);
+
+		const standard = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				grant_types: ["authorization_code"],
+				redirect_uris: [redirectUri],
+			},
+		});
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: standard.client_id,
+				update: {
+					grant_types: ["authorization_code", TOKEN_EXCHANGE_GRANT_TYPE],
+				},
+			},
+		});
+		expect(updated.grant_types).toEqual([
+			"authorization_code",
+			TOKEN_EXCHANGE_GRANT_TYPE,
+		]);
+
+		// Owner updating unrelated fields on an admin-configured client still works.
+		const renamed = await auth.api.updateOAuthClient({
+			headers,
+			body: {
+				client_id: updated.client_id,
+				update: {
+					client_name: "Renamed Token Exchange Client",
+				},
+			},
+		});
+		expect(renamed.client_name).toBe("Renamed Token Exchange Client");
+		expect(renamed.grant_types).toEqual([
+			"authorization_code",
+			TOKEN_EXCHANGE_GRANT_TYPE,
+		]);
+	});
+});
