@@ -627,7 +627,8 @@ export const auth = betterAuth({
             totpOptions: {
                 storeSecret: {
                     encrypt: async (secret) => `kms:${await kmsEncrypt(secret)}`,
-                    decrypt: async (storedSecret) => {
+                    // The return type lets TypeScript infer `auth`, which this function reads.
+                    decrypt: async (storedSecret): Promise<string> => {
                         if (storedSecret.startsWith("kms:")) {
                             return kmsDecrypt(storedSecret.slice("kms:".length));
                         }

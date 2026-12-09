@@ -2273,7 +2273,7 @@ describe("TOTP secret storage", async () => {
 					totpOptions: {
 						storeSecret: {
 							encrypt: custom.encrypt,
-							decrypt: async (value) =>
+							decrypt: async (value): Promise<string> =>
 								value.startsWith(custom.prefix)
 									? custom.decrypt(value)
 									: symmetricDecrypt({
