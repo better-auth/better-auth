@@ -6,7 +6,7 @@ import {
 	isPublicRoutableHost,
 } from "@better-auth/core/utils/host";
 import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
-import { deleteSessionCookie } from "better-auth/cookies";
+import { deleteSessionCookie, getSignedCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getJwks } from "better-auth/oauth2";
 import { resolveSigningKey, signJWT } from "better-auth/plugins";
@@ -631,10 +631,7 @@ async function setLogoutConfirmationState(
 async function getLogoutConfirmationState(
 	ctx: GenericEndpointContext,
 ): Promise<LogoutConfirmationState | null> {
-	const value = await ctx.getSignedCookie(
-		logoutConfirmationCookieName(ctx),
-		ctx.context.secret,
-	);
+	const value = await getSignedCookie(ctx, logoutConfirmationCookieName(ctx));
 	if (typeof value !== "string") return null;
 
 	try {
@@ -693,9 +690,9 @@ function clearLogoutConfirmationState(ctx: GenericEndpointContext): void {
 async function getCurrentBrowserSession(
 	ctx: GenericEndpointContext,
 ): Promise<CurrentBrowserSession | null> {
-	const token = await ctx.getSignedCookie(
+	const token = await getSignedCookie(
+		ctx,
 		ctx.context.authCookies.sessionToken.name,
-		ctx.context.secret,
 	);
 	if (typeof token !== "string" || token.length === 0) return null;
 

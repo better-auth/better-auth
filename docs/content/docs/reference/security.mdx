@@ -16,6 +16,22 @@ Better Auth supports non-destructive rotation of `BETTER_AUTH_SECRET` within the
 
 Within the same encryption purpose, legacy data encrypted before rotation (bare-hex format) remains decryptable using the original `BETTER_AUTH_SECRET` as a fallback. Ordinary key rotation requires no database migration or downtime. Data is lazily re-encrypted with the current key when it is next written.
 
+Better Auth also signs values that the browser stores, such as the session cookie, so that nobody can change them. It signs new values with the current secret. It accepts a value signed with any configured secret, including `secret` (singular), `BETTER_AUTH_SECRET`, or `AUTH_SECRET` when one is set alongside `secrets`. When a session cookie, its "don't remember me" marker, or the [cookie cache](/docs/concepts/session-management#cookie-cache) was signed with an earlier secret, Better Auth re-signs it with the current secret the next time an endpoint such as `getSession` reads the session. The re-signed cookie keeps its remaining lifetime, and the cookies of a session that should not be remembered stay browser-session cookies. The `getCookieCache` helper only verifies the cache and does not re-sign it.
+
+### Rotating a secret
+
+If you have not set `secrets` yet, first set it with your current secret as its only entry, for example `[{ version: 1, value: "<current secret>" }]`. Deploy this change to every server at the same time. Servers keep signing with the same secret, but new encrypted data uses a versioned format that a server without `secrets` cannot decrypt.
+
+To rotate a secret without signing users out:
+
+1. Add the new secret as the second entry of `secrets` on every server. Every server then accepts values signed with it before any server signs with it.
+2. Move the new secret to the first entry on every server. Servers now sign new values with it.
+3. Keep the earlier secret configured until values signed with it have expired or been re-signed. A user's session cookie is re-signed on their next visit, so keep the earlier secret for at least `session.expiresIn` (7 days by default). Remove it from `secrets`. If it is also set as `secret`, `BETTER_AUTH_SECRET`, or `AUTH_SECRET`, Better Auth keeps accepting values it signed until you remove it there too. That fallback also decrypts data encrypted before you set `secrets`, so remove it only when you no longer need that data.
+
+<Callout type="warn">
+  If a secret may have leaked, remove it right away from `secrets` and from the `secret` fallback instead of waiting. Anyone who knows a configured secret can sign values that Better Auth accepts. Users whose cookies were signed with the removed secret are signed out, and data encrypted with it can no longer be decrypted.
+</Callout>
+
 Upgrading from shared encryption keys to purpose-specific keys changes the format used for pending OAuth and SAML state cookies and OAuth Proxy payloads. Keeping the original secret does not preserve these pending flows. Upgrade participating servers together and restart sign-in and account-linking flows that began before the cutover. See the [state-cookie upgrade guidance](/docs/reference/options#storestatestrategy) and [OAuth Proxy upgrade instructions](/docs/plugins/oauth-proxy#upgrading-existing-deployments).
 
 See the [`secrets` option](/docs/reference/options#secrets) for configuration details.
