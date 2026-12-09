@@ -23,10 +23,6 @@ Then copy the IdP's metadata XML, or its entity ID, SSO URL, and signing certifi
 
 ## Register a SAML provider
 
-<Callout type="warn">
-  SAML sign-in reserves each assertion ID in the database to block replays. If you configure `secondaryStorage`, also set [`verification.storeInDatabase: true`](/docs/reference/options#verification), or every SAML sign-in fails.
-</Callout>
-
 Each side names itself with an entity ID, a URI that appears in its metadata and messages. The top-level `issuer` is your SP entity ID. The IdP entity ID comes from `idpMetadata.metadata`, or from `idpMetadata.entityID` when you configure the IdP by hand.
 
 To register a SAML provider, you need:

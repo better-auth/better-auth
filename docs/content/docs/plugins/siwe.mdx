@@ -189,6 +189,8 @@ The SIWE plugin adds a `walletAddress` table to store user wallet associations:
 | isPrimary | boolean | Whether this is the user's primary wallet |
 | createdAt | date    | Creation timestamp                        |
 
+It also adds the shared [`reservation` table](/docs/concepts/database#reservation), which holds a short lock while SIWE creates a user for an email address.
+
 ## Example Implementation
 
 Here's a complete example showing how to implement SIWE authentication:

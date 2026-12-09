@@ -1,5 +1,6 @@
 import type { BetterAuthOptions } from "../types";
 import { resolveDatabaseSchemaIndexes } from "./database-index";
+import { reservationTable as reservationPluginTable } from "./schema/reservation";
 import type {
 	BetterAuthDBSchema,
 	DBFieldAttribute,
@@ -83,7 +84,24 @@ const buildAuthTables = (options: BetterAuthOptions): BetterAuthDBSchema => {
 		},
 	} satisfies BetterAuthDBSchema;
 
-	const { user, session, account, verification, ...pluginTables } =
+	const reservationTable = {
+		reservation: {
+			modelName: options.reservation?.modelName || "reservation",
+			fields: {
+				key: {
+					...reservationPluginTable.reservation.fields.key,
+					fieldName: options.reservation?.fields?.key || "key",
+				},
+				expiresAt: {
+					...reservationPluginTable.reservation.fields.expiresAt,
+					fieldName: options.reservation?.fields?.expiresAt || "expiresAt",
+				},
+			},
+			indexes: reservationPluginTable.reservation.indexes,
+		},
+	} satisfies BetterAuthDBSchema;
+
+	const { user, session, account, verification, reservation, ...pluginTables } =
 		pluginSchema;
 
 	const verificationTable = {
@@ -340,7 +358,12 @@ const buildAuthTables = (options: BetterAuthOptions): BetterAuthDBSchema => {
 			order: 3,
 		},
 		...(!options.secondaryStorage || options.verification?.storeInDatabase
-			? verificationTable
+			? {
+					...verificationTable,
+					// Declared by the plugins that reserve values, so deployments
+					// without them need no migration.
+					...(reservation ? reservationTable : {}),
+				}
 			: {}),
 		...pluginTables,
 		...(shouldAddRateLimitTable ? rateLimitTable : {}),

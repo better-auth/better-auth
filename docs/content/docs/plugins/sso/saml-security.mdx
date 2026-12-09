@@ -49,11 +49,7 @@ sso({
 
 ## Assertion replay protection
 
-Replay protection stops an attacker from submitting a captured assertion a second time. It is **always on** ([Profiles §4.1.4.5](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)). Each assertion ID is reserved until `NotOnOrAfter` plus `clockSkew`.
-
-<Callout type="warn">
-  The reservation needs database-backed verification storage. With `secondaryStorage` configured, set [`verification.storeInDatabase: true`](/docs/reference/options#verification), or every SAML sign-in fails at this step.
-</Callout>
+Replay protection stops an attacker from submitting a captured assertion a second time. It is **always on** ([Profiles §4.1.4.5](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)). Each assertion ID is reserved until `NotOnOrAfter` plus `clockSkew`. Reservations live in the [`reservation` table](/docs/concepts/database#reservation), or in secondary storage when verification values are kept there.
 
 | `error`           | `error_description`                    | Cause                              | Fix                                              |
 | ----------------- | -------------------------------------- | ---------------------------------- | ------------------------------------------------ |

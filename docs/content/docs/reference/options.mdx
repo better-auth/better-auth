@@ -594,6 +594,25 @@ Before upgrading, update overrides that target these flows to match the new pref
 
 If `secondaryStorage` is configured, verification records are stored there by default. That behavior applies to flows that use Better Auth's shared verification layer, including OTP and magic-link style flows.
 
+## `reservation`
+
+Names for the [`reservation` table](/docs/concepts/database#reservation), which records values that must be accepted only once. Reservations are stored where verification values are: in `secondaryStorage` when it holds them, and otherwise in the database.
+
+```ts
+import { betterAuth } from "better-auth";
+export const auth = betterAuth({
+	reservation: {
+		modelName: "auth_reservation",
+		fields: {
+			expiresAt: "expires_at",
+		},
+	},
+})
+```
+
+* `modelName`: The model name for the reservation table (default: `"reservation"`)
+* `fields`: Map the `key` and `expiresAt` fields to different column names
+
 ## `rateLimit`
 
 Rate limiting configuration.

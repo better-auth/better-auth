@@ -1384,6 +1384,20 @@ export type BetterAuthOptions = {
 		  })
 		| undefined;
 	/**
+	 * The table that records reservations: replay markers such as SAML
+	 * assertion IDs and DPoP proofs, and short locks held by sign-in flows.
+	 *
+	 * Reservations are stored where verification values are: in the database
+	 * unless `secondaryStorage` is configured without
+	 * `verification.storeInDatabase`.
+	 */
+	reservation?:
+		| Omit<
+				BetterAuthDBOptions<"reservation", "key" | "expiresAt">,
+				"additionalFields"
+		  >
+		| undefined;
+	/**
 	 * Additional trusted origins. By default, Better Auth trusts your
 	 * app's {@link baseURL}. Use this option to allow additional origins
 	 * (e.g. a separate frontend domain).

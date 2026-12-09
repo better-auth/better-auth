@@ -4,6 +4,7 @@ import type {
 	GenericEndpointContext,
 } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { reservationTable } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { formCsrfMiddleware, originCheck } from "../../api";
@@ -209,6 +210,7 @@ export const magicLink = (options: MagicLinkOptions) => {
 	return {
 		id: "magic-link",
 		version: PACKAGE_VERSION,
+		schema: reservationTable,
 		endpoints: {
 			/**
 			 * ### Endpoint

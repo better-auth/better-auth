@@ -210,7 +210,7 @@ Seconds of clock skew accepted on the `nbf`, `exp`, and `iat` of a `private_key_
 
 `allowClientKeyRotation` <span className="opacity-70">`boolean`</span>
 
-Enables `POST /oauth2/client/rotate-keys`. Startup fails on the memory adapter or with `advanced.database.generateId: "serial"`, which cannot keep assertions single-use. Defaults to `false`. See [Rotating client keys](/docs/plugins/oauth-provider/clients#rotating-client-keys).
+Enables `POST /oauth2/client/rotate-keys`. Defaults to `false`. See [Rotating client keys](/docs/plugins/oauth-provider/clients#rotating-client-keys).
 
 ### Resources
 
@@ -1036,18 +1036,9 @@ export const oauthConsentTableFields = [
 
 <DatabaseTable name="oauthConsent" fields={oauthConsentTableFields} />
 
-### OAuth Client Assertion
+### Reservation
 
-Table Name: `oauthClientAssertion`
-
-Records each `private_key_jwt` assertion `jti` so it can be used once. The check needs string IDs, so with `advanced.database.generateId: "serial"` Better Auth logs a warning. Rows are never pruned; delete expired rows.
-
-export const oauthClientAssertionTableFields = [
-  { name: "id", type: "string", description: "Digest of the client ID and assertion `jti`", isPrimaryKey: true },
-  { name: "expiresAt", type: "Date", description: "When the row is safe to delete" },
-];
-
-<DatabaseTable name="oauthClientAssertion" fields={oauthClientAssertionTableFields} />
+The plugin also adds the shared [`reservation` table](/docs/concepts/database#reservation), unless secondary storage holds verification values. It records each `private_key_jwt` assertion `jti` and each DPoP proof, so each one is accepted only once.
 
 ## Optimizations
 

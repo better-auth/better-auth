@@ -5,6 +5,7 @@ export {
 	joinsTestSuite,
 	normalTestSuite,
 	numberIdTestSuite,
+	reservationTestSuite,
 	transactionsTestSuite,
 	uuidTestSuite,
 } from "@better-auth/test-utils/adapter";

@@ -1,5 +1,8 @@
 import { drizzleAdapter } from "@better-auth/drizzle-adapter/relations-v2";
-import { testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import {
@@ -67,6 +70,7 @@ const { execute } = await testAdapter({
 	prefixTests: "pg",
 	tests: [
 		normalTestSuite(),
+		reservationTestSuite(),
 		transactionsTestSuite(),
 		authFlowTestSuite(),
 		numberIdTestSuite(),

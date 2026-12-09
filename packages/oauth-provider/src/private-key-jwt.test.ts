@@ -1563,7 +1563,7 @@ describe("private_key_jwt authentication", async () => {
 			acceptedAudiences: [issuer],
 		});
 		const rows = await ctx.context.adapter.findMany<{ expiresAt: Date }>({
-			model: "oauthClientAssertion",
+			model: "reservation",
 		});
 		expect(rows).toHaveLength(1);
 		expect(new Date(rows[0]!.expiresAt).getTime()).toBe(

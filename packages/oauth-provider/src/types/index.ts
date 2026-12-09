@@ -1946,9 +1946,7 @@ export interface OAuthOptions<
 	 * Clients that publish their keys at a `jwks_uri` rotate them there, so they
 	 * cannot use this endpoint.
 	 *
-	 * Each rotation assertion must be single-use, so the provider refuses to
-	 * start with this enabled on the memory adapter or with
-	 * `advanced.database.generateId: "serial"`, neither of which enforces it.
+	 * Each rotation assertion is single-use, like every client assertion.
 	 *
 	 * @default false
 	 */

@@ -1,5 +1,6 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
+import { reservationTable } from "@better-auth/core/db";
 import { getEndpointResponse } from "../../utils/plugin-helper";
 import { PACKAGE_VERSION } from "../../version";
 import { EMAIL_OTP_ERROR_CODES } from "./error-codes";
@@ -43,6 +44,7 @@ export const emailOTP = (options: EmailOTPOptions) => {
 	return {
 		id: "email-otp",
 		version: PACKAGE_VERSION,
+		schema: reservationTable,
 		init(ctx) {
 			if (!opts.overrideDefaultEmailVerification) {
 				return;

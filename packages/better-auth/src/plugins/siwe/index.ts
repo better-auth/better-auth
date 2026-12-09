@@ -4,6 +4,7 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { reservationTable } from "@better-auth/core/db";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { createPlaceholderEmail } from "@better-auth/core/utils/email";
 import * as z from "zod";
@@ -101,7 +102,10 @@ export const siwe = (options: SIWEPluginOptions) => {
 	return {
 		id: "siwe",
 		version: PACKAGE_VERSION,
-		schema: mergeSchema(schema, options?.schema) as WalletAddressSchema,
+		schema: {
+			...(mergeSchema(schema, options?.schema) as WalletAddressSchema),
+			...reservationTable,
+		},
 		endpoints: {
 			getSiweNonce: createSiweNonceEndpoint("/siwe/nonce"),
 			getNonce: createSiweNonceEndpoint("/siwe/get-nonce"),
@@ -324,9 +328,8 @@ export const siwe = (options: SIWEPluginOptions) => {
 								let reserved = false;
 								try {
 									reserved =
-										await ctx.context.internalAdapter.reserveVerificationValue({
-											identifier,
-											value: walletAddress,
+										await ctx.context.internalAdapter.acquireReservation({
+											key: identifier,
 											expiresAt: new Date(Date.now() + 60_000),
 										});
 								} catch {
@@ -410,7 +413,7 @@ export const siwe = (options: SIWEPluginOptions) => {
 							} finally {
 								if (emailClaimIdentifier) {
 									await ctx.context.internalAdapter
-										.consumeVerificationValue(emailClaimIdentifier)
+										.releaseReservation(emailClaimIdentifier)
 										.catch(() => {});
 								}
 							}

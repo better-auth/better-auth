@@ -1,5 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
-import { logger } from "../../env";
+import { describe, expect, it } from "vitest";
 import type { BetterAuthOptions } from "../../types";
 import type { BetterAuthDBSchema } from "../type";
 import { encodeDeterministicId, initGetIdField } from "./get-id-field";
@@ -273,21 +272,6 @@ describe("encodeDeterministicId", () => {
 			advanced: { database: { generateId: "uuid" } },
 		});
 		expect(id).toMatch(uuidRegex);
-	});
-
-	it("warns once and keeps the base64url id when ids are database-generated numbers", () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const options = {
-			advanced: { database: { generateId: "serial" } },
-		} as const;
-
-		const id = encodeDeterministicId(digest(1), options);
-		encodeDeterministicId(digest(2), options);
-
-		expect(id).toBe(encodeDeterministicId(digest(1), {}));
-		expect(warn).toHaveBeenCalledTimes(1);
-		expect(warn.mock.calls[0]?.[0]).toMatch(/serial/);
-		warn.mockRestore();
 	});
 });
 

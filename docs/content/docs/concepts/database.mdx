@@ -561,6 +561,39 @@ export const verificationTableFields = [
 
 <DatabaseTable name="verification" fields={verificationTableFields} />
 
+### Reservation
+
+Table Name: `reservation`
+
+Some values must be accepted only once, even when several server instances receive them at the same moment. Examples are DPoP proofs, `private_key_jwt` client assertions, and SAML assertions. Better Auth records each one in this table. The unique index on `key` lets only the first request record a value. The table also holds short locks that only one request may take at a time.
+
+Only plugins that need it add this table: `magicLink()`, `emailOTP()`, `siwe()`, `sso()`, `oauthProvider()`, and `mcp()`. When `secondaryStorage` holds verification values, reservations are kept there too, and the table is not used.
+
+Better Auth deletes expired rows at most once a minute per server instance. To rename the table or its columns, use the [`reservation` option](/docs/reference/options#reservation).
+
+export const reservationTableFields = [
+	{
+		name: "id",
+		type: "string",
+		description: "Unique identifier for each reservation",
+		isPrimaryKey: true,
+	},
+	{
+		name: "key",
+		type: "string",
+		description: "SHA-256 digest of the reserved value, unique",
+		isUnique: true,
+	},
+	{
+		name: "expiresAt",
+		type: "Date",
+		description: "When the reservation ends and the row can be deleted",
+		isIndexed: true,
+	},
+];
+
+<DatabaseTable name="reservation" fields={reservationTableFields} />
+
 ## Custom Tables
 
 Better Auth allows you to customize the table names and column names for the core schema. You can also extend the core schema by adding additional fields to the user and session tables.

@@ -14,7 +14,6 @@ import {
 	tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { encodeDeterministicId } from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
 import {
@@ -56,6 +55,7 @@ type ActiveSessionReference = {
 };
 
 const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
+const RESERVATION_CLEANUP_INTERVAL_MS = 60_000;
 
 export const createInternalAdapter = (
 	adapter: DBAdapter<BetterAuthOptions>,
@@ -71,6 +71,7 @@ export const createInternalAdapter = (
 	const secondaryStorage = options.secondaryStorage;
 	const verificationConsumeLocks = new Map<string, Promise<void>>();
 	let nextVerificationCleanupAt = 0;
+	let nextReservationCleanupAt = 0;
 	const sessionExpiration = options.session?.expiresIn || 60 * 60 * 24 * 7; // 7 days
 	// With secondary storage, the database is the authoritative session store
 	// only when sessions are written to it and revoked rows are deleted.
@@ -368,6 +369,36 @@ export const createInternalAdapter = (
 				await deleteManyWithHooks(where, "verification", undefined);
 			} catch (error) {
 				logger.error("Failed to delete expired verification values", error);
+			}
+		});
+	}
+
+	const reservationStorage =
+		secondaryStorage && !options.verification?.storeInDatabase
+			? secondaryStorage
+			: undefined;
+
+	// A fixed-width digest fits every dialect's indexed string column, and hex
+	// stays distinct under the case-insensitive collations MySQL and SQL Server
+	// use by default.
+	async function hashReservationKey(key: string): Promise<string> {
+		return createHash("SHA-256", "hex").digest(key);
+	}
+
+	// Best-effort maintenance, like `deleteExpiredVerifications`. An expired row
+	// never blocks a new reservation, so the sweep only bounds table growth.
+	async function deleteExpiredReservations() {
+		const now = Date.now();
+		if (now < nextReservationCleanupAt) return;
+		nextReservationCleanupAt = now + RESERVATION_CLEANUP_INTERVAL_MS;
+		await queueAfterTransactionHook(async () => {
+			try {
+				await adapter.deleteMany({
+					model: "reservation",
+					where: [{ field: "expiresAt", operator: "lt", value: new Date(now) }],
+				});
+			} catch (error) {
+				logger.error("Failed to delete expired reservations", error);
 			}
 		});
 	}
@@ -1669,104 +1700,87 @@ export const createInternalAdapter = (
 			if (!consumed || consumed.expiresAt < new Date()) return null;
 			return consumed;
 		},
-		/**
-		 * First-writer-wins create keyed by a deterministic primary key derived
-		 * from `identifier`. Returns `true` when this caller created the row and
-		 * `false` when a row for the same identifier already existed.
-		 *
-		 * The dual of `consumeVerificationValue`: where consume races to delete a
-		 * marker exactly once, reserve races to create a marker exactly once. Use
-		 * it for replay tombstones (a SAML assertion id, a JWT `jti`) where the
-		 * first caller wins and every later caller must observe that the marker is
-		 * already taken.
-		 *
-		 * The `verification.identifier` column is non-unique, so uniqueness comes
-		 * from a deterministic primary key (`SHA-256` of `reserve:<identifier>`,
-		 * encoded by `encodeDeterministicId` so the configured id strategy keeps
-		 * it; see its note on `generateId: "serial"`).
-		 * The database path is atomic: the primary key turns the INSERT into the
-		 * first-writer-wins gate, and a duplicate is detected portably by
-		 * re-reading the row rather than matching adapter-specific errors.
-		 * Secondary-storage-only verification cannot enforce the deterministic
-		 * primary-key gate, so this operation fails closed unless verification is
-		 * backed by the database.
-		 *
-		 * The atomic guarantee requires the configured adapter to reject a
-		 * duplicate primary key on insert, which every real database enforces. The
-		 * in-memory adapter does not enforce primary-key uniqueness, so reservation
-		 * is best-effort there (it is intended for development and tests).
-		 */
-		reserveVerificationValue: async (data: {
-			identifier: string;
-			value: string;
+		acquireReservation: async (data: {
+			key: string;
 			expiresAt: Date;
 		}): Promise<boolean> => {
-			if (secondaryStorage && !options.verification?.storeInDatabase) {
-				throw new BetterAuthError(
-					"reserveVerificationValue requires database-backed verification storage. Set verification.storeInDatabase to true for flows that reserve verification values.",
+			const key = await hashReservationKey(data.key);
+			if (reservationStorage) {
+				// `increment` is atomic, so exactly one caller sees the first count.
+				const ttl = Math.max(
+					1,
+					Math.ceil((data.expiresAt.getTime() - Date.now()) / 1000),
+				);
+				return (
+					(await reservationStorage.increment(`reservation:${key}`, ttl)) === 1
 				);
 			}
 
-			const reservationId = encodeDeterministicId(
-				new Uint8Array(
-					await createHash("SHA-256").digest(
-						new TextEncoder().encode("reserve:" + data.identifier),
-					),
-				),
-				options,
-				{ adapter, model: "verification" },
-			);
-			const storageOption = getStorageOption(
-				data.identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				data.identifier,
-				storageOption,
-			);
-
+			const insert = () =>
+				adapter.create({
+					model: "reservation",
+					data: { key, expiresAt: data.expiresAt },
+				});
+			const isReserved = async () =>
+				!!(await adapter.findOne({
+					model: "reservation",
+					where: [{ field: "key", value: key }],
+				}));
 			try {
-				await adapter.create({
-					model: "verification",
-					data: {
-						id: reservationId,
-						identifier: storedIdentifier,
-						value: data.value,
-						expiresAt: data.expiresAt,
-						createdAt: new Date(),
-						updatedAt: new Date(),
-					},
-					forceAllowId: true,
-				});
+				await insert();
 			} catch (error) {
-				// A create error is ambiguous across adapters: confirm it was a
-				// duplicate (the row exists) rather than a real failure before
-				// reporting "lost".
-				const existing = await adapter.findOne<Verification>({
-					model: "verification",
-					where: [{ field: "id", value: reservationId }],
+				// The unique index on `key` rejected the insert, or the insert failed
+				// for another reason. An expired holder gives way: the delete only
+				// matches an expired row, so it never removes a live reservation, and
+				// the retried insert passes the same unique index.
+				const reclaimed = await adapter.deleteMany({
+					model: "reservation",
+					where: [
+						{ field: "key", value: key },
+						{ field: "expiresAt", operator: "lte", value: new Date() },
+					],
 				});
-				if (existing) return false;
-				throw error;
-			}
-
-			if (secondaryStorage) {
-				const ttl = getTTLSeconds(data.expiresAt);
-				if (ttl > 0) {
-					await secondaryStorage.set(
-						`verification:${storedIdentifier}`,
-						JSON.stringify({
-							id: reservationId,
-							identifier: storedIdentifier,
-							value: data.value,
-							expiresAt: data.expiresAt,
-						}),
-						ttl,
-					);
+				if (reclaimed === 0) {
+					// Error codes differ across adapters, so confirm the conflict by
+					// reading the row instead.
+					if (await isReserved()) return false;
+					throw error;
+				}
+				try {
+					await insert();
+				} catch (retryError) {
+					if (await isReserved()) return false;
+					throw retryError;
 				}
 			}
-
+			await deleteExpiredReservations();
 			return true;
+		},
+		releaseReservation: async (key: string): Promise<void> => {
+			const hashedKey = await hashReservationKey(key);
+			if (reservationStorage) {
+				await reservationStorage.delete(`reservation:${hashedKey}`);
+				return;
+			}
+			await adapter.deleteMany({
+				model: "reservation",
+				where: [{ field: "key", value: hashedKey }],
+			});
+		},
+		hasReservation: async (key: string): Promise<boolean> => {
+			const hashedKey = await hashReservationKey(key);
+			if (reservationStorage) {
+				return (
+					(await reservationStorage.get(`reservation:${hashedKey}`)) != null
+				);
+			}
+			const reservation = await adapter.findOne<{ expiresAt: Date }>({
+				model: "reservation",
+				where: [{ field: "key", value: hashedKey }],
+			});
+			return (
+				!!reservation && new Date(reservation.expiresAt).getTime() > Date.now()
+			);
 		},
 		updateVerificationByIdentifier: async (
 			identifier: string,

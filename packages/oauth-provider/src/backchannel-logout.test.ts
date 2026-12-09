@@ -109,7 +109,7 @@ describe("oauth back-channel logout", async () => {
 		jwks: [],
 		oauthAccessToken: [],
 		oauthClient: [],
-		oauthClientAssertion: [],
+		reservation: [],
 		oauthClientResource: [],
 		oauthConsent: [],
 		oauthRefreshToken: [],

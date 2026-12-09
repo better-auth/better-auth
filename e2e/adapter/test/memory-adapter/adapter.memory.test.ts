@@ -1,5 +1,8 @@
 import { memoryAdapter } from "@better-auth/memory-adapter";
-import { testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import { getAuthTables } from "better-auth/db";
 import {
 	authFlowTestSuite,
@@ -28,6 +31,7 @@ const { execute } = await testAdapter({
 	},
 	tests: [
 		normalTestSuite(),
+		reservationTestSuite(),
 		// The conformance wrapper re-resolves the adapter on every operation, so it
 		// cannot observe an in-memory transaction's isolation: rollback and commit
 		// semantics for this adapter are covered directly in memory-adapter.test.ts.

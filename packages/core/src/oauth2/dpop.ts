@@ -7,7 +7,6 @@ import {
 	importJWK,
 	jwtVerify,
 } from "jose";
-import type { SecondaryStorage } from "../db/type";
 import type { AccessTokenAuthorization } from "./dpop-protocol";
 import {
 	DPOP_PROOF_TYPE,
@@ -107,31 +106,23 @@ export function createInMemoryDpopReplayStore(): DpopReplayStore {
 }
 
 /**
- * The single-use reservation capability a {@link createDpopReplayStore} needs:
- * the auth context's `internalAdapter.reserveVerificationValue`. Kept structural
- * so core does not depend on the adapter implementation.
+ * The reservation capability a {@link createDpopReplayStore} needs: the auth
+ * context's `internalAdapter.acquireReservation`. Kept structural so core does
+ * not depend on the adapter implementation.
  */
 export interface DpopReplayReservations {
-	reserveVerificationValue: (data: {
-		identifier: string;
-		value: string;
+	acquireReservation: (data: {
+		key: string;
 		expiresAt: Date;
 	}) => Promise<boolean>;
 }
 
 /**
- * The parts of the auth context (`await auth.$context`) that
- * {@link createDpopReplayStore} reads to choose where it records proofs.
+ * The part of the auth context (`await auth.$context`) that
+ * {@link createDpopReplayStore} uses to record proofs.
  */
 export interface DpopReplayAuthContext {
 	internalAdapter: DpopReplayReservations;
-	secondaryStorage?: Pick<SecondaryStorage, "increment"> | undefined;
-	options: {
-		verification?: { storeInDatabase?: boolean | undefined } | undefined;
-		// Without it, options that omit `verification` share no property with
-		// this type, and TypeScript rejects them as a weak-type mismatch.
-		[option: string]: unknown;
-	};
 }
 
 /**
@@ -140,38 +131,19 @@ export interface DpopReplayAuthContext {
  * {@link createInMemoryDpopReplayStore} for any multi-instance or serverless
  * resource server.
  *
- * Pass the auth context, `await auth.$context`. Proofs are then recorded in
- * secondary storage when verification values live there, and otherwise in the
- * database through the verification reservation that also guards SAML
- * assertion ids. Passing only `internalAdapter` always uses the database, which
- * throws on a deployment that keeps verification values only in secondary
- * storage.
+ * Pass the auth context, `await auth.$context`, or its `internalAdapter`.
+ * Proofs are recorded as reservations, which live in secondary storage when
+ * verification values live there, and otherwise in the database.
  */
 export function createDpopReplayStore(
 	source: DpopReplayAuthContext | DpopReplayReservations,
 ): DpopReplayStore {
-	if ("internalAdapter" in source) {
-		const { secondaryStorage } = source;
-		if (secondaryStorage && !source.options.verification?.storeInDatabase) {
-			return {
-				// `increment` is atomic, so exactly one caller sees the first count.
-				reserve: async ({ key, expiresAt, now }) =>
-					(await secondaryStorage.increment(
-						`dpop-proof:${key}`,
-						Math.max(
-							1,
-							Math.ceil((expiresAt.getTime() - now.getTime()) / 1000),
-						),
-					)) === 1,
-			};
-		}
-		return createDpopReplayStore(source.internalAdapter);
-	}
+	const reservations =
+		"internalAdapter" in source ? source.internalAdapter : source;
 	return {
 		reserve: ({ key, expiresAt }) =>
-			source.reserveVerificationValue({
-				identifier: `dpop-proof:${key}`,
-				value: key,
+			reservations.acquireReservation({
+				key: `dpop-proof:${key}`,
 				expiresAt,
 			}),
 	};

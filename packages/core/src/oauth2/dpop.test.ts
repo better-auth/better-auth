@@ -432,71 +432,43 @@ describe("createInMemoryDpopReplayStore", () => {
 });
 
 describe("createDpopReplayStore", () => {
-	it("delegates to reserveVerificationValue, namespaces the key, and rejects a replay", async () => {
-		const seen = new Set<string>();
-		const identifiers: string[] = [];
-		const store = createDpopReplayStore({
-			reserveVerificationValue: async ({ identifier }) => {
-				identifiers.push(identifier);
-				if (seen.has(identifier)) return false;
-				seen.add(identifier);
-				return true;
-			},
-		});
-		const reservation = {
-			key: "replay-key",
-			expiresAt: new Date(Date.now() + 300_000),
-			now: new Date(),
-		};
-
-		expect(await store.reserve(reservation)).toBe(true);
-		expect(await store.reserve(reservation)).toBe(false);
-		expect(identifiers.every((id) => id.startsWith("dpop-proof:"))).toBe(true);
-	});
-});
-
-describe("createDpopReplayStore with the auth context", () => {
 	const reservation = {
 		key: "replay-key",
 		expiresAt: new Date(nowSeconds * 1000 + 90_500),
 		now: new Date(nowSeconds * 1000),
 	};
-	const reserveVerificationValue = vi.fn(async () => true);
 
-	it("records proofs in secondary storage when verification values live there", async () => {
-		const counts = new Map<string, number>();
-		const increment = vi.fn((key: string, _ttl: number) => {
-			const count = (counts.get(key) ?? 0) + 1;
-			counts.set(key, count);
-			return count;
-		});
-		const store = createDpopReplayStore({
-			internalAdapter: { reserveVerificationValue },
-			secondaryStorage: { increment },
-			options: {},
-		});
+	function createReservations() {
+		const held = new Set<string>();
+		return {
+			acquireReservation: vi.fn(
+				async ({ key }: { key: string; expiresAt: Date }) => {
+					if (held.has(key)) return false;
+					held.add(key);
+					return true;
+				},
+			),
+		};
+	}
+
+	it("reserves a namespaced key until the proof expires and rejects a replay", async () => {
+		const reservations = createReservations();
+		const store = createDpopReplayStore(reservations);
 
 		expect(await store.reserve(reservation)).toBe(true);
 		expect(await store.reserve(reservation)).toBe(false);
-		expect(increment).toHaveBeenCalledWith("dpop-proof:replay-key", 91);
-		expect(reserveVerificationValue).not.toHaveBeenCalled();
-	});
-
-	it("records proofs in the database when verification values are stored there", async () => {
-		const increment = vi.fn(() => 1);
-		const store = createDpopReplayStore({
-			internalAdapter: { reserveVerificationValue },
-			secondaryStorage: { increment },
-			options: { verification: { storeInDatabase: true } },
-		});
-
-		expect(await store.reserve(reservation)).toBe(true);
-		expect(reserveVerificationValue).toHaveBeenCalledWith({
-			identifier: "dpop-proof:replay-key",
-			value: "replay-key",
+		expect(reservations.acquireReservation).toHaveBeenCalledWith({
+			key: "dpop-proof:replay-key",
 			expiresAt: reservation.expiresAt,
 		});
-		expect(increment).not.toHaveBeenCalled();
+	});
+
+	it("accepts the auth context", async () => {
+		const reservations = createReservations();
+		const store = createDpopReplayStore({ internalAdapter: reservations });
+
+		expect(await store.reserve(reservation)).toBe(true);
+		expect(reservations.acquireReservation).toHaveBeenCalledOnce();
 	});
 });
 
@@ -540,33 +512,15 @@ describe("replay reservation at the end of the proof window", () => {
 		await expectReplayRejectedInFinalSecond(createInMemoryDpopReplayStore());
 	});
 
-	it("keeps the secondary-storage reservation", async () => {
-		const expiries = new Map<string, number>();
-		await expectReplayRejectedInFinalSecond(
-			createDpopReplayStore({
-				internalAdapter: { reserveVerificationValue: async () => true },
-				secondaryStorage: {
-					increment: (key, ttl) => {
-						const expiry = expiries.get(key);
-						if (expiry !== undefined && expiry > Date.now()) return 2;
-						expiries.set(key, Date.now() + ttl * 1000);
-						return 1;
-					},
-				},
-				options: {},
-			}),
-		);
-	});
-
-	it("keeps the database reservation", async () => {
-		// Expired verification rows can be deleted, which frees the identifier.
+	it("keeps the shared reservation", async () => {
+		// An expired reservation frees the key.
 		const rows = new Map<string, Date>();
 		await expectReplayRejectedInFinalSecond(
 			createDpopReplayStore({
-				reserveVerificationValue: async ({ identifier, expiresAt }) => {
-					const existing = rows.get(identifier);
+				acquireReservation: async ({ key, expiresAt }) => {
+					const existing = rows.get(key);
 					if (existing && existing.getTime() > Date.now()) return false;
-					rows.set(identifier, expiresAt);
+					rows.set(key, expiresAt);
 					return true;
 				},
 			}),

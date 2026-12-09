@@ -1,7 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
-import { testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import { getMigrations } from "better-auth/db/migration";
 import Database from "better-sqlite3";
 import { Kysely, SqliteDialect } from "kysely";
@@ -47,6 +50,7 @@ const { execute } = await testAdapter({
 	},
 	tests: [
 		normalTestSuite(),
+		reservationTestSuite(),
 		transactionsTestSuite(),
 		authFlowTestSuite(),
 		emailLookupTestSuite(),
