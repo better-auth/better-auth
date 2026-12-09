@@ -451,18 +451,10 @@ async function batchCheckOrgAdmin(
 		context: AuthContext;
 	},
 	userId: string,
-	organizationIds: string[],
 ): Promise<Set<string>> {
-	if (organizationIds.length === 0) {
-		return new Set();
-	}
-
 	const members = await ctx.context.adapter.findMany<Member>({
 		model: "member",
-		where: [
-			{ field: "userId", value: userId },
-			{ field: "organizationId", value: organizationIds, operator: "in" },
-		],
+		where: [{ field: "userId", value: userId }],
 	});
 
 	const adminOrgIds = new Set<string>();
@@ -572,52 +564,34 @@ export const listSSOProviders = (options?: SSOOptions) => {
 		async (ctx) => {
 			const userId = ctx.context.session.user.id;
 
-			const allProviders =
+			const userProviders =
 				await ctx.context.adapter.findMany<SSOProviderRecord>({
 					model: "ssoProvider",
+					where: [{ field: "userId", value: userId }],
 				});
 
-			const userOwnedProviders = allProviders.filter(
-				(p) => p.userId === userId && !p.organizationId,
-			);
+			let accessibleProviders = userProviders;
 
-			const orgProviders = allProviders.filter(
-				(p) => p.organizationId !== null && p.organizationId !== undefined,
-			);
+			if (ctx.context.hasPlugin("organization")) {
+				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId);
 
-			const orgPluginEnabled = ctx.context.hasPlugin("organization");
-
-			let accessibleProviders: typeof userOwnedProviders = [
-				...userOwnedProviders,
-			];
-
-			if (orgPluginEnabled && orgProviders.length > 0) {
-				const orgIds = [
-					...new Set(
-						orgProviders
-							.map((p) => p.organizationId)
-							.filter((id): id is string => id !== null && id !== undefined),
-					),
-				];
-
-				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId, orgIds);
-
-				const orgAccessibleProviders = orgProviders.filter(
-					(provider) =>
-						provider.organizationId && adminOrgIds.has(provider.organizationId),
-				);
+				const orgAccessibleProviders =
+					adminOrgIds.size === 0
+						? []
+						: await ctx.context.adapter.findMany<SSOProviderRecord>({
+								model: "ssoProvider",
+								where: [
+									{
+										field: "organizationId",
+										value: [...adminOrgIds],
+										operator: "in",
+									},
+								],
+							});
 
 				accessibleProviders = [
-					...accessibleProviders,
+					...userProviders.filter((p) => !p.organizationId),
 					...orgAccessibleProviders,
-				];
-			} else if (!orgPluginEnabled) {
-				const userOwnedOrgProviders = orgProviders.filter(
-					(p) => p.userId === userId,
-				);
-				accessibleProviders = [
-					...accessibleProviders,
-					...userOwnedOrgProviders,
 				];
 			}
 

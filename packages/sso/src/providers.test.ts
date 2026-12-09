@@ -784,6 +784,42 @@ describe("SSO provider read endpoints", () => {
 			// This tests that org admin check takes precedence when org plugin is enabled
 			expect(nonAdminResponse.providers).toHaveLength(0);
 		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12167
+		 */
+		it("lists the caller's providers after 100 providers of other users", async () => {
+			const {
+				auth,
+				data,
+				getAuthHeaders,
+				createOrganization,
+				registerSAMLProvider,
+			} = createTestAuth(true);
+			const headers = await getAuthHeaders({
+				email: "owner@example.com",
+				password: "password123",
+				name: "Owner",
+			});
+			const org = await createOrganization("caller-org", headers);
+			for (let i = 0; i < 100; i++) {
+				data.ssoProvider.push({
+					id: `other-${i}`,
+					providerId: `other-${i}`,
+					issuer: "https://idp.example.com",
+					domain: "example.com",
+					userId: `other-user-${i}`,
+				});
+			}
+			await registerSAMLProvider(headers, "caller-org-provider", org!.id);
+			await registerSAMLProvider(headers, "caller-personal-provider");
+
+			const response = await auth.api.listSSOProviders({ headers });
+
+			expect(
+				response.providers.map((provider) => provider.providerId).sort(),
+			).toEqual(["caller-org-provider", "caller-personal-provider"]);
+		});
 	});
 
 	describe("GET /sso/get-provider", () => {
