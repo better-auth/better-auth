@@ -1810,6 +1810,7 @@ describe("cookie cache refreshCache", () => {
 				cookieCache: {
 					enabled: true,
 					maxAge: 300,
+					strategy: "compact",
 					refreshCache: { updateAge: 60 },
 				},
 			},
@@ -1840,6 +1841,18 @@ describe("cookie cache refreshCache", () => {
 		).get("better-auth.session_data");
 		expect(sessionData?.value).toBeTruthy();
 		expect(sessionData?.["max-age"]).toBeUndefined();
+
+		// The refreshed cache keeps the configured lifetime, not a 60-second one.
+		await vi.advanceTimersByTimeAsync(120_000);
+		const later = await auth.api.getSession({
+			headers: new Headers({
+				cookie: cookie.replace(
+					/better-auth\.session_data=[^;]*/,
+					`better-auth.session_data=${sessionData?.value}`,
+				),
+			}),
+		});
+		expect(later).not.toBeNull();
 	});
 
 	it("should not refresh cache when refreshCache is disabled (false)", async () => {

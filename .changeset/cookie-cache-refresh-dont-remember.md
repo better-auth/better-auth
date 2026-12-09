@@ -2,4 +2,4 @@
 "better-auth": patch
 ---
 
-Refreshing the cookie cache of a session signed in with `rememberMe: false` no longer turns the cache into a persistent cookie.
+The cookie cache of a session signed in with `rememberMe: false` now lasts for the configured `cookieCache.maxAge` instead of 60 seconds with the compact strategy, and refreshing it no longer turns it into a persistent cookie.

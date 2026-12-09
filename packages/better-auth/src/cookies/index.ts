@@ -245,13 +245,19 @@ export async function setCookieCache(
 		version,
 	} satisfies CookieCachePayload;
 
+	const { attributes } = ctx.context.authCookies.sessionData;
 	const options = {
-		...ctx.context.authCookies.sessionData.attributes,
-		maxAge: dontRememberMe
-			? undefined
-			: ctx.context.authCookies.sessionData.attributes.maxAge,
+		...attributes,
+		maxAge: dontRememberMe ? undefined : attributes.maxAge,
 	};
-	await writeCookieCache(ctx, sessionData, options);
+	// A browser-session cookie has no Max-Age, but the cache inside it still
+	// expires after the configured cache lifetime.
+	await writeCookieCache(
+		ctx,
+		sessionData,
+		options,
+		getDate(attributes.maxAge || 60 * 5, "sec").getTime(),
+	);
 
 	// Keep the account cookie in sync, unless this response already set a
 	// fresh one that the stale request copy would downgrade or expire.
