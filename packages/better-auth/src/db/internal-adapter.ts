@@ -15,7 +15,10 @@ import {
 	tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { encodeDeterministicIdCandidates } from "@better-auth/core/db/internal";
+import {
+	encodeDeterministicIdCandidates,
+	isValueTooLong,
+} from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
 import {
@@ -1924,8 +1927,8 @@ export const createInternalAdapter = (
 		 * re-reading the row rather than matching adapter-specific errors.
 		 * The full id is tried first so markers keep colliding with releases that
 		 * store it. The 36-character id is checked before and inserted only when
-		 * the id column rejects the full id, as a CLI-generated `varchar(36)`
-		 * column does on MySQL and SQL Server.
+		 * the id column rejects the full id as too long, as a CLI-generated
+		 * `varchar(36)` column does on MySQL and SQL Server.
 		 * Secondary-storage-only verification cannot enforce the deterministic
 		 * primary-key gate, so this operation fails closed unless verification is
 		 * backed by the database.
@@ -1993,7 +1996,11 @@ export const createInternalAdapter = (
 				// duplicate (the row exists) rather than a real failure before
 				// reporting "lost".
 				if (await findMarker(fullId)) return false;
-				if (!shortId) throw error;
+				// Only a column too narrow for the full id moves to the short id.
+				// After any other failure, such as a busy database, a concurrent
+				// copy may hold the full id, so reserving the short id could let
+				// both copies win.
+				if (!shortId || !isValueTooLong(error)) throw error;
 				reservationId = shortId;
 				try {
 					await createMarker(shortId);

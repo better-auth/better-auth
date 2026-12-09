@@ -3017,6 +3017,56 @@ describe("internal adapter test", async () => {
 				).toBe(false);
 			});
 
+			it("does not fall back to the short id after another failure", async () => {
+				const { ctx, identifier, shortId } = await setup();
+				const busy = Object.assign(new Error("database is locked"), {
+					code: "SQLITE_BUSY",
+				});
+				const create = vi
+					.spyOn(ctx.adapter, "create")
+					.mockRejectedValueOnce(busy);
+
+				await expect(
+					ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).rejects.toBe(busy);
+
+				expect(create).toHaveBeenCalledOnce();
+				expect(
+					await ctx.adapter.findOne({
+						model: "verification",
+						where: [{ field: "id", value: shortId }],
+					}),
+				).toBeNull();
+			});
+
+			it("falls back to the short id when the full id is too long", async () => {
+				const { ctx, identifier, shortId } = await setup();
+				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(
+					Object.assign(new Error("Data too long for column 'id'"), {
+						code: "ER_DATA_TOO_LONG",
+						errno: 1406,
+					}),
+				);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(
+					await ctx.adapter.findOne({
+						model: "verification",
+						where: [{ field: "id", value: shortId }],
+					}),
+				).not.toBeNull();
+			});
+
 			it("rejects a marker stored under the short id", async () => {
 				const { ctx, identifier, shortId, insertMarker } = await setup();
 				expect(shortId).toHaveLength(36);

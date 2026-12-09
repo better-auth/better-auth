@@ -13,7 +13,7 @@ export {
 	resolveDatabaseSchemaIndexes,
 	resolveDatabaseTableIndexes,
 } from "./database-index";
-export { isUniqueViolation } from "./errors";
+export { isUniqueViolation, isValueTooLong } from "./errors";
 export { getAuthTablesWithResolvedIndexes } from "./get-tables";
 export {
 	checksSchema,

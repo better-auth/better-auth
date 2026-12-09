@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isUniqueViolation } from "./errors";
+import { isUniqueViolation, isValueTooLong } from "./errors";
 
 /**
  * @see https://github.com/better-auth/better-auth/issues/12314
@@ -343,5 +343,27 @@ describe("isUniqueViolation with a driver code", () => {
 				),
 			),
 		).toBe(true);
+	});
+});
+
+describe("isValueTooLong", () => {
+	it.each([
+		["MySQL", { code: "ER_DATA_TOO_LONG", errno: 1406 }],
+		["SQL Server", { number: 8152 }],
+		["SQL Server 2019", { number: 2628 }],
+		["PostgreSQL", { code: "22001" }],
+		["Prisma", { code: "P2000" }],
+		["a wrapped driver error", { cause: { errno: 1406 } }],
+	])("detects %s", (_, error) => {
+		expect(isValueTooLong(error)).toBe(true);
+	});
+
+	it.each([
+		["a duplicate key", { code: "ER_DUP_ENTRY", errno: 1062 }],
+		["a busy SQLite database", { code: "SQLITE_BUSY" }],
+		["a plain error", new Error("Data too long for column 'id'")],
+		["a non-object", "1406"],
+	])("ignores %s", (_, error) => {
+		expect(isValueTooLong(error)).toBe(false);
 	});
 });

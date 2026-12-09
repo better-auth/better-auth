@@ -66,3 +66,36 @@ function hasUniqueViolation(error: unknown, seen: Set<object>): boolean {
 export function isUniqueViolation(error: unknown): boolean {
 	return hasUniqueViolation(error, new Set());
 }
+
+const VALUE_TOO_LONG_CODES = new Set([
+	"1406",
+	"2628",
+	"8152",
+	"22001",
+	"ER_DATA_TOO_LONG",
+	"P2000",
+]);
+
+function hasValueTooLong(error: unknown, seen: Set<object>): boolean {
+	if (typeof error !== "object" || error === null || seen.has(error)) {
+		return false;
+	}
+	seen.add(error);
+	const { code, errno, number, cause } = error as Record<string, unknown>;
+	if (
+		[code, errno, number].some((identifier) =>
+			VALUE_TOO_LONG_CODES.has(String(identifier)),
+		)
+	) {
+		return true;
+	}
+	return hasValueTooLong(cause, seen);
+}
+
+/**
+ * Whether a write failed because a value is longer than its column allows,
+ * such as a MySQL `varchar(36)` id. Follows `cause` like `isUniqueViolation`.
+ */
+export function isValueTooLong(error: unknown): boolean {
+	return hasValueTooLong(error, new Set());
+}
