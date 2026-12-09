@@ -209,7 +209,7 @@ sso({
 The setting applies when a provider is registered and when its OIDC config is updated, in either direction: with `"plain"`, an update stores an encrypted secret as plain text again. Secrets that are already stored keep working, whichever way they were stored:
 
 * **Plain-text secrets** stay plain text until the provider's OIDC config is next updated through `updateSSOProvider`, which stores the secret the new way.
-* **Encrypted secrets** stay readable if you turn encryption off, as long as the Better Auth secret that encrypted them stays configured. To rotate it, add the new value to [`secrets`](/docs/reference/options#secrets) and keep the old one, either as an earlier version in `secrets` or as `secret`.
+* **Encrypted secrets** stay readable if you turn encryption off, as long as the Better Auth secret that encrypted them stays configured. When you rotate with [`secrets`](/docs/reference/options#secrets), keep each retired version in `secrets`. When you move from a single `secret` to `secrets`, keep the original value set as `secret` too, because secrets encrypted before the move can only be decrypted with it.
 * **Custom-encrypted secrets** need your `decrypt` function. Without it, sign-in with that provider fails until you update the provider with a new `clientSecret`.
 
 `storeClientSecret` covers the OIDC client secret only. SAML private keys in `samlConfig` are stored as given.
