@@ -26,6 +26,7 @@
 /packages/core/src/oauth2/                         @better-auth/identity @bytaesu
 /packages/better-auth/src/oauth2/                  @better-auth/identity @bytaesu
 /packages/passkey/                                 @better-auth/identity @bytaesu
+/packages/dbsc/                                    @better-auth/identity @bytaesu
 /packages/better-auth/src/plugins/two-factor/      @better-auth/identity @bytaesu
 /packages/better-auth/src/plugins/magic-link/      @better-auth/identity @bytaesu
 /packages/better-auth/src/plugins/email-otp/       @better-auth/identity @bytaesu
