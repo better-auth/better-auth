@@ -50,6 +50,49 @@ const formHeaders = {
 	"content-type": "application/x-www-form-urlencoded",
 };
 
+async function exchangeAuthorizationCode(
+	client: Awaited<ReturnType<typeof createInstance>>["client"],
+	oauthClient: { client_id: string; client_secret?: string },
+	scopes: string[],
+) {
+	const clientSecret = oauthClient.client_secret;
+	if (!clientSecret) expect.unreachable();
+	const codeVerifier = generateRandomString(32);
+	const authUrl = await createAuthorizationURL({
+		id: "test",
+		options: {
+			clientId: oauthClient.client_id,
+			clientSecret,
+			redirectURI: redirectUri,
+		},
+		redirectURI: "",
+		authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+		state: "state",
+		scopes,
+		codeVerifier,
+	});
+	let callbackUrl = "";
+	await client.$fetch(authUrl.toString(), {
+		onError(context) {
+			callbackUrl = context.response.headers.get("Location") || "";
+		},
+	});
+	const code = new URL(callbackUrl).searchParams.get("code");
+	if (!code) expect.unreachable();
+
+	return client.oauth2.token(
+		{
+			grant_type: "authorization_code",
+			code,
+			code_verifier: codeVerifier,
+			client_id: oauthClient.client_id,
+			client_secret: clientSecret,
+			redirect_uri: redirectUri,
+		},
+		{ headers: formHeaders },
+	);
+}
+
 /**
  * @see https://github.com/better-auth/better-auth/issues/11416
  */
@@ -164,39 +207,10 @@ describe("hashed client secrets without the JWT plugin", () => {
 		});
 
 		const requestedScopes = ["openid", "offline_access"];
-		const codeVerifier = generateRandomString(32);
-		const authUrl = await createAuthorizationURL({
-			id: "test",
-			options: {
-				clientId: oauthClient.client_id,
-				clientSecret: oauthClient.client_secret,
-				redirectURI: redirectUri,
-			},
-			redirectURI: "",
-			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
-			state: "state",
-			scopes: requestedScopes,
-			codeVerifier,
-		});
-		let callbackUrl = "";
-		await client.$fetch(authUrl.toString(), {
-			onError(context) {
-				callbackUrl = context.response.headers.get("Location") || "";
-			},
-		});
-		const code = new URL(callbackUrl).searchParams.get("code");
-		if (!code) expect.unreachable();
-
-		const tokens = await client.oauth2.token(
-			{
-				grant_type: "authorization_code",
-				code,
-				code_verifier: codeVerifier,
-				client_id: oauthClient.client_id,
-				client_secret: oauthClient.client_secret,
-				redirect_uri: redirectUri,
-			},
-			{ headers: formHeaders },
+		const tokens = await exchangeAuthorizationCode(
+			client,
+			oauthClient,
+			requestedScopes,
 		);
 		expect(tokens.error).toBeNull();
 		expect(tokens.data).toMatchObject({
@@ -206,6 +220,29 @@ describe("hashed client secrets without the JWT plugin", () => {
 		expect(tokens.data?.access_token).toBeTypeOf("string");
 		expect(tokens.data?.refresh_token).toBeTypeOf("string");
 		expect(tokens.data?.id_token).toBeUndefined();
+	});
+
+	it("still signs ID tokens when storeClientSecret is explicitly undefined", async () => {
+		const { auth, client, headers } = await createInstance({
+			storeClientSecret: undefined,
+		});
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				grant_types: ["authorization_code"],
+				token_endpoint_auth_method: "client_secret_post",
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		if (!oauthClient?.client_secret) expect.unreachable();
+
+		const tokens = await exchangeAuthorizationCode(client, oauthClient, [
+			"openid",
+		]);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.id_token).toBeTypeOf("string");
 	});
 
 	it("treats an id_token_hint as unverifiable at end-session", async () => {

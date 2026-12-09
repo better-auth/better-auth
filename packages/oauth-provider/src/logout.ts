@@ -20,6 +20,7 @@ import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
 	decryptStoredClientSecret,
 	getClient,
+	getClientSecretStorage,
 	getJwksSource,
 	getJwtPlugin,
 	isClientSecretRecoverable,
@@ -819,15 +820,12 @@ async function verifyLogoutHint(
 	try {
 		let payload: JWTPayload;
 		if (opts.disableJwtPlugin) {
-			if (
-				!client.clientSecret ||
-				!isClientSecretRecoverable(opts.storeClientSecret)
-			) {
+			if (!client.clientSecret || !isClientSecretRecoverable(opts)) {
 				return null;
 			}
 			const secret = await decryptStoredClientSecret(
 				ctx,
-				opts.storeClientSecret,
+				getClientSecretStorage(opts),
 				client.clientSecret,
 			);
 			const { payload: verifiedPayload } = await compactVerify(

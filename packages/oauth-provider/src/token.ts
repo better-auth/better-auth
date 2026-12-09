@@ -62,6 +62,7 @@ import {
 	extractClientCredentials,
 	getAuthEndpointUrl,
 	getClient,
+	getClientSecretStorage,
 	getJwtPlugin,
 	getStoredToken,
 	isClientSecretRecoverable,
@@ -390,7 +391,7 @@ async function createIdToken(
 					new TextEncoder().encode(
 						await decryptStoredClientSecret(
 							ctx,
-							opts.storeClientSecret,
+							getClientSecretStorage(opts),
 							client.clientSecret!,
 						),
 					),
@@ -1288,8 +1289,7 @@ async function createUserTokens(
 		user &&
 		effectiveScopes.includes("openid") &&
 		(!opts.disableJwtPlugin ||
-			(!!client.clientSecret &&
-				isClientSecretRecoverable(opts.storeClientSecret)));
+			(!!client.clientSecret && isClientSecretRecoverable(opts)));
 	const metadata = parseClientMetadata(client.metadata);
 	const additionalIdTokenClaims =
 		isIdToken && user
