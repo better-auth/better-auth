@@ -4,10 +4,7 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
-import type {
-	ClientAssertionGetter,
-	ClientAssertionSigningAlgorithm,
-} from "@better-auth/core/oauth2";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import {
 	authorizationCodeRequest,
 	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
@@ -38,7 +35,6 @@ import {
 	handleOAuthUserInfo,
 	parseState,
 } from "better-auth/oauth2";
-import type { JWK } from "jose";
 import type { BindingContext } from "samlify/types/src/entity";
 import type { RequestInfo } from "samlify/types/src/types";
 import * as z from "zod";
@@ -69,6 +65,8 @@ import type {
 	InferSSOProvider,
 	Member,
 	OIDCConfig,
+	PrivateKeyJwtKeyResult,
+	ResolvePrivateKeyResult,
 	SAMLConfig,
 	SAMLSessionRecord,
 	SSOOptions,
@@ -1459,14 +1457,7 @@ async function handleOIDCCallback(
 			: { method: "client_secret_basic" };
 
 	if (config.tokenEndpointAuthentication === "private_key_jwt") {
-		type PrivateKeyResult = {
-			privateKeyJwk?: JWK;
-			privateKeyPem?: string;
-			kid?: string;
-			algorithm?: string;
-			clientAssertion?: ClientAssertionGetter;
-		};
-		let resolved: PrivateKeyResult | undefined;
+		let resolved: ResolvePrivateKeyResult | undefined;
 
 		const matchingDefault = options?.defaultSSO?.find(
 			(p: Record<string, unknown>) =>
@@ -1475,7 +1466,7 @@ async function handleOIDCCallback(
 				p.privateKey,
 		);
 		if (matchingDefault && "privateKey" in matchingDefault) {
-			resolved = matchingDefault.privateKey as PrivateKeyResult;
+			resolved = matchingDefault.privateKey as PrivateKeyJwtKeyResult;
 		}
 
 		if (!resolved && options?.resolvePrivateKey) {
@@ -1486,35 +1477,47 @@ async function handleOIDCCallback(
 			});
 		}
 
-		if (
-			!resolved ||
-			(!resolved.clientAssertion &&
-				!resolved.privateKeyJwk &&
-				!resolved.privateKeyPem)
-		) {
-			return redirectOIDCError("invalid_provider", "no_private_key_available");
-		}
+		if (resolved?.clientAssertion) {
+			if (resolved.privateKeyJwk || resolved.privateKeyPem) {
+				ctx.context.logger.error(
+					`resolvePrivateKey returned both clientAssertion and private key material for SSO provider "${provider.providerId}". Return one or the other.`,
+				);
+				return redirectOIDCError(
+					"invalid_provider",
+					"client_assertion_with_private_key",
+				);
+			}
+			tokenEndpointAuth = {
+				method: "private_key_jwt",
+				getClientAssertion: resolved.clientAssertion,
+			};
+		} else {
+			if (!resolved || (!resolved.privateKeyJwk && !resolved.privateKeyPem)) {
+				return redirectOIDCError(
+					"invalid_provider",
+					"no_private_key_available",
+				);
+			}
 
-		const rawAlg = config.privateKeyAlgorithm ?? resolved.algorithm;
-		const algorithm: ClientAssertionSigningAlgorithm | undefined =
-			rawAlg &&
-			(CLIENT_ASSERTION_SIGNING_ALGORITHMS as readonly string[]).includes(
-				rawAlg,
-			)
-				? (rawAlg as ClientAssertionSigningAlgorithm)
-				: undefined;
+			const rawAlg = config.privateKeyAlgorithm ?? resolved.algorithm;
+			const algorithm: ClientAssertionSigningAlgorithm | undefined =
+				rawAlg &&
+				(CLIENT_ASSERTION_SIGNING_ALGORITHMS as readonly string[]).includes(
+					rawAlg,
+				)
+					? (rawAlg as ClientAssertionSigningAlgorithm)
+					: undefined;
 
-		tokenEndpointAuth = {
-			method: "private_key_jwt",
-			getClientAssertion:
-				resolved.clientAssertion ??
-				createPrivateKeyJwtClientAssertionGetter({
+			tokenEndpointAuth = {
+				method: "private_key_jwt",
+				getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
 					privateKeyJwk: resolved.privateKeyJwk,
 					privateKeyPem: resolved.privateKeyPem,
 					kid: config.privateKeyId ?? resolved.kid,
 					algorithm,
 				}),
-		};
+			};
+		}
 	}
 
 	const tokenRequestOptions: {

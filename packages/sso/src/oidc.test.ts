@@ -1940,7 +1940,9 @@ describe("OIDC SSO with private_key_jwt", async () => {
 		expect(session.data?.user.email).toBe("jwt-auth-user@private-key-jwt.com");
 	});
 
-	// Providers that need header parameters Better Auth does not set (e.g. Entra's x5t#S256).
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12141
+	 */
 	it("should send the client assertion returned by resolvePrivateKey", async () => {
 		capturedTokenRequest = undefined;
 		const clientAssertion = vi.fn<ClientAssertionGetter>(
@@ -1990,12 +1992,52 @@ describe("OIDC SSO with private_key_jwt", async () => {
 		expect(tokenReq.client_assertion).toBe(
 			await clientAssertion.mock.results[0]!.value,
 		);
+		expect(tokenReq.client_assertion_type).toBe(
+			"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+		);
 		expect(tokenReq.client_secret).toBeUndefined();
+		expect(decodeProtectedHeader(tokenReq.client_assertion as string)).toEqual({
+			alg: "RS256",
+			typ: "JWT",
+			"x5t#S256": "thumbprint",
+		});
 
 		const session = await authClient.getSession({
 			fetchOptions: { headers: sessionHeaders },
 		});
 		expect(session.data?.user.email).toBe("jwt-auth-user@private-key-jwt.com");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12141
+	 */
+	it("should fail sign-in when resolvePrivateKey returns both clientAssertion and key material", async () => {
+		capturedTokenRequest = undefined;
+		const clientAssertion = vi.fn<ClientAssertionGetter>(async () => "unused");
+		resolvePrivateKey.mockResolvedValueOnce(
+			// @ts-expect-error clientAssertion and key material are mutually exclusive
+			{ clientAssertion, privateKeyJwk: privateJwk },
+		);
+
+		const signInHeaders = new Headers();
+		const res = await authClient.signIn.sso({
+			providerId: "private-key-jwt-provider",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+				onSuccess: cookieSetter(signInHeaders),
+			},
+		});
+		const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
+
+		const errorParams = new URL(callbackURL, "http://localhost:3000")
+			.searchParams;
+		expect(errorParams.get("error")).toBe("invalid_provider");
+		expect(errorParams.get("error_description")).toBe(
+			"client_assertion_with_private_key",
+		);
+		expect(clientAssertion).not.toHaveBeenCalled();
+		expect(capturedTokenRequest).toBeUndefined();
 	});
 
 	it("should redirect with no_private_key_available when resolvePrivateKey returns no key material", async () => {
