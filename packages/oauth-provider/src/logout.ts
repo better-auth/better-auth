@@ -19,7 +19,12 @@ import { compactVerify, createLocalJWKSet, decodeJwt } from "jose";
 import type { OAuthRedirectResult } from "./authorize";
 import { handleRedirect } from "./authorize";
 import { getAcceptedIssuers, getIssuer } from "./issuer";
-import type { OAuthOptions, SchemaClient, Scope } from "./types";
+import type {
+	BackchannelDeliveryFetch,
+	OAuthOptions,
+	SchemaClient,
+	Scope,
+} from "./types";
 import {
 	decryptStoredClientSecret,
 	getClient,
@@ -28,7 +33,7 @@ import {
 	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
-import { getDeliveryTargetRejection } from "./utils/delivery-target";
+import { deliverBackchannelPost } from "./utils/delivery-target";
 
 const BACKCHANNEL_LOGOUT_EVENT_URI =
 	"http://schemas.openid.net/event/backchannel-logout";
@@ -280,6 +285,7 @@ async function applySessionLogoutPlan(
 	ctx: GenericEndpointContext,
 	plan: SessionLogoutPlan,
 	isConfiguredOrigin: (url: string) => boolean,
+	deliveryFetch?: BackchannelDeliveryFetch,
 ): Promise<void> {
 	const revokedAt = new Date();
 	const adapter = await getCurrentAdapter(ctx.context.adapter);
@@ -311,7 +317,12 @@ async function applySessionLogoutPlan(
 	}
 
 	if (plan.backchannelTargets.length > 0) {
-		await deliverBackchannelLogoutTokens(ctx, plan, isConfiguredOrigin);
+		await deliverBackchannelLogoutTokens(
+			ctx,
+			plan,
+			isConfiguredOrigin,
+			deliveryFetch,
+		);
 	}
 }
 
@@ -345,6 +356,7 @@ async function deliverBackchannelLogoutTokens(
 	ctx: GenericEndpointContext,
 	plan: SessionLogoutPlan,
 	isConfiguredOrigin: (url: string) => boolean,
+	deliveryFetch?: BackchannelDeliveryFetch,
 ): Promise<void> {
 	const logger = ctx.context.logger;
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
@@ -365,53 +377,50 @@ async function deliverBackchannelLogoutTokens(
 				// An origin the operator vouches for may resolve to a private address,
 				// as a split-horizon name does. Unlike SSO discovery, the host as
 				// written is still classified.
-				const rejection = await getDeliveryTargetRejection(
-					client.backchannelLogoutUri!,
+				const result = await deliverBackchannelPost({
+					url: client.backchannelLogoutUri!,
 					signal,
-					{
-						skipResolution: isConfiguredOrigin(client.backchannelLogoutUri!),
+					skipResolution: isConfiguredOrigin(client.backchannelLogoutUri!),
+					deliveryFetch,
+					buildRequest: async () => {
+						const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
+						const token = await signLogoutToken(
+							ctx,
+							jwtPluginOptions,
+							resolvedKey,
+							client.idTokenSignedResponseAlg === "HS256"
+								? undefined
+								: (client.idTokenSignedResponseAlg ?? undefined),
+							{
+								iss: plan.issuer,
+								aud: client.clientId,
+								sub,
+								sid: plan.sessionId,
+								iat,
+								exp,
+								jti,
+							},
+						);
+						return {
+							headers: {
+								"Content-Type": "application/x-www-form-urlencoded",
+								Accept: "application/json",
+							},
+							body: new URLSearchParams({ logout_token: token }),
+						};
 					},
-				);
-				if (rejection) {
+				});
+				if (result.status === "skipped") {
 					logger.warn(
-						`back-channel logout to client ${client.clientId} skipped: backchannel_logout_uri ${rejection}`,
+						`back-channel logout to client ${client.clientId} skipped: backchannel_logout_uri ${result.reason}`,
 					);
 					return;
 				}
-				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
-				const token = await signLogoutToken(
-					ctx,
-					jwtPluginOptions,
-					resolvedKey,
-					client.idTokenSignedResponseAlg === "HS256"
-						? undefined
-						: (client.idTokenSignedResponseAlg ?? undefined),
-					{
-						iss: plan.issuer,
-						aud: client.clientId,
-						sub,
-						sid: plan.sessionId,
-						iat,
-						exp,
-						jti,
-					},
-				);
-				const response = await fetch(client.backchannelLogoutUri!, {
-					method: "POST",
-					headers: {
-						"Content-Type": "application/x-www-form-urlencoded",
-						Accept: "application/json",
-					},
-					body: new URLSearchParams({ logout_token: token }),
-					signal,
-					// Not "error": Workers rejects it. The status check refuses 3xx and opaque redirects.
-					redirect: "manual",
-				});
 				// Spec §2.8: RP MUST return 200; many frameworks normalize empty 200
 				// bodies to 204, which is commonly accepted.
-				if (response.status !== 200 && response.status !== 204) {
+				if (result.response.status !== 200 && result.response.status !== 204) {
 					logger.warn(
-						`back-channel logout to client ${client.clientId} returned ${response.status}`,
+						`back-channel logout to client ${client.clientId} returned ${result.response.status}`,
 					);
 				}
 			} catch (error) {

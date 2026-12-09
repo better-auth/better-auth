@@ -1349,3 +1349,230 @@ describe("oauth back-channel logout - secondaryStorage + preserveSessionInDataba
 		for (const t of after) expect(t.revoked).toBeInstanceOf(Date);
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12691
+ */
+describe("oauth back-channel logout - deliveryFetch seam and trustedOrigins", async () => {
+	const baseUrl = "http://localhost:3031";
+	const redirectUri = `${baseUrl}/callback`;
+	const logoutUri = "https://rp-seam.example.com/backchannel-logout";
+
+	it("routes back-channel logout POSTs through oauthProvider.deliveryFetch without calling globalThis.fetch or preflight DNS", async () => {
+		const deliveryFetch = vi.fn(
+			async () => new Response(null, { status: 204 }),
+		);
+		const globalFetchSpy = vi.spyOn(globalThis, "fetch");
+
+		const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
+			{
+				baseURL: baseUrl,
+				plugins: [
+					jwt({ jwt: { issuer: baseUrl } }),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						deliveryFetch,
+					}),
+				],
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const client = createAuthClient({
+			plugins: [oauthProviderClient()],
+			baseURL: baseUrl,
+			fetchOptions: { customFetchImpl },
+		});
+
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				token_endpoint_auth_method: "client_secret_post",
+				skip_consent: true,
+				enable_end_session: true,
+				backchannel_logout_uri: logoutUri,
+			},
+		});
+		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
+			throw new Error("client registration failed");
+		}
+
+		const codeVerifier = generateRandomString(32);
+		const authUrl = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${baseUrl}/api/auth/oauth2/authorize`,
+			state: "seam-state",
+			scopes: ["openid", "profile"],
+			codeVerifier,
+		});
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			headers,
+			onError(context) {
+				callbackRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		const code = new URL(callbackRedirectUrl).searchParams.get("code");
+		if (!code)
+			throw new Error(`no authorization code in ${callbackRedirectUrl}`);
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			code,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		} satisfies MakeRequired<
+			Parameters<typeof authorizationCodeRequest>[0],
+			"code"
+		>);
+		const tokens = await client.$fetch<{ access_token: string }>(
+			"/oauth2/token",
+			{ method: "POST", body, headers: tokenHeaders },
+		);
+		expect(tokens.data?.access_token).toBeDefined();
+
+		lookupMock.mockClear();
+		globalFetchSpy.mockClear();
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(deliveryFetch).toHaveBeenCalledTimes(1);
+		const [calledUrl, calledInit] = deliveryFetch.mock.calls[0] as unknown as [
+			string,
+			RequestInit,
+		];
+		expect(calledUrl).toBe(logoutUri);
+		expect(calledInit.method).toBe("POST");
+		expect(calledInit.redirect).toBe("manual");
+		expect(calledInit.signal).toBeInstanceOf(AbortSignal);
+		expect(calledInit.body).toBeInstanceOf(URLSearchParams);
+		expect(
+			(calledInit.body as URLSearchParams).get("logout_token"),
+		).toBeTruthy();
+		expect(lookupMock).not.toHaveBeenCalled();
+		expect(globalFetchSpy).not.toHaveBeenCalledWith(
+			logoutUri,
+			expect.anything(),
+		);
+		globalFetchSpy.mockRestore();
+	});
+
+	it("skips DNS resolution for a backchannel_logout_uri whose origin is in trustedOrigins", async () => {
+		const trustedLogoutUri = "https://internal-rp.corp.example/logout";
+		lookupMock.mockResolvedValue([{ address: "10.0.0.5", family: 4 }]);
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const url = typeof input === "string" ? input : input.toString();
+				if (url === trustedLogoutUri) {
+					return new Response(null, { status: 204 });
+				}
+				return originalFetch(input, init);
+			});
+
+		try {
+			const { auth, signInWithTestUser, customFetchImpl } =
+				await getTestInstance({
+					baseURL: baseUrl,
+					trustedOrigins: [baseUrl, "https://internal-rp.corp.example"],
+					plugins: [
+						jwt({ jwt: { issuer: baseUrl } }),
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+						}),
+					],
+				});
+			const { headers } = await signInWithTestUser();
+			const client = createAuthClient({
+				plugins: [oauthProviderClient()],
+				baseURL: baseUrl,
+				fetchOptions: { customFetchImpl },
+			});
+
+			const oauthClient = await auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					token_endpoint_auth_method: "client_secret_post",
+					skip_consent: true,
+					enable_end_session: true,
+					backchannel_logout_uri: trustedLogoutUri,
+				},
+			});
+			if (!oauthClient?.client_id || !oauthClient?.client_secret) {
+				throw new Error("client registration failed");
+			}
+
+			const codeVerifier = generateRandomString(32);
+			const authUrl = await createAuthorizationURL({
+				id: "test",
+				options: {
+					clientId: oauthClient.client_id,
+					clientSecret: oauthClient.client_secret,
+					redirectURI: redirectUri,
+				},
+				redirectURI: "",
+				authorizationEndpoint: `${baseUrl}/api/auth/oauth2/authorize`,
+				state: "trusted-state",
+				scopes: ["openid", "profile"],
+				codeVerifier,
+			});
+			let callbackRedirectUrl = "";
+			await client.$fetch(authUrl.toString(), {
+				headers,
+				onError(context) {
+					callbackRedirectUrl = context.response.headers.get("Location") || "";
+				},
+			});
+			const code = new URL(callbackRedirectUrl).searchParams.get("code");
+			if (!code) {
+				throw new Error(`no authorization code in ${callbackRedirectUrl}`);
+			}
+			const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+				code,
+				codeVerifier,
+				redirectURI: redirectUri,
+				options: {
+					clientId: oauthClient.client_id,
+					clientSecret: oauthClient.client_secret,
+					redirectURI: redirectUri,
+				},
+			} satisfies MakeRequired<
+				Parameters<typeof authorizationCodeRequest>[0],
+				"code"
+			>);
+			await client.$fetch("/oauth2/token", {
+				method: "POST",
+				body,
+				headers: tokenHeaders,
+			});
+
+			lookupMock.mockClear();
+			fetchSpy.mockClear();
+
+			await client.signOut({ fetchOptions: { headers } });
+
+			expect(lookupMock).not.toHaveBeenCalled();
+			expect(fetchSpy).toHaveBeenCalledWith(
+				trustedLogoutUri,
+				expect.objectContaining({ method: "POST", redirect: "manual" }),
+			);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+});

@@ -200,7 +200,33 @@ Before each ping, the server checks the stored endpoint again and resolves its h
 
 If a client runs on an internal network and its public-looking name resolves to a private address, add the origin of its `backchannel_client_notification_endpoint` to [`trustedOrigins`](/docs/reference/options#trustedorigins). An origin in `trustedOrigins` skips only the lookup, and a loopback or private IP literal or a name such as `localhost` is still rejected. Only origins configured at initialization count, so an origin that a request resolves, such as from the `Host` header, does not.
 
-The ping itself resolves the host name again and cannot be pinned to the address that was checked, so an answer that changes between the two lookups is still possible. On runtimes with no working DNS lookup, such as Cloudflare Workers, only the host name check applies. If you need a strict guarantee, restrict outbound network access from the server.
+By default, the ping request uses `globalThis.fetch`, which resolves the host name again, so an answer that changes between the two lookups is still possible. On Node.js, pass `deliveryFetch: createPinnedDeliveryFetch()` from `@better-auth/oauth-provider/node` on `oauthProvider()` (inherited by `ciba()`, or overridden on `ciba({ deliveryFetch })`) to resolve DNS once and pin the TLS connection to the validated public addresses:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { jwt } from "better-auth/plugins/jwt";
+import { oauthProvider } from "@better-auth/oauth-provider";
+import { createPinnedDeliveryFetch } from "@better-auth/oauth-provider/node";
+import { ciba } from "@better-auth/ciba";
+
+export const auth = betterAuth({
+  plugins: [
+    jwt(),
+    oauthProvider({
+      loginPage: "/login",
+      consentPage: "/consent",
+      deliveryFetch: createPinnedDeliveryFetch(), // [!code highlight]
+    }),
+    ciba({
+      resultPage: "/ciba",
+      deliveryModes: ["poll", "ping"],
+      sendNotification,
+    }),
+  ],
+});
+```
+
+On runtimes with no working DNS lookup, such as Cloudflare Workers, only the host name check applies by default. Supply an egress-proxy `deliveryFetch` or restrict outbound network access from the server when you need a strict guarantee.
 
 To get a JWT access token for an API, send its [RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707) `resource` with the request, as with other grants. A DPoP proof on the token poll binds the token to the client's key.
 
@@ -480,6 +506,11 @@ export const cibaOptionsType = {
 		description:
 			"Delivery modes clients may register for, advertised as `backchannel_token_delivery_modes_supported`.",
 	},
+	deliveryFetch: {
+		type: "(input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>",
+		description:
+			"Custom HTTP transport for CIBA ping callbacks. Inherits `oauthProvider({ deliveryFetch })` when omitted. On Node.js, pass `createPinnedDeliveryFetch()` from `@better-auth/oauth-provider/node` to pin connections to validated public addresses.",
+	},
 	resolveActor: {
 		type: "({ client, user, scopes }, ctx) => OAuthActorClaim | undefined | Promise<OAuthActorClaim | undefined>",
 		description:
@@ -538,7 +569,7 @@ The token poll returns:
 | `invalid_target`                | The poll's `resource` was not approved for this request. The request stays approved.                                                                                                                                                          |
 | `invalid_scope`                 | The client no longer allows an approved scope, or a requested resource no longer allows `openid`. The request stays approved.                                                                                                                 |
 | `invalid_authorization_details` | The poll sent `authorization_details`. The request stays approved.                                                                                                                                                                            |
-| `server_error`                  | The stored actor no longer has the `act` shape. The request stays approved.                                                   |
+| `server_error`                  | The stored actor no longer has the `act` shape. The request stays approved.                                                                                                                                                                   |
 
 ## Schema
 

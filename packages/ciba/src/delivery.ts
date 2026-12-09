@@ -1,7 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { BackchannelDeliveryFetch } from "@better-auth/oauth-provider";
 import {
 	assertPublicRoutableHttpsUri,
-	getDeliveryTargetRejection,
+	deliverBackchannelPost,
 } from "@better-auth/oauth-provider/internal";
 import { symmetricDecrypt } from "better-auth/crypto";
 import { oauthError } from "./error-codes";
@@ -74,6 +75,7 @@ export async function pingClient(
 	ctx: GenericEndpointContext,
 	request: CibaRequest,
 	isConfiguredOrigin: IsConfiguredOrigin,
+	deliveryFetch?: BackchannelDeliveryFetch,
 ): Promise<void> {
 	const {
 		clientNotificationEndpoint: endpoint,
@@ -83,35 +85,38 @@ export async function pingClient(
 	if (!endpoint || !encryptedClientNotificationToken || !encryptedAuthReqId) {
 		return;
 	}
+	const effectiveDeliveryFetch =
+		deliveryFetch ??
+		ctx.context.getPlugin("oauth-provider")?.options.deliveryFetch;
 	const decrypt = (data: string) =>
 		symmetricDecrypt({ key: ctx.context.secretConfig, data });
 	// One deadline covers the address check and the POST.
 	const signal = AbortSignal.timeout(PING_TIMEOUT_MS);
 	const ping = (async () => {
-		const rejection = await getDeliveryTargetRejection(endpoint, signal, {
+		const result = await deliverBackchannelPost({
+			url: endpoint,
+			signal,
 			skipResolution: isConfiguredOrigin(ctx, endpoint),
+			deliveryFetch: effectiveDeliveryFetch,
+			buildRequest: async () => ({
+				headers: {
+					authorization: `Bearer ${await decrypt(encryptedClientNotificationToken)}`,
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({
+					auth_req_id: await decrypt(encryptedAuthReqId),
+				}),
+			}),
 		});
-		if (rejection) {
+		if (result.status === "skipped") {
 			ctx.context.logger.warn(
-				`CIBA ping to client ${request.clientId} skipped: ${NOTIFICATION_ENDPOINT_FIELD} ${rejection}`,
+				`CIBA ping to client ${request.clientId} skipped: ${NOTIFICATION_ENDPOINT_FIELD} ${result.reason}`,
 			);
 			return;
 		}
-		const response = await fetch(endpoint, {
-			method: "POST",
-			headers: {
-				authorization: `Bearer ${await decrypt(encryptedClientNotificationToken)}`,
-				"content-type": "application/json",
-			},
-			body: JSON.stringify({
-				auth_req_id: await decrypt(encryptedAuthReqId),
-			}),
-			signal,
-			redirect: "manual",
-		});
-		if (!response.ok) {
+		if (!result.response.ok) {
 			ctx.context.logger.warn(
-				`CIBA ping to client ${request.clientId} returned ${response.status}`,
+				`CIBA ping to client ${request.clientId} returned ${result.response.status}`,
 			);
 		}
 	})().catch((error: unknown) => {

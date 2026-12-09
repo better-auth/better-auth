@@ -1,5 +1,7 @@
 import { classifyResolvedHost } from "@better-auth/core/oauth2/internal";
 import { classifyHost } from "@better-auth/core/utils/host";
+import type { BackchannelDeliveryFetch } from "../types";
+import type { Awaitable } from "../types/helpers";
 
 const PRIVATE_HOST_REJECTION = "points to a private or reserved address";
 
@@ -61,4 +63,66 @@ export async function getDeliveryTargetRejection(
 		case "unresolved":
 			return "could not be resolved";
 	}
+}
+
+export interface DeliverBackchannelPostOptions {
+	url: string;
+	signal: AbortSignal;
+	/**
+	 * Builds the POST headers and body only after the target passes preflight
+	 * validation, so rejected targets never sign tokens or decrypt secrets.
+	 */
+	buildRequest: () => Awaitable<{
+		headers: HeadersInit;
+		body: BodyInit;
+	}>;
+	/**
+	 * Set when the operator vouches for the target's origin (such as an entry in
+	 * `trustedOrigins`). Skips DNS resolution in the default preflight while
+	 * still rejecting non-public host literals like `localhost` or `127.0.0.1`.
+	 */
+	skipResolution?: boolean;
+	/**
+	 * Custom transport supplied via `oauthProvider({ deliveryFetch })` or
+	 * `ciba({ deliveryFetch })`. When provided, DNS resolution is delegated to
+	 * the transport (after synchronous URL and host-literal validation). When
+	 * omitted, the default portable preflight (`getDeliveryTargetRejection`) and
+	 * `globalThis.fetch` are used.
+	 */
+	deliveryFetch?: BackchannelDeliveryFetch;
+}
+
+export type DeliverBackchannelPostResult =
+	| { status: "delivered"; response: Response }
+	| { status: "skipped"; reason: string };
+
+/**
+ * Shared server-to-client back-channel POST delivery helper used by OIDC
+ * back-channel logout and CIBA ping notifications.
+ *
+ * Validates the target before building the request payload, sends a `POST`
+ * with `redirect: "manual"`, and returns either the HTTP `Response` or the
+ * reason delivery was skipped.
+ */
+export async function deliverBackchannelPost(
+	options: DeliverBackchannelPostOptions,
+): Promise<DeliverBackchannelPostResult> {
+	const { url, signal, buildRequest, skipResolution, deliveryFetch } = options;
+	const rejection = await getDeliveryTargetRejection(url, signal, {
+		skipResolution: deliveryFetch ? true : skipResolution,
+	});
+	if (rejection) {
+		return { status: "skipped", reason: rejection };
+	}
+	const { headers, body } = await buildRequest();
+	const transport = deliveryFetch ?? fetch;
+	const response = await transport(url, {
+		method: "POST",
+		headers,
+		body,
+		signal,
+		// Not "error": Workers rejects it. Callers inspect status to reject 3xx and opaque redirects.
+		redirect: "manual",
+	});
+	return { status: "delivered", response };
 }
