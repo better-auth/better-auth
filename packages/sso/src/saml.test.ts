@@ -388,6 +388,10 @@ interface MockSAMLTemplateOverrides {
 	nameID?: string;
 	nameIDFormat?: string;
 	subjectRecipient?: string;
+	/** `NotOnOrAfter` for `Conditions`; an empty string omits the attribute. */
+	conditionsNotOnOrAfter?: string;
+	/** `NotOnOrAfter` for bearer `SubjectConfirmationData`; an empty string omits it. */
+	subjectConfirmationNotOnOrAfter?: string;
 }
 
 const createTemplateCallback =
@@ -424,8 +428,11 @@ const createTemplateCallback =
 			AssertionConsumerServiceURL: assertionConsumerServiceUrl,
 			StatusCode: "urn:oasis:names:tc:SAML:2.0:status:Success",
 			ConditionsNotBefore: now.toISOString(),
-			ConditionsNotOnOrAfter: fiveMinutesLater.toISOString(),
-			SubjectConfirmationDataNotOnOrAfter: fiveMinutesLater.toISOString(),
+			ConditionsNotOnOrAfter:
+				overrides.conditionsNotOnOrAfter ?? fiveMinutesLater.toISOString(),
+			SubjectConfirmationDataNotOnOrAfter:
+				overrides.subjectConfirmationNotOnOrAfter ??
+				fiveMinutesLater.toISOString(),
 			NameIDFormat: overrides.nameIDFormat ?? selectedNameIDFormat,
 			NameID: overrides.nameID ?? email,
 			InResponseTo: overrides.inResponseTo ?? "null",
@@ -437,7 +444,10 @@ const createTemplateCallback =
 
 		return {
 			id,
-			context: saml.SamlLib.replaceTagsByValue(template, tagValues),
+			context: saml.SamlLib.replaceTagsByValue(template, tagValues).replaceAll(
+				' NotOnOrAfter=""',
+				"",
+			),
 		};
 	};
 
@@ -610,6 +620,10 @@ const createMockSAMLIdP = (port: number, options: MockIdPOptions = {}) => {
 				nameID: queryValue(req.query.nameID),
 				nameIDFormat: queryValue(req.query.nameIDFormat),
 				subjectRecipient: queryValue(req.query.recipient),
+				conditionsNotOnOrAfter: queryValue(req.query.conditionsNotOnOrAfter),
+				subjectConfirmationNotOnOrAfter: queryValue(
+					req.query.confirmationNotOnOrAfter,
+				),
 			};
 			const { context, entityEndpoint } = (await idp.createLoginResponse(
 				sp,
@@ -5684,6 +5698,128 @@ describe("SAML SSO - Assertion Replay Protection", () => {
 
 		expect(succeeded).toHaveLength(1);
 		expect(replayed).toHaveLength(1);
+	});
+});
+
+/**
+ * The Web Browser SSO profile requires `NotOnOrAfter` on bearer
+ * `SubjectConfirmationData`, and the SP keeps used assertion IDs for as long as
+ * that `NotOnOrAfter` allows the assertion to be delivered.
+ * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf (§4.1.4.2, §4.1.4.3, §4.1.4.5)
+ */
+describe("SAML SSO - Bearer SubjectConfirmationData NotOnOrAfter", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	async function setup(providerId: string) {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [sso({ saml: { allowIdpInitiated: true } })],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.registerSSOProvider({
+			body: {
+				providerId,
+				issuer: "http://localhost:8081",
+				domain: "http://localhost:8081",
+				samlConfig: {
+					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+					cert: certificate,
+					wantAssertionsSigned: false,
+					signatureAlgorithm: "sha256",
+					digestAlgorithm: "sha256",
+					idpMetadata: { metadata: idpMetadata },
+					spMetadata: { metadata: spMetadata },
+					identifierFormat:
+						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+				},
+			},
+			headers,
+		});
+		/** Asks the mock IdP for a response with the given validity bounds. */
+		const issue = async (validity: {
+			conditions?: string;
+			confirmation?: string;
+		}) => {
+			const query = new URLSearchParams({
+				idpInitiated: "true",
+				conditionsNotOnOrAfter: validity.conditions ?? "",
+				confirmationNotOnOrAfter: validity.confirmation ?? "",
+			});
+			const { data } = await betterFetch<{ samlResponse: string }>(
+				`http://localhost:8081/api/sso/saml2/idp/post?${query}`,
+			);
+			if (!data) throw new Error("mock IdP returned no SAML response");
+			return data.samlResponse;
+		};
+		const submit = (samlResponse: string) =>
+			auth.handler(
+				new Request(
+					`http://localhost:3000/api/auth/sso/saml2/sp/acs/${providerId}`,
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							SAMLResponse: samlResponse,
+						}),
+					},
+				),
+			);
+		return { auth, issue, submit };
+	}
+
+	const minutesFromNow = (minutes: number) =>
+		new Date(Date.now() + minutes * 60 * 1000).toISOString();
+
+	it("rejects a bearer assertion without SubjectConfirmationData NotOnOrAfter", async () => {
+		const { issue, submit } = await setup("scd-missing-provider");
+		const response = await submit(await issue({}));
+
+		const location = response.headers.get("location") || "";
+		expect(location).toContain("error=invalid_saml_response");
+		expect(new URL(location).searchParams.get("error_description")).toBe(
+			"SAML bearer SubjectConfirmationData is missing NotOnOrAfter",
+		);
+		expect(response.headers.get("set-cookie") ?? "").not.toContain(
+			"better-auth.session_token=",
+		);
+	});
+
+	it("rejects a bearer assertion whose SubjectConfirmationData NotOnOrAfter has passed", async () => {
+		const { issue, submit } = await setup("scd-expired-provider");
+		const response = await submit(
+			await issue({ confirmation: minutesFromNow(-10) }),
+		);
+
+		const location = response.headers.get("location") || "";
+		expect(location).toContain("error=invalid_saml_response");
+		expect(new URL(location).searchParams.get("error_description")).toBe(
+			"SAML bearer SubjectConfirmationData has expired",
+		);
+	});
+
+	it("rejects an IdP-initiated replay for as long as SubjectConfirmationData NotOnOrAfter allows delivery", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const { auth, issue, submit } = await setup("scd-replay-provider");
+		const assertion = await issue({ confirmation: minutesFromNow(60) });
+
+		const first = await submit(assertion);
+		expect(first.headers.get("location") || "").not.toContain("error");
+		expect(
+			parseSetCookieHeader(first.headers.get("set-cookie") ?? "").get(
+				"better-auth.session_token",
+			)?.value,
+		).toBeDefined();
+
+		vi.setSystemTime(Date.now() + 30 * 60 * 1000);
+		// Any verification lookup runs the periodic sweep of expired rows, as
+		// other sign-in traffic would.
+		const context = await auth.$context;
+		await context.internalAdapter.findVerificationValue("saml-sweep-trigger");
+		const replay = await submit(assertion);
+		expect(replay.headers.get("location") || "").toContain(
+			"error=replay_detected",
+		);
 	});
 });
 
