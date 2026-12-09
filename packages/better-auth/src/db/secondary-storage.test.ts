@@ -7,6 +7,7 @@ import { admin } from "../plugins/admin/admin";
 import { adminClient } from "../plugins/admin/client";
 import { anonymous } from "../plugins/anonymous";
 import { anonymousClient } from "../plugins/anonymous/client";
+import { bearer } from "../plugins/bearer";
 import { deviceAuthorization } from "../plugins/device-authorization";
 import { getTestInstance } from "../test-utils/test-instance";
 
@@ -2470,4 +2471,233 @@ describe("secondary storage - revocation when an earlier after hook throws", () 
 			expect(await internalAdapter.findSession(concurrent.token)).toBeNull();
 		},
 	);
+});
+
+describe("secondary storage - reserved metadata key isolation", () => {
+	it("does not delete revocation or index metadata via sign-out bearer tokens", async () => {
+		const store = new Map<string, string>();
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			plugins: [bearer()],
+		});
+		const { internalAdapter } = await auth.$context;
+		const { headers: firstHeaders, user } = await signInWithTestUser();
+		const firstSession = await client.getSession({
+			fetchOptions: { headers: firstHeaders },
+		});
+		const revokedToken = firstSession.data!.session.token;
+
+		// Simulate an unindexed session entry whose revocation relies on the
+		// generation/cutoff metadata keys.
+		store.delete(`active-sessions-${user.id}`);
+		await internalAdapter.deleteUserSessions(user.id);
+
+		const genKey = `revoked-sessions-gen-${user.id}`;
+		const beforeKey = `revoked-sessions-before-${user.id}`;
+		const activeKey = `active-sessions-${user.id}`;
+		const genValue = store.get(genKey);
+		const beforeValue = store.get(beforeKey);
+		expect(genValue).toBeDefined();
+		expect(beforeValue).toBeDefined();
+
+		// Create a new active session so active-sessions-<userId> is populated.
+		await signInWithTestUser();
+		const activeValue = store.get(activeKey);
+		expect(activeValue).toBeDefined();
+
+		// Calling /sign-out with reserved metadata keys as bearer tokens must not
+		// remove or tombstone those keys.
+		for (const reservedKey of [genKey, beforeKey, activeKey]) {
+			const res = await client.signOut({
+				fetchOptions: {
+					headers: {
+						Authorization: `Bearer ${reservedKey}`,
+					},
+				},
+			});
+			expect(res.error).toBeNull();
+			expect(store.has(`revoked-session-${reservedKey}`)).toBe(false);
+		}
+
+		expect(store.get(genKey)).toBe(genValue);
+		expect(store.get(beforeKey)).toBe(beforeValue);
+		expect(store.get(activeKey)).toBe(activeValue);
+
+		// The previously revoked session must remain rejected.
+		const revokedResult = await client.getSession({
+			fetchOptions: {
+				headers: {
+					Authorization: `Bearer ${revokedToken}`,
+				},
+			},
+		});
+		expect(revokedResult.data).toBeNull();
+	});
+
+	it("ignores reserved metadata keys in deleteSession and deleteSessions", async () => {
+		const store = new Map<string, string>();
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+		const session = await internalAdapter.createSession(user.id);
+
+		await internalAdapter.deleteUserSessions(user.id);
+		await internalAdapter.deleteSession(session.token);
+
+		const beforeKey = `revoked-sessions-before-${user.id}`;
+		const genKey = `revoked-sessions-gen-${user.id}`;
+		const tombstone = `revoked-session-${session.token}`;
+		const pendingKey = `pending-session-${session.token}`;
+		const verificationKey = "verification:test-identifier";
+		store.set(pendingKey, JSON.stringify({ session, user }));
+		store.set(verificationKey, JSON.stringify({ id: "v1", value: "abc" }));
+
+		const beforeValue = store.get(beforeKey);
+		const genValue = store.get(genKey);
+		const tombstoneValue = store.get(tombstone);
+		expect(beforeValue).toBeDefined();
+		expect(genValue).toBeDefined();
+		expect(tombstoneValue).toBe("1");
+
+		await internalAdapter.deleteSession(beforeKey);
+		await internalAdapter.deleteSession(tombstone);
+		await internalAdapter.deleteSessions([genKey, pendingKey, verificationKey]);
+
+		expect(store.get(beforeKey)).toBe(beforeValue);
+		expect(store.get(genKey)).toBe(genValue);
+		expect(store.get(tombstone)).toBe(tombstoneValue);
+		expect(store.get(pendingKey)).toBeDefined();
+		expect(store.get(verificationKey)).toBeDefined();
+
+		for (const key of [
+			beforeKey,
+			genKey,
+			tombstone,
+			pendingKey,
+			verificationKey,
+		]) {
+			expect(store.has(`revoked-session-${key}`)).toBe(false);
+		}
+
+		expect(await internalAdapter.findSession(pendingKey)).toBeNull();
+		expect(await internalAdapter.findSessions([pendingKey, genKey])).toEqual(
+			[],
+		);
+		expect(
+			await internalAdapter.updateSession(pendingKey, { ipAddress: "1.2.3.4" }),
+		).toBeNull();
+	});
+
+	it("does not delete secondary-storage rate-limit entries via sign-out bearer tokens", async () => {
+		const store = new Map<string, string>();
+		const { client, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			plugins: [bearer()],
+			rateLimit: {
+				enabled: true,
+				storage: "secondary-storage",
+				customRules: {
+					"/sign-in/email": {
+						window: 60,
+						max: 2,
+					},
+				},
+			},
+		});
+
+		const noTrustedIpKey = "no-trusted-ip|/sign-in/email";
+		store.set(noTrustedIpKey, "2");
+
+		for (let i = 0; i < 2; i++) {
+			await client.signIn.email({
+				email: testUser.email,
+				password: "wrong-password",
+			});
+		}
+
+		const activeRateLimitKey = [...store.keys()].find(
+			(key) => key !== noTrustedIpKey && key.endsWith("|/sign-in/email"),
+		);
+		expect(activeRateLimitKey).toBeDefined();
+		expect(store.get(activeRateLimitKey!)).toBe("2");
+
+		for (const rateLimitKey of [activeRateLimitKey!, noTrustedIpKey]) {
+			const signOutRes = await client.signOut({
+				fetchOptions: {
+					headers: {
+						Authorization: `Bearer ${rateLimitKey}`,
+					},
+				},
+			});
+			expect(signOutRes.error).toBeNull();
+			expect(store.get(rateLimitKey)).toBe("2");
+			expect(store.has(`revoked-session-${rateLimitKey}`)).toBe(false);
+		}
+
+		const blocked = await client.signIn.email({
+			email: testUser.email,
+			password: testUser.password,
+		});
+		expect(blocked.error?.status).toBe(429);
+	});
+
+	it("rejects reserved storage keys in createSession", async () => {
+		const store = new Map<string, string>();
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+
+		const reservedTokens = [
+			`active-sessions-${user.id}`,
+			`revoked-sessions-gen-${user.id}`,
+			"verification:test-id",
+			"no-trusted-ip|/sign-in/email",
+			"",
+		];
+
+		for (const token of reservedTokens) {
+			const before = token ? store.get(token) : undefined;
+			await expect(
+				internalAdapter.createSession(user.id, false, { token }, true),
+			).rejects.toThrow("reserved secondary-storage key format");
+			if (token) {
+				expect(store.get(token)).toBe(before);
+			}
+		}
+	});
+
+	it("rejects reserved storage keys returned by session.create.before hooks", async () => {
+		const store = new Map<string, string>();
+		let overrideToken = false;
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			databaseHooks: {
+				session: {
+					create: {
+						before: async (session) =>
+							overrideToken
+								? {
+										data: {
+											...session,
+											token: "no-trusted-ip|/sign-in/email",
+										},
+									}
+								: undefined,
+					},
+				},
+			},
+		});
+		const { internalAdapter } = await auth.$context;
+		const user = (await internalAdapter.findUserByEmail(testUser.email))!.user;
+
+		overrideToken = true;
+		await expect(internalAdapter.createSession(user.id)).rejects.toThrow(
+			"reserved secondary-storage key format",
+		);
+		expect(store.has("no-trusted-ip|/sign-in/email")).toBe(false);
+	});
 });
