@@ -3562,3 +3562,82 @@ describe("trusted device on a custom-gated sign-in path", async () => {
 		).toMatchObject({ value: expect.any(String) });
 	});
 });
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc6238#appendix-B
+ */
+describe("totpOptions.algorithm", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it.for([
+		{
+			algorithm: "SHA-1",
+			uriAlgorithm: null,
+			seed: "12345678901234567890",
+			code: "69279037",
+		},
+		{
+			algorithm: "SHA-256",
+			uriAlgorithm: "SHA256",
+			seed: "12345678901234567890123456789012",
+			code: "90698825",
+		},
+		{
+			algorithm: "SHA-512",
+			uriAlgorithm: "SHA512",
+			seed: "1234567890123456789012345678901234567890123456789012345678901234",
+			code: "38618901",
+		},
+	] as const)(
+		"generates, exposes, and verifies the RFC 6238 vector for $algorithm",
+		async ({ algorithm, uriAlgorithm, seed, code }) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(2_000_000_000 * 1000);
+			const { auth, db, signInWithTestUser, testUser } = await getTestInstance({
+				secret: DEFAULT_SECRET,
+				plugins: [twoFactor({ totpOptions: { algorithm, digits: 8 } })],
+			});
+			const { headers, user } = await signInWithTestUser();
+			const enabled = await auth.api.enableTwoFactor({
+				body: { password: testUser.password },
+				headers,
+			});
+			if (enabled.method !== "totp") {
+				throw new Error("Expected TOTP enable response");
+			}
+			expect(new URL(enabled.totpURI).searchParams.get("algorithm")).toBe(
+				uriAlgorithm,
+			);
+
+			await db.update({
+				model: "twoFactor",
+				update: {
+					secret: await symmetricEncrypt({ key: DEFAULT_SECRET, data: seed }),
+				},
+				where: [{ field: "userId", value: user.id }],
+			});
+			const { totpURI } = await auth.api.getTOTPURI({
+				body: { password: testUser.password },
+				headers,
+			});
+			expect(new URL(totpURI).searchParams.get("algorithm")).toBe(uriAlgorithm);
+
+			const generated = await auth.api.generateTOTP({
+				body: { secret: seed },
+			});
+			expect(generated.code).toBe(code);
+
+			if (algorithm !== "SHA-1") {
+				const sha1Code = await createOTP(seed, { digits: 8 }).totp();
+				await expect(
+					auth.api.verifyTOTP({ body: { code: sha1Code }, headers }),
+				).rejects.toThrow();
+			}
+
+			const verified = await auth.api.verifyTOTP({ body: { code }, headers });
+			expect(verified.token).toBeDefined();
+		},
+	);
+});

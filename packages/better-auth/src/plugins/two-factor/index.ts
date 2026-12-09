@@ -32,7 +32,7 @@ import { TWO_FACTOR_ERROR_CODES } from "./error-code";
 import { otp2fa } from "./otp";
 import { schema } from "./schema";
 import { replaceSession } from "./session";
-import { totp2fa } from "./totp";
+import { resolveTOTPOptions, totp2fa } from "./totp";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -368,10 +368,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							data: { ...totpData, userId: user.id },
 						});
 					}
-					const totpURI = createOTP(secret, {
-						digits: options?.totpOptions?.digits || 6,
-						period: options?.totpOptions?.period,
-					}).url(issuer || options?.issuer || ctx.context.appName, user.email);
+					const totpURI = createOTP(
+						secret,
+						resolveTOTPOptions(options?.totpOptions),
+					).url(issuer || options?.issuer || ctx.context.appName, user.email);
 					return ctx.json({
 						method: "totp" as const,
 						totpURI,
