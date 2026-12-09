@@ -272,14 +272,27 @@ describe("encodeDeterministicId", () => {
 		});
 	});
 
-	it("follows a base64url id with the prefix a varchar(36) column keeps", () => {
-		const id = encodeDeterministicId(digest(1), {});
-		expect(encodeDeterministicIdCandidates(digest(1), {})).toEqual([
-			id,
-			id.slice(0, 36),
-		]);
-		expect(id).toHaveLength(43);
-	});
+	it.each([
+		["default", {}],
+		[
+			"generateId function",
+			{ advanced: { database: { generateId: () => "custom" } } },
+		],
+		[
+			"generateId false",
+			{ advanced: { database: { generateId: false as const } } },
+		],
+	])(
+		"follows a base64url id with the prefix a varchar(36) column keeps (%s)",
+		(_, options) => {
+			const id = encodeDeterministicId(digest(1), options);
+			expect(encodeDeterministicIdCandidates(digest(1), options)).toEqual([
+				id,
+				id.slice(0, 36),
+			]);
+			expect(id).toHaveLength(43);
+		},
+	);
 
 	it("lists only the id when it already fits", () => {
 		const uuidOptions = {
