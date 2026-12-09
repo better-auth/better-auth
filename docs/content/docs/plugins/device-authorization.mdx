@@ -736,7 +736,7 @@ authenticateCLI().catch((err) => {
 
 ## Security Considerations
 
-1. **Verification and polling limits**: `/device` is limited to 5 requests over a window equal to the configured device-code lifetime. `/device/token` keeps its own polling interval and `slow_down` behavior
+1. **Verification and polling limits**: `/device`, `/device/approve`, and `/device/deny` are each limited to 5 requests per IP address over a window equal to the configured device-code lifetime. Each path keeps its own count. `/device/token` keeps its own polling interval and `slow_down` behavior
 2. **Code Expiration**: Device and user codes expire after the configured time (default: 30 minutes)
 3. **Client Validation**: Always validate client IDs in production to prevent unauthorized access
 4. **HTTPS and approval UI**: Follow the [RFC 8628 TLS and user-interaction requirements](https://datatracker.ietf.org/doc/html/rfc8628#section-3.3) in production, including explicit approval or denial and [device-possession and remote-phishing guidance](https://datatracker.ietf.org/doc/html/rfc8628#section-5.4)
