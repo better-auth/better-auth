@@ -8,7 +8,11 @@ import type { Where } from "@better-auth/core/db/adapter";
 import { whereOperators } from "@better-auth/core/db/adapter";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import { getAuthoritativeSessionFromCtx, getSessionFromCtx } from "../../api";
+import {
+	findSessionForRequest,
+	getAuthoritativeSessionFromCtx,
+	getSessionFromCtx,
+} from "../../api";
 import {
 	deleteSessionCookie,
 	expireCookie,
@@ -1416,9 +1420,14 @@ export const stopImpersonating = () =>
 				});
 			}
 			const [adminSessionToken, dontRememberMeCookie] = adminCookie?.split(":");
-			const adminSession = await ctx.context.internalAdapter.findSession(
-				adminSessionToken!,
-			);
+			const result = await findSessionForRequest(ctx, adminSessionToken!);
+			if (result.status === "rejected") {
+				throw APIError.fromStatus("UNAUTHORIZED");
+			}
+			const adminSession =
+				result.status === "missing"
+					? null
+					: { session: result.session, user: result.user };
 			if (!adminSession || adminSession.session.userId !== user.id) {
 				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
 					message: "Failed to find admin session",

@@ -8,6 +8,7 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 	dispatchAuthEndpoint,
+	findSessionForRequest,
 	getOAuthState,
 	sessionMiddleware,
 } from "better-auth/api";
@@ -836,9 +837,9 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						if (!_query) return;
 						const query = new URLSearchParams(_query);
 
-						const session =
-							await ctx.context.internalAdapter.findSession(sessionToken);
-						if (!session) return;
+						const result = await findSessionForRequest(ctx, sessionToken);
+						if (result.status !== "accepted") return;
+						const session = { session: result.session, user: result.user };
 						ctx.context.session = session;
 
 						const secFetchMode = ctx.request?.headers

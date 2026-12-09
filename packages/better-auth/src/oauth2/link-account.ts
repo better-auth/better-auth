@@ -89,6 +89,8 @@ async function isLinkSessionLive(
 		data: link.encryptedSessionToken,
 	}).catch(() => null);
 	if (!sessionToken) return false;
+	// Only checks that the session that started the link still exists; that
+	// session passed every plugin check when the link began.
 	const source = await c.context.internalAdapter.findSession(sessionToken);
 	if (!source) return false;
 	return (

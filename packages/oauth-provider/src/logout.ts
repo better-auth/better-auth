@@ -7,6 +7,7 @@ import {
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
 import { createHash } from "@better-auth/utils/hash";
+import { findSessionForRequest } from "better-auth/api";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getJwks } from "better-auth/oauth2";
@@ -775,8 +776,13 @@ async function getCurrentBrowserSession(
 	if (typeof token !== "string" || token.length === 0) return null;
 
 	try {
-		const result = await ctx.context.internalAdapter.findSession(token);
-		return result ? { session: result.session } : null;
+		const result = await findSessionForRequest(ctx, token);
+		// An expired session is still this browser's session to end: ending it
+		// revokes the tokens its clients hold. A session a plugin rejects is not.
+		if (result.status === "accepted" || result.status === "expired") {
+			return { session: result.session };
+		}
+		return null;
 	} catch (error) {
 		ctx.context.logger.error(
 			"Failed to read the current logout session",
@@ -1075,6 +1081,8 @@ async function completeConfirmedLogout(
 	const redirect = await getConfirmedLogoutRedirect(ctx, opts, state);
 	if (!currentSession) {
 		clearLogoutConfirmationState(ctx);
+		// Clears cookies of a session a plugin rejected; the session is kept.
+		deleteSessionCookie(ctx);
 		if (redirect.uri) return handleRedirect(ctx, redirect.uri);
 		return isBrowserNavigation(ctx)
 			? logoutSuccessPage(
