@@ -1733,13 +1733,17 @@ export const createInternalAdapter = (
 				// for another reason. An expired holder gives way: the delete only
 				// matches an expired row, so it never removes a live reservation, and
 				// the retried insert passes the same unique index.
-				const reclaimed = await adapter.deleteMany({
-					model: "reservation",
-					where: [
-						{ field: "key", value: key },
-						{ field: "expiresAt", operator: "lte", value: new Date() },
-					],
-				});
+				// Concurrent reclaims of one row can deadlock on MySQL, which aborts
+				// one of them. The aborted caller continues as if it reclaimed nothing.
+				const reclaimed = await adapter
+					.deleteMany({
+						model: "reservation",
+						where: [
+							{ field: "key", value: key },
+							{ field: "expiresAt", operator: "lte", value: new Date() },
+						],
+					})
+					.catch(() => 0);
 				// Error codes differ across adapters, so confirm the conflict by
 				// reading the row instead. With no holder left, another caller may have
 				// reclaimed the expired row first, so retry once either way and let the
