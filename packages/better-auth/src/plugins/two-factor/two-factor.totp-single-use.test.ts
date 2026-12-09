@@ -239,6 +239,32 @@ describe("TOTP codes verify only once", () => {
 		expect(hasSessionCookie(retried)).toBe(true);
 	});
 
+	it("rejects the code when a hook cancels the used-step record", async () => {
+		let cancelUsedStepRecords = false;
+		const { codeAt, verify, startChallenge } = await setup({
+			advanced: { database: { generateId: "serial" } },
+			databaseHooks: {
+				verification: {
+					create: {
+						before: async (verification) => {
+							if (
+								cancelUsedStepRecords &&
+								verification.identifier.startsWith("totp-used:")
+							) {
+								return false;
+							}
+						},
+					},
+				},
+			},
+		});
+		cancelUsedStepRecords = true;
+
+		await expect(
+			verify(await codeAt(0), await startChallenge()),
+		).rejects.toThrow("cancelled the record of a used TOTP code");
+	});
+
 	it.for([
 		{ name: "secondary storage", options: () => secondaryOnly() },
 		{

@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { BetterAuthError } from "@better-auth/core/error";
 import type { createOTP } from "@better-auth/utils/otp";
 import { constantTimeEqual } from "../../../crypto/buffer";
 
@@ -80,10 +81,15 @@ export async function claimTOTPStep(
 			expiresAt,
 		});
 	}
-	await internalAdapter.createVerificationValue({
+	const created = await internalAdapter.createVerificationValue({
 		identifier,
 		value: data.userId,
 		expiresAt,
 	});
+	if (!created) {
+		throw new BetterAuthError(
+			"A verification create hook cancelled the record of a used TOTP code, so the code cannot be accepted.",
+		);
+	}
 	return true;
 }
