@@ -16,8 +16,8 @@ import {
 	verifyProviderIdToken,
 } from "@better-auth/core/oauth2";
 import { betterFetch } from "@better-fetch/fetch";
-import type { JWTPayload } from "jose";
-import { createRemoteJWKSet, decodeJwt, decodeProtectedHeader } from "jose";
+import type { JWTPayload, JWTVerifyGetKey } from "jose";
+import { createRemoteJWKSet, decodeJwt, errors } from "jose";
 import { PACKAGE_VERSION } from "../../version";
 import { GENERIC_OAUTH_ERROR_CODES } from "./error-codes";
 import type {
@@ -179,6 +179,58 @@ async function fetchDiscovery(
 	}
 }
 
+/**
+ * Resolves ID token keys from the provider's JWKS for the algorithms its discovery
+ * document lists. jose checks its `algorithms` option before it resolves a key, so a
+ * list fixed at init would refuse an algorithm the provider lists later until restart.
+ * This resolver checks the list itself and re-reads discovery for an unlisted `alg`, at
+ * most once per cooldown. Requests never wait on each other's refresh: on Workers, a
+ * fetch started by a request that has ended never settles.
+ */
+function createIdTokenKeyResolver(options: {
+	jwks: JWTVerifyGetKey;
+	algorithms: string[];
+	issuer: string;
+	discoveryUrl: string;
+	discoveryHeaders?: Record<string, string> | undefined;
+}): JWTVerifyGetKey {
+	let algorithms = options.algorithms;
+	let refreshedAt: number | undefined;
+	const refreshAlgorithms = async () => {
+		const discovered = await fetchDiscovery(
+			options.discoveryUrl,
+			options.discoveryHeaders,
+			DISCOVERY_RETRY_TIMEOUT_MS,
+		).catch(() => null);
+		const listed = discovered?.id_token_signing_alg_values_supported;
+		if (
+			discovered?.issuer === options.issuer &&
+			Array.isArray(listed) &&
+			listed.length > 0
+		) {
+			algorithms = listed;
+		}
+	};
+	return async (header, token) => {
+		const alg = header.alg;
+		if (
+			alg &&
+			!algorithms.includes(alg) &&
+			(refreshedAt === undefined ||
+				Date.now() - refreshedAt >= ID_TOKEN_ALGORITHMS_REFRESH_COOLDOWN_MS)
+		) {
+			refreshedAt = Date.now();
+			await refreshAlgorithms();
+		}
+		if (!alg || !algorithms.includes(alg)) {
+			throw new errors.JOSEAlgNotAllowed(
+				'"alg" (Algorithm) Header Parameter value not allowed',
+			);
+		}
+		return options.jwks(header, token);
+	};
+}
+
 async function fetchUserInfo(
 	tokens: OAuth2Tokens,
 	userInfoUrl: string | undefined,
@@ -314,14 +366,25 @@ export const genericOAuth = <const ID extends string>(
 							jwksUrl.origin === new URL(c.discoveryUrl).origin
 								? c.discoveryHeaders
 								: undefined;
+						const jwks = createRemoteJWKSet(
+							jwksUrl,
+							jwksHeaders && { headers: jwksHeaders },
+						);
 						idTokenConfig = {
-							jwks: createRemoteJWKSet(
-								jwksUrl,
-								jwksHeaders && { headers: jwksHeaders },
-							),
+							// The resolver enforces the discovery algorithms, so jose gets no
+							// `algorithms` option that would refuse a newly listed one first.
+							jwks:
+								isOidc && signingAlgs
+									? createIdTokenKeyResolver({
+											jwks,
+											algorithms: signingAlgs,
+											issuer: discovered.issuer,
+											discoveryUrl: c.discoveryUrl,
+											discoveryHeaders: c.discoveryHeaders,
+										})
+									: jwks,
 							issuer: discovered.issuer,
 							audience: c.clientId,
-							algorithms: isOidc ? signingAlgs : undefined,
 						};
 					}
 				}
@@ -401,62 +464,6 @@ export const genericOAuth = <const ID extends string>(
 					user: { ...user, image: user.image ?? undefined },
 					data: raw,
 				};
-			};
-
-			// The allowed algorithms come from discovery at init. A provider that moves
-			// to an algorithm it newly lists would be refused until restart, because jose
-			// checks `alg` before it looks up the key. Read discovery again, shared by
-			// concurrent requests and at most once per cooldown, when a token's `alg` is
-			// not on the list. Resolves to whether the token's `alg` is now allowed.
-			let algorithmsRefresh: Promise<void> | undefined;
-			let algorithmsRefreshedAt: number | undefined;
-			const refreshIdTokenAlgorithms = async (idToken: string) => {
-				const config = idTokenConfig;
-				if (!c.discoveryUrl || !config || !("jwks" in config)) return false;
-				if (!config.algorithms) return false;
-				// Only a compact JWS reaches signature checks, so only it can pass on retry.
-				if (idToken.split(".").length !== 3) return false;
-				let header: ReturnType<typeof decodeProtectedHeader>;
-				try {
-					header = decodeProtectedHeader(idToken);
-				} catch {
-					return false;
-				}
-				const alg = header.alg;
-				if (!alg || config.algorithms.includes(alg)) return false;
-				if (algorithmsRefresh === undefined) {
-					if (
-						algorithmsRefreshedAt !== undefined &&
-						Date.now() - algorithmsRefreshedAt <
-							ID_TOKEN_ALGORITHMS_REFRESH_COOLDOWN_MS
-					) {
-						return false;
-					}
-					algorithmsRefreshedAt = Date.now();
-					algorithmsRefresh = fetchDiscovery(
-						c.discoveryUrl,
-						c.discoveryHeaders,
-						DISCOVERY_RETRY_TIMEOUT_MS,
-					)
-						.catch(() => null)
-						.then((discovered) => {
-							const signingAlgs =
-								discovered?.id_token_signing_alg_values_supported;
-							if (
-								discovered?.issuer === config.issuer &&
-								Array.isArray(signingAlgs) &&
-								signingAlgs.length > 0
-							) {
-								config.algorithms = signingAlgs;
-							}
-						})
-						.finally(() => {
-							algorithmsRefresh = undefined;
-						});
-				}
-				// Each caller checks its own `alg` against the refreshed list.
-				await algorithmsRefresh;
-				return config.algorithms?.includes(alg) === true;
 			};
 
 			const accountSubject = c.accountSubject;
@@ -604,18 +611,11 @@ export const genericOAuth = <const ID extends string>(
 						return resolveUserInfo(oauthTokens);
 					}
 
-					let valid = await verifyProviderIdToken(
+					const valid = await verifyProviderIdToken(
 						provider,
 						oauthTokens.idToken,
 						expectedIdTokenNonce,
 					);
-					if (!valid && (await refreshIdTokenAlgorithms(oauthTokens.idToken))) {
-						valid = await verifyProviderIdToken(
-							provider,
-							oauthTokens.idToken,
-							expectedIdTokenNonce,
-						);
-					}
 					const claims = valid ? readIdTokenClaims(oauthTokens.idToken) : null;
 					if (!claims) {
 						ctx.logger.error(
