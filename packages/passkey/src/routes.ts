@@ -758,6 +758,32 @@ export const generatePasskeyRegistrationOptions = (
 											extensions: {
 												type: "object",
 											},
+											stepUp: {
+												type: "object",
+												description:
+													"Authentication options an existing passkey must sign before this one is added. Present only when `stepUp.requireForPasskeyChanges` is enabled and the user already has a passkey.",
+												properties: {
+													challenge: { type: "string" },
+													rpId: { type: "string" },
+													timeout: { type: "number" },
+													userVerification: { type: "string" },
+													allowCredentials: {
+														type: "array",
+														items: {
+															type: "object",
+															properties: {
+																id: { type: "string" },
+																type: { type: "string" },
+																transports: {
+																	type: "array",
+																	items: { type: "string" },
+																},
+															},
+														},
+													},
+													extensions: { type: "object" },
+												},
+											},
 										},
 									},
 								},

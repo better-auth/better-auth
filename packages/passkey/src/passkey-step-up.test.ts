@@ -586,7 +586,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 			}),
 		});
 
-		expect(result.error?.status).toBe(400);
+		expect(result.error).toMatchObject({ code: "AUTHENTICATION_FAILED" });
 		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
 	});
 
@@ -607,7 +607,7 @@ describe("stepUp.requireForPasskeyChanges", () => {
 			}),
 		});
 
-		expect(result.error?.status).toBe(400);
+		expect(result.error).toMatchObject({ code: "AUTHENTICATION_FAILED" });
 		expect(await countPasskeys(instance, instance.user.id)).toBe(1);
 	});
 

@@ -172,6 +172,9 @@ export interface PasskeyStepUpOptions {
 	 * before adding or deleting a passkey. Without it, anyone holding a
 	 * session can delete the user's passkeys, and a session younger than
 	 * `session.freshAge` can add a passkey that then passes confirmations.
+	 * A user who loses every passkey cannot change them while this is on, so
+	 * give them a recovery path, such as deleting their passkeys after they
+	 * verify another way.
 	 *
 	 * @default false
 	 */

@@ -739,7 +739,7 @@ A sign-in without user verification proves that someone has the authenticator, n
 
 * `userVerification`: User verification to request and enforce. Defaults to `required`, so the user unlocks the passkey with a biometric or PIN. With `preferred` or `discouraged`, a security key without a PIN can confirm, which proves only that the key is present.
 * `extensions`: WebAuthn extensions to include in the options, or a function of `{ ctx }` that returns them.
-* `requireForPasskeyChanges`: Require a user who already has a passkey to confirm with one of them before adding or deleting a passkey. Defaults to `false`. Turn it on when you confirm actions with a passkey. Otherwise someone holding the user's session, but not their passkey, can add a passkey of their own and confirm with it. See [Require a confirmation to change passkeys](#require-a-confirmation-to-change-passkeys).
+* `requireForPasskeyChanges`: Require a user who already has a passkey to confirm with one of them before adding or deleting a passkey. Defaults to `false`. Turn it on when you confirm actions with a passkey. Otherwise someone holding a session younger than `session.freshAge`, but not the user's passkey, can add a passkey of their own and confirm with it. See [Require a confirmation to change passkeys](#require-a-confirmation-to-change-passkeys).
 * `afterVerification`: Called with `{ ctx, verification, passkey, clientData, action }` after the passkey response is verified and before its signature counter is saved. Throw an `APIError` to reject the confirmation, for example to record or limit confirmations. Confirmations that `requireForPasskeyChanges` asks for use the actions `add-passkey` and `delete-passkey`.
 
 ```ts title="auth.ts"
