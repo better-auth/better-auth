@@ -1305,7 +1305,8 @@ export interface OAuthOptions<
 	 * 	encrypt: (clientSecret: string) => Awaitable<string>,
 	 * 	decrypt: (storedSecret: string) => Awaitable<string>
 	 * } - A function that encrypts and decrypts the client secret.
-	 * - "hashed" or `{ hash, verify? }` only when `scopes` omits "openid".
+	 * - "hashed" or `{ hash, verify? }` only when `scopes` is set explicitly
+	 * without "openid". The default scopes include "openid".
 	 * ID tokens are then never issued, because they would be signed with the
 	 * client secret.
 	 *

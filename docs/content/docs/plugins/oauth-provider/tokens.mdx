@@ -304,7 +304,7 @@ oauthProvider({
 })
 ```
 
-In this mode the provider issues no ID tokens, even to a client whose stored scopes still include `openid`, and it cannot verify an `id_token_hint` at the end-session endpoint. Existing encrypted secrets do not verify against a hash, so rotate them or convert each stored value before switching.
+In this mode the provider issues no ID tokens, even to a client whose stored scopes still include `openid`, and it cannot verify an `id_token_hint` at the end-session endpoint. Existing encrypted secrets do not verify against a hash. Before switching, replace each stored value with the hash of its decrypted secret, or rotate each client's secret after switching so the new secret is stored as a hash.
 
 ## Storage
 
