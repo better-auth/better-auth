@@ -1153,3 +1153,56 @@ describe("seed path applies identifier validation and warns on failures", () => 
 		).toBe(true);
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12787
+ */
+it("accepts every linked resource past the default findMany limit", async () => {
+	const resources = [
+		"https://api.example.com/a",
+		"https://api.example.com/b",
+		"https://api.example.com/c",
+	];
+	const { auth, client, signInWithTestUser } = await getTestInstance({
+		advanced: { database: { defaultFindManyLimit: 2 } },
+		plugins: [
+			jwt(),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				scopes: ["read"],
+				resources,
+				enforcePerClientResources: true,
+				clientRegistrationDefaultResources: resources,
+				clientPrivileges: () => true,
+			}),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const registered = await auth.api.adminCreateOAuthClient({
+		headers,
+		body: {
+			grant_types: ["client_credentials"],
+			token_endpoint_auth_method: "client_secret_post",
+			client_credentials_scopes: ["read"],
+		},
+	});
+	expect.assert(registered.client_secret);
+
+	const response = await client.$fetch<{ access_token: string }>(
+		"/oauth2/token",
+		{
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams([
+				["grant_type", "client_credentials"],
+				["client_id", registered.client_id],
+				["client_secret", registered.client_secret],
+				["scope", "read"],
+				...resources.map((resource) => ["resource", resource]),
+			]),
+		},
+	);
+
+	expect(response.data).toMatchObject({ access_token: expect.any(String) });
+});
