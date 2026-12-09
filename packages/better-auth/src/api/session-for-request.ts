@@ -35,7 +35,8 @@ export async function checkSessionForRequest(
 	if (!stored) {
 		return { status: "missing" };
 	}
-	if (new Date(stored.session.expiresAt).getTime() < Date.now()) {
+	// An unreadable expiry counts as expired.
+	if (!(new Date(stored.session.expiresAt).getTime() >= Date.now())) {
 		return { status: "expired", session: stored.session, user: stored.user };
 	}
 	for (const plugin of ctx.context.options.plugins ?? []) {

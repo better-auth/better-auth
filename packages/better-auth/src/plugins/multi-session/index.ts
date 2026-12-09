@@ -380,11 +380,20 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 						for (const key of multiSessionKeys) {
 							const token = await ctx.getSignedCookie(key, ctx.context.secret);
 							if (!token) continue;
-							const result = await findSessionForRequest(ctx, token);
-							// A copied cookie of a session that a plugin rejects for this
-							// request must not delete it.
+							// A session that a plugin rejects for this request, or fails to
+							// check, is left alone so it cannot fail this sign-in.
+							const result = await findSessionForRequest(ctx, token).catch(
+								(e) => {
+									ctx.context.logger.error(
+										"Failed to check a previous session during sign-in",
+										e,
+									);
+									return null;
+								},
+							);
 							if (
-								(result.status === "accepted" || result.status === "expired") &&
+								(result?.status === "accepted" ||
+									result?.status === "expired") &&
 								result.user.id === newSession.user.id
 							) {
 								tokensToDelete.push(token);

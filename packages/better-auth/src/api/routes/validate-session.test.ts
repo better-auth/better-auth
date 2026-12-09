@@ -379,6 +379,22 @@ describe("plugin validateSession", () => {
 			expect(await internalAdapter.findSession(firstToken)).not.toBeNull();
 		});
 
+		it("still signs in when checking a previous session fails", async () => {
+			const { client, gate, headers, testUser, cookieSetter, firstToken } =
+				await signInTwoUsers();
+			gate.validateSession.mockImplementation(async ({ session }) => {
+				if (session.token === firstToken) throw new Error("gate unavailable");
+				return true;
+			});
+
+			const signIn = await client.signIn.email(testUser, {
+				headers,
+				onSuccess: cookieSetter(headers),
+			});
+			expect(signIn.error).toBeNull();
+			expect(signIn.data?.token).not.toBe(firstToken);
+		});
+
 		it("keeps a rejected session of the same user when that user signs in again", async () => {
 			const gate = createGate();
 			const { auth, client, cookieSetter, testUser } = await getTestInstance(
@@ -492,6 +508,35 @@ describe("plugin validateSession", () => {
 });
 
 describe("findSessionForRequest", () => {
+	it("treats a session with an unreadable expiry as expired", async () => {
+		const probe = {
+			id: "session-probe",
+			endpoints: {
+				probeSession: createAuthEndpoint(
+					"/probe-session",
+					{ method: "POST", body: z.object({ token: z.string() }) },
+					async (ctx) =>
+						ctx.json(await findSessionForRequest(ctx, ctx.body.token)),
+				),
+			},
+		} satisfies BetterAuthPlugin;
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [probe],
+		});
+		const { headers } = await signInWithTestUser();
+		const current = (await auth.api.getSession({ headers }))!;
+		const { internalAdapter } = await auth.$context;
+		vi.spyOn(internalAdapter, "findSession").mockResolvedValueOnce({
+			session: { ...current.session, expiresAt: new Date("invalid") },
+			user: current.user,
+		});
+
+		const result = await auth.api.probeSession({
+			body: { token: current.session.token },
+		});
+		expect(result.status).toBe("expired");
+	});
+
 	it("tells what a session token resolves to for the request", async () => {
 		const gate = createGate();
 		const probe = {
