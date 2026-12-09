@@ -759,6 +759,40 @@ describe("migrateSSOClientSecrets", () => {
 		});
 	});
 
+	it("refuses to write without native transactions but still runs a dry run", async () => {
+		const db = createDatabase();
+		await registerProviders(db, { storeClientSecret: "plain" }, [
+			{ providerId: "untransacted-provider", clientSecret: "plain-secret" },
+		]);
+		const encrypted = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+		const context = await encrypted.auth.$context;
+		if (!context.adapter.options) throw new Error("Missing adapter options");
+		(
+			context.adapter.options.adapterConfig as { transaction?: unknown }
+		).transaction = false;
+
+		await expect(
+			encrypted.auth.api.migrateSSOClientSecrets({ body: {} }),
+		).rejects.toMatchObject({
+			status: "NOT_IMPLEMENTED",
+			body: {
+				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_NATIVE_TRANSACTIONS",
+			},
+		});
+		expect(
+			await encrypted.auth.api.migrateSSOClientSecrets({
+				body: { dryRun: true },
+			}),
+		).toMatchObject({ migrated: 1 });
+		expect(storedOIDCConfig(db, "untransacted-provider")).toContain(
+			"plain-secret",
+		);
+	});
+
 	it("leaves secrets stored by custom functions to the key service", async () => {
 		const db = createDatabase();
 		const custom = {

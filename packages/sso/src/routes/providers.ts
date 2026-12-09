@@ -1218,6 +1218,20 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 		async (ctx) => {
 			const limit = ctx.body.limit ?? DEFAULT_MIGRATION_BATCH_SIZE;
 			const dryRun = ctx.body.dryRun ?? false;
+			if (!dryRun) {
+				// The row lock only holds inside a real transaction. Without one, a
+				// concurrent update could be overwritten by the migrated snapshot.
+				assertSSONativeTransactionSupport(ctx.context.adapter, {
+					code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_NATIVE_TRANSACTIONS",
+					message:
+						"Migrating SSO client secrets requires a database adapter with native transaction support",
+				});
+				await assertSSOAsyncContextSupport({
+					code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_ASYNC_CONTEXT",
+					message:
+						"Migrating SSO client secrets requires database transaction async context support",
+				});
+			}
 			const providers = await ctx.context.adapter.findMany<SSOProviderRecord>({
 				model: "ssoProvider",
 				where: ctx.body.cursor
