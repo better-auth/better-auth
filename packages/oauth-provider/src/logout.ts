@@ -128,15 +128,15 @@ async function checkBackchannelLogoutTarget(
 		return `DNS lookup aborted for "${parsed.hostname}"`;
 	}
 	let resolved: Array<{ address: string }>;
+	const lookupPromise = dns.lookup(parsed.hostname, { all: true });
+	lookupPromise.then(
+		() => releaseDnsSlot(),
+		() => releaseDnsSlot(),
+	);
 	try {
-		resolved = await raceWithAbort(
-			dns.lookup(parsed.hostname, { all: true }),
-			signal,
-		);
+		resolved = await raceWithAbort(lookupPromise, signal);
 	} catch {
 		return `DNS lookup failed for "${parsed.hostname}"`;
-	} finally {
-		releaseDnsSlot();
 	}
 	if (resolved.length === 0) {
 		return `DNS lookup returned no addresses for "${parsed.hostname}"`;
