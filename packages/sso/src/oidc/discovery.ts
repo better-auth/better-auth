@@ -508,7 +508,9 @@ export async function validateOIDCIdToken(
 		// `kid`. Reload once, within jose's cooldown; a failed reload keeps the
 		// cached keys.
 		if (
-			!(error instanceof errors.JWSSignatureVerificationFailed) ||
+			// Compare the code: core may verify with a different jose copy.
+			(error as { code?: unknown } | null)?.code !==
+				errors.JWSSignatureVerificationFailed.code ||
 			jwks.coolingDown
 		) {
 			throw error;
