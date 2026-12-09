@@ -703,6 +703,62 @@ describe("migrateSSOClientSecrets", () => {
 		).toMatchObject({ scanned: 0, nextCursor: null });
 	});
 
+	it("stores encrypted secrets as plain text again when encryption is turned off", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		await registerProviders(db, { storeClientSecret: "encrypted" }, [
+			{ providerId: "decrypted-provider", clientSecret: "decrypted-secret" },
+		]);
+
+		const plain = await createInstance(
+			db,
+			{ storeClientSecret: "plain" },
+			{ disableTestUser: true },
+		);
+		expect(
+			await plain.auth.api.migrateSSOClientSecrets({ body: {} }),
+		).toMatchObject({ migrated: 1, failed: [] });
+		expect(
+			JSON.parse(storedOIDCConfig(db, "decrypted-provider")).clientSecret,
+		).toBe("decrypted-secret");
+		expect(await signInThroughProvider(plain, "decrypted-provider")).toContain(
+			"/dashboard",
+		);
+		expect(tokenRequestSecrets).toEqual(["decrypted-secret"]);
+	});
+
+	it("reports versioned ciphertext a single secret cannot read and malformed configs", async () => {
+		const db = createDatabase();
+		await registerProviders(
+			db,
+			{ storeClientSecret: "encrypted" },
+			[{ providerId: "versioned-provider", clientSecret: "versioned-secret" }],
+			[{ version: 1, value: SECRET_V1 }],
+		);
+		db.ssoProvider!.push({
+			...db.ssoProvider![0]!,
+			id: "array-provider-id",
+			providerId: "array-provider",
+			oidcConfig: "[]",
+		});
+
+		const singleSecret = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+		expect(
+			await singleSecret.auth.api.migrateSSOClientSecrets({ body: {} }),
+		).toMatchObject({
+			migrated: 0,
+			unchanged: 0,
+			failed: [
+				{ providerId: "array-provider", reason: "invalid_config" },
+				{ providerId: "versioned-provider", reason: "unreadable_secret" },
+			],
+		});
+	});
+
 	it("leaves secrets stored by custom functions to the key service", async () => {
 		const db = createDatabase();
 		const custom = {

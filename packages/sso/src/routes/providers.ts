@@ -1248,9 +1248,10 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 							? "unreadable_secret"
 							: "error";
 					if (outcome === "error") {
+						// The error may carry the secret, from a custom `encrypt` or a
+						// failed write, so only its name is logged.
 						ctx.context.logger.error(
-							`Failed to migrate the OIDC client secret of SSO provider "${provider.providerId}"`,
-							error,
+							`Failed to migrate the OIDC client secret of SSO provider "${provider.providerId}": ${error instanceof Error ? error.name : typeof error}`,
 						);
 					}
 				}

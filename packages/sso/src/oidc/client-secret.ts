@@ -191,10 +191,11 @@ function isStoredAsConfigured(
 	if (typeof method === "object") return stored.codec === "custom";
 	if (stored.codec !== "better-auth") return false;
 	const key = context.secretConfig;
-	return (
-		typeof key === "string" ||
-		parseEnvelope(stored.value)?.version === key.currentVersion
-	);
+	const envelope = parseEnvelope(stored.value);
+	// A single secret reads only bare ciphertext, not a versioned envelope.
+	return typeof key === "string"
+		? envelope === null
+		: envelope?.version === key.currentVersion;
 }
 
 /**
@@ -218,7 +219,7 @@ export async function migrateOIDCConfig(
 	} catch {
 		return { status: "invalid_config" };
 	}
-	if (!config || typeof config !== "object") {
+	if (!config || typeof config !== "object" || Array.isArray(config)) {
 		return { status: "invalid_config" };
 	}
 	const { clientSecret, ...rest } = config;
