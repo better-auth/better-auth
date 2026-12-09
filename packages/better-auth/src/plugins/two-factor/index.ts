@@ -6,6 +6,7 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { createOTP } from "@better-auth/utils/otp";
@@ -315,13 +316,11 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 					}
 
 					if (method === "otp") {
-						const updatedUser = await ctx.context.internalAdapter.updateUser(
-							user.id,
-							{
+						await replaceSession(ctx, ctx.context.session.session, () =>
+							ctx.context.internalAdapter.updateUser(user.id, {
 								twoFactorEnabled: true,
-							},
+							}),
 						);
-						await replaceSession(ctx, ctx.context.session.session, updatedUser);
 						return ctx.json({ method: "otp" as const });
 					}
 
@@ -345,31 +344,40 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						key: ctx.context.secretConfig,
 						data: secret,
 					});
-					if (options?.skipVerificationOnEnable) {
-						const updatedUser = await ctx.context.internalAdapter.updateUser(
-							user.id,
-							{
-								twoFactorEnabled: true,
-							},
-						);
-						await replaceSession(ctx, ctx.context.session.session, updatedUser);
-					}
 					const totpData = {
 						secret: encryptedSecret,
 						backupCodes: backupCodes.encryptedBackupCodes,
 						verified: !!options?.skipVerificationOnEnable,
 					};
-					if (existingTwoFactor) {
-						await ctx.context.adapter.update({
-							model: opts.twoFactorTable,
-							update: totpData,
-							where: [{ field: "id", value: existingTwoFactor.id }],
+					const writeTotpData = async () => {
+						// Joins the surrounding transaction when there is one.
+						const adapter = await getCurrentAdapter(ctx.context.adapter);
+						if (existingTwoFactor) {
+							await adapter.update({
+								model: opts.twoFactorTable,
+								update: totpData,
+								where: [{ field: "id", value: existingTwoFactor.id }],
+							});
+						} else {
+							await adapter.create({
+								model: opts.twoFactorTable,
+								data: { ...totpData, userId: user.id },
+							});
+						}
+					};
+					if (options?.skipVerificationOnEnable) {
+						await replaceSession(ctx, ctx.context.session.session, async () => {
+							const updatedUser = await ctx.context.internalAdapter.updateUser(
+								user.id,
+								{
+									twoFactorEnabled: true,
+								},
+							);
+							await writeTotpData();
+							return updatedUser;
 						});
 					} else {
-						await ctx.context.adapter.create({
-							model: opts.twoFactorTable,
-							data: { ...totpData, userId: user.id },
-						});
+						await writeTotpData();
 					}
 					const totpURI = createOTP(secret, {
 						digits: options?.totpOptions?.digits || 6,
@@ -458,22 +466,25 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							);
 						}
 					}
-					const updatedUser = await ctx.context.internalAdapter.updateUser(
-						user.id,
-						{
-							twoFactorEnabled: false,
-						},
-					);
-					await ctx.context.adapter.delete({
-						model: opts.twoFactorTable,
-						where: [
+					await replaceSession(ctx, ctx.context.session.session, async () => {
+						const updatedUser = await ctx.context.internalAdapter.updateUser(
+							user.id,
 							{
-								field: "userId",
-								value: updatedUser.id,
+								twoFactorEnabled: false,
 							},
-						],
+						);
+						const adapter = await getCurrentAdapter(ctx.context.adapter);
+						await adapter.delete({
+							model: opts.twoFactorTable,
+							where: [
+								{
+									field: "userId",
+									value: updatedUser.id,
+								},
+							],
+						});
+						return updatedUser;
 					});
-					await replaceSession(ctx, ctx.context.session.session, updatedUser);
 					const disableTrustCookie = ctx.context.createAuthCookie(
 						TRUST_DEVICE_COOKIE_NAME,
 						{
