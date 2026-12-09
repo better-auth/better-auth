@@ -1,6 +1,7 @@
 import type { LookupAddress } from "node:dns";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { nextTick } from "node:process";
 import { Readable } from "node:stream";
 import { classifyResolvedHost } from "@better-auth/core/oauth2/internal";
 import type { BackchannelDeliveryFetch } from "./types";
@@ -102,15 +103,22 @@ const fetchPinnedDelivery: BackchannelDeliveryFetch = async (input, init) => {
 				 * selection is enabled. Return the full vetted array for `all: true`
 				 * so Node can fall back across families without a second DNS query,
 				 * and the first validated address for the legacy callback form.
+				 * Like `dns.lookup`, it answers on a later tick, so a connect that
+				 * fails at once reaches the request's error listener.
 				 *
 				 * @see https://nodejs.org/api/net.html#socketconnectoptions-connectlistener
 				 * @see https://nodejs.org/api/dns.html#dnslookuphostname-options-callback
 				 */
 				lookup: (_hostname, options, callback) => {
 					if (options.all) {
-						callback(null, addresses);
+						nextTick(callback, null, addresses);
 					} else {
-						callback(null, pinnedAddress.address, pinnedAddress.family);
+						nextTick(
+							callback,
+							null,
+							pinnedAddress.address,
+							pinnedAddress.family,
+						);
 					}
 				},
 			},

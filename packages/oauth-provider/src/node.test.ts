@@ -12,6 +12,7 @@ vi.mock(import("node:dns/promises"), () => ({ lookup: mocks.lookup }));
 vi.mock(import("node:https"), () => ({ request: mocks.request }));
 
 import { createPinnedDeliveryFetch } from "./node";
+import { deliverBackchannelPost } from "./utils/delivery-target";
 
 interface MockLookupAddress {
 	address: string;
@@ -318,5 +319,130 @@ describe("Node pinned back-channel delivery transport", () => {
 		// Release the DNS lookup slot cleanly.
 		resolveLookup?.([{ address: "93.184.216.34", family: 4 }]);
 		await new Promise((resolve) => setImmediate(resolve));
+	});
+
+	it("defers the pinned lookup callback so immediate socket errors reach the request error listener", async () => {
+		const deliveryFetch = createPinnedDeliveryFetch();
+		mocks.lookup.mockResolvedValueOnce([
+			{ address: "93.184.216.34", family: 4 },
+		]);
+
+		let lookupCompletedSynchronously = false;
+		mocks.request.mockImplementationOnce(
+			(
+				url: URL,
+				requestOptions: RequestOptions & {
+					lookup: (
+						hostname: string,
+						lookupOptions: { all?: boolean },
+						callback: (
+							error: Error | null,
+							result: string | MockLookupAddress[],
+							family?: number,
+						) => void,
+					) => void;
+				},
+			) => {
+				const request = new EventEmitter() as EventEmitter & {
+					end: () => void;
+					destroy: () => void;
+				};
+				request.end = vi.fn();
+				request.destroy = vi.fn();
+
+				// Simulate Node invoking `lookup` synchronously inside `https.request`
+				// before `request.once("error", ...)` is attached by the caller.
+				let sync = true;
+				requestOptions.lookup(url.hostname, { all: true }, () => {
+					if (sync) {
+						lookupCompletedSynchronously = true;
+					}
+					request.emit(
+						"error",
+						Object.assign(new Error("connect ECONNREFUSED"), {
+							code: "ECONNREFUSED",
+						}),
+					);
+				});
+				sync = false;
+				return request;
+			},
+		);
+
+		await expect(
+			deliveryFetch("https://rp.example.com/hook", {
+				method: "POST",
+				body: "a=1",
+			}),
+		).rejects.toMatchObject({ code: "ECONNREFUSED" });
+		expect(lookupCompletedSynchronously).toBe(false);
+	});
+
+	it("cancels and destroys the underlying Node response stream when used via deliverBackchannelPost", async () => {
+		const deliveryFetch = createPinnedDeliveryFetch();
+		mocks.lookup.mockResolvedValueOnce([
+			{ address: "93.184.216.34", family: 4 },
+		]);
+
+		let underlyingResponse: Readable | undefined;
+		mocks.request.mockImplementationOnce(
+			(
+				url: URL,
+				requestOptions: RequestOptions & {
+					lookup: (
+						hostname: string,
+						lookupOptions: { all?: boolean },
+						callback: (
+							error: Error | null,
+							result: string | MockLookupAddress[],
+							family?: number,
+						) => void,
+					) => void;
+				},
+				onResponse: (response: Readable) => void,
+			) => {
+				const request = new EventEmitter() as EventEmitter & {
+					end: () => void;
+					destroy: () => void;
+				};
+				request.end = () => {
+					requestOptions.lookup(url.hostname, { all: true }, () => {
+						const response = new Readable({
+							read() {
+								// Keep stream open until consumed or destroyed.
+							},
+						}) as Readable & {
+							headers: Record<string, string>;
+							statusCode: number;
+							statusMessage: string;
+						};
+						response.headers = { "content-type": "text/plain" };
+						response.statusCode = 200;
+						response.statusMessage = "OK";
+						underlyingResponse = response;
+						setImmediate(() => onResponse(response));
+					});
+				};
+				request.destroy = vi.fn();
+				return request;
+			},
+		);
+
+		const result = await deliverBackchannelPost({
+			url: "https://rp.example.com/hook",
+			signal: AbortSignal.timeout(5_000),
+			deliveryFetch,
+			buildRequest: () => ({
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ auth_req_id: "req_123" }),
+			}),
+		});
+
+		expect(result.status).toBe("delivered");
+		if (result.status !== "delivered") {
+			throw new Error("expected delivered");
+		}
+		expect(result.response.status).toBe(200);
+		expect(underlyingResponse?.destroyed).toBe(true);
 	});
 });

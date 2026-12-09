@@ -124,5 +124,9 @@ export async function deliverBackchannelPost(
 		// Not "error": Workers rejects it. Callers inspect status to reject 3xx and opaque redirects.
 		redirect: "manual",
 	});
+	// Back-channel POST callers inspect only the status; cancel any unread body
+	// immediately so Node's IncomingMessage / undici does not retain the socket
+	// until garbage collection.
+	await response.body?.cancel().catch(() => {});
 	return { status: "delivered", response };
 }

@@ -1575,4 +1575,96 @@ describe("oauth back-channel logout - deliveryFetch seam and trustedOrigins", as
 			fetchSpy.mockRestore();
 		}
 	});
+
+	it("delivers back-channel logout to more than 16 healthy clients with bounded fan-out concurrency", async () => {
+		const clientCount = 20;
+		const deliveredUrls = new Set<string>();
+		let inFlightLookups = 0;
+		let peakInFlightLookups = 0;
+
+		lookupMock.mockImplementation(async () => {
+			inFlightLookups += 1;
+			peakInFlightLookups = Math.max(peakInFlightLookups, inFlightLookups);
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			inFlightLookups -= 1;
+			return [{ address: "93.184.216.34", family: 4 }];
+		});
+
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const url = typeof input === "string" ? input : input.toString();
+				if (url.startsWith("https://rp-fanout-")) {
+					deliveredUrls.add(url);
+					return new Response("ok", { status: 200 });
+				}
+				return originalFetch(input, init);
+			});
+
+		try {
+			const { auth, signInWithTestUser, customFetchImpl } =
+				await getTestInstance({
+					baseURL: baseUrl,
+					plugins: [
+						jwt({ jwt: { issuer: baseUrl } }),
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+						}),
+					],
+				});
+			const { headers, user } = await signInWithTestUser();
+			const client = createAuthClient({
+				plugins: [oauthProviderClient()],
+				baseURL: baseUrl,
+				fetchOptions: { customFetchImpl },
+			});
+			const ctx = await auth.$context;
+			const session = await auth.api.getSession({ headers });
+			if (!session?.session.id) {
+				throw new Error("expected active session");
+			}
+
+			for (let i = 0; i < clientCount; i++) {
+				const oauthClient = await auth.api.adminCreateOAuthClient({
+					headers,
+					body: {
+						redirect_uris: [redirectUri],
+						application_type: "native",
+						token_endpoint_auth_method: "client_secret_post",
+						skip_consent: true,
+						enable_end_session: true,
+						backchannel_logout_uri: `https://rp-fanout-${i}.example.com/backchannel-logout`,
+					},
+				});
+				if (!oauthClient?.client_id) {
+					throw new Error(`client ${i} registration failed`);
+				}
+				await ctx.adapter.create({
+					model: "oauthAccessToken",
+					data: {
+						token: `fanout-token-${i}`,
+						clientId: oauthClient.client_id,
+						sessionId: session.session.id,
+						userId: user.id,
+						scopes: ["openid"],
+						expiresAt: new Date(Date.now() + 60_000),
+						createdAt: new Date(),
+					},
+				});
+			}
+
+			lookupMock.mockClear();
+			fetchSpy.mockClear();
+
+			await client.signOut({ fetchOptions: { headers } });
+
+			expect(deliveredUrls.size).toBe(clientCount);
+			expect(lookupMock).toHaveBeenCalledTimes(clientCount);
+			expect(peakInFlightLookups).toBeLessThanOrEqual(8);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
 });
