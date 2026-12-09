@@ -2,4 +2,4 @@
 "better-auth": patch
 ---
 
-With `storeOTP: "encrypted"`, email OTP now rejects a stored code it cannot decrypt, such as one stored before encryption was turned on, as an invalid code. Before, the request failed with a server error.
+Email OTP now rejects a stored code it cannot decrypt as an invalid code, with `storeOTP: "encrypted"` or a custom `decrypt` function. Before, the request failed with a server error, for example for a code stored before encryption was turned on.
