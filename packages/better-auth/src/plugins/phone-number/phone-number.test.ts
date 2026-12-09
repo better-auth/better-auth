@@ -2761,3 +2761,254 @@ describe("phone number OTP issuance vetoed by a verification hook", () => {
 		expect(sendPasswordResetOTP).not.toHaveBeenCalled();
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11297
+ */
+describe("phone-number storeOTP", () => {
+	const storageModes = [
+		["hashed", "hashed"],
+		["encrypted", "encrypted"],
+		[
+			"a custom hasher",
+			// Base64 of ASCII digits starts every 4-character group with "M", so
+			// the stored value never contains the 6-digit code.
+			{ hash: async (otp: string) => `custom:hash:${btoa(otp)}` },
+		],
+		[
+			"a custom encryptor",
+			{
+				encrypt: async (otp: string) => `custom:enc:${btoa(otp)}`,
+				decrypt: async (value: string) =>
+					atob(value.slice("custom:enc:".length)),
+			},
+		],
+	] as const;
+
+	async function setup(
+		storeOTP: NonNullable<Parameters<typeof phoneNumber>[0]>["storeOTP"],
+		options: { requireVerification?: boolean } = {},
+	) {
+		const sent: string[] = [];
+		const resetCodes: string[] = [];
+		const { auth, client, db } = await getTestInstance(
+			{
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code }) {
+							sent.push(code);
+						},
+						async sendPasswordResetOTP({ code }) {
+							resetCodes.push(code);
+						},
+						storeOTP,
+						requireVerification: options.requireVerification,
+						signUpOnVerification: {
+							getTempEmail: (phoneNumber) => `${phoneNumber}@example.com`,
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [phoneNumberClient()] } },
+		);
+		const ctx = await auth.$context;
+		const storedValue = async (identifier: string) =>
+			(await ctx.internalAdapter.findVerificationValue(identifier))?.value;
+		return { auth, client, db, ctx, sent, resetCodes, storedValue };
+	}
+
+	it.for(storageModes)(
+		"keeps the code out of the stored row and verifies it with %s",
+		async ([, storeOTP]) => {
+			const { client, sent, storedValue } = await setup(storeOTP);
+			const number = "+15550001001";
+
+			await client.phoneNumber.sendOtp({ phoneNumber: number });
+			const code = sent[0]!;
+			const stored = await storedValue(`phone-number-otp-${number}`);
+
+			expect(code).toMatch(/^\d{6}$/);
+			expect(stored).toMatch(/:0$/);
+			expect(stored).not.toContain(code);
+
+			const res = await client.phoneNumber.verify({
+				phoneNumber: number,
+				code,
+			});
+			expect(res.data?.status).toBe(true);
+			expect(await storedValue(`phone-number-otp-${number}`)).toBeUndefined();
+		},
+	);
+
+	it.for(storageModes)(
+		"counts a wrong code without changing the stored code with %s",
+		async ([, storeOTP]) => {
+			const { client, sent, storedValue } = await setup(storeOTP);
+			const number = "+15550001002";
+
+			await client.phoneNumber.sendOtp({ phoneNumber: number });
+			const code = sent[0]!;
+			const stored = await storedValue(`phone-number-otp-${number}`);
+			const wrong = code === "000000" ? "111111" : "000000";
+
+			const rejected = await client.phoneNumber.verify({
+				phoneNumber: number,
+				code: wrong,
+			});
+			expect(rejected.error?.code).toBe("INVALID_OTP");
+			expect(await storedValue(`phone-number-otp-${number}`)).toBe(
+				stored!.replace(/:0$/, ":1"),
+			);
+
+			const res = await client.phoneNumber.verify({
+				phoneNumber: number,
+				code,
+			});
+			expect(res.data?.status).toBe(true);
+		},
+	);
+
+	it.for(storageModes)(
+		"resets the password with a stored reset code with %s",
+		async ([, storeOTP]) => {
+			const { client, db, resetCodes, storedValue } = await setup(storeOTP);
+			const number = "+15550001003";
+			const signUp = await client.signUp.email({
+				email: "store-otp-reset@example.com",
+				password: "password123",
+				name: "reset",
+			});
+			await db.update({
+				model: "user",
+				where: [{ field: "id", value: signUp.data!.user.id }],
+				update: { phoneNumber: number, phoneNumberVerified: true },
+			});
+
+			await client.phoneNumber.requestPasswordReset({ phoneNumber: number });
+			const code = resetCodes[0]!;
+			expect(await storedValue(`phone-number-reset-${number}`)).not.toContain(
+				code,
+			);
+
+			const res = await client.phoneNumber.resetPassword({
+				phoneNumber: number,
+				otp: code,
+				newPassword: "new-password-123",
+			});
+			expect(res.data?.status).toBe(true);
+			expect(await storedValue(`phone-number-reset-${number}`)).toBeUndefined();
+			const signIn = await client.signIn.phoneNumber({
+				phoneNumber: number,
+				password: "new-password-123",
+			});
+			expect(signIn.data?.token).toBeDefined();
+		},
+	);
+
+	it("keeps the code out of the row written when an unverified number signs in", async () => {
+		const { client, db, sent, storedValue } = await setup("hashed", {
+			requireVerification: true,
+		});
+		const number = "+15550001004";
+		const signUp = await client.signUp.email({
+			email: "store-otp-sign-in@example.com",
+			password: "password123",
+			name: "sign-in",
+		});
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: signUp.data!.user.id }],
+			update: { phoneNumber: number, phoneNumberVerified: false },
+		});
+
+		const signIn = await client.signIn.phoneNumber({
+			phoneNumber: number,
+			password: "password123",
+		});
+		expect(signIn.error?.code).toBe("PHONE_NUMBER_NOT_VERIFIED");
+		const code = sent[0]!;
+		expect(code).toMatch(/^\d{6}$/);
+		expect(await storedValue(`phone-number-otp-${number}`)).not.toContain(code);
+
+		const res = await client.phoneNumber.verify({ phoneNumber: number, code });
+		expect(res.data?.status).toBe(true);
+	});
+
+	it("rejects a code stored before switching to encrypted storage as invalid", async () => {
+		const { client, ctx, sent, storedValue } = await setup("encrypted");
+		const number = "+15550001006";
+		const identifier = `phone-number-otp-${number}`;
+		await client.phoneNumber.sendOtp({ phoneNumber: number });
+		const code = sent[0]!;
+		// A code written while `storeOTP` was still "plain".
+		await ctx.internalAdapter.updateVerificationByIdentifier(identifier, {
+			value: `${code}:0`,
+		});
+
+		const res = await client.phoneNumber.verify({ phoneNumber: number, code });
+
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe("INVALID_OTP");
+		expect(await storedValue(identifier)).toBe(`${code}:1`);
+	});
+
+	it.for(storageModes)(
+		"sends only a usable code when concurrent sends collide with %s",
+		async ([, storeOTP]) => {
+			const number = "+15550001005";
+			let arrivals = 0;
+			let openBarrier: () => void = () => {};
+			const barrier = new Promise<void>((resolve) => {
+				openBarrier = resolve;
+			});
+			const sent: string[] = [];
+			const { auth, client } = await getTestInstance(
+				{
+					databaseHooks: {
+						verification: {
+							create: {
+								// Hold the first two inserts until both requests reach them.
+								async before() {
+									arrivals++;
+									if (arrivals === 2) openBarrier();
+									if (arrivals <= 2) await barrier;
+								},
+							},
+						},
+					},
+					plugins: [
+						phoneNumber({
+							async sendOTP({ code }) {
+								sent.push(code);
+							},
+							storeOTP,
+							signUpOnVerification: {
+								getTempEmail: (phoneNumber) => `${phoneNumber}@example.com`,
+							},
+						}),
+					],
+				},
+				{ clientOptions: { plugins: [phoneNumberClient()] } },
+			);
+
+			await Promise.all([
+				auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } }),
+				auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } }),
+			]);
+
+			// A recoverable code is sent again; a hashed one is replaced, so only
+			// the code from the send that stored last verifies.
+			expect(sent).toHaveLength(2);
+			for (const code of sent) expect(code).toMatch(/^\d{6}$/);
+			const verified: boolean[] = [];
+			for (const code of new Set(sent)) {
+				const res = await client.phoneNumber.verify({
+					phoneNumber: number,
+					code,
+				});
+				verified.push(res.data?.status === true);
+			}
+			expect(verified.filter(Boolean)).toHaveLength(1);
+		},
+	);
+});

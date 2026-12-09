@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { StoreOTPOption } from "../../utils/otp-storage";
 
 type WithRequired<T, K extends keyof T> = T & { [P in K]-?: T[P] };
 
@@ -76,18 +77,7 @@ export interface EmailOTPOptions {
 	 *
 	 * @default "plain"
 	 */
-	storeOTP?:
-		| (
-				| "hashed"
-				| "plain"
-				| "encrypted"
-				| { hash: (otp: string) => Promise<string> }
-				| {
-						encrypt: (otp: string) => Promise<string>;
-						decrypt: (otp: string) => Promise<string>;
-				  }
-		  )
-		| undefined;
+	storeOTP?: StoreOTPOption | undefined;
 	/**
 	 * Strategy for handling OTP when the user requests a new OTP
 	 * while an existing one is still valid.

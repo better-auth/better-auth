@@ -14,6 +14,12 @@ import {
 import { HIDE_METADATA } from "../../utils";
 import { getDate } from "../../utils/date";
 import {
+	encodeOTP,
+	matchesStoredOTP,
+	revealStoredOTP,
+	splitAtLastColon,
+} from "../../utils/otp-storage";
+import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
 	resetCredentialPassword,
@@ -955,7 +961,7 @@ async function verifyPhoneNumberOTP(
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
 	}
 
-	const [otpValue, rawAttempts] = consumed.value.split(":");
+	const [otpValue, rawAttempts] = splitAtLastColon(consumed.value);
 	const attempts = parseVerificationAttempts(rawAttempts);
 	if (attempts >= allowedAttempts) {
 		throw APIError.from(
@@ -972,7 +978,7 @@ async function verifyPhoneNumberOTP(
 			expiresAt: consumed.expiresAt,
 			createdAt: consumed.createdAt,
 		});
-	if (otpValue !== providedCode) {
+	if (!(await matchesStoredOTP(ctx, opts.storeOTP, otpValue, providedCode))) {
 		await writeBack(`${otpValue}:${attempts + 1}`);
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
 	}
@@ -997,7 +1003,7 @@ async function issuePhoneNumberOTP(
 ) {
 	const code = generateOTP(opts.otpLength);
 	const verification = {
-		value: `${code}:0`,
+		value: `${await encodeOTP(ctx, opts.storeOTP, code)}:0`,
 		identifier,
 		expiresAt: getDate(opts.expiresIn, "sec"),
 	};
@@ -1007,11 +1013,17 @@ async function issuePhoneNumberOTP(
 	if (!stored) return null;
 	if (stored.value === verification.value) return code;
 
-	const [storedCode, attempts] = stored.value.split(":");
+	// A concurrent send stored its code first. Send that code again when it can
+	// be recovered; a hashed code cannot, so this send replaces it.
+	const [storedCode, attempts] = splitAtLastColon(stored.value);
 	const reusable =
 		stored.expiresAt >= new Date() &&
 		parseVerificationAttempts(attempts) < (opts.allowedAttempts ?? 3);
-	if (reusable && storedCode) return storedCode;
+	const reusedCode =
+		reusable && storedCode
+			? await revealStoredOTP(ctx, opts.storeOTP, storedCode)
+			: null;
+	if (reusedCode) return reusedCode;
 	const replaced =
 		await ctx.context.internalAdapter.updateVerificationByIdentifier(
 			identifier,
