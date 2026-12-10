@@ -788,55 +788,6 @@ describe("invitation teamId must belong to the invitation's organization", async
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/12698
 	 */
-	it("clears a removed team from a pending invitation past the default findMany limit", async () => {
-		const { auth, signInWithTestUser, db } = await getTestInstance({
-			advanced: { database: { defaultFindManyLimit: 2 } },
-			plugins: [organization({ teams: { enabled: true } })],
-		});
-		const { headers } = await signInWithTestUser();
-		const org = await auth.api.createOrganization({
-			headers,
-			body: { name: "Org A", slug: "org-a" },
-		});
-		const team = await auth.api.createTeam({
-			headers,
-			body: { name: "Team A", organizationId: org!.id },
-		});
-		await auth.api.createTeam({
-			headers,
-			body: { name: "Team B", organizationId: org!.id },
-		});
-		for (const email of ["a@example.com", "b@example.com"]) {
-			await auth.api.createInvitation({
-				headers,
-				body: { organizationId: org!.id, email, role: "member" },
-			});
-		}
-		await auth.api.createInvitation({
-			headers,
-			body: {
-				organizationId: org!.id,
-				email: "c@example.com",
-				role: "member",
-				teamId: team.id,
-			},
-		});
-
-		await auth.api.removeTeam({
-			headers,
-			body: { teamId: team.id, organizationId: org!.id },
-		});
-
-		const invitation = await db.findOne({
-			model: "invitation",
-			where: [{ field: "email", value: "c@example.com" }],
-		});
-		expect(invitation).toMatchObject({ status: "pending", teamId: null });
-	});
-
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/12698
-	 */
 	it("clears a removed team from every pending invitation naming it past the default findMany limit", async () => {
 		const { auth, signInWithTestUser, db } = await getTestInstance({
 			advanced: { database: { defaultFindManyLimit: 2 } },
@@ -855,8 +806,16 @@ describe("invitation teamId must belong to the invitation's organization", async
 			headers,
 			body: { name: "Team B", organizationId: org!.id },
 		});
-		const emails = ["a@example.com", "b@example.com", "c@example.com"];
-		for (const email of emails) {
+		await auth.api.createInvitation({
+			headers,
+			body: {
+				organizationId: org!.id,
+				email: "other@example.com",
+				role: "member",
+			},
+		});
+		const teamEmails = ["a@example.com", "b@example.com", "c@example.com"];
+		for (const email of teamEmails) {
 			await auth.api.createInvitation({
 				headers,
 				body: {
@@ -881,7 +840,11 @@ describe("invitation teamId must belong to the invitation's organization", async
 		expect(
 			invitations.sort((a, b) => a.email.localeCompare(b.email)),
 		).toMatchObject(
-			emails.map((email) => ({ email, status: "pending", teamId: null })),
+			[...teamEmails, "other@example.com"].map((email) => ({
+				email,
+				status: "pending",
+				teamId: null,
+			})),
 		);
 	});
 

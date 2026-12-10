@@ -1,6 +1,9 @@
 import type { GenerateIdFn, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { runWithTransaction } from "@better-auth/core/context";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import {
@@ -460,7 +463,9 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 						)
 					: (ctx.context.orgOptions.invitationLimit ?? 100);
 
-			const pendingInvitationCount = await ctx.context.adapter.count({
+			const pendingInvitationCount = await (
+				await getCurrentAdapter(ctx.context.adapter)
+			).count({
 				model: "invitation",
 				where: [
 					{ field: "organizationId", value: organizationId },

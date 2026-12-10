@@ -1,5 +1,6 @@
 import type { LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { whereOperators } from "@better-auth/core/db/adapter";
 import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
@@ -377,7 +378,7 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 					);
 				}
 				const members = await findAllPages<Member>(
-					ctx.context.adapter,
+					await getCurrentAdapter(ctx.context.adapter),
 					{
 						model: "member",
 						where: [
@@ -647,7 +648,7 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 
 			if (updaterIsCreator && memberIsUpdatingThemselves) {
 				const members = await findAllPages<Member>(
-					ctx.context.adapter,
+					await getCurrentAdapter(ctx.context.adapter),
 					{
 						model: "member",
 						where: [
@@ -918,7 +919,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			const isOwnerLeaving = parseRoleList(member.role).includes(creatorRole);
 			if (isOwnerLeaving) {
 				const members = await findAllPages<Member>(
-					ctx.context.adapter,
+					await getCurrentAdapter(ctx.context.adapter),
 					{
 						model: "member",
 						where: [

@@ -146,7 +146,9 @@ export const createTeam = <O extends OrganizationOptions>(options: O) => {
 				}
 			}
 
-			const teamCount = await ctx.context.adapter.count({
+			const teamCount = await (
+				await getCurrentAdapter(ctx.context.adapter)
+			).count({
 				model: "team",
 				where: [{ field: "organizationId", value: organizationId }],
 			});

@@ -1,4 +1,5 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { APIError } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, requestOnlySessionMiddleware } from "../../../api";
@@ -135,7 +136,9 @@ export const createOrganization = <O extends OrganizationOptions>(
 			}
 			const adapter = getOrgAdapter<O>(ctx.context, options as O);
 
-			const organizationCount = await ctx.context.adapter.count({
+			const organizationCount = await (
+				await getCurrentAdapter(ctx.context.adapter)
+			).count({
 				model: "member",
 				where: [{ field: "userId", value: user.id }],
 			});

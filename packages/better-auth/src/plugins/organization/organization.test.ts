@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { runWithTransaction } from "@better-auth/core/context";
 import { APIError } from "@better-auth/core/error";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import { memoryAdapter } from "@better-auth/memory-adapter";
@@ -2081,6 +2082,7 @@ describe("limits past the default findMany limit", () => {
 			advanced: { database: { defaultFindManyLimit: 2 } },
 			plugins: [organization({ organizationLimit: 3 })],
 		});
+		const { adapter } = await auth.$context;
 		const { headers } = await signInWithTestUser();
 		const create = (slug: string) =>
 			auth.api.createOrganization({
@@ -2089,12 +2091,14 @@ describe("limits past the default findMany limit", () => {
 			});
 		await create("first");
 		await create("second");
-		await create("third");
 
-		await expect(create("fourth")).rejects.toThrow(
-			ORGANIZATION_ERROR_CODES
-				.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS.message,
-		);
+		await runWithTransaction(adapter, async () => {
+			await create("third");
+			await expect(create("fourth")).rejects.toThrow(
+				ORGANIZATION_ERROR_CODES
+					.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS.message,
+			);
+		});
 	});
 });
 
@@ -2102,7 +2106,7 @@ describe("limits past the default findMany limit", () => {
  * @see https://github.com/better-auth/better-auth/issues/12053
  */
 describe("owner checks past the default findMany limit", () => {
-	async function createOrganizationWithLateOwner(fillerRole = "member") {
+	async function createOrganizationWithLateOwner() {
 		const { auth, signInWithTestUser } = await getTestInstance({
 			advanced: { database: { defaultFindManyLimit: 2 } },
 			plugins: [organization({ membershipLimit: 2 })],
@@ -2128,8 +2132,9 @@ describe("owner checks past the default findMany limit", () => {
 				},
 			});
 		};
-		await addMember("first", fillerRole);
-		await addMember("second", fillerRole);
+		await addMember("member-filler", "member");
+		await addMember("first", "owner-billing");
+		await addMember("second", "owner-billing");
 		const lateOwner = await addMember("late-owner", "owner");
 		return {
 			auth,
@@ -2174,46 +2179,6 @@ describe("owner checks past the default findMany limit", () => {
 		});
 
 		expect(result).toMatchObject({ role: "admin" });
-	});
-
-	describe("when earlier members hold roles that contain the owner role name", () => {
-		const fillerRole = "owner-billing";
-
-		it("lets an owner remove another owner", async () => {
-			const { auth, headers, organizationId, lateOwnerId } =
-				await createOrganizationWithLateOwner(fillerRole);
-
-			const result = await auth.api.removeMember({
-				headers,
-				body: { organizationId, memberIdOrEmail: lateOwnerId },
-			});
-
-			expect(result?.member).toMatchObject({ id: lateOwnerId, role: "owner" });
-		});
-
-		it("lets an owner leave", async () => {
-			const { auth, headers, organizationId, ownMemberId } =
-				await createOrganizationWithLateOwner(fillerRole);
-
-			const result = await auth.api.leaveOrganization({
-				headers,
-				body: { organizationId },
-			});
-
-			expect(result).toMatchObject({ id: ownMemberId });
-		});
-
-		it("lets an owner give up the owner role", async () => {
-			const { auth, headers, organizationId, ownMemberId } =
-				await createOrganizationWithLateOwner(fillerRole);
-
-			const result = await auth.api.updateMemberRole({
-				headers,
-				body: { organizationId, memberId: ownMemberId, role: "admin" },
-			});
-
-			expect(result).toMatchObject({ role: "admin" });
-		});
 	});
 
 	it("removes an owner from a 150-member organization in statements of at most 100 bound parameters", async () => {
