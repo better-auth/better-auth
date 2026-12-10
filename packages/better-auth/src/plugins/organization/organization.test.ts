@@ -1,6 +1,9 @@
+import { DatabaseSync } from "node:sqlite";
 import { APIError } from "@better-auth/core/error";
+import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import type { Prettify } from "better-call";
+import { Kysely } from "kysely";
 import {
 	afterEach,
 	beforeAll,
@@ -11,12 +14,14 @@ import {
 	onTestFinished,
 	vi,
 } from "vitest";
+import { betterAuth } from "../../auth/full";
 import type {
 	BetterFetchError,
 	PreinitializedWritableAtom,
 } from "../../client";
 import { createAuthClient } from "../../client";
 import { parseSetCookieHeader } from "../../cookies";
+import { getMigrations } from "../../db/get-migration";
 import { nextCookies } from "../../integrations/next-js";
 import { getTestInstance } from "../../test-utils/test-instance";
 import type { User } from "../../types";
@@ -24,6 +29,7 @@ import type { PrettifyDeep } from "../../types/helper";
 import { isAPIError } from "../../utils/is-api-error";
 import { createAccessControl } from "../access";
 import { admin } from "../admin";
+import { bearer } from "../bearer";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "./access";
 import { inferOrgAdditionalFields, organizationClient } from "./client";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
@@ -2208,6 +2214,71 @@ describe("owner checks past the default findMany limit", () => {
 
 			expect(result).toMatchObject({ role: "admin" });
 		});
+	});
+
+	it("removes an owner from a 150-member organization in statements of at most 100 bound parameters", async () => {
+		// Cloudflare D1 rejects a statement with more than 100 bound parameters.
+		let trackParameters = false;
+		let maxParameters = 0;
+		const db = new Kysely({
+			dialect: new NodeSqliteDialect({
+				database: new DatabaseSync(":memory:"),
+			}),
+			log(event) {
+				if (!trackParameters) return;
+				maxParameters = Math.max(maxParameters, event.query.parameters.length);
+			},
+		});
+		const options = {
+			baseURL: "http://localhost:3000",
+			secret: "better-auth-secret-that-is-long-enough-for-validation-test",
+			database: { db, type: "sqlite" as const },
+			emailAndPassword: { enabled: true },
+			plugins: [bearer(), organization({ membershipLimit: 200 })],
+		};
+		const { runMigrations } = await getMigrations(options);
+		await runMigrations();
+		const auth = betterAuth(options);
+		const { adapter } = await auth.$context;
+
+		const signedUp = await auth.api.signUpEmail({
+			body: { email: "owner@example.com", password: "password", name: "Owner" },
+		});
+		const headers = new Headers({ authorization: `Bearer ${signedUp.token}` });
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Organization", slug: "organization" },
+		});
+		const addMember = async (name: string, role: string) => {
+			const user = await adapter.create<{ id: string }>({
+				model: "user",
+				data: { email: `${name}@example.com`, name },
+			});
+			return adapter.create<{ id: string }>({
+				model: "member",
+				data: {
+					organizationId: org.id,
+					userId: user.id,
+					role,
+					createdAt: new Date(),
+				},
+			});
+		};
+		for (let i = 0; i < 148; i++) {
+			await addMember(`member-${i}`, "member");
+		}
+		const secondOwner = await addMember("second-owner", "owner");
+
+		trackParameters = true;
+		const result = await auth.api.removeMember({
+			headers,
+			body: { organizationId: org.id, memberIdOrEmail: secondOwner.id },
+		});
+		trackParameters = false;
+
+		expect(result?.member).toMatchObject({ id: secondOwner.id, role: "owner" });
+		expect(maxParameters).toBeGreaterThan(0);
+		expect(maxParameters).toBeLessThanOrEqual(100);
 	});
 });
 
