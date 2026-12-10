@@ -327,6 +327,9 @@ Changing `storeOTP` invalidates codes already sent, so users with a pending code
 
 ```ts title="auth.ts"
 phoneNumber({
+    sendOTP: ({ phoneNumber, code }, ctx) => {
+        // Send the code via SMS
+    },
     storeOTP: "encrypted", // [!code highlight]
 })
 ```
