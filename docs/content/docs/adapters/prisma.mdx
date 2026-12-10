@@ -176,7 +176,7 @@ npx prisma generate
 
 On SQL Server, a bare `String` field holds at most 1,000 characters, which OAuth tokens can exceed. If your `Account` model has bare `accessToken`, `refreshToken`, or `idToken` fields, add `@db.NVarChar(Max)` to them, then create and apply a migration.
 
-On MySQL, `generate` adds `@db.Text` to new list and JSON fields, except IDs, references, and fields that are unique or indexed. A bare `String` field holds at most 191 characters, which a few OAuth redirect URIs can exceed. If your schema has bare list or JSON fields, add `@db.Text` to them and remove any `@default(...)`, because MySQL rejects defaults on `TEXT` columns. Then create and apply a migration.
+On MySQL, a bare `String` field holds at most 191 characters, which list and JSON fields such as OAuth redirect URIs can exceed. Add `@db.Text` to those fields and remove any `@default(...)` on them, then create and apply a migration.
 
 ## Joins
 
