@@ -3003,7 +3003,7 @@ describe("SSO domain lookup past default findMany limit", () => {
 		);
 	});
 
-	it("pages past 100 providers to find comma-separated and subdomain matches", async () => {
+	it("finds comma-separated and subdomain matches when more than 100 providers exist", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(
 			{
 				trustedOrigins: ["https://idp.example.com"],
@@ -3180,5 +3180,296 @@ describe("SSO domain lookup past default findMany limit", () => {
 		expect(unverifiedRes.error?.message).toBe(
 			"Provider domain has not been verified",
 		);
+	});
+
+	it("bounds fallback findMany calls on domain miss with more than 200 providers", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		for (let i = 0; i < 205; i++) {
+			const providerId = `provider-${String(i).padStart(3, "0")}`;
+			await context.adapter.create({
+				model: "ssoProvider",
+				data: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain: `tenant-${i}.example.com`,
+					userId: user.id,
+					oidcConfig: JSON.stringify(makeOidcConfig(providerId)),
+				},
+			});
+		}
+
+		const findManySpy = vi.spyOn(context.adapter, "findMany");
+
+		const res = await client.signIn.sso({
+			email: "nobody@missing.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(res.error?.status).toBe(404);
+		expect(res.error?.message).toBe("No provider found for the issuer");
+
+		const ssoCalls = findManySpy.mock.calls
+			.map(([params]) => params)
+			.filter((params) => params.model === "ssoProvider");
+		expect(ssoCalls.length).toBeGreaterThan(0);
+		expect(ssoCalls.length).toBeLessThanOrEqual(8);
+		for (const params of ssoCalls) {
+			expect(params.limit).toBe(100);
+			expect(params.offset).toBeUndefined();
+			expect(params.where).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						field: "domain",
+						operator: "contains",
+					}),
+				]),
+			);
+		}
+
+		findManySpy.mockClear();
+
+		const deepRes = await client.signIn.sso({
+			email: "nobody@a.b.c.d.e.f.g.h.i.j.missing.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(deepRes.error?.status).toBe(404);
+		expect(deepRes.error?.message).toBe("No provider found for the issuer");
+
+		const deepCalls = findManySpy.mock.calls
+			.map(([params]) => params)
+			.filter((params) => params.model === "ssoProvider");
+		expect(deepCalls.length).toBe(8);
+		for (const params of deepCalls) {
+			expect(params.limit).toBe(100);
+			expect(params.offset).toBeUndefined();
+			expect(params.where).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						field: "domain",
+						operator: "contains",
+					}),
+				]),
+			);
+		}
+	});
+
+	it("matches a specific suffix before a crowded short suffix", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		for (let i = 0; i < 105; i++) {
+			const providerId = `provider-${String(i).padStart(3, "0")}`;
+			await context.adapter.create({
+				model: "ssoProvider",
+				data: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain: `tenant-${i}.co.uk`,
+					userId: user.id,
+					oidcConfig: JSON.stringify(makeOidcConfig(providerId)),
+				},
+			});
+		}
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "zz-acme",
+				issuer: "https://idp.example.com/zz-acme",
+				domain: "acme.co.uk",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("zz-acme")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "user@sub.acme.co.uk",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain("https://idp.example.com/zz-acme/authorize");
+		expect(res.url).toContain(
+			encodeURIComponent("http://localhost:3000/api/auth/sso/callback/zz-acme"),
+		);
+	});
+
+	it("matches mixed-case and spaced comma-separated domains past row 100", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		for (let i = 0; i < 105; i++) {
+			const providerId = `provider-${String(i).padStart(3, "0")}`;
+			await context.adapter.create({
+				model: "ssoProvider",
+				data: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain: `tenant-${i}.example.org`,
+					userId: user.id,
+					oidcConfig: JSON.stringify(makeOidcConfig(providerId)),
+				},
+			});
+		}
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "zz-mixed-case",
+				issuer: "https://idp.example.com/zz-mixed-case",
+				domain: "Primary.Example.org,  Paged.Example.org",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("zz-mixed-case")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "user@paged.example.org",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/zz-mixed-case/authorize",
+		);
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/zz-mixed-case",
+			),
+		);
+	});
+
+	it("prefers a more specific suffix over a broader parent domain with a lower providerId", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "a-parent",
+				issuer: "https://idp.example.com/a-parent",
+				domain: "example.net",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("a-parent")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "z-child",
+				issuer: "https://idp.example.com/z-child",
+				domain: "other.test,team.example.net",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("z-child")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "user@team.example.net",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain("https://idp.example.com/z-child/authorize");
+		expect(res.url).toContain(
+			encodeURIComponent("http://localhost:3000/api/auth/sso/callback/z-child"),
+		);
+	});
+
+	it("skips fallback findMany queries when the domain contains SQL LIKE wildcards", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "provider-a",
+				issuer: "https://idp.example.com/provider-a",
+				domain: "alpha.example.com",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("provider-a")),
+			},
+		});
+
+		const findManySpy = vi.spyOn(context.adapter, "findMany");
+
+		for (const input of [
+			{ domain: "%", callbackURL: "/dashboard" },
+			{ email: "x@%.com", callbackURL: "/dashboard" },
+		]) {
+			const res = await client.signIn.sso(input);
+			expect(res.error?.status).toBe(404);
+			expect(res.error?.message).toBe("No provider found for the issuer");
+		}
+
+		const ssoCalls = findManySpy.mock.calls
+			.map(([params]) => params)
+			.filter((params) => params.model === "ssoProvider");
+		expect(ssoCalls).toHaveLength(0);
 	});
 });

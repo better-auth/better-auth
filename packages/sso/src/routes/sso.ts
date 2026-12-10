@@ -117,6 +117,7 @@ const BUILT_IN_ACCOUNT_PROVIDER_IDS = [
 ] as const;
 
 const SSO_PROVIDER_PAGE_SIZE = 100;
+const MAX_DOMAIN_SUFFIXES = 8;
 
 /**
  * Builds the OIDC redirect URI. Uses the shared `redirectURI` option
@@ -1122,29 +1123,41 @@ export const signInSSO = (options?: SSOOptions) => {
 							where: [{ field: "domain", value: domain }],
 						}),
 					);
-					// If not found, page through providers for comma-separated or subdomain matches
+					// One bounded read per domain suffix, most specific first, so short
+					// suffixes such as `co.uk` cannot fill the limit before the real
+					// match. LIKE wildcards cannot appear in a matching hostname.
 					if (!provider) {
-						let offset = 0;
-						while (true) {
-							const page = await ctx.context.adapter.findMany<
-								SSOProvider<SSOOptions>
-							>({
-								model: "ssoProvider",
-								sortBy: { field: "providerId", direction: "asc" },
-								limit: SSO_PROVIDER_PAGE_SIZE,
-								offset,
-							});
-							const matchingProvider = page.find((p) =>
-								domainMatches(domain, p.domain),
-							);
-							if (matchingProvider) {
-								provider = parseProvider(matchingProvider);
-								break;
+						const search = domain.trim().toLowerCase();
+						if (search && !/[%_\\]/.test(search)) {
+							const labels = search
+								.split(".")
+								.filter(Boolean)
+								.slice(-MAX_DOMAIN_SUFFIXES);
+							for (let i = 0; i < labels.length; i++) {
+								const suffix = labels.slice(i).join(".");
+								const candidates = await ctx.context.adapter.findMany<
+									SSOProvider<SSOOptions>
+								>({
+									model: "ssoProvider",
+									where: [
+										{
+											field: "domain",
+											operator: "contains",
+											value: suffix,
+											mode: "insensitive",
+										},
+									],
+									sortBy: { field: "providerId", direction: "asc" },
+									limit: SSO_PROVIDER_PAGE_SIZE,
+								});
+								const matchingProvider = candidates.find((p) =>
+									domainMatches(domain, p.domain),
+								);
+								if (matchingProvider) {
+									provider = parseProvider(matchingProvider);
+									break;
+								}
 							}
-							if (page.length < SSO_PROVIDER_PAGE_SIZE) {
-								break;
-							}
-							offset += page.length;
 						}
 					}
 				}
