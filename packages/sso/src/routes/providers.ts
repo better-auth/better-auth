@@ -574,14 +574,16 @@ export const listSSOProviders = (options?: SSOOptions) => {
 
 			const defaultPageSize =
 				ctx.context.options.advanced?.database?.defaultFindManyLimit;
-			const userProviders = await findAllPages<SSOProviderRecord>(
-				ctx.context.adapter,
-				{
-					model: "ssoProvider",
-					where: [{ field: "userId", value: userId }],
-				},
-				{ defaultPageSize },
-			);
+			const userProviders = (
+				await findAllPages<SSOProviderRecord>(
+					ctx.context.adapter,
+					{
+						model: "ssoProvider",
+						where: [{ field: "userId", value: userId }],
+					},
+					{ defaultPageSize },
+				)
+			).filter((p) => p.userId === userId);
 
 			let accessibleProviders = userProviders;
 
@@ -590,22 +592,28 @@ export const listSSOProviders = (options?: SSOOptions) => {
 
 				const orgAccessibleProviders: SSOProviderRecord[] = [];
 				for (const organizationIds of chunkArray([...adminOrgIds])) {
-					orgAccessibleProviders.push(
-						...(await findAllPages<SSOProviderRecord>(
-							ctx.context.adapter,
-							{
-								model: "ssoProvider",
-								where: [
-									{
-										field: "organizationId",
-										value: organizationIds,
-										operator: "in",
-									},
-								],
-							},
-							{ defaultPageSize },
-						)),
+					const chunk = await findAllPages<SSOProviderRecord>(
+						ctx.context.adapter,
+						{
+							model: "ssoProvider",
+							where: [
+								{
+									field: "organizationId",
+									value: organizationIds,
+									operator: "in",
+								},
+							],
+						},
+						{ defaultPageSize },
 					);
+					for (const provider of chunk) {
+						if (
+							provider.organizationId &&
+							adminOrgIds.has(provider.organizationId)
+						) {
+							orgAccessibleProviders.push(provider);
+						}
+					}
 				}
 
 				accessibleProviders = [

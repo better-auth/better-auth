@@ -836,13 +836,24 @@ describe("SSO provider read endpoints", () => {
 			const callerId = data.user.find(
 				(user) => user.email === "owner@example.com",
 			)!.id;
-			// Memberships in other organizations come before the admin membership.
+			// Deterministic IDs place caller-org on page 2 of memberships and chunk 2 of admin orgs.
+			const callerMembership = (
+				data.member as Array<{
+					id: string;
+					userId: string;
+					organizationId: string;
+				}>
+			).find(
+				(member) =>
+					member.userId === callerId && member.organizationId === org!.id,
+			)!;
+			callerMembership.id = "zzzz-caller-org-membership";
 			data.member.unshift(
 				...Array.from({ length: 100 }, (_, i) => ({
-					id: `other-membership-${i}`,
+					id: `0000-admin-membership-${String(i).padStart(3, "0")}`,
 					organizationId: `other-org-${i}`,
 					userId: callerId,
-					role: "member",
+					role: "admin",
 					createdAt: new Date(),
 				})),
 			);
@@ -856,7 +867,9 @@ describe("SSO provider read endpoints", () => {
 				domain: "example.com",
 				...owner,
 			});
+			const expectedProviderIds: string[] = [];
 			for (let i = 0; i < 101; i++) {
+				expectedProviderIds.push(`personal-${i}`, `org-${i}`);
 				data.ssoProvider.push(
 					provider(`personal-${i}`, { userId: callerId }),
 					provider(`org-${i}`, {
@@ -868,7 +881,9 @@ describe("SSO provider read endpoints", () => {
 
 			const response = await auth.api.listSSOProviders({ headers });
 
-			expect(response.providers).toHaveLength(202);
+			expect(
+				response.providers.map((provider) => provider.providerId).sort(),
+			).toEqual(expectedProviderIds.sort());
 		});
 	});
 
