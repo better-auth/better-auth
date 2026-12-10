@@ -30,11 +30,11 @@ const isRsaAlg = (alg: JWSAlgorithms | undefined): alg is "RS256" | "PS256" =>
 	alg === "RS256" || alg === "PS256";
 
 /**
- * Algorithm a stored key signs with. Rows saved before the `alg` column carry
- * it in the key itself, except RSA keys, which fit both RS256 and PS256. For an
- * `alg`-less RSA key, resolves to `keyPairConfig.alg` when it is RS256 or
- * PS256, otherwise the first RS256 or PS256 entry in `keyPairConfigs`,
- * otherwise `"RS256"`.
+ * Algorithm a stored key signs with. Rows saved before the `alg` column fall
+ * back to the public key: an ML-DSA key's own `alg`, an EC or OKP key's curve,
+ * and otherwise `keyPairConfig.alg`. An RSA key fits both RS256 and PS256, so it
+ * resolves to `keyPairConfig.alg` when that is RS256 or PS256, otherwise the
+ * first RS256 or PS256 entry in `keyPairConfigs`, otherwise `"RS256"`.
  */
 export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 	if (key.alg) return key.alg;
