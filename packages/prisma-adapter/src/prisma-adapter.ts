@@ -214,10 +214,12 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						return operator;
 				}
 			}
-			// Only postgresql and mongodb honor Prisma's `mode`, and only on strings.
+			// Only postgresql, cockroachdb, and mongodb honor Prisma's `mode`, and only on strings.
 			const isInsensitiveForPrisma = (w: Where) =>
 				w.mode === "insensitive" &&
-				(config.provider === "postgresql" || config.provider === "mongodb") &&
+				(config.provider === "postgresql" ||
+					config.provider === "cockroachdb" ||
+					config.provider === "mongodb") &&
 				(typeof w.value === "string" ||
 					(Array.isArray(w.value) &&
 						w.value.every((v) => typeof v === "string")));
@@ -1153,7 +1155,9 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "postgresql" ? true : false,
 			supportsArrays:
-				config.provider === "postgresql" || config.provider === "mongodb"
+				config.provider === "postgresql" ||
+				config.provider === "cockroachdb" ||
+				config.provider === "mongodb"
 					? true
 					: false,
 			transaction:

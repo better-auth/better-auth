@@ -27,6 +27,7 @@ import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
 	decryptStoredClientSecret,
 	getClient,
+	getClientSecretStorage,
 	getJwksSource,
 	getJwtPlugin,
 	isRedirectUriTransportAllowed,
@@ -882,7 +883,7 @@ async function verifyLogoutHint(
 			if (!client.clientSecret) return null;
 			const secret = await decryptStoredClientSecret(
 				ctx,
-				opts.storeClientSecret,
+				getClientSecretStorage(opts),
 				client.clientSecret,
 			);
 			const { payload: verifiedPayload } = await compactVerify(

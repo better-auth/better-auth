@@ -1,4 +1,4 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
@@ -6,7 +6,7 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
-import { isUniqueViolation } from "@better-auth/core/db/internal";
+import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { base64 } from "@better-auth/utils/base64";
@@ -84,6 +84,21 @@ type StoredChallengeValue = WebAuthnChallengeValue & {
  */
 const hashSessionToken = (token: string) =>
 	createHash("SHA-256", "base64urlnopad").digest(token);
+
+const listUserPasskeys = (
+	context: Pick<AuthContext, "adapter" | "options">,
+	userId: string,
+) =>
+	findAllPages<Passkey>(
+		context.adapter,
+		{
+			model: "passkey",
+			where: [{ field: "userId", value: userId }],
+		},
+		{
+			defaultPageSize: context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
 
 async function registrationSourceMatches(
 	source: StoredChallengeValue["registrationSource"],
@@ -856,15 +871,7 @@ export const generatePasskeyRegistrationOptions = (
 		async (ctx) => {
 			const { user, fromSession } = await resolveRegistrationUser(opts, ctx);
 			const sessionToken = ctx.context.session?.session?.token;
-			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
-				model: "passkey",
-				where: [
-					{
-						field: "userId",
-						value: user.id,
-					},
-				],
-			});
+			const userPasskeys = await listUserPasskeys(ctx.context, user.id);
 			// A session alone must not add the passkey that later confirms
 			// actions, so the first one needs the app's own check. Existing
 			// passkeys confirm later ones through the `stepUp` options below.
@@ -1085,15 +1092,7 @@ export const generatePasskeyAuthenticationOptions = (
 			const session = await getSessionFromCtx(ctx);
 			let userPasskeys: Passkey[] = [];
 			if (session) {
-				userPasskeys = await ctx.context.adapter.findMany<Passkey>({
-					model: "passkey",
-					where: [
-						{
-							field: "userId",
-							value: session.user.id,
-						},
-					],
-				});
+				userPasskeys = await listUserPasskeys(ctx.context, session.user.id);
 			}
 			const baseURLString =
 				typeof ctx.context.options.baseURL === "string"
@@ -1742,10 +1741,7 @@ export const generatePasskeyStepUpOptions = (
 		async (ctx) => {
 			assertStepUpEnabled(opts);
 			const { session, user } = ctx.context.session;
-			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
-				model: "passkey",
-				where: [{ field: "userId", value: user.id }],
-			});
+			const userPasskeys = await listUserPasskeys(ctx.context, user.id);
 			if (!userPasskeys.length) {
 				throw APIError.from(
 					"BAD_REQUEST",
@@ -1884,10 +1880,10 @@ export const listPasskeys = createAuthEndpoint(
 		},
 	},
 	async (ctx) => {
-		const passkeys = await ctx.context.adapter.findMany<Passkey>({
-			model: "passkey",
-			where: [{ field: "userId", value: ctx.context.session.user.id }],
-		});
+		const passkeys = await listUserPasskeys(
+			ctx.context,
+			ctx.context.session.user.id,
+		);
 		return ctx.json(passkeys, {
 			status: 200,
 		});

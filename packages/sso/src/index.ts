@@ -3,6 +3,7 @@ import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { XMLValidator } from "fast-xml-parser";
 import { SAML_SESSION_BY_ID_PREFIX } from "./constants";
 import { assignOrganizationByDomain } from "./linking";
+import { createOIDCJWKSCache } from "./oidc";
 import {
 	requestDomainVerification,
 	verifyDomain,
@@ -378,14 +379,15 @@ export function sso<O extends SSOOptions>(
 			const existing = ctx.skipOriginCheck;
 			const existingPaths = Array.isArray(existing) ? existing : [];
 			return {
-				...(existing !== true && {
-					context: {
+				context: {
+					...(existing !== true && {
 						skipOriginCheck: [
 							...existingPaths,
 							...SAML_SKIP_ORIGIN_CHECK_PATHS,
 						],
-					},
-				}),
+					}),
+					ssoOIDCJWKSCache: createOIDCJWKSCache(),
+				},
 				options: {
 					databaseHooks: {
 						session: {
