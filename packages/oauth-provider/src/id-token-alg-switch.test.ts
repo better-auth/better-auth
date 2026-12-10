@@ -131,6 +131,9 @@ async function exchangeCodeForIdToken(
 	return tokens.data.id_token;
 }
 
+/**
+ * @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata
+ */
 describe("ID token signing follows keyPairConfig.alg after a restart", () => {
 	it.for([
 		{
@@ -257,6 +260,86 @@ describe("ID token signing follows keyPairConfig.alg after a restart", () => {
 			expect(verifiedAfter.protectedHeader.alg).toBe(to.alg);
 		},
 	);
+
+	it("switches from a legacy alg-less RSA row to ES256 and keeps the old RSA key published as RS256", async () => {
+		const database = createDatabase();
+
+		const first = await bootServer(database, { alg: "RS256" }, false);
+		const { headers } = await first.signInWithTestUser();
+		const oauthClient = await first.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				token_endpoint_auth_method: "client_secret_post",
+				skip_consent: true,
+			},
+		});
+
+		const firstGrant = await issueAuthorizationCode(
+			first.client,
+			headers,
+			oauthClient,
+		);
+		const tokenBeforeSwitch = await exchangeCodeForIdToken(
+			first.client,
+			oauthClient,
+			firstGrant.code,
+			firstGrant.codeVerifier,
+		);
+		const beforeHeader = decodeProtectedHeader(tokenBeforeSwitch);
+		expect(beforeHeader.alg).toBe("RS256");
+
+		// Simulate a pre-1.7 persisted RSA row saved before the `alg` column existed.
+		expect(database.jwks).toHaveLength(1);
+		database.jwks[0]!.alg = null;
+
+		const second = await bootServer(database, { alg: "ES256" }, true);
+		const afterDiscovery = await second.auth.api.getOpenIdConfig();
+		expect(afterDiscovery.id_token_signing_alg_values_supported).toEqual([
+			"ES256",
+		]);
+
+		const secondGrant = await issueAuthorizationCode(
+			second.client,
+			headers,
+			oauthClient,
+		);
+		const tokenAfterSwitch = await exchangeCodeForIdToken(
+			second.client,
+			oauthClient,
+			secondGrant.code,
+			secondGrant.codeVerifier,
+		);
+		const afterHeader = decodeProtectedHeader(tokenAfterSwitch);
+		expect(afterHeader.alg).toBe("ES256");
+		expect(afterHeader.kid).toBeDefined();
+		expect(afterHeader.kid).not.toBe(beforeHeader.kid);
+
+		const jwksRes = await second.client.$fetch<JSONWebKeySet>("/jwks", {
+			method: "GET",
+		});
+		expect(jwksRes.data?.keys).toHaveLength(2);
+		expect(jwksRes.data?.keys).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ kid: beforeHeader.kid, alg: "RS256" }),
+				expect.objectContaining({ kid: afterHeader.kid, alg: "ES256" }),
+			]),
+		);
+
+		const localJwks = createLocalJWKSet(jwksRes.data!);
+		const verifiedBefore = await jwtVerify(tokenBeforeSwitch, localJwks, {
+			issuer,
+			audience: oauthClient.client_id,
+		});
+		expect(verifiedBefore.protectedHeader.alg).toBe("RS256");
+
+		const verifiedAfter = await jwtVerify(tokenAfterSwitch, localJwks, {
+			issuer,
+			audience: oauthClient.client_id,
+		});
+		expect(verifiedAfter.protectedHeader.alg).toBe("ES256");
+	});
 
 	it("verifies both ID tokens when two concurrent first exchanges run after an algorithm switch", async () => {
 		const database = createDatabase();

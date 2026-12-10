@@ -1110,7 +1110,7 @@ describe("jwtClient types", () => {
 
 describe("jwt - signing algorithm comes from the key", async () => {
 	const edKey = await generateKeyPair("EdDSA", { extractable: true });
-	const rsaKey = await generateKeyPair("RS256", { extractable: true });
+	const rsaKey = await generateKeyPair("PS256", { extractable: true });
 	const storage: Jwk[] = [
 		{
 			id: "ed-key",
@@ -1166,7 +1166,7 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		}
 		const headerSigned = await new SignJWT(decodeJwt(token))
 			.setProtectedHeader({
-				alg: "RS256",
+				alg: "PS256",
 				kid: "rsa-key-without-alg",
 				typ: SESSION_COOKIE_JWT_TYPE,
 			})

@@ -99,8 +99,9 @@ export interface SigningKeyOverrides {
  * without overrides this returns the most recently created live key matching
  * `keyPairConfig.alg`, minting one for the built-in keyring when none exists
  * so unpinned tokens follow configuration and OIDC discovery. A custom
- * `adapter.getJwks` keyring falls back to its newest live key because Better
- * Auth cannot assume it can mint into an operator-managed keyring.
+ * `adapter.getJwks` keyring falls back to its newest live key when none
+ * matches `keyPairConfig.alg`, and only mints through `createJwk` (using
+ * `adapter.createJwk` when provided) if `getJwks` returns no live key at all.
  */
 export async function resolveSigningKey(
 	ctx: GenericEndpointContext,
@@ -185,9 +186,11 @@ export async function resolveSigningKey(
 		// `keyPairConfig.alg`, matching what OIDC discovery advertises in
 		// `id_token_signing_alg_values_supported`. For the built-in keyring,
 		// falling through with `key = undefined` mints a key for `primaryAlg`
-		// while leaving older keys in the JWKS for verification. A custom
-		// `adapter.getJwks` keyring is operator-managed and may never return a
-		// minted key, so it keeps falling back to its newest live key.
+		// while leaving older keys in the JWKS for verification. With a custom
+		// `adapter.getJwks` keyring, if no live key matches `primaryAlg`, fall
+		// back to its newest live key; only when `getJwks` returns no live key
+		// at all does execution fall through to `createJwk` (which calls
+		// `adapter.createJwk` when provided).
 		const primaryAlg = getDefaultKeyAlg(options);
 		key = await adapter.getLatestKeyByAlg(ctx, primaryAlg);
 		if (!key && options?.adapter?.getJwks) {

@@ -4,7 +4,7 @@ import { decodeProtectedHeader, generateKeyPair } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { jwt } from ".";
-import { getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import { signJWT } from "./sign";
 import type { JWSAlgorithms, Jwk } from "./types";
 import { generateExportedKeyPair } from "./utils";
@@ -567,6 +567,63 @@ describe("pre-1.7 keys keep their own algorithm", () => {
 		).resolves.toMatchObject({ payload: { sub: "u1" } });
 		const jwks = await auth.api.getJwks();
 		expect(jwks.keys).toMatchObject([{ kid: legacy.id, alg: "PS256" }]);
+	});
+
+	it("resolves an alg-less RSA key only to an RSA algorithm across all fallback branches", async () => {
+		const { publicWebKey, privateWebKey } = await generateExportedKeyPair({
+			jwks: { keyPairConfig: { alg: "RS256" } },
+		});
+		const legacyRsaKey: Jwk = {
+			id: "legacy-rsa",
+			publicKey: JSON.stringify(publicWebKey),
+			privateKey: JSON.stringify(privateWebKey),
+			createdAt: new Date(),
+		};
+
+		// Branch 1: configured keyPairConfig.alg is RSA (RS256 or PS256).
+		expect(
+			getKeyAlg(legacyRsaKey, {
+				jwks: { keyPairConfig: { alg: "RS256" } },
+			}),
+		).toBe("RS256");
+		expect(
+			getKeyAlg(legacyRsaKey, {
+				jwks: { keyPairConfig: { alg: "PS256" } },
+			}),
+		).toBe("PS256");
+
+		// Branch 2: keyPairConfig.alg is non-RSA, keyPairConfigs lists an RSA alg.
+		expect(
+			getKeyAlg(legacyRsaKey, {
+				jwks: {
+					keyPairConfig: { alg: "ES256" },
+					keyPairConfigs: [
+						{ alg: "EdDSA" },
+						{ alg: "PS256" },
+						{ alg: "RS256" },
+					],
+				},
+			}),
+		).toBe("PS256");
+		expect(
+			getKeyAlg(legacyRsaKey, {
+				jwks: {
+					keyPairConfig: { alg: "ES256" },
+					keyPairConfigs: [{ alg: "RS256" }],
+				},
+			}),
+		).toBe("RS256");
+
+		// Branch 3: neither keyPairConfig nor keyPairConfigs specifies an RSA alg.
+		expect(
+			getKeyAlg(legacyRsaKey, {
+				jwks: {
+					keyPairConfig: { alg: "ES256" },
+					keyPairConfigs: [{ alg: "EdDSA" }],
+				},
+			}),
+		).toBe("RS256");
+		expect(getKeyAlg(legacyRsaKey)).toBe("RS256");
 	});
 });
 

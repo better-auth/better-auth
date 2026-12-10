@@ -294,6 +294,9 @@ describe("signJWT — unpinned tokens stay on the primary algorithm", () => {
 		expect(await ctx.adapter.findMany<Jwk>({ model: "jwks" })).toEqual([]);
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata
+	 */
 	it("mints a key for keyPairConfig.alg instead of reusing a stored key of another algorithm", async () => {
 		const { auth } = await getTestInstance({
 			plugins: [jwt(options)],
@@ -339,6 +342,9 @@ describe("signJWT — unpinned tokens stay on the primary algorithm", () => {
 		).resolves.toMatchObject({ payload: { sub: "u1" } });
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata
+	 */
 	it("verifies both tokens when two concurrent first signs run after switching keyPairConfig.alg", async () => {
 		const es256Options = {
 			jwks: {

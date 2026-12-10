@@ -723,8 +723,8 @@ A Better Auth 1.8 authorization server accepts only its issuer as the audience b
 
 This applies if you use the JWT plugin with the built-in JWKS store and have a live key in the database whose algorithm differs from `jwks.keyPairConfig.alg` (default `EdDSA`). On the next signature without an explicit algorithm override, including OAuth provider ID tokens and `/token` responses, Better Auth now mints a key for `keyPairConfig.alg` instead of continuing to sign with the older key. Before, a key of another algorithm kept signing even after you changed `keyPairConfig.alg`, permanently when it had no expiration, which could leave ID tokens signed with an algorithm outside OpenID Connect discovery's `id_token_signing_alg_values_supported`.
 
-* Existing keys stay in the JWKS until their `gracePeriod` ends, or indefinitely when they have no expiration, so tokens issued before the upgrade keep verifying.
-* Deployments with a custom `adapter.getJwks` keyring are unchanged. When the keyring has no live key for `keyPairConfig.alg`, Better Auth still signs with its newest live key.
+* Existing keys created with `rotationInterval` keep the `expiresAt` timestamp set at creation and stay published in the JWKS until `expiresAt` plus `gracePeriod`; keys without `expiresAt` stay published until removed, so tokens issued before the upgrade keep verifying.
+* Deployments with a custom `adapter.getJwks` keyring are unchanged. When `getJwks` has no live key for `keyPairConfig.alg`, Better Auth still signs with the newest live key it returns, and only mints through `createJwk` (using `adapter.createJwk` when provided) if `getJwks` returns no live key at all.
 
 **What to do:** check that `jwks.keyPairConfig.alg` matches the algorithm you want new tokens signed with before you upgrade. If you changed `keyPairConfig.alg` in the past while an older key kept signing, new tokens switch to the configured algorithm on upgrade. Make sure your verifiers accept both algorithms and refresh the JWKS on an unknown `kid`. See [Switching signing algorithms](/docs/plugins/jwt#switching-signing-algorithms).
 

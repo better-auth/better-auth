@@ -579,9 +579,9 @@ jwt({
 
 #### Switching signing algorithms
 
-With the built-in JWKS store, changing `jwks.keyPairConfig.alg` takes effect on the next signature. When no live key exists for the configured algorithm, Better Auth generates and stores a new key pair for it and signs new tokens with that key. Existing keys remain in the JWKS until their `gracePeriod` ends, or indefinitely when they have no expiration, so tokens issued before the switch keep verifying.
+With the built-in JWKS store, changing `jwks.keyPairConfig.alg` takes effect on the next unpinned signature. When no live key exists for the configured algorithm, Better Auth generates and stores a new key pair for it and signs new tokens with that key. A key created with `rotationInterval` gets an `expiresAt` timestamp at creation and stays published in the JWKS until `expiresAt` plus `gracePeriod`; keys without `expiresAt` stay published until removed, so tokens issued before the switch keep verifying.
 
-If you provide a custom `adapter.getJwks` keyring and it has no live key for the configured algorithm, Better Auth keeps signing with the newest live key returned by `getJwks` instead of minting one.
+If you provide a custom `adapter.getJwks` keyring and it has no live key for the configured algorithm, Better Auth falls back to the newest live key returned by `getJwks`. It only mints through `createJwk` (using `adapter.createJwk` when provided) if `getJwks` returns no live key at all.
 
 ### Modify JWT payload
 

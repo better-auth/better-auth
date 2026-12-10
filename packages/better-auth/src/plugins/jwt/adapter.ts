@@ -13,8 +13,7 @@ import type { JWSAlgorithms, Jwk, JwtOptions } from "./types";
 export const DEFAULT_JWK_ALG = "EdDSA";
 
 /**
- * Algorithm for new keys, and for stored RSA keys saved before the `alg`
- * column existed.
+ * Algorithm for new keys when no per-call override is set.
  */
 export function getDefaultKeyAlg(options?: JwtOptions | undefined) {
 	return options?.jwks?.keyPairConfig?.alg ?? DEFAULT_JWK_ALG;
@@ -27,9 +26,15 @@ const ALG_BY_CURVE: Record<string, JWSAlgorithms> = {
 	"P-521": "ES512",
 };
 
+const isRsaAlg = (alg: JWSAlgorithms | undefined): alg is "RS256" | "PS256" =>
+	alg === "RS256" || alg === "PS256";
+
 /**
  * Algorithm a stored key signs with. Rows saved before the `alg` column carry
- * it in the key itself, except RSA keys, which fit both RS256 and PS256.
+ * it in the key itself, except RSA keys, which fit both RS256 and PS256. For an
+ * `alg`-less RSA key, resolves to `keyPairConfig.alg` when it is RS256 or
+ * PS256, otherwise the first RS256 or PS256 entry in `keyPairConfigs`,
+ * otherwise `"RS256"`.
  */
 export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 	if (key.alg) return key.alg;
@@ -41,6 +46,16 @@ export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 			jwk.alg === "ML-DSA-87")
 	) {
 		return jwk.alg;
+	}
+	if (jwk.kty === "RSA") {
+		const primaryAlg = options?.jwks?.keyPairConfig?.alg;
+		if (isRsaAlg(primaryAlg)) {
+			return primaryAlg;
+		}
+		const configuredRsa = options?.jwks?.keyPairConfigs?.find((c) =>
+			isRsaAlg(c.alg),
+		);
+		return configuredRsa?.alg ?? "RS256";
 	}
 	const curveAlg = jwk.crv ? ALG_BY_CURVE[jwk.crv] : undefined;
 	return curveAlg ?? getDefaultKeyAlg(options);
