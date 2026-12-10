@@ -2,4 +2,6 @@
 "@better-auth/sso": patch
 ---
 
-Raise the minimum `samlify` version to `^2.15.1` while preserving Better Auth's behavior for `samlConfig.audience` aliases, custom SP metadata, Single Logout, and the `saml.algorithms` decryption policy. Better Auth validates audience, recipient, destination, and replay state directly from `samlify`'s verified extract, forwards `saml.clockSkew` to Single Logout SP instances, and enforces `saml.algorithms` on encrypted assertions before decryption uses the SP private key.
+SAML sign-in and Single Logout keep working on samlify 2.15, which fresh installs already resolve, and the minimum samlify version is now 2.15.1. `samlConfig.audience` aliases, custom SP metadata, Single Logout, and RSA-1.5 or 3DES encrypted assertions behave as before. `saml.algorithms` still decides which encryption algorithms are accepted, and with `onDeprecated: "reject"` a deprecated algorithm is now rejected before the SP private key is used. `saml.clockSkew` now also applies to Single Logout messages.
+
+An assertion outside its validity window now redirects with `error=invalid_saml_response` and `SAML assertion subject confirmation or validity window is invalid`, instead of `saml_error`.
