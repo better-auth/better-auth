@@ -276,9 +276,6 @@ describe("opaque introspection — per-resource customClaims parity", async () =
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/reference/options#advanced
- */
 describe("opaque introspection — per-resource customClaims beyond defaultFindManyLimit", async () => {
 	const resource1 = "https://api.example.com/claims-1";
 	const resource2 = "https://api.example.com/claims-2";
