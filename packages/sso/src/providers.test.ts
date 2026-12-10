@@ -820,6 +820,56 @@ describe("SSO provider read endpoints", () => {
 				response.providers.map((provider) => provider.providerId).sort(),
 			).toEqual(["caller-org-provider", "caller-personal-provider"]);
 		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12167
+		 */
+		it("lists every accessible provider when each read passes 100 rows", async () => {
+			const { auth, data, getAuthHeaders, createOrganization } =
+				createTestAuth(true);
+			const headers = await getAuthHeaders({
+				email: "owner@example.com",
+				password: "password123",
+				name: "Owner",
+			});
+			const org = await createOrganization("caller-org", headers);
+			const callerId = data.user.find(
+				(user) => user.email === "owner@example.com",
+			)!.id;
+			// Memberships in other organizations come before the admin membership.
+			data.member.unshift(
+				...Array.from({ length: 100 }, (_, i) => ({
+					id: `other-membership-${i}`,
+					organizationId: `other-org-${i}`,
+					userId: callerId,
+					role: "member",
+					createdAt: new Date(),
+				})),
+			);
+			const provider = (
+				providerId: string,
+				owner: Pick<SSOProviderData, "userId" | "organizationId">,
+			): SSOProviderData => ({
+				id: providerId,
+				providerId,
+				issuer: "https://idp.example.com",
+				domain: "example.com",
+				...owner,
+			});
+			for (let i = 0; i < 101; i++) {
+				data.ssoProvider.push(
+					provider(`personal-${i}`, { userId: callerId }),
+					provider(`org-${i}`, {
+						userId: `other-user-${i}`,
+						organizationId: org!.id,
+					}),
+				);
+			}
+
+			const response = await auth.api.listSSOProviders({ headers });
+
+			expect(response.providers).toHaveLength(202);
+		});
 	});
 
 	describe("GET /sso/get-provider", () => {

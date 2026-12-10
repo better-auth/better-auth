@@ -12,6 +12,7 @@ import {
 } from "better-auth/api";
 import * as z from "zod";
 import { DEFAULT_MAX_SAML_METADATA_SIZE } from "../constants";
+import { findAllRows } from "../find-all";
 import {
 	DiscoveryError,
 	mapDiscoveryErrorToAPIError,
@@ -452,7 +453,7 @@ async function batchCheckOrgAdmin(
 	},
 	userId: string,
 ): Promise<Set<string>> {
-	const members = await ctx.context.adapter.findMany<Member>({
+	const members = await findAllRows<Member>(ctx.context.adapter, {
 		model: "member",
 		where: [{ field: "userId", value: userId }],
 	});
@@ -564,11 +565,13 @@ export const listSSOProviders = (options?: SSOOptions) => {
 		async (ctx) => {
 			const userId = ctx.context.session.user.id;
 
-			const userProviders =
-				await ctx.context.adapter.findMany<SSOProviderRecord>({
+			const userProviders = await findAllRows<SSOProviderRecord>(
+				ctx.context.adapter,
+				{
 					model: "ssoProvider",
 					where: [{ field: "userId", value: userId }],
-				});
+				},
+			);
 
 			let accessibleProviders = userProviders;
 
@@ -578,7 +581,7 @@ export const listSSOProviders = (options?: SSOOptions) => {
 				const orgAccessibleProviders =
 					adminOrgIds.size === 0
 						? []
-						: await ctx.context.adapter.findMany<SSOProviderRecord>({
+						: await findAllRows<SSOProviderRecord>(ctx.context.adapter, {
 								model: "ssoProvider",
 								where: [
 									{
