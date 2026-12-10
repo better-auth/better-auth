@@ -1727,4 +1727,71 @@ describe("prisma-adapter", () => {
 			},
 		);
 	});
+
+	/**
+	 * @see https://www.prisma.io/docs/orm/prisma-client/queries/case-sensitivity
+	 */
+	it("forwards mode: 'insensitive' where filters for cockroachdb", async () => {
+		const findFirst = vi.fn().mockResolvedValue({
+			id: "user-id",
+			email: "Test@Example.COM",
+			name: "Updated",
+		});
+		const update = vi.fn();
+		const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+		const adapter = prismaAdapter(
+			{
+				$transaction: vi.fn(),
+				user: {
+					findFirst,
+					update,
+					updateMany,
+				},
+			} as never,
+			{ provider: "cockroachdb" },
+		)({} as BetterAuthOptions);
+
+		await adapter.findOne({
+			model: "user",
+			where: [
+				{
+					field: "email",
+					value: "test@example.com",
+					mode: "insensitive",
+				},
+			],
+		});
+
+		expect(findFirst).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: {
+					email: { equals: "test@example.com", mode: "insensitive" },
+				},
+			}),
+		);
+
+		await adapter.update({
+			model: "user",
+			where: [
+				{
+					field: "email",
+					value: "test@example.com",
+					mode: "insensitive",
+				},
+			],
+			update: { name: "Updated" },
+		});
+
+		expect(update).not.toHaveBeenCalled();
+		expect(updateMany).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: {
+					AND: [
+						{ email: { equals: "test@example.com", mode: "insensitive" } },
+						{ id: "user-id" },
+					],
+				},
+			}),
+		);
+	});
 });
