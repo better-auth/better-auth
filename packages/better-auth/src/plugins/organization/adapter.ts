@@ -7,6 +7,7 @@ import type {
 	DBTransactionAdapter,
 	WhereOperator,
 } from "@better-auth/core/db/adapter";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
@@ -180,6 +181,13 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 	options?: O | undefined,
 ) => {
 	const baseAdapter = context.adapter;
+	const findAll = <T>(
+		adapter: Parameters<typeof findAllPages>[0],
+		query: Parameters<typeof findAllPages>[1],
+	) =>
+		findAllPages<T>(adapter, query, {
+			defaultPageSize: context.options.advanced?.database?.defaultFindManyLimit,
+		});
 	const orgAdditionalFields = options?.schema?.organization?.additionalFields;
 	const memberAdditionalFields = options?.schema?.member?.additionalFields;
 	const invitationAdditionalFields =
@@ -533,7 +541,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					],
 				});
 				if (options?.teams?.enabled) {
-					const teams = await adapter.findMany<Team>({
+					const teams = await findAll<Team>(adapter, {
 						model: "team",
 						where: [{ field: "organizationId", value: organizationId }],
 					});
@@ -771,9 +779,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			userId: string,
 		): Promise<InferOrganization<O>[]> => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const result = await adapter.findMany<
+			const result = await findAll<
 				InferMember<O, false> & { organization: InferOrganization<O, false> }
-			>({
+			>(adapter, {
 				model: "member",
 				where: [
 					{
@@ -928,7 +936,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeams: async (organizationId: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const teams = await adapter.findMany<InferTeam<O, false>>({
+			const teams = await findAll<InferTeam<O, false>>(adapter, {
 				model: "team",
 				where: [
 					{
@@ -998,7 +1006,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeamMembers: async (data: { teamId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const members = await adapter.findMany<StoredTeamMember>({
+			const members = await findAll<StoredTeamMember>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1028,7 +1036,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listTeamsByUser: async (data: { userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const results = await adapter.findMany<TeamMember & { team: Team }>({
+			const results = await findAll<TeamMember & { team: Team }>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1178,11 +1186,11 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listUserInvitations: async (email: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<
+			const invitations = await findAll<
 				InferInvitation<O, false> & {
 					organization: InferOrganization<O, false>;
 				}
-			>({
+			>(adapter, {
 				model: "invitation",
 				where: [{ field: "email", value: email.toLowerCase() }],
 				join: {
@@ -1254,7 +1262,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			organizationId: string;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitation = await adapter.findMany<InferInvitation<O, false>>({
+			const invitation = await findAll<InferInvitation<O, false>>(adapter, {
 				model: "invitation",
 				where: [
 					{
@@ -1296,7 +1304,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<InferInvitation<O, false>>({
+			const invitations = await findAll<InferInvitation<O, false>>(adapter, {
 				model: "invitation",
 				where: [
 					{
