@@ -384,6 +384,58 @@ describe("forgot password", async () => {
 		);
 	});
 
+	it("calls sendResetPasswordNoAccount only when the email has no account", async () => {
+		const sendResetPassword = vi.fn(async () => {
+			await mockSendEmail();
+		});
+		const sendResetPasswordNoAccount = vi.fn(async () => {});
+		const { client, testUser } = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				sendResetPassword,
+				sendResetPasswordNoAccount,
+			},
+		});
+		const missing = "nobody@email.com";
+		const missingRes = await client.requestPasswordReset({
+			email: missing,
+			redirectTo: "http://localhost:3000",
+		});
+		const existingRes = await client.requestPasswordReset({
+			email: testUser.email,
+			redirectTo: "http://localhost:3000",
+		});
+		expect(missingRes.data).toEqual(existingRes.data);
+		expect(sendResetPasswordNoAccount).toHaveBeenCalledOnce();
+		expect(sendResetPasswordNoAccount).toHaveBeenCalledWith(
+			{ email: missing },
+			expect.anything(),
+		);
+		expect(sendResetPassword).toHaveBeenCalledOnce();
+	});
+
+	it("keeps the reset response when sendResetPasswordNoAccount throws", async () => {
+		const { client } = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				async sendResetPassword() {
+					await mockSendEmail();
+				},
+				sendResetPasswordNoAccount() {
+					throw new Error("mailbox missing");
+				},
+			},
+		});
+		const res = await client.requestPasswordReset({
+			email: "nobody@email.com",
+			redirectTo: "http://localhost:3000",
+		});
+		expect(res.data?.status).toBe(true);
+		expect(res.data?.message).toBe(
+			"If this email exists in our system, check your email for the reset link",
+		);
+	});
+
 	it("should not reveal failure of email sending", async () => {
 		const { client, testUser } = await getTestInstance({
 			emailAndPassword: {
