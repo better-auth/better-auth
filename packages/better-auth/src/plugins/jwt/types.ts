@@ -236,7 +236,7 @@ export type JWKOptions =
 	  }
 	| {
 			/**
-			 * EdDSA with an Ed25519 key, under its fully-specified name. Tokens
+			 * EdDSA with an Ed25519 key, under its fully specified name. Tokens
 			 * and the published JWK carry `alg: "Ed25519"`, which verifiers do
 			 * not treat as interchangeable with `EdDSA`.
 			 *

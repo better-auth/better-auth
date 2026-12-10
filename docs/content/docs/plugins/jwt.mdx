@@ -482,7 +482,7 @@ jwt({
 
 #### Ed25519
 
-* EdDSA with the Ed25519 curve, under its fully-specified name
+* EdDSA with the Ed25519 curve, under its fully specified name
 * No additional properties
 
 `Ed25519` is the [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) name for EdDSA over the Ed25519 curve, which RFC 9864 recommends over the deprecated `EdDSA`. Tokens carry `"alg": "Ed25519"` in their header, and the JWKS publishes the key with the same `alg`. Verifiers compare the two names exactly. A verifier that accepts only `EdDSA` rejects these tokens. Check that your verifiers accept `Ed25519` before you switch.
@@ -574,12 +574,12 @@ jwt({
 })
 ```
 
-On the next unpinned sign, including OAuth provider ID tokens, the plugin generates a key for `keyPairConfig.alg` instead of reusing the outgoing key. The `/jwks` endpoint keeps publishing the outgoing key. Tokens signed before the switch still verify. If the old key was created with [`rotationInterval`](#key-rotation), it stays in `/jwks` for `gracePeriod` after its `expiresAt`. OpenID Connect discovery lists both algorithms in `id_token_signing_alg_values_supported`.
+New tokens, including OAuth provider ID tokens, use the new algorithm. Tokens signed before the switch keep verifying.
 
-With a custom [`adapter.getJwks`](#custom-adapter), unpinned signing keeps using the newest live key your keyring returns until the keyring has a key for `keyPairConfig.alg`, so add that key yourself. The plugin creates a key only when the keyring returns no live key at all.
+With a custom [`adapter.getJwks`](#custom-adapter), add a key for the new algorithm to your keyring yourself.
 
 <Callout type="warn">
-  Do not change `keyPairConfig.alg` alone on a deployment that already has a live key. Without the outgoing algorithm in `keyPairConfigs`, the plugin keeps signing unpinned tokens with the newest live key of the old algorithm until that key expires. A key created without [`rotationInterval`](#key-rotation) has no expiry. Signing then stays on the old algorithm indefinitely. Meanwhile, OAuth provider discovery stops listing the old algorithm in `id_token_signing_alg_values_supported`. Relying parties that enforce that list reject the ID tokens.
+  Do not change `keyPairConfig.alg` alone on a deployment that already has a live key. The plugin keeps signing with the old key, while OAuth provider discovery stops listing the old algorithm. Relying parties that enforce that list then reject the ID tokens.
 </Callout>
 
 ### Disable private key encryption

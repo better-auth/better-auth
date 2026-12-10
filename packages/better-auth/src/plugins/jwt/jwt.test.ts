@@ -1237,7 +1237,7 @@ describe("jwt - JWKS output", async () => {
  * @see https://github.com/better-auth/better-auth/issues/11348
  * @see https://www.rfc-editor.org/rfc/rfc9864.html
  */
-describe("jwt - fully-specified Ed25519 algorithm", async () => {
+describe("jwt - fully specified Ed25519 algorithm", async () => {
 	const { auth } = await getTestInstance({
 		plugins: [
 			jwt({
