@@ -2911,6 +2911,46 @@ describe("SSO domain lookup past default findMany limit", () => {
 		);
 	});
 
+	it("picks the first matching provider by providerId when several match", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+
+		for (const [providerId, domain] of [
+			["provider-z", "zeta.example.com,shared.example.com"],
+			["provider-a", "alpha.example.com,shared.example.com"],
+		] as const) {
+			await auth.api.registerSSOProvider({
+				body: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain,
+					oidcConfig: makeOidcConfig(providerId),
+				},
+				headers,
+			});
+		}
+
+		const res = await client.signIn.sso({
+			email: "alice@shared.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.url).toContain("https://idp.example.com/provider-a/authorize");
+	});
+
 	it("resolves a subdomain match on a provider beyond defaultFindManyLimit", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(
 			{
