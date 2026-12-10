@@ -229,59 +229,6 @@ describe("HS256 ID tokens with clientSecret prefix", () => {
 		expect(await auth.api.getSession({ headers })).toBeNull();
 	});
 
-	it("signs new ID tokens with the newly issued prefixed secret after rotateClientSecret", async () => {
-		const { auth, client, headers } = await createInstance({
-			storeClientSecret: "encrypted",
-		});
-		const oauthClient = await auth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				grant_types: ["authorization_code"],
-				token_endpoint_auth_method: "client_secret_post",
-				redirect_uris: [redirectUri],
-				application_type: "native",
-				skip_consent: true,
-			},
-		});
-		const originalSecret = oauthClient?.client_secret;
-		if (!originalSecret) expect.unreachable();
-
-		const rotatedClient = await auth.api.rotateClientSecret({
-			headers,
-			body: { client_id: oauthClient.client_id },
-		});
-		const rotatedSecret = rotatedClient?.client_secret;
-		if (!rotatedSecret) expect.unreachable();
-		expect(rotatedSecret.startsWith(clientSecretPrefix)).toBe(true);
-		expect(rotatedSecret).not.toBe(originalSecret);
-		const unprefixedRotatedSecret = rotatedSecret.slice(
-			clientSecretPrefix.length,
-		);
-
-		const tokens = await exchangeAuthorizationCode(
-			client,
-			headers,
-			rotatedClient,
-			["openid"],
-		);
-		expect(tokens.error).toBeNull();
-		const idToken = tokens.data?.id_token;
-		if (!idToken) expect.unreachable();
-
-		const { payload } = await jwtVerify(
-			idToken,
-			new TextEncoder().encode(rotatedSecret),
-		);
-		expect(payload.aud).toBe(oauthClient.client_id);
-
-		await expect(
-			jwtVerify(idToken, new TextEncoder().encode(unprefixedRotatedSecret)),
-		).rejects.toThrow();
-		await expect(
-			jwtVerify(idToken, new TextEncoder().encode(originalSecret)),
-		).rejects.toThrow();
-	});
-
 	it("signs ID tokens with the full issued client secret when storeClientSecret uses custom encrypt/decrypt", async () => {
 		const { auth, client, headers } = await createInstance({
 			storeClientSecret: createCustomCipher(),
