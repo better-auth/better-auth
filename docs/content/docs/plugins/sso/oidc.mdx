@@ -63,6 +63,13 @@ The document must include `issuer`, `authorization_endpoint`, `token_endpoint`, 
 
 To store your own endpoints without fetching the document, set `skipDiscovery: true` and provide `authorizationEndpoint`, `tokenEndpoint`, and `jwksEndpoint`. If you omit any of the three, Better Auth runs discovery at sign-in.
 
+### Signing keys
+
+Better Auth reuses a provider's signing keys across sign-ins. When the provider rotates its keys:
+
+* A key the provider withdraws keeps verifying tokens for up to 10 minutes.
+* Tokens signed with a new key can fail for up to 30 seconds after the previous fetch. Publish the new key before you start signing with it.
+
 ### Trusted origins
 
 To stop a registrant from making your server call internal services or a cloud metadata address, registration checks these URLs against [`trustedOrigins`](/docs/reference/security#trusted-origins):
