@@ -46,16 +46,10 @@ function unreadableSecret(
 	context: SecretContext,
 	providerId: string | undefined,
 	reason: string,
-	error?: unknown,
+	detail?: string,
 ): never {
-	// A custom decryptor's error can echo the ciphertext or key material, so
-	// only the error's name is logged.
-	const cause =
-		error === undefined
-			? ""
-			: ` (${error instanceof Error ? error.name : typeof error})`;
 	context.logger.error(
-		`Failed to read the OIDC client secret of SSO provider ${providerId === undefined ? "(unknown)" : `"${providerId}"`}: ${reason}${cause}`,
+		`Failed to read the OIDC client secret of SSO provider ${providerId === undefined ? "(unknown)" : JSON.stringify(providerId)}: ${reason}${detail === undefined ? "" : ` (${detail})`}`,
 	);
 	throw new APIError("INTERNAL_SERVER_ERROR", {
 		code: UNREADABLE_CLIENT_SECRET,
@@ -108,7 +102,7 @@ async function revealClientSecret(
 				context,
 				providerId,
 				"decryption failed. Keep the Better Auth secret version it was encrypted with configured.",
-				error,
+				error instanceof Error ? error.message : String(error),
 			);
 		}
 	}
@@ -127,7 +121,9 @@ async function revealClientSecret(
 			context,
 			providerId,
 			"`storeClientSecret.decrypt` threw",
-			error,
+			// A custom decryptor's error can echo the ciphertext or key
+			// material, so only its name is logged.
+			error instanceof Error ? error.name : typeof error,
 		);
 	}
 }

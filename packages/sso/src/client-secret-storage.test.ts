@@ -79,6 +79,7 @@ async function createInstance(
 	config: {
 		disableTestUser?: boolean;
 		log?: (level: string, message: string, ...args: unknown[]) => void;
+		secrets?: Array<{ version: number; value: string }>;
 	} = {},
 ) {
 	return getTestInstance(
@@ -87,6 +88,7 @@ async function createInstance(
 			trustedOrigins: [issuer],
 			plugins: [sso(options)],
 			...(config.log && { logger: { log: config.log } }),
+			...(config.secrets && { secrets: config.secrets }),
 		},
 		{
 			disableTestUser: config.disableTestUser,
@@ -354,6 +356,45 @@ describe("storeClientSecret", () => {
 			.join("\n");
 		expect(loggedText).not.toContain("KMS rejected");
 		expect(loggedText).not.toContain("failing-decrypt-secret");
+	});
+
+	it("logs which secret version is missing when built-in decryption fails", async () => {
+		const db = createDatabase();
+		const instance = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ secrets: [{ version: 1, value: "a".repeat(32) }] },
+		);
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "retired-key-provider",
+				oidcConfig: oidcConfig("retired-key-secret"),
+			},
+			headers,
+		});
+
+		const logged: unknown[][] = [];
+		const rotated = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{
+				disableTestUser: true,
+				secrets: [{ version: 2, value: "b".repeat(32) }],
+				log: (_level, message, ...args) => logged.push([message, ...args]),
+			},
+		);
+		expect(
+			await signInThroughProvider(rotated, "retired-key-provider"),
+		).toContain("error_description=client_secret_unavailable");
+
+		const unreadable = logged.find(([message]) =>
+			String(message).includes("Failed to read the OIDC client secret"),
+		);
+		expect(unreadable?.[0]).toContain('"retired-key-provider"');
+		expect(unreadable?.[0]).toContain("Secret version 1 not found in keys");
 	});
 
 	it("keeps encrypted secrets readable after encryption is turned off", async () => {
