@@ -9444,9 +9444,6 @@ describe("SAML SSO Hardening", () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("SAML AuthnRequest vetoed by a verification hook", () => {
 	it("does not redirect to the IdP when the AuthnRequest was not stored", async () => {
 		const veto = { active: false };
