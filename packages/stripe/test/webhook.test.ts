@@ -3027,6 +3027,9 @@ describe("stripe webhook", () => {
 		);
 	});
 
+	/**
+	 * @see https://better-auth.com/docs/reference/options#advanced
+	 */
 	describe("customer.subscription.updated customer fallback", () => {
 		test("should update an active subscription beyond the default findMany limit", async ({
 			memory,
