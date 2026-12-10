@@ -1723,13 +1723,19 @@ export const createInternalAdapter = (
 				});
 			// Only a live row is a holder. An expired row that a failed reclaim
 			// left behind leads to another attempt, then to the storage error.
-			const isReserved = async () => {
-				const holder = await adapter.findOne<{ expiresAt: Date }>({
-					model: "reservation",
-					where: [{ field: "key", value: key }],
-				});
-				return !!holder && new Date(holder.expiresAt).getTime() > Date.now();
-			};
+			// A failed lookup resolves to null, so the caller sees the insert
+			// error that started the check instead of the lookup error.
+			const isReserved = () =>
+				adapter
+					.findOne<{ expiresAt: Date }>({
+						model: "reservation",
+						where: [{ field: "key", value: key }],
+					})
+					.then(
+						(holder) =>
+							!!holder && new Date(holder.expiresAt).getTime() > Date.now(),
+						() => null,
+					);
 			// The unique index on `key` picks the winner. A failed insert means the
 			// index rejected it or the statement failed for another reason, such as
 			// a MySQL deadlock between concurrent reclaims of one expired row, which
@@ -1737,14 +1743,16 @@ export const createInternalAdapter = (
 			// so a conflict is confirmed by reading the row instead.
 			const maxAttempts = 3;
 			for (let attempt = 1; ; attempt++) {
+				let insertError: unknown;
 				try {
 					await insert();
 					break;
 				} catch (error) {
-					if (attempt === maxAttempts) {
-						if (await isReserved()) return false;
-						throw error;
-					}
+					insertError = error;
+				}
+				if (attempt === maxAttempts) {
+					if (await isReserved()) return false;
+					throw insertError;
 				}
 				// An expired holder gives way. The delete only matches an expired row,
 				// so it never removes a live reservation. A deadlocked delete counts
@@ -1759,8 +1767,13 @@ export const createInternalAdapter = (
 					})
 					.catch(() => 0);
 				// A live holder wins. Otherwise another caller may be mid-reclaim,
-				// so try again.
-				if (reclaimed === 0 && (await isReserved())) return false;
+				// so try again. A lookup that also fails points to a storage fault
+				// rather than a conflict, and retrying would not help.
+				if (reclaimed === 0) {
+					const reserved = await isReserved();
+					if (reserved) return false;
+					if (reserved === null) throw insertError;
+				}
 			}
 			await deleteExpiredReservations();
 			return true;

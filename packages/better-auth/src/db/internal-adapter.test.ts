@@ -3190,6 +3190,29 @@ describe("internal adapter test", async () => {
 			deleteSpy.mockRestore();
 		});
 
+		it("throws the insert error when the holder lookup also fails", async () => {
+			const { ctx, adapter } = await makeContext();
+			const insertError = new Error("reservation insert failed");
+			const createSpy = vi
+				.spyOn(ctx.adapter, "create")
+				.mockRejectedValue(insertError);
+			const findSpy = vi
+				.spyOn(ctx.adapter, "findOne")
+				.mockRejectedValue(new Error("reservation lookup failed"));
+			const deleteSpy = vi.spyOn(ctx.adapter, "deleteMany");
+
+			const attempt = adapter.acquireReservation({
+				key: "reserve:broken",
+				expiresAt: inOneMinute(),
+			});
+			await expect(attempt).rejects.toBe(insertError);
+			expect(createSpy).toHaveBeenCalledTimes(1);
+			expect(deleteSpy).toHaveBeenCalledTimes(1);
+			createSpy.mockRestore();
+			findSpy.mockRestore();
+			deleteSpy.mockRestore();
+		});
+
 		it("releases a reservation so the key can be reserved again", async () => {
 			const { adapter } = await makeContext();
 			const reserve = () =>
