@@ -859,7 +859,7 @@ export const auth = betterAuth({
 
 ## `onAPIError`
 
-API error handling configuration.
+API error handling configuration. In addition to endpoint errors, `onAPIError` receives errors thrown by plugin `onRequest` and `onResponse` hooks.
 
 ```ts
 import { betterAuth } from "better-auth";
@@ -908,7 +908,7 @@ export const auth = betterAuth({
 ```
 
 * `throw`: Throw an error on API error (default: `false`)
-* `onError`: Custom error handler
+* `onError`: Custom error handler for endpoint errors and plugin `onRequest` and `onResponse` hook errors
 * `errorURL`: URL to redirect to on error (default: `/api/auth/error`)
 * `customizeDefaultErrorPage`: Configure the default error page provided by Better Auth. Start your dev server and go to `/api/auth/error` to see the error page.
   * `colors`: Customize color scheme for the error page

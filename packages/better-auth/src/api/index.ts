@@ -359,19 +359,7 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 
 			const pendingSchemaCheck = ctx.checkSchema?.();
-			if (pendingSchemaCheck) {
-				try {
-					await pendingSchemaCheck;
-				} catch (error) {
-					// The router reports only endpoint errors, and a rejected handler
-					// ends a plain Node server, so fail this request on its own.
-					await onError(error);
-					return new Response(null, {
-						status: 500,
-						statusText: "Internal Server Error",
-					});
-				}
-			}
+			if (pendingSchemaCheck) await pendingSchemaCheck;
 
 			let currentRequest = req;
 
