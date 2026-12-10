@@ -65,7 +65,7 @@ To store your own endpoints without fetching the document, set `skipDiscovery: t
 
 ### Signing keys
 
-Better Auth verifies each ID token against the keys at `jwksEndpoint`. Each auth instance keeps a provider's fetched keys for 10 minutes and reuses them across sign-ins. It fetches them again sooner, once the previous fetch is at least 30 seconds old, when a token names a `kid` that is not among the kept keys, or when a token's signature fails against them. After a failed key fetch, Better Auth waits 30 seconds before fetching again while it still holds keys.
+Better Auth verifies each ID token against the keys at `jwksEndpoint`. Each auth instance keeps a provider's fetched keys for 10 minutes and reuses them across sign-ins. It fetches them again sooner, once the previous fetch is at least 30 seconds old, when a token names a `kid` that is not among the kept keys, or when a token's signature fails against them.
 
 Two consequences follow for key rotation:
 

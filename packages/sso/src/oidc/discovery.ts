@@ -423,24 +423,17 @@ export function assertOIDCAuthorizedParty(
 }
 
 const MAX_CACHED_JWKS_ENDPOINTS = 100;
-const JWKS_CACHE_MAX_AGE_MS = 600_000;
-const JWKS_FAILURE_COOLDOWN_MS = 30_000;
-
-interface OIDCJWKSCacheEntry {
-	jwks: JWKSCacheInput;
-	attemptedAt?: number;
-}
 
 /**
  * JWKS key sets fetched by one auth instance, keyed by JWKS URL.
  *
  * jose keeps fetched keys on the resolver that `createRemoteJWKSet` returns, so
  * the resolver built for each sign-in reads and refreshes this shared entry
- * instead of fetching the keys again. Keys are reused for 10 minutes, and a
- * reload waits 30 seconds after either a successful fetch or a failed fetch
- * while usable cached keys remain.
+ * instead of fetching the keys again. jose's defaults decide freshness: keys
+ * are reused for 10 minutes, and a reload waits 30 seconds after the previous
+ * fetch.
  */
-export type OIDCJWKSCache = Map<string, OIDCJWKSCacheEntry>;
+export type OIDCJWKSCache = Map<string, JWKSCacheInput>;
 
 export function createOIDCJWKSCache(): OIDCJWKSCache {
 	return new Map();
@@ -452,22 +445,19 @@ export function createOIDCJWKSCache(): OIDCJWKSCache {
  * plugin object can serve several auth instances.
  */
 export function getOIDCJWKSCache(ctx: object): OIDCJWKSCache {
-	return (
-		(ctx as { ssoOIDCJWKSCache?: OIDCJWKSCache }).ssoOIDCJWKSCache ??
-		createOIDCJWKSCache()
-	);
+	return (ctx as { ssoOIDCJWKSCache: OIDCJWKSCache }).ssoOIDCJWKSCache;
 }
 
 function getCachedJWKS(
 	cache: OIDCJWKSCache,
 	jwksEndpoint: string,
-): OIDCJWKSCacheEntry {
+): JWKSCacheInput {
 	let entry = cache.get(jwksEndpoint);
 	if (entry) {
 		// Reinsert so the endpoint evicted at the limit is the least recently used.
 		cache.delete(jwksEndpoint);
 	} else {
-		entry = { jwks: {} };
+		entry = {};
 		if (cache.size >= MAX_CACHED_JWKS_ENDPOINTS) {
 			const oldest = cache.keys().next().value;
 			if (oldest !== undefined) cache.delete(oldest);
@@ -475,32 +465,6 @@ function getCachedJWKS(
 	}
 	cache.set(jwksEndpoint, entry);
 	return entry;
-}
-
-/**
- * Refuses a fetch within the cooldown of the previous attempt while fresh keys
- * are cached. jose applies its cooldown only after a successful fetch (`uat`),
- * so without this check a down endpoint is fetched again on every unknown
- * `kid` or failed signature.
- */
-function fetchJWKSOutsideFailureCooldown(
-	entry: OIDCJWKSCacheEntry,
-	url: string,
-	init: RequestInit,
-	isTrustedOrigin: (url: string) => boolean,
-): Promise<Response> {
-	const now = Date.now();
-	const { uat } = entry.jwks;
-	if (
-		typeof uat === "number" &&
-		now - uat < JWKS_CACHE_MAX_AGE_MS &&
-		entry.attemptedAt !== undefined &&
-		now - entry.attemptedAt < JWKS_FAILURE_COOLDOWN_MS
-	) {
-		throw new errors.JOSEError("JWKS fetch is cooling down after a failure");
-	}
-	entry.attemptedAt = now;
-	return fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin);
 }
 
 /**
@@ -521,13 +485,10 @@ export async function validateOIDCIdToken(
 	// against the current policy before reusing them.
 	validateOIDCEndpointUrl("jwksEndpoint", jwksEndpoint, isTrustedOrigin);
 	const jwksURL = new URL(jwksEndpoint);
-	const entry = getCachedJWKS(cache, jwksURL.href);
 	const jwks = createRemoteJWKSet(jwksURL, {
-		cacheMaxAge: JWKS_CACHE_MAX_AGE_MS,
-		cooldownDuration: JWKS_FAILURE_COOLDOWN_MS,
-		[jwksCache]: entry.jwks,
+		[jwksCache]: getCachedJWKS(cache, jwksURL.href),
 		[customFetch]: (url, init) =>
-			fetchJWKSOutsideFailureCooldown(entry, url, init, isTrustedOrigin),
+			fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin),
 	});
 	const verify = () =>
 		verifyIdToken(token, {
