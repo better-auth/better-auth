@@ -834,6 +834,57 @@ describe("invitation teamId must belong to the invitation's organization", async
 		expect(invitation).toMatchObject({ status: "pending", teamId: null });
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12698
+	 */
+	it("clears a removed team from every pending invitation naming it past the default findMany limit", async () => {
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ teams: { enabled: true } })],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Org A", slug: "org-a" },
+		});
+		const team = await auth.api.createTeam({
+			headers,
+			body: { name: "Team A", organizationId: org!.id },
+		});
+		await auth.api.createTeam({
+			headers,
+			body: { name: "Team B", organizationId: org!.id },
+		});
+		const emails = ["a@example.com", "b@example.com", "c@example.com"];
+		for (const email of emails) {
+			await auth.api.createInvitation({
+				headers,
+				body: {
+					organizationId: org!.id,
+					email,
+					role: "member",
+					teamId: team.id,
+				},
+			});
+		}
+
+		await auth.api.removeTeam({
+			headers,
+			body: { teamId: team.id, organizationId: org!.id },
+		});
+
+		const invitations = await db.findMany<{ email: string }>({
+			model: "invitation",
+			where: [{ field: "organizationId", value: org!.id }],
+			limit: 10,
+		});
+		expect(
+			invitations.sort((a, b) => a.email.localeCompare(b.email)),
+		).toMatchObject(
+			emails.map((email) => ({ email, status: "pending", teamId: null })),
+		);
+	});
+
 	it("keeps the remaining teams on a multi-team invitation when one team is removed", async () => {
 		const { client, signInWithTestUser, signInWithUser, cookieSetter, db } =
 			await setup();

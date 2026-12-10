@@ -9,6 +9,7 @@ import { getSessionFromCtx } from "../../../api";
 import { setSessionCookie } from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
+import { findAllRows } from "../../../db/find-all";
 import type { PrettifyDeep } from "../../../types/helper";
 import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
@@ -356,7 +357,7 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 				// Drop the removed team from pending invitations so they stay
 				// acceptable; an emptied list degrades to an org-level invitation.
 				const trx = await getCurrentAdapter(ctx.context.adapter);
-				const pendingInvitations = await trx.findMany<Invitation>({
+				const pendingInvitations = await findAllRows<Invitation>(trx, {
 					model: "invitation",
 					where: [
 						{ field: "organizationId", value: organizationId },

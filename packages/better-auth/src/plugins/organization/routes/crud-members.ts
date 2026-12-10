@@ -5,6 +5,7 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
+import { findAllRows } from "../../../db/find-all";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
@@ -374,7 +375,7 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
 					);
 				}
-				const members = await ctx.context.adapter.findMany<Member>({
+				const members = await findAllRows<Member>(ctx.context.adapter, {
 					model: "member",
 					where: [
 						{
@@ -637,7 +638,7 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 			}
 
 			if (updaterIsCreator && memberIsUpdatingThemselves) {
-				const members = await ctx.context.adapter.findMany<Member>({
+				const members = await findAllRows<Member>(ctx.context.adapter, {
 					model: "member",
 					where: [
 						{
@@ -901,7 +902,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
 			const isOwnerLeaving = parseRoleList(member.role).includes(creatorRole);
 			if (isOwnerLeaving) {
-				const members = await ctx.context.adapter.findMany<Member>({
+				const members = await findAllRows<Member>(ctx.context.adapter, {
 					model: "member",
 					where: [
 						{
