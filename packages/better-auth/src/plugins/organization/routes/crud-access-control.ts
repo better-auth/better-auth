@@ -1,7 +1,12 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	getCurrentAdapter,
+	queueAfterTransactionHook,
+} from "@better-auth/core/context";
 import type { DBFieldAttribute } from "@better-auth/core/db";
-import type { Where } from "@better-auth/core/db/adapter";
+import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
+import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
@@ -13,9 +18,13 @@ import type {
 import { toZodSchema } from "../../../db";
 import type { User } from "../../../types";
 import type { AccessControl } from "../../access";
+import { deleteRowsByIds, hasOtherRow } from "../adapter";
 import { orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
-import { hasPermission } from "../has-permission";
+import {
+	hasPermission,
+	invalidateOrganizationRoleCache,
+} from "../has-permission";
 import { parseRoleList } from "../roles";
 import type { Member, OrganizationRole } from "../schema";
 import type { OrganizationOptions } from "../types";
@@ -273,19 +282,83 @@ export const createOrgRole = <O extends OrganizationOptions>(options: O) => {
 			});
 
 			const newRole = ac.newRole(permission);
+			const baseAdapter = ctx.context.adapter;
+			const adapter = await getCurrentAdapter(baseAdapter);
 
-			const newRoleInDB = await ctx.context.adapter.create<
-				Omit<OrganizationRole, "permission"> & { permission: string }
-			>({
-				model: "organizationRole",
-				data: {
-					createdAt: new Date(),
-					organizationId,
-					permission: JSON.stringify(permission),
-					role: roleName,
-					...additionalFields,
-				},
-			});
+			let newRoleInDB: Omit<OrganizationRole, "permission"> & {
+				permission: string;
+			};
+			try {
+				newRoleInDB = await adapter.create<
+					Omit<OrganizationRole, "permission"> & { permission: string }
+				>({
+					model: "organizationRole",
+					data: {
+						createdAt: new Date(),
+						organizationId,
+						permission: JSON.stringify(permission),
+						role: roleName,
+						...additionalFields,
+					},
+				});
+			} catch (error) {
+				if (isUniqueViolation(error)) {
+					const conflicting = await adapter.findMany<OrganizationRole>({
+						model: "organizationRole",
+						where: [
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", value: roleName },
+						],
+						limit: 1,
+					});
+					if (conflicting.length > 0) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
+						);
+					}
+				}
+				throw error;
+			}
+
+			if (newRoleInDB) {
+				const storedRoleName = newRoleInDB.role;
+				const reconcile = async (
+					targetAdapter: Pick<DBAdapter, "findMany" | "deleteMany">,
+				) => {
+					if (
+						await hasOtherRow(targetAdapter, {
+							model: "organizationRole",
+							where: [
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: storedRoleName },
+							],
+							id: newRoleInDB.id,
+						})
+					) {
+						await targetAdapter.deleteMany({
+							model: "organizationRole",
+							where: [
+								{ field: "id", value: newRoleInDB.id },
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: storedRoleName },
+							],
+						});
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
+						);
+					}
+				};
+				await reconcile(adapter);
+				if (adapter !== baseAdapter) {
+					await queueAfterTransactionHook(async () => {
+						await reconcile(baseAdapter);
+					});
+				}
+			}
+
+			await invalidateOrganizationRoleCache(ctx, options, organizationId);
 
 			const data = filterOutputFields(
 				{
@@ -415,12 +488,15 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
+			const defaultRoles = options.roles
+				? Object.keys(options.roles)
+				: ["owner", "admin", "member"];
 			if (ctx.body.roleName) {
 				const roleName = ctx.body.roleName;
-				const defaultRoles = options.roles
-					? Object.keys(options.roles)
-					: ["owner", "admin", "member"];
-				if (defaultRoles.includes(roleName)) {
+				if (
+					defaultRoles.includes(roleName) ||
+					defaultRoles.includes(roleName.trim().toLowerCase())
+				) {
 					ctx.context.logger.error(
 						`[Dynamic Access Control] Cannot delete a pre-defined role.`,
 						{
@@ -491,28 +567,44 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
-			existingRoleInDB.permission = JSON.parse(
-				existingRoleInDB.permission as never as string,
-			);
-
 			// Check if any members are assigned to this role
 			const roleToDelete = existingRoleInDB.role;
-			const members = await ctx.context.adapter.findMany<Member>({
-				model: "member",
-				where: [
-					{
-						field: "organizationId",
-						value: organizationId,
-						operator: "eq",
-						connector: "AND",
-					},
-					{
-						field: "role",
-						value: roleToDelete,
-						operator: "contains",
-					},
-				],
-			});
+
+			const defaultPageSize =
+				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const matchingRoles = await findAllPages<OrganizationRole>(
+				ctx.context.adapter,
+				{
+					model: "organizationRole",
+					where: [
+						{ field: "organizationId", value: organizationId },
+						{ field: "role", value: roleToDelete },
+					],
+				},
+				{ defaultPageSize },
+			);
+			const roleIds = [existingRoleInDB.id, ...matchingRoles.map((r) => r.id)];
+
+			const members = await findAllPages<Member>(
+				ctx.context.adapter,
+				{
+					model: "member",
+					where: [
+						{
+							field: "organizationId",
+							value: organizationId,
+							operator: "eq",
+							connector: "AND",
+						},
+						{
+							field: "role",
+							value: roleToDelete,
+							operator: "contains",
+						},
+					],
+				},
+				{ defaultPageSize },
+			);
 			const memberWithRole = members.find((member) => {
 				return parseRoleList(member.role).includes(roleToDelete);
 			});
@@ -530,18 +622,22 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
-			await ctx.context.adapter.delete({
-				model: "organizationRole",
-				where: [
-					{
-						field: "organizationId",
-						value: organizationId,
-						operator: "eq",
-						connector: "AND",
-					},
-					condition,
-				],
-			});
+			await deleteRowsByIds(ctx.context.adapter, "organizationRole", roleIds, [
+				{
+					field: "organizationId",
+					value: organizationId,
+					operator: "eq",
+					connector: "AND",
+				},
+				{
+					field: "role",
+					value: roleToDelete,
+					operator: "eq",
+					connector: "AND",
+				},
+			]);
+
+			await invalidateOrganizationRoleCache(ctx, options, organizationId);
 
 			return ctx.json({
 				success: true,
@@ -992,6 +1088,9 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
+			const baseAdapter = ctx.context.adapter;
+			const adapter = await getCurrentAdapter(baseAdapter);
+
 			let condition: Where;
 			if (ctx.body.roleName) {
 				condition = {
@@ -1018,7 +1117,7 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
 				);
 			}
-			const role = await ctx.context.adapter.findOne<OrganizationRole>({
+			const role = await adapter.findOne<OrganizationRole>({
 				model: "organizationRole",
 				where: [
 					{
@@ -1045,6 +1144,12 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
 				);
 			}
+			const previousRoleName = role.role;
+			const previousUpdatedAt = role.updatedAt ?? null;
+			const previousRawPermission = role.permission as never as
+				| string
+				| undefined;
+			const rawOriginalRole = { ...(role as Record<string, unknown>) };
 			role.permission = role.permission
 				? JSON.parse(role.permission as never as string)
 				: undefined;
@@ -1076,10 +1181,9 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 				updateData.permission = newPermission;
 			}
+			let newRoleName: string | undefined;
 			if (ctx.body.data.roleName) {
-				let newRoleName = ctx.body.data.roleName;
-
-				newRoleName = normalizeRoleName(newRoleName);
+				newRoleName = normalizeRoleName(ctx.body.data.roleName);
 
 				await checkIfRoleNameIsTakenByPreDefinedRole({
 					role: newRoleName,
@@ -1098,27 +1202,148 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			// -----
 			// Apply the updates
-			const update = {
-				...updateData,
+			const nonRenameUpdate = {
+				...additionalFields,
 				...(updateData.permission
 					? { permission: JSON.stringify(updateData.permission) }
 					: {}),
 			};
-			// Scoped by organization + role: updateMany applies the multi-clause
-			// filter portably, where a multi-clause `update` does not across adapters.
-			await ctx.context.adapter.updateMany({
-				model: "organizationRole",
-				where: [
-					{
-						field: "organizationId",
-						value: organizationId,
-						operator: "eq",
-						connector: "AND",
+			const updateTimestamp = new Date();
+			if (newRoleName !== undefined) {
+				// Claim the new name on this physical row first without mutating
+				// permissions or additional fields, so a losing rename race can
+				// revert cleanly without corrupting either row.
+				let updatedCount: number;
+				try {
+					updatedCount = await adapter.updateMany({
+						model: "organizationRole",
+						where: [
+							{ field: "id", value: role.id },
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", value: previousRoleName },
+						],
+						update: {
+							role: newRoleName,
+							updatedAt: updateTimestamp,
+						},
+					});
+				} catch (error) {
+					if (isUniqueViolation(error)) {
+						const conflicting = await adapter.findMany<OrganizationRole>({
+							model: "organizationRole",
+							where: [
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: newRoleName },
+							],
+							limit: 2,
+						});
+						if (conflicting.some((row) => String(row.id) !== String(role.id))) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
+							);
+						}
+					}
+					throw error;
+				}
+				if (updatedCount === 0) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+					);
+				}
+
+				const targetName = newRoleName;
+				const reconcileRename = async (
+					targetAdapter: Pick<DBAdapter, "findMany" | "updateMany">,
+					revertFields: Record<string, unknown>,
+				) => {
+					if (
+						await hasOtherRow(targetAdapter, {
+							model: "organizationRole",
+							where: [
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: targetName },
+							],
+							id: role.id,
+						})
+					) {
+						await targetAdapter.updateMany({
+							model: "organizationRole",
+							where: [
+								{ field: "id", value: role.id },
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: targetName },
+							],
+							update: revertFields,
+						});
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
+						);
+					}
+				};
+				const renameRevert: Record<string, unknown> = {
+					role: previousRoleName,
+					updatedAt: previousUpdatedAt,
+				};
+				await reconcileRename(adapter, renameRevert);
+
+				if (Object.keys(nonRenameUpdate).length > 0) {
+					await adapter.updateMany({
+						model: "organizationRole",
+						where: [
+							{ field: "id", value: role.id },
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", value: newRoleName },
+						],
+						update: nonRenameUpdate,
+					});
+				}
+				if (adapter !== baseAdapter) {
+					const postCommitRevert: Record<string, unknown> = {
+						...renameRevert,
+					};
+					if ("permission" in nonRenameUpdate) {
+						postCommitRevert.permission = previousRawPermission ?? null;
+					}
+					for (const key of Object.keys(additionalFields)) {
+						postCommitRevert[key] = rawOriginalRole[key] ?? null;
+					}
+					await queueAfterTransactionHook(async () => {
+						await reconcileRename(baseAdapter, postCommitRevert);
+					});
+				}
+			} else {
+				// Scoped by organization + role: updateMany applies the multi-clause
+				// filter portably, where a multi-clause `update` does not across adapters.
+				await adapter.updateMany({
+					model: "organizationRole",
+					where: [
+						{
+							field: "organizationId",
+							value: organizationId,
+							operator: "eq",
+							connector: "AND",
+						},
+						condition,
+					],
+					update: {
+						...nonRenameUpdate,
+						updatedAt: updateTimestamp,
 					},
-					condition,
-				],
-				update,
-			});
+				});
+			}
+
+			await invalidateOrganizationRoleCache(ctx, options, organizationId);
+
+			const update = {
+				...updateData,
+				updatedAt: updateTimestamp,
+				...(updateData.permission
+					? { permission: JSON.stringify(updateData.permission) }
+					: {}),
+			};
 
 			// -----
 			// Return the updated role

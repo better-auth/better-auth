@@ -1,6 +1,7 @@
 import type { LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { whereOperators } from "@better-auth/core/db/adapter";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
@@ -8,7 +9,11 @@ import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { assertQueryableField } from "../../../db/query-field";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
-import { getOrgAdapter } from "../adapter";
+import {
+	deleteMemberById,
+	deleteMemberSnapshot,
+	getOrgAdapter,
+} from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import { hasPermission } from "../has-permission";
@@ -111,8 +116,8 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 
-			const alreadyMember = await adapter.findMemberByEmail({
-				email: user.email,
+			const alreadyMember = await adapter.checkMembership({
+				userId: user.id,
 				organizationId: orgId,
 			});
 
@@ -238,7 +243,7 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 						});
 					}
 				} catch (error) {
-					await adapter.deleteMember({
+					await deleteMemberById(ctx.context.adapter, {
 						memberId: createdMember.id,
 						organizationId: orgId,
 						userId: user.id,
@@ -359,15 +364,42 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 					toBeRemovedMember = member as unknown as InferMember<O>;
 				}
 			}
-			if (!toBeRemovedMember) {
+			if (
+				!toBeRemovedMember ||
+				toBeRemovedMember.organizationId !== organizationId
+			) {
 				throw APIError.from(
 					"BAD_REQUEST",
 					ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
 				);
 			}
-			const roles = parseRoleList(toBeRemovedMember.role);
+			const defaultPageSize =
+				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const targetMemberRows = await findAllPages<Member>(
+				ctx.context.adapter,
+				{
+					model: "member",
+					where: [
+						{ field: "organizationId", value: organizationId },
+						{ field: "userId", value: toBeRemovedMember.userId },
+					],
+				},
+				{ defaultPageSize },
+			);
+			if (
+				!targetMemberRows.some(
+					(row) => String(row.id) === String(toBeRemovedMember.id),
+				)
+			) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
+				);
+			}
 			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
-			const isOwner = roles.includes(creatorRole);
+			const isOwner = targetMemberRows.some((row) =>
+				parseRoleList(row.role).includes(creatorRole),
+			);
 			if (isOwner) {
 				if (!parseRoleList(member.role).includes(creatorRole)) {
 					throw APIError.from(
@@ -375,13 +407,23 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
 					);
 				}
-				const { members } = await adapter.listMembers({
-					organizationId: organizationId,
-				});
-				const owners = members.filter((member) =>
-					parseRoleList(member.role).includes(creatorRole),
+				const candidateOwners = await findAllPages<Member>(
+					ctx.context.adapter,
+					{
+						model: "member",
+						where: [
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", operator: "contains", value: creatorRole },
+						],
+					},
+					{ defaultPageSize },
 				);
-				if (owners.length <= 1) {
+				const hasAnotherOwner = candidateOwners.some(
+					(candidate) =>
+						candidate.userId !== toBeRemovedMember.userId &&
+						parseRoleList(candidate.role).includes(creatorRole),
+				);
+				if (!hasAnotherOwner) {
 					throw APIError.from(
 						"BAD_REQUEST",
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
@@ -404,13 +446,6 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 				throw APIError.from(
 					"UNAUTHORIZED",
 					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_DELETE_THIS_MEMBER,
-				);
-			}
-
-			if (toBeRemovedMember?.organizationId !== organizationId) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
 				);
 			}
 
@@ -439,9 +474,9 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 					organization,
 				});
 			}
-			await adapter.deleteMember({
-				memberId: toBeRemovedMember.id,
-				organizationId: organizationId,
+			await deleteMemberSnapshot(ctx.context, options, {
+				memberIds: targetMemberRows.map((row) => row.id),
+				organizationId,
 				userId: toBeRemovedMember.userId,
 			});
 			if (
@@ -626,20 +661,37 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 				);
 			}
 
-			if (updaterIsCreator && memberIsUpdatingThemselves) {
-				const members = await ctx.context.adapter.findMany<Member>({
-					model: "member",
-					where: [
-						{
-							field: "organizationId",
-							value: organizationId,
-						},
-					],
-				});
-				const owners = members.filter((member: Member) =>
-					parseRoleList(member.role).includes(creatorRole),
+			if (
+				updaterIsCreator &&
+				memberIsUpdatingThemselves &&
+				!isSettingCreatorRole
+			) {
+				const defaultPageSize =
+					ctx.context.options.advanced?.database?.defaultFindManyLimit;
+				const candidateOwners = await findAllPages<Member>(
+					ctx.context.adapter,
+					{
+						model: "member",
+						where: [
+							{
+								field: "organizationId",
+								value: organizationId,
+							},
+							{
+								field: "role",
+								operator: "contains",
+								value: creatorRole,
+							},
+						],
+					},
+					{ defaultPageSize },
 				);
-				if (owners.length <= 1 && !isSettingCreatorRole) {
+				const hasAnotherOwner = candidateOwners.some(
+					(candidate) =>
+						candidate.userId !== toBeUpdatedMember.userId &&
+						parseRoleList(candidate.role).includes(creatorRole),
+				);
+				if (!hasAnotherOwner) {
 					throw APIError.from(
 						"BAD_REQUEST",
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_WITHOUT_AN_OWNER,
@@ -883,30 +935,57 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 					ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
 				);
 			}
-			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
-			const isOwnerLeaving = parseRoleList(member.role).includes(creatorRole);
-			if (isOwnerLeaving) {
-				const members = await ctx.context.adapter.findMany<Member>({
+			const defaultPageSize =
+				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const targetMemberRows = await findAllPages<Member>(
+				ctx.context.adapter,
+				{
 					model: "member",
 					where: [
-						{
-							field: "organizationId",
-							value: ctx.body.organizationId,
-						},
+						{ field: "organizationId", value: ctx.body.organizationId },
+						{ field: "userId", value: session.user.id },
 					],
-				});
-				const owners = members.filter((member) =>
-					parseRoleList(member.role).includes(creatorRole),
+				},
+				{ defaultPageSize },
+			);
+			if (
+				!targetMemberRows.some((row) => String(row.id) === String(member.id))
+			) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
 				);
-				if (owners.length <= 1) {
+			}
+			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
+			const isOwnerLeaving = targetMemberRows.some((row) =>
+				parseRoleList(row.role).includes(creatorRole),
+			);
+			if (isOwnerLeaving) {
+				const candidateOwners = await findAllPages<Member>(
+					ctx.context.adapter,
+					{
+						model: "member",
+						where: [
+							{ field: "organizationId", value: ctx.body.organizationId },
+							{ field: "role", operator: "contains", value: creatorRole },
+						],
+					},
+					{ defaultPageSize },
+				);
+				const hasAnotherOwner = candidateOwners.some(
+					(candidate) =>
+						candidate.userId !== session.user.id &&
+						parseRoleList(candidate.role).includes(creatorRole),
+				);
+				if (!hasAnotherOwner) {
 					throw APIError.from(
 						"BAD_REQUEST",
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
 					);
 				}
 			}
-			await adapter.deleteMember({
-				memberId: member.id,
+			await deleteMemberSnapshot(ctx.context, options, {
+				memberIds: targetMemberRows.map((row) => row.id),
 				organizationId: ctx.body.organizationId,
 				userId: session.user.id,
 			});
