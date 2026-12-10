@@ -284,11 +284,6 @@ async function verifyInDatabase(
 		const result = await writeAttempts(row, code, attempts + 1);
 		if (result === false) return { status: "vetoed" };
 		if (result) {
-			// Some adapters read the write back by id alone, so a code sent under
-			// the same id since the write can come back in its place.
-			if (splitVerificationAttempts(result.value)[0] !== code) {
-				return { status: "superseded" };
-			}
 			claimed = result;
 			break;
 		}
@@ -299,6 +294,11 @@ async function verifyInDatabase(
 		row = current;
 	}
 	await invalidateCache();
+	// Some adapters read a write back by id alone, so a code sent under the
+	// same id since the write can come back in its place.
+	const holdsCode = (verification: Verification) =>
+		splitVerificationAttempts(verification.value)[0] === code;
+	if (!holdsCode(claimed)) return { status: "superseded" };
 
 	if (!(await matches(code))) return { status: "invalid" };
 
@@ -320,7 +320,9 @@ async function verifyInDatabase(
 		if (returned === false) return { status: "vetoed" };
 		if (returned) {
 			await invalidateCache();
-			return { status: "verified", verification: returned };
+			return holdsCode(returned)
+				? { status: "verified", verification: returned }
+				: { status: "superseded" };
 		}
 		const previous: Verification = current;
 		current = await reread(previous, code);

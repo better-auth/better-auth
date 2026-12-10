@@ -3047,48 +3047,79 @@ describe("internal adapter test", async () => {
 
 		/**
 		 * Some adapters read a guarded write back by id alone, outside the write.
-		 * A code sent in between under the same id must not be consumed by a
-		 * guess that matched the code it replaced.
+		 * A code sent in between under the same id must not stand in for the
+		 * code a guess matched, and the cached copy of the written row must go.
 		 */
-		it("does not consume a code that replaced the claimed one before the claim was read back", async () => {
-			const opts = {
-				database: new DatabaseSync(":memory:"),
-			} satisfies BetterAuthOptions;
-			await (await getMigrations(opts)).runMigrations();
-			const ctx = await init(opts);
-			const adapter = ctx.internalAdapter;
-			await adapter.createVerificationValue({
-				identifier: "attempt:read-back",
-				value: "111111:0",
-				expiresAt: new Date(Date.now() + 60_000),
-			});
-			const incrementOne = ctx.adapter.incrementOne.bind(ctx.adapter);
-			vi.spyOn(ctx.adapter, "incrementOne").mockImplementationOnce(
-				async (args) => {
-					const claimed = await incrementOne<Verification>(args);
-					if (!claimed) return null;
-					await ctx.adapter.update({
-						model: "verification",
-						where: [{ field: "id", value: claimed.id }],
-						update: { value: "222222:0" },
-					});
-					return ctx.adapter.findOne({
-						model: "verification",
-						where: [{ field: "id", value: claimed.id }],
-					});
-				},
-			);
+		it.for([
+			{ keep: false, write: 1, cache: false },
+			{ keep: false, write: 1, cache: true },
+			{ keep: true, write: 2, cache: false },
+		])(
+			"does not verify a code that replaced the written one before it was read back (keep: $keep, cache: $cache)",
+			async ({ keep, write, cache }) => {
+				const values = new Map<string, string>();
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					...(cache && {
+						secondaryStorage: {
+							get: (key) => values.get(key) ?? null,
+							getAndDelete: (key) => {
+								const value = values.get(key) ?? null;
+								values.delete(key);
+								return value;
+							},
+							increment: (key) => {
+								const value = Number(values.get(key) ?? 0) + 1;
+								values.set(key, String(value));
+								return value;
+							},
+							set: (key, value) => {
+								values.set(key, value);
+							},
+							delete: (key) => {
+								values.delete(key);
+							},
+						} satisfies SecondaryStorage,
+						verification: { storeInDatabase: true },
+					}),
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				const adapter = ctx.internalAdapter;
+				await adapter.createVerificationValue({
+					identifier: "attempt:read-back",
+					value: "111111:0",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				const incrementOne = ctx.adapter.incrementOne.bind(ctx.adapter);
+				let writes = 0;
+				vi.spyOn(ctx.adapter, "incrementOne").mockImplementation(
+					async (args) => {
+						const written = await incrementOne<Verification>(args);
+						if (!written || ++writes !== write) return written;
+						await ctx.adapter.update({
+							model: "verification",
+							where: [{ field: "id", value: written.id }],
+							update: { value: "222222:0" },
+						});
+						return ctx.adapter.findOne({
+							model: "verification",
+							where: [{ field: "id", value: written.id }],
+						});
+					},
+				);
 
-			const result = await adapter.verifyVerificationValue(
-				"attempt:read-back",
-				{ allowedAttempts: 3, matches: (code) => code === "111111" },
-			);
+				const result = await adapter.verifyVerificationValue(
+					"attempt:read-back",
+					{ allowedAttempts: 3, keep, matches: (code) => code === "111111" },
+				);
 
-			expect(result.status).toBe("superseded");
-			expect(
-				(await adapter.findVerificationValue("attempt:read-back"))?.value,
-			).toBe("222222:0");
-		});
+				expect(result.status).toBe("superseded");
+				expect(
+					(await adapter.findVerificationValue("attempt:read-back"))?.value,
+				).toBe("222222:0");
+			},
+		);
 
 		it("keeps the attempt count of secondary storage until the code expires", async () => {
 			const values = new Map<string, string>();
