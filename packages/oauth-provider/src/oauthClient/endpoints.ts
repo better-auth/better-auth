@@ -298,6 +298,16 @@ export async function updateClientEndpoint(
 		}
 	}
 
+	const redirectUrisChanged =
+		updates.redirect_uris !== undefined &&
+		(updates.redirect_uris.length !== (client.redirectUris?.length ?? 0) ||
+			updates.redirect_uris.some(
+				(uri: string, index: number) => uri !== client.redirectUris?.[index],
+			));
+	const subjectTypeChanged =
+		updates.subject_type !== undefined &&
+		updates.subject_type !== client.subjectType;
+
 	// A discovered client is checked against the rules it registered under, so
 	// its jwks_uri may stay on its client_id origin or one its discovery allows.
 	await checkOAuthClient(
@@ -315,11 +325,9 @@ export async function updateClientEndpoint(
 			// Updates cannot change jwks or the auth method, so the stored keys
 			// keep working even after assertionSigningAlgorithms narrows.
 			checkKeyAlgorithms: false,
-			// Grandfather existing pairwise clients on unrelated updates (such as
-			// disabling or renaming) while validating any redirect/subject change.
-			checkPairwiseSectorHost:
-				updates.redirect_uris !== undefined ||
-				updates.subject_type !== undefined,
+			// Grandfather existing pairwise clients on unrelated updates (including
+			// full-object updates that preserve redirect_uris and subject_type).
+			checkPairwiseSectorHost: redirectUrisChanged || subjectTypeChanged,
 		},
 	);
 

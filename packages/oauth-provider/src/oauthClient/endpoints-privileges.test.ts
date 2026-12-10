@@ -1028,7 +1028,7 @@ describe("single session snapshot for OAuth client authority", () => {
 		const { adapter } = await auth.$context;
 		const createdClients = await adapter.findMany({
 			model: "oauthClient",
-			where: [{ field: "referenceId", value: orgB.id }],
+			where: [],
 		});
 		expect(createdClients).toHaveLength(0);
 	});

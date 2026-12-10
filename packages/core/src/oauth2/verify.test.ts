@@ -2164,14 +2164,14 @@ describe("verifyBearerToken", () => {
 			const { publicKey, privateKey } = await generateKeyPair("ES256", {
 				extractable: true,
 			});
-			const publicJwk = await exportJWK(publicKey);
-			const jkt = await deriveDpopJkt(publicJwk);
-			return { publicJwk, privateKey, jkt };
+			const publicJWK = await exportJWK(publicKey);
+			const jkt = await deriveDpopJkt(publicJWK);
+			return { publicJWK, privateKey, jkt };
 		}
 
 		async function createDpopProof(params: {
 			privateKey: CryptoKey;
-			publicJwk: JWK;
+			publicJWK: JWK;
 			token: string;
 			jti?: string;
 		}) {
@@ -2184,7 +2184,7 @@ describe("verifyBearerToken", () => {
 				.setProtectedHeader({
 					alg: "ES256",
 					typ: "dpop+jwt",
-					jwk: params.publicJwk,
+					jwk: params.publicJWK,
 				})
 				.setIssuedAt()
 				.sign(params.privateKey);
@@ -2268,7 +2268,7 @@ describe("verifyBearerToken", () => {
 			});
 			const proof = await createDpopProof({
 				privateKey: dpopKey.privateKey,
-				publicJwk: dpopKey.publicJwk,
+				publicJWK: dpopKey.publicJWK,
 				token,
 			});
 			await expect(
@@ -2312,7 +2312,7 @@ describe("verifyBearerToken", () => {
 				});
 				const proof = await createDpopProof({
 					privateKey: dpopKey.privateKey,
-					publicJwk: dpopKey.publicJwk,
+					publicJWK: dpopKey.publicJWK,
 					token,
 				});
 
@@ -2407,7 +2407,7 @@ describe("verifyBearerToken", () => {
 			mockJWKSResponse(bound.publicJWK);
 			const proof = await createDpopProof({
 				privateKey: dpopKey.privateKey,
-				publicJwk: dpopKey.publicJwk,
+				publicJWK: dpopKey.publicJWK,
 				token: bound.token,
 			});
 			await expect(

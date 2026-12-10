@@ -554,7 +554,9 @@ export interface EnforceDpopBindingParams {
  *
  * Throws a {@link DpopBindingError} on any mismatch so callers map the
  * `invalid_token` / `invalid_dpop_proof` code into their own transport. Returns
- * normally for a valid bearer token (no `cnf.jkt`, no DPoP scheme).
+ * normally for a valid bearer token (no `cnf.jkt`, no DPoP scheme) when
+ * `required` is `false`; rejects unbound tokens with `invalid_token` when
+ * `required` is `true`.
  */
 export async function enforceDpopBinding({
 	payload,

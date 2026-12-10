@@ -55,8 +55,11 @@ export interface RequireMcpAuthOptions {
 		replayStore?: DpopReplayStore;
 		/**
 		 * Require DPoP-bound access tokens and reject unbound bearer tokens.
-		 * Defaults to `true` when the configured MCP resource sets
-		 * `dpopBoundAccessTokensRequired: true`, and `false` otherwise.
+		 * Defaults to `true` when the matching entry in static
+		 * `oauthProvider({ resources })` or `mcp({ resources })` config sets
+		 * `dpopBoundAccessTokensRequired: true` (matching RFC 9728 metadata), and
+		 * `false` otherwise. Pass `required: true` explicitly if the flag is
+		 * enabled only on the persisted `oauthResource` database row.
 		 */
 		required?: boolean;
 	};

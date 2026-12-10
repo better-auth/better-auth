@@ -188,7 +188,11 @@ async function tryRevokeRefreshToken(
 	try {
 		decodedToken = (await decodeRefreshTokenForLookup(opts, token)).token;
 	} catch (error) {
-		if (isAPIError(error)) {
+		if (
+			isAPIError(error) &&
+			error.status === "BAD_REQUEST" &&
+			error.body?.error === "invalid_token"
+		) {
 			return false;
 		}
 		throw error;

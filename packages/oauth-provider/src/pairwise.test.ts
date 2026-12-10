@@ -864,7 +864,10 @@ describe("pairwise sector host validation", async () => {
 			headers,
 			body: {
 				client_id: legacyClientId,
-				update: { client_name: "Renamed Legacy Client" },
+				update: {
+					client_name: "Renamed Legacy Client",
+					redirect_uris: ["http://localhost:5000/callback"],
+				},
 			},
 		});
 		expect(updated.client_name).toBe("Renamed Legacy Client");

@@ -6,6 +6,7 @@ import {
 } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
+import { APIError } from "better-call";
 import { CompactEncrypt, compactDecrypt, errors as joseErrors } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
@@ -903,13 +904,18 @@ describe("oauth revoke - config", async () => {
 			["refresh_token", "a plain error"],
 			[undefined, "a key set timeout"],
 			["refresh_token", "a key set timeout"],
+			["refresh_token", "an internal APIError"],
 		] as const)(
 			"returns a server error for token_type_hint %s and %s",
 			async (token_type_hint, kind) => {
 				failure =
 					kind === "a key set timeout"
 						? new joseErrors.JWKSTimeout()
-						: new Error("key service unavailable");
+						: kind === "an internal APIError"
+							? new APIError("INTERNAL_SERVER_ERROR", {
+									message: "key service error",
+								})
+							: new Error("key service unavailable");
 				const revocation = await client.oauth2.revoke(
 					{
 						client_id: oauthClient?.client_id,
