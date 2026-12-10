@@ -347,9 +347,8 @@ export interface InternalAdapter<
 	 * concurrent matching calls can each receive `"verified"`.
 	 *
 	 * With secondary storage only, attempts are counted beside the stored
-	 * value rather than in it, under keys that outlive the code by one more
-	 * lifetime, so extend a code's expiry at most once after its first
-	 * counted attempt. Secondary storage has no conditional delete, so a code
+	 * value rather than in it, so callers must not rewrite an existing code's
+	 * value or expiry. Secondary storage has no conditional delete, so a code
 	 * stored between a matching guess's last read and its consume is removed
 	 * as well, and that guess receives `"superseded"`.
 	 */

@@ -1135,12 +1135,9 @@ describe("email OTP attempts counted in place", () => {
 		},
 	);
 
-	it.for([
-		{ storage: "database", resent: "111111" },
-		{ storage: "secondary", resent: "222222" },
-	] as const)(
-		"resends $resent after a wrong guess with the reuse strategy in $storage storage",
-		async ({ storage, resent }) => {
+	it.for(["database", "secondary"] as const)(
+		"reuses the code until attempts are exhausted with the reuse strategy in %s storage",
+		async (storage) => {
 			const codes = ["111111", "222222"];
 			const sent: string[] = [];
 			const { client, testUser } = await getTestInstance(
@@ -1149,6 +1146,7 @@ describe("email OTP attempts counted in place", () => {
 					plugins: [
 						emailOTP({
 							resendStrategy: "reuse",
+							allowedAttempts: 2,
 							generateOTP: () => codes.shift(),
 							async sendVerificationOTP({ otp }) {
 								sent.push(otp);
@@ -1171,12 +1169,22 @@ describe("email OTP attempts counted in place", () => {
 			).toBe("INVALID_OTP");
 
 			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+			expect(sent).toEqual(["111111", "111111"]);
 
-			// Secondary storage counts attempts under a key that keeps the
-			// original expiry, so a code with counted attempts is not extended.
-			expect(sent).toEqual(["111111", resent]);
 			expect(
-				(await client.signIn.emailOtp({ email, otp: resent })).data?.token,
+				(
+					await client.emailOtp.checkVerificationOtp({
+						email,
+						type: "sign-in",
+						otp: "000000",
+					})
+				).error?.code,
+			).toBe("INVALID_OTP");
+			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+
+			expect(sent).toEqual(["111111", "111111", "222222"]);
+			expect(
+				(await client.signIn.emailOtp({ email, otp: "222222" })).data?.token,
 			).toBeDefined();
 		},
 	);
@@ -1365,53 +1373,6 @@ describe("email OTP resent while it is verified", () => {
 		},
 	);
 
-	it("sends a new code when a guess is counted while a reuse resend extends the code in secondary storage", async () => {
-		const codes = ["111111", "222222"];
-		const sent: string[] = [];
-		let guessDuringExtension = false;
-		let guess: () => Promise<unknown> = async () => {};
-		const { client, testUser } = await getTestInstance(
-			{
-				...usedCodeStorageOptions("secondary"),
-				databaseHooks: {
-					verification: {
-						update: {
-							// Runs after the reuse check, before the expiry is extended.
-							async before() {
-								if (!guessDuringExtension) return;
-								guessDuringExtension = false;
-								await guess();
-							},
-						},
-					},
-				},
-				plugins: [
-					emailOTP({
-						resendStrategy: "reuse",
-						generateOTP: () => codes.shift(),
-						async sendVerificationOTP({ otp }) {
-							sent.push(otp);
-						},
-					}),
-				],
-			},
-			{ clientOptions: { plugins: [emailOTPClient()] } },
-		);
-		const email = testUser.email;
-		guess = () => client.signIn.emailOtp({ email, otp: "000000" });
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-
-		guessDuringExtension = true;
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-
-		// The counted guess keeps the first code's original expiry, so it is
-		// not extended.
-		expect(sent).toEqual(["111111", "222222"]);
-		expect(
-			(await client.signIn.emailOtp({ email, otp: "222222" })).data?.token,
-		).toBeDefined();
-	});
-
 	/**
 	 * Secondary storage has no conditional delete, so a code stored between
 	 * the consume's last read and its `getAndDelete` is removed with the old
@@ -1452,5 +1413,74 @@ describe("email OTP resent while it is verified", () => {
 		expect(
 			(await client.signIn.emailOtp({ email, otp: "222222" })).error?.code,
 		).toBe("INVALID_OTP");
+	});
+
+	it("does not revive a consumed code or extend expiry during a reuse resend in secondary storage", async () => {
+		const storage = createSecondaryStorage();
+		const set = storage.set;
+		let consumeBeforeRewrite: (() => Promise<unknown>) | undefined;
+		storage.set = async (key, value, ttl) => {
+			if (key.startsWith("verification:") && consumeBeforeRewrite) {
+				const consume = consumeBeforeRewrite;
+				consumeBeforeRewrite = undefined;
+				await consume();
+			}
+			return set(key, value, ttl);
+		};
+		const sent: string[] = [];
+		const { client, auth, testUser } = await getTestInstance(
+			{
+				secondaryStorage: storage,
+				plugins: [
+					emailOTP({
+						resendStrategy: "reuse",
+						expiresIn: 60,
+						generateOTP: () => "111111",
+						async sendVerificationOTP({ otp }) {
+							sent.push(otp);
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [emailOTPClient()] } },
+		);
+		const email = testUser.email;
+		const identifier = toOTPIdentifier("sign-in", email);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+			const original = await (
+				await auth.$context
+			).internalAdapter.findVerificationValue(identifier);
+			expect(original).not.toBeNull();
+
+			vi.setSystemTime(new Date("2026-01-01T00:00:30.000Z"));
+			let firstVerify:
+				| Awaited<ReturnType<typeof client.signIn.emailOtp>>
+				| undefined;
+			const verifyOnce = async () => {
+				firstVerify = await client.signIn.emailOtp({ email, otp: "111111" });
+			};
+			consumeBeforeRewrite = verifyOnce;
+			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+			consumeBeforeRewrite = undefined;
+
+			expect(sent).toEqual(["111111", "111111"]);
+			if (!firstVerify) {
+				const afterResend = await (
+					await auth.$context
+				).internalAdapter.findVerificationValue(identifier);
+				expect(afterResend?.expiresAt).toEqual(original?.expiresAt);
+				await verifyOnce();
+			}
+
+			expect(firstVerify?.data?.token).toBeDefined();
+			expect(
+				(await client.signIn.emailOtp({ email, otp: "111111" })).error?.code,
+			).toBe("INVALID_OTP");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

@@ -38,21 +38,9 @@ function isExpired(verification: Verification) {
 	return new Date(verification.expiresAt).getTime() <= Date.now();
 }
 
-/**
- * An attempt count outlives its code by one more lifetime. A reuse resend
- * that raced the first counted guess can extend the code once before it sees
- * the count, and `increment` sets the expiry only when it creates the key.
- */
 function attemptCountTtl(verification: Verification) {
 	const expiresAt = new Date(verification.expiresAt).getTime();
-	const remaining = Math.ceil((expiresAt - Date.now()) / 1000);
-	const lifetime = Math.ceil(
-		(expiresAt - new Date(verification.createdAt).getTime()) / 1000,
-	);
-	return Math.max(
-		remaining + (Number.isFinite(lifetime) ? lifetime : remaining),
-		1,
-	);
+	return Math.max(Math.ceil((expiresAt - Date.now()) / 1000), 1);
 }
 
 function hydrate(raw: unknown): Verification | null {
@@ -121,13 +109,14 @@ async function verifyInSecondaryStorage(
 	const ttl = attemptCountTtl(stored);
 	const readCount = async (key: string) =>
 		Number((await storage.get(key)) ?? 0) || 0;
+	// Read returned before claiming so a concurrent refund cannot admit an
+	// earlier claim that already incremented counted.
+	const returned = await readCount(keys.returned);
 	// The code stays stored, since a request holding the last attempt may
 	// still be comparing a correct guess. Reading the count first keeps a
 	// refused attempt from taking an attempt such a check returns.
 	if (
-		attemptsInValue +
-			(await readCount(keys.counted)) -
-			(await readCount(keys.returned)) >=
+		attemptsInValue + (await readCount(keys.counted)) - returned >=
 		allowedAttempts
 	) {
 		return { status: "exhausted" };
@@ -136,7 +125,6 @@ async function verifyInSecondaryStorage(
 	// took, so a request that passed the read above alongside a check that
 	// keeps the code cannot leave the follow-up call without one.
 	const counted = Number(await storage.increment(keys.counted, ttl));
-	const returned = await readCount(keys.returned);
 	if (attemptsInValue + counted - returned > allowedAttempts) {
 		await storage.increment(keys.returned, ttl);
 		return { status: "exhausted" };
@@ -291,8 +279,6 @@ async function verifyInDatabase(
 	await invalidateCache();
 
 	if (!(await matches(code))) return { status: "invalid" };
-	// A slow comparison can outlast the code.
-	if (isExpired(claimed)) return { status: "expired" };
 
 	if (!keep) {
 		const taken = await consume(claimed, code);
@@ -303,7 +289,11 @@ async function verifyInDatabase(
 	let current: Verification | null = claimed;
 	for (let retry = 0; current && retry <= retries; retry++) {
 		const [, attempts] = splitVerificationAttempts(current.value);
-		if (attempts === 0) return { status: "verified", verification: current };
+		if (attempts === 0) {
+			return isExpired(current)
+				? { status: "expired" }
+				: { status: "verified", verification: current };
+		}
 		const returned = await writeAttempts(current, code, attempts - 1);
 		if (returned === false) return { status: "vetoed" };
 		if (returned) {
@@ -349,24 +339,6 @@ export function verifyVerificationAttempt(
 			),
 		);
 	});
-}
-
-/**
- * Whether secondary storage counted attempts beside `verification`. Such a
- * code should not have its expiry extended, since its attempt count keeps
- * the original expiry.
- */
-export async function hasAttemptsBesideValue(
-	ctx: GenericEndpointContext,
-	verification: Verification,
-): Promise<boolean> {
-	const { secondaryStorage, options } = ctx.context;
-	if (!secondaryStorage || options.verification?.storeInDatabase) return false;
-	const keys = await attemptKeys(
-		`verification:${verification.identifier}`,
-		verification,
-	);
-	return Number((await secondaryStorage.get(keys.counted)) ?? 0) > 0;
 }
 
 /**

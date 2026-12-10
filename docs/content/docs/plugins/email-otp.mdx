@@ -420,7 +420,7 @@ When the maximum attempts are exceeded, the `verifyOTP`, `signIn.emailOtp`, `ver
 
 * `resendStrategy`: Controls what happens when a user requests a new OTP while an existing one is still valid. Defaults to `"rotate"`.
   * `"rotate"`: Always generates a new OTP (default behavior).
-  * `"reuse"`: Resends the same OTP and extends its expiry. This prevents multiple valid codes from existing simultaneously when emails are delayed. Only works when the OTP is recoverable (`plain`, `encrypted`, or custom encrypt/decrypt). Falls back to `"rotate"` when the OTP is hashed. If the allowed attempts have been exhausted, a fresh OTP is generated instead of reusing the exhausted one.
+  * `"reuse"`: Resends the same OTP and extends its expiry. With secondary storage only (when `verification.storeInDatabase` is not `true`), the resent code keeps its original expiry; set `verification.storeInDatabase: true` to extend it. This prevents multiple valid codes from existing simultaneously when emails are delayed. Only works when the OTP is recoverable (`plain`, `encrypted`, or custom encrypt/decrypt). Falls back to `"rotate"` when the OTP is hashed. If the allowed attempts have been exhausted, a fresh OTP is generated instead of reusing the exhausted one.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth"

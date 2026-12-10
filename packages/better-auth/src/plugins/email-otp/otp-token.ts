@@ -1,7 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { generateRandomString } from "../../crypto";
 import { createOrFindVerification } from "../../db/verification";
-import { hasAttemptsBesideValue } from "../../db/verification-attempt";
+import { countVerificationAttempts } from "../../db/verification-attempt";
 import { getDate } from "../../utils/date";
 import {
 	encodeOTP,
@@ -33,13 +33,23 @@ export async function tryReuseOTP(
 		await ctx.context.internalAdapter.findVerificationValue(identifier);
 	if (!existing || existing.expiresAt < new Date()) return null;
 
-	const [storedOtpValue, attempts] = splitAtLastColon(existing.value);
+	const [storedOtpValue] = splitAtLastColon(existing.value);
 	const allowedAttempts = opts.allowedAttempts || 3;
-	if (attempts && parseInt(attempts) >= allowedAttempts) return null;
-	if (await hasAttemptsBesideValue(ctx, existing)) return null;
+	if ((await countVerificationAttempts(ctx, existing)) >= allowedAttempts) {
+		return null;
+	}
 
 	const plainOtp = await revealStoredOTP(ctx, opts.storeOTP, storedOtpValue);
 	if (!plainOtp) return null;
+
+	// Secondary storage has no conditional update, so rewriting the record
+	// could revive a code that a concurrent verification just consumed.
+	if (
+		ctx.context.secondaryStorage &&
+		!ctx.context.options.verification?.storeInDatabase
+	) {
+		return plainOtp;
+	}
 
 	const extended =
 		await ctx.context.internalAdapter.updateVerificationByIdentifier(
@@ -48,9 +58,6 @@ export async function tryReuseOTP(
 		);
 	// The code may have been consumed since the read, or the extension vetoed.
 	if (!extended) return null;
-	// A guess counted during the extension keeps the original expiry, so the
-	// code is replaced instead of outliving its attempt count.
-	if (await hasAttemptsBesideValue(ctx, existing)) return null;
 	return plainOtp;
 }
 

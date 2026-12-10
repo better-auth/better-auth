@@ -196,7 +196,7 @@ betterAuth({
 });
 ```
 
-When verification values live only in secondary storage, one-time codes count attempts under separate `increment` keys. `SecondaryStorage` has no conditional delete, so if a new code is sent at the moment a correct guess consumes the previous one, the new code can be removed too and the user needs to request another. To avoid this, set [`verification.storeInDatabase: true`](/docs/reference/options#verification).
+When verification values live only in secondary storage, one-time codes count attempts under separate `increment` keys. `SecondaryStorage` has no conditional delete, so if a new code is sent at the moment a correct guess consumes the previous one, both can be lost and the user needs to request another. Set [`verification.storeInDatabase: true`](/docs/reference/options#verification) for the full guarantee.
 
 ### Redis Storage
 

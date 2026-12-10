@@ -3313,6 +3313,78 @@ describe("internal adapter test", async () => {
 			expect((await verify("123456")).status).toBe("verified");
 		});
 
+		it("compares at most allowedAttempts when a refused claim refunds before earlier claims check the bound", async () => {
+			const storage = memoryStorage();
+			const increment = storage.increment;
+			const arrivals: Array<() => void> = [];
+			let gateIncrements = true;
+			let signalAllArrived: () => void = () => {};
+			const allArrived = new Promise<void>((resolve) => {
+				signalAllArrived = resolve;
+			});
+			let signalRefunded: () => void = () => {};
+			const refunded = new Promise<void>((resolve) => {
+				signalRefunded = resolve;
+			});
+			storage.increment = async (key, ttl) => {
+				if (key.startsWith("verification-attempts-returned:")) {
+					const value = await increment(key, ttl);
+					signalRefunded();
+					return value;
+				}
+				if (!gateIncrements || !key.startsWith("verification-attempts:")) {
+					return increment(key, ttl);
+				}
+				const turn = arrivals.length;
+				let proceed: () => void = () => {};
+				const allowed = new Promise<void>((resolve) => {
+					proceed = resolve;
+				});
+				arrivals.push(proceed);
+				if (arrivals.length === 3) {
+					gateIncrements = false;
+					signalAllArrived();
+				}
+				await allArrived;
+				if (turn === 0) arrivals[0]!();
+				await allowed;
+				const value = await increment(key, ttl);
+				arrivals[turn + 1]?.();
+				if (turn < 2) await refunded;
+				return value;
+			};
+			const adapter = await makeAdapter({ secondaryStorage: storage });
+			await adapter.createVerificationValue({
+				identifier: "attempt:refund-race",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			let compared = 0;
+			const verify = (guess: string) =>
+				adapter.verifyVerificationValue("attempt:refund-race", {
+					allowedAttempts: 1,
+					matches: (code) => {
+						compared++;
+						return code === guess;
+					},
+				});
+
+			const results = await Promise.all([
+				verify("000001"),
+				verify("000002"),
+				verify("000003"),
+			]);
+
+			expect(compared).toBe(1);
+			expect(results.map((r) => r.status).sort()).toEqual([
+				"exhausted",
+				"exhausted",
+				"invalid",
+			]);
+			expect((await verify("123456")).status).toBe("exhausted");
+			expect(compared).toBe(1);
+		});
+
 		it.for(["database", "secondary"] as const)(
 			"rejects a code that expired while a slow comparison ran in %s storage",
 			async (storage) => {
@@ -3341,74 +3413,85 @@ describe("internal adapter test", async () => {
 			},
 		);
 
-		it("keeps the attempt count of a secondary storage code whose expiry a resend extended", async () => {
-			const values = new Map<string, { value: string; expiresAt: number }>();
-			const live = (key: string) => {
-				const entry = values.get(key);
-				if (!entry || entry.expiresAt <= Date.now()) {
-					values.delete(key);
-					return undefined;
+		it.for([false, true] as const)(
+			"verifies a database code whose expiry is extended during a slow comparison (keep=%s)",
+			async (keep) => {
+				const adapter = await makeAdapter();
+				vi.useFakeTimers({ toFake: ["Date"] });
+				try {
+					vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+					await adapter.createVerificationValue({
+						identifier: "attempt:extended-during-compare",
+						value: "123456:0",
+						expiresAt: new Date("2026-01-01T00:01:00.000Z"),
+					});
+
+					const result = await adapter.verifyVerificationValue(
+						"attempt:extended-during-compare",
+						{
+							allowedAttempts: 3,
+							keep,
+							matches: async (code) => {
+								await adapter.updateVerificationByIdentifier(
+									"attempt:extended-during-compare",
+									{ expiresAt: new Date("2026-01-01T00:05:00.000Z") },
+								);
+								vi.setSystemTime(new Date("2026-01-01T00:02:00.000Z"));
+								return code === "123456";
+							},
+						},
+					);
+
+					expect(result.status).toBe("verified");
+					if (keep) {
+						expect(
+							(
+								await adapter.findVerificationValue(
+									"attempt:extended-during-compare",
+								)
+							)?.value,
+						).toBe("123456:0");
+					} else {
+						expect(
+							await adapter.findVerificationValue(
+								"attempt:extended-during-compare",
+							),
+						).toBeNull();
+					}
+				} finally {
+					vi.useRealTimers();
 				}
-				return entry;
-			};
-			const adapter = await makeAdapter({
-				secondaryStorage: {
-					get: (key) => live(key)?.value ?? null,
-					getAndDelete: (key) => {
-						const value = live(key)?.value ?? null;
-						values.delete(key);
-						return value;
-					},
-					increment: (key, ttl) => {
-						const entry = live(key);
-						const value = Number(entry?.value ?? 0) + 1;
-						values.set(key, {
-							value: String(value),
-							expiresAt: entry?.expiresAt ?? Date.now() + ttl * 1000,
-						});
-						return value;
-					},
-					set: (key, value, ttl) => {
-						values.set(key, {
-							value,
-							expiresAt: Date.now() + (ttl ?? 3600) * 1000,
-						});
-					},
-					delete: (key) => {
-						values.delete(key);
-					},
-				},
-			});
+			},
+		);
+
+		it("reports a kept database code whose attempts reset to zero and expired during comparison as expired", async () => {
+			const adapter = await makeAdapter();
 			vi.useFakeTimers({ toFake: ["Date"] });
 			try {
 				vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 				await adapter.createVerificationValue({
-					identifier: "attempt:extended",
+					identifier: "attempt:keep-zero-expired",
 					value: "123456:0",
-					expiresAt: new Date(Date.now() + 60_000),
-				});
-				const verify = () =>
-					adapter.verifyVerificationValue("attempt:extended", {
-						allowedAttempts: 1,
-						matches: (code) => code === "123456",
-					});
-				vi.setSystemTime(new Date("2026-01-01T00:00:50.000Z"));
-				expect(
-					(
-						await adapter.verifyVerificationValue("attempt:extended", {
-							allowedAttempts: 1,
-							matches: () => false,
-						})
-					).status,
-				).toBe("invalid");
-				// A reuse resend that raced the guess extends the code.
-				await adapter.updateVerificationByIdentifier("attempt:extended", {
-					expiresAt: new Date(Date.now() + 60_000),
+					expiresAt: new Date("2026-01-01T00:01:00.000Z"),
 				});
 
-				vi.setSystemTime(new Date("2026-01-01T00:01:30.000Z"));
+				const result = await adapter.verifyVerificationValue(
+					"attempt:keep-zero-expired",
+					{
+						allowedAttempts: 3,
+						keep: true,
+						matches: async (code) => {
+							await adapter.updateVerificationByIdentifier(
+								"attempt:keep-zero-expired",
+								{ value: "123456:0" },
+							);
+							vi.setSystemTime(new Date("2026-01-01T00:02:00.000Z"));
+							return code === "123456";
+						},
+					},
+				);
 
-				expect((await verify()).status).toBe("exhausted");
+				expect(result.status).toBe("expired");
 			} finally {
 				vi.useRealTimers();
 			}
