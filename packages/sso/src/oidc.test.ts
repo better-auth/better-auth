@@ -2844,3 +2844,300 @@ describe("OIDC discovery trustedOrigins policy", () => {
 		},
 	);
 });
+
+describe("SSO domain lookup with domain verification", () => {
+	const makeOidcConfig = (id: string) => ({
+		clientId: `client-${id}`,
+		clientSecret: `secret-${id}`,
+		authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+		tokenEndpoint: `https://idp.example.com/${id}/token`,
+		jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+		discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+		skipDiscovery: true,
+	});
+
+	it("uses the verified provider when an unverified provider has the same exact domain", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-exact",
+				issuer: "https://idp.example.com/unverified-exact",
+				domain: "acme.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-exact")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-exact",
+				issuer: "https://idp.example.com/verified-exact",
+				domain: "acme.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-exact")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "alice@acme.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-exact/authorize",
+		);
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/verified-exact",
+			),
+		);
+	});
+
+	it("uses a verified multi-domain provider when an unverified provider claims one of its domains exactly", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-claimant",
+				issuer: "https://idp.example.com/unverified-claimant",
+				domain: "target.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-claimant")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-multi",
+				issuer: "https://idp.example.com/verified-multi",
+				domain: "primary.example.com,target.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-multi")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "bob@target.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-multi/authorize",
+		);
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/verified-multi",
+			),
+		);
+	});
+
+	it("uses a verified subdomain/multi-domain provider when an unverified parent-domain provider precedes it on the first page", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-parent",
+				issuer: "https://idp.example.com/unverified-parent",
+				domain: "example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-parent")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-subdomain",
+				issuer: "https://idp.example.com/verified-subdomain",
+				domain: "other.example.org,tenant.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-subdomain")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "carol@sub.tenant.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-subdomain/authorize",
+		);
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/verified-subdomain",
+			),
+		);
+	});
+	it("still rejects with 401 when only unverified providers match on exact or first-page lookup", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-exact",
+				issuer: "https://idp.example.com/unverified-exact",
+				domain: "only-unverified.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-exact")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-first-page",
+				issuer: "https://idp.example.com/unverified-first-page",
+				domain: "other.example.org,unverified-multi.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-first-page")),
+			},
+		});
+
+		const exactRes = await client.signIn.sso({
+			email: "frank@only-unverified.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(exactRes.error?.status).toBe(401);
+		expect(exactRes.error?.message).toBe(
+			"Provider domain has not been verified",
+		);
+
+		const firstPageRes = await client.signIn.sso({
+			email: "grace@sub.unverified-multi.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(firstPageRes.error?.status).toBe(401);
+		expect(firstPageRes.error?.message).toBe(
+			"Provider domain has not been verified",
+		);
+	});
+
+	it("keeps the first matching provider on the first page when domain verification is disabled", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "first-parent",
+				issuer: "https://idp.example.com/first-parent",
+				domain: "example.com",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("first-parent")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "second-subdomain",
+				issuer: "https://idp.example.com/second-subdomain",
+				domain: "team.example.com",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("second-subdomain")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "heidi@app.team.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain("https://idp.example.com/first-parent/authorize");
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/first-parent",
+			),
+		);
+	});
+});
