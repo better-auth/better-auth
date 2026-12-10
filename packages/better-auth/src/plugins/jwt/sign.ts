@@ -4,7 +4,12 @@ import type { JWTPayload } from "jose";
 import { importJWK, SignJWT } from "jose";
 import { symmetricDecrypt } from "../../crypto";
 import { getDefaultKeyAlg, getJwksAdapter, getKeyAlg } from "./adapter";
-import type { JWSAlgorithms, JwtOptions, ResolvedSigningKey } from "./types";
+import type {
+	JWSAlgorithms,
+	Jwk,
+	JwtOptions,
+	ResolvedSigningKey,
+} from "./types";
 import { createJwk, toExpJWT } from "./utils";
 
 type JWTPayloadWithOptional = {
@@ -85,6 +90,36 @@ export interface SigningKeyOverrides {
 }
 
 /**
+ * Keys created before `rotationInterval` was enabled have no `expiresAt`.
+ * Once older than the interval, stamp `expiresAt = now` (so the key stays
+ * published for the full grace period) and return `undefined` so the caller's
+ * normal mint path creates a replacement.
+ */
+async function retireIfDueLegacyKey(
+	ctx: GenericEndpointContext,
+	adapter: ReturnType<typeof getJwksAdapter>,
+	options: JwtOptions | undefined,
+	key: Jwk | undefined,
+): Promise<Jwk | undefined> {
+	const rotationInterval = options?.jwks?.rotationInterval;
+	if (
+		!key ||
+		!rotationInterval ||
+		options?.adapter?.getJwks ||
+		options?.adapter?.createJwk ||
+		key.expiresAt != null
+	) {
+		return key;
+	}
+	const nowMs = Date.now();
+	if (key.createdAt.getTime() + rotationInterval * 1000 <= nowMs) {
+		await adapter.retireKey(ctx, key.id, new Date(nowMs));
+		return undefined;
+	}
+	return key;
+}
+
+/**
  * Resolves the JWKS signing key, decrypts it, and imports it
  * for use with jose's SignJWT. Returns null when signing is
  * delegated to a custom jwt.sign callback.
@@ -153,13 +188,22 @@ export async function resolveSigningKey(
 		// this is operationally tolerable but the contract is "at least
 		// one key per alg," not "exactly one." Tightening would require a
 		// transactional mint primitive on the adapter.
-		key = await adapter.getLatestKeyByAlg(ctx, overrides.signingAlgorithm);
+		const primaryAlg = getDefaultKeyAlg(options);
+		const preconfig = options?.jwks?.keyPairConfigs?.find(
+			(c) => c.alg === overrides.signingAlgorithm,
+		);
+		const isPrimary = primaryAlg === overrides.signingAlgorithm;
+		const latestForAlg = await adapter.getLatestKeyByAlg(
+			ctx,
+			overrides.signingAlgorithm,
+		);
+		// Retiring a key the plugin cannot replace would leave the algorithm
+		// without a signing key, so manually provisioned algorithms keep theirs.
+		key =
+			preconfig || isPrimary
+				? await retireIfDueLegacyKey(ctx, adapter, options, latestForAlg)
+				: latestForAlg;
 		if (!key) {
-			const primaryAlg = getDefaultKeyAlg(options);
-			const preconfig = options?.jwks?.keyPairConfigs?.find(
-				(c) => c.alg === overrides.signingAlgorithm,
-			);
-			const isPrimary = primaryAlg === overrides.signingAlgorithm;
 			if (preconfig || isPrimary) {
 				key = await createJwk(ctx, {
 					...options,
@@ -191,8 +235,10 @@ export async function resolveSigningKey(
 		// provisioned for audience pinning. Falls back to `getLatestKey()`
 		// when no key with the primary alg exists yet (fresh deploy).
 		const primaryAlg = getDefaultKeyAlg(options);
-		key = await adapter.getLatestKeyByAlg(ctx, primaryAlg);
-		if (!key) {
+		const primaryKey = await adapter.getLatestKeyByAlg(ctx, primaryAlg);
+		if (primaryKey) {
+			key = await retireIfDueLegacyKey(ctx, adapter, options, primaryKey);
+		} else {
 			const latest = await adapter.getLatestKey(ctx);
 			// A key lazy-minted for a pinned `keyPairConfigs` alg must not
 			// stand in for the primary key, or the first pinned call on an

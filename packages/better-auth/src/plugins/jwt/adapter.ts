@@ -151,5 +151,26 @@ export const getJwksAdapter = (
 
 			return jwk;
 		},
+		/**
+		 * Stamps `expiresAt` on a built-in key that had no expiry when it was
+		 * created. Guarded on `expiresAt === null` so concurrent signers only
+		 * retire the key once.
+		 */
+		retireKey: async (_ctx: GenericEndpointContext, id: string, at: Date) => {
+			if (options?.adapter?.getJwks || options?.adapter?.createJwk) {
+				return;
+			}
+			const adapter = await getCurrentAdapter(baseAdapter);
+			await adapter.update<Jwk>({
+				model: "jwks",
+				where: [
+					{ field: "id", value: id },
+					{ field: "expiresAt", operator: "eq", value: null },
+				],
+				update: {
+					expiresAt: at,
+				},
+			});
+		},
 	};
 };

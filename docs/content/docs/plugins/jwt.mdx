@@ -580,6 +580,8 @@ jwt({
 * `rotationInterval`: The interval in seconds to rotate the key pair.
 * `gracePeriod`: The period in seconds to keep the old key pair valid after rotation. This is useful to allow clients to verify tokens signed by the old key pair. The default value is 30 days.
 
+When you enable `rotationInterval` on an existing deployment, a key older than the interval is rotated at the next signature, and the old key stays in the JWKS for the grace period. Keys stored through a custom `adapter` are not rotated.
+
 ### Modify JWT payload
 
 By default the entire user object is added to the JWT payload. You can modify the payload by providing a function to the `definePayload` option.
