@@ -419,8 +419,9 @@ export const linkSocialAccount = createAuthEndpoint(
 				oauthTokens,
 				linkingUserInfo.user,
 			);
+			let createdAccount: Account | null;
 			try {
-				await c.context.internalAdapter.createAccount({
+				createdAccount = await c.context.internalAdapter.createAccount({
 					...accountFields,
 					userId: session.user.id,
 					...accountKey,
@@ -435,6 +436,12 @@ export const linkSocialAccount = createAuthEndpoint(
 					),
 				});
 			} catch {
+				throw APIError.from("EXPECTATION_FAILED", {
+					message: "Account not linked - unable to create account",
+					code: "LINKING_FAILED",
+				});
+			}
+			if (!createdAccount) {
 				throw APIError.from("EXPECTATION_FAILED", {
 					message: "Account not linked - unable to create account",
 					code: "LINKING_FAILED",

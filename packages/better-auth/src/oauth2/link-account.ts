@@ -15,6 +15,7 @@ import { setAccountCookie } from "../cookies/session-store";
 import { symmetricDecrypt } from "../crypto";
 import { derivePurposeKey } from "../crypto/purpose";
 import { parseAdditionalUserInputFromProviderProfile } from "../db";
+import { cleanupRecordWithoutTransaction } from "../db/cleanup";
 import type { StateData } from "../state";
 import type { Account, User } from "../types";
 import { assertCredentialLinkAuthority } from "../utils/credential-link";
@@ -22,6 +23,16 @@ import { isAPIError } from "../utils/is-api-error";
 import { assertValidUserInfo } from "../utils/validate-user-info";
 import { OAUTH_CALLBACK_ERROR_CODES, redirectOnError } from "./errors";
 import { setTokenUtil } from "./utils";
+
+const ACCOUNT_CREATE_VETOED = Symbol("ACCOUNT_CREATE_VETOED");
+
+function isAccountCreateVetoed(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		ACCOUNT_CREATE_VETOED in error
+	);
+}
 
 type OAuthAccountData = Omit<
 	Account,
@@ -618,6 +629,14 @@ export async function handleOAuthUserInfo(
 					...accountData,
 					userId: createdUser.id,
 				});
+				if (!createdAccount) {
+					await cleanupRecordWithoutTransaction(
+						c.context.adapter,
+						"user",
+						createdUser.id,
+					);
+					throw { [ACCOUNT_CREATE_VETOED]: true };
+				}
 				return { createdUser, createdAccount };
 			});
 			if (!created) {
@@ -645,6 +664,13 @@ export async function handleOAuthUserInfo(
 				else await setAccountCookie(c, createdAccount);
 			}
 		} catch (e) {
+			if (isAccountCreateVetoed(e)) {
+				return {
+					error: "unable to create user",
+					data: null,
+					isRegister: false,
+				};
+			}
 			if (isAPIError(e)) {
 				throw e;
 			}

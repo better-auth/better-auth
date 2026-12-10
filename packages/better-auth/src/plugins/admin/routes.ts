@@ -15,6 +15,7 @@ import {
 	getSignedCookie,
 	setSessionCookie,
 } from "../../cookies";
+import { cleanupRecordWithoutTransaction } from "../../db/cleanup";
 import { assertQueryableField } from "../../db/query-field";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
 import { getDate } from "../../utils/date";
@@ -427,12 +428,23 @@ export const createUser = <O extends AdminOptions>(opts: O) =>
 				}
 				// Only create credential account if password is provided
 				if (hashedPassword !== undefined) {
-					await ctx.context.internalAdapter.linkAccount({
+					const createdAccount = await ctx.context.internalAdapter.linkAccount({
 						providerId: "credential",
 						accountId: user.id,
 						password: hashedPassword,
 						userId: user.id,
 					});
+					if (!createdAccount) {
+						await cleanupRecordWithoutTransaction(
+							ctx.context.adapter,
+							"user",
+							user.id,
+						);
+						throw APIError.from(
+							"INTERNAL_SERVER_ERROR",
+							ADMIN_ERROR_CODES.FAILED_TO_CREATE_USER,
+						);
+					}
 				}
 				return user;
 			});
@@ -1642,12 +1654,18 @@ export const setUserPassword = (opts: AdminOptions) =>
 					hashedPassword,
 				);
 			} else {
-				await ctx.context.internalAdapter.createAccount({
+				const createdAccount = await ctx.context.internalAdapter.createAccount({
 					userId,
 					providerId: "credential",
 					accountId: user.id,
 					password: hashedPassword,
 				});
+				if (!createdAccount) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
+					);
+				}
 			}
 			return ctx.json({
 				status: true,
