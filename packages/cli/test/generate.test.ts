@@ -3272,6 +3272,27 @@ describe("Prisma scalar list fields by provider", () => {
 		},
 	);
 
+	it("emits String for JSON fields on sqlserver", async () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+			user: {
+				additionalFields: {
+					settings: { type: "json", required: true },
+					optionalSettings: { type: "json", required: false },
+				},
+			},
+		};
+		const schema = await generatePrismaSchema({
+			file: "sqlserver-json.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/settings\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalSettings\s+String\?/);
+		expect(schema.code).not.toMatch(/\bJson\b/);
+	});
+
 	it("emits native scalar lists for cockroachdb", async () => {
 		const options = listFieldsOptions("cockroachdb");
 		const schema = await generatePrismaSchema({
