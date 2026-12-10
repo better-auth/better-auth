@@ -38,9 +38,18 @@ const workflowStepSchema = z.looseObject({
 const workflowJobSchema = z.looseObject({
 	"continue-on-error": z.union([z.boolean(), z.string()]).optional(),
 	if: z.string().optional(),
+	needs: z.union([z.string(), z.array(z.string())]).optional(),
 	outputs: z.record(z.string(), workflowValueSchema).optional(),
 	permissions: z.record(z.string(), z.string()).optional(),
-	steps: z.array(workflowStepSchema),
+	concurrency: z
+		.looseObject({
+			group: z.string(),
+			"cancel-in-progress": z.union([z.boolean(), z.string()]),
+		})
+		.optional(),
+	uses: z.string().optional(),
+	with: z.record(z.string(), workflowValueSchema).optional(),
+	steps: z.array(workflowStepSchema).optional(),
 	"timeout-minutes": z.number().positive().optional(),
 });
 
@@ -82,14 +91,18 @@ function getJob(file: WorkflowFile, name: string): WorkflowJob {
 	return job;
 }
 
+function getSteps(job: WorkflowJob): WorkflowStep[] {
+	return job.steps ?? [];
+}
+
 function getStep(job: WorkflowJob, name: string): WorkflowStep {
-	const step = job.steps.find((candidate) => candidate.name === name);
+	const step = getSteps(job).find((candidate) => candidate.name === name);
 	if (!step) throw new Error("Missing workflow step: " + name);
 	return step;
 }
 
 function actionReferences(job: WorkflowJob): string[] {
-	return job.steps.flatMap((step) => (step.uses ? [step.uses] : []));
+	return getSteps(job).flatMap((step) => (step.uses ? [step.uses] : []));
 }
 
 function appTokenPermissions(step: WorkflowStep) {
@@ -100,26 +113,43 @@ function appTokenPermissions(step: WorkflowStep) {
 	);
 }
 
+const authorizeWorkflow = readWorkflow("_authorize-collaborator.yml");
 const commandWorkflow = readWorkflow("release-notes-command.yml");
 const ciWorkflow = readWorkflow("ci.yml");
 const draftWorkflow = readWorkflow("release-notes-draft.yml");
 const promoteWorkflow = readWorkflow("promote.yml");
 const releaseWorkflow = readWorkflow("release.yml");
 const autoChangesetWorkflow = readWorkflow("auto-changeset.yml");
+const autoRetargetWorkflow = readWorkflow("auto-retarget.yml");
+const claudeWorkflow = readWorkflow("claude.yml");
+const npmDistTagWorkflow = readWorkflow("npm-dist-tag.yml");
 const verifyChangesetsWorkflow = readWorkflow("verify-changesets.yml");
 const backportWorkflow = readWorkflow("backport.yml");
 
 describe("release notes command security", () => {
 	it("bounds every privileged release job", () => {
 		for (const file of [
+			authorizeWorkflow,
 			commandWorkflow,
 			draftWorkflow,
 			promoteWorkflow,
 			releaseWorkflow,
 			autoChangesetWorkflow,
+			autoRetargetWorkflow,
+			claudeWorkflow,
+			npmDistTagWorkflow,
+			verifyChangesetsWorkflow,
 			backportWorkflow,
 		]) {
 			for (const job of Object.values(file.workflow.jobs)) {
+				if (job.uses?.startsWith("./.github/workflows/")) {
+					const calleeName = job.uses.slice("./.github/workflows/".length);
+					const callee = readWorkflow(calleeName);
+					for (const calleeJob of Object.values(callee.workflow.jobs)) {
+						expect(calleeJob["timeout-minutes"]).toBeGreaterThan(0);
+					}
+					continue;
+				}
 				expect(job["timeout-minutes"]).toBeGreaterThan(0);
 			}
 		}
@@ -368,7 +398,7 @@ describe("release notes command security", () => {
 
 	it("executes trusted default-branch code and uses artifacts between jobs", () => {
 		const generate = getJob(commandWorkflow, "generate");
-		const checkout = generate.steps.find((step) =>
+		const checkout = getSteps(generate).find((step) =>
 			step.uses?.startsWith("actions/checkout@"),
 		);
 
@@ -500,7 +530,7 @@ describe("release notes command security", () => {
 			"Authorize command and resolve PR",
 		);
 		const prDetails = getStep(
-			getJob(autoChangesetWorkflow, "apply"),
+			getJob(autoChangesetWorkflow, "inspect-apply"),
 			"Get PR details",
 		);
 
@@ -600,7 +630,8 @@ describe("release publication security", () => {
 
 	it("resolves approved notes before invoking the publisher", () => {
 		const release = getJob(releaseWorkflow, "release");
-		const stepNames = release.steps.map((step) => step.name);
+		const steps = getSteps(release);
+		const stepNames = steps.map((step) => step.name);
 		const approvalIndex = stepNames.indexOf("Resolve approved release notes");
 		const publishIndex = stepNames.indexOf(
 			"Create Release Pull Request or Publish",
@@ -608,7 +639,7 @@ describe("release publication security", () => {
 
 		expect(approvalIndex).toBeGreaterThan(-1);
 		expect(publishIndex).toBeGreaterThan(approvalIndex);
-		expect(release.steps[approvalIndex]?.run).toContain(
+		expect(steps[approvalIndex]?.run).toContain(
 			'node "$RELEASE_NOTES_COMMENT_COMMAND" extract',
 		);
 	});
@@ -685,8 +716,9 @@ describe("release publication security", () => {
 			release,
 			"Reject release commits with pending changesets",
 		);
-		const guardIndex = release.steps.indexOf(guard);
-		const publishIndex = release.steps.indexOf(
+		const steps = getSteps(release);
+		const guardIndex = steps.indexOf(guard);
+		const publishIndex = steps.indexOf(
 			getStep(release, "Create Release Pull Request or Publish"),
 		);
 
@@ -768,7 +800,7 @@ describe("backport workflow", () => {
 	it("retains narrowly scoped credentials for the backport push", () => {
 		const backport = getJob(backportWorkflow, "backport");
 		const token = getStep(backport, "Generate App Token");
-		const checkout = backport.steps.find((step) =>
+		const checkout = (backport.steps ?? []).find((step) =>
 			step.uses?.startsWith("actions/checkout@"),
 		);
 
@@ -812,7 +844,7 @@ describe("release tooling package boundary", () => {
 
 	it("executes auto-changeset tooling from the trusted default branch", () => {
 		const changeset = getJob(autoChangesetWorkflow, "changeset");
-		const checkout = changeset.steps.find((step) =>
+		const checkout = (changeset.steps ?? []).find((step) =>
 			step.uses?.startsWith("actions/checkout@"),
 		);
 
@@ -861,5 +893,170 @@ describe("release tooling package boundary", () => {
 		);
 
 		expect(check.run).toContain(":(exclude)packages/release-tooling/**");
+	});
+});
+
+describe("workflow permission gating and input parsing", () => {
+	it("checks effective collaborator permission in a zero-permission reusable workflow", () => {
+		const job = getJob(authorizeWorkflow, "authorize");
+		const step = getStep(job, "Check effective collaborator permission");
+
+		expect(job.permissions).toEqual({});
+		expect(actionReferences(job)).toEqual([]);
+		expect(step.env?.GH_TOKEN).toBe("${{ github.token }}");
+		expect(step.run).toContain(
+			"repos/${GITHUB_REPOSITORY}/collaborators/${encoded}/permission",
+		);
+		expect(step.run).toContain("admin|maintain|write");
+		expect(step.run).toContain("TRIGGERING_ACTOR");
+		expect(step.run).toContain("run_attempt=");
+	});
+
+	it("gates auto-changeset, backport, and claude on the shared collaborator gate", () => {
+		for (const file of [
+			autoChangesetWorkflow,
+			backportWorkflow,
+			claudeWorkflow,
+		]) {
+			expect(file.content).not.toContain("author_association");
+		}
+
+		const authChangeset = getJob(autoChangesetWorkflow, "authorize-changeset");
+		const changeset = getJob(autoChangesetWorkflow, "changeset");
+		const authApply = getJob(autoChangesetWorkflow, "authorize-apply");
+		const reportBlocked = getJob(autoChangesetWorkflow, "report-blocked");
+		const apply = getJob(autoChangesetWorkflow, "apply");
+		expect(authChangeset.uses).toBe(
+			"./.github/workflows/_authorize-collaborator.yml",
+		);
+		expect(authChangeset.permissions).toEqual({});
+		expect(authApply.uses).toBe(
+			"./.github/workflows/_authorize-collaborator.yml",
+		);
+		expect(authApply.permissions).toEqual({});
+		expect(autoChangesetWorkflow.workflow.concurrency).toBeUndefined();
+		expect(changeset.concurrency).toEqual({
+			group: "auto-changeset-${{ github.event.issue.number }}",
+			"cancel-in-progress": false,
+		});
+		expect(reportBlocked.concurrency).toEqual(changeset.concurrency);
+		expect(apply.concurrency).toEqual(changeset.concurrency);
+		expect(autoChangesetWorkflow.content).not.toContain("PR_AUTHOR");
+		expect(autoChangesetWorkflow.content).toContain("changes.body.from");
+		expect(getStep(apply, "Commit changeset").run).toContain(".body == $body");
+		expect(getStep(apply, "Commit changeset").run).toContain(
+			'select(.status == "added")',
+		);
+		const staleChangeset = getJob(
+			autoChangesetWorkflow,
+			"require-fresh-changeset-authorization",
+		);
+		expect(staleChangeset.permissions).toEqual({});
+		expect(staleChangeset.needs).toEqual(["authorize-changeset", "changeset"]);
+		expect(staleChangeset.if).toContain("!cancelled()");
+		expect(staleChangeset.if).toContain(
+			"needs.authorize-changeset.result == 'success'",
+		);
+
+		const staleApply = getJob(
+			autoChangesetWorkflow,
+			"require-fresh-apply-authorization",
+		);
+		expect(staleApply.permissions).toEqual({});
+		expect(staleApply.needs).toEqual([
+			"authorize-apply",
+			"inspect-apply",
+			"report-blocked",
+			"apply",
+		]);
+		expect(staleApply.if).toContain("!cancelled()");
+		expect(staleApply.if).toContain(
+			"needs.authorize-apply.result == 'success'",
+		);
+
+		const authBackport = getJob(backportWorkflow, "authorize");
+		const backport = getJob(backportWorkflow, "backport");
+		expect(authBackport.uses).toBe(
+			"./.github/workflows/_authorize-collaborator.yml",
+		);
+		expect(authBackport.permissions).toEqual({});
+		expect(authBackport.with?.principal).toContain("merged_by.login");
+		expect(backportWorkflow.workflow.concurrency).toBeUndefined();
+		expect(backport.concurrency?.["cancel-in-progress"]).toBe(false);
+		const staleBackport = getJob(
+			backportWorkflow,
+			"require-fresh-authorization",
+		);
+		expect(staleBackport.permissions).toEqual({});
+		expect(staleBackport.needs).toEqual(["authorize", "inspect", "backport"]);
+		expect(staleBackport.if).toContain("!cancelled()");
+		expect(staleBackport.if).toContain("needs.authorize.result == 'success'");
+
+		const authClaude = getJob(claudeWorkflow, "authorize");
+		const claude = getJob(claudeWorkflow, "claude");
+		expect(authClaude.uses).toBe(
+			"./.github/workflows/_authorize-collaborator.yml",
+		);
+		expect(authClaude.permissions).toEqual({});
+		expect(claudeWorkflow.content).not.toContain("assigned");
+		expect(claude.permissions).not.toHaveProperty("id-token");
+		expect(claude.concurrency?.group).toContain("claude-");
+		expect(claude.concurrency?.["cancel-in-progress"]).toBe(false);
+		const staleClaude = getJob(claudeWorkflow, "require-fresh-authorization");
+		expect(staleClaude.permissions).toEqual({});
+		expect(staleClaude.needs).toEqual(["authorize", "claude"]);
+		expect(staleClaude.if).toContain("!cancelled()");
+		expect(staleClaude.if).toContain("needs.authorize.result == 'success'");
+	});
+
+	it("splits auto-retarget inspection onto GITHUB_TOKEN with file and blob caps", () => {
+		const inspect = getJob(autoRetargetWorkflow, "inspect");
+		const retarget = getJob(autoRetargetWorkflow, "retarget");
+		const detect = getStep(inspect, "Detect max bump type from changesets");
+		const token = getStep(retarget, "Generate App Token");
+
+		expect(autoRetargetWorkflow.workflow.concurrency?.group).toContain(
+			"auto-retarget-",
+		);
+		expect(actionReferences(inspect)).not.toContainEqual(
+			expect.stringContaining("create-github-app-token@"),
+		);
+		expect(detect.env?.GH_TOKEN).toBe("${{ secrets.GITHUB_TOKEN }}");
+		expect(detect.run).toContain("MAX_CHANGESET_FILES=");
+		expect(detect.run).toContain("MAX_BLOB_BYTES=");
+		expect(detect.run).toContain("git/blobs/");
+		expect(detect.run).not.toContain("contents/$f");
+		expect(appTokenPermissions(token)).toEqual({
+			"permission-contents": "read",
+			"permission-pull-requests": "write",
+			"permission-issues": "write",
+		});
+	});
+
+	it("validates npm-dist-tag inputs without NPM_TOKEN and terminates npm flags", () => {
+		const job = getJob(npmDistTagWorkflow, "dist-tag");
+		const validate = getStep(job, "Validate inputs");
+		const publish = getStep(job, "Add dist-tag");
+
+		expect(validate.env).not.toHaveProperty("NODE_AUTH_TOKEN");
+		expect(validate.run).toContain("allowlist.has(pkg)");
+		expect(validate.run).toContain("strictSemver");
+		expect(publish.run).toContain(
+			'npm dist-tag add -- "${PACKAGE}@${VERSION}" "${TAG}"',
+		);
+	});
+
+	it("validates verify-changesets with set -f, NUL-delimited git diff, and --diff-filter=d", () => {
+		const verify = getJob(verifyChangesetsWorkflow, "verify");
+		const changed = getStep(verify, "Get changed changeset files");
+		const validate = getStep(verify, "Validate changeset files");
+
+		expect(changed.run).toContain("set -f");
+		expect(changed.run).toContain("git diff -z --no-renames --diff-filter=d");
+		expect(changed.run).not.toContain("--diff-filter=dr");
+		expect(changed.run).not.toContain("files<<EOF");
+		expect(validate.run).toContain("set -f");
+		expect(validate.run).toContain("while IFS= read -r -d '' f;");
+		expect(validate.run).not.toContain("for f in $CHANGESET_FILES");
 	});
 });
