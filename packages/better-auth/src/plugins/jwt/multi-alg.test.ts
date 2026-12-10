@@ -511,15 +511,26 @@ describe("pre-1.7 keys keep their own algorithm", () => {
 			await expect(
 				auth.api.verifyJWT({ body: { token: oldToken } }),
 			).resolves.toMatchObject({ payload: { sub: "old" } });
-			const jwks = await auth.api.getJwks();
-			expect(jwks.keys.find((k) => k.kid === legacy.id)?.alg).toBe(legacyAlg);
+			const jwksBefore = await auth.api.getJwks();
+			expect(jwksBefore.keys.find((k) => k.kid === legacy.id)?.alg).toBe(
+				legacyAlg,
+			);
 			const { token } = await auth.api.signJWT({
 				body: { payload: { sub: "new" } },
 			});
-			expect(decodeProtectedHeader(token)).toMatchObject({
-				alg: legacyAlg,
-				kid: legacy.id,
-			});
+			const newHeader = decodeProtectedHeader(token);
+			expect(newHeader.alg).toBe(configAlg);
+			expect(newHeader.kid).not.toBe(legacy.id);
+			const jwksAfter = await auth.api.getJwks();
+			expect(jwksAfter.keys).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ kid: legacy.id, alg: legacyAlg }),
+					expect.objectContaining({ kid: newHeader.kid, alg: configAlg }),
+				]),
+			);
+			await expect(
+				auth.api.verifyJWT({ body: { token: oldToken } }),
+			).resolves.toMatchObject({ payload: { sub: "old" } });
 			await expect(
 				auth.api.verifyJWT({ body: { token } }),
 			).resolves.toMatchObject({ payload: { sub: "new" } });

@@ -577,6 +577,12 @@ jwt({
 * `rotationInterval`: The interval in seconds to rotate the key pair.
 * `gracePeriod`: The period in seconds to keep the old key pair valid after rotation. This is useful to allow clients to verify tokens signed by the old key pair. The default value is 30 days.
 
+#### Switching signing algorithms
+
+With the built-in JWKS store, changing `jwks.keyPairConfig.alg` takes effect on the next signature. When no live key exists for the configured algorithm, Better Auth generates and stores a new key pair for it and signs new tokens with that key. Existing keys remain in the JWKS until their `gracePeriod` ends, or indefinitely when they have no expiration, so tokens issued before the switch keep verifying.
+
+If you provide a custom `adapter.getJwks` keyring and it has no live key for the configured algorithm, Better Auth keeps signing with the newest live key returned by `getJwks` instead of minting one.
+
 ### Modify JWT payload
 
 By default the entire user object is added to the JWT payload. You can modify the payload by providing a function to the `definePayload` option.
