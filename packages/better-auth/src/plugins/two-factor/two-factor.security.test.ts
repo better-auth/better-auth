@@ -670,6 +670,7 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 		expect(twoFactorCookies.length).toBeGreaterThan(0);
 		for (const entry of twoFactorCookies) {
 			expect(getCookieValue(entry)).toBe("");
+			expect(entry).toContain("Max-Age=0");
 		}
 		expect(
 			setCookies.some(
