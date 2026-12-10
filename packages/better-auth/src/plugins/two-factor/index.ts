@@ -6,7 +6,11 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
-import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import {
+	APIError,
+	BASE_ERROR_CODES,
+	BetterAuthError,
+} from "@better-auth/core/error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { createOTP } from "@better-auth/utils/otp";
 import * as z from "zod";
@@ -43,6 +47,7 @@ import type {
 	TwoFactorTable,
 	UserWithTwoFactor,
 } from "./types";
+import { hasVerifiedTOTP } from "./utils";
 
 export * from "./error-code";
 
@@ -121,6 +126,14 @@ async function readSignInTwoFactorState(
 }
 
 export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
+	if (
+		options?.totpOptions?.disable &&
+		options.otpOptions?.disableWhenTOTPVerified
+	) {
+		throw new BetterAuthError(
+			"otpOptions.disableWhenTOTPVerified requires TOTP to be enabled. Remove totpOptions.disable or turn off the OTP cutoff.",
+		);
+	}
 	const opts = {
 		twoFactorTable: "twoFactor",
 	};
@@ -637,23 +650,14 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						);
 						const twoFactorMethods: string[] = [];
 
-						/**
-						 * totp requires per-user setup, so we check
-						 * that the user actually has a secret stored.
-						 */
-						if (
-							!options?.totpOptions?.disable &&
-							userTwoFactor &&
-							userTwoFactor.verified !== false
-						) {
+						const verifiedTOTP = hasVerifiedTOTP(userTwoFactor);
+						if (!options?.totpOptions?.disable && verifiedTOTP) {
 							twoFactorMethods.push("totp");
 						}
-
-						/**
-						 * otp is server-level — if sendOTP is configured,
-						 * any user with 2fa enabled can receive a code.
-						 */
-						if (options?.otpOptions?.sendOTP) {
+						if (
+							options?.otpOptions?.sendOTP &&
+							!(options.otpOptions.disableWhenTOTPVerified && verifiedTOTP)
+						) {
 							twoFactorMethods.push("otp");
 						}
 
