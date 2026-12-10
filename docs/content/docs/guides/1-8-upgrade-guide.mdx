@@ -655,6 +655,17 @@ If `jwt.issuer`, or your `baseURL`, has a trailing slash, an uppercase host, or 
 
 Without an `issuer` option, `requireMcpAuth` now expects the provider's issuer, which follows `jwt.issuer`. Before, it expected the base URL, so with a custom `jwt.issuer` it rejected every token unless you passed `issuer`. You can remove an `issuer` option that repeats `jwt.issuer`. When it checks a signature against keys fetched from a URL, which is a `jwksUrl` or the JWT plugin's `jwks.remoteUrl` with no OAuth provider in the same process, and you pass no `issuer`, it expects the discovery issuer alone, and a token that carries the issuer as configured is rejected.
 
+### Remote JWKS verification enforces response limits and bounded caching
+
+URL-backed JWKS verification in `verifyBearerToken`, `verifyAccessTokenRequest`, `verifyJwsAccessToken`, `validateToken`, and `getJwks` (`jwksUrl` or a string `jwksFetch`) now shares one remote JWKS loader with stricter response limits and bounded caching. Function-backed `jwksFetch` callbacks continue to bypass HTTP transport checks; they use a single-entry cache only when a stable `jwksCacheKey` is supplied, and otherwise fetch on every verification.
+
+* Remote JWKS responses are capped at 64 KiB, enforced while streaming even without a `Content-Length` header. Larger responses fail with `ERR_JWKS_INVALID`.
+* Remote JWKS fetches refuse HTTP redirects (including opaque redirects), require HTTP 200 with a JSON media type (`application/json` or `application/*+json`), and enforce a 5-second deadline covering the response body read.
+* Bare URL-backed calls without a caller-owned cache now use a bounded 100-entry LRU cache instead of an unbounded process-global map, and never share in-flight fetch promises across requests. Requests arriving after a cached key set expires each start their own fetch until the first fetch completes, so fetches around cache expiry can be higher than before.
+* Unknown-key and signature-failure refetches now wait for the 30-second cooldown from the most recent fetch or fetch attempt (`max(fetchedAt, attemptedAt)`), reserving the cooldown before I/O begins.
+
+**What to do:** make sure every remote JWKS endpoint returns HTTP 200 without redirecting, serves a JSON `Content-Type`, and stays within 64 KiB.
+
 ### `authorization_details_types_supported` is a list
 
 In protected resource metadata, `authorization_details_types_supported` is now typed as `string[]`, as RFC 9728 requires. Before, it accepted a single string, which produced metadata that was not a valid JSON array.
@@ -733,10 +744,10 @@ The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come 
 
 **What to do:**
 
-- Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
-- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
-- To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
-- Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
+* Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+* To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
+* To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
+* Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification
 

@@ -13,8 +13,8 @@ import {
 import { logger } from "../env";
 import {
 	createInsufficientScopeError,
+	defaultJwksCache,
 	isInsufficientScopeError,
-	jwksCache,
 	verifyAccessTokenRequest,
 	verifyBearerToken,
 } from "./verify";
@@ -40,7 +40,7 @@ describe("verifyBearerToken", () => {
 		vi.useRealTimers();
 		// Tests reuse one JWKS URL with new keys; a cached set would put later
 		// tests' kids inside the refetch cooldown.
-		jwksCache.clear();
+		defaultJwksCache.clear();
 		vi.restoreAllMocks();
 	});
 
@@ -553,7 +553,7 @@ describe("verifyBearerToken", () => {
 
 	it("should not retain function jwks sources in the cache", async () => {
 		vi.resetModules();
-		const { verifyJwsAccessToken: verify, jwksCache } = await import(
+		const { verifyJwsAccessToken: verify, defaultJwksCache } = await import(
 			"./verify"
 		);
 		const { publicJWK, privateKey, kid } = await createTestJWKS();
@@ -569,7 +569,7 @@ describe("verifyBearerToken", () => {
 			).resolves.toMatchObject({ sub: "user-123" });
 		}
 
-		expect(jwksCache.size).toBe(0);
+		expect(defaultJwksCache.size).toBe(0);
 		vi.resetModules();
 	});
 
@@ -711,8 +711,9 @@ describe("verifyBearerToken", () => {
 		vi.resetModules();
 	});
 
-	it("should refetch a function jwks source when the token kid is missing from the cached set", async () => {
+	it("should refetch a function jwks source when the token kid is missing from the cached set after cooldown", async () => {
 		vi.resetModules();
+		vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
 		const { verifyJwsAccessToken: verify } = await import("./verify");
 		const oldKey = await createTestJWKS();
 		const newKey = await createTestJWKS();
@@ -729,9 +730,11 @@ describe("verifyBearerToken", () => {
 			}),
 		).resolves.toMatchObject({ sub: "user-123" });
 
-		// A newly rotated-in kid is absent from the cached set and must refetch.
+		// A newly rotated-in kid is absent from the cached set and refetches once
+		// the cooldown from the initial fetch has elapsed.
 		currentKeys = [oldKey.publicJWK, newKey.publicJWK];
 		const newToken = await createSignedToken(newKey.privateKey, newKey.kid);
+		vi.setSystemTime(Date.now() + 30 * 1000);
 		await expect(
 			verify(newToken, {
 				jwksFetch,
@@ -744,8 +747,9 @@ describe("verifyBearerToken", () => {
 		vi.resetModules();
 	});
 
-	it("should refetch a cached jwks source when a no-kid token fails against the cached set", async () => {
+	it("should refetch a cached jwks source when a no-kid token fails against the cached set after cooldown", async () => {
 		vi.resetModules();
+		vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
 		const { verifyJwsAccessToken: verify } = await import("./verify");
 		const oldKey = await createTestJWKS();
 		const newKey = await createTestJWKS();
@@ -764,6 +768,7 @@ describe("verifyBearerToken", () => {
 
 		currentKey = newKey.publicJWK;
 		const newToken = await createSignedToken(newKey.privateKey, undefined);
+		vi.setSystemTime(Date.now() + 30 * 1000);
 		await expect(
 			verify(newToken, {
 				jwksFetch: jwksUrl,
@@ -778,6 +783,7 @@ describe("verifyBearerToken", () => {
 
 	it("should not repeatedly refetch a fresh jwks source for invalid no-kid tokens", async () => {
 		vi.resetModules();
+		vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
 		const { verifyJwsAccessToken: verify } = await import("./verify");
 		const validKey = await createTestJWKS();
 		const invalidKey = await createTestJWKS();
@@ -793,6 +799,7 @@ describe("verifyBearerToken", () => {
 			}),
 		).resolves.toMatchObject({ sub: "user-123" });
 
+		vi.setSystemTime(Date.now() + 30 * 1000);
 		const invalidToken = await createSignedToken(
 			invalidKey.privateKey,
 			undefined,
@@ -820,6 +827,7 @@ describe("verifyBearerToken", () => {
 		(sourceType) => {
 			async function setUpSource() {
 				vi.resetModules();
+				vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
 				const { verifyJwsAccessToken } = await import("./verify");
 				const signingKey = await createTestJWKS();
 				let keys = [signingKey.publicJWK];
@@ -863,6 +871,7 @@ describe("verifyBearerToken", () => {
 				const source = await setUpSource();
 				const forger = await createTestJWKS();
 
+				vi.setSystemTime(Date.now() + 30 * 1000);
 				for (let i = 0; i < 10; i++) {
 					const token = await createSignedToken(
 						forger.privateKey,
@@ -873,13 +882,14 @@ describe("verifyBearerToken", () => {
 					});
 				}
 
-				// One fetch fills the cache, one refetch serves the first unknown kid.
+				// One fetch fills the cache, one refetch serves the first unknown kid after cooldown.
 				expect(source.fetches()).toBe(2);
 			});
 
 			it("should verify a newly published kid once the cooldown passes, before the TTL", async () => {
 				const source = await setUpSource();
 				const forger = await createTestJWKS();
+				vi.setSystemTime(Date.now() + 30 * 1000);
 				await expect(
 					source.verify(await createSignedToken(forger.privateKey, "made-up")),
 				).rejects.toThrow();
@@ -891,23 +901,25 @@ describe("verifyBearerToken", () => {
 					code: "ERR_JWKS_NO_MATCHING_KEY",
 				});
 
-				vi.useFakeTimers({ now: Date.now() + 30 * 1000 });
+				vi.setSystemTime(Date.now() + 30 * 1000);
 				await expect(source.verify(token)).resolves.toMatchObject({
 					sub: "user-123",
 				});
 				expect(source.fetches()).toBe(3);
 			});
 
-			it("should share one refetch across concurrent tokens signed with a newly published key", async () => {
+			it("should reserve cooldown before I/O across concurrent unknown-kid tokens", async () => {
 				const source = await setUpSource();
 				const rotated = await createTestJWKS();
 				source.rotate(rotated.publicJWK);
 				const token = await createSignedToken(rotated.privateKey, rotated.kid);
 
-				await Promise.all(
+				vi.setSystemTime(Date.now() + 30 * 1000);
+				const results = await Promise.allSettled(
 					Array.from({ length: 5 }, () => source.verify(token)),
 				);
 
+				expect(results.some((r) => r.status === "fulfilled")).toBe(true);
 				expect(source.fetches()).toBe(2);
 			});
 
@@ -925,7 +937,9 @@ describe("verifyBearerToken", () => {
 				);
 
 				// The first verification reads the cached set before the second
-				// refetches it, then fails against that older set.
+				// refetches it, then fails against that older set and retries against
+				// the newly published set without an extra fetch.
+				vi.setSystemTime(Date.now() + 30 * 1000);
 				const withoutKid = source.verify(tokenWithoutKid);
 				await expect(source.verify(tokenWithKid)).resolves.toMatchObject({
 					sub: "user-123",
@@ -969,79 +983,113 @@ describe("verifyBearerToken", () => {
 		},
 	);
 
-	it.each([
-		["has", true],
-		["lacks", false],
-	] as const)(
-		"should verify a token without kid when a late fetch's set %s its key while a replacement is in flight",
-		async (_, lateHasKey) => {
-			vi.resetModules();
-			const { verifyJwsAccessToken: verify } = await import("./verify");
-			const original = await createTestJWKS();
-			const rotated = await createTestJWKS();
-			const lateFetch = Promise.withResolvers<{ keys: JWK[] }>();
-			const replacementFetch = Promise.withResolvers<{ keys: JWK[] }>();
-			const options = {
-				jwksFetch: vi
-					.fn<() => Promise<{ keys: JWK[] }>>()
-					.mockResolvedValueOnce({ keys: [original.publicJWK] })
-					.mockReturnValueOnce(lateFetch.promise)
-					.mockReturnValueOnce(replacementFetch.promise),
-				jwksCacheKey: {},
-				verifyOptions: { issuer, audience },
-			};
-			const originalToken = await createSignedToken(
-				original.privateKey,
-				original.kid,
-			);
-			const withKid = await createSignedToken(rotated.privateKey, rotated.kid);
-			const withoutKidToken = await createSignedToken(
-				rotated.privateKey,
-				undefined,
-			);
-			// Only Date is faked: each fetch's timeout stays real and is cleared once
-			// its fetch settles.
-			vi.useFakeTimers({ toFake: ["Date"] });
-			await verify(originalToken, options);
+	it("should not let a hung fetch on a cold cache block another request", async () => {
+		vi.resetModules();
+		const { verifyJwsAccessToken: verify } = await import("./verify");
+		const { publicJWK, privateKey, kid } = await createTestJWKS();
+		const token = await createSignedToken(privateKey, kid);
+		const jwksFetch = vi
+			.fn<() => Promise<{ keys: JWK[] }>>()
+			.mockReturnValueOnce(new Promise(() => {}))
+			.mockResolvedValueOnce({ keys: [publicJWK] });
+		const options = {
+			jwksFetch,
+			jwksCacheKey: {},
+			verifyOptions: { issuer, audience },
+		};
 
-			// The first refetch outlives its timeout, so after the cooldown another
-			// request replaces it with a fetch that is still in flight.
-			const first = verify(withKid, options);
-			vi.setSystemTime(Date.now() + 31 * 1000);
-			const second = verify(withKid, options);
-			const settled = Promise.allSettled([first, second]);
+		vi.useFakeTimers();
+		const hung = verify(token, options);
+		void hung.catch(() => {});
+		await vi.advanceTimersByTimeAsync(0);
 
-			// This verification reads the original set, then the late fetch lands a
-			// newer set before it asks for a refresh.
-			const withoutKid = verify(withoutKidToken, options);
-			lateFetch.resolve({
-				keys: [lateHasKey ? rotated.publicJWK : original.publicJWK],
-			});
+		await expect(verify(token, options)).resolves.toMatchObject({
+			sub: "user-123",
+		});
+		expect(jwksFetch).toHaveBeenCalledTimes(2);
 
-			// A newer set with the key verifies without waiting for the replacement.
-			// One without it must wait for the replacement, so hold the replacement
-			// until the verification has had time to fail against the late set.
-			if (!lateHasKey) {
-				await new Promise((resolve) => setTimeout(resolve, 100));
-				replacementFetch.resolve({ keys: [rotated.publicJWK] });
-			}
-			await expect(withoutKid).resolves.toMatchObject({ sub: "user-123" });
-			replacementFetch.resolve({ keys: [rotated.publicJWK] });
-			const [firstResult, secondResult] = await settled;
-			// The first verification joined the late fetch, so it fails when that
-			// set lacks its key; the second joined the replacement.
-			expect(firstResult).toMatchObject(
-				lateHasKey
-					? { status: "fulfilled" }
-					: {
-							status: "rejected",
-							reason: { code: "ERR_JWKS_NO_MATCHING_KEY" },
-						},
-			);
-			expect(secondResult).toMatchObject({ status: "fulfilled" });
-		},
-		10_000,
-	);
+		const hungExpect = expect(hung).rejects.toMatchObject({
+			code: "ERR_JWKS_TIMEOUT",
+		});
+		await vi.advanceTimersByTimeAsync(5_000);
+		await hungExpect;
+	});
+
+	it("should publish overlapping fetches in fetch-start order", async () => {
+		vi.resetModules();
+		const { verifyJwsAccessToken: verify } = await import("./verify");
+		const older = await createTestJWKS("older");
+		const newer = await createTestJWKS("newer");
+		const olderFetch = Promise.withResolvers<{ keys: JWK[] }>();
+		const newerFetch = Promise.withResolvers<{ keys: JWK[] }>();
+		const options = {
+			jwksFetch: vi
+				.fn<() => Promise<{ keys: JWK[] }>>()
+				.mockReturnValueOnce(olderFetch.promise)
+				.mockReturnValueOnce(newerFetch.promise),
+			jwksCacheKey: {},
+			verifyOptions: { issuer, audience },
+		};
+		const olderToken = await createSignedToken(older.privateKey, older.kid);
+		const newerToken = await createSignedToken(newer.privateKey, newer.kid);
+
+		const olderReq = verify(olderToken, options);
+		void olderReq.catch(() => {});
+		const newerReq = verify(newerToken, options);
+		void newerReq.catch(() => {});
+
+		newerFetch.resolve({ keys: [newer.publicJWK] });
+		await expect(newerReq).resolves.toMatchObject({ sub: "user-123" });
+
+		olderFetch.resolve({ keys: [older.publicJWK] });
+		await olderReq.catch(() => {});
+
+		// Cache must keep the newer set rather than letting the older fetch overwrite it.
+		await expect(verify(newerToken, options)).resolves.toMatchObject({
+			sub: "user-123",
+		});
+		await expect(verify(olderToken, options)).rejects.toMatchObject({
+			code: "ERR_JWKS_NO_MATCHING_KEY",
+		});
+	});
+
+	it("should isolate caller-owned jwksCache instances", async () => {
+		vi.resetModules();
+		const { verifyBearerTokenWithCache } = await import("./verify");
+		const { createJwksCache } = await import("./jwks");
+		const keyA = await createTestJWKS("cache-a");
+		const keyB = await createTestJWKS("cache-b");
+		const tokenA = await createSignedToken(keyA.privateKey, keyA.kid);
+		const tokenB = await createSignedToken(keyB.privateKey, keyB.kid);
+		mockedFetch
+			.mockResolvedValueOnce(jwksResponse(keyA.publicJWK))
+			.mockResolvedValueOnce(jwksResponse(keyB.publicJWK));
+		const cacheA = createJwksCache();
+		const cacheB = createJwksCache();
+
+		await expect(
+			verifyBearerTokenWithCache(
+				tokenA,
+				{
+					jwksUrl,
+					verifyOptions: { issuer, audience },
+				},
+				cacheA,
+			),
+		).resolves.toMatchObject({ sub: "user-123" });
+		await expect(
+			verifyBearerTokenWithCache(
+				tokenB,
+				{
+					jwksUrl,
+					verifyOptions: { issuer, audience },
+				},
+				cacheB,
+			),
+		).resolves.toMatchObject({ sub: "user-123" });
+		expect(mockedFetch).toHaveBeenCalledTimes(2);
+		vi.resetModules();
+	});
 
 	it("should cache a string jwks source across verifications within the TTL", async () => {
 		vi.resetModules();
@@ -1438,23 +1486,18 @@ describe("verifyBearerToken", () => {
 			});
 
 			// One second before the set expires, a token the set cannot verify starts
-			// a refetch that stays in flight.
+			// a refetch that fails and records the cooldown error.
 			vi.useFakeTimers({ now: Date.now() + 5 * 60 * 1000 - 1000 });
-			const refetch = Promise.withResolvers<Response>();
-			mockedFetch.mockReturnValueOnce(refetch.promise);
-			const whileFresh = expect(
-				verify(otherKeyToken, options),
-			).rejects.toMatchObject({ message: "JWKS fetch failed" });
-			await vi.advanceTimersByTimeAsync(0);
+			mockedFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
+			await expect(verify(otherKeyToken, options)).rejects.toMatchObject({
+				message: "JWKS fetch failed",
+			});
 
-			// Once the set expires, the refetch cooldown keeps serving it as the
-			// stale set, and its refresh joins the refetch in flight.
+			// Once the set expires inside the failed refetch's cooldown, stale-if-error
+			// serves the expired set without another fetch and reports the token's own
+			// key-matching error.
 			await vi.advanceTimersByTimeAsync(2_000);
-			const whileStale = expectUnauthorized(verify(otherKeyToken, options));
-			await vi.advanceTimersByTimeAsync(0);
-			refetch.reject(new TypeError("fetch failed"));
-
-			await Promise.all([whileFresh, whileStale]);
+			await expectUnauthorized(verify(otherKeyToken, options));
 			expect(mockedFetch).toHaveBeenCalledTimes(2);
 
 			vi.useRealTimers();
@@ -1462,7 +1505,7 @@ describe("verifyBearerToken", () => {
 			vi.resetModules();
 		});
 
-		it("should join a refetch in flight for an unknown kid once the set has expired", async () => {
+		it("should reserve cooldown across the TTL boundary after a fresh-period refetch fails", async () => {
 			vi.resetModules();
 			const { verifyBearerToken: verify } = await import("./verify");
 			const oldKey = await createTestJWKS();
@@ -1480,23 +1523,34 @@ describe("verifyBearerToken", () => {
 			).resolves.toMatchObject({ sub: "user-123" });
 
 			// One second before the set expires, a token with an unknown kid starts a
-			// refetch that stays in flight.
+			// refetch that fails and records the cooldown.
 			vi.useFakeTimers({ now: Date.now() + 5 * 60 * 1000 - 1000 });
-			const refetch = Promise.withResolvers<Response>();
-			mockedFetch.mockReturnValueOnce(refetch.promise);
-			const first = verify(newKeyToken, options);
-			await vi.advanceTimersByTimeAsync(0);
+			mockedFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
+			await expect(verify(newKeyToken, options)).rejects.toMatchObject({
+				message: "JWKS fetch failed",
+			});
 
-			// Once the set has expired, the same kid joins that fetch instead of
-			// failing for want of a key the fetch may be about to return.
+			// Once the set expires while still inside the failed refetch's cooldown,
+			// no duplicate fetch starts; the unknown kid fails as an outage while the
+			// known key still serves stale.
 			await vi.advanceTimersByTimeAsync(2_000);
-			const second = verify(newKeyToken, options);
-			await vi.advanceTimersByTimeAsync(0);
-			refetch.resolve(jwksResponse(oldKey.publicJWK, newKey.publicJWK));
-
-			await expect(first).resolves.toMatchObject({ sub: "user-123" });
-			await expect(second).resolves.toMatchObject({ sub: "user-123" });
+			await expect(verify(newKeyToken, options)).rejects.toMatchObject({
+				message: "JWKS fetch failed",
+			});
+			await expect(
+				verify(await createSignedToken(oldKey.privateKey, oldKey.kid), options),
+			).resolves.toMatchObject({ sub: "user-123" });
 			expect(mockedFetch).toHaveBeenCalledTimes(2);
+
+			// After the 30 s cooldown passes, the next verification fetches the rotated set.
+			await vi.advanceTimersByTimeAsync(30_000);
+			mockedFetch.mockImplementationOnce(() =>
+				Promise.resolve(jwksResponse(oldKey.publicJWK, newKey.publicJWK)),
+			);
+			await expect(verify(newKeyToken, options)).resolves.toMatchObject({
+				sub: "user-123",
+			});
+			expect(mockedFetch).toHaveBeenCalledTimes(3);
 
 			vi.useRealTimers();
 			mockedFetch.mockReset();
@@ -1591,27 +1645,26 @@ describe("verifyBearerToken", () => {
 					sub: "user-123",
 				});
 
+				// Expired refresh times out and falls back to the stale set.
 				vi.useFakeTimers({ now: Date.now() + 5 * 60 * 1000 + 1 });
-				const slowRefresh = Promise.withResolvers<Response>();
-				mockedFetch.mockReturnValueOnce(slowRefresh.promise);
-				const currentVerification =
-					Promise.withResolvers<Awaited<ReturnType<typeof verify>>>();
-				setTimeout(() => {
-					currentVerification.resolve(verify(currentToken, options));
-				}, 5_000);
-				mockedFetch.mockReturnValueOnce(
-					Promise.resolve(jwksResponse(oldKey.publicJWK, currentKey.publicJWK)),
-				);
+				mockedFetch.mockReturnValueOnce(new Promise(() => {}));
 				const oldVerification = verify(oldToken, options);
-
 				await vi.advanceTimersByTimeAsync(5_000);
-				await expect(currentVerification.promise).resolves.toMatchObject({
-					sub: "user-123",
-				});
 				await expect(oldVerification).resolves.toMatchObject({
 					sub: "user-123",
 				});
 
+				// Once the cooldown elapses, a newer refresh succeeds and publishes currentKey.
+				vi.setSystemTime(Date.now() + 30_000);
+				mockedFetch.mockResolvedValueOnce(
+					jwksResponse(oldKey.publicJWK, currentKey.publicJWK),
+				);
+				await expect(verify(currentToken, options)).resolves.toMatchObject({
+					sub: "user-123",
+				});
+
+				// After cooldown from that fetch, another rotation refetches cleanly.
+				vi.setSystemTime(Date.now() + 30_000);
 				mockJWKSResponse(
 					oldKey.publicJWK,
 					currentKey.publicJWK,
@@ -1625,7 +1678,7 @@ describe("verifyBearerToken", () => {
 			/**
 			 * @see https://github.com/better-auth/better-auth/issues/12847
 			 */
-			it("allows a key-miss refresh after a newer fetch succeeds during the failure cooldown", async () => {
+			it("allows a key-miss refresh after a newer fetch succeeds following a timeout", async () => {
 				const { verify, token, options, fetchedAt, currentKey } =
 					await seedKeySet();
 				const currentToken = await createSignedToken(
@@ -1641,25 +1694,22 @@ describe("verifyBearerToken", () => {
 				vi.useFakeTimers({ now: expiredAt });
 				mockedFetch.mockReturnValueOnce(new Promise(() => {}));
 				const oldVerification = verify(token, options);
-				await vi.advanceTimersByTimeAsync(1);
-
-				// A replacement can start once the first fetch's lease has expired,
-				// before the first wait's timeout callback runs.
-				vi.setSystemTime(expiredAt + 5_000);
-				const newerFetch = Promise.withResolvers<Response>();
-				mockedFetch.mockReturnValueOnce(newerFetch.promise);
-				const currentVerification = verify(currentToken, options);
-				await vi.advanceTimersByTimeAsync(4_999);
+				await vi.advanceTimersByTimeAsync(5_000);
 				await expect(oldVerification).resolves.toMatchObject({
+					sub: "user-123",
+				});
+				expect(mockedFetch).toHaveBeenCalledTimes(2);
+
+				// Once cooldown passes, a newer fetch lands currentKey.
+				vi.setSystemTime(expiredAt + 30_000);
+				mockedFetch.mockResolvedValueOnce(jwksResponse(currentKey.publicJWK));
+				await expect(verify(currentToken, options)).resolves.toMatchObject({
 					sub: "user-123",
 				});
 				expect(mockedFetch).toHaveBeenCalledTimes(3);
 
-				newerFetch.resolve(jwksResponse(currentKey.publicJWK));
-				await expect(currentVerification).resolves.toMatchObject({
-					sub: "user-123",
-				});
-
+				// After cooldown from the new fetch, a rotated kid refetches cleanly.
+				vi.setSystemTime(expiredAt + 60_000);
 				mockJWKSResponse(currentKey.publicJWK, rotatedKey.publicJWK);
 				await expect(verify(rotatedToken, options)).resolves.toMatchObject({
 					sub: "user-123",
@@ -1671,27 +1721,29 @@ describe("verifyBearerToken", () => {
 				const { verify, token, options, fetchedAt, currentKey } =
 					await seedKeySet();
 
-				// Nine minutes in, a refetch outlives its 5 s wait and the expired set
-				// still verifies the token.
+				// Nine minutes in, a refresh starts and takes 2 seconds while a second
+				// overlapping request (after cooldown) starts a failing refresh, or
+				// a concurrent refresh lands a newer fresh set that dropped retiredKey.
 				vi.useFakeTimers({ now: fetchedAt + 9 * 60 * 1000 });
-				const slowRefetch = Promise.withResolvers<Response>();
-				mockedFetch.mockReturnValueOnce(slowRefetch.promise);
-				const servedFromExpiredSet = verify(token, options);
-				await vi.advanceTimersByTimeAsync(5_000);
-				await expect(servedFromExpiredSet).resolves.toMatchObject({
-					sub: "user-123",
-				});
-
-				// Near the end of the window another refetch hangs, and meanwhile the
-				// slow refetch lands with a set the issuer rotated the key out of.
-				vi.setSystemTime(fetchedAt + 10 * 60 * 1000 - 2_000);
-				mockedFetch.mockReturnValueOnce(new Promise(() => {}));
+				const failingFetch = Promise.withResolvers<Response>();
+				mockedFetch.mockReturnValueOnce(failingFetch.promise);
 				const rejection = expectUnauthorized(verify(token, options));
 				await vi.advanceTimersByTimeAsync(0);
-				expect(mockedFetch).toHaveBeenCalledTimes(3);
-				slowRefetch.resolve(jwksResponse(currentKey.publicJWK));
-				await vi.advanceTimersByTimeAsync(5_000);
 
+				// After cooldown, another request refreshes and lands currentKey (dropping retiredKey).
+				vi.setSystemTime(fetchedAt + 9 * 60 * 1000 + 30_000);
+				mockedFetch.mockResolvedValueOnce(jwksResponse(currentKey.publicJWK));
+				await expect(
+					verify(
+						await createSignedToken(currentKey.privateKey, currentKey.kid),
+						options,
+					),
+				).resolves.toMatchObject({ sub: "user-123" });
+
+				// The earlier failing refresh now rejects; seeing the freshly landed
+				// set without retiredKey, it rejects as an invalid token rather than
+				// falling back to the dropped key.
+				failingFetch.reject(new TypeError("fetch failed"));
 				await rejection;
 			});
 
@@ -1699,30 +1751,24 @@ describe("verifyBearerToken", () => {
 				const { verify, token, options, fetchedAt, currentKey } =
 					await seedKeySet();
 
-				// Just after the set expires, a refetch outlives its 5 s wait and the
-				// expired set still verifies the token.
+				// Refresh at 5m+1s lands currentKey (dropping retiredKey).
 				vi.useFakeTimers({ now: fetchedAt + 5 * 60 * 1000 + 1_000 });
-				const slowRefetch = Promise.withResolvers<Response>();
-				mockedFetch.mockReturnValueOnce(slowRefetch.promise);
-				const servedFromExpiredSet = verify(token, options);
-				await vi.advanceTimersByTimeAsync(5_000);
-				await expect(servedFromExpiredSet).resolves.toMatchObject({
-					sub: "user-123",
-				});
+				mockedFetch.mockResolvedValueOnce(jwksResponse(currentKey.publicJWK));
+				await expect(
+					verify(
+						await createSignedToken(currentKey.privateKey, currentKey.kid),
+						options,
+					),
+				).resolves.toMatchObject({ sub: "user-123" });
 
-				// Near the end of the window another refetch hangs, and meanwhile the
-				// slow refetch lands with a set the issuer rotated the key out of. That
-				// set is already more than five minutes old when the refetch times out.
-				vi.setSystemTime(fetchedAt + 10 * 60 * 1000 - 2_000);
+				// Once currentKey has also expired, a timed-out refresh for retiredKey
+				// reports the timeout rather than verifying with a missing key.
+				vi.setSystemTime(fetchedAt + 10 * 60 * 1000 + 2_000);
 				mockedFetch.mockReturnValueOnce(new Promise(() => {}));
 				const rejection = expect(verify(token, options)).rejects.toMatchObject({
 					code: "ERR_JWKS_TIMEOUT",
 				});
-				await vi.advanceTimersByTimeAsync(0);
-				expect(mockedFetch).toHaveBeenCalledTimes(3);
-				slowRefetch.resolve(jwksResponse(currentKey.publicJWK));
 				await vi.advanceTimersByTimeAsync(5_000);
-
 				await rejection;
 			});
 		});
@@ -1878,6 +1924,7 @@ describe("verifyBearerToken", () => {
 		});
 
 		it("should report a failed refetch for a token without kid while the cached set is fresh", async () => {
+			vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
 			const validKey = await createTestJWKS();
 			const otherKey = await createTestJWKS();
 			mockJWKSResponse(validKey.publicJWK);
@@ -1888,7 +1935,8 @@ describe("verifyBearerToken", () => {
 				),
 			).resolves.toMatchObject({ sub: "user-123" });
 
-			// Another key's signature misses the fresh set, so verification refetches
+			// After cooldown, another key's signature misses the fresh set, so verification refetches.
+			vi.setSystemTime(Date.now() + 30 * 1000);
 			mockedFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
 			const error = await verifyBearerToken(
 				await createSignedToken(otherKey.privateKey, undefined),
@@ -2145,6 +2193,32 @@ describe("verifyBearerToken", () => {
 			);
 			expect(mockedFetch).toHaveBeenCalledOnce();
 			expect(requestUrl(mockedFetch.mock.calls[0]?.[0])).toBe(jwksUrl);
+		});
+
+		it("sanitizes a TypeError from reading the JWKS body stream instead of falling through to introspection", async () => {
+			const { token } = await createAccessToken("at+jwt");
+			mockedFetch.mockResolvedValueOnce(
+				new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.error(new TypeError("terminated"));
+						},
+					}),
+					{
+						status: 200,
+						headers: { "content-type": "application/json" },
+					},
+				),
+			);
+
+			await expect(
+				verifyAccessTokenRequest(bearerRequest(token), {
+					verifyOptions,
+					jwksUrl,
+					remoteVerify,
+				}),
+			).rejects.toThrow("JWKS fetch failed");
+			expect(mockedFetch).toHaveBeenCalledOnce();
 		});
 	});
 });

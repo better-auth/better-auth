@@ -3392,6 +3392,12 @@ describe("oauth - config", () => {
 
 			// Check for access tokens
 			expect(tokens.data?.accessToken).toBeDefined();
+			// Each it.for case starts a new auth server with fresh keys on the same
+			// port; vary the JWKS query string so separate instances do not collide in
+			// a URL-keyed JWKS cache.
+			const caseJwksUrl = disableJwtPlugin
+				? undefined
+				: `${authServerUrl}/jwks?publicClient=${publicClient}&resource=${resource}`;
 			if (publicClient && !(resource && !disableJwtPlugin)) {
 				await expect(
 					client.verifyBearerToken(tokens.data?.accessToken!, {
@@ -3399,7 +3405,7 @@ describe("oauth - config", () => {
 							audience: validResource,
 							issuer: authServerUrl,
 						},
-						jwksUrl: (disableJwtPlugin ? undefined : `${authServerUrl}/jwks`)!,
+						jwksUrl: caseJwksUrl!,
 					}),
 				).rejects.toThrowError();
 			} else {
@@ -3410,7 +3416,7 @@ describe("oauth - config", () => {
 							audience: validResource,
 							issuer: authServerUrl,
 						},
-						jwksUrl: (disableJwtPlugin ? undefined : `${authServerUrl}/jwks`)!,
+						jwksUrl: caseJwksUrl!,
 						remoteVerify: publicClient
 							? undefined
 							: {
