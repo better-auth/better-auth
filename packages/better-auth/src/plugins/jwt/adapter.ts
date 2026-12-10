@@ -210,7 +210,7 @@ export const getJwksAdapter = (
 			if (!warnedPublishedKeysCap) {
 				warnedPublishedKeysCap = true;
 				ctx.context.logger.warn(
-					`/jwks has more than ${MAX_PUBLISHED_KEYS} keys inside the grace period and publishes only the newest ${MAX_PUBLISHED_KEYS}, each configured algorithm's signing key, and the oldest ${NEVER_EXPIRING_KEY_LIMIT} keys without an expiry. To publish every key again, delete keys other than the newest per algorithm that are older than your longest token lifetime.`,
+					`/jwks has at least ${MAX_PUBLISHED_KEYS} keys inside the grace period and publishes only the newest ${MAX_PUBLISHED_KEYS}, each configured algorithm's signing key, and the oldest ${NEVER_EXPIRING_KEY_LIMIT} keys without an expiry. To publish every key again, delete keys older than your longest token lifetime, except the newest key per algorithm and keys pinned through oauthResource.signingKeyId.`,
 				);
 			}
 
@@ -233,6 +233,7 @@ export const getJwksAdapter = (
 					missingAlgs.map((alg) =>
 						findLatestLiveKeyByAlg<PublishableJwk>(adapter, alg, now, options, {
 							select,
+							includeLegacy: true,
 						}),
 					),
 				),
