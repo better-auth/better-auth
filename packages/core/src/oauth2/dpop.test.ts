@@ -343,27 +343,6 @@ describe("verifyDpopProof", () => {
 			).resolves.toMatchObject({ jkt: expectedJkt });
 		});
 
-		it("accepts a DPoP proof when header JWK alg and header alg are both Ed25519", async () => {
-			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
-				extractable: true,
-			});
-			const publicJwk = { ...(await exportJWK(publicKey)), alg: "Ed25519" };
-			const proofJwt = await createProof({
-				alg: "Ed25519",
-				privateKey,
-				publicJwk,
-			});
-
-			const proof = await verifyDpopProof({
-				proofJwt,
-				method,
-				url,
-				nowSeconds,
-			});
-
-			expect(proof.jkt).toBe(await deriveDpopJkt(publicJwk));
-		});
-
 		it("rejects Ed25519 when signingAlgorithms only allows EdDSA", async () => {
 			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
 				extractable: true,

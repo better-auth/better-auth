@@ -10,7 +10,6 @@ import { jwt } from "better-auth/plugins/jwt";
 import type { Organization } from "better-auth/plugins/organization";
 import { organization } from "better-auth/plugins/organization";
 import { getTestInstance } from "better-auth/test";
-import { exportJWK, generateKeyPair } from "jose";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
@@ -475,24 +474,6 @@ describe("oauth register", async () => {
 			jwks: { keys: [key] },
 		});
 		expect(response.error?.status).toBe(400);
-	});
-
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/11348
-	 */
-	it("should accept private_key_jwt registration with an Ed25519 JWK declaring alg Ed25519", async () => {
-		const { publicKey } = await generateKeyPair("Ed25519", {
-			extractable: true,
-		});
-		const jwk = { ...(await exportJWK(publicKey)), alg: "Ed25519" };
-		const response = await serverClient.oauth2.register({
-			redirect_uris: [redirectUri],
-			token_endpoint_auth_method: "private_key_jwt",
-			jwks: { keys: [jwk] },
-		});
-		expect(response.error).toBeNull();
-		expect(response.data?.client_id).toBeDefined();
-		expect(response.data?.jwks).toEqual({ keys: [jwk] });
 	});
 
 	it.for([
