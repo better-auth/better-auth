@@ -1,3 +1,5 @@
+import type { Element as XMLElement } from "@xmldom/xmldom";
+import { DOMParser } from "@xmldom/xmldom";
 import { APIError } from "better-auth/api";
 import { findNode, xmlParser } from "./parser";
 
@@ -102,56 +104,19 @@ export interface AlgorithmValidationOptions {
 	allowedDataEncryptionAlgorithms?: string[];
 }
 
-function collectNodes(
-	obj: unknown,
-	nodeName: string,
-): Record<string, unknown>[] {
-	const results: Record<string, unknown>[] = [];
-	if (!obj || typeof obj !== "object") return results;
+const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
+const XML_ENCRYPTION_NAMESPACE = "http://www.w3.org/2001/04/xmlenc#";
 
-	const record = obj as Record<string, unknown>;
-	if (nodeName in record) {
-		const match = record[nodeName];
-		if (Array.isArray(match)) {
-			for (const item of match) {
-				if (item && typeof item === "object" && !Array.isArray(item)) {
-					results.push(item as Record<string, unknown>);
-				}
-			}
-		} else if (match && typeof match === "object") {
-			results.push(match as Record<string, unknown>);
-		}
-	}
-
-	for (const value of Object.values(record)) {
-		if (Array.isArray(value)) {
-			for (const item of value) {
-				results.push(...collectNodes(item, nodeName));
-			}
-		} else if (typeof value === "object" && value !== null) {
-			results.push(...collectNodes(value, nodeName));
-		}
-	}
-
-	return results;
-}
-
-function getEncryptionMethodAlgorithms(
-	node: Record<string, unknown>,
-): string[] {
-	const encMethod = node.EncryptionMethod;
-	if (!encMethod) return [];
-	const methods = Array.isArray(encMethod) ? encMethod : [encMethod];
-	const algorithms: string[] = [];
-	for (const method of methods) {
-		if (method && typeof method === "object" && !Array.isArray(method)) {
-			const alg = (method as Record<string, unknown>)["@_Algorithm"];
-			if (typeof alg === "string" && alg.length > 0) {
-				algorithms.push(alg);
-			}
-		}
-	}
-	return algorithms;
+function getEncryptionMethodAlgorithms(element: XMLElement): string[] {
+	return Array.from(element.childNodes)
+		.filter(
+			(node): node is XMLElement =>
+				node.nodeType === 1 &&
+				node.localName === "EncryptionMethod" &&
+				node.namespaceURI === XML_ENCRYPTION_NAMESPACE,
+		)
+		.map((method) => method.getAttribute("Algorithm")?.trim() ?? "")
+		.filter(Boolean);
 }
 
 /**
@@ -159,42 +124,51 @@ function getEncryptionMethodAlgorithms(
  * data-encryption (`EncryptedData/EncryptionMethod/@Algorithm`) algorithm URIs
  * from raw SAML XML so encryption policy can be enforced before decryption
  * touches the SP private key (XML Encryption 1.1 §5.4.1).
+ *
+ * Reads attributes through the DOM so character references resolve exactly as
+ * they do for decryption; a re-spelled URI must not evade the policy.
  */
 function extractEncryptionAlgorithms(xml: string): {
 	keyEncryption: string[];
 	dataEncryption: string[];
 } {
+	const keyEncryption: string[] = [];
+	const dataEncryption: string[] = [];
 	try {
-		const parsed = xmlParser.parse(xml);
-		const encryptedAssertions = collectNodes(parsed, "EncryptedAssertion");
-		const keyEncryption: string[] = [];
-		const dataEncryption: string[] = [];
-
-		for (const encryptedAssertion of encryptedAssertions) {
-			for (const encryptedKey of collectNodes(
-				encryptedAssertion,
-				"EncryptedKey",
+		const doc = new DOMParser({
+			onError: (level, message) => {
+				if (level !== "warning") {
+					throw new Error(message);
+				}
+			},
+		}).parseFromString(xml, "text/xml");
+		for (const encryptedAssertion of Array.from(
+			doc.getElementsByTagNameNS(
+				SAML_ASSERTION_NAMESPACE,
+				"EncryptedAssertion",
+			),
+		)) {
+			for (const encryptedKey of Array.from(
+				encryptedAssertion.getElementsByTagNameNS(
+					XML_ENCRYPTION_NAMESPACE,
+					"EncryptedKey",
+				),
 			)) {
 				keyEncryption.push(...getEncryptionMethodAlgorithms(encryptedKey));
 			}
-			for (const encryptedData of collectNodes(
-				encryptedAssertion,
-				"EncryptedData",
+			for (const encryptedData of Array.from(
+				encryptedAssertion.getElementsByTagNameNS(
+					XML_ENCRYPTION_NAMESPACE,
+					"EncryptedData",
+				),
 			)) {
 				dataEncryption.push(...getEncryptionMethodAlgorithms(encryptedData));
 			}
 		}
-
-		return {
-			keyEncryption,
-			dataEncryption,
-		};
 	} catch {
-		return {
-			keyEncryption: [],
-			dataEncryption: [],
-		};
+		return { keyEncryption: [], dataEncryption: [] };
 	}
+	return { keyEncryption, dataEncryption };
 }
 
 function hasEncryptedAssertion(xml: string): boolean {

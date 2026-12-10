@@ -8,6 +8,7 @@ const SAML_HTTP_POST_BINDING = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
 
 const SAML_BEARER_CONFIRMATION_METHOD = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 const SAML_METADATA_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:metadata";
+const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
 
 export interface SAMLResponseBindingValidationOptions {
 	expectedAudiences: Array<string | undefined>;
@@ -61,13 +62,27 @@ function parseXMLFragment(xml: string): XMLElement | null {
 	}
 }
 
+function isSAMLAssertionElement(
+	node: {
+		nodeType: number;
+		localName?: string | null;
+		namespaceURI?: string | null;
+	},
+	localName: string,
+): node is XMLElement {
+	return (
+		node.nodeType === 1 &&
+		node.localName === localName &&
+		node.namespaceURI === SAML_ASSERTION_NAMESPACE
+	);
+}
+
 function directChildElements(
 	element: XMLElement,
 	localName: string,
 ): XMLElement[] {
-	return Array.from(element.childNodes).filter(
-		(node): node is XMLElement =>
-			node.nodeType === 1 && node.localName === localName,
+	return Array.from(element.childNodes).filter((node): node is XMLElement =>
+		isSAMLAssertionElement(node, localName),
 	);
 }
 
@@ -263,7 +278,7 @@ function getAudienceRestrictionGroups(
 	const fragments = toFragmentArray(extract.audienceRestriction);
 	return fragments.map((fragment) => {
 		const root = parseXMLFragment(fragment);
-		if (!root) {
+		if (!root || !isSAMLAssertionElement(root, "AudienceRestriction")) {
 			return [];
 		}
 		return directChildElements(root, "Audience")
@@ -310,6 +325,7 @@ function getBearerSubjectConfirmationData(
 		const confirmation = parseXMLFragment(fragment);
 		if (
 			!confirmation ||
+			!isSAMLAssertionElement(confirmation, "SubjectConfirmation") ||
 			confirmation.getAttribute("Method") !== SAML_BEARER_CONFIRMATION_METHOD
 		) {
 			continue;
