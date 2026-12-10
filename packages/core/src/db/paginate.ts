@@ -2,10 +2,9 @@ import { BetterAuthError } from "../error";
 import type { DBAdapter, JoinOption, Where } from "./adapter";
 
 const DEFAULT_PAGINATION_PAGE_SIZE = 100;
-// Cloudflare D1 binds at most 100 parameters per statement. A chunk leaves two
-// for the `limit` and `offset` of a paged read, or for the values an
-// `updateMany` sets alongside the `in` list.
-const DEFAULT_IN_QUERY_CHUNK_SIZE = 98;
+// Cloudflare D1 binds at most 100 parameters per statement; the margin covers
+// the other clauses and values bound alongside a chunked `in` list.
+const DEFAULT_IN_QUERY_CHUNK_SIZE = 90;
 const DEFAULT_MAX_PAGES = 10_000;
 const PAGINATION_PROGRESS_ERROR = Symbol.for(
 	"better-auth.pagination-progress-error",

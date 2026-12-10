@@ -1195,8 +1195,8 @@ describe("oauth back-channel logout pagination and batching", () => {
 		await client.signOut({ fetchOptions: { headers } });
 		updateSpy.mockRestore();
 
-		// 115 access tokens are chunked into updateMany batches of at most 98 IDs.
-		expect(updateBatchSizes).toEqual([98, 17]);
+		// 115 access tokens are chunked into updateMany batches of at most 90 IDs.
+		expect(updateBatchSizes).toEqual([90, 25]);
 
 		for (const id of accessIds) {
 			const row = await ctx.adapter.findOne<{ revoked?: Date | null }>({
