@@ -107,7 +107,7 @@ If you call `auth.api.registerSSOProvider` directly, this function never sees th
 
 ### Discovery errors
 
-Server-side OIDC requests (discovery, token, UserInfo, and JWKS) never follow redirects, because a redirect could lead to a private host. Configure each endpoint's final URL. Registration and `signIn.sso` return these error codes:
+Server-side OIDC requests (discovery, token, UserInfo, and JWKS) never follow redirects, because a redirect could lead to a private host. Configure each endpoint's final URL. Each auth instance caches OIDC signing keys for 5 minutes (up to 100 JWKS endpoints per instance), reloads a cached key set on an unknown `kid` or failed signature at most once every 30 seconds, and never falls back to expired signing keys. JWKS requests require HTTP 200 with a JSON media type, cap responses at 64 KiB while streaming, and enforce a 5-second default deadline covering the response body read. Registration and `signIn.sso` return these error codes:
 
 | Code                         | Status | Cause                                                                                 | Fix                                                                                                                                                                                       |
 | ---------------------------- | ------ | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

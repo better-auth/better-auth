@@ -6850,3 +6850,236 @@ describe("redirect_uri composition under dynamic baseURL", async () => {
 		).toBe("/callback/custom-oauth-test");
 	});
 });
+
+describe("generic-oauth shared remote JWKS verification", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("isolates cached JWKS across auth instances sharing one plugin object and partitions by headers", async () => {
+		const keyA = await generateKeyPair("RS256", { extractable: true });
+		const keyB = await generateKeyPair("RS256", { extractable: true });
+		const jwkA = {
+			...(await exportJWK(keyA.publicKey)),
+			kid: "a",
+			alg: "RS256",
+		};
+		const jwkB = {
+			...(await exportJWK(keyB.publicKey)),
+			kid: "b",
+			alg: "RS256",
+		};
+		let jwksFetches = 0;
+
+		const server = createServer((req, res) => {
+			const origin = `http://localhost:${(server.address() as AddressInfo).port}`;
+			res.setHeader("content-type", "application/json");
+			if (req.url === "/.well-known/openid-configuration") {
+				res.end(
+					JSON.stringify({
+						issuer: origin,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+						jwks_uri: `${origin}/jwks`,
+						id_token_signing_alg_values_supported: ["RS256"],
+					}),
+				);
+				return;
+			}
+			if (req.url === "/jwks") {
+				jwksFetches++;
+				const tenant = req.headers["x-tenant"];
+				res.end(JSON.stringify({ keys: [tenant === "b" ? jwkB : jwkA] }));
+				return;
+			}
+			res.statusCode = 404;
+			res.end();
+		});
+		await new Promise<void>((resolve) => server.listen(0, resolve));
+		const origin = `http://localhost:${(server.address() as AddressInfo).port}`;
+
+		try {
+			const sharedPlugin = genericOAuth({
+				config: [
+					{
+						providerId: "tenant-a",
+						discoveryUrl: `${origin}/.well-known/openid-configuration`,
+						discoveryHeaders: { "x-tenant": "a" },
+						clientId: "client-a",
+						clientSecret: "secret-a",
+					},
+					{
+						providerId: "tenant-b",
+						discoveryUrl: `${origin}/.well-known/openid-configuration`,
+						discoveryHeaders: { "x-tenant": "b" },
+						clientId: "client-b",
+						clientSecret: "secret-b",
+					},
+				],
+			});
+			const instance1 = await getTestInstance(
+				{ plugins: [sharedPlugin] },
+				{ disableTestUser: true },
+			);
+			const instance2 = await getTestInstance(
+				{ plugins: [sharedPlugin] },
+				{ disableTestUser: true },
+			);
+
+			const tokenA = await new SignJWT({
+				email: "a@example.com",
+				email_verified: true,
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "a" })
+				.setSubject("sub-a")
+				.setIssuer(origin)
+				.setAudience("client-a")
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(keyA.privateKey);
+			const tokenB = await new SignJWT({
+				email: "b@example.com",
+				email_verified: true,
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "b" })
+				.setSubject("sub-b")
+				.setIssuer(origin)
+				.setAudience("client-b")
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(keyB.privateKey);
+
+			// Tenant A and Tenant B share the same /jwks URL with different headers -> isolated.
+			const resA1 = await instance1.client.signIn.social({
+				provider: "tenant-a",
+				idToken: { token: tokenA },
+			});
+			const resB1 = await instance1.client.signIn.social({
+				provider: "tenant-b",
+				idToken: { token: tokenB },
+			});
+			expect(resA1.error).toBeNull();
+			expect(resB1.error).toBeNull();
+			expect(jwksFetches).toBe(2);
+
+			// Second sign-in on instance1 hits cache.
+			const resA1Again = await instance1.client.signIn.social({
+				provider: "tenant-a",
+				idToken: { token: tokenA },
+			});
+			expect(resA1Again.error).toBeNull();
+			expect(jwksFetches).toBe(2);
+
+			// Separate auth instance sharing the same plugin object has its own isolated cache.
+			const resA2 = await instance2.client.signIn.social({
+				provider: "tenant-a",
+				idToken: { token: tokenA },
+			});
+			expect(resA2.error).toBeNull();
+			expect(jwksFetches).toBe(3);
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	it("refuses JWKS redirects and enforces the 64 KiB cap without Content-Length", async () => {
+		const key = await generateKeyPair("RS256", { extractable: true });
+		const jwk = {
+			...(await exportJWK(key.publicKey)),
+			kid: "k1",
+			alg: "RS256",
+		};
+		let mode: "redirect" | "oversized" = "redirect";
+		let redirectTargetHits = 0;
+
+		const server = createServer((req, res) => {
+			const origin = `http://localhost:${(server.address() as AddressInfo).port}`;
+			if (req.url === "/.well-known/openid-configuration") {
+				res.setHeader("content-type", "application/json");
+				res.end(
+					JSON.stringify({
+						issuer: origin,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+						jwks_uri: `${origin}/jwks`,
+						id_token_signing_alg_values_supported: ["RS256"],
+					}),
+				);
+				return;
+			}
+			if (req.url === "/jwks") {
+				if (mode === "redirect") {
+					res.statusCode = 302;
+					res.setHeader("location", `${origin}/secret-internal`);
+					res.end();
+					return;
+				}
+				res.statusCode = 200;
+				res.setHeader("content-type", "application/json");
+				// Chunked streaming response > 64 KiB without Content-Length.
+				res.write(`{"keys":[${JSON.stringify(jwk)}],"pad":"`);
+				res.write("x".repeat(66 * 1024));
+				res.end('"}');
+				return;
+			}
+			if (req.url === "/secret-internal") {
+				redirectTargetHits++;
+				res.setHeader("content-type", "application/json");
+				res.end(JSON.stringify({ keys: [jwk] }));
+				return;
+			}
+			res.statusCode = 404;
+			res.end();
+		});
+		await new Promise<void>((resolve) => server.listen(0, resolve));
+		const origin = `http://localhost:${(server.address() as AddressInfo).port}`;
+
+		try {
+			const { client } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "hardened-jwks",
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+									clientId: "client-1",
+									clientSecret: "secret-1",
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const token = await new SignJWT({
+				email: "u@example.com",
+				email_verified: true,
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "k1" })
+				.setSubject("u1")
+				.setIssuer(origin)
+				.setAudience("client-1")
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(key.privateKey);
+
+			const redirectRes = await client.signIn.social({
+				provider: "hardened-jwks",
+				idToken: { token },
+			});
+			expect(redirectRes.error).not.toBeNull();
+			expect(redirectTargetHits).toBe(0);
+
+			mode = "oversized";
+			const oversizedRes = await client.signIn.social({
+				provider: "hardened-jwks",
+				idToken: { token },
+			});
+			expect(oversizedRes.error).not.toBeNull();
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+});
