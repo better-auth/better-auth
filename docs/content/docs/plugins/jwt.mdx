@@ -580,10 +580,6 @@ On the next unpinned sign, including OAuth provider ID tokens, the plugin genera
   Do not change `keyPairConfig.alg` alone on a deployment that already has a live key. Without the outgoing algorithm in `keyPairConfigs`, the plugin keeps signing unpinned tokens with the newest live key of the old algorithm until that key expires. A key created without [`rotationInterval`](#key-rotation) has no expiry. Signing then stays on the old algorithm indefinitely. Meanwhile, OAuth provider discovery stops listing the old algorithm in `id_token_signing_alg_values_supported`. Relying parties that enforce that list reject the ID tokens.
 </Callout>
 
-Remove the outgoing algorithm from `keyPairConfigs` after every token signed with the old key has expired and relying parties have refreshed discovery. If the old key has no `expiresAt`, delete its row from the `jwks` table or set its `expiresAt` to a past timestamp at the same time. Otherwise, `/jwks` keeps publishing it, and a later key rotation can fall back to it.
-
-With a custom [`adapter.getJwks`](#custom-adapter), keeping the outgoing algorithm in `keyPairConfigs` does not generate a new key while your keyring still returns a live key of the old algorithm. With either `adapter.getJwks` or [`jwt.sign`](#custom-signing), OAuth provider discovery still builds `id_token_signing_alg_values_supported` from `jwks.keyPairConfig` and `jwks.keyPairConfigs`. List every algorithm your keyring or signing function can sign with across those two options.
-
 ### Disable private key encryption
 
 By default, the private key is encrypted using AES256 GCM. You can disable this by setting the `disablePrivateKeyEncryption` option to `true`.
