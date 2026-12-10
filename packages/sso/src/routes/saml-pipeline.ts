@@ -832,7 +832,7 @@ export async function processSAMLResponse(
 	}
 
 	const { session, user } = result.data!;
-	const callbackProvider = toCallbackProvider(provider, "saml");
+	const callbackProvider = toCallbackProvider(provider);
 
 	// 17. Provision user
 	if (

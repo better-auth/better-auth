@@ -1158,10 +1158,12 @@ describe("provisionUser should only be called for new users", async () => {
 		});
 		await simulateOAuthFlow(res1.url, signInHeaders1);
 		expect(provisionUserFn).toHaveBeenCalledTimes(1);
-		expect(provisionUserFn.mock.calls[0]?.[0].provider).toMatchObject({
+		const provisionedProvider = provisionUserFn.mock.calls[0]?.[0].provider;
+		expect(provisionedProvider).toMatchObject({
 			providerId: "provision-test",
-			oidcConfig: { clientId: "test", clientSecret: "test" },
+			oidcConfig: { clientId: "test" },
 		});
+		expect(provisionedProvider.oidcConfig).not.toHaveProperty("clientSecret");
 		expect(validateUserInfoFn).toHaveBeenCalledTimes(1);
 		expect(validateUserInfoFn.mock.calls[0]?.[0]).toMatchObject({
 			action: "create-user",

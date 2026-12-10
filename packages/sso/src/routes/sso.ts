@@ -1881,7 +1881,7 @@ async function handleOIDCCallback(
 	}
 	const { session, user } = linked.data!;
 
-	const callbackProvider = toCallbackProvider(provider, "oidc");
+	const callbackProvider = toCallbackProvider(provider);
 	if (
 		options?.provisionUser &&
 		(linked.isRegister || options.provisionUserOnEveryLogin)
