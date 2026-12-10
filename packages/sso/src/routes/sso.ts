@@ -1087,6 +1087,9 @@ export const signInSSO = (options?: SSOOptions) => {
 					message: "providerId, orgId or domain is required",
 				});
 			}
+			const isUsable = (candidate: SSOProvider<SSOOptions>) =>
+				!options?.domainVerification?.enabled ||
+				Boolean("domainVerified" in candidate && candidate.domainVerified);
 			// Try to find provider in database
 			if (!provider) {
 				const parseProvider = (res: SSOProvider<SSOOptions> | null) => {
@@ -1120,78 +1123,105 @@ export const signInSSO = (options?: SSOOptions) => {
 						}),
 					);
 				} else if (domain) {
-					// For domain lookup, support comma-separated domains
-					// First try exact match (fast path)
-					provider = parseProvider(
-						await ctx.context.adapter.findOne<SSOProvider<SSOOptions>>({
-							model: "ssoProvider",
-							where: [{ field: "domain", value: domain }],
-						}),
-					);
 					// Scan the default page in JS first: `domainMatches` ignores case on
 					// every adapter, while some Prisma connectors drop `mode:
 					// "insensitive"`. Only past a full page, run bounded suffix queries.
+					// An unusable match is kept only to report why sign-in failed.
+					let fallback: SSOProvider<SSOOptions> | null = null;
+					const exactMatch = await ctx.context.adapter.findOne<
+						SSOProvider<SSOOptions>
+					>({
+						model: "ssoProvider",
+						where: [{ field: "domain", value: domain }],
+					});
+					if (exactMatch) {
+						if (isUsable(exactMatch)) {
+							provider = parseProvider(exactMatch);
+						} else {
+							fallback = exactMatch;
+						}
+					}
 					if (!provider) {
 						const providers = await ctx.context.adapter.findMany<
 							SSOProvider<SSOOptions>
 						>({
 							model: "ssoProvider",
 						});
-						const legacyMatch = providers.find((p) =>
+						const pageMatches = providers.filter((p) =>
 							domainMatches(domain, p.domain),
 						);
-						if (legacyMatch) {
-							provider = parseProvider(legacyMatch);
-						} else if (
-							providers.length >=
-							(ctx.context.options.advanced?.database?.defaultFindManyLimit ??
-								SSO_PROVIDER_PAGE_SIZE)
-						) {
-							const search = domain.trim().toLowerCase();
-							const rawLabels = search.split(".");
+						const usablePageMatch = pageMatches.find(isUsable);
+						if (usablePageMatch) {
+							provider = parseProvider(usablePageMatch);
+						} else {
+							fallback ??= pageMatches[0] ?? null;
 							if (
-								search &&
-								!/[%_\\]/.test(search) &&
-								rawLabels.every(Boolean)
+								providers.length >=
+								(ctx.context.options.advanced?.database?.defaultFindManyLimit ??
+									SSO_PROVIDER_PAGE_SIZE)
 							) {
-								const labels = rawLabels.slice(-MAX_DOMAIN_SUFFIXES);
-								for (let i = 0; i < labels.length; i++) {
-									const suffix = labels.slice(i).join(".");
-									const candidates = await ctx.context.adapter.findMany<
-										SSOProvider<SSOOptions>
-									>({
-										model: "ssoProvider",
-										where: [
-											{
-												field: "domain",
-												operator: "starts_with",
-												value: suffix,
-												mode: "insensitive",
-												connector: "OR",
-											},
-											...[",", " ", "\t", "\n", "\r", "/", "@"].map(
-												(separator) => ({
+								const search = domain.trim().toLowerCase();
+								const rawLabels = search.split(".");
+								if (
+									search &&
+									!/[%_\\]/.test(search) &&
+									rawLabels.every(Boolean)
+								) {
+									const labels = rawLabels.slice(-MAX_DOMAIN_SUFFIXES);
+									for (let i = 0; i < labels.length; i++) {
+										const suffix = labels.slice(i).join(".");
+										const candidates = await ctx.context.adapter.findMany<
+											SSOProvider<SSOOptions>
+										>({
+											model: "ssoProvider",
+											where: [
+												{
 													field: "domain",
-													operator: "contains" as const,
-													value: `${separator}${suffix}`,
-													mode: "insensitive" as const,
-													connector: "OR" as const,
-												}),
-											),
-										],
-										sortBy: { field: "providerId", direction: "asc" },
-										limit: SSO_PROVIDER_PAGE_SIZE,
-									});
-									const matchingProvider = candidates.find((p) =>
-										parseProviderDomains(p.domain)?.includes(suffix),
-									);
-									if (matchingProvider) {
-										provider = parseProvider(matchingProvider);
-										break;
+													operator: "starts_with",
+													value: suffix,
+													mode: "insensitive",
+													connector: "OR",
+												},
+												...[",", " ", "\t", "\n", "\r", "/", "@"].map(
+													(separator) => ({
+														field: "domain",
+														operator: "contains" as const,
+														value: `${separator}${suffix}`,
+														mode: "insensitive" as const,
+														connector: "OR" as const,
+													}),
+												),
+												// Must stay last: the memory adapter folds clauses left
+												// to right, so only this position gives
+												// `(OR group) AND domainVerified` on every adapter.
+												...(options?.domainVerification?.enabled
+													? [
+															{
+																field: "domainVerified",
+																value: true,
+															},
+														]
+													: []),
+											],
+											sortBy: { field: "providerId", direction: "asc" },
+											limit: SSO_PROVIDER_PAGE_SIZE,
+										});
+										const matchingProvider = candidates.find(
+											(p) =>
+												parseProviderDomains(p.domain)?.includes(suffix) &&
+												isUsable(p),
+										);
+										if (matchingProvider) {
+											provider = parseProvider(matchingProvider);
+											break;
+										}
 									}
 								}
 							}
 						}
+					}
+					if (!provider && fallback) {
+						provider = parseProvider(fallback);
 					}
 				}
 			}
@@ -1215,10 +1245,7 @@ export const signInSSO = (options?: SSOOptions) => {
 				}
 			}
 
-			if (
-				options?.domainVerification?.enabled &&
-				!("domainVerified" in provider && provider.domainVerified)
-			) {
+			if (!isUsable(provider)) {
 				throw new APIError("UNAUTHORIZED", {
 					message: "Provider domain has not been verified",
 				});

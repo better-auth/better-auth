@@ -1,7 +1,7 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { sso } from "@better-auth/sso";
 import { createTestSuite } from "@better-auth/test-utils/adapter";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 
 const baseURL = "http://localhost:3000";
 
@@ -136,18 +136,48 @@ export function ssoDomainLookupTestSuite(
 								},
 							});
 
-							const { status, body } = await signInByEmail(
-								"user@mixed.example.net",
-							);
-							if (insensitiveSuffixLookup) {
-								expect(status).toBe(200);
-								expect(body.redirect).toBe(true);
-								expect(body.url).toContain(
-									"https://idp.example.com/zz-mixed-case/authorize",
+							const originalFindMany = adapter.findMany.bind(adapter);
+							const findManySpy = vi
+								.spyOn(adapter, "findMany")
+								.mockImplementation(async (params) => {
+									if (params.model === "ssoProvider" && !params.where) {
+										const pageLimit = params.limit ?? 100;
+										const rows = (await originalFindMany({
+											...params,
+											limit: pageLimit + 1,
+										})) as Array<{ providerId?: string }>;
+										return rows
+											.filter((row) => row.providerId !== "zz-mixed-case")
+											.slice(0, pageLimit) as never;
+									}
+									return originalFindMany(params);
+								});
+
+							try {
+								const { status, body } = await signInByEmail(
+									"user@team.mixed.example.net",
 								);
-							} else {
-								expect(status).toBe(404);
-								expect(body.message).toBe("No provider found for the issuer");
+								const suffixCalls = findManySpy.mock.calls
+									.map(([params]) => params)
+									.filter(
+										(params) =>
+											params.model === "ssoProvider" &&
+											Boolean(params.where?.length),
+									);
+								expect(suffixCalls.length).toBeGreaterThan(0);
+
+								if (insensitiveSuffixLookup) {
+									expect(status).toBe(200);
+									expect(body.redirect).toBe(true);
+									expect(body.url).toContain(
+										"https://idp.example.com/zz-mixed-case/authorize",
+									);
+								} else {
+									expect(status).toBe(404);
+									expect(body.message).toBe("No provider found for the issuer");
+								}
+							} finally {
+								findManySpy.mockRestore();
 							}
 						},
 					},
