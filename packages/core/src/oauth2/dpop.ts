@@ -536,6 +536,13 @@ export interface EnforceDpopBindingParams {
 	replayStore?: DpopReplayStore;
 	proofMaxAgeSeconds?: number;
 	signingAlgorithms?: readonly string[];
+	/**
+	 * When `true`, reject unbound access tokens and require a DPoP-bound token
+	 * accompanied by a valid DPoP proof.
+	 *
+	 * @default false
+	 */
+	required?: boolean;
 }
 
 /**
@@ -558,6 +565,7 @@ export async function enforceDpopBinding({
 	replayStore,
 	proofMaxAgeSeconds,
 	signingAlgorithms,
+	required = false,
 }: EnforceDpopBindingParams): Promise<void> {
 	const dpopJkt = getDpopJktFromPayload(payload);
 
@@ -566,6 +574,12 @@ export async function enforceDpopBinding({
 			throw createDpopBindingError(
 				"invalid_token",
 				"DPoP authorization requires a DPoP-bound access token",
+			);
+		}
+		if (required) {
+			throw createDpopBindingError(
+				"invalid_token",
+				"DPoP-bound access token is required",
 			);
 		}
 		return;

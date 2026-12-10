@@ -1074,10 +1074,10 @@ describe("oauth - prompt", async () => {
 				},
 				postLogin: {
 					page: "/select-organization",
-					shouldRedirect({ session }) {
+					shouldRedirect({ session, isContinuation }) {
 						if (!enablePostLogin) return false;
 						if (selectedPostLogin) return false;
-						if (forcePostLoginRedirect) return true;
+						if (forcePostLoginRedirect) return !isContinuation;
 						return !session?.activeOrganizationId;
 					},
 					consentReferenceId({ session }) {

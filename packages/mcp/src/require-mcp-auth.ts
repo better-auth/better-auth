@@ -53,7 +53,42 @@ export interface RequireMcpAuthOptions {
 		proofMaxAgeSeconds?: number;
 		signingAlgorithms?: readonly string[];
 		replayStore?: DpopReplayStore;
+		/**
+		 * Require DPoP-bound access tokens and reject unbound bearer tokens.
+		 * Defaults to `true` when the configured MCP resource sets
+		 * `dpopBoundAccessTokensRequired: true`, and `false` otherwise.
+		 */
+		required?: boolean;
 	};
+}
+
+function isConfiguredResourceDpopRequired(
+	plugin: unknown,
+	resource: string,
+): boolean {
+	const provider = plugin as
+		| {
+				options?: {
+					resources?: Array<
+						| string
+						| {
+								identifier: string;
+								dpopBoundAccessTokensRequired?: boolean;
+						  }
+					>;
+				};
+		  }
+		| null
+		| undefined;
+	const configuredResource = provider?.options?.resources?.find((entry) =>
+		typeof entry === "string"
+			? entry === resource
+			: entry.identifier === resource,
+	);
+	return (
+		typeof configuredResource === "object" &&
+		configuredResource.dpopBoundAccessTokensRequired === true
+	);
 }
 
 /**
@@ -121,6 +156,12 @@ export const requireMcpAuth = <
 		// `jwks.remoteUrl`.
 		const jwksUrl =
 			opts?.jwksUrl ?? jwtPlugin?.options?.jwks?.remoteUrl ?? `${baseURL}/jwks`;
+		const oauthProviderPlugin =
+			authContext.getPlugin("oauth-provider") ??
+			auth.options.plugins?.find((plugin) => plugin.id === "oauth-provider");
+		const dpopRequired =
+			opts?.dpop?.required ??
+			isConfiguredResourceDpopRequired(oauthProviderPlugin, resource);
 		return createProtectedRequestHandler(
 			{
 				...localJwks,
@@ -140,6 +181,7 @@ export const requireMcpAuth = <
 					// rejected across instances, not just within one process.
 					replayStore:
 						opts?.dpop?.replayStore ?? createDpopReplayStore(authContext),
+					required: dpopRequired,
 				},
 			},
 			handler,

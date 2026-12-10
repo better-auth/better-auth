@@ -1208,7 +1208,13 @@ function getSectorIdentifier(client: SchemaClient<Scope[]>): string {
 			"Client has no redirect URIs for sector identifier",
 		);
 	}
-	return new URL(uri).host;
+	const host = new URL(uri).host;
+	if (!host) {
+		throw new BetterAuthError(
+			"Client redirect URI has no host for sector identifier",
+		);
+	}
+	return host;
 }
 
 /**
