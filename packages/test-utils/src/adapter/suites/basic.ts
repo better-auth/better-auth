@@ -1539,6 +1539,147 @@ export const getNormalTestSuiteTests = (
 			expect(result[0]!.id).toBe(literalRegexUser.id);
 			expect(result[0]!.name.includes(".*")).toBe(true);
 		},
+		"findMany - starts_with should treat SQL LIKE wildcards as literals":
+			async ({ skip }: { readonly skip: (note?: string) => void }) => {
+				if (adapter.options?.adapterConfig.adapterId === "prisma") {
+					skip(
+						"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+					);
+					return;
+				}
+				const names = [
+					"a_b",
+					"axb",
+					"a%c",
+					"abc",
+					"a!b",
+					"a\\b",
+					"[x]y",
+					"xy",
+				] as const;
+				const created: Record<(typeof names)[number], User> = {} as never;
+				for (const name of names) {
+					created[name] = await adapter.create<User>({
+						model: "user",
+						data: {
+							...(await generate("user")),
+							name,
+						},
+						forceAllowId: true,
+					});
+				}
+
+				for (const [prefix, expectedName] of [
+					["a_", "a_b"],
+					["a%", "a%c"],
+					["a!", "a!b"],
+					["a\\", "a\\b"],
+					["[x]", "[x]y"],
+				] as const) {
+					const result = await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "name", value: prefix, operator: "starts_with" }],
+					});
+					expect(result.map((u) => u.id)).toEqual([created[expectedName].id]);
+				}
+			},
+		"findMany - ends_with should treat SQL LIKE wildcards as literals": async ({
+			skip,
+		}: {
+			readonly skip: (note?: string) => void;
+		}) => {
+			if (adapter.options?.adapterConfig.adapterId === "prisma") {
+				skip(
+					"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+				);
+				return;
+			}
+			const names = [
+				"a_b",
+				"axb",
+				"a%c",
+				"abc",
+				"a!b",
+				"a\\b",
+				"y[x]",
+				"yx",
+			] as const;
+			const created: Record<(typeof names)[number], User> = {} as never;
+			for (const name of names) {
+				created[name] = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name,
+					},
+					forceAllowId: true,
+				});
+			}
+
+			for (const [suffix, expectedName] of [
+				["_b", "a_b"],
+				["%c", "a%c"],
+				["!b", "a!b"],
+				["\\b", "a\\b"],
+				["[x]", "y[x]"],
+			] as const) {
+				const result = await adapter.findMany<User>({
+					model: "user",
+					where: [{ field: "name", value: suffix, operator: "ends_with" }],
+				});
+				expect(result.map((u) => u.id)).toEqual([created[expectedName].id]);
+			}
+		},
+		"findMany - contains should treat SQL LIKE wildcards as literals": async ({
+			skip,
+		}: {
+			readonly skip: (note?: string) => void;
+		}) => {
+			if (adapter.options?.adapterConfig.adapterId === "prisma") {
+				skip(
+					"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+				);
+				return;
+			}
+			const names = [
+				"a_b",
+				"axb",
+				"a%c",
+				"abc",
+				"a!b",
+				"a\\b",
+				"pre-[x]-post",
+				"pre-x-post",
+				"combo!%_-end",
+				"combo!xy-end",
+			] as const;
+			const created: Record<(typeof names)[number], User> = {} as never;
+			for (const name of names) {
+				created[name] = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name,
+					},
+					forceAllowId: true,
+				});
+			}
+
+			for (const [needle, expectedName] of [
+				["a_b", "a_b"],
+				["a%c", "a%c"],
+				["a!b", "a!b"],
+				["a\\b", "a\\b"],
+				["[x]", "pre-[x]-post"],
+				["!%_", "combo!%_-end"],
+			] as const) {
+				const result = await adapter.findMany<User>({
+					model: "user",
+					where: [{ field: "name", value: needle, operator: "contains" }],
+				});
+				expect(result.map((u) => u.id)).toEqual([created[expectedName].id]);
+			}
+		},
 		"findMany - should find many models with ends_with operator": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);
 			for (const user of users) {
@@ -1608,7 +1749,7 @@ export const getNormalTestSuiteTests = (
 					const user = await adapter.create({
 						model: "user",
 						data: {
-							...generate("user"),
+							...(await generate("user")),
 							...data,
 						},
 						forceAllowId: true,
@@ -2199,6 +2340,47 @@ export const getNormalTestSuiteTests = (
 				});
 				expect(after!.image).toBe(image);
 			},
+		// A nullable counter that was never written is NULL (or unset on MongoDB).
+		// Incrementing it must start from 0, while a guard on that NULL counter
+		// still matches nothing, even one that a NULL coalesced to 0 would match.
+		"incrementOne - starts a NULL counter from 0": async () => {
+			await modifyBetterAuthOptions(
+				{
+					user: {
+						additionalFields: {
+							nullableCounter: { type: "number", required: false },
+						},
+					},
+				},
+				true,
+			);
+			type CounterUser = User & { nullableCounter?: number | null };
+			const [user] = await insertRandom("user");
+
+			const guarded = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [
+					{ field: "id", value: user.id },
+					{ field: "nullableCounter", value: 0, operator: "eq" },
+				],
+				increment: { nullableCounter: -1 },
+			});
+			expect(guarded).toBeNull();
+
+			const first = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				increment: { nullableCounter: 2 },
+			});
+			expect(first?.nullableCounter).toBe(2);
+
+			const second = await adapter.incrementOne<CounterUser>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				increment: { nullableCounter: 1 },
+			});
+			expect(second?.nullableCounter).toBe(3);
+		},
 		"delete - should delete a model": async () => {
 			const [user] = await insertRandom("user");
 			await adapter.delete({
@@ -2355,6 +2537,53 @@ export const getNormalTestSuiteTests = (
 				expect(stillThere).not.toBeNull();
 			}
 		},
+		"deleteMany - contains should treat SQL LIKE wildcards as literals":
+			async ({ skip }: { readonly skip: (note?: string) => void }) => {
+				if (adapter.options?.adapterConfig.adapterId === "prisma") {
+					skip(
+						"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+					);
+					return;
+				}
+				const literalUser = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "100%_done",
+					},
+					forceAllowId: true,
+				});
+				const decoyUser = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "100abdone",
+					},
+					forceAllowId: true,
+				});
+				const normalUsers = (await insertRandom("user", 2)).map((x) => x[0]);
+
+				await adapter.deleteMany({
+					model: "user",
+					where: [{ field: "name", value: "%_", operator: "contains" }],
+				});
+
+				expect(
+					await adapter.findOne<User>({
+						model: "user",
+						where: [{ field: "id", value: literalUser.id }],
+					}),
+				).toBeNull();
+
+				for (const user of [decoyUser, ...normalUsers]) {
+					expect(
+						await adapter.findOne<User>({
+							model: "user",
+							where: [{ field: "id", value: user.id }],
+						}),
+					).not.toBeNull();
+				}
+			},
 		"deleteMany - should delete many models with numeric values": async () => {
 			let i = 0;
 			await modifyBetterAuthOptions(
@@ -3217,6 +3446,62 @@ export const getNormalTestSuiteTests = (
 				console.log(findResult);
 			},
 		},
+		/**
+		 * @see https://node-postgres.com/features/types
+		 */
+		"create - should support json arrays": {
+			migrateBetterAuth: {
+				plugins: [
+					{
+						id: "json-array-test",
+						schema: {
+							testModel: {
+								fields: {
+									json: {
+										type: "json",
+										required: true,
+									},
+								},
+							},
+						},
+					} satisfies BetterAuthPlugin,
+				],
+			},
+			test: async () => {
+				const value = [{ type: "payment", amount: 1 }, { nested: [1, 2] }];
+				const result = await adapter.create<{
+					id: string;
+					json: unknown[];
+				}>({
+					model: "testModel",
+					data: { json: value },
+				});
+				expect(result.json).toEqual(value);
+
+				const findResult = await adapter.findOne<{
+					json: unknown[];
+				}>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+				});
+				expect(findResult?.json).toEqual(value);
+
+				const updated = await adapter.update<{ json: unknown[] }>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+					update: { json: ["a", { b: 2 }] },
+				});
+				expect(updated?.json).toEqual(["a", { b: 2 }]);
+
+				const afterUpdate = await adapter.findOne<{
+					json: unknown[];
+				}>({
+					model: "testModel",
+					where: [{ field: "id", value: result.id }],
+				});
+				expect(afterUpdate?.json).toEqual(["a", { b: 2 }]);
+			},
+		},
 		"update - should support multiple where conditions under AND connector with unique field":
 			async () => {
 				// This test is specific to Prisma where unique fields must be at root level,
@@ -3375,6 +3660,54 @@ export const getNormalTestSuiteTests = (
 				expect(neIds).toContain(withNull.id); // matched by email OR clause
 				expect(neIds).toContain(targetImage.id);
 				expect(neIds).toContain(otherImage.id);
+			},
+
+		// The adapter factory omits `undefined` fields on create, so a document
+		// store may hold no value at all for an optional field.
+		"findMany - eq and ne operators with null value should treat an unset field as null":
+			async () => {
+				const { image: _, ...withoutImage } = await generate("user");
+				const unset = await adapter.create<User>({
+					model: "user",
+					data: withoutImage,
+					forceAllowId: true,
+				});
+				const withImage = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						image: "https://example.com/avatar.png",
+					},
+					forceAllowId: true,
+				});
+
+				const nullIds = (
+					await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "image", operator: "eq", value: null }],
+					})
+				).map((u) => u.id);
+				expect(nullIds).toContain(unset.id);
+				expect(nullIds).not.toContain(withImage.id);
+
+				const notNullIds = (
+					await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "image", operator: "ne", value: null }],
+					})
+				).map((u) => u.id);
+				expect(notNullIds).not.toContain(unset.id);
+				expect(notNullIds).toContain(withImage.id);
+
+				const updated = await adapter.update<User>({
+					model: "user",
+					where: [
+						{ field: "id", value: unset.id },
+						{ field: "image", operator: "eq", value: null },
+					],
+					update: { name: "unset-where-updated" },
+				});
+				expect(updated?.name).toBe("unset-where-updated");
 			},
 
 		"update - should return updated record when where condition uses null value":

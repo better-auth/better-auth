@@ -2847,6 +2847,180 @@ describe("admin create-user password length", async () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11706
+ */
+describe("admin create-user failures", async () => {
+	const { auth } = await getTestInstance({
+		emailAndPassword: {
+			enabled: true,
+			password: {
+				hash: async (password) => {
+					if (password === "rejected-password") {
+						throw new Error("rejected by hasher");
+					}
+					return `hashed:${password}`;
+				},
+				verify: async ({ hash, password }) => hash === `hashed:${password}`,
+			},
+		},
+		databaseHooks: {
+			account: {
+				create: {
+					before: async (account) => {
+						if (account.password === "hashed:rejected-account") {
+							throw new Error("rejected by account hook");
+						}
+					},
+				},
+			},
+		},
+		plugins: [admin()],
+	});
+
+	it("should not leave a user behind when hashing the password fails", async () => {
+		const body = {
+			email: "hash-first@test.com",
+			name: "Hash First",
+		};
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "rejected-password",
+				},
+			}),
+		).rejects.toThrow("rejected by hasher");
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "accepted-password",
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				email: body.email,
+			},
+		});
+	});
+
+	it("should not leave a user behind when creating the credential account fails", async () => {
+		const body = {
+			email: "link-fails@test.com",
+			name: "Link Fails",
+		};
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "rejected-account",
+				},
+			}),
+		).rejects.toThrow("rejected by account hook");
+
+		await expect(
+			auth.api.createUser({
+				body: {
+					...body,
+					password: "accepted-password",
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				email: body.email,
+			},
+		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12301
+ */
+describe("admin revoke-user-session when the session is not deleted", () => {
+	async function revokeAnotherUsersSession(vetoDeletion: boolean) {
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			plugins: [admin()],
+			databaseHooks: vetoDeletion
+				? { session: { delete: { before: async () => false } } }
+				: {},
+		});
+		const { user, headers } = await signInWithTestUser();
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { role: "admin" },
+		});
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "revoke-target@test.com",
+				password: "password1234",
+				name: "Revoke Target",
+			},
+		});
+		expect(target.token).toEqual(expect.any(String));
+
+		const response = await auth.api.revokeUserSession({
+			body: { sessionToken: target.token! },
+			headers,
+		});
+		const { internalAdapter } = await auth.$context;
+		const remaining = await internalAdapter.findSession(target.token!);
+		return { response, remaining };
+	}
+
+	it("does not report success when a delete.before hook vetoes the deletion", async () => {
+		const { response, remaining } = await revokeAnotherUsersSession(true);
+
+		expect(remaining).not.toBeNull();
+		expect(response.success).not.toBe(true);
+	});
+
+	it("reports success and ends the session when the deletion succeeds", async () => {
+		const { response, remaining } = await revokeAnotherUsersSession(false);
+
+		expect(response).toMatchObject({ success: true });
+		expect(remaining).toBeNull();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11667
+ */
+describe("admin remove-user when a user delete.before hook vetoes it", () => {
+	it("fails and keeps the user and their sessions", async () => {
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			plugins: [admin()],
+			databaseHooks: { user: { delete: { before: async () => false } } },
+		});
+		const { user, headers } = await signInWithTestUser();
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { role: "admin" },
+		});
+		const target = await auth.api.signUpEmail({
+			body: {
+				email: "remove-target@test.com",
+				password: "password1234",
+				name: "Remove Target",
+			},
+		});
+
+		const error = await auth.api
+			.removeUser({ body: { userId: target.user.id }, headers })
+			.catch((error: unknown) => error);
+
+		expect(error).toMatchObject({ body: { code: "FAILED_TO_DELETE_USER" } });
+		const { internalAdapter } = await auth.$context;
+		expect(await internalAdapter.findUserById(target.user.id)).not.toBeNull();
+		expect(await internalAdapter.findSession(target.token!)).not.toBeNull();
+	});
+});
+
 describe("admin update-user phone number with default roles", async () => {
 	const { auth, signInWithTestUser } = await getTestInstance(
 		{
@@ -2900,5 +3074,448 @@ describe("admin update-user phone number with default roles", async () => {
 		});
 
 		expect(updated).toMatchObject({ phoneNumber: "+15550000003" });
+	});
+});
+
+describe("adminRoles canonicalization and impersonation role trimming", () => {
+	it("canonicalizes mixed-case and comma-spaced adminRoles at init and enforces them in impersonateUser", async () => {
+		const ac = createAccessControl({
+			user: ["impersonate", "set-role"],
+		} as const);
+		const adminRole = ac.newRole({
+			user: ["impersonate", "set-role"],
+		});
+		const superAdminRole = ac.newRole({
+			user: ["impersonate", "set-role"],
+		});
+		const userRole = ac.newRole({
+			user: [],
+		});
+
+		const { client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					admin({
+						ac,
+						roles: {
+							admin: adminRole,
+							superAdmin: superAdminRole,
+							user: userRole,
+						},
+						adminRoles: "ADMIN, superadmin",
+					}),
+				],
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => {
+								if (user.name === "Caller Admin") {
+									return { data: { ...user, role: "admin" } };
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				testUser: { name: "Caller Admin" },
+				clientOptions: {
+					plugins: [
+						adminClient({
+							ac,
+							roles: {
+								admin: adminRole,
+								superAdmin: superAdminRole,
+								user: userRole,
+							},
+						}),
+					],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+
+		const targetAdmin = await client.signUp.email({
+			email: "canonical-admin-target@test.com",
+			password: "password",
+			name: "Target Admin",
+		});
+		await client.admin.setRole(
+			{ userId: targetAdmin.data!.user.id, role: "admin" },
+			{ headers },
+		);
+
+		const targetSuperAdmin = await client.signUp.email({
+			email: "canonical-superadmin-target@test.com",
+			password: "password",
+			name: "Target SuperAdmin",
+		});
+		await client.admin.setRole(
+			{ userId: targetSuperAdmin.data!.user.id, role: "superAdmin" },
+			{ headers },
+		);
+
+		const resAdmin = await client.admin.impersonateUser(
+			{ userId: targetAdmin.data!.user.id },
+			{ headers },
+		);
+		expect(resAdmin.error?.status).toBe(403);
+		expect(resAdmin.error?.code).toBe("YOU_CANNOT_IMPERSONATE_ADMINS");
+
+		const resSuperAdmin = await client.admin.impersonateUser(
+			{ userId: targetSuperAdmin.data!.user.id },
+			{ headers },
+		);
+		expect(resSuperAdmin.error?.status).toBe(403);
+		expect(resSuperAdmin.error?.code).toBe("YOU_CANNOT_IMPERSONATE_ADMINS");
+	});
+
+	it("canonicalizes mixed-case array adminRoles and trims padded target roles in impersonateUser", async () => {
+		const { auth, client, signInWithTestUser, signInWithUser } =
+			await getTestInstance(
+				{
+					plugins: [
+						admin({
+							adminRoles: [" Admin "],
+						}),
+					],
+					databaseHooks: {
+						user: {
+							create: {
+								before: async (user) => {
+									if (user.name === "Caller Admin") {
+										return { data: { ...user, role: "admin" } };
+									}
+								},
+							},
+						},
+					},
+				},
+				{
+					testUser: { name: "Caller Admin" },
+					clientOptions: {
+						plugins: [adminClient()],
+					},
+				},
+			);
+
+		const { headers } = await signInWithTestUser();
+		const target = await client.signUp.email({
+			email: "padded-admin-target@test.com",
+			password: "password",
+			name: "Padded Admin",
+		});
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateUser(target.data!.user.id, {
+			role: " admin ",
+		});
+
+		const impersonateRes = await client.admin.impersonateUser(
+			{ userId: target.data!.user.id },
+			{ headers },
+		);
+		expect(impersonateRes.error?.status).toBe(403);
+		expect(impersonateRes.error?.code).toBe("YOU_CANNOT_IMPERSONATE_ADMINS");
+
+		// Padded stored roles must still not grant permissions via hasPermission
+		const { headers: paddedHeaders } = await signInWithUser(
+			"padded-admin-target@test.com",
+			"password",
+		);
+		const permRes = await client.admin.hasPermission(
+			{
+				permissions: {
+					user: ["list"],
+				},
+			},
+			{ headers: paddedHeaders },
+		);
+		expect(permRes.data?.success).toBe(false);
+	});
+});
+
+describe("admin account.create.before veto handling", () => {
+	it("rolls back admin createUser when account.create.before vetoes the credential account", async () => {
+		let vetoAccountCreate = false;
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [admin({ defaultRole: "admin" })],
+				databaseHooks: {
+					account: {
+						create: {
+							async before(account) {
+								if (vetoAccountCreate && account.providerId === "credential") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				testUser: { name: "Admin" },
+				clientOptions: {
+					plugins: [adminClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		vetoAccountCreate = true;
+
+		const email = "admin-vetoed-create@test.com";
+		const res = await client.admin.createUser(
+			{
+				email,
+				password: "password123",
+				name: "Vetoed Admin User",
+			},
+			{ headers },
+		);
+
+		expect(res.data).toBeNull();
+		expect(res.error?.status).toBe(500);
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+	});
+
+	it("rejects admin setUserPassword when account.create.before vetoes creating a credential account", async () => {
+		let vetoAccountCreate = false;
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [admin({ defaultRole: "admin" })],
+				databaseHooks: {
+					account: {
+						create: {
+							async before(account) {
+								if (vetoAccountCreate && account.providerId === "credential") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				testUser: { name: "Admin" },
+				clientOptions: {
+					plugins: [adminClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const ctx = await auth.$context;
+		const passwordlessUser = await ctx.internalAdapter.createUser(
+			{
+				email: "admin-set-pw-veto@test.com",
+				name: "No Password User",
+				emailVerified: true,
+			},
+			{ method: "test" },
+		);
+
+		vetoAccountCreate = true;
+		const res = await client.admin.setUserPassword(
+			{
+				userId: passwordlessUser.id,
+				newPassword: "new-password-123",
+			},
+			{ headers },
+		);
+
+		expect(res.data).toBeNull();
+		expect(res.error?.status).toBe(400);
+		expect(
+			await ctx.internalAdapter.findCredentialAccount(passwordlessUser.id),
+		).toBeNull();
+	});
+});
+
+describe("admin listUsers returned:false field guards and impersonateUser session output", async () => {
+	it("rejects filtering or sorting by returned:false user fields (canonical and fieldName aliases) while allowing visible fields and internal queries", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				user: {
+					additionalFields: {
+						secretCode: {
+							type: "string",
+							required: false,
+							returned: false,
+							fieldName: "secret_code_col",
+						},
+						publicTag: {
+							type: "string",
+							required: false,
+							fieldName: "public_tag_col",
+						},
+					},
+				},
+				session: {
+					additionalFields: {
+						internalSessionNote: {
+							type: "string",
+							required: false,
+							returned: false,
+							defaultValue: "internal-only-note",
+						},
+					},
+				},
+				plugins: [
+					admin({
+						adminRoles: ["admin"],
+					}),
+					{
+						id: "test-hidden-user-field",
+						schema: {
+							user: {
+								fields: {
+									pluginSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+										fieldName: "plugin_secret_col",
+									},
+								},
+							},
+						},
+					},
+				],
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => {
+								if (user.email === "test@test.com") {
+									return { data: { ...user, role: "admin" } };
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [adminClient()],
+				},
+			},
+		);
+
+		const { headers: adminHeaders } = await signInWithTestUser();
+		const target = await client.signUp.email({
+			email: "hidden-target@test.com",
+			password: "password123",
+			name: "Hidden Target",
+		});
+		const ctx = await auth.$context;
+		await ctx.adapter.update({
+			model: "user",
+			where: [{ field: "id", value: target.data!.user.id }],
+			update: {
+				secretCode: "top-secret-42",
+				publicTag: "visible-tag-42",
+				pluginSecret: "plugin-secret-99",
+			},
+		});
+
+		for (const blockedField of [
+			"secretCode",
+			"secret_code_col",
+			"pluginSecret",
+			"plugin_secret_col",
+		]) {
+			const filterWithVal = await client.admin.listUsers({
+				query: {
+					filterField: blockedField,
+					filterOperator: "eq",
+					filterValue: "top-secret-42",
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(filterWithVal.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+
+			const filterOnly = await client.admin.listUsers({
+				query: {
+					filterField: blockedField,
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(filterOnly.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+
+			const sortRes = await client.admin.listUsers({
+				query: {
+					sortBy: blockedField,
+					sortDirection: "asc",
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(sortRes.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+
+			const searchRes = await client.admin.listUsers({
+				query: {
+					searchField: blockedField as any,
+					searchValue: "top",
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(searchRes.error?.status).toBe(400);
+		}
+
+		// Visible field works via both canonical key and custom fieldName alias
+		for (const visibleField of ["publicTag", "public_tag_col"]) {
+			const okRes = await client.admin.listUsers({
+				query: {
+					filterField: visibleField,
+					filterOperator: "eq",
+					filterValue: "visible-tag-42",
+					sortBy: visibleField,
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(okRes.error).toBeNull();
+			expect(okRes.data?.total).toBe(1);
+			expect(okRes.data?.users[0]?.id).toBe(target.data!.user.id);
+			expect("secretCode" in (okRes.data?.users[0] ?? {})).toBe(false);
+			expect("pluginSecret" in (okRes.data?.users[0] ?? {})).toBe(false);
+		}
+
+		// Unknown field keeps existing empty-list compatibility
+		const unknownRes = await client.admin.listUsers({
+			query: {
+				filterField: "nonExistentField",
+				filterValue: "anything",
+			},
+			fetchOptions: { headers: adminHeaders },
+		});
+		expect(unknownRes.error).toBeNull();
+		expect(unknownRes.data).toEqual({ users: [], total: 0 });
+
+		// Internal adapter queries on returned:false fields still work unaffected
+		const internalRows = await ctx.adapter.findMany<{ id: string }>({
+			model: "user",
+			where: [{ field: "secretCode", value: "top-secret-42" }],
+		});
+		expect(internalRows.map((u) => u.id)).toEqual([target.data!.user.id]);
+
+		// impersonateUser omits returned:false fields from the returned session
+		const impersonated = await client.admin.impersonateUser(
+			{ userId: target.data!.user.id },
+			{ headers: adminHeaders },
+		);
+		expect(impersonated.error).toBeNull();
+		expect(impersonated.data?.session).toBeDefined();
+		expect("internalSessionNote" in (impersonated.data?.session ?? {})).toBe(
+			false,
+		);
 	});
 });

@@ -10,6 +10,7 @@ import type {
 	InferAdditionalFieldsFromPluginOptions,
 	RemoveFieldsWithReturnedFalse,
 } from "better-auth/db";
+import type { JWK } from "jose";
 import type { AlgorithmValidationOptions } from "./saml/algorithms";
 
 export interface OIDCMapping {
@@ -204,20 +205,37 @@ export interface SAMLSessionRecord {
  * Single-value elements remain as strings: `nameID`, `audience`.
  */
 export interface SAMLAssertionExtract {
+	/** Verified `<Assertion ID="...">` extracted from the authenticated assertion. */
+	assertionID?: string;
 	nameID?: string;
 	/**
-	 * From `<AuthnStatement>` — samlify extracts all 3 attributes as an object.
-	 * To get the SessionIndex string, read `sessionIndex.sessionIndex`.
+	 * From `<AuthnStatement>` — samlify extracts all 3 attributes as an object
+	 * when one statement is present, or an array when zero or multiple are present.
 	 */
-	sessionIndex?: {
-		authnInstant?: string;
-		sessionNotOnOrAfter?: string;
-		sessionIndex?: string;
-	};
-	conditions?: {
-		notBefore?: string;
-		notOnOrAfter?: string;
-	};
+	sessionIndex?:
+		| {
+				authnInstant?: string;
+				sessionNotOnOrAfter?: string;
+				sessionIndex?: string;
+		  }
+		| Array<{
+				authnInstant?: string;
+				sessionNotOnOrAfter?: string;
+				sessionIndex?: string;
+		  }>;
+	/**
+	 * From `<Conditions>` — object when one element is present, or array when
+	 * zero or multiple elements are present.
+	 */
+	conditions?:
+		| {
+				notBefore?: string;
+				notOnOrAfter?: string;
+		  }
+		| Array<{
+				notBefore?: string;
+				notOnOrAfter?: string;
+		  }>;
 	response?: {
 		id?: string;
 		issueInstant?: string;
@@ -226,6 +244,22 @@ export interface SAMLAssertionExtract {
 	};
 	/** Single string or array when multiple `<Audience>` elements are present. */
 	audience?: string | string[];
+	/** Raw XML fragment(s) of `<AudienceRestriction>` from the verified assertion. */
+	audienceRestriction?: string | string[] | null;
+	/** Raw XML fragment(s) of `<SubjectConfirmation>` from the verified assertion. */
+	subjectConfirmations?: string | string[] | null;
+	/** Extracted attributes of `<SubjectConfirmationData>` from the verified assertion. */
+	subjectConfirmation?:
+		| {
+				recipient?: string;
+				inResponseTo?: string;
+				notOnOrAfter?: string;
+		  }
+		| Array<{
+				recipient?: string;
+				inResponseTo?: string;
+				notOnOrAfter?: string;
+		  }>;
 }
 
 type BaseSSOProvider = {
@@ -515,7 +549,7 @@ export interface SSOOptions {
 				 * Only used with defaultSSO — not stored in DB.
 				 */
 				privateKey?: {
-					privateKeyJwk?: JsonWebKey;
+					privateKeyJwk?: JWK;
 					privateKeyPem?: string;
 				};
 		  }>
@@ -644,7 +678,7 @@ export interface SSOOptions {
 		keyId?: string;
 		issuer: string;
 	}) => Promise<{
-		privateKeyJwk?: JsonWebKey;
+		privateKeyJwk?: JWK;
 		privateKeyPem?: string;
 		kid?: string;
 		algorithm?: string;

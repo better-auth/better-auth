@@ -7,7 +7,9 @@ export {
 	KeyEncryptionAlgorithm,
 	SignatureAlgorithm,
 	validateConfigAlgorithms,
-	validateSAMLAlgorithms,
+	validateSAMLEncryptionAlgorithms,
+	validateSAMLSignatureAlgorithm,
+	validateSAMLXmlSignatureAlgorithms,
 } from "./algorithms";
 export {
 	validateSingleAssertion,
@@ -17,7 +19,6 @@ export { resolveSigningCerts, validateCertSources } from "./cert";
 export {
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
-	SAML_HTTP_POST_BINDING,
 	validateSAMLResponseBinding,
 } from "./response-binding";
 export { validateAudience, validateInResponseTo } from "./response-validation";

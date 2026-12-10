@@ -1,14 +1,19 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { runWithTransaction } from "@better-auth/core/context";
+import {
+	queueAfterTransactionHook,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { isDevelopment } from "@better-auth/core/env";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import * as z from "zod";
 import { setSessionCookie } from "../../cookies";
 import { parseUserInput } from "../../db";
+import { cleanupRecordWithoutTransaction } from "../../db/cleanup";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { isAPIError } from "../../utils/is-api-error";
 import {
 	assertPasswordNotTooLong,
@@ -222,6 +227,14 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 
 				assertPasswordNotTooShort(ctx, password);
 				assertPasswordNotTooLong(ctx, password);
+				const shouldSendVerificationEmail =
+					ctx.context.options.emailVerification?.sendOnSignUp ??
+					ctx.context.options.emailAndPassword.requireEmailVerification;
+				const sendVerificationEmail =
+					ctx.context.options.emailVerification?.sendVerificationEmail;
+				if (shouldSendVerificationEmail && sendVerificationEmail) {
+					assertCredentialLinkAuthority(ctx.context);
+				}
 				const shouldReturnGenericDuplicateResponse =
 					ctx.context.options.emailAndPassword.requireEmailVerification ||
 					ctx.context.options.emailAndPassword.autoSignIn === false;
@@ -305,12 +318,23 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						 * between existing and non-existing emails.
 						 */
 						await ctx.context.password.hash(password);
-						if (ctx.context.options.emailAndPassword?.onExistingUserSignUp) {
-							await ctx.context.runInBackgroundOrAwait(
-								ctx.context.options.emailAndPassword.onExistingUserSignUp(
-									{ user: dbUser.user },
-									safeCloneRequest(ctx.request),
-								),
+						const onExistingUserSignUp =
+							ctx.context.options.emailAndPassword?.onExistingUserSignUp;
+						if (onExistingUserSignUp) {
+							const request = safeCloneRequest(ctx.request);
+							await queueAfterTransactionHook(
+								async () => {
+									await ctx.context.runInBackgroundOrAwait(
+										onExistingUserSignUp({ user: dbUser.user }, request),
+									);
+								},
+								{
+									onError: (error) =>
+										ctx.context.logger.error(
+											"Failed to run onExistingUserSignUp after sign-up",
+											error,
+										),
+								},
 							);
 						}
 						return buildGenericDuplicateResponse();
@@ -372,40 +396,53 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
 					);
 				}
-				await ctx.context.internalAdapter.linkAccount({
+				const createdAccount = await ctx.context.internalAdapter.linkAccount({
 					userId: createdUser.id,
 					providerId: "credential",
 					accountId: createdUser.id,
 					password: hash,
 				});
-				const shouldSendVerificationEmail =
-					ctx.context.options.emailVerification?.sendOnSignUp ??
-					ctx.context.options.emailAndPassword.requireEmailVerification;
-				if (shouldSendVerificationEmail) {
-					const token = await createEmailVerificationToken(
-						ctx.context.secret,
-						createdUser.email,
-						undefined,
-						ctx.context.options.emailVerification?.expiresIn,
-						{ userId: createdUser.id },
+				if (!createdAccount) {
+					await cleanupRecordWithoutTransaction(
+						ctx.context.adapter,
+						"user",
+						createdUser.id,
 					);
+					throw APIError.from(
+						"BAD_REQUEST",
+						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+					);
+				}
+				if (shouldSendVerificationEmail && sendVerificationEmail) {
 					const callbackURL = body.callbackURL
 						? encodeURIComponent(body.callbackURL)
 						: encodeURIComponent("/");
-					const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
-
-					if (ctx.context.options.emailVerification?.sendVerificationEmail) {
-						await ctx.context.runInBackgroundOrAwait(
-							ctx.context.options.emailVerification.sendVerificationEmail(
-								{
-									user: createdUser,
-									url,
-									token,
-								},
-								safeCloneRequest(ctx.request),
-							),
-						);
-					}
+					const request = safeCloneRequest(ctx.request);
+					await queueAfterTransactionHook(
+						async () => {
+							const token = await createEmailVerificationToken(
+								ctx.context.secret,
+								createdUser.email,
+								undefined,
+								ctx.context.options.emailVerification?.expiresIn,
+								{ userId: createdUser.id },
+							);
+							const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
+							await ctx.context.runInBackgroundOrAwait(
+								sendVerificationEmail(
+									{ user: createdUser, url, token },
+									request,
+								),
+							);
+						},
+						{
+							onError: (error) =>
+								ctx.context.logger.error(
+									"Failed to send the sign-up verification email",
+									error,
+								),
+						},
+					);
 				}
 
 				if (shouldSkipAutoSignIn) {

@@ -7,79 +7,225 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: auto-retarget-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
-  retarget:
-    if: >
-      github.repository_owner == 'better-auth' &&
-      !startsWith(github.event.pull_request.head.ref, 'changeset-release/') &&
-      github.event.pull_request.head.ref != 'next' &&
+  inspect:
+    if: >-
+      github.repository == 'better-auth/better-auth' &&
+      !(
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          startsWith(github.event.pull_request.head.ref, 'changeset-release/') ||
+          github.event.pull_request.head.ref == 'next'
+        )
+      ) &&
       github.actor != 'github-actions[bot]' &&
       github.actor != 'better-release[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      max: ${{ steps.bump.outputs.max }}
+      next_exists: ${{ steps.next-check.outputs.exists }}
+    steps:
+      - name: Detect max bump type from changesets
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          MAX_CHANGESET_FILES=20
+          MAX_BLOB_BYTES=65536
+
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number."
+            exit 1
+          fi
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid PR head commit SHA."
+            exit 1
+          fi
+
+          PR_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          PR_STATE=$(jq -r '.state // empty' <<< "$PR_JSON")
+          BASE_REF=$(jq -r '.base.ref // empty' <<< "$PR_JSON")
+          CURRENT_HEAD_SHA=$(jq -r '.head.sha // empty' <<< "$PR_JSON")
+          CHANGED_FILES=$(jq -r '.changed_files // 0' <<< "$PR_JSON")
+
+          if [ "$PR_STATE" != "open" ] || [ "$BASE_REF" != "main" ] || [ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ]; then
+            echo "PR #${PR_NUMBER} is no longer an open PR targeting main at ${HEAD_SHA}; skipping."
+            echo "max=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$CHANGED_FILES" -gt 3000 ]; then
+            echo "::error::PR #${PR_NUMBER} touches ${CHANGED_FILES} files, exceeding the 3000-file GitHub API limit."
+            exit 1
+          fi
+
+          FILES_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --paginate | jq -s 'add // []')
+          RETURNED_COUNT=$(jq 'length' <<< "$FILES_JSON")
+          if [ "$RETURNED_COUNT" -lt "$CHANGED_FILES" ]; then
+            echo "::error::Incomplete PR file list (${RETURNED_COUNT}/${CHANGED_FILES}); cannot safely inspect changesets."
+            exit 1
+          fi
+
+          CHANGESETS_JSON=$(jq '
+            [
+              .[]
+              | select(.status != "removed")
+              | select(.filename | test("^\\.changeset/[^/]+\\.md$"))
+              | select(.filename != ".changeset/README.md")
+              | {filename, sha}
+            ]
+          ' <<< "$FILES_JSON")
+
+          CHANGESET_COUNT=$(jq 'length' <<< "$CHANGESETS_JSON")
+          if [ "$CHANGESET_COUNT" -eq 0 ]; then
+            echo "No changeset files in PR"
+            echo "max=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$CHANGESET_COUNT" -gt "$MAX_CHANGESET_FILES" ]; then
+            echo "::error::PR #${PR_NUMBER} touches ${CHANGESET_COUNT} changeset files, exceeding the automatic inspection limit of ${MAX_CHANGESET_FILES}."
+            exit 1
+          fi
+
+          MAX="patch"
+          while IFS= read -r sha; do
+            [ -z "$sha" ] && continue
+            if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid changeset blob SHA returned by GitHub API."
+              exit 1
+            fi
+
+            BLOB_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/git/blobs/${sha}")
+            BLOB_SIZE=$(jq -r '.size // 0' <<< "$BLOB_JSON")
+            if [ "$BLOB_SIZE" -gt "$MAX_BLOB_BYTES" ]; then
+              echo "::error::Changeset blob exceeds ${MAX_BLOB_BYTES}-byte inspection limit."
+              exit 1
+            fi
+
+            CONTENT=$(jq -r '.content // empty' <<< "$BLOB_JSON" | tr -d '\n' | base64 -d)
+            [ -z "$CONTENT" ] && continue
+
+            BUMPS=$(awk '
+              { sub(/\r$/, "") }
+              NR == 1 {
+                if ($0 != "---") exit 0
+                in_fm = 1
+                next
+              }
+              in_fm && $0 == "---" {
+                for (i = 1; i <= n; i++) {
+                  if (lines[i] ~ /^"[^"]+"[[:space:]]*:[[:space:]]*(major|minor|patch|none)[[:space:]]*$/) {
+                    val = lines[i]
+                    sub(/^"[^"]+"[[:space:]]*:[[:space:]]*/, "", val)
+                    sub(/[[:space:]]*$/, "", val)
+                    print val
+                  }
+                }
+                exit 0
+              }
+              in_fm {
+                lines[++n] = $0
+              }
+            ' <<< "$CONTENT" | sort -u)
+
+            if grep -qx 'major' <<< "$BUMPS"; then
+              MAX="major"
+              break
+            fi
+            if grep -qx 'minor' <<< "$BUMPS"; then
+              MAX="minor"
+            fi
+          done < <(jq -r '.[].sha' <<< "$CHANGESETS_JSON")
+
+          echo "max=${MAX}" >> "$GITHUB_OUTPUT"
+
+      - name: Check next branch exists
+        if: steps.bump.outputs.max == 'minor' || steps.bump.outputs.max == 'major'
+        id: next-check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ERR_FILE=$(mktemp)
+          if gh api "repos/${GITHUB_REPOSITORY}/branches/next" --silent 2>"$ERR_FILE"; then
+            rm -f "$ERR_FILE"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif grep -q 'HTTP 404' "$ERR_FILE"; then
+            rm -f "$ERR_FILE"
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::next branch does not exist. Cannot retarget."
+          else
+            echo "::error::Failed to verify next branch existence."
+            cat "$ERR_FILE" >&2
+            rm -f "$ERR_FILE"
+            exit 1
+          fi
+
+  retarget:
+    needs: inspect
+    if: >-
+      (needs.inspect.outputs.max == 'minor' || needs.inspect.outputs.max == 'major') &&
+      needs.inspect.outputs.next_exists == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
     permissions:
       contents: read
       pull-requests: write
+      issues: write
     steps:
       - name: Generate App Token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         if: vars.RELEASE_APP_ID != ''
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: read
           permission-pull-requests: write
+          permission-issues: write
 
-      - name: Detect max bump type from changesets
-        id: bump
+      - name: Retarget PR to next
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MAX_BUMP: ${{ needs.inspect.outputs.max }}
         run: |
-          MAX="patch"
-          FILES=$(gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --name-only | grep '^\.changeset/.*\.md$' | grep -v 'README.md' || true)
-          if [ -z "$FILES" ]; then
-            echo "No changeset files in PR"
-            echo "max=none" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid expected PR head SHA."
+            exit 1
+          fi
+
+          # Re-verify PR state before mutating so concurrent or stale runs stay idempotent.
+          PR_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          PR_STATE=$(jq -r '.state // empty' <<< "$PR_JSON")
+          BASE_REF=$(jq -r '.base.ref // empty' <<< "$PR_JSON")
+          CURRENT_HEAD_SHA=$(jq -r '.head.sha // empty' <<< "$PR_JSON")
+
+          if [ "$PR_STATE" != "open" ] || [ "$BASE_REF" != "main" ] || [ "$CURRENT_HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "PR #${PR_NUMBER} state or head changed before retarget; skipping."
             exit 0
           fi
 
-          while IFS= read -r f; do
-            [ -z "$f" ] && continue
-            CONTENT=$(gh api "repos/$GITHUB_REPOSITORY/contents/$f?ref=${HEAD_SHA}" --jq '.content' | base64 -d 2>/dev/null || true)
-            [ -z "$CONTENT" ] && continue
-            BUMPS=$(echo "$CONTENT" | sed -n '/^---$/,/^---$/p' | grep -oE '"[^"]+"\s*:\s*(major|minor|patch)' | grep -oE '(major|minor|patch)$' | sort -u)
-            if echo "$BUMPS" | grep -q "major"; then
-              MAX="major"
-              break
-            fi
-            if echo "$BUMPS" | grep -q "minor"; then
-              MAX="minor"
-            fi
-          done <<< "$FILES"
-          echo "max=$MAX" >> "$GITHUB_OUTPUT"
-
-      - name: Check next branch exists
-        if: steps.bump.outputs.max == 'minor' || steps.bump.outputs.max == 'major'
-        id: next-check
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-        run: |
-          if gh api "repos/$GITHUB_REPOSITORY/branches/next" --silent 2>/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::next branch does not exist. Cannot retarget."
-          fi
-
-      - name: Retarget PR to next
-        if: (steps.bump.outputs.max == 'minor' || steps.bump.outputs.max == 'major') && steps.next-check.outputs.exists == 'true'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          MAX_BUMP: ${{ steps.bump.outputs.max }}
-        run: |
           gh pr edit "$PR_NUMBER" --base next --repo "$GITHUB_REPOSITORY"
           gh pr edit "$PR_NUMBER" --add-label "retargeted-to-next" --repo "$GITHUB_REPOSITORY" || true
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body \

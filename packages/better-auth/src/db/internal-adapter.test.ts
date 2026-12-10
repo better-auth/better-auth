@@ -5,8 +5,23 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { SecondaryStorage } from "@better-auth/core/db";
+import { encodeDeterministicIdCandidates } from "@better-auth/core/db/internal";
 import { safeJSONParse } from "@better-auth/core/utils/json";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { kyselyAdapter } from "@better-auth/kysely-adapter";
+import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
+import { memoryAdapter } from "@better-auth/memory-adapter";
+import { createHash } from "@better-auth/utils/hash";
+import { Kysely } from "kysely";
+import {
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
+import { prismaAdapter } from "../adapters/prisma-adapter";
 import { betterAuth } from "../auth/full";
 import { init } from "../context/init";
 import { getTestInstance } from "../test-utils/test-instance";
@@ -248,6 +263,51 @@ describe("internal adapter test", async () => {
 		}
 	});
 
+	it("should roll back user creation when account.create.before vetoes in createOAuthUser", async () => {
+		const database = new DatabaseSync(":memory:");
+		const abortingOptions = {
+			...opts,
+			database,
+			databaseHooks: {
+				account: {
+					create: {
+						async before() {
+							return false;
+						},
+					},
+				},
+			},
+			plugins: [],
+		} satisfies BetterAuthOptions;
+		try {
+			await (await getMigrations(abortingOptions)).runMigrations();
+			const abortingContext = await init(abortingOptions);
+
+			await expect(
+				abortingContext.internalAdapter.createOAuthUser(
+					{
+						email: "account-vetoed@email.com",
+						name: "Blocked Account",
+						emailVerified: false,
+					},
+					{
+						providerId: "provider",
+						accountId: "account",
+						accessTokenExpiresAt: new Date(),
+						refreshTokenExpiresAt: new Date(),
+					},
+				),
+			).rejects.toThrow("Failed to create account");
+
+			const storedUser = await abortingContext.internalAdapter.findUserByEmail(
+				"account-vetoed@email.com",
+			);
+			expect(storedUser).toBeNull();
+		} finally {
+			database.close();
+		}
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/pull/9864
 	 */
@@ -370,6 +430,71 @@ describe("internal adapter test", async () => {
 		expect(session.data?.session).toBeDefined();
 	});
 
+	it("deletes expired verification values at most once a minute", async () => {
+		const opts = {
+			database: new DatabaseSync(":memory:"),
+		} satisfies BetterAuthOptions;
+		await (await getMigrations(opts)).runMigrations();
+		const ctx = await init(opts);
+		const expire = (identifier: string) =>
+			ctx.internalAdapter.createVerificationValue({
+				identifier,
+				value: "stale",
+				expiresAt: new Date(Date.now() - 1_000),
+			});
+		const remaining = (identifier: string) =>
+			ctx.adapter.count({
+				model: "verification",
+				where: [{ field: "identifier", value: identifier }],
+			});
+
+		await expire("cleanup:first");
+		await ctx.internalAdapter.findVerificationValue("cleanup:lookup");
+		expect(await remaining("cleanup:first")).toBe(0);
+
+		await expire("cleanup:second");
+		await ctx.internalAdapter.findVerificationValue("cleanup:lookup");
+		expect(await remaining("cleanup:second")).toBe(1);
+
+		vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 61_000 });
+		try {
+			await ctx.internalAdapter.findVerificationValue("cleanup:lookup");
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(await remaining("cleanup:second")).toBe(0);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/12593
+	 */
+	it("returns an expired verification value to only the first of sequential lookups between cleanups", async () => {
+		const opts = {
+			database: new DatabaseSync(":memory:"),
+		} satisfies BetterAuthOptions;
+		await (await getMigrations(opts)).runMigrations();
+		const ctx = await init(opts);
+		// The first lookup runs the minute's cleanup.
+		await ctx.internalAdapter.findVerificationValue("cleanup:lookup");
+		const add = (value: string, createdAgo: number, expiresIn: number) =>
+			ctx.internalAdapter.createVerificationValue({
+				identifier: "expired:challenge",
+				value,
+				createdAt: new Date(Date.now() - createdAgo),
+				expiresAt: new Date(Date.now() + expiresIn),
+			});
+		await add("valid", 3_000, 60_000);
+		await add("older", 2_000, -2_000);
+		await add("stale", 1_000, -1_000);
+
+		expect(
+			await ctx.internalAdapter.findVerificationValue("expired:challenge"),
+		).toMatchObject({ value: "stale" });
+		expect(
+			await ctx.internalAdapter.findVerificationValue("expired:challenge"),
+		).toMatchObject({ value: "valid" });
+	});
+
 	it("should delete expired verification values on find", async () => {
 		await internalAdapter.createVerificationValue({
 			identifier: `test-id-1`,
@@ -423,7 +548,7 @@ describe("internal adapter test", async () => {
 		});
 
 		await internalAdapter.deleteVerificationByIdentifier(
-			verification.identifier,
+			verification!.identifier,
 		);
 		expect(hookVerificationDeleteBefore).toHaveBeenCalledOnce();
 		expect(hookVerificationDeleteAfter).toHaveBeenCalledOnce();
@@ -439,7 +564,7 @@ describe("internal adapter test", async () => {
 		// Remove the DB record so the entity no longer exists
 		await authContext.adapter.deleteMany({
 			model: "verification",
-			where: [{ field: "identifier", value: verification.identifier }],
+			where: [{ field: "identifier", value: verification!.identifier }],
 		});
 
 		const deleteSpy = vi.spyOn(authContext.adapter, "delete");
@@ -453,6 +578,57 @@ describe("internal adapter test", async () => {
 		);
 		expect(verificationDeleteCalls.length).toBe(0);
 		deleteSpy.mockRestore();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/12806
+	 */
+	it("deletes a user that a concurrent request removes after the lookup", async () => {
+		const user = await internalAdapter.createUser(
+			{
+				name: "Concurrently Removed",
+				email: "concurrently-removed@email.com",
+			},
+			{ method: "test" },
+		);
+		const session = await internalAdapter.createSession(user.id);
+		let removedConcurrently = false;
+		const userDeletes: unknown[] = [];
+		const transaction = authContext.adapter.transaction.bind(
+			authContext.adapter,
+		);
+		const transactionSpy = vi
+			.spyOn(authContext.adapter, "transaction")
+			.mockImplementation(async (callback) =>
+				transaction(async (trx) => {
+					const findMany = trx.findMany.bind(trx);
+					vi.spyOn(trx, "findMany").mockImplementation(async (args) => {
+						const rows = await findMany(args);
+						if (args.model === "user" && !removedConcurrently) {
+							removedConcurrently = true;
+							await trx.deleteMany({
+								model: "user",
+								where: [{ field: "id", value: user.id }],
+							});
+						}
+						return rows;
+					});
+					// Prisma's delete throws P2025 when the row is already gone.
+					vi.spyOn(trx, "delete").mockImplementation(async (args) => {
+						if (args.model === "user") userDeletes.push(args);
+						throw new Error("record not found");
+					});
+					return callback(trx);
+				}),
+			);
+
+		await expect(internalAdapter.deleteUser(user.id)).resolves.toBeUndefined();
+		transactionSpy.mockRestore();
+
+		expect(removedConcurrently).toBe(true);
+		expect(userDeletes).toHaveLength(0);
+		expect(await internalAdapter.findUserById(user.id)).toBeNull();
+		expect(map.has(session.token)).toBe(false);
 	});
 
 	describe("verification token storage", () => {
@@ -475,7 +651,7 @@ describe("internal adapter test", async () => {
 			});
 
 			// Stored identifier should be hashed (not equal to original)
-			expect(verification.identifier).not.toBe("reset-password:my-token-123");
+			expect(verification!.identifier).not.toBe("reset-password:my-token-123");
 
 			// Should be able to find by original identifier
 			const found = await hashedAdapter.findVerificationValue(
@@ -517,7 +693,7 @@ describe("internal adapter test", async () => {
 				value: "user-1",
 				expiresAt: new Date(Date.now() + 60000),
 			});
-			expect(hashedVerification.identifier).not.toBe(
+			expect(hashedVerification!.identifier).not.toBe(
 				"reset-password:token-abc",
 			);
 
@@ -527,7 +703,7 @@ describe("internal adapter test", async () => {
 				value: "user-2",
 				expiresAt: new Date(Date.now() + 60000),
 			});
-			expect(plainVerification.identifier).toBe("magic-link:token-xyz");
+			expect(plainVerification!.identifier).toBe("magic-link:token-xyz");
 		});
 
 		it("should fallback to plain lookup for old tokens", async () => {
@@ -623,7 +799,11 @@ describe("internal adapter test", async () => {
 		expect(hookUserCreateAfter).toHaveBeenCalledOnce();
 	});
 
-	it("should calculate TTL correctly with Math.floor for secondary storage", async () => {
+	it("rounds positive session TTLs up in secondary storage", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
 		const mockStorage = new Map<
 			string,
 			{ value: string; ttl?: number | undefined }
@@ -686,7 +866,6 @@ describe("internal adapter test", async () => {
 
 		// Test case 1: Session with fractional seconds in TTL
 		const expiresAt = new Date(Date.now() + 3599500); // 59 minutes and 59.5 seconds from now
-		const expectedTTL = Math.floor(3599500 / 1000); // Should be 3599 seconds (rounded down)
 
 		const session = {
 			userId: testUser.id,
@@ -716,12 +895,10 @@ describe("internal adapter test", async () => {
 			name: "Updated Name",
 		});
 
-		// The TTL should be properly rounded down
 		const lastTTL = capturedTTLs[capturedTTLs.length - 1];
-		expect(lastTTL).toBeLessThanOrEqual(expectedTTL);
-		expect(lastTTL).toBeGreaterThanOrEqual(expectedTTL - 1); // Allow for 1 second of test execution time
+		expect(lastTTL).toBe(3600);
 
-		// Test case 2: Very small TTL (less than 1 second should round to 0)
+		// Test case 2: less than one second remaining.
 		capturedTTLs.length = 0; // Clear array
 		const almostExpiredSession = {
 			...session,
@@ -748,8 +925,7 @@ describe("internal adapter test", async () => {
 			name: "Updated Again",
 		});
 
-		// Should be rounded down to 0
-		expect(capturedTTLs.at(-1)).toBe(0);
+		expect(capturedTTLs.at(-1)).toBe(1);
 
 		// Test case 3: Large TTL with fractional component
 		capturedTTLs.length = 0; // Clear array
@@ -778,10 +954,7 @@ describe("internal adapter test", async () => {
 			name: "Final Update",
 		});
 
-		// Should be rounded down to 7199
-		const finalTTL = capturedTTLs.at(-1);
-		expect(finalTTL).toBeLessThanOrEqual(7199);
-		expect(finalTTL).toBeGreaterThanOrEqual(7198); // Allow for test execution time
+		expect(capturedTTLs.at(-1)).toBe(7200);
 	});
 
 	it("should create on secondary storage", async () => {
@@ -843,6 +1016,45 @@ describe("internal adapter test", async () => {
 		expect(actualTokenExp! - expectedTokenExp).toBeGreaterThanOrEqual(0);
 	});
 
+	it("keeps the creation time an override passes", async () => {
+		const user = await internalAdapter.createUser(
+			{
+				name: "created-at-override",
+				email: "created-at-override@email.com",
+			},
+			{ method: "test" },
+		);
+		const createdAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+
+		const session = await internalAdapter.createSession(user.id, false, {
+			createdAt,
+		});
+
+		expect(session.createdAt).toEqual(createdAt);
+		const found = await internalAdapter.findSession(session.token);
+		expect(found?.session.createdAt).toEqual(createdAt);
+	});
+
+	it("sets the creation time when an override leaves it undefined", async () => {
+		const user = await internalAdapter.createUser(
+			{
+				name: "created-at-undefined",
+				email: "created-at-undefined@email.com",
+			},
+			{ method: "test" },
+		);
+
+		const session = await internalAdapter.createSession(user.id, false, {
+			createdAt: undefined,
+		});
+
+		const found = await internalAdapter.findSession(session.token);
+		expect(found?.session.createdAt.getTime()).toBeGreaterThan(0);
+		expect(found?.session.createdAt.getTime()).toBe(
+			session.createdAt.getTime(),
+		);
+	});
+
 	it("should delete on secondary storage", async () => {
 		// Create multiple sessions in past and future
 		const now = Date.now();
@@ -902,6 +1114,50 @@ describe("internal adapter test", async () => {
 		);
 		expect(actualExp! - expectedExp).toBeLessThanOrEqual(1); // max 1s clock drift between check and set
 		expect(actualExp! - expectedExp).toBeGreaterThanOrEqual(0); // max 1s clock drift between check and set
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10992
+	 */
+	it("keeps a sub-second session in the index until it expires", async () => {
+		const store = new Map<string, string>();
+		const ttls = new Map<string, number>();
+		const { client, testUser, signInWithTestUser, sessionSetter } =
+			await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store, ttls),
+				session: {
+					expiresIn: 7200,
+				},
+			});
+		const { user } = await signInWithTestUser();
+		const listKey = `active-sessions-${user.id}`;
+		const [{ expiresAt: firstExpiry }] = JSON.parse(store.get(listKey)!) as [
+			{ expiresAt: number },
+		];
+
+		vi.useFakeTimers({ toFake: ["Date"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		vi.setSystemTime(firstExpiry - 3_600_000);
+		const headers = new Headers();
+		const second = await client.signIn.email({
+			email: testUser.email,
+			password: testUser.password,
+			fetchOptions: {
+				onSuccess: sessionSetter(headers),
+			},
+		});
+
+		vi.setSystemTime(firstExpiry - 300);
+		await client.revokeSession({
+			token: second.data!.token,
+			fetchOptions: {
+				headers,
+			},
+		});
+
+		expect(ttls.get(listKey)).toBe(1);
 	});
 
 	it("should delete a single account", async () => {
@@ -1331,13 +1587,16 @@ describe("internal adapter test", async () => {
 				const session = await testCtx.internalAdapter.createSession(user.id);
 
 				expect(testMap.has(previousSession.token)).toBe(true);
-				expect(testMap.has(session.token)).toBe(true);
+				expect(testMap.has(session.token)).toBe(false);
 				return session;
 			},
 		);
 
 		expect(testMap.has(previousSession.token)).toBe(false);
 		expect(testMap.has(replacementSession.token)).toBe(true);
+		expect(testMap.has(`pending-session-${replacementSession.token}`)).toBe(
+			false,
+		);
 		expect(
 			safeJSONParse<{ token: string }[]>(
 				testMap.get(`active-sessions-${user.id}`) ?? "[]",
@@ -1726,8 +1985,10 @@ describe("internal adapter test", async () => {
 				expiresAt: new Date(Date.now() + 60000),
 			});
 
-			expect(dataMap.has(`verification:${verification.identifier}`)).toBe(true);
-			expect(ttlMap.has(`verification:${verification.identifier}`)).toBe(true);
+			expect(dataMap.has(`verification:${verification!.identifier}`)).toBe(
+				true,
+			);
+			expect(ttlMap.has(`verification:${verification!.identifier}`)).toBe(true);
 		});
 
 		it("should find verification from secondary storage", async () => {
@@ -1885,6 +2146,256 @@ describe("internal adapter test", async () => {
 			expect(ttl).toBeDefined();
 			expect(ttl).toBeGreaterThanOrEqual(298);
 			expect(ttl).toBeLessThanOrEqual(300);
+		});
+
+		it.for([
+			{ mode: "database", secondary: false, storeInDatabase: false },
+			{ mode: "secondary storage", secondary: true, storeInDatabase: false },
+			{ mode: "both", secondary: true, storeInDatabase: true },
+		])(
+			"keeps the stored value when an update.before hook vetoes an update ($mode)",
+			async ({ secondary, storeInDatabase }) => {
+				const { dataMap, storage } = createMockStorage();
+				const veto = vi.fn().mockReturnValue(false);
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: { storeInDatabase },
+					secondaryStorage: secondary ? storage : undefined,
+					databaseHooks: { verification: { update: { before: veto } } },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				await ctx.internalAdapter.createVerificationValue({
+					identifier: "veto-update",
+					value: "stored",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+
+				const updated =
+					await ctx.internalAdapter.updateVerificationByIdentifier(
+						"veto-update",
+						{ value: "replacement" },
+					);
+
+				expect(veto).toHaveBeenCalledTimes(1);
+				expect(updated).toBeNull();
+				const found =
+					await ctx.internalAdapter.findVerificationValue("veto-update");
+				expect(found?.value).toBe("stored");
+				if (storeInDatabase) {
+					dataMap.clear();
+					const fromDatabase =
+						await ctx.internalAdapter.findVerificationValue("veto-update");
+					expect(fromDatabase?.value).toBe("stored");
+				}
+			},
+		);
+
+		it.for([{ transaction: false }, { transaction: true }])(
+			"shows an update.after hook the updated value in both stores (transaction: $transaction)",
+			async ({ transaction }) => {
+				const { storage } = createMockStorage();
+				const seen: (string | undefined)[] = [];
+				let readVerification: () => Promise<void> = async () => {};
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: { storeInDatabase: true },
+					secondaryStorage: storage,
+					databaseHooks: {
+						verification: { update: { after: () => readVerification() } },
+					},
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				readVerification = async () => {
+					const found =
+						await ctx.internalAdapter.findVerificationValue("after-update");
+					seen.push(found?.value);
+				};
+				await ctx.internalAdapter.createVerificationValue({
+					identifier: "after-update",
+					value: "stored",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				const update = () =>
+					ctx.internalAdapter.updateVerificationByIdentifier("after-update", {
+						value: "replacement",
+					});
+
+				if (transaction) {
+					await runWithTransaction(ctx.adapter, update);
+				} else {
+					await update();
+				}
+
+				expect(seen).toEqual(["replacement"]);
+			},
+		);
+
+		it("updates the secondary storage copy when an update.after hook throws (both)", async () => {
+			const { dataMap, storage } = createMockStorage();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				verification: { storeInDatabase: true },
+				secondaryStorage: storage,
+				databaseHooks: {
+					verification: {
+						update: {
+							async after() {
+								throw new Error("after hook failed");
+							},
+						},
+					},
+				},
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: "throwing-after",
+				value: "stored",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+
+			await expect(
+				ctx.internalAdapter.updateVerificationByIdentifier("throwing-after", {
+					value: "replacement",
+				}),
+			).rejects.toThrow("after hook failed");
+
+			const cached = safeJSONParse<{ value: string }>(
+				dataMap.get("verification:throwing-after") ?? "",
+			);
+			expect(cached?.value).toBe("replacement");
+		});
+
+		it.for([
+			{ mode: "secondary storage", secondary: true },
+			{ mode: "database", secondary: false },
+		])(
+			"does not run update.after hooks when no verification value was updated ($mode)",
+			async ({ secondary }) => {
+				const { storage } = createMockStorage();
+				const after = vi.fn();
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					secondaryStorage: secondary ? storage : undefined,
+					databaseHooks: { verification: { update: { after } } },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+
+				const updated =
+					await ctx.internalAdapter.updateVerificationByIdentifier(
+						"no-such-verification",
+						{ value: "replacement" },
+					);
+
+				expect(updated).toBeNull();
+				expect(after).not.toHaveBeenCalled();
+			},
+		);
+
+		it("does not run user update.after hooks when no user was updated", async () => {
+			const after = vi.fn();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				databaseHooks: { user: { update: { after } } },
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+
+			const updated = await ctx.internalAdapter.updateUser("no-such-user", {
+				name: "renamed",
+			});
+
+			expect(updated).toBeNull();
+			expect(after).not.toHaveBeenCalled();
+		});
+
+		it("runs update.after hooks and rejects when the cache write fails after the database update (both)", async () => {
+			const { storage } = createMockStorage();
+			let failWrites = false;
+			const after = vi.fn();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				verification: { storeInDatabase: true },
+				secondaryStorage: {
+					...storage,
+					set(key, value, ttl) {
+						if (failWrites) throw new Error("cache write failed");
+						return storage.set(key, value, ttl);
+					},
+				},
+				databaseHooks: { verification: { update: { after } } },
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: "cache-write-fails",
+				value: "stored",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			failWrites = true;
+
+			await expect(
+				ctx.internalAdapter.updateVerificationByIdentifier(
+					"cache-write-fails",
+					{ value: "replacement" },
+				),
+			).rejects.toThrow("cache write failed");
+
+			expect(after).toHaveBeenCalledTimes(1);
+			expect(after.mock.calls[0]![0]).toMatchObject({ value: "replacement" });
+		});
+
+		it("does not report an update to a secondary storage value that is gone", async () => {
+			const { storage } = createMockStorage();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				secondaryStorage: storage,
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+
+			const updated = await ctx.internalAdapter.updateVerificationByIdentifier(
+				"missing-update",
+				{ value: "replacement" },
+			);
+
+			expect(updated).toBeNull();
+			expect(
+				await ctx.internalAdapter.findVerificationValue("missing-update"),
+			).toBeNull();
+		});
+
+		it("keeps the secondary storage copy when the database row is gone (both)", async () => {
+			const { storage } = createMockStorage();
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				verification: { storeInDatabase: true },
+				secondaryStorage: storage,
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			await ctx.internalAdapter.createVerificationValue({
+				identifier: "gone-from-database",
+				value: "stored",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			await ctx.adapter.deleteMany({
+				model: "verification",
+				where: [{ field: "identifier", value: "gone-from-database" }],
+			});
+
+			const updated = await ctx.internalAdapter.updateVerificationByIdentifier(
+				"gone-from-database",
+				{ value: "replacement" },
+			);
+
+			expect(updated).toBeNull();
+			const cached =
+				await ctx.internalAdapter.findVerificationValue("gone-from-database");
+			expect(cached?.value).toBe("stored");
 		});
 	});
 
@@ -2089,6 +2600,119 @@ describe("internal adapter test", async () => {
 			const winners = results.filter((r) => r !== null);
 			expect(winners).toHaveLength(1);
 			expect(winners[0]!.value).toBe("user-2");
+		});
+
+		it("does not wait on a consume that never settles on Cloudflare Workers", async () => {
+			vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+			onTestFinished(() => {
+				vi.unstubAllGlobals();
+			});
+			// The first consume stalls like I/O owned by a request that has ended.
+			const before = vi
+				.fn()
+				.mockReturnValueOnce(new Promise(() => {}))
+				.mockReturnValue(true);
+			// Memory transactions never block each other, so only the lock orders consumes.
+			const { internalAdapter: adapter } = await init({
+				database: memoryAdapter({ verification: [] }),
+				databaseHooks: { verification: { delete: { before } } },
+			});
+			await adapter.createVerificationValue({
+				identifier: "consume:stalled",
+				value: "user-stalled",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+
+			void adapter.consumeVerificationValue("consume:stalled");
+			await vi.waitFor(() => expect(before).toHaveBeenCalledOnce());
+
+			const consumed =
+				await adapter.consumeVerificationValue("consume:stalled");
+			expect(consumed?.value).toBe("user-stalled");
+		});
+
+		/** A store without transactions whose first verification cleanup waits for `release`. */
+		async function makeHeldAdapter() {
+			vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+			onTestFinished(() => {
+				vi.unstubAllGlobals();
+			});
+			const database = new DatabaseSync(":memory:");
+			await (await getMigrations({ database })).runMigrations();
+			const db = new Kysely<Record<string, never>>({
+				dialect: new NodeSqliteDialect({ database }),
+			});
+			let release = () => {};
+			const held = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let holding = false;
+			const { internalAdapter: adapter } = await init({
+				database: (options) => {
+					const base = kyselyAdapter(db, {
+						type: "sqlite",
+						transaction: false,
+					})(options);
+					const withoutTransaction: typeof base = {
+						...base,
+						transaction: (callback) => callback(withoutTransaction),
+						deleteMany: async (data) => {
+							if (data.model === "verification" && !holding) {
+								holding = true;
+								await held;
+							}
+							return base.deleteMany(data);
+						},
+					};
+					return withoutTransaction;
+				},
+			});
+			const create = async (identifier: string, value: string) => {
+				await adapter.createVerificationValue({
+					identifier,
+					value,
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				// The newest row is picked by `createdAt`.
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			};
+			return {
+				adapter,
+				create,
+				release,
+				untilHeld: () => vi.waitFor(() => expect(holding).toBe(true)),
+			};
+		}
+
+		it("never consumes a superseded row on Cloudflare Workers without transactions", async () => {
+			const { adapter, create, release, untilHeld } = await makeHeldAdapter();
+			await create("consume:superseded", "old");
+			await create("consume:superseded", "new");
+
+			const first = adapter.consumeVerificationValue("consume:superseded");
+			await untilHeld();
+			const second =
+				await adapter.consumeVerificationValue("consume:superseded");
+			release();
+
+			const values = [(await first)?.value, second?.value];
+			expect(values).toContain("new");
+			expect(values).not.toContain("old");
+			expect(values.filter(Boolean)).toHaveLength(1);
+		});
+
+		it("keeps a row created while a consume is in flight", async () => {
+			const { adapter, create, release, untilHeld } = await makeHeldAdapter();
+			await create("consume:reissued", "first");
+
+			const consumed = adapter.consumeVerificationValue("consume:reissued");
+			await untilHeld();
+			await create("consume:reissued", "second");
+			release();
+
+			expect((await consumed)?.value).toBe("first");
+			const remaining = await adapter.findVerificationValue("consume:reissued");
+			expect(remaining?.value).toBe("second");
 		});
 
 		it("returns null for an unknown identifier", async () => {
@@ -2373,6 +2997,243 @@ describe("internal adapter test", async () => {
 			expect(second).toBe(false);
 		});
 
+		describe("across releases that store the full or short id", () => {
+			async function setup() {
+				const store = new Map<string, string>();
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					verification: { storeInDatabase: true },
+					secondaryStorage: createStringSecondaryStorage(store),
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				const identifier = "reserve:upgrade";
+				const [fullId, shortId] = encodeDeterministicIdCandidates(
+					new Uint8Array(
+						await createHash("SHA-256").digest(
+							new TextEncoder().encode(`reserve:${identifier}`),
+						),
+					),
+					ctx.options,
+					{ adapter: ctx.adapter, model: "verification" },
+				);
+				const insertMarker = (id: string) =>
+					ctx.adapter.create({
+						model: "verification",
+						data: {
+							id,
+							identifier,
+							value: "other-release",
+							expiresAt: new Date(Date.now() + 60_000),
+						},
+						forceAllowId: true,
+					});
+				const cachedId = () =>
+					safeJSONParse<{ id: string }>(
+						store.get(`verification:${identifier}`) ?? "",
+					)?.id;
+				return {
+					ctx,
+					identifier,
+					fullId,
+					shortId: shortId!,
+					insertMarker,
+					cachedId,
+				};
+			}
+
+			it("stores the full id, so an earlier release collides with it", async () => {
+				const { ctx, identifier, fullId, insertMarker } = await setup();
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+
+				expect(fullId).toHaveLength(43);
+				await expect(insertMarker(fullId)).rejects.toThrow();
+			});
+
+			it("rejects a marker an earlier release stored under the full id", async () => {
+				const { ctx, identifier, fullId, insertMarker } = await setup();
+				await insertMarker(fullId);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
+			it("does not fall back to the short id after another failure", async () => {
+				const { ctx, identifier, shortId } = await setup();
+				const busy = Object.assign(new Error("database is locked"), {
+					code: "SQLITE_BUSY",
+				});
+				const create = vi
+					.spyOn(ctx.adapter, "create")
+					.mockRejectedValueOnce(busy);
+
+				await expect(
+					ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).rejects.toBe(busy);
+
+				expect(create).toHaveBeenCalledOnce();
+				expect(
+					await ctx.adapter.findOne({
+						model: "verification",
+						where: [{ field: "id", value: shortId }],
+					}),
+				).toBeNull();
+			});
+
+			const tooLong = () =>
+				Object.assign(new Error("Data too long for column 'id'"), {
+					code: "ER_DATA_TOO_LONG",
+					errno: 1406,
+				});
+
+			it("falls back to the short id when the full id is too long", async () => {
+				const { ctx, identifier, shortId, cachedId } = await setup();
+				vi.spyOn(ctx.adapter, "create").mockRejectedValueOnce(tooLong());
+				// The column cannot hold the full id, so no copy stored it, and only
+				// the short id is looked up.
+				const findOne = vi.spyOn(ctx.adapter, "findOne");
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(findOne).toHaveBeenCalledOnce();
+				expect(findOne.mock.calls[0]![0].where[0]!.value).toBe(shortId);
+				expect(
+					await ctx.adapter.findOne({
+						model: "verification",
+						where: [{ field: "id", value: shortId }],
+					}),
+				).not.toBeNull();
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("rejects a duplicate that MySQL truncated to the short id", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				// A concurrent copy won, and MySQL without strict mode stored it
+				// truncated to the short id.
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce(async () => {
+					await insertMarker(shortId);
+					throw Object.assign(new Error("Duplicate entry"), {
+						code: "ER_DUP_ENTRY",
+						errno: 1062,
+					});
+				});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
+			it("caches the short id that MySQL stored after truncating the full id", async () => {
+				const { ctx, identifier, shortId, insertMarker, cachedId } =
+					await setup();
+				// MySQL without strict mode stores the truncated id, and the
+				// adapter's read-back by the full id finds no row.
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce(async () => {
+					await insertMarker(shortId);
+					return null;
+				});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("rejects a short-id marker after the id column is widened", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				await insertMarker(shortId);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+			});
+
+			it("caches the id the database returns", async () => {
+				const { ctx, identifier, shortId, cachedId } = await setup();
+				const create = ctx.adapter.create;
+				vi.spyOn(ctx.adapter, "create").mockImplementationOnce((args) =>
+					create({ ...args, data: { ...args.data, id: shortId } }),
+				);
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(shortId);
+			});
+
+			it("caches the full id when the database stores it", async () => {
+				const { ctx, identifier, fullId, cachedId } = await setup();
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				expect(cachedId()).toBe(fullId);
+			});
+
+			it("rejects a short id another request stores while the full id is too long", async () => {
+				const { ctx, identifier, shortId, insertMarker } = await setup();
+				expect(shortId).toHaveLength(36);
+				// The other request wins after the short-id lookup, before the retry.
+				const create = vi
+					.spyOn(ctx.adapter, "create")
+					.mockImplementationOnce(async () => {
+						await insertMarker(shortId);
+						throw tooLong();
+					});
+
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier,
+						value: "jti",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(false);
+				// The full id, the other request's short id, and the retry.
+				expect(create).toHaveBeenCalledTimes(3);
+			});
+		});
+
 		it("yields exactly one winner under concurrent reserve", async () => {
 			const adapter = await makeAdapter();
 
@@ -2424,6 +3285,175 @@ describe("internal adapter test", async () => {
 					expiresAt: new Date(Date.now() + 60_000),
 				}),
 			).rejects.toThrow(/requires database-backed verification storage/);
+		});
+
+		/**
+		 * Secondary-only verification is omitted from the adapter schema.
+		 * Encoding the reservation id looks that model up on adapters that
+		 * resolve it from the logical schema, so the refuse must run first
+		 * or the documented error is replaced.
+		 */
+		it("fails closed with the documented error when the adapter schema omits secondary-only verification", async () => {
+			const ctx = await init({
+				database: prismaAdapter({ $transaction: vi.fn() } as never, {
+					provider: "sqlite",
+				}),
+				secondaryStorage: createStringSecondaryStorage(new Map()),
+			});
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:schema-omits-verification",
+					value: "jti-secondary",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toThrow(/requires database-backed verification storage/);
+		});
+
+		async function makeContext() {
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			return init(opts);
+		}
+
+		it("takes over a marker the holder released before the duplicate was confirmed", async () => {
+			const ctx = await makeContext();
+			const reserve = (value: string) =>
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:released-lock",
+					value,
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+			expect(await reserve("holder")).toBe(true);
+
+			// The holder deletes its marker between the contender's failed insert
+			// and the follow-up read.
+			const create = ctx.adapter.create.bind(ctx.adapter);
+			let released = false;
+			vi.spyOn(ctx.adapter, "create").mockImplementation(async (args) => {
+				try {
+					return await create(args);
+				} catch (error) {
+					if (!released) {
+						released = true;
+						await ctx.internalAdapter.deleteVerificationByIdentifier(
+							"reserve:released-lock",
+						);
+					}
+					throw error;
+				}
+			});
+
+			expect(await reserve("contender")).toBe(true);
+			const marker = await ctx.internalAdapter.findVerificationValue(
+				"reserve:released-lock",
+			);
+			expect(marker?.value).toBe("contender");
+		});
+
+		it("takes over a marker that another contender held and released during the retry", async () => {
+			const ctx = await makeContext();
+			const identifier = "reserve:relayed-lock";
+			const reserve = (value: string) =>
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier,
+					value,
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+			expect(await reserve("first holder")).toBe(true);
+
+			// The first holder releases after the contender's insert fails. A
+			// second holder takes the marker before the contender's retry and
+			// releases it after that retry fails too.
+			const create = ctx.adapter.create.bind(ctx.adapter);
+			let attempts = 0;
+			let failures = 0;
+			vi.spyOn(ctx.adapter, "create").mockImplementation(async (args) => {
+				attempts++;
+				if (attempts === 2) await create(args);
+				try {
+					return await create(args);
+				} catch (error) {
+					failures++;
+					await ctx.internalAdapter.deleteVerificationByIdentifier(identifier);
+					throw error;
+				}
+			});
+
+			expect(await reserve("contender")).toBe(true);
+			expect(failures).toBe(2);
+			const marker =
+				await ctx.internalAdapter.findVerificationValue(identifier);
+			expect(marker?.value).toBe("contender");
+		});
+
+		it("rethrows a unique violation that the reservation row does not explain", async () => {
+			const ctx = await makeContext();
+			// A unique index other than the primary key rejects the insert.
+			const conflict = Object.assign(new Error("unique constraint failed"), {
+				code: "23505",
+			});
+			vi.spyOn(ctx.adapter, "create").mockRejectedValue(conflict);
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:other-constraint",
+					value: "jti",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toBe(conflict);
+		});
+
+		it("rethrows the insert error when the duplicate lookup also fails", async () => {
+			const ctx = await makeContext();
+			const insertError = new Error("insert failed");
+			vi.spyOn(ctx.adapter, "create").mockImplementation(async () => {
+				vi.spyOn(ctx.adapter, "findOne").mockRejectedValue(
+					new Error("lookup failed"),
+				);
+				throw insertError;
+			});
+
+			await expect(
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:insert-error",
+					value: "jti",
+					expiresAt: new Date(Date.now() + 60_000),
+				}),
+			).rejects.toBe(insertError);
+		});
+
+		it("commits the marker outside the caller's transaction", async () => {
+			const ctx = await makeContext();
+			// A transaction handle that fails every write, as a PostgreSQL
+			// transaction does after a failed statement.
+			const aborted = new Error("current transaction is aborted");
+			const trx = {
+				...ctx.adapter,
+				create: () => Promise.reject(aborted),
+				findOne: () => Promise.reject(aborted),
+			};
+			vi.spyOn(ctx.adapter, "transaction").mockImplementation((callback) =>
+				callback(trx as Parameters<typeof callback>[0]),
+			);
+			const reserve = () =>
+				ctx.internalAdapter.reserveVerificationValue({
+					identifier: "reserve:in-transaction",
+					value: "jti",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+
+			const rolledBack = new Error("roll back the caller's work");
+			await expect(
+				runWithTransaction(ctx.adapter, async () => {
+					expect(await reserve()).toBe(true);
+					expect(await reserve()).toBe(false);
+					throw rolledBack;
+				}),
+			).rejects.toBe(rolledBack);
+			expect(await reserve()).toBe(false);
 		});
 
 		/**
@@ -2543,5 +3573,646 @@ describe("internal adapter test", async () => {
 			expect(first).toBe(true);
 			expect(second).toBe(true);
 		});
+	});
+
+	describe("paginated session listing and bulk delete hooks", () => {
+		it("lists more than 100 sessions and filters expired rows when onlyActiveSessions is set", async () => {
+			const { auth, testUser } = await getTestInstance();
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			// Clear the sign-up session created by getTestInstance so counts are exact.
+			await internalAdapter.deleteUserSessions(user.id);
+
+			const past = new Date(Date.now() - 60_000);
+			const future = new Date(Date.now() + 3_600_000);
+			for (let i = 0; i < 110; i++) {
+				await adapter.create({
+					model: "session",
+					data: {
+						userId: user.id,
+						token: `expired-list-token-${String(i).padStart(3, "0")}`,
+						expiresAt: past,
+						createdAt: past,
+						updatedAt: past,
+					},
+				});
+			}
+			const activeTokens: string[] = [];
+			for (let i = 0; i < 15; i++) {
+				const token = `active-list-token-${String(i).padStart(3, "0")}`;
+				activeTokens.push(token);
+				await adapter.create({
+					model: "session",
+					data: {
+						userId: user.id,
+						token,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+			}
+
+			const allSessions = await internalAdapter.listSessions(user.id);
+			expect(allSessions).toHaveLength(125);
+
+			const activeSessions = await internalAdapter.listSessions(user.id, {
+				onlyActiveSessions: true,
+			});
+			expect(activeSessions).toHaveLength(15);
+			expect(activeSessions.map((s) => s.token).sort()).toEqual(activeTokens);
+		});
+
+		it("runs delete.before and delete.after hooks for every row past the 100-row default page", async () => {
+			const beforeIds: string[] = [];
+			const afterIds: string[] = [];
+			const { auth, testUser } = await getTestInstance({
+				databaseHooks: {
+					session: {
+						delete: {
+							before: async (session) => {
+								beforeIds.push(session.id);
+							},
+							after: async (session) => {
+								afterIds.push(session.id);
+							},
+						},
+					},
+				},
+			});
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			await internalAdapter.deleteUserSessions(user.id);
+			beforeIds.length = 0;
+			afterIds.length = 0;
+
+			const future = new Date(Date.now() + 3_600_000);
+			const createdIds: string[] = [];
+			for (let i = 0; i < 125; i++) {
+				const row = await adapter.create<{ id: string }>({
+					model: "session",
+					data: {
+						userId: user.id,
+						token: `hook-bulk-token-${String(i).padStart(3, "0")}`,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+				createdIds.push(row.id);
+			}
+
+			await internalAdapter.deleteUserSessions(user.id);
+
+			expect(new Set(beforeIds).size).toBe(125);
+			expect(new Set(afterIds).size).toBe(125);
+			expect(beforeIds.sort()).toEqual([...createdIds].sort());
+			expect(afterIds.sort()).toEqual([...createdIds].sort());
+			expect(await internalAdapter.listSessions(user.id)).toHaveLength(0);
+		});
+
+		it("aborts bulk deletion when a delete.before hook vetoes a row past the first 100 rows", async () => {
+			let vetoToken = "";
+			const afterIds: string[] = [];
+			const { auth, testUser } = await getTestInstance({
+				databaseHooks: {
+					session: {
+						delete: {
+							before: async (session) => {
+								if (session.token === vetoToken) {
+									return false;
+								}
+							},
+							after: async (session) => {
+								afterIds.push(session.id);
+							},
+						},
+					},
+				},
+			});
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			await internalAdapter.deleteUserSessions(user.id);
+			afterIds.length = 0;
+
+			const future = new Date(Date.now() + 3_600_000);
+			for (let i = 0; i < 120; i++) {
+				const token = `veto-bulk-token-${String(i).padStart(3, "0")}`;
+				if (i === 115) {
+					vetoToken = token;
+				}
+				await adapter.create({
+					model: "session",
+					forceAllowId: true,
+					data: {
+						id: `veto-sess-${String(i).padStart(3, "0")}`,
+						userId: user.id,
+						token,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+			}
+
+			await internalAdapter.deleteUserSessions(user.id);
+
+			expect(afterIds).toHaveLength(0);
+			expect(await internalAdapter.listSessions(user.id)).toHaveLength(120);
+		});
+
+		it("skips the pre-delete snapshot query in deleteManyWithHooks when no delete hooks are registered", async () => {
+			const { auth, testUser } = await getTestInstance();
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+
+			const findManySpy = vi.spyOn(adapter, "findMany");
+			await internalAdapter.deleteUserSessions(user.id);
+			expect(findManySpy).not.toHaveBeenCalled();
+			findManySpy.mockRestore();
+		});
+	});
+
+	describe("account key lookups on a collation-insensitive database", () => {
+		const foldCollation = (value: string) =>
+			value
+				.replace(/ +$/g, "")
+				.normalize("NFD")
+				.replace(/\p{M}/gu, "")
+				.toLowerCase();
+
+		function createCollatingDatabase(
+			db: Record<string, Record<string, unknown>[]>,
+		) {
+			return (options: BetterAuthOptions) => {
+				const base = memoryAdapter(db)(options);
+				const matchesWhere = (
+					row: Record<string, unknown>,
+					where?: Parameters<typeof base.findMany>[0]["where"],
+				) => {
+					if (!where || where.length === 0) return true;
+					return where.every((clause) => {
+						const rowValue = row[clause.field];
+						const operator = clause.operator ?? "eq";
+						if (
+							operator === "eq" &&
+							typeof rowValue === "string" &&
+							typeof clause.value === "string"
+						) {
+							return foldCollation(rowValue) === foldCollation(clause.value);
+						}
+						return rowValue === clause.value;
+					});
+				};
+				const queryRows = (
+					model: string,
+					query: {
+						where?: Parameters<typeof base.findMany>[0]["where"];
+						sortBy?: { field: string; direction: "asc" | "desc" };
+						offset?: number;
+						limit?: number;
+					},
+				) => {
+					const rows = [...(db[model] ?? [])].filter((row) =>
+						matchesWhere(row, query.where),
+					);
+					if (query.sortBy) {
+						const { field, direction } = query.sortBy;
+						rows.sort((a, b) => {
+							const left = String(a[field] ?? "");
+							const right = String(b[field] ?? "");
+							const cmp = left.localeCompare(right);
+							return direction === "desc" ? -cmp : cmp;
+						});
+					}
+					const offset = query.offset ?? 0;
+					const limit = query.limit ?? rows.length;
+					return rows.slice(offset, offset + limit);
+				};
+				const findOne: typeof base.findOne = async <T>(
+					query: Parameters<typeof base.findOne>[0],
+				): Promise<T | null> => {
+					if (query.model !== "account" && query.model !== "user") {
+						return base.findOne<T>(query);
+					}
+					const [row] = queryRows(query.model, {
+						where: query.where,
+						limit: 1,
+					});
+					return (row ?? null) as T | null;
+				};
+				const findMany: typeof base.findMany = async <T>(
+					query: Parameters<typeof base.findMany>[0],
+				): Promise<T[]> => {
+					if (query.model !== "account") {
+						return base.findMany<T>(query);
+					}
+					const rows = queryRows(query.model, query);
+					if (query.join && "user" in query.join && query.join.user) {
+						return rows.map((row) => {
+							const matchedUser =
+								(db.user ?? []).find(
+									(candidate) =>
+										typeof candidate.id === "string" &&
+										typeof row.userId === "string" &&
+										foldCollation(candidate.id) === foldCollation(row.userId),
+								) ?? null;
+							return { ...row, user: matchedUser };
+						}) as T[];
+					}
+					return rows as T[];
+				};
+				return { ...base, findOne, findMany };
+			};
+		}
+
+		it("rejects case, accent, trailing-space, and providerId collation-only matches", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const user = await ctx.internalAdapter.createUser(
+				{ name: "Owner", email: "owner@collation.test" },
+				{ method: "test" },
+			);
+			await ctx.internalAdapter.createAccount({
+				userId: user.id,
+				providerId: "github",
+				accountId: "café-sub",
+			});
+
+			// Confirm the simulated collation adapter returns the near-match row.
+			const collated = await ctx.adapter.findMany({
+				model: "account",
+				where: [
+					{ field: "providerId", value: "GitHub" },
+					{ field: "accountId", value: "cafe-sub   " },
+				],
+			});
+			expect(collated).toHaveLength(1);
+
+			for (const key of [
+				{ providerId: "github", accountId: "CAFÉ-SUB" },
+				{ providerId: "github", accountId: "cafe-sub" },
+				{ providerId: "github", accountId: "cafe\u0301-sub" },
+				{ providerId: "github", accountId: "café-sub   " },
+				{ providerId: "GitHub", accountId: "café-sub" },
+			]) {
+				await expect(
+					ctx.internalAdapter.findAccountByKey(key),
+				).resolves.toBeNull();
+				await expect(
+					ctx.internalAdapter.findAccountOwnerByKey(key),
+				).resolves.toBeNull();
+			}
+
+			await expect(
+				ctx.internalAdapter.findAccountByKey({
+					providerId: "github",
+					accountId: "café-sub",
+				}),
+			).resolves.toMatchObject({
+				userId: user.id,
+				providerId: "github",
+				accountId: "café-sub",
+			});
+		});
+
+		it("resolves an exact account behind near-matches across page boundaries without false conflicts", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const exactUser = await ctx.internalAdapter.createUser(
+				{ name: "Exact User", email: "exact@collation.test" },
+				{ method: "test" },
+			);
+
+			const now = new Date();
+			// Seed 105 near-match rows with lexicographically earlier IDs than the exact row.
+			for (let i = 0; i < 105; i++) {
+				db.account!.push({
+					id: `acc-${String(i).padStart(4, "0")}`,
+					userId: exactUser.id,
+					providerId: "oidc",
+					accountId: i % 2 === 0 ? "SUB-EXACT" : "sub-exact ",
+					createdAt: now,
+					updatedAt: now,
+				});
+			}
+			db.account!.push({
+				id: "acc-0200",
+				userId: exactUser.id,
+				providerId: "oidc",
+				accountId: "sub-exact",
+				createdAt: now,
+				updatedAt: now,
+			});
+
+			await expect(
+				ctx.internalAdapter.findAccountByKey({
+					providerId: "oidc",
+					accountId: "sub-exact",
+				}),
+			).resolves.toMatchObject({
+				id: "acc-0200",
+				accountId: "sub-exact",
+			});
+			await expect(
+				ctx.internalAdapter.findAccountOwnerByKey({
+					providerId: "oidc",
+					accountId: "sub-exact",
+				}),
+			).resolves.toMatchObject({
+				kind: "owned",
+				user: { id: exactUser.id },
+				account: { id: "acc-0200", accountId: "sub-exact" },
+			});
+		});
+
+		it("reports orphaned when the joined user id only collation-matches account.userId", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const now = new Date();
+			db.user!.push({
+				id: "user-lower",
+				name: "Lower User",
+				email: "lower@collation.test",
+				emailVerified: true,
+				createdAt: now,
+				updatedAt: now,
+			});
+			db.account!.push({
+				id: "acc-orphan",
+				userId: "USER-LOWER",
+				providerId: "github",
+				accountId: "exact-sub",
+				createdAt: now,
+				updatedAt: now,
+			});
+
+			await expect(
+				ctx.internalAdapter.findAccountOwnerByKey({
+					providerId: "github",
+					accountId: "exact-sub",
+				}),
+			).resolves.toMatchObject({
+				kind: "orphaned",
+				account: { id: "acc-orphan", userId: "USER-LOWER" },
+			});
+		});
+	});
+});
+
+describe("createSession additionalFields precedence", () => {
+	it("preserves explicit additional field values over defaults and keeps identity fields authoritative in DB mode", async () => {
+		let factoryCalls = 0;
+		const { auth } = await getTestInstance({
+			session: {
+				additionalFields: {
+					label: {
+						type: "string",
+						required: false,
+						defaultValue: "default-label",
+					},
+					flag: {
+						type: "boolean",
+						required: false,
+						defaultValue: true,
+					},
+					count: {
+						type: "number",
+						required: false,
+						defaultValue: 7,
+					},
+					nullableNote: {
+						type: "string",
+						required: false,
+						defaultValue: "default-note",
+					},
+					generatedKey: {
+						type: "string",
+						required: false,
+						defaultValue: () => {
+							factoryCalls += 1;
+							return `gen-${factoryCalls}`;
+						},
+					},
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		factoryCalls = 0;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Session Precedence User",
+				email: "session-precedence@example.com",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+
+		type PrecedenceSession = {
+			label?: string;
+			flag?: boolean;
+			count?: number;
+			nullableNote?: string | null;
+			generatedKey?: string;
+		};
+
+		// Without override, defaults apply
+		const defaultSession = (await ctx.internalAdapter.createSession(
+			user.id,
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(defaultSession.label).toBe("default-label");
+		expect(defaultSession.flag).toBe(true);
+		expect(defaultSession.count).toBe(7);
+		expect(defaultSession.nullableNote).toBe("default-note");
+		expect(defaultSession.generatedKey).toBe("gen-1");
+		expect(factoryCalls).toBe(1);
+
+		// Explicit override values (including falsy and null) beat defaults,
+		// while forged identity fields are ignored when overrideAll is false
+		const pastDate = new Date("2020-01-01T00:00:00.000Z");
+		const carriedCreatedAt = new Date("2024-06-01T00:00:00.000Z");
+		const explicitSession = (await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				id: "forged-id",
+				userId: "forged-user",
+				token: "forged-token",
+				expiresAt: pastDate,
+				createdAt: carriedCreatedAt,
+				updatedAt: pastDate,
+				label: "",
+				flag: false,
+				count: 0,
+				nullableNote: null,
+				generatedKey: "explicit-key",
+			},
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(explicitSession.id).not.toBe("forged-id");
+		expect(explicitSession.userId).toBe(user.id);
+		expect(explicitSession.token).not.toBe("forged-token");
+		expect(explicitSession.expiresAt.getTime()).toBeGreaterThan(Date.now());
+		expect(explicitSession.createdAt).toEqual(carriedCreatedAt);
+		expect(explicitSession.updatedAt.getTime()).toBeGreaterThan(
+			pastDate.getTime(),
+		);
+		expect(explicitSession.label).toBe("");
+		expect(explicitSession.flag).toBe(false);
+		expect(explicitSession.count).toBe(0);
+		expect(explicitSession.nullableNote).toBeNull();
+		expect(explicitSession.generatedKey).toBe("explicit-key");
+		expect(factoryCalls).toBe(1);
+
+		const stored = await ctx.internalAdapter.findSession(explicitSession.token);
+		const storedSession = stored?.session as PrecedenceSession | undefined;
+		expect(storedSession?.label).toBe("");
+		expect(storedSession?.flag).toBe(false);
+		expect(storedSession?.count).toBe(0);
+		expect(storedSession?.nullableNote).toBeNull();
+		expect(storedSession?.generatedKey).toBe("explicit-key");
+
+		// Explicit undefined falls back to defaults
+		const undefinedOverride = (await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				label: undefined,
+				generatedKey: undefined,
+			},
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(undefinedOverride.label).toBe("default-label");
+		expect(undefinedOverride.generatedKey).toBe("gen-2");
+		expect(factoryCalls).toBe(2);
+
+		// overrideAll still honors explicit expiresAt, ignores id, and does not
+		// clobber generated token with undefined
+		const customExpiry = new Date(Date.now() + 120_000);
+		const overrideAllSession = (await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				id: "forged-override-all-id",
+				expiresAt: customExpiry,
+				token: undefined,
+				label: "override-all-label",
+			},
+			true,
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(overrideAllSession.id).not.toBe("forged-override-all-id");
+		expect(overrideAllSession.token).toEqual(expect.any(String));
+		expect(overrideAllSession.token.length).toBeGreaterThan(0);
+		expect(overrideAllSession.expiresAt).toEqual(customExpiry);
+		expect(overrideAllSession.label).toBe("override-all-label");
+	});
+
+	it("preserves explicit additional fields and falls back on undefined in secondary-storage-only mode", async () => {
+		const store = new Map<string, string>();
+		const { auth } = await getTestInstance({
+			secondaryStorage: {
+				get: async (key) => store.get(key) ?? null,
+				set: async (key, value) => {
+					store.set(key, value);
+				},
+				delete: async (key) => {
+					store.delete(key);
+				},
+				getAndDelete: async (key) => {
+					const val = store.get(key) ?? null;
+					store.delete(key);
+					return val;
+				},
+				increment: async (key) => {
+					const next = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(next));
+					return next;
+				},
+			},
+			session: {
+				additionalFields: {
+					tier: {
+						type: "string",
+						required: false,
+						defaultValue: "free",
+					},
+					enabled: {
+						type: "boolean",
+						required: false,
+						defaultValue: true,
+					},
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Secondary Session User",
+				email: "secondary-session-precedence@example.com",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+
+		type SecondaryPrecedenceSession = {
+			tier?: string;
+			enabled?: boolean;
+		};
+
+		const explicit = (await ctx.internalAdapter.createSession(user.id, false, {
+			tier: "enterprise",
+			enabled: false,
+		})) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			SecondaryPrecedenceSession;
+		expect(explicit.tier).toBe("enterprise");
+		expect(explicit.enabled).toBe(false);
+
+		const cached = await ctx.internalAdapter.findSession(explicit.token);
+		const cachedSession = cached?.session as
+			| SecondaryPrecedenceSession
+			| undefined;
+		expect(cachedSession?.tier).toBe("enterprise");
+		expect(cachedSession?.enabled).toBe(false);
+
+		const fallback = (await ctx.internalAdapter.createSession(user.id, false, {
+			tier: undefined,
+			enabled: undefined,
+		})) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			SecondaryPrecedenceSession;
+		expect(fallback.tier).toBe("free");
+		expect(fallback.enabled).toBe(true);
 	});
 });

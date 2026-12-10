@@ -1,3 +1,5 @@
+import { parseCookies as parseCookieHeader } from "better-call/cookies";
+
 function tryDecode(str: string): string {
 	if (str.indexOf("%") === -1) return str;
 	try {
@@ -110,7 +112,7 @@ export function parseSetCookieHeader(
 		const attrObj: CookieAttributes = { value: decodedValue };
 
 		attributes.forEach((attribute) => {
-			const [attrName, ...attrValueParts] = attribute!.split("=");
+			const [attrName, ...attrValueParts] = attribute.split("=");
 			const attrValue = attrValueParts.join("=");
 
 			const normalizedAttrName = attrName!.trim().toLowerCase();
@@ -181,14 +183,6 @@ export const cookieNameRegex =
 	/^[\x21\x23-\x27\x2A\x2B\x2D\x2E\x30-\x39\x41-\x5A\x5E\x5F\x60\x61-\x7A\x7C\x7E]+$/;
 
 /**
- * Cookie-value char set per RFC 6265 §4.1.1, plus space and comma.
- *
- * @see https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1
- * @see https://github.com/golang/go/issues/7243
- */
-const cookieValueRegex = /^[\x20\x21\x23-\x3A\x3C-\x5B\x5D-\x7E]*$/;
-
-/**
  * Strip surrounding double-quotes per RFC 6265 §4.1.1 quoted-string form.
  *
  * @see https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1
@@ -201,49 +195,18 @@ function unquoteCookieValue(value: string): string {
 }
 
 /**
- * Trim leading/trailing OWS (space / horizontal tab) per RFC 7230 §3.2.3.
- * Narrower than `String.prototype.trim()`, which strips CR/LF and other
- * whitespace and would let CTLs escape `cookieValueRegex`.
+ * Parse a `Cookie` request header into a map of names to decoded values.
  *
- * @see https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.3
- */
-function trimOWS(s: string): string {
-	let start = 0;
-	let end = s.length;
-	while (start < end) {
-		const c = s.charCodeAt(start);
-		if (c !== 0x20 && c !== 0x09) break;
-		start++;
-	}
-	while (end > start) {
-		const c = s.charCodeAt(end - 1);
-		if (c !== 0x20 && c !== 0x09) break;
-		end--;
-	}
-	return start === 0 && end === s.length ? s : s.slice(start, end);
-}
-
-/**
- * Tolerates `;` separators without the SP that RFC 6265 §4.2.1 mandates,
- * since proxies and runtimes commonly strip it. Silently drops entries
- * whose name violates RFC 7230 token or whose value violates RFC 6265
- * cookie-octet (plus space and comma). Strips optional surrounding
- * double-quotes per RFC 6265 §4.1.1.
+ * Delegates to better-call, which reads cookies for `ctx.getCookie` and
+ * `ctx.getSignedCookie`. Every reader in a request must resolve a repeated
+ * or malformed cookie to the same value, so Better Auth keeps no parser of
+ * its own. The first valid value of a repeated name wins, and pairs with an
+ * invalid name or a control character in the value are skipped.
+ *
+ * @see https://datatracker.ietf.org/doc/html/rfc6265#section-5.4
  */
 export function parseCookies(cookie: string): Map<string, string> {
-	const cookieMap = new Map<string, string>();
-	if (cookie.length < 2) return cookieMap;
-	for (const chunk of cookie.split(";")) {
-		const eq = chunk.indexOf("=");
-		if (eq === -1) continue;
-		const key = trimOWS(chunk.slice(0, eq));
-		const val = unquoteCookieValue(trimOWS(chunk.slice(eq + 1)));
-		// Validate wire-format octets, then decode to the semantic value.
-		if (cookieNameRegex.test(key) && cookieValueRegex.test(val)) {
-			cookieMap.set(key, tryDecode(val));
-		}
-	}
-	return cookieMap;
+	return parseCookieHeader(cookie);
 }
 
 /**

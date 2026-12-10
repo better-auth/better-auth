@@ -7,6 +7,7 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { mapConcurrent } from "@better-auth/core/utils/async";
 
 import * as z from "zod";
 import { hasServerSessionStore } from "../../context/store-capabilities";
@@ -16,6 +17,8 @@ import {
 	deleteSessionCookie,
 	expireCookie,
 	getChunkedCookie,
+	readSignedCookie,
+	renewRotatedSessionCookies,
 	setCookieCache,
 	setSessionCookie,
 } from "../../cookies";
@@ -24,6 +27,7 @@ import { parseSessionOutput, parseUserOutput } from "../../db";
 import type { Prettify, Session, User } from "../../types";
 import { getDate } from "../../utils/date";
 import { isAPIError } from "../../utils/is-api-error";
+import { getSessionSource, recordSessionSource } from "../state/session-source";
 import { getShouldSkipSessionRefresh } from "../state/should-session-refresh";
 
 export const getSession = <Option extends BetterAuthOptions>() =>
@@ -34,6 +38,8 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			operationId: "getSession",
 			query: getSessionQuerySchema,
 			requireHeaders: true,
+			// POST only triggers a refresh, so a bodyless one must not hit the media type check.
+			disableBody: true,
 			metadata: {
 				openapi: {
 					operationId: "getSession",
@@ -71,6 +77,8 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 		} | null> => {
 			ctx.setHeader("cache-control", "no-store");
 			ctx.setHeader("pragma", "no-cache");
+			// Hooks may read the session only when this request returns one.
+			ctx.context.session = null;
 
 			const deferSessionRefresh =
 				ctx.context.options.session?.deferSessionRefresh;
@@ -86,10 +94,12 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			try {
 				const cookieCacheEnabled =
 					ctx.context.options.session?.cookieCache?.enabled === true;
-				const sessionCookieToken = await ctx.getSignedCookie(
+				const sessionTokenCookie = await readSignedCookie(
+					ctx,
 					ctx.context.authCookies.sessionToken.name,
-					ctx.context.secret,
 				);
+				const sessionCookieToken =
+					sessionTokenCookie && sessionTokenCookie.value;
 
 				if (!sessionCookieToken && cookieCacheEnabled) {
 					return null;
@@ -107,7 +117,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					);
 					sessionStore.setCookies(sessionStore.clean());
 				}
-				if (!sessionCookieToken) {
+				if (!sessionTokenCookie || !sessionCookieToken) {
 					return null;
 				}
 
@@ -121,16 +131,29 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					expireCookie(ctx, ctx.context.authCookies.sessionData);
 				}
 
-				const dontRememberMe = await ctx.getSignedCookie(
+				const dontRememberMeCookie = await readSignedCookie(
+					ctx,
 					ctx.context.authCookies.dontRememberToken.name,
-					ctx.context.secret,
 				);
+				const dontRememberMe =
+					dontRememberMeCookie && dontRememberMeCookie.value;
+				const renewRotatedCookies = (expiresAt: Date | string | number) =>
+					renewRotatedSessionCookies(ctx, {
+						sessionToken: sessionTokenCookie,
+						dontRememberMe: dontRememberMeCookie,
+						cookieCache: sessionDataPayload,
+						expiresAt,
+					});
 
 				/**
 				 * If session data is present in the cookie, check if it should be used or refreshed
 				 */
 				if (sessionDataPayload?.session) {
 					const session = sessionDataPayload.session;
+					// Without a server-side store the signed cookie is the session record.
+					const cookieSource = hasServerSessionStore(ctx.context.options)
+						? "cookie-cache"
+						: "stateless-cookie";
 
 					let shouldExpireCookieCache =
 						session.session.token !== sessionCookieToken;
@@ -174,6 +197,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						if (cookieRefreshCache === false) {
 							// If refreshCache is disabled, return the session from cookie as-is
 							ctx.context.session = session;
+							await recordSessionSource(session.session.token, cookieSource);
 							// Parse session and user to ensure additionalFields are included
 							// Rehydrate date fields from JSON strings before parsing
 							const parsedSession = parseSessionOutput(ctx.context.options, {
@@ -187,6 +211,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 								createdAt: new Date(session.user.createdAt),
 								updatedAt: new Date(session.user.updatedAt),
 							});
+							await renewRotatedCookies(session.session.expiresAt);
 							return ctx.json({
 								session: parsedSession,
 								user: parsedUser,
@@ -211,7 +236,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							};
 
 							// Set the refreshed cookie cache
-							await setCookieCache(ctx, refreshedSession, false);
+							await setCookieCache(ctx, refreshedSession, !!dontRememberMe);
 
 							// Also refresh the session_token cookie expiry
 							const sessionTokenOptions =
@@ -249,6 +274,8 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 								session: parsedRefreshedSession,
 								user: parsedRefreshedUser,
 							};
+							await recordSessionSource(session.session.token, cookieSource);
+							await renewRotatedCookies(session.session.expiresAt);
 							return ctx.json({
 								session: parsedRefreshedSession,
 								user: parsedRefreshedUser,
@@ -274,6 +301,8 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							session: parsedSession,
 							user: parsedUser,
 						};
+						await recordSessionSource(session.session.token, cookieSource);
+						await renewRotatedCookies(session.session.expiresAt);
 						return ctx.json({
 							session: parsedSession,
 							user: parsedUser,
@@ -286,7 +315,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 
 				const session =
 					await ctx.context.internalAdapter.findSession(sessionCookieToken);
-				ctx.context.session = session;
 				if (!session || session.session.expiresAt < new Date()) {
 					deleteSessionCookie(ctx);
 					if (session) {
@@ -302,6 +330,8 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					}
 					return ctx.json(null);
 				}
+				ctx.context.session = session;
+				await recordSessionSource(session.session.token, "store");
 				/**
 				 * We don't need to update the session if the user doesn't want to be remembered
 				 * or if the session refresh is disabled
@@ -313,6 +343,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						session.session,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
+					await renewRotatedCookies(session.session.expiresAt);
 					return ctx.json({
 						session: parsedSession,
 						user: parsedUser,
@@ -354,6 +385,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						session.session,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
+					await renewRotatedCookies(session.session.expiresAt);
 					return ctx.json({
 						session: parsedSession,
 						user: parsedUser,
@@ -402,6 +434,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						updatedSession,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
+					await renewRotatedCookies(updatedSession.expiresAt);
 					return ctx.json({
 						session: parsedUpdatedSession,
 						user: parsedUser,
@@ -417,6 +450,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					session.session,
 				);
 				const parsedUser = parseUserOutput(ctx.context.options, session.user);
+				await renewRotatedCookies(session.session.expiresAt);
 				return ctx.json({
 					session: parsedSession,
 					user: parsedUser,
@@ -425,6 +459,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					user: User<Option["user"], Option["plugins"]>;
 				});
 			} catch (error) {
+				ctx.context.session = null;
 				if (isAPIError(error)) {
 					throw error;
 				}
@@ -460,14 +495,41 @@ export const getSessionFromCtx = async <
 		| {
 				disableCookieCache?: boolean;
 				disableRefresh?: boolean;
+				/**
+				 * Accept a session a plugin built without a session-store row, such
+				 * as an API-key session, when `disableCookieCache` is `true`.
+				 * Without it, such a read returns `null` for these sessions.
+				 */
+				allowOutsideStore?: boolean;
 		  }
 		| undefined,
 ) => {
 	if (ctx.context.session) {
-		return ctx.context.session as {
+		const memoized = ctx.context.session as {
 			session: S & Session;
 			user: U & User;
 		};
+		const isStrict =
+			config?.disableCookieCache || ctx.query?.disableCookieCache;
+		if (!isStrict) {
+			return memoized;
+		}
+		// A strict read reuses the request session only when it came from the
+		// store, or from the signed cookie when no store exists. A hook or plugin
+		// may have memoized a cookie-cache snapshot that outlived a revocation.
+		const source = await getSessionSource(memoized.session?.token);
+		if (source === "plugin-synthetic") {
+			return config?.disableCookieCache && !config.allowOutsideStore
+				? null
+				: memoized;
+		}
+		if (source === "store" || !isStateful(ctx)) {
+			return memoized;
+		}
+		// Revalidate once against the store. The earlier read already handled
+		// refresh, so this one must not refresh or rewrite cookies again.
+		ctx.context.session = null;
+		config = { ...config, disableRefresh: true };
 	}
 
 	const session = await getSession()({
@@ -521,22 +583,38 @@ export const getSessionFromCtx = async <
 /**
  * Reads the session from the source that can authorize sensitive work.
  *
- * Stateful deployments must re-read the server-side session store because an
+ * Stateful deployments reuse the request session only when it was read from
+ * the server-side session store, and otherwise re-read the store, because an
  * earlier hook may have populated `ctx.context.session` from cookie cache.
  * Stateless deployments keep the signed cookie as the session record.
+ *
+ * Sessions a plugin built without a session-store row, such as API-key
+ * sessions, are rejected unless `allowOutsideStore` is `true`.
  */
 export const getAuthoritativeSessionFromCtx = async <
 	U extends Record<string, any> = Record<string, any>,
 	S extends Record<string, any> = Record<string, any>,
 >(
 	ctx: GenericEndpointContext,
+	options?: { allowOutsideStore?: boolean } | undefined,
 ) => {
+	const allowOutsideStore = options?.allowOutsideStore === true;
 	if (!isStateful(ctx)) {
-		return getSessionFromCtx<U, S>(ctx);
+		const session = await getSessionFromCtx<U, S>(ctx);
+		if (
+			session &&
+			!allowOutsideStore &&
+			(await getSessionSource(session.session.token)) === "plugin-synthetic"
+		) {
+			return null;
+		}
+		return session;
 	}
 
-	ctx.context.session = null;
-	return getSessionFromCtx<U, S>(ctx, { disableCookieCache: true });
+	return getSessionFromCtx<U, S>(ctx, {
+		disableCookieCache: true,
+		allowOutsideStore,
+	});
 };
 
 /**
@@ -597,7 +675,9 @@ export const requestOnlySessionMiddleware = createAuthMiddleware(
  * is set to 0
  */
 export const freshSessionMiddleware = createAuthMiddleware(async (ctx) => {
-	const session = await getSessionFromCtx(ctx);
+	// Fresh routes expose or remove credentials, so a revoked cached session or
+	// an API-key session, whose `createdAt` is always now, must not pass.
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	if (!session?.session) {
 		throw APIError.from("UNAUTHORIZED", {
 			message: "Unauthorized",
@@ -746,6 +826,15 @@ export const revokeSession = createAuthEndpoint(
 					code: "INTERNAL_SERVER_ERROR",
 				});
 			}
+			const remaining = await ctx.context.internalAdapter.findSession(token);
+			if (remaining) {
+				return ctx.json({
+					status: false,
+				});
+			}
+		}
+		if (token === ctx.context.session.session.token) {
+			deleteSessionCookie(ctx);
 		}
 		return ctx.json({
 			status: true,
@@ -804,6 +893,7 @@ export const revokeSessions = createAuthEndpoint(
 				code: "INTERNAL_SERVER_ERROR",
 			});
 		}
+		deleteSessionCookie(ctx);
 		return ctx.json({
 			status: true,
 		});
@@ -853,18 +943,57 @@ export const revokeOtherSessions = createAuthEndpoint(
 		}
 		const sessions = await ctx.context.internalAdapter.listSessions(
 			session.user.id,
+			{ onlyActiveSessions: true },
 		);
-		const activeSessions = sessions.filter((session) => {
-			return session.expiresAt > new Date();
+		const now = new Date();
+		const activeSessions = sessions.filter((s) => {
+			return s.expiresAt > now;
 		});
 		const otherSessions = activeSessions.filter(
-			(session) => session.token !== ctx.context.session.session.token,
+			(s) => s.token !== ctx.context.session.session.token,
 		);
-		await Promise.all(
-			otherSessions.map((session) =>
-				ctx.context.internalAdapter.deleteSession(session.token),
-			),
+		const deleteErrors: unknown[] = [];
+		// Serialize when secondary storage is enabled so active-session index
+		// updates do not race; otherwise bound concurrency for large session sets.
+		const concurrency = ctx.context.options.secondaryStorage ? 1 : 8;
+		await mapConcurrent(
+			otherSessions,
+			async (otherSession) => {
+				try {
+					await ctx.context.internalAdapter.deleteSession(otherSession.token);
+				} catch (error) {
+					deleteErrors.push(error);
+				}
+			},
+			{ concurrency },
 		);
+		if (deleteErrors.length === 1) {
+			throw deleteErrors[0];
+		}
+		if (deleteErrors.length > 1) {
+			throw new AggregateError(
+				deleteErrors,
+				`Failed to revoke ${deleteErrors.length} sessions`,
+			);
+		}
+		if (otherSessions.length > 0) {
+			const remainingSessions = await ctx.context.internalAdapter.listSessions(
+				session.user.id,
+				{
+					onlyActiveSessions: true,
+				},
+			);
+			const checkTime = new Date();
+			const targetedTokens = new Set(otherSessions.map((s) => s.token));
+			const stillActive = remainingSessions.some(
+				(s) => s.expiresAt > checkTime && targetedTokens.has(s.token),
+			);
+			if (stillActive) {
+				return ctx.json({
+					status: false,
+				});
+			}
+		}
 		return ctx.json({
 			status: true,
 		});

@@ -21,8 +21,9 @@ export const schema = {
 			},
 			// Algorithm/curve metadata for each persisted key. Nullable so
 			// rows created before these columns existed continue to work —
-			// readers fall back to `options.jwks.keyPairConfig.alg` when
-			// `alg` is null (preserves pre-migration behavior).
+			// when `alg` is missing, readers use the public JWK's recognized
+			// ML-DSA algorithm or mapped curve, with the configured default
+			// as a fallback.
 			//
 			// Required by per-resource signing in oauth-provider: different
 			// protected resources can pin different algorithms, which is only meaningful

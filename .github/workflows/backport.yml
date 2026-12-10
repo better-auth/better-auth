@@ -8,16 +8,10 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: backport-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: false
-
 jobs:
-  backport:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    if: >
-      github.repository_owner == 'better-auth' && (
+  authorize:
+    if: >-
+      github.repository == 'better-auth/better-auth' && (
         (
           github.event_name == 'pull_request_target' &&
           github.event.pull_request.merged &&
@@ -26,42 +20,102 @@ jobs:
           github.event_name == 'issue_comment' &&
           github.event.issue.pull_request &&
           github.event.issue.state == 'closed' &&
-          (
-            github.event.comment.author_association == 'MEMBER' ||
-            github.event.comment.author_association == 'OWNER' ||
-            github.event.comment.author_association == 'COLLABORATOR'
-          ) &&
           startsWith(github.event.comment.body, '/backport')
         )
       )
+    permissions: {}
+    uses: ./.github/workflows/_authorize-collaborator.yml
+    with:
+      principal: ${{ github.event_name == 'pull_request_target' && (github.event.pull_request.merged_by.login || '-') || github.event.comment.user.login }}
+      principal_id: ${{ github.event_name == 'pull_request_target' && (github.event.pull_request.merged_by.id && format('{0}', github.event.pull_request.merged_by.id) || '') || format('{0}', github.event.comment.user.id) }}
+      expected_sender: ${{ github.event_name == 'issue_comment' && github.event.sender.login || '' }}
+
+  inspect:
+    needs: authorize
+    if: >-
+      needs.authorize.outputs.authorized == 'true' &&
+      needs.authorize.outputs.run_attempt == format('{0}', github.run_attempt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.pr.outputs.eligible }}
+      auto_merge: ${{ steps.pr.outputs.auto_merge }}
+    steps:
+      - name: Check PR state and labels
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            if [[ ! "${COMMENT_BODY//$'\r'/}" =~ ^/backport[[:space:]]*$ ]]; then
+              echo "::notice::Ignoring comment that is not a standalone /backport command."
+              {
+                echo "eligible=false"
+                echo "auto_merge=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number."
+            exit 1
+          fi
+
+          PR_DATA=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          MERGED=$(jq -r '.merged // false' <<< "$PR_DATA")
+          if [ "$MERGED" != "true" ]; then
+            echo "::error::PR #${PR_NUMBER} is not merged. Backport requires a merged PR."
+            exit 1
+          fi
+
+          HAS_TARGET=$(jq '[.labels[].name] | any(test("^backport (main|next|v[0-9]+\\.[0-9]+\\.x)$"))' <<< "$PR_DATA")
+          if [ "$HAS_TARGET" != "true" ]; then
+            echo "::notice::PR #${PR_NUMBER} has no valid backport target label."
+            {
+              echo "eligible=false"
+              echo "auto_merge=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          HAS_AUTO_MERGE=$(jq '[.labels[].name] | any(. == "backport-auto-merge")' <<< "$PR_DATA")
+          {
+            echo "eligible=true"
+            echo "auto_merge=${HAS_AUTO_MERGE}"
+          } >> "$GITHUB_OUTPUT"
+
+  backport:
+    needs: [authorize, inspect]
+    if: >-
+      needs.authorize.outputs.authorized == 'true' &&
+      needs.authorize.outputs.run_attempt == format('{0}', github.run_attempt) &&
+      needs.inspect.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: backport-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
     steps:
       - name: Generate App Token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         if: vars.RELEASE_APP_ID != ''
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-
-      - name: Check PR state and labels
-        id: pr
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
-        run: |
-          PR_DATA=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels)
-          STATE=$(echo "$PR_DATA" | jq -r '.state')
-          if [ "$STATE" != "MERGED" ]; then
-            echo "::error::PR #$PR_NUMBER is not merged (state: $STATE). Backport requires a merged PR."
-            exit 1
-          fi
-          HAS_LABEL=$(echo "$PR_DATA" | jq '[.labels[].name] | any(. == "backport-auto-merge")')
-          echo "auto_merge=$HAS_LABEL" >> "$GITHUB_OUTPUT"
 
       # Credentials stay available because backport-action pushes the generated branch.
       # zizmor: ignore[artipacked]
@@ -72,15 +126,15 @@ jobs:
 
       - name: Create backport PRs
         id: backport
-        uses: korthout/backport-action@8560fb503c275d433c56f05a2f64850093baa9f7 # v4.7.0
+        uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
         with:
           github_token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          label_pattern: '^backport ([^ ]+)$'
+          label_pattern: '^backport (main|next|v[0-9]+\.[0-9]+\.x)$'
           pull_title: '[backport ${target_branch}] ${pull_title}'
           comment_style: summary
           copy_assignees: true
           add_author_as_reviewer: true
-          auto_merge_enabled: ${{ steps.pr.outputs.auto_merge }}
+          auto_merge_enabled: ${{ needs.inspect.outputs.auto_merge }}
           auto_merge_method: squash
           experimental: '{"conflict_resolution": "draft_commit_conflicts"}'
 
@@ -88,4 +142,20 @@ jobs:
         if: steps.backport.outputs.was_successful == 'false'
         run: |
           echo "::error::One or more backports failed"
+          exit 1
+
+  require-fresh-authorization:
+    needs: [authorize, inspect, backport]
+    if: >-
+      !cancelled() &&
+      needs.authorize.result == 'success' &&
+      needs.authorize.outputs.authorized == 'true' &&
+      needs.authorize.outputs.run_attempt != format('{0}', github.run_attempt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Reject stale rerun authorization
+        run: |
+          echo "::error::Use 'Re-run all jobs'; collaborator authorization is bound to the workflow run attempt."
           exit 1

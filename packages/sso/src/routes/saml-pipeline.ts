@@ -2,12 +2,12 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { parseStringBoolean } from "@better-auth/core/oauth2";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { User } from "better-auth";
 import { APIError } from "better-auth/api";
 import { setAccountCookie, setSessionCookie } from "better-auth/cookies";
 import { handleOAuthUserInfo } from "better-auth/oauth2";
-import { XMLParser } from "fast-xml-parser";
 import type { FlowResult } from "samlify/types/src/flow";
 
 import * as constants from "../constants";
@@ -21,11 +21,12 @@ import {
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
-	SAML_HTTP_POST_BINDING,
 	validateAudience,
 	validateInResponseTo,
-	validateSAMLAlgorithms,
+	validateSAMLEncryptionAlgorithms,
 	validateSAMLResponseBinding,
+	validateSAMLSignatureAlgorithm,
+	validateSAMLXmlSignatureAlgorithms,
 	validateSingleAssertion,
 	verifySAMLAssertionSignature,
 } from "../saml";
@@ -51,7 +52,6 @@ import {
 } from "../user-resolution";
 import {
 	isSafeSAMLRedirectPath,
-	parseProviderEmailVerified,
 	safeJsonParse,
 	validateEmailDomain,
 } from "../utils";
@@ -202,19 +202,11 @@ export function getSAMLRedirectCandidates(
 	];
 }
 
-function toArray<T>(value: T | T[] | undefined): T[] {
-	if (Array.isArray(value)) {
-		return value;
-	}
-	return value ? [value] : [];
-}
-
 function getExpectedSAMLRecipients(
 	config: SAMLConfig,
 	baseURL: string,
 	providerId: string,
 	currentCallbackPath: string,
-	assertionConsumerServiceUrl: string | string[] | undefined,
 ): string[] {
 	const configuredPostAssertionConsumerServiceUrls =
 		getSAMLPostAssertionConsumerServiceUrls(config.spMetadata?.metadata);
@@ -223,50 +215,64 @@ function getExpectedSAMLRecipients(
 		currentCallbackPath,
 		`${baseURL}/sso/saml2/sp/acs/${providerId}`,
 		...configuredPostAssertionConsumerServiceUrls,
-		...toArray(assertionConsumerServiceUrl),
 	];
 }
 
-async function getSAMLResponseBindingContent(
-	sp: ReturnType<typeof createSP>,
-	samlContent: string,
-): Promise<string> {
-	if (!hasSAMLEncryptedAssertion(samlContent)) {
-		return samlContent;
-	}
-
-	const [decryptedContent] = await saml.SamlLib.decryptAssertion(
-		sp,
-		samlContent,
-	);
-	return decryptedContent;
-}
-
-/**
- * Extracts the Assertion ID from a SAML response XML.
- * Used for replay protection per SAML 2.0 Core section 2.3.3.
- */
-function extractAssertionId(samlContent: string): string | null {
-	try {
-		const parser = new XMLParser({
-			ignoreAttributes: false,
-			attributeNamePrefix: "@_",
-			removeNSPrefix: true,
-		});
-		const parsed = parser.parse(samlContent);
-
-		const response = parsed.Response || parsed["samlp:Response"];
-		if (!response) return null;
-
-		const rawAssertion = response.Assertion || response["saml:Assertion"];
-		const assertion = Array.isArray(rawAssertion)
-			? rawAssertion[0]
-			: rawAssertion;
-		if (!assertion) return null;
-
-		return assertion["@_ID"] || null;
-	} catch {
-		return null;
+/* cspell:ignore INRESPONSETO */
+function mapSamlifyParseError(
+	errorCode: string,
+): { error: string; error_description: string } | null {
+	switch (errorCode) {
+		case "ERR_INRESPONSETO_MISMATCH":
+			return {
+				error: "invalid_saml_response",
+				error_description: "SAML response InResponseTo mismatch",
+			};
+		case "ERR_MISSING_INRESPONSETO":
+			return {
+				error: "invalid_saml_response",
+				error_description: "SAML response is missing InResponseTo",
+			};
+		case "ERR_UNSOLICITED_RESPONSE":
+			return {
+				error: "unsolicited_response",
+				error_description: "IdP-initiated SSO not allowed",
+			};
+		case "ERR_SUBJECT_UNCONFIRMED":
+			return {
+				error: "invalid_saml_response",
+				error_description:
+					"SAML assertion subject confirmation or validity window is invalid",
+			};
+		case "ERR_EXPIRED_SESSION":
+			return {
+				error: "invalid_saml_response",
+				error_description: "SAML assertion session has expired",
+			};
+		case "ERR_AUDIENCE_MISMATCH":
+			return {
+				error: "invalid_saml_response",
+				error_description:
+					"SAML assertion audience does not match this Service Provider",
+			};
+		case "ERR_RECIPIENT_MISMATCH":
+			return {
+				error: "invalid_saml_response",
+				error_description:
+					"SAML bearer SubjectConfirmationData Recipient does not match this Service Provider",
+			};
+		case "ERR_REPLAYED_ASSERTION":
+			return {
+				error: "replay_detected",
+				error_description: "SAML assertion has already been used",
+			};
+		case "ERR_UNDEFINED_ASSERTION_ID":
+			return {
+				error: "invalid_saml_response",
+				error_description: "SAML assertion is missing an ID",
+			};
+		default:
+			return null;
 	}
 }
 
@@ -388,7 +394,12 @@ export async function processSAMLResponse(
 	// 8. Single assertion validation
 	// Throws APIError directly (not redirect) since this is a structural issue
 	// with the SAMLResponse, not a flow-level error.
-	validateSingleAssertion(SAMLResponse);
+	const rawSamlXml = validateSingleAssertion(SAMLResponse);
+
+	// 8b. Pre-decryption encryption algorithm policy
+	// Enforced before parseLoginResponse so deprecated key/data encryption
+	// algorithms (RSA-1.5, 3DES) are rejected before the SP private key is used.
+	validateSAMLEncryptionAlgorithms(rawSamlXml, options?.saml?.algorithms);
 
 	// 9. Response parsing
 	let parsedResponse: FlowResult;
@@ -403,60 +414,111 @@ export async function processSAMLResponse(
 		if (!parsedResponse?.extract) {
 			throw new Error("Invalid SAML response structure");
 		}
-	} catch {
-		ctx.context.logger.error("SAML response validation failed");
+	} catch (error) {
+		const errorCode = error instanceof Error ? error.message : String(error);
+		ctx.context.logger.error("SAML response validation failed", {
+			providerId,
+			errorCode,
+		});
+		const mappedError = mapSamlifyParseError(errorCode);
+		if (mappedError) {
+			throw ctx.redirect(
+				buildSAMLRedirectUrl(samlErrorRedirectUrl, mappedError),
+			);
+		}
 		throw new APIError("BAD_REQUEST", {
 			message: "Invalid SAML response",
 		});
 	}
 
-	const { extract } = parsedResponse!;
+	const { extract } = parsedResponse;
+	const samlExtract = extract as SAMLAssertionExtract;
 	const samlContent = parsedResponse.samlContent;
 
-	// Destination validation (SAML Core §3.2.2) is handled by samlify's
-	// parseLoginResponse, which checks the Response Destination against the
-	// SP's registered ACS URL from the metadata.
+	// AudienceRestriction (supporting samlConfig.audience aliases), bearer
+	// SubjectConfirmationData Recipient/NotOnOrAfter, and Response Destination
+	// (SAML Core §3.2.2) are enforced below in validateSAMLResponseBinding
+	// from the verified extract (the SP sets wantAudienceCheck: false).
 
-	// 10. Algorithm validation
-	validateSAMLAlgorithms(parsedResponse, options?.saml?.algorithms);
+	// 10. Signature and digest algorithm validation (encryption algorithms validated in 8b)
+	// In sign-then-encrypt flows samlify leaves parsedResponse.samlContent
+	// encrypted after verification; decrypt once here so both the XML
+	// signature/digest policy and the wantAssertionsSigned check below inspect
+	// the verified Assertion without decrypting twice.
+	let verifiedSamlContent = samlContent;
+	if (
+		hasSAMLEncryptedAssertion(samlContent) &&
+		idp.entitySetting.isAssertionEncrypted
+	) {
+		try {
+			verifiedSamlContent = (
+				await saml.SamlLib.decryptAssertion(sp, samlContent)
+			)[0];
+		} catch {
+			throw new APIError("BAD_REQUEST", {
+				message: "Failed to decrypt SAML assertion",
+			});
+		}
+	}
+	validateSAMLSignatureAlgorithm(
+		parsedResponse.sigAlg,
+		options?.saml?.algorithms,
+	);
+	validateSAMLXmlSignatureAlgorithms(
+		verifiedSamlContent,
+		options?.saml?.algorithms,
+	);
 
 	// 11. Timestamp validation
-	validateSAMLTimestamp((extract as SAMLAssertionExtract).conditions, {
+	validateSAMLTimestamp(samlExtract.conditions, {
 		clockSkew: options?.saml?.clockSkew,
 		requireTimestamps: options?.saml?.requireTimestamps,
 		logger: ctx.context.logger,
 	});
 
-	// 11b. Response binding validation
+	// 11b. Response binding validation (from verified extract only)
 	const expectedAudiences = [
 		sp.entityMeta.getEntityID(),
 		parsedSamlConfig.audience,
 	];
-	const assertionConsumerServiceUrl = sp.entityMeta.getAssertionConsumerService(
-		SAML_HTTP_POST_BINDING,
-	);
 	const expectedRecipients = getExpectedSAMLRecipients(
 		parsedSamlConfig,
 		ctx.context.baseURL,
 		providerId,
 		currentCallbackPath,
-		assertionConsumerServiceUrl,
 	);
 	const serviceProviderPolicy =
 		deriveSAMLServiceProviderPolicy(parsedSamlConfig);
-	let samlBindingContent: string;
+	const clockSkew = options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
+	let bearerNotOnOrAfter: number;
+	let bearerInResponseTo: string | undefined;
 	try {
-		samlBindingContent = await getSAMLResponseBindingContent(sp, samlContent);
 		if (serviceProviderPolicy.wantAssertionsSigned) {
-			verifySAMLAssertionSignature(samlBindingContent, {
-				metadata: idp.entityMeta,
-				signatureAlgorithm: idp.entitySetting.requestSignatureAlgorithm,
-			});
+			const authenticatedAssertionId = verifySAMLAssertionSignature(
+				verifiedSamlContent,
+				{
+					metadata: idp.entityMeta,
+					signatureAlgorithm: idp.entitySetting.requestSignatureAlgorithm,
+				},
+			);
+			if (
+				typeof samlExtract.assertionID !== "string" ||
+				authenticatedAssertionId !== samlExtract.assertionID
+			) {
+				throw new APIError("BAD_REQUEST", {
+					code: "SAML_ASSERTION_SIGNATURE_REQUIRED",
+					message: "SAML assertion signature is required",
+				});
+			}
 		}
-		validateSAMLResponseBinding(samlBindingContent, {
-			expectedAudiences,
-			expectedRecipients,
-		});
+		({ bearerNotOnOrAfter, bearerInResponseTo } = validateSAMLResponseBinding(
+			samlExtract,
+			{
+				expectedAudiences,
+				expectedRecipients,
+				clockSkew,
+			},
+		));
 	} catch (error) {
 		if (isAPIError(error)) {
 			ctx.context.logger.error("SAML response binding validation failed", {
@@ -484,7 +546,8 @@ export async function processSAMLResponse(
 
 	// 12. InResponseTo validation
 	const authnRequest = await validateInResponseTo(ctx, {
-		extract: extract as SAMLAssertionExtract,
+		extract: samlExtract,
+		inResponseTo: bearerInResponseTo ?? null,
 		providerId,
 		options: {
 			enableInResponseToValidation: options?.saml?.enableInResponseToValidation,
@@ -549,50 +612,60 @@ export async function processSAMLResponse(
 	// Reserve the assertion id atomically: the first caller writes the tombstone
 	// and proceeds, every later caller (including a concurrent submission) finds
 	// the row already present and is rejected. The deterministic primary key is
-	// the gate, so no separate find/expiry check is needed.
+	// the gate, so no separate find/expiry check is needed. The tombstone must
+	// outlive the last moment this assertion could be accepted, which the bearer
+	// NotOnOrAfter always bounds (SAML Profiles §4.1.4.5).
 	const issuer = idp.entityMeta.getEntityID();
-	const assertionId = extractAssertionId(samlBindingContent);
+	const assertionId =
+		typeof samlExtract.assertionID === "string"
+			? samlExtract.assertionID.trim()
+			: "";
 
-	if (assertionId) {
-		const conditions = (extract as SAMLAssertionExtract).conditions as
-			| SAMLConditions
-			| undefined;
-		const clockSkew =
-			options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
-		const expiresAt = conditions?.notOnOrAfter
-			? new Date(conditions.notOnOrAfter).getTime() + clockSkew
-			: Date.now() + constants.DEFAULT_ASSERTION_TTL_MS;
-
-		const reserved = await ctx.context.internalAdapter.reserveVerificationValue(
-			{
-				identifier: `${constants.USED_ASSERTION_KEY_PREFIX}${assertionId}`,
-				value: JSON.stringify({
-					assertionId,
-					issuer,
-					providerId,
-					usedAt: Date.now(),
-					expiresAt,
-				}),
-				expiresAt: new Date(expiresAt),
-			},
+	if (!assertionId) {
+		ctx.context.logger.error(
+			"SAML assertion rejected: missing assertion ID for replay protection",
+			{ issuer, providerId },
 		);
+		throw ctx.redirect(
+			buildSAMLRedirectUrl(samlErrorRedirectUrl, {
+				error: "invalid_saml_response",
+				error_description: "SAML assertion is missing an ID",
+			}),
+		);
+	}
 
-		if (!reserved) {
-			ctx.context.logger.error(
-				"SAML assertion replay detected: assertion ID already used",
-				{ assertionId, issuer, providerId },
-			);
-			throw ctx.redirect(
-				buildSAMLRedirectUrl(samlErrorRedirectUrl, {
-					error: "replay_detected",
-					error_description: "SAML assertion has already been used",
-				}),
-			);
-		}
-	} else {
-		ctx.context.logger.warn(
-			"Could not extract assertion ID for replay protection",
-			{ providerId },
+	const conditions = (
+		Array.isArray(samlExtract.conditions)
+			? samlExtract.conditions[0]
+			: samlExtract.conditions
+	) as SAMLConditions | undefined;
+	const acceptedUntil = conditions?.notOnOrAfter
+		? Math.min(bearerNotOnOrAfter, new Date(conditions.notOnOrAfter).getTime())
+		: bearerNotOnOrAfter;
+	const expiresAt = acceptedUntil + clockSkew;
+
+	const reserved = await ctx.context.internalAdapter.reserveVerificationValue({
+		identifier: `${constants.USED_ASSERTION_KEY_PREFIX}${assertionId}`,
+		value: JSON.stringify({
+			assertionId,
+			issuer,
+			providerId,
+			usedAt: Date.now(),
+			expiresAt,
+		}),
+		expiresAt: new Date(expiresAt),
+	});
+
+	if (!reserved) {
+		ctx.context.logger.error(
+			"SAML assertion replay detected: assertion ID already used",
+			{ assertionId, issuer, providerId },
+		);
+		throw ctx.redirect(
+			buildSAMLRedirectUrl(samlErrorRedirectUrl, {
+				error: "replay_detected",
+				error_description: "SAML assertion has already been used",
+			}),
 		);
 	}
 
@@ -642,7 +715,7 @@ export async function processSAMLResponse(
 			extract.nameID,
 		emailVerified:
 			options?.trustEmailVerified && mapping.emailVerified
-				? parseProviderEmailVerified(attr(mapping.emailVerified))
+				? (parseStringBoolean(attr(mapping.emailVerified)) ?? false)
 				: false,
 	};
 	if (!userInfo.id || !userInfo.email) {
@@ -843,14 +916,24 @@ export async function processSAMLResponse(
 
 	// 20. SLO session record
 	if (options?.saml?.enableSingleLogout && extract.nameID) {
+		const rawSessionIndex = samlExtract.sessionIndex;
+		// SAML Core §2.3.3 allows multiple <AuthnStatement> elements in one
+		// assertion; samlify checks SessionNotOnOrAfter on every statement, and
+		// we pick the first non-empty SessionIndex deterministically for SLO.
+		const sessionIndex = Array.isArray(rawSessionIndex)
+			? rawSessionIndex.find(
+					(statement) =>
+						typeof statement?.sessionIndex === "string" &&
+						statement.sessionIndex.length > 0,
+				)?.sessionIndex
+			: rawSessionIndex?.sessionIndex;
 		const samlSessionKey = `${constants.SAML_SESSION_KEY_PREFIX}${providerId}:${extract.nameID}`;
 		const samlSessionData: SAMLSessionRecord = {
 			sessionId: session.id,
 			sessionToken: session.token,
 			providerId,
 			nameID: extract.nameID,
-			sessionIndex: (extract as SAMLAssertionExtract).sessionIndex
-				?.sessionIndex,
+			sessionIndex,
 		};
 		await ctx.context.internalAdapter
 			.createVerificationValue({

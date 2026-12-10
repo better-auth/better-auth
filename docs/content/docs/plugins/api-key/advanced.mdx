@@ -17,6 +17,10 @@ Any time an endpoint in Better Auth is called that has a valid API key in the he
 </Callout>
 
 <Callout>
+  **Routes that reject API-key sessions**: An API-key session can't list sessions, unlink accounts, invite organization members, or create, update, or delete API keys. It can update the user, but the response never sets a session cookie.
+</Callout>
+
+<Callout>
   **Rate Limiting Note**: When `enableSessionForAPIKeys` is enabled, the API key is validated once per request, and rate limiting is applied accordingly.
   If you manually verify an API key and then fetch a session separately, both operations will increment the rate limit counter. Using `enableSessionForAPIKeys` avoids this double increment.
 </Callout>

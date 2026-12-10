@@ -1,7 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
+import { getAuthStateVerificationIdentifier } from "@better-auth/core/utils/state";
 import * as z from "zod";
-import { expireCookie } from "./cookies";
+import { expireCookie, getSignedCookie } from "./cookies";
 import {
 	generateRandomString,
 	symmetricDecrypt,
@@ -43,11 +44,8 @@ const stateDataSchema = z.looseObject({
 
 export type StateData = z.infer<typeof stateDataSchema>;
 
-/**
- * Verification key for database-backed OAuth and SAML relay state.
- */
-export const getAuthStateVerificationIdentifier = (state: string) =>
-	`auth-state:${state}`;
+// Re-exported for backward compatibility: `better-auth` has exported this from its root.
+export { getAuthStateVerificationIdentifier };
 
 export const INTERNAL_STATE_KEYS: ReadonlySet<string> = new Set(
 	Object.keys(stateDataSchema.shape),
@@ -139,8 +137,7 @@ export async function generateGenericState(
 		stateCookie.attributes,
 	);
 
-	const expiresAt = new Date();
-	expiresAt.setMinutes(expiresAt.getMinutes() + 10);
+	const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
 	const verification = await c.context.internalAdapter.createVerificationValue({
 		value: JSON.stringify({
@@ -260,10 +257,7 @@ export async function parseGenericState(
 			settings?.cookieName ?? "state",
 		);
 
-		const stateCookieValue = await c.getSignedCookie(
-			stateCookie.name,
-			c.context.secret,
-		);
+		const stateCookieValue = await getSignedCookie(c, stateCookie.name);
 
 		/**
 		 * This is generally cause security issue and should only be used in

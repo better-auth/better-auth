@@ -8,20 +8,31 @@ import {
 } from "@better-auth/core/context";
 import { isDevelopment } from "@better-auth/core/env";
 import { APIError } from "@better-auth/core/error";
-import { mergeScopes } from "@better-auth/core/oauth2";
+import { mergeScopes, parseStringBoolean } from "@better-auth/core/oauth2";
 import { createEmailVerificationToken } from "../api";
 import { isStateful } from "../api/routes/session";
 import { setAccountCookie } from "../cookies/session-store";
 import { symmetricDecrypt } from "../crypto";
 import { derivePurposeKey } from "../crypto/purpose";
 import { parseAdditionalUserInputFromProviderProfile } from "../db";
+import { cleanupRecordWithoutTransaction } from "../db/cleanup";
 import type { StateData } from "../state";
 import type { Account, User } from "../types";
-import { toBoolean } from "../utils/boolean";
+import { assertCredentialLinkAuthority } from "../utils/credential-link";
 import { isAPIError } from "../utils/is-api-error";
 import { assertValidUserInfo } from "../utils/validate-user-info";
 import { OAUTH_CALLBACK_ERROR_CODES, redirectOnError } from "./errors";
 import { setTokenUtil } from "./utils";
+
+const ACCOUNT_CREATE_VETOED = Symbol("ACCOUNT_CREATE_VETOED");
+
+function isAccountCreateVetoed(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		ACCOUNT_CREATE_VETOED in error
+	);
+}
 
 type OAuthAccountData = Omit<
 	Account,
@@ -47,6 +58,12 @@ interface LinkOAuthAccountOptions {
 	account: OAuthAccountData;
 	profile: Record<string, unknown>;
 	scopes?: string[] | undefined;
+	/**
+	 * Values from the provider's `getAccountFields` hook, already limited to
+	 * declared account fields by `resolveOAuthAccountFields`. Better Auth's own
+	 * account columns always take precedence over them.
+	 */
+	accountFields?: Record<string, unknown> | undefined;
 }
 
 interface LinkOAuthAccountFailure {
@@ -93,10 +110,10 @@ export async function linkOAuthAccount(
 	c: GenericEndpointContext,
 	opts: LinkOAuthAccountOptions,
 ): Promise<LinkOAuthAccountResult> {
-	const { link, account, profile, scopes } = opts;
+	const { link, account, profile, scopes, accountFields } = opts;
 	const userInfo = {
 		...opts.userInfo,
-		emailVerified: toBoolean(opts.userInfo.emailVerified),
+		emailVerified: parseStringBoolean(opts.userInfo.emailVerified) ?? false,
 	};
 	if (!(await isLinkSessionLive(c, link))) {
 		return linkOAuthAccountFailure(
@@ -158,10 +175,11 @@ export async function linkOAuthAccount(
 		const mergedScope = mergeScopes(existingAccount.scope, scopes);
 		const updateData = Object.fromEntries(
 			Object.entries({
+				...accountFields,
 				providerId: account.providerId,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
-				idToken: account.idToken,
+				idToken: await setTokenUtil(account.idToken, c.context),
 				accessTokenExpiresAt: account.accessTokenExpiresAt,
 				refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 				scope: mergedScope || undefined,
@@ -173,10 +191,12 @@ export async function linkOAuthAccount(
 		);
 	} else {
 		const newAccount = await c.context.internalAdapter.createAccount({
+			...accountFields,
 			userId: link.userId,
 			...account,
 			accessToken: await setTokenUtil(account.accessToken, c.context),
 			refreshToken: await setTokenUtil(account.refreshToken, c.context),
+			idToken: await setTokenUtil(account.idToken, c.context),
 			scope: scopes?.join(",") ?? account.scope,
 		});
 		if (!newAccount) {
@@ -212,12 +232,24 @@ export async function handleOAuthUserInfo(
 			| undefined;
 		deferNonDatabaseWrites?: boolean | undefined;
 		requireExactAccountBinding?: boolean | undefined;
+		/**
+		 * Values from the provider's `getAccountFields` hook, already limited to
+		 * declared account fields by `resolveOAuthAccountFields`. Better Auth's
+		 * own account columns always take precedence over them.
+		 */
+		accountFields?: Record<string, unknown> | undefined;
 	},
 ) {
-	const { account, callbackURL, disableSignUp, overrideUserInfo } = opts;
+	const {
+		account,
+		callbackURL,
+		disableSignUp,
+		overrideUserInfo,
+		accountFields,
+	} = opts;
 	const userInfo = {
 		...opts.userInfo,
-		emailVerified: toBoolean(opts.userInfo.emailVerified),
+		emailVerified: parseStringBoolean(opts.userInfo.emailVerified) ?? false,
 	};
 	const source = opts.source ?? {
 		method: "oauth",
@@ -353,12 +385,13 @@ export async function handleOAuthUserInfo(
 					source: { ...source, action: "link-account" },
 				});
 				const createdAccount = await c.context.internalAdapter.linkAccount({
+					...accountFields,
 					providerId: account.providerId,
 					accountId: account.accountId,
 					userId: dbUser.user.id,
 					accessToken: await setTokenUtil(account.accessToken, c.context),
 					refreshToken: await setTokenUtil(account.refreshToken, c.context),
-					idToken: account.idToken,
+					idToken: await setTokenUtil(account.idToken, c.context),
 					accessTokenExpiresAt: account.accessTokenExpiresAt,
 					refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 					scope: account.scope,
@@ -432,36 +465,37 @@ export async function handleOAuthUserInfo(
 			 *
 			 * @see {@link Account.scope}
 			 */
-			const freshTokens =
-				c.context.options.account?.updateAccountOnSignIn !== false
-					? Object.fromEntries(
-							Object.entries({
-								providerId: account.providerId,
-								idToken: account.idToken,
-								accessToken: await setTokenUtil(account.accessToken, c.context),
-								refreshToken: await setTokenUtil(
-									account.refreshToken,
-									c.context,
-								),
-								accessTokenExpiresAt: account.accessTokenExpiresAt,
-								refreshTokenExpiresAt: account.refreshTokenExpiresAt,
-							}).filter(([_, value]) => value !== undefined),
-						)
-					: {};
+			const updateAccountOnSignIn =
+				c.context.options.account?.updateAccountOnSignIn !== false;
+			const freshTokens = updateAccountOnSignIn
+				? Object.fromEntries(
+						Object.entries({
+							providerId: account.providerId,
+							idToken: await setTokenUtil(account.idToken, c.context),
+							accessToken: await setTokenUtil(account.accessToken, c.context),
+							refreshToken: await setTokenUtil(account.refreshToken, c.context),
+							accessTokenExpiresAt: account.accessTokenExpiresAt,
+							refreshTokenExpiresAt: account.refreshTokenExpiresAt,
+						}).filter(([_, value]) => value !== undefined),
+					)
+				: {};
+			const freshAccount = updateAccountOnSignIn
+				? { ...accountFields, ...freshTokens }
+				: freshTokens;
 
 			if (c.context.options.account?.storeAccountCookie) {
 				const accountCookie = {
 					...linkedAccount,
-					...freshTokens,
+					...freshAccount,
 				};
 				if (opts.deferNonDatabaseWrites) pendingAccountCookie = accountCookie;
 				else await setAccountCookie(c, accountCookie);
 			}
 
-			if (Object.keys(freshTokens).length > 0) {
+			if (Object.keys(freshAccount).length > 0) {
 				const updatedAccount = await c.context.internalAdapter.updateAccount(
 					linkedAccount.id,
-					freshTokens,
+					freshAccount,
 				);
 				if (!updatedAccount) {
 					return {
@@ -568,35 +602,51 @@ export async function handleOAuthUserInfo(
 				"create",
 			);
 			const accountData = {
+				...accountFields,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
-				idToken: account.idToken,
+				idToken: await setTokenUtil(account.idToken, c.context),
 				accessTokenExpiresAt: account.accessTokenExpiresAt,
 				refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 				scope: account.scope,
 				providerId: account.providerId,
 				accountId: account.accountId,
 			};
-			const { createdUser, createdAccount } = await runWithTransaction(
-				c.context.adapter,
-				async () => {
-					const createdUser = await c.context.internalAdapter.createUser(
-						{
-							name,
-							image,
-							...additionalUserFields,
-							email: userInfo.email.toLowerCase(),
-							emailVerified: userInfo.emailVerified,
-						},
-						source,
+			const created = await runWithTransaction(c.context.adapter, async () => {
+				const createdUser = await c.context.internalAdapter.createUser(
+					{
+						name,
+						image,
+						...additionalUserFields,
+						email: userInfo.email.toLowerCase(),
+						emailVerified: userInfo.emailVerified,
+					},
+					source,
+				);
+				// A `user.create.before` hook returning false aborts with null.
+				if (!createdUser) return null;
+				const createdAccount = await c.context.internalAdapter.createAccount({
+					...accountData,
+					userId: createdUser.id,
+				});
+				if (!createdAccount) {
+					await cleanupRecordWithoutTransaction(
+						c.context.adapter,
+						"user",
+						createdUser.id,
 					);
-					const createdAccount = await c.context.internalAdapter.createAccount({
-						...accountData,
-						userId: createdUser.id,
-					});
-					return { createdUser, createdAccount };
-				},
-			);
+					throw { [ACCOUNT_CREATE_VETOED]: true };
+				}
+				return { createdUser, createdAccount };
+			});
+			if (!created) {
+				return {
+					error: "unable to create user",
+					data: null,
+					isRegister: false,
+				};
+			}
+			const { createdUser, createdAccount } = created;
 			if (
 				requireExactAccountBinding &&
 				(createdAccount.accountId !== account.accountId ||
@@ -614,6 +664,13 @@ export async function handleOAuthUserInfo(
 				else await setAccountCookie(c, createdAccount);
 			}
 		} catch (e) {
+			if (isAccountCreateVetoed(e)) {
+				return {
+					error: "unable to create user",
+					data: null,
+					isRegister: false,
+				};
+			}
 			if (isAPIError(e)) {
 				throw e;
 			}
@@ -715,6 +772,7 @@ async function dispatchVerificationEmail(
 	}
 	const send = async () => {
 		try {
+			assertCredentialLinkAuthority(c.context);
 			const token = await createEmailVerificationToken(
 				c.context.secret,
 				user.email,

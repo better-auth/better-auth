@@ -7,10 +7,22 @@ import type {
 	Where,
 } from "@better-auth/core/db/adapter";
 import { createAdapterFactory } from "@better-auth/core/db/adapter";
-import { resolveDatabaseTableIndexes } from "@better-auth/core/db/internal";
+import {
+	getDatabaseFieldIndexName,
+	resolveDatabaseTableIndexes,
+} from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
-import type { ClientSession, Db, MongoClient } from "mongodb";
-import { MongoError, MongoErrorLabel, ObjectId, UUID } from "mongodb";
+import { BetterAuthError } from "@better-auth/core/error";
+import type { ClientSession, Db, Document, MongoClient } from "mongodb";
+import {
+	MongoError,
+	MongoErrorLabel,
+	MongoNetworkError,
+	MongoServerError,
+	MongoServerSelectionError,
+	ObjectId,
+	UUID,
+} from "mongodb";
 import {
 	escapeForMongoRegex,
 	insensitiveContains,
@@ -24,12 +36,76 @@ import {
 
 class MongoAdapterError extends Error {
 	constructor(
-		public code: "INVALID_ID" | "UNSUPPORTED_OPERATOR",
+		public code: "INVALID_ID" | "INVALID_WHERE_VALUE" | "UNSUPPORTED_OPERATOR",
 		message: string,
 	) {
 		super(message);
 		this.name = "MongoAdapterError";
 	}
+}
+
+const SUPPORTED_WHERE_OPERATORS = new Set([
+	"eq",
+	"in",
+	"not_in",
+	"gt",
+	"gte",
+	"lt",
+	"lte",
+	"ne",
+	"contains",
+	"starts_with",
+	"ends_with",
+]);
+
+function isPublicScalarWhereValue(value: unknown) {
+	return (
+		value === null ||
+		typeof value === "string" ||
+		typeof value === "number" ||
+		typeof value === "boolean" ||
+		value instanceof Date
+	);
+}
+
+function isValidWhereValue(
+	operator: string,
+	value: unknown,
+	isArrayField: boolean,
+	isIdOrIdReference: boolean,
+	isIdValue: (value: unknown) => boolean,
+) {
+	if (
+		operator === "contains" ||
+		operator === "starts_with" ||
+		operator === "ends_with"
+	) {
+		return typeof value === "string";
+	}
+	if (!Array.isArray(value)) {
+		return (
+			isPublicScalarWhereValue(value) || (isIdOrIdReference && isIdValue(value))
+		);
+	}
+	const isPublicArray =
+		value.every((item) => typeof item === "string") ||
+		value.every((item) => typeof item === "number");
+	const isTransformedIdArray =
+		isIdOrIdReference &&
+		value.every((item) => typeof item === "string" || isIdValue(item));
+	if (
+		isArrayField &&
+		(operator === "eq" ||
+			operator === "ne" ||
+			operator === "gt" ||
+			operator === "gte" ||
+			operator === "lt" ||
+			operator === "lte")
+	) {
+		return isPublicArray || isTransformedIdArray;
+	}
+	if (operator !== "in" && operator !== "not_in") return false;
+	return isPublicArray || isTransformedIdArray;
 }
 
 /**
@@ -108,12 +184,53 @@ export interface MongoDBAdapterConfig {
 	transaction?: boolean | undefined;
 }
 
+/** MongoDB server code for an equivalent index that exists under another name. */
+const INDEX_OPTIONS_CONFLICT = 85;
+/** MongoDB server code for an index whose name is taken by another definition. */
+const INDEX_KEY_SPECS_CONFLICT = 86;
+const DUPLICATE_KEY = 11000;
+const UNAUTHORIZED = 13;
+/**
+ * Network errors, shutdowns, and replica set state changes, after which index
+ * creation is retried. These are the codes the driver retries reads on.
+ */
+const TRANSIENT_SERVER_CODES = new Set([
+	6, 7, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436,
+]);
+
+/**
+ * Partial filters that match every stored value of an optional unique field
+ * and skip missing and `null` values, which SQL unique constraints also allow
+ * more than once. Equality lookups can use an index with a range filter, but
+ * not one with a `$type` filter.
+ */
+const UNIQUE_VALUE_FILTERS: Record<string, Document> = {
+	string: { $gte: "" },
+	number: { $gte: Number.NEGATIVE_INFINITY },
+	date: { $gte: new Date(-8.64e15) },
+	boolean: { $type: "bool" },
+};
+
+interface MongoFieldIndex {
+	/** Deduplicates builds across the adapters one `mongodbAdapter` call creates. */
+	key: string;
+	model: string;
+	name: string;
+	column: string;
+	unique: boolean;
+	partialFilterExpression?: Document | undefined;
+}
+
 export const mongodbAdapter = (
 	db: Db,
 	config?: MongoDBAdapterConfig | undefined,
 ) => {
 	let lazyOptions: BetterAuthOptions | null;
 	const indexSetupByDefinition = new Map<string, Promise<string>>();
+	const startedFieldIndexes = new Set<string>();
+	const warnedFieldIndexes = new Set<string>();
+	/** Keys of field index builds that failed temporarily. */
+	const pendingFieldIndexRetries = new Set<string>();
 
 	const getCustomIdGenerator = (options: BetterAuthOptions) => {
 		const generator = options.advanced?.database?.generateId;
@@ -128,7 +245,7 @@ export const mongodbAdapter = (
 			db: Db,
 			session?: ClientSession | undefined,
 		): AdapterFactoryCustomizeAdapterCreator =>
-		({ getFieldAttributes, getFieldName, schema, options }) => {
+		({ getFieldAttributes, getFieldName, getModelName, schema, options }) => {
 			const customIdGen = getCustomIdGenerator(options);
 			const useUUIDs = options.advanced?.database?.generateId === "uuid";
 			const resolvedIndexesByModel = new Map<
@@ -151,6 +268,193 @@ export const mongodbAdapter = (
 							});
 				resolvedIndexesByModel.set(model, indexes);
 				return indexes;
+			};
+
+			/**
+			 * Field-level `unique` and `index` attributes, which SQL databases get
+			 * from migrations. Fields already covered by a single-field table index
+			 * that enforces at least the same uniqueness are skipped.
+			 */
+			const getFieldIndexes = (modelKey: string): MongoFieldIndex[] => {
+				const model = getModelName(modelKey);
+				const table = schema[modelKey];
+				if (!table || table.disableMigrations) return [];
+				const singleFieldTableIndexes = getResolvedModelIndexes(
+					model,
+					modelKey,
+				).filter((index) => index.columns.length === 1);
+				const fieldIndexes: MongoFieldIndex[] = [];
+				for (const [fieldName, field] of Object.entries(table.fields)) {
+					if (!field.unique && !field.index) continue;
+					// Same types `resolveDatabaseTableIndexes` refuses to index.
+					if (
+						field.type === "json" ||
+						field.type === "string[]" ||
+						field.type === "number[]"
+					) {
+						continue;
+					}
+					const column = field.fieldName || fieldName;
+					if (column === "id") continue;
+					const unique = field.unique === true;
+					const coveredByTableIndex = singleFieldTableIndexes.some(
+						(index) =>
+							index.columns[0] === column && (!unique || index.unique === true),
+					);
+					if (coveredByTableIndex) continue;
+					let partialFilterExpression: Document | undefined;
+					if (unique && field.required === false) {
+						// References to `id` store an ObjectId, a UUID, or a string.
+						const valueFilter =
+							field.references?.field === "id"
+								? { $type: ["string", "objectId", "binData"] }
+								: UNIQUE_VALUE_FILTERS[
+										Array.isArray(field.type) ? "string" : field.type
+									];
+						if (valueFilter === undefined) continue;
+						partialFilterExpression = { [column]: valueFilter };
+					}
+					const name = getDatabaseFieldIndexName(model, column, unique);
+					fieldIndexes.push({
+						key: JSON.stringify([
+							model,
+							name,
+							column,
+							unique,
+							partialFilterExpression ?? null,
+						]),
+						model,
+						name,
+						column,
+						unique,
+						partialFilterExpression,
+					});
+				}
+				return fieldIndexes;
+			};
+
+			const isEquivalentIndex = (existing: Document, index: MongoFieldIndex) =>
+				(existing.unique === true) === index.unique &&
+				JSON.stringify(existing.partialFilterExpression ?? null) ===
+					JSON.stringify(index.partialFilterExpression ?? null);
+
+			const describeFailure = (
+				code: unknown,
+				sameKeyIndexes: Document[],
+			): string => {
+				switch (code) {
+					case UNAUTHORIZED:
+						return "the database user is not allowed to create indexes. Grant it the createIndex action or create the index yourself, then restart the application.";
+					case INDEX_OPTIONS_CONFLICT:
+						return `the index ${sameKeyIndexes.map((existing) => `"${existing.name}"`).join(", ")} has the same key and different options. Drop it and restart the application.`;
+					case INDEX_KEY_SPECS_CONFLICT:
+						return "an index with that name and a different definition already exists. Drop or rename it and restart the application.";
+					default:
+						return "of a server error. It is not retried until the application restarts.";
+				}
+			};
+
+			/**
+			 * Creates a field-level index. Failures are logged instead of failing
+			 * an operation, so deployments with existing duplicates, their own
+			 * indexes, or a database user without `createIndex` keep working.
+			 */
+			const ensureFieldIndex = (index: MongoFieldIndex) => {
+				if (startedFieldIndexes.has(index.key)) return;
+				startedFieldIndexes.add(index.key);
+
+				const collection = db.collection(index.model);
+				const target = `"${index.name}" on ${index.model}.${index.column}`;
+				const handleError = async (error: unknown) => {
+					if (
+						error instanceof MongoNetworkError ||
+						error instanceof MongoServerSelectionError ||
+						(error instanceof MongoServerError &&
+							TRANSIENT_SERVER_CODES.has(Number(error.code)))
+					) {
+						// Temporary (network, failover), so the next operation tries again.
+						startedFieldIndexes.delete(index.key);
+						pendingFieldIndexRetries.add(index.key);
+						if (!warnedFieldIndexes.has(index.key)) {
+							warnedFieldIndexes.add(index.key);
+							logger.warn(
+								`Could not create the MongoDB index ${target} yet. The next operation tries again.`,
+								error,
+							);
+						}
+						return;
+					}
+					if (!(error instanceof MongoServerError)) {
+						logger.error(
+							`Could not create the MongoDB index ${target} (${error instanceof Error ? error.name : "unknown error"}). It is not retried until the application restarts.`,
+						);
+						return;
+					}
+					// The server message can contain the duplicate value (an email or a
+					// token), so only the code is logged.
+					const reason = `${error.codeName ?? "MongoServerError"} ${error.code}`;
+					if (error.code === DUPLICATE_KEY) {
+						logger.error(
+							`Could not create the unique MongoDB index ${target} because the collection already contains duplicate values (${reason}). Uniqueness is not enforced until the duplicates are removed and the application restarts.`,
+						);
+						return;
+					}
+					const indexKey = JSON.stringify({ [index.column]: 1 });
+					const sameKeyIndexes = await collection
+						.listIndexes()
+						.toArray()
+						.then(
+							(indexes) =>
+								indexes.filter(
+									(candidate) => JSON.stringify(candidate.key) === indexKey,
+								),
+							() => [],
+						);
+					if (
+						sameKeyIndexes.some((existing) =>
+							isEquivalentIndex(existing, index),
+						)
+					)
+						return;
+					logger.error(
+						`Could not create the MongoDB index ${target} (${reason}) because ${describeFailure(error.code, sameKeyIndexes)}`,
+					);
+				};
+				void Promise.resolve()
+					.then(() =>
+						collection.createIndex(
+							{ [index.column]: 1 },
+							{
+								name: index.name,
+								unique: index.unique,
+								...(index.partialFilterExpression
+									? { partialFilterExpression: index.partialFilterExpression }
+									: {}),
+								// Nothing waits for the build, so a client-wide timeout must
+								// not abort it.
+								timeoutMS: 0,
+							},
+						),
+					)
+					.catch(handleError)
+					// Nothing awaits this promise, so it must never reject.
+					.catch(() => undefined);
+			};
+
+			// Builds start when the adapter is created, and nothing waits for them.
+			// A build waits for open transactions that touched its collection, so
+			// none starts inside one.
+			const fieldIndexes = session
+				? []
+				: Object.keys(schema).flatMap(getFieldIndexes);
+			for (const index of fieldIndexes) ensureFieldIndex(index);
+			/** Restarts builds that failed temporarily, on the next operation. */
+			const retryFieldIndexSetup = () => {
+				if (session || pendingFieldIndexRetries.size === 0) return;
+				for (const index of fieldIndexes) {
+					if (pendingFieldIndexRetries.delete(index.key))
+						ensureFieldIndex(index);
+				}
 			};
 
 			const ensureModelIndexes = async (model: string, modelKey: string) => {
@@ -202,56 +506,47 @@ export const mongodbAdapter = (
 			}
 
 			function serializeID({
-				field,
+				isIdOrIdReference,
 				value,
-				model,
 			}: {
-				field: string;
+				isIdOrIdReference: boolean;
 				value: any;
-				model: string;
 			}) {
-				if (customIdGen) {
+				if (customIdGen || !isIdOrIdReference) {
 					return value;
 				}
-				if (
-					field === "id" ||
-					field === "_id" ||
-					schema[model]!.fields[field]?.references?.field === "id"
-				) {
-					if (value === null || value === undefined) {
-						return value;
-					}
-					if (typeof value !== "string") {
-						if (isIdInstance(value)) {
-							return value;
-						}
-						if (Array.isArray(value)) {
-							return value.map((v) => {
-								if (v === null || v === undefined) {
-									return v;
-								}
-								if (typeof v === "string") {
-									try {
-										return coerceToIdType(v);
-									} catch {
-										return v;
-									}
-								}
-								if (isIdInstance(v)) {
-									return v;
-								}
-								throw new MongoAdapterError("INVALID_ID", "Invalid id value");
-							});
-						}
-						throw new MongoAdapterError("INVALID_ID", "Invalid id value");
-					}
-					try {
-						return coerceToIdType(value);
-					} catch {
-						return value;
-					}
+				if (value === null || value === undefined) {
+					return value;
 				}
-				return value;
+				if (typeof value !== "string") {
+					if (isIdInstance(value)) {
+						return value;
+					}
+					if (Array.isArray(value)) {
+						return value.map((v) => {
+							if (v === null || v === undefined) {
+								return v;
+							}
+							if (typeof v === "string") {
+								try {
+									return coerceToIdType(v);
+								} catch {
+									return v;
+								}
+							}
+							if (isIdInstance(v)) {
+								return v;
+							}
+							throw new MongoAdapterError("INVALID_ID", "Invalid id value");
+						});
+					}
+					throw new MongoAdapterError("INVALID_ID", "Invalid id value");
+				}
+				try {
+					return coerceToIdType(value);
+				} catch {
+					return value;
+				}
 			}
 
 			function convertWhereClause({
@@ -286,17 +581,43 @@ export const mongodbAdapter = (
 							(Array.isArray(value) &&
 								value.every((v) => typeof v === "string")));
 
-					switch (operator.toLowerCase()) {
+					const normalizedOperator = operator.toLowerCase();
+					if (!SUPPORTED_WHERE_OPERATORS.has(normalizedOperator)) {
+						throw new MongoAdapterError(
+							"UNSUPPORTED_OPERATOR",
+							`Unsupported operator: ${operator}`,
+						);
+					}
+					const fieldType = fieldAttributes?.type;
+					const isArrayField =
+						typeof fieldType === "string" && fieldType.endsWith("[]");
+					if (
+						!isValidWhereValue(
+							normalizedOperator,
+							value,
+							isArrayField,
+							isIdOrIdReference,
+							isIdInstance,
+						)
+					) {
+						throw new MongoAdapterError(
+							"INVALID_WHERE_VALUE",
+							`Invalid where value for field "${field_}" with operator "${operator}"`,
+						);
+					}
+
+					switch (normalizedOperator) {
 						case "eq":
 							if (isInsensitive && typeof value === "string") {
 								condition = insensitiveEq(field, value);
 							} else {
 								condition = {
-									[field]: serializeID({
-										field,
-										value,
-										model: modelKey,
-									}),
+									[field]: {
+										$eq: serializeID({
+											isIdOrIdReference,
+											value,
+										}),
+									},
 								};
 							}
 							break;
@@ -308,9 +629,9 @@ export const mongodbAdapter = (
 									[field]: {
 										$in: Array.isArray(value)
 											? value.map((v) =>
-													serializeID({ field, value: v, model: modelKey }),
+													serializeID({ isIdOrIdReference, value: v }),
 												)
-											: [serializeID({ field, value, model: modelKey })],
+											: [serializeID({ isIdOrIdReference, value })],
 									},
 								};
 							}
@@ -323,9 +644,9 @@ export const mongodbAdapter = (
 									[field]: {
 										$nin: Array.isArray(value)
 											? value.map((v) =>
-													serializeID({ field, value: v, model: modelKey }),
+													serializeID({ isIdOrIdReference, value: v }),
 												)
-											: [serializeID({ field, value, model: modelKey })],
+											: [serializeID({ isIdOrIdReference, value })],
 									},
 								};
 							}
@@ -334,9 +655,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$gt: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -345,9 +665,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$gte: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -356,9 +675,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$lt: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -367,9 +685,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$lte: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -381,9 +698,8 @@ export const mongodbAdapter = (
 								condition = {
 									[field]: {
 										$ne: serializeID({
-											field,
+											isIdOrIdReference,
 											value,
-											model: modelKey,
 										}),
 									},
 								};
@@ -446,12 +762,14 @@ export const mongodbAdapter = (
 
 			return {
 				async create({ model, modelKey = model, data: values }) {
+					retryFieldIndexSetup();
 					await ensureModelIndexes(model, modelKey);
 					const res = await db.collection(model).insertOne(values, { session });
 					const insertedData = { _id: res.insertedId.toString(), ...values };
 					return insertedData as any;
 				},
 				async findOne({ model, modelKey = model, where, select, join }) {
+					retryFieldIndexSetup();
 					const matchStage = where
 						? { $match: convertWhereClause({ where, modelKey }) }
 						: { $match: {} };
@@ -568,6 +886,7 @@ export const mongodbAdapter = (
 					sortBy,
 					join,
 				}) {
+					retryFieldIndexSetup();
 					const matchStage = where
 						? { $match: convertWhereClause({ where, modelKey }) }
 						: { $match: {} };
@@ -696,6 +1015,7 @@ export const mongodbAdapter = (
 					return res as any;
 				},
 				async count({ model, modelKey = model, where }) {
+					retryFieldIndexSetup();
 					const matchStage = where
 						? { $match: convertWhereClause({ where, modelKey }) }
 						: { $match: {} };
@@ -710,6 +1030,7 @@ export const mongodbAdapter = (
 					return res[0]?.total ?? 0;
 				},
 				async update({ model, modelKey = model, where, update: values }) {
+					retryFieldIndexSetup();
 					await ensureModelIndexes(model, modelKey);
 					const clause = convertWhereClause({ where, modelKey });
 
@@ -727,6 +1048,7 @@ export const mongodbAdapter = (
 					return doc as any;
 				},
 				async updateMany({ model, modelKey = model, where, update: values }) {
+					retryFieldIndexSetup();
 					await ensureModelIndexes(model, modelKey);
 					const clause = convertWhereClause({ where, modelKey });
 
@@ -737,13 +1059,17 @@ export const mongodbAdapter = (
 						},
 						{ session },
 					);
-					return res.modifiedCount;
+					// Report matched documents, like the SQL adapters. `modifiedCount` is
+					// 0 when a matched document already held the assigned values.
+					return res.matchedCount;
 				},
 				async delete({ model, modelKey = model, where }) {
+					retryFieldIndexSetup();
 					const clause = convertWhereClause({ where, modelKey });
 					await db.collection(model).deleteOne(clause, { session });
 				},
 				async deleteMany({ model, modelKey = model, where }) {
+					retryFieldIndexSetup();
 					const clause = convertWhereClause({ where, modelKey });
 					const res = await db
 						.collection(model)
@@ -751,6 +1077,7 @@ export const mongodbAdapter = (
 					return res.deletedCount;
 				},
 				async consumeOne({ model, modelKey = model, where }) {
+					retryFieldIndexSetup();
 					const clause = convertWhereClause({ where, modelKey });
 					const doc = await db.collection(model).findOneAndDelete(clause, {
 						session,
@@ -759,23 +1086,42 @@ export const mongodbAdapter = (
 					return ((doc as any)?.value as any) ?? null;
 				},
 				async incrementOne({ model, modelKey = model, where, increment, set }) {
+					retryFieldIndexSetup();
 					await ensureModelIndexes(model, modelKey);
 					const clause = convertWhereClause({ where, modelKey });
-					// Only include operators that carry fields. An empty `$inc: {}`
-					// errors on MongoDB server < 5.0, and a set-only guarded
-					// transition passes an empty `increment`.
-					const update: {
-						$inc?: Record<string, number>;
-						$set?: Record<string, unknown>;
-					} = {};
-					if (Object.keys(increment).length > 0) {
-						update.$inc = increment;
-					}
-					if (set && Object.keys(set).length > 0) {
-						update.$set = set;
-					}
-					if (!update.$inc && !update.$set) {
+					const assignments = set ?? {};
+					const increments = Object.entries(increment);
+					if (
+						increments.length === 0 &&
+						Object.keys(assignments).length === 0
+					) {
 						return db.collection(model).findOne(clause, { session });
+					}
+					// A set-only guarded transition keeps a plain `$set`, which every
+					// server supports, including those without pipeline updates. `$inc`
+					// fails on an explicit null, so increments use a one-stage pipeline
+					// that treats a null or missing counter as 0. Pipeline updates need
+					// MongoDB 4.2 or later, as the adapter docs state. Pipeline values
+					// are expressions, so every absolute value is wrapped in `$literal`.
+					let update: Document | Document[];
+					if (increments.length === 0) {
+						update = { $set: assignments };
+					} else {
+						const setExpressions: Document = {};
+						for (const [field, value] of Object.entries(assignments)) {
+							setExpressions[field] = { $literal: value };
+						}
+						for (const [field, delta] of increments) {
+							if (field.startsWith("$")) {
+								throw new BetterAuthError(
+									`incrementOne cannot increment the field "${field}" on MongoDB.`,
+								);
+							}
+							setExpressions[field] = {
+								$add: [{ $ifNull: [`$${field}`, 0] }, delta],
+							};
+						}
+						update = [{ $set: setExpressions }];
 					}
 					const res = await db
 						.collection(model)

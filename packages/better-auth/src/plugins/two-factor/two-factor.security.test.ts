@@ -2,7 +2,7 @@ import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { createOTP } from "@better-auth/utils/otp";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { symmetricDecrypt } from "../../crypto";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -403,6 +403,29 @@ describe("two-factor security: chunked session_data is fully scrubbed on 2FA-req
 });
 
 /**
+ * Returns codes for successive unused TOTP steps in the acceptance window,
+ * since each step verifies only once.
+ */
+function createTotpCodes(secret: string) {
+	let lastStep = Number.NEGATIVE_INFINITY;
+	return async () => {
+		// Near a step boundary, wait for the next step so the returned code
+		// cannot age out of the window before the request checks it.
+		const remaining = 30_000 - (Date.now() % 30_000);
+		if (remaining < 2_000) {
+			await new Promise((resolve) => setTimeout(resolve, remaining + 50));
+		}
+		const current = Math.floor(Date.now() / 30_000);
+		const step = Math.max(current - 1, lastStep + 1);
+		if (step > current + 1) {
+			throw new Error("no unused TOTP step left in the window");
+		}
+		lastStep = step;
+		return createOTP(secret).hotp(step);
+	};
+}
+
+/**
  * The signed `two_factor` challenge is a single-use, time-bounded credential:
  * exactly one verification may complete it, and only within its expiry window.
  *
@@ -417,9 +440,18 @@ describe("two-factor security: chunked session_data is fully scrubbed on 2FA-req
  * because only the first caller wins the delete-and-return.
  */
 describe("two-factor security: 2FA challenge is single-use and expiry-bounded", async () => {
+	const sentOTPs: string[] = [];
 	const { auth, signInWithTestUser, testUser, db } = await getTestInstance({
 		secret: DEFAULT_SECRET,
-		plugins: [twoFactor()],
+		plugins: [
+			twoFactor({
+				otpOptions: {
+					sendOTP: ({ otp }) => {
+						sentOTPs.push(otp);
+					},
+				},
+			}),
+		],
 	});
 
 	const { headers } = await signInWithTestUser();
@@ -444,8 +476,8 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 		key: DEFAULT_SECRET,
 		data: row!.secret,
 	});
-	const enrollCode = await createOTP(secret).totp();
-	await auth.api.verifyTOTP({ body: { code: enrollCode }, headers });
+	const nextTotp = createTotpCodes(secret);
+	await auth.api.verifyTOTP({ body: { code: await nextTotp() }, headers });
 	const verified = await db.findOne<UserWithTwoFactor>({
 		model: "user",
 		where: [{ field: "id", value: userId }],
@@ -463,6 +495,21 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 		return convertSetCookieToCookie(res.headers);
 	}
 
+	/** The verification row behind the challenge cookie in `challengeHeaders`. */
+	async function findChallengeRow(challengeHeaders: Headers) {
+		const cookie = challengeHeaders.get("cookie") ?? "";
+		const signed = decodeURIComponent(
+			/(?:^|;\s*)better-auth\.two_factor=([^;]+)/.exec(cookie)?.[1] ?? "",
+		);
+		const identifier = signed.slice(0, signed.lastIndexOf("."));
+		const row = await db.findOne<Verification>({
+			model: "verification",
+			where: [{ field: "identifier", value: identifier }],
+		});
+		expect(row?.value).toBe(userId);
+		return row!;
+	}
+
 	function countSessions(): Promise<Session[]> {
 		return db.findMany<Session>({
 			model: "session",
@@ -472,18 +519,14 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 
 	it("rejects an expired two-factor sign-in challenge even with a valid TOTP", async () => {
 		const challengeHeaders = await startChallenge();
-		const challengeRow = await db.findOne<Verification>({
-			model: "verification",
-			where: [{ field: "value", value: userId }],
-		});
-		expect(challengeRow).not.toBeNull();
+		const challengeRow = await findChallengeRow(challengeHeaders);
 
 		// Force the challenge past its expiry while leaving the row present, so
 		// the only thing standing between a stale cookie and a session is the
 		// server-side expiry gate.
 		await db.update({
 			model: "verification",
-			where: [{ field: "id", value: challengeRow!.id }],
+			where: [{ field: "id", value: challengeRow.id }],
 			update: { expiresAt: new Date(Date.now() - 60 * 1000) },
 		});
 
@@ -515,10 +558,67 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 		expect(sessionsAfter.length).toBe(sessionsBefore.length);
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/10000
+	 */
+	it("sends no OTP for an expired challenge", async () => {
+		const challengeHeaders = await startChallenge();
+		const challengeRow = await findChallengeRow(challengeHeaders);
+		await db.update({
+			model: "verification",
+			where: [{ field: "id", value: challengeRow.id }],
+			update: { expiresAt: new Date(Date.now() - 60 * 1000) },
+		});
+		sentOTPs.length = 0;
+
+		for (let i = 0; i < 2; i++) {
+			const sent = await auth.api.sendTwoFactorOTP({
+				body: {},
+				headers: challengeHeaders,
+				asResponse: true,
+			});
+			expect(sent.status).toBe(401);
+			const verified = await auth.api.verifyTwoFactorOTP({
+				body: { code: "000000" },
+				headers: challengeHeaders,
+				asResponse: true,
+			});
+			expect(verified.status).toBe(401);
+		}
+		expect(sentOTPs).toEqual([]);
+	});
+
+	it("sends no OTP for a challenge with an invalid expiry", async () => {
+		const challengeHeaders = await startChallenge();
+		const challengeRow = await findChallengeRow(challengeHeaders);
+		// The database rejects an invalid date, but a corrupt secondary-storage
+		// entry can still carry one.
+		const { internalAdapter } = await auth.$context;
+		const lookup = vi
+			.spyOn(internalAdapter, "findVerificationValue")
+			.mockResolvedValueOnce({
+				...challengeRow,
+				expiresAt: new Date(Number.NaN),
+			});
+		sentOTPs.length = 0;
+
+		try {
+			const sent = await auth.api.sendTwoFactorOTP({
+				body: {},
+				headers: challengeHeaders,
+				asResponse: true,
+			});
+			expect(sent.status).toBe(401);
+		} finally {
+			lookup.mockRestore();
+		}
+		expect(sentOTPs).toEqual([]);
+	});
+
 	it("two concurrent verifications of the same challenge yield exactly one session", async () => {
 		const challengeHeaders = await startChallenge();
 		const sessionsBefore = await countSessions();
-		const code = await createOTP(secret).totp();
+		const code = await nextTotp();
 
 		const [first, second] = await Promise.all([
 			auth.api.verifyTOTP({

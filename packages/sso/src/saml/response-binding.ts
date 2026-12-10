@@ -1,69 +1,96 @@
 import type { Element as XMLElement } from "@xmldom/xmldom";
 import { DOMParser } from "@xmldom/xmldom";
 import { APIError } from "better-auth/api";
+import type { SAMLAssertionExtract } from "../types";
 import { countAllNodes, xmlParser } from "./parser";
 
-export const SAML_HTTP_POST_BINDING =
-	"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
+const SAML_HTTP_POST_BINDING = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
 
 const SAML_BEARER_CONFIRMATION_METHOD = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 const SAML_METADATA_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:metadata";
-
-type XmlNode = Record<string, unknown>;
+const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
 
 export interface SAMLResponseBindingValidationOptions {
 	expectedAudiences: Array<string | undefined>;
 	expectedRecipients: Array<string | undefined>;
+	/** Tolerance, in milliseconds, applied to bearer `NotOnOrAfter`. */
+	clockSkew: number;
 }
 
-function toNode(value: unknown): XmlNode | null {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
-		return null;
-	}
-	return value as XmlNode;
-}
-
-function toNodeArray(value: unknown): XmlNode[] {
-	if (Array.isArray(value)) {
-		return value.map(toNode).filter((node): node is XmlNode => !!node);
-	}
-	const node = toNode(value);
-	return node ? [node] : [];
-}
-
-function firstNode(value: unknown): XmlNode | null {
-	return toNodeArray(value)[0] ?? null;
-}
-
-function toStringArray(value: unknown): string[] {
-	if (typeof value === "string") {
-		return [value];
-	}
-	if (Array.isArray(value)) {
-		return value.flatMap(toStringArray);
-	}
-	const node = toNode(value);
-	const text = node?.["#text"];
-	return typeof text === "string" ? [text] : [];
+export interface SAMLResponseBinding {
+	/**
+	 * Latest bearer `SubjectConfirmationData/@NotOnOrAfter`, in epoch
+	 * milliseconds, among the confirmations that matched this Service Provider
+	 * and had not expired.
+	 */
+	bearerNotOnOrAfter: number;
+	/**
+	 * `InResponseTo` from the accepted bearer `SubjectConfirmationData`, when
+	 * present on the verified assertion.
+	 */
+	bearerInResponseTo?: string;
 }
 
 function toStringSet(values: Array<string | undefined>): Set<string> {
 	return new Set(values.filter((value): value is string => !!value));
 }
 
-function parseSAMLContent(samlContent: string): XmlNode {
-	try {
-		const parsed = toNode(xmlParser.parse(samlContent));
-		if (parsed) {
-			return parsed;
-		}
-	} catch {
-		// Fall through to the APIError below so callers receive a stable code.
+function toFragmentArray(
+	value: string | string[] | null | undefined,
+): string[] {
+	if (typeof value === "string") {
+		return value ? [value] : [];
 	}
-	throw new APIError("BAD_REQUEST", {
-		message: "SAML response XML could not be parsed",
-		code: "SAML_RESPONSE_INVALID_XML",
-	});
+	if (Array.isArray(value)) {
+		return value.filter(
+			(entry): entry is string => typeof entry === "string" && !!entry,
+		);
+	}
+	return [];
+}
+
+function parseXMLFragment(xml: string): XMLElement | null {
+	try {
+		const doc = new DOMParser({
+			onError: (_level, message) => {
+				throw new Error(message);
+			},
+		}).parseFromString(xml, "text/xml");
+		return doc.documentElement;
+	} catch {
+		return null;
+	}
+}
+
+function isSAMLAssertionElement(
+	node: {
+		nodeType: number;
+		localName?: string | null;
+		namespaceURI?: string | null;
+	},
+	localName: string,
+): node is XMLElement {
+	return (
+		node.nodeType === 1 &&
+		node.localName === localName &&
+		node.namespaceURI === SAML_ASSERTION_NAMESPACE
+	);
+}
+
+function directChildElements(
+	element: XMLElement,
+	localName: string,
+): XMLElement[] {
+	return Array.from(element.childNodes).filter((node): node is XMLElement =>
+		isSAMLAssertionElement(node, localName),
+	);
+}
+
+function elementTextValue(element: XMLElement): string {
+	return Array.from(element.childNodes)
+		.filter((child) => child.nodeType === 3 || child.nodeType === 4)
+		.map((child) => child.nodeValue ?? "")
+		.join("");
 }
 
 export interface SAMLServiceProviderMetadata {
@@ -245,35 +272,26 @@ export function hasSAMLEncryptedAssertion(samlContent: string): boolean {
 	}
 }
 
-function getResponseNode(parsed: XmlNode): XmlNode | null {
-	return firstNode(parsed.Response);
-}
-
-function getAssertionNode(parsed: XmlNode, response: XmlNode | null): XmlNode {
-	const assertion =
-		firstNode(response?.Assertion) ?? firstNode(parsed.Assertion);
-	if (assertion) {
-		return assertion;
-	}
-	throw new APIError("BAD_REQUEST", {
-		message: "SAML response is missing an assertion",
-		code: "SAML_ASSERTION_MISSING",
+function getAudienceRestrictionGroups(
+	extract: SAMLAssertionExtract,
+): string[][] {
+	const fragments = toFragmentArray(extract.audienceRestriction);
+	return fragments.map((fragment) => {
+		const root = parseXMLFragment(fragment);
+		if (!root || !isSAMLAssertionElement(root, "AudienceRestriction")) {
+			return [];
+		}
+		return directChildElements(root, "Audience")
+			.map((node) => elementTextValue(node).trim())
+			.filter(Boolean);
 	});
 }
 
-function getAudienceRestrictionGroups(assertion: XmlNode): string[][] {
-	const conditions = firstNode(assertion.Conditions);
-	const restrictions = toNodeArray(conditions?.AudienceRestriction);
-	return restrictions.map((restriction) =>
-		toStringArray(restriction.Audience).filter(Boolean),
-	);
-}
-
 function validateAudienceRestrictions(
-	assertion: XmlNode,
+	extract: SAMLAssertionExtract,
 	expectedAudiences: Set<string>,
 ): void {
-	const audienceGroups = getAudienceRestrictionGroups(assertion);
+	const audienceGroups = getAudienceRestrictionGroups(extract);
 
 	if (
 		audienceGroups.length === 0 ||
@@ -297,23 +315,46 @@ function validateAudienceRestrictions(
 	}
 }
 
-function getBearerSubjectConfirmationData(assertion: XmlNode): XmlNode[] {
-	const subject = firstNode(assertion.Subject);
-	const confirmations = toNodeArray(subject?.SubjectConfirmation);
-	return confirmations
-		.filter(
-			(confirmation) =>
-				confirmation["@_Method"] === SAML_BEARER_CONFIRMATION_METHOD,
-		)
-		.map((confirmation) => firstNode(confirmation.SubjectConfirmationData))
-		.filter((data): data is XmlNode => !!data);
+function getBearerSubjectConfirmationData(
+	extract: SAMLAssertionExtract,
+): XMLElement[] {
+	const fragments = toFragmentArray(extract.subjectConfirmations);
+	const confirmationData: XMLElement[] = [];
+
+	for (const fragment of fragments) {
+		const confirmation = parseXMLFragment(fragment);
+		if (
+			!confirmation ||
+			!isSAMLAssertionElement(confirmation, "SubjectConfirmation") ||
+			confirmation.getAttribute("Method") !== SAML_BEARER_CONFIRMATION_METHOD
+		) {
+			continue;
+		}
+		const data = directChildElements(
+			confirmation,
+			"SubjectConfirmationData",
+		)[0];
+		if (data) {
+			confirmationData.push(data);
+		}
+	}
+
+	return confirmationData;
 }
 
-function validateBearerRecipient(
-	assertion: XmlNode,
+/**
+ * A bearer confirmation is satisfied only when one `SubjectConfirmationData`
+ * carries both a matching `Recipient` and an unexpired `NotOnOrAfter`
+ * (SAML Profiles §4.1.4.2, §4.1.4.3). Returns the latest such `NotOnOrAfter`,
+ * which bounds how long the assertion can be delivered, and any `InResponseTo`
+ * carried on the accepted confirmation(s).
+ */
+function validateBearerConfirmation(
+	extract: SAMLAssertionExtract,
 	expectedRecipients: Set<string>,
-): void {
-	const confirmationData = getBearerSubjectConfirmationData(assertion);
+	clockSkew: number,
+): { bearerNotOnOrAfter: number; bearerInResponseTo?: string } {
+	const confirmationData = getBearerSubjectConfirmationData(extract);
 
 	if (!confirmationData.length) {
 		throw new APIError("BAD_REQUEST", {
@@ -323,8 +364,11 @@ function validateBearerRecipient(
 	}
 
 	const recipients = confirmationData
-		.map((data) => data["@_Recipient"])
-		.filter((recipient): recipient is string => typeof recipient === "string");
+		.map((data) => data.getAttribute("Recipient"))
+		.filter(
+			(recipient): recipient is string =>
+				typeof recipient === "string" && recipient.length > 0,
+		);
 
 	if (!recipients.length) {
 		throw new APIError("BAD_REQUEST", {
@@ -333,20 +377,89 @@ function validateBearerRecipient(
 		});
 	}
 
-	if (!recipients.some((recipient) => expectedRecipients.has(recipient))) {
+	const matchingConfirmations = confirmationData.filter((data) => {
+		const recipient = data.getAttribute("Recipient");
+		return typeof recipient === "string" && expectedRecipients.has(recipient);
+	});
+
+	if (!matchingConfirmations.length) {
 		throw new APIError("BAD_REQUEST", {
 			message:
 				"SAML bearer SubjectConfirmationData Recipient does not match this Service Provider",
 			code: "SAML_RECIPIENT_MISMATCH",
 		});
 	}
+
+	const withNotOnOrAfter = matchingConfirmations
+		.map((element) => ({
+			element,
+			notOnOrAfter: element.getAttribute("NotOnOrAfter"),
+		}))
+		.filter(
+			(
+				entry,
+			): entry is {
+				element: XMLElement;
+				notOnOrAfter: string;
+			} => typeof entry.notOnOrAfter === "string" && !!entry.notOnOrAfter,
+		);
+	if (!withNotOnOrAfter.length) {
+		throw new APIError("BAD_REQUEST", {
+			message: "SAML bearer SubjectConfirmationData is missing NotOnOrAfter",
+			code: "SAML_BEARER_NOT_ON_OR_AFTER_MISSING",
+		});
+	}
+
+	const validConfirmations = withNotOnOrAfter
+		.map(({ element, notOnOrAfter }) => ({
+			element,
+			deadline: new Date(notOnOrAfter).getTime(),
+		}))
+		.filter(({ deadline }) => !Number.isNaN(deadline));
+	if (!validConfirmations.length) {
+		throw new APIError("BAD_REQUEST", {
+			message:
+				"SAML bearer SubjectConfirmationData has an invalid NotOnOrAfter",
+			code: "SAML_BEARER_NOT_ON_OR_AFTER_INVALID",
+		});
+	}
+
+	const now = Date.now();
+	const acceptedConfirmations = validConfirmations.filter(
+		({ deadline }) => now < deadline + clockSkew,
+	);
+	if (!acceptedConfirmations.length) {
+		throw new APIError("BAD_REQUEST", {
+			message: "SAML bearer SubjectConfirmationData has expired",
+			code: "SAML_BEARER_CONFIRMATION_EXPIRED",
+		});
+	}
+
+	const bearerNotOnOrAfter = Math.max(
+		...acceptedConfirmations.map(({ deadline }) => deadline),
+	);
+
+	const inResponseToValues = new Set(
+		acceptedConfirmations
+			.map(({ element }) => element.getAttribute("InResponseTo"))
+			.filter((value): value is string => typeof value === "string" && !!value),
+	);
+	if (inResponseToValues.size > 1) {
+		throw new APIError("BAD_REQUEST", {
+			message: "SAML bearer SubjectConfirmationData InResponseTo mismatch",
+			code: "SAML_IN_RESPONSE_TO_MISMATCH",
+		});
+	}
+	const bearerInResponseTo = inResponseToValues.values().next().value;
+
+	return { bearerNotOnOrAfter, bearerInResponseTo };
 }
 
 function validateResponseDestination(
-	response: XmlNode | null,
+	extract: SAMLAssertionExtract,
 	expectedRecipients: Set<string>,
 ): void {
-	const destination = response?.["@_Destination"];
+	const destination = extract.response?.destination;
 	if (typeof destination !== "string" || !destination) {
 		return;
 	}
@@ -360,16 +473,18 @@ function validateResponseDestination(
 }
 
 export function validateSAMLResponseBinding(
-	samlContent: string,
+	extract: SAMLAssertionExtract,
 	options: SAMLResponseBindingValidationOptions,
-): void {
+): SAMLResponseBinding {
 	const expectedAudiences = toStringSet(options.expectedAudiences);
 	const expectedRecipients = toStringSet(options.expectedRecipients);
-	const parsed = parseSAMLContent(samlContent);
-	const response = getResponseNode(parsed);
-	const assertion = getAssertionNode(parsed, response);
 
-	validateAudienceRestrictions(assertion, expectedAudiences);
-	validateBearerRecipient(assertion, expectedRecipients);
-	validateResponseDestination(response, expectedRecipients);
+	validateAudienceRestrictions(extract, expectedAudiences);
+	const { bearerNotOnOrAfter, bearerInResponseTo } = validateBearerConfirmation(
+		extract,
+		expectedRecipients,
+		options.clockSkew,
+	);
+	validateResponseDestination(extract, expectedRecipients);
+	return { bearerNotOnOrAfter, bearerInResponseTo };
 }

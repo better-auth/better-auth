@@ -1,7 +1,10 @@
+import type { BetterAuthOptions } from "@better-auth/core";
+import { logger } from "@better-auth/core/env";
 import type { Db } from "mongodb";
 import {
 	MongoClient,
 	MongoErrorLabel,
+	MongoNetworkError,
 	MongoServerError,
 	ObjectId,
 	UUID,
@@ -231,7 +234,11 @@ describe("mongodb-adapter", () => {
 		const indexSetup = new Promise<string>((resolve) => {
 			resolveIndexSetup = resolve;
 		});
-		const createIndex = vi.fn(() => indexSetup);
+		const createIndex = vi.fn((keys: Record<string, number>) =>
+			"connection_id" in keys ? indexSetup : Promise.resolve("field_index"),
+		);
+		const compoundIndexCalls = () =>
+			createIndex.mock.calls.filter(([keys]) => "connection_id" in keys);
 		const insertOne = vi.fn(async (document: Record<string, unknown>) => ({
 			insertedId: document._id,
 		}));
@@ -288,19 +295,21 @@ describe("mongodb-adapter", () => {
 			);
 		});
 		expect(db.collection).toHaveBeenCalledWith("directory_user");
-		expect(createIndex).toHaveBeenCalledOnce();
+		expect(compoundIndexCalls()).toHaveLength(1);
 		expect(insertOne).not.toHaveBeenCalled();
 
 		resolveIndexSetup("connection_id_1_external_id_1");
 		await Promise.all([firstCreate, secondCreate]);
 
-		expect(createIndex).toHaveBeenCalledOnce();
+		expect(compoundIndexCalls()).toHaveLength(1);
 		expect(insertOne).toHaveBeenCalledTimes(2);
 	});
 
 	it("resolves configured indexes once per model", async () => {
 		let indexFieldReads = 0;
-		const createIndex = vi.fn(async () => "connection_id_1_external_id_1");
+		const createIndex = vi.fn(
+			async (_keys: Record<string, number>) => "connection_id_1_external_id_1",
+		);
 		const insertOne = vi.fn(async (document: Record<string, unknown>) => ({
 			insertedId: document._id,
 		}));
@@ -346,12 +355,16 @@ describe("mongodb-adapter", () => {
 		});
 
 		expect(indexFieldReads).toBe(readsAfterFirstWrite);
-		expect(createIndex).toHaveBeenCalledOnce();
+		expect(
+			createIndex.mock.calls.filter(([keys]) => "connectionId" in keys),
+		).toHaveLength(1);
 		expect(insertOne).toHaveBeenCalledTimes(2);
 	});
 
 	it("does not create indexes for tables with migrations disabled", async () => {
-		const createIndex = vi.fn();
+		const createIndex = vi.fn(
+			async (_keys: Record<string, number>) => "field_index",
+		);
 		const insertOne = vi.fn(async (document: Record<string, unknown>) => ({
 			insertedId: document._id,
 		}));
@@ -388,12 +401,16 @@ describe("mongodb-adapter", () => {
 			data: { connectionId: "okta", externalId: "employee-1" },
 		});
 
-		expect(createIndex).not.toHaveBeenCalled();
+		expect(
+			createIndex.mock.calls.some(([keys]) => "connectionId" in keys),
+		).toBe(false);
 		expect(insertOne).toHaveBeenCalledOnce();
 	});
 
 	it("allows duplicate cleanup before the first index-enforcing mutation", async () => {
-		const createIndex = vi.fn();
+		const createIndex = vi.fn(
+			async (_keys: Record<string, number>) => "field_index",
+		);
 		const deleteMany = vi.fn(async () => ({ deletedCount: 2 }));
 		const db = {
 			collection: vi.fn(() => ({ createIndex, deleteMany })),
@@ -429,7 +446,9 @@ describe("mongodb-adapter", () => {
 			}),
 		).resolves.toBe(2);
 
-		expect(createIndex).not.toHaveBeenCalled();
+		expect(
+			createIndex.mock.calls.some(([keys]) => "connectionId" in keys),
+		).toBe(false);
 		expect(deleteMany).toHaveBeenCalledOnce();
 	});
 
@@ -456,14 +475,14 @@ describe("mongodb-adapter", () => {
 			identifier: "magic-link-token",
 		});
 		expect(findOneAndDelete).toHaveBeenCalledWith(
-			{ identifier: "magic-link-token" },
+			{ identifier: { $eq: "magic-link-token" } },
 			expect.objectContaining({ includeResultMetadata: true }),
 		);
 	});
 
 	const rateLimitOptions = { rateLimit: { storage: "database" } } as any;
 
-	it("incrementOne applies $inc and $set atomically against the guard filter", async () => {
+	it("incrementOne applies increments and assignments atomically against the guard filter", async () => {
 		const findOneAndUpdate = vi.fn(async () => ({
 			value: { _id: "counter-id", count: 4, lastRequest: 1700000000000 },
 		}));
@@ -490,7 +509,14 @@ describe("mongodb-adapter", () => {
 		});
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
 			{ count: { $lt: 5 } },
-			{ $inc: { count: 1 }, $set: { lastRequest: 1700000000000 } },
+			[
+				{
+					$set: {
+						lastRequest: { $literal: 1700000000000 },
+						count: { $add: [{ $ifNull: ["$count", 0] }, 1] },
+					},
+				},
+			],
 			expect.objectContaining({
 				returnDocument: "after",
 				includeResultMetadata: true,
@@ -498,7 +524,7 @@ describe("mongodb-adapter", () => {
 		);
 	});
 
-	it("incrementOne omits $set when no absolute assignments are provided", async () => {
+	it("incrementOne treats a null or missing counter as 0", async () => {
 		const findOneAndUpdate = vi.fn(async () => ({
 			value: { _id: "counter-id", count: 11 },
 		}));
@@ -517,13 +543,102 @@ describe("mongodb-adapter", () => {
 			increment: { count: 1 },
 		});
 
+		// `$inc` fails on an explicit null; `$ifNull` starts null and missing
+		// counters from 0 in the same atomic update.
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
-			{ key: "a" },
-			{ $inc: { count: 1 } },
+			{ key: { $eq: "a" } },
+			[{ $set: { count: { $add: [{ $ifNull: ["$count", 0] }, 1] } } }],
 			expect.anything(),
 		);
-		const updateArg = (findOneAndUpdate.mock.calls[0] as any[])[1];
-		expect(updateArg).not.toHaveProperty("$set");
+	});
+
+	it("incrementOne keeps $-prefixed assignment values literal", async () => {
+		const findOneAndUpdate = vi.fn(async () => ({
+			value: { _id: "counter-id", count: 1 },
+		}));
+		const db = {
+			collection: vi.fn(() => ({ findOneAndUpdate })),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })(
+			rateLimitOptions,
+		);
+
+		await adapter.incrementOne({
+			model: "rateLimit",
+			where: [{ field: "key", value: "a" }],
+			increment: { count: 1 },
+			set: { key: "$count" },
+		});
+
+		expect(findOneAndUpdate).toHaveBeenCalledWith(
+			{ key: { $eq: "a" } },
+			[{ $set: expect.objectContaining({ key: { $literal: "$count" } }) }],
+			expect.anything(),
+		);
+	});
+
+	it("updateMany reports matched documents even when no value changed", async () => {
+		const updateMany = vi.fn(async () => ({
+			matchedCount: 1,
+			modifiedCount: 0,
+		}));
+		const db = {
+			collection: vi.fn(() => ({ updateMany })),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })(
+			rateLimitOptions,
+		);
+
+		const count = await adapter.updateMany({
+			model: "rateLimit",
+			where: [{ field: "key", value: "a" }],
+			update: { count: 1 },
+		});
+
+		expect(count).toBe(1);
+	});
+
+	it("incrementOne increments a field mapped to a dotted path", async () => {
+		const findOneAndUpdate = vi.fn(async () => ({
+			value: { _id: "user-id", stats: { logins: 3 } },
+		}));
+		const db = {
+			collection: vi.fn(() => ({
+				createIndex: vi.fn(async () => "index"),
+				findOneAndUpdate,
+			})),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			user: {
+				additionalFields: {
+					logins: {
+						type: "number",
+						required: false,
+						fieldName: "stats.logins",
+					},
+				},
+			},
+		} satisfies BetterAuthOptions);
+
+		await adapter.incrementOne({
+			model: "user",
+			where: [{ field: "email", value: "user@example.com" }],
+			increment: { logins: 1 },
+		});
+
+		expect(findOneAndUpdate).toHaveBeenCalledWith(
+			{ email: { $eq: "user@example.com" } },
+			[
+				{
+					$set: {
+						"stats.logins": {
+							$add: [{ $ifNull: ["$stats.logins", 0] }, 1],
+						},
+					},
+				},
+			],
+			expect.anything(),
+		);
 	});
 
 	it("incrementOne omits $inc for guarded set-only updates", async () => {
@@ -552,7 +667,7 @@ describe("mongodb-adapter", () => {
 			lastRequest: 1700000000000,
 		});
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
-			{ key: "a" },
+			{ key: { $eq: "a" } },
 			{ $set: { lastRequest: 1700000000000 } },
 			expect.objectContaining({
 				returnDocument: "after",
@@ -773,5 +888,801 @@ describe("uuid support", () => {
 
 		expect(result).not.toBeNull();
 		expect((result as Record<string, unknown>).id).toBe(uuid);
+	});
+});
+
+describe("where value conformance", () => {
+	const createCapturingAdapter = (options: BetterAuthOptions = {}) => {
+		const matches: unknown[] = [];
+		const aggregate = vi.fn((pipeline: { $match?: unknown }[]) => {
+			matches.push(pipeline[0]?.$match);
+			return { toArray: async () => [] };
+		});
+		const findOneAndUpdate = vi.fn(async (where: unknown) => {
+			matches.push(where);
+			return { value: null };
+		});
+		const deleteOne = vi.fn(async (where: unknown) => {
+			matches.push(where);
+			return { deletedCount: 0 };
+		});
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate,
+				createIndex: vi.fn(async () => "index"),
+				deleteOne,
+				findOneAndUpdate,
+				listIndexes: vi.fn(() => ({ toArray: async () => [] })),
+			})),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })(options);
+		return { adapter, matches };
+	};
+
+	it.each([
+		["eq", { $ne: null }],
+		["eq", { nested: "value" }],
+		["eq", new ObjectId()],
+		["eq", /abc/],
+		["eq", undefined],
+		["ne", { nested: "value" }],
+		["gt", [1, 2]],
+		["in", [{ nested: "value" }]],
+		["in", [true, false]],
+		["in", ["one", 2]],
+		["in", [new Date("2026-01-01T00:00:00.000Z")]],
+		["in", [new ObjectId()]],
+		["contains", 42],
+		["starts_with", null],
+		["ends_with", { $regex: ".*" }],
+	] as const)("rejects a non-scalar %s operand", async (operator, value) => {
+		const { adapter, matches } = createCapturingAdapter();
+
+		await expect(
+			adapter.findOne({
+				model: "user",
+				where: [{ field: "email", operator, value: value as never }],
+			}),
+		).rejects.toThrow("Invalid where value");
+		expect(matches).toEqual([]);
+	});
+
+	it("reports UNSUPPORTED_OPERATOR for unknown operators regardless of operand shape", async () => {
+		const { adapter, matches } = createCapturingAdapter();
+
+		for (const value of ["scalar", ["a"], { nested: "value" }]) {
+			await expect(
+				adapter.findOne({
+					model: "user",
+					where: [
+						{
+							field: "email",
+							operator: "unknown_op" as never,
+							value: value as never,
+						},
+					],
+				}),
+			).rejects.toMatchObject({
+				code: "UNSUPPORTED_OPERATOR",
+				message: "Unsupported operator: unknown_op",
+			});
+		}
+		expect(matches).toEqual([]);
+	});
+
+	it.each([
+		["email", "value@example.com", { email: { $eq: "value@example.com" } }],
+		["emailVerified", true, { emailVerified: { $eq: true } }],
+		["image", null, { image: { $eq: null } }],
+	] as const)(
+		"uses literal equality for %s",
+		async (field, value, expectedMatch) => {
+			const { adapter, matches } = createCapturingAdapter();
+
+			await adapter.findOne({
+				model: "user",
+				where: [{ field, value }],
+			});
+
+			expect(matches).toEqual([expectedMatch]);
+		},
+	);
+
+	it("preserves date equality and range filters", async () => {
+		const createdAt = new Date("2026-01-01T00:00:00.000Z");
+		const { adapter, matches } = createCapturingAdapter();
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "createdAt", value: createdAt }],
+		});
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "createdAt", operator: "gte", value: createdAt }],
+		});
+
+		expect(matches).toEqual([
+			{ createdAt: { $eq: createdAt } },
+			{ createdAt: { $gte: createdAt } },
+		]);
+	});
+
+	it("preserves declared array-field equality and range filters", async () => {
+		const { adapter, matches } = createCapturingAdapter({
+			user: {
+				additionalFields: {
+					tags: { type: "string[]" },
+					scores: { type: "number[]" },
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "tags", value: ["a", "b"] }],
+		});
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "scores", operator: "gt", value: [1, 2] }],
+		});
+
+		expect(matches).toEqual([
+			{ tags: { $eq: ["a", "b"] } },
+			{ scores: { $gt: [1, 2] } },
+		]);
+	});
+
+	it("preserves configured BSON IDs on ID fields", async () => {
+		const objectId = new ObjectId();
+		const uuid = new UUID();
+		const objectIdAdapter = createCapturingAdapter();
+		const uuidAdapter = createCapturingAdapter({
+			advanced: { database: { generateId: "uuid" } },
+		});
+
+		await objectIdAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", value: objectId as never }],
+		});
+		await uuidAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", value: uuid as never }],
+		});
+		await objectIdAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", operator: "in", value: [objectId] as never }],
+		});
+		await uuidAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", operator: "in", value: [uuid] as never }],
+		});
+
+		expect(objectIdAdapter.matches).toEqual([
+			{ _id: { $eq: objectId } },
+			{ _id: { $in: [objectId] } },
+		]);
+		expect(uuidAdapter.matches).toEqual([
+			{ _id: { $eq: uuid } },
+			{ _id: { $in: [uuid] } },
+		]);
+	});
+
+	it("preserves transformed ID arrays in update filters", async () => {
+		const nativeId = new ObjectId();
+		const legacyId = "legacy-id";
+		const { adapter, matches } = createCapturingAdapter({
+			user: {
+				additionalFields: {
+					memberIds: {
+						type: "string[]",
+						references: { model: "user", field: "id" },
+					},
+				},
+			},
+		});
+
+		await adapter.update({
+			model: "user",
+			where: [
+				{
+					field: "id",
+					operator: "in",
+					value: [nativeId.toHexString(), legacyId],
+				},
+			],
+			update: { name: "Updated User" },
+		});
+		await adapter.update({
+			model: "user",
+			where: [
+				{
+					field: "memberIds",
+					value: [nativeId.toHexString(), legacyId],
+				},
+			],
+			update: { name: "Updated User" },
+		});
+
+		expect(matches).toEqual([
+			{ _id: { $in: [nativeId, legacyId] } },
+			{ memberIds: { $eq: [nativeId, legacyId] } },
+		]);
+	});
+
+	it("preserves JSON object filters after adapter input transforms", async () => {
+		const { adapter, matches } = createCapturingAdapter({
+			user: { additionalFields: { profile: { type: "json" } } },
+		});
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "profile", value: { nested: "value" } as never }],
+		});
+
+		expect(matches).toEqual([{ profile: { $eq: '{"nested":"value"}' } }]);
+	});
+
+	it("wraps eq in $eq and validates operands even when a custom generateId is configured", async () => {
+		const hexId = new ObjectId().toHexString();
+		const { adapter, matches } = createCapturingAdapter({
+			advanced: {
+				database: {
+					generateId: () => "custom-id",
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "id", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", value: hexId }],
+		});
+
+		expect(matches).toEqual([
+			{ _id: { $eq: hexId } },
+			{ userId: { $eq: hexId } },
+		]);
+
+		await expect(
+			adapter.findOne({
+				model: "user",
+				where: [{ field: "id", value: { $ne: null } as never }],
+			}),
+		).rejects.toThrow("Invalid where value");
+	});
+
+	it("serializes renamed ID reference fields using the logical schema field", async () => {
+		const objectId = new ObjectId();
+		const hexId = objectId.toHexString();
+		const legacyId = "legacy-user-id";
+		const { adapter, matches } = createCapturingAdapter({
+			session: {
+				fields: {
+					userId: "user_id",
+				},
+			},
+			user: {
+				additionalFields: {
+					memberIds: {
+						type: "string[]",
+						fieldName: "member_ids",
+						references: { model: "user", field: "id" },
+					},
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", operator: "ne", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", operator: "in", value: [hexId, legacyId] }],
+		});
+		await adapter.delete({
+			model: "session",
+			where: [{ field: "userId", operator: "gt", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "memberIds", value: [hexId, legacyId] }],
+		});
+
+		expect(matches).toEqual([
+			{ user_id: { $eq: objectId } },
+			{ user_id: { $ne: objectId } },
+			{ user_id: { $in: [objectId, legacyId] } },
+			{ user_id: { $gt: objectId } },
+			{ member_ids: { $eq: [objectId, legacyId] } },
+		]);
+	});
+
+	it("serializes renamed UUID reference fields when generateId is 'uuid'", async () => {
+		const uuidStr = "550e8400-e29b-41d4-a716-446655440000";
+		const { adapter, matches } = createCapturingAdapter({
+			advanced: { database: { generateId: "uuid" } },
+			session: {
+				fields: {
+					userId: "user_id",
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", value: uuidStr }],
+		});
+
+		expect(matches).toEqual([{ user_id: { $eq: new UUID(uuidStr) } }]);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12296
+ */
+describe("field-level indexes", () => {
+	type IndexOptions = {
+		name: string;
+		unique: boolean;
+		partialFilterExpression?: Record<string, unknown>;
+	};
+	type CreateIndex = (
+		keys: Record<string, number>,
+		options: IndexOptions,
+	) => Promise<string>;
+
+	const createMockDb = (
+		createIndex: CreateIndex = async (_keys, options) => options.name,
+		existingIndexes: Record<string, unknown>[] = [],
+	) => {
+		const calls: string[] = [];
+		const createIndexMock = vi.fn(
+			async (keys: Record<string, number>, options: IndexOptions) => {
+				calls.push(`createIndex ${options.name}`);
+				return createIndex(keys, options);
+			},
+		);
+		const insertOne = vi.fn(async (document: Record<string, unknown>) => {
+			calls.push("insertOne");
+			return { insertedId: document._id };
+		});
+		const aggregate = vi.fn(() => {
+			calls.push("aggregate");
+			return { toArray: async () => [] };
+		});
+		const listIndexes = vi.fn(() => ({
+			toArray: async () => existingIndexes,
+		}));
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate,
+				createIndex: createIndexMock,
+				insertOne,
+				listIndexes,
+			})),
+		};
+		return {
+			db: db as unknown as Db,
+			calls,
+			createIndex: createIndexMock,
+			insertOne,
+		};
+	};
+	const indexCalls = (
+		createIndex: ReturnType<typeof createMockDb>["createIndex"],
+		name: string,
+	) => createIndex.mock.calls.filter(([, options]) => options.name === name);
+	const user = (email: string) => ({
+		name: "Test User",
+		email,
+		emailVerified: false,
+		createdAt: new Date(),
+		updatedAt: new Date(),
+	});
+	const serverError = (code: number, errmsg = `server error ${code}`) =>
+		new MongoServerError({ errmsg, code });
+	/** Lets the index setup that operations start in the background settle. */
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+	/** Fails the `user.email` index build the first `times` attempts. */
+	const failEmailIndex =
+		(makeError: () => unknown, times = Number.POSITIVE_INFINITY): CreateIndex =>
+		async (keys, options) => {
+			if ("email" in keys && times-- > 0) throw makeError();
+			return options.name;
+		};
+	const createUsers = async (
+		adapter: ReturnType<ReturnType<typeof mongodbAdapter>>,
+		count: number,
+	) => {
+		for (let i = 0; i < count; i++) {
+			await adapter.create({ model: "user", data: user(`${i}@example.com`) });
+			await settle();
+		}
+	};
+
+	it("creates a unique index for each unique field once", async () => {
+		const { db, calls, createIndex } = createMockDb();
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await adapter.create({ model: "user", data: user("a@example.com") });
+		await adapter.create({ model: "user", data: user("b@example.com") });
+
+		expect(indexCalls(createIndex, "user_email_uidx")).toEqual([
+			[{ email: 1 }, { name: "user_email_uidx", unique: true, timeoutMS: 0 }],
+		]);
+		expect(indexCalls(createIndex, "session_token_uidx")).toHaveLength(1);
+		expect(calls.filter((call) => call === "insertOne")).toHaveLength(2);
+	});
+
+	it("starts field index setup on the first read without waiting for it", async () => {
+		const { db, calls, insertOne } = createMockDb(() => new Promise(() => {}));
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "token", value: "token" }],
+		});
+		await adapter.create({ model: "user", data: user("a@example.com") });
+
+		expect(calls).toContain("createIndex user_email_uidx");
+		expect(calls).toContain("createIndex session_token_uidx");
+		expect(calls).toContain("aggregate");
+		expect(insertOne).toHaveBeenCalledOnce();
+	});
+
+	it("creates field indexes on plural collection names", async () => {
+		const { db, createIndex } = createMockDb();
+		const adapter = mongodbAdapter(db, {
+			transaction: false,
+			usePlural: true,
+		})({});
+
+		await adapter.create({ model: "user", data: user("a@example.com") });
+
+		expect(db.collection).toHaveBeenCalledWith("users");
+		expect(db.collection).not.toHaveBeenCalledWith("user");
+		expect(createIndex).toHaveBeenCalledWith(
+			{ email: 1 },
+			{ name: "users_email_uidx", unique: true, timeoutMS: 0 },
+		);
+	});
+
+	it("starts index setup when the adapter is created", async () => {
+		const { db, createIndex } = createMockDb();
+		mongodbAdapter(db, { transaction: false })({});
+		await settle();
+
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(1);
+		expect(indexCalls(createIndex, "session_token_uidx")).toHaveLength(1);
+	});
+
+	it("does not retry index setup inside a transaction", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const { db, createIndex, insertOne } = createMockDb(
+			failEmailIndex(() => new MongoNetworkError("connection reset"), 1),
+		);
+		const client = {
+			startSession: () => ({
+				withTransaction: async (callback: () => Promise<unknown>) => callback(),
+				endSession: async () => {},
+			}),
+		} as unknown as MongoClient;
+		const adapter = mongodbAdapter(db, { client })({});
+		await settle();
+
+		await adapter.transaction(async (trx) => {
+			await trx.findOne({
+				model: "user",
+				where: [{ field: "email", value: "a@example.com" }],
+			});
+			await trx.create({ model: "user", data: user("a@example.com") });
+		});
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(1);
+		expect(insertOne).toHaveBeenCalledOnce();
+
+		await adapter.create({ model: "user", data: user("b@example.com") });
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(2);
+	});
+
+	it("uses configured field and model names", async () => {
+		const { db, createIndex } = createMockDb();
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			session: { modelName: "sessions", fields: { token: "session_token" } },
+		});
+
+		await adapter.create({
+			model: "session",
+			data: {
+				token: "token",
+				userId: new ObjectId().toHexString(),
+				expiresAt: new Date(),
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		expect(db.collection).toHaveBeenCalledWith("sessions");
+		expect(createIndex).toHaveBeenCalledWith(
+			{ session_token: 1 },
+			{ name: "sessions_session_token_uidx", unique: true, timeoutMS: 0 },
+		);
+		expect(createIndex).toHaveBeenCalledWith(
+			{ userId: 1 },
+			{ name: "sessions_userId_idx", unique: false, timeoutMS: 0 },
+		);
+	});
+
+	it("only enforces optional unique fields on documents that have a value", async () => {
+		const { db, createIndex } = createMockDb();
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			plugins: [
+				{
+					id: "handles",
+					schema: {
+						user: {
+							fields: {
+								handle: { type: "string", required: false, unique: true },
+								tier: {
+									type: ["free", "pro"],
+									required: false,
+									unique: true,
+								},
+								badge: {
+									type: "number",
+									required: false,
+									unique: true,
+									references: { model: "badge", field: "number" },
+								},
+								partnerId: {
+									type: "string",
+									required: false,
+									unique: true,
+									references: { model: "user", field: "id" },
+								},
+								settings: { type: "json", required: false, unique: true },
+							},
+						},
+					},
+				},
+			],
+		});
+
+		await adapter.create({ model: "user", data: user("a@example.com") });
+
+		const partialFilterFor = (name: string) =>
+			indexCalls(createIndex, name)[0]?.[1].partialFilterExpression;
+		expect(partialFilterFor("user_handle_uidx")).toEqual({
+			handle: { $gte: "" },
+		});
+		expect(partialFilterFor("user_tier_uidx")).toEqual({
+			tier: { $gte: "" },
+		});
+		expect(partialFilterFor("user_badge_uidx")).toEqual({
+			badge: { $gte: Number.NEGATIVE_INFINITY },
+		});
+		expect(partialFilterFor("user_partnerId_uidx")).toEqual({
+			partnerId: { $type: ["string", "objectId", "binData"] },
+		});
+		expect(indexCalls(createIndex, "user_settings_uidx")).toHaveLength(0);
+	});
+
+	it("does not let a non-unique table index replace a unique field index", async () => {
+		const { db, createIndex } = createMockDb();
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			plugins: [
+				{
+					id: "lookup",
+					schema: {
+						member: {
+							fields: {
+								code: { type: "string", unique: true },
+								slug: { type: "string", index: true },
+							},
+							indexes: [
+								{ fields: ["code"], name: "member_code_lookup" },
+								{ fields: ["slug"], name: "member_slug_lookup" },
+							],
+						},
+					},
+				},
+			],
+		});
+
+		await adapter.create({ model: "member", data: { code: "a", slug: "a" } });
+
+		expect(createIndex).toHaveBeenCalledWith(
+			{ code: 1 },
+			{ name: "member_code_uidx", unique: true, timeoutMS: 0 },
+		);
+		expect(indexCalls(createIndex, "member_slug_idx")).toHaveLength(0);
+	});
+
+	it("does not create field indexes for tables with migrations disabled", async () => {
+		const { db, createIndex, insertOne } = createMockDb();
+		const adapter = mongodbAdapter(db, { transaction: false })({
+			plugins: [
+				{
+					id: "external",
+					schema: {
+						externalUser: {
+							modelName: "external_user",
+							disableMigration: true,
+							fields: { code: { type: "string", unique: true } },
+						},
+					},
+				},
+			],
+		});
+
+		await adapter.create({
+			model: "externalUser",
+			data: { code: "a" },
+		});
+
+		expect(indexCalls(createIndex, "external_user_code_uidx")).toHaveLength(0);
+		expect(insertOne).toHaveBeenCalledOnce();
+	});
+
+	it("logs existing duplicates once and keeps accepting writes", async () => {
+		const errorLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const duplicate = serverError(
+			11000,
+			'Index build failed: E11000 duplicate key error dup key: { email: "a@example.com" }',
+		);
+		const { db, createIndex, insertOne } = createMockDb(
+			failEmailIndex(() => duplicate),
+		);
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await adapter.create({ model: "user", data: user("a@example.com") });
+		await settle();
+		await adapter.create({ model: "user", data: user("b@example.com") });
+		await settle();
+
+		expect(insertOne).toHaveBeenCalledTimes(2);
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(1);
+		expect(errorLog).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining(
+				'"user_email_uidx" on user.email because the collection already contains duplicate values',
+			),
+		);
+		expect(JSON.stringify(errorLog.mock.calls)).not.toContain("a@example.com");
+	});
+
+	it("accepts an equivalent index that exists under another name", async () => {
+		const errorLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const { db, createIndex, insertOne } = createMockDb(
+			failEmailIndex(() => serverError(85)),
+			[{ key: { email: 1 }, name: "email_1", unique: true }],
+		);
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await adapter.create({ model: "user", data: user("a@example.com") });
+		await settle();
+		await adapter.create({ model: "user", data: user("b@example.com") });
+		await settle();
+
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(1);
+		expect(insertOne).toHaveBeenCalledTimes(2);
+		expect(errorLog).not.toHaveBeenCalled();
+	});
+
+	it("logs a same-key index that does not enforce uniqueness", async () => {
+		const errorLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const conflict = serverError(85);
+		const { db, insertOne } = createMockDb(
+			failEmailIndex(() => conflict),
+			[{ key: { email: 1 }, name: "email_1" }],
+		);
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await adapter.create({ model: "user", data: user("a@example.com") });
+		await settle();
+
+		expect(insertOne).toHaveBeenCalledOnce();
+		expect(errorLog).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining(
+				'the index "email_1" has the same key and different options',
+			),
+		);
+	});
+
+	it("accepts a unique index next to a non-unique one on the same key", async () => {
+		const errorLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const { db } = createMockDb(
+			failEmailIndex(() => serverError(85)),
+			[
+				{ key: { email: 1 }, name: "email_1" },
+				{ key: { email: 1 }, name: "email_u", unique: true },
+			],
+		);
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await adapter.create({ model: "user", data: user("a@example.com") });
+		await settle();
+
+		expect(errorLog).not.toHaveBeenCalled();
+	});
+
+	it("keeps a pending retry when another adapter from the same factory runs", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const { db, createIndex } = createMockDb(
+			failEmailIndex(() => new MongoNetworkError("connection reset"), 1),
+		);
+		const factory = mongodbAdapter(db, { transaction: false });
+		const first = factory({ user: { modelName: "first_user" } });
+		const second = factory({ user: { modelName: "second_user" } });
+		await settle();
+
+		await second.count({ model: "user" });
+		await first.count({ model: "user" });
+		await settle();
+
+		expect(indexCalls(createIndex, "first_user_email_uidx")).toHaveLength(2);
+	});
+
+	it("logs a client-side error once and does not retry it", async () => {
+		const errorLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const { db, createIndex } = createMockDb(async () => {
+			throw new TypeError("invalid index options");
+		});
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await createUsers(adapter, 3);
+
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(1);
+		expect(errorLog).toHaveBeenCalledWith(
+			expect.stringContaining(
+				'"user_email_uidx" on user.email (TypeError). It is not retried',
+			),
+		);
+	});
+
+	it("logs once and does not retry when the database user cannot create indexes", async () => {
+		const errorLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const { db, createIndex, insertOne } = createMockDb(async () => {
+			throw serverError(13);
+		});
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await createUsers(adapter, 3);
+
+		expect(insertOne).toHaveBeenCalledTimes(3);
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(1);
+		expect(errorLog).toHaveBeenCalledWith(
+			expect.stringContaining(
+				'"user_email_uidx" on user.email (MongoServerError 13) because the database user is not allowed to create indexes',
+			),
+		);
+		expect(errorLog).toHaveBeenCalledTimes(createIndex.mock.calls.length);
+	});
+
+	it.each([
+		["a network error", () => new MongoNetworkError("connection reset")],
+		["a primary step down", () => serverError(189)],
+	])("retries index creation after %s", async (_label, makeError) => {
+		const errorLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const warnLog = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const { db, createIndex, insertOne } = createMockDb(
+			failEmailIndex(makeError, 2),
+		);
+		const adapter = mongodbAdapter(db, { transaction: false })({});
+
+		await createUsers(adapter, 3);
+		await adapter.create({ model: "user", data: user("d@example.com") });
+
+		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(3);
+		expect(indexCalls(createIndex, "session_token_uidx")).toHaveLength(1);
+		expect(insertOne).toHaveBeenCalledTimes(4);
+		expect(warnLog).toHaveBeenCalledOnce();
+		expect(errorLog).not.toHaveBeenCalled();
 	});
 });

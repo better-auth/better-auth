@@ -1,6 +1,7 @@
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { admin } from "../../plugins/admin/admin";
+import { emailOTP } from "../../plugins/email-otp";
 import { getTestInstance } from "../../test-utils/test-instance";
 
 describe("sign-up with custom fields", async () => {
@@ -197,6 +198,110 @@ describe("sign-up with custom fields", async () => {
 				statusCode: 400,
 			}),
 		);
+	});
+});
+
+describe("sign-up input: false field with a function defaultValue", () => {
+	const approved = {
+		type: "boolean",
+		required: false,
+		input: false,
+		defaultValue: () => false,
+	} as const;
+
+	it("should store the resolved default when the client sends the key", async () => {
+		const seen: unknown[] = [];
+		const { auth, db } = await getTestInstance(
+			{
+				user: {
+					additionalFields: {
+						approved,
+					},
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => {
+								seen.push(user.approved);
+							},
+						},
+					},
+				},
+			},
+			{
+				disableTestUser: true,
+			},
+		);
+
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "function-default@test.com",
+					password: "password",
+					name: "Function Default",
+					//@ts-expect-error
+					approved: true,
+				},
+			}),
+		).resolves.toMatchObject({
+			user: {
+				approved: false,
+			},
+		});
+
+		expect(seen).toEqual([false]);
+		const stored = await db.findOne<{ approved: boolean }>({
+			model: "user",
+			where: [
+				{
+					field: "email",
+					value: "function-default@test.com",
+				},
+			],
+		});
+		expect(stored?.approved).toBe(false);
+	});
+
+	it("should answer an existing email normally when the client sends the key", async () => {
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				user: {
+					additionalFields: {
+						approved,
+					},
+				},
+			},
+			{
+				disableTestUser: true,
+			},
+		);
+		const body = {
+			email: "function-default-existing@test.com",
+			password: "password",
+			name: "Function Default",
+		};
+		const first = await auth.api.signUpEmail({
+			body,
+		});
+
+		const second = auth.api.signUpEmail({
+			body: {
+				...body,
+				//@ts-expect-error
+				approved: true,
+			},
+		});
+		await expect(second).resolves.toMatchObject({
+			user: {
+				approved: false,
+			},
+		});
+		const { user } = await second;
+		expect(user.id).not.toBe(first.user.id);
 	});
 });
 
@@ -1174,5 +1279,199 @@ describe("sign-up enumeration protection — customSyntheticUser with admin plug
 		expect(secondUser.banned).toBe(false);
 		expect(secondUser.banReason).toBeNull();
 		expect(secondUser.banExpires).toBeNull();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12051
+ */
+describe("sign-up side effects run after the commit", async () => {
+	const backgroundTasks: Promise<unknown>[] = [];
+	const advanced = {
+		backgroundTasks: {
+			handler: (promise: Promise<unknown>) => {
+				backgroundTasks.push(promise);
+			},
+		},
+	};
+	const drainBackgroundTasks = async () => {
+		while (backgroundTasks.length) {
+			await Promise.all(backgroundTasks.splice(0));
+		}
+	};
+
+	it("stores and sends the email OTP after the sign-up commits", async () => {
+		const sendVerificationOTP = vi.fn(async () => {});
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true, requireEmailVerification: true },
+				emailVerification: { sendOnSignUp: true },
+				advanced,
+				plugins: [
+					emailOTP({
+						overrideDefaultEmailVerification: true,
+						sendVerificationOTP,
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+		const email = "otp-transaction@test.com";
+
+		await auth.api.signUpEmail({
+			body: { email, password: "password123", name: "OTP Transaction" },
+		});
+		await drainBackgroundTasks();
+
+		const stored = await ctx.internalAdapter.findVerificationValue(
+			`email-verification-otp-${email}`,
+		);
+		expect(stored).not.toBeNull();
+		expect(sendVerificationOTP).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps onExistingUserSignUp writes made in the background", async () => {
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+					onExistingUserSignUp: async ({ user }) => {
+						const ctx = await auth.$context;
+						await ctx.internalAdapter.createVerificationValue({
+							identifier: `existing-sign-up-${user.id}`,
+							value: "notified",
+							expiresAt: new Date(Date.now() + 60_000),
+						});
+					},
+				},
+				advanced,
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+		const body = {
+			email: "existing@test.com",
+			password: "password123",
+			name: "E",
+		};
+		await auth.api.signUpEmail({ body });
+		await auth.api.signUpEmail({ body });
+		await drainBackgroundTasks();
+
+		const existing = await ctx.internalAdapter.findUserByEmail(body.email);
+		expect(
+			await ctx.internalAdapter.findVerificationValue(
+				`existing-sign-up-${existing!.user.id}`,
+			),
+		).not.toBeNull();
+	});
+
+	it("keeps the committed sign-up when the sender throws", async () => {
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true, requireEmailVerification: true },
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail: () => {
+						throw new Error("mailer down");
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const email = "sender-throws@test.com";
+
+		await expect(
+			auth.api.signUpEmail({
+				body: { email, password: "password123", name: "Sender Throws" },
+			}),
+		).resolves.toMatchObject({ token: null });
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(email)).not.toBeNull();
+	});
+
+	it("aborts email sign-up without an orphan user or session when account.create.before returns false", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth, client } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "vetoed-account-signup@test.com";
+		const res = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "Vetoed Account",
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
+		});
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+	});
+
+	it("cleans up the newly created user on a transaction: false adapter when account.create.before vetoes", async () => {
+		const { auth, client } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				databaseHooks: {
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+		ctx.adapter.transaction = (cb) => cb(ctx.adapter);
+		const adapterConfig = ctx.adapter.options!.adapterConfig as {
+			transaction: unknown;
+		};
+		adapterConfig.transaction = false;
+
+		const email = "vetoed-non-tx-signup@test.com";
+		const res = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "No Tx Veto",
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
+		});
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
 	});
 });

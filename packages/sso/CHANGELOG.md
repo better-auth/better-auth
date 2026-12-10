@@ -1,5 +1,69 @@
 # @better-auth/sso
 
+## 1.7.30
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - SSO no longer returns a domain verification token, or redirects to a SAML identity provider, when a `verification.create.before` database hook returns `false` for the record that backs it. Provider registration with domain verification, `/sso/request-domain-verification`, and SAML sign-in with `InResponseTo` validation now fail with `FAILED_TO_CREATE_VERIFICATION` (HTTP 500). A failed registration does not leave the provider behind, with or without database transactions, so it can be retried. SP-initiated SAML logout still revokes the local session, because the logout response does not require the stored request.
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12929](https://github.com/better-auth/better-auth/pull/12929) [`be3a757`](https://github.com/better-auth/better-auth/commit/be3a757479b2495bfda97f3682a6b655c07e47ce) Thanks [@jonathansamines](https://github.com/jonathansamines)! - SSO provider registration now enforces `providersLimit` even when the account already has more providers than `findMany` would return.
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+### Patch Changes
+
+- [#12502](https://github.com/better-auth/better-auth/pull/12502) [`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Official packages now accept any `better-call` 1.4 patch release from 1.4.5 as a peer.
+
+- [#12503](https://github.com/better-auth/better-auth/pull/12503) [`87ede79`](https://github.com/better-auth/better-auth/commit/87ede7984d4df152ae3c0f5a58a2d08299b24281) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Fixed errors from hooks and endpoints turning into generic 500 responses or skipping their error handling in the OAuth provider, Client ID Metadata Document, passkey, SSO, SCIM, and Stripe plugins when the app installs more than one copy of `better-call`.
+
+## 1.7.23
+
+## 1.7.22
+
+## 1.7.21
+
+### Patch Changes
+
+- [#12404](https://github.com/better-auth/better-auth/pull/12404) [`9b40ac6`](https://github.com/better-auth/better-auth/commit/9b40ac62af33d16952778bc3acfc0dc86d25a84a) Thanks [@bytaesu](https://github.com/bytaesu)! - Plugin packages no longer import from the `better-auth` root, so bundlers that split code stop emitting unused Kysely chunks when used with `better-auth/minimal`.
+
+- [#12417](https://github.com/better-auth/better-auth/pull/12417) [`671f54c`](https://github.com/better-auth/better-auth/commit/671f54ca8dc73df9a41353f5b81483215fa71dd3) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Fixes SAML Single Logout (`saml.enableSingleLogout`) for users who stay signed in past their session's first expiry, which with default settings is any user active for more than 7 days.
+  - IdP-initiated logout now ends the Better Auth session. Before, after that point, a LogoutRequest that arrived without the session cookie, such as one sent with the HTTP-POST binding or from an iframe, left the user signed in.
+  - SP-initiated logout now sends the NameID and SessionIndex from sign-in. Before, after that point, it sent the user's email as the NameID, which the IdP can't match when it issued a persistent or transient NameID.
+
+  Sessions whose logout data was already gone before upgrading send the NameID saved on the user's SAML account, without a SessionIndex. Apps without Single Logout enabled are unaffected, and no action is needed.
+
+- [#12424](https://github.com/better-auth/better-auth/pull/12424) [`0df3618`](https://github.com/better-auth/better-auth/commit/0df3618378fbabe910a01d85b7af8ddef2f53b28) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Fixes SAML Single Logout (`saml.enableSingleLogout`) for users who signed in more than once with the same NameID, such as on two devices, when the app uses the Prisma or MongoDB adapter.
+
+  When one of those sessions was refreshed, the logout record of a different session was extended. The refreshed session's own record then expired with its original expiry, so an IdP-initiated LogoutRequest no longer ended that session. Each refresh now extends the refreshed session's own record.
+
+- [#12421](https://github.com/better-auth/better-auth/pull/12421) [`16f55e0`](https://github.com/better-auth/better-auth/commit/16f55e03fd3237d2405f5f6bdb7e55ed3d086458) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - SAML providers that allow IdP-initiated sign-in (`allowIdpInitiated: true`) or turn off InResponseTo validation (`enableInResponseToValidation: false`) now reject a signed SAML response submitted again with its assertion ID written using XML character references, such as `&[#95](https://github.com/better-auth/better-auth/issues/95);` in place of `_`. Before, the re-spelled copy passed replay protection and signed the user in again. With the default SAML settings, a replayed response was already rejected.
+
+## 1.7.20
+
+### Patch Changes
+
+- [#12309](https://github.com/better-auth/better-auth/pull/12309) [`8654ff2`](https://github.com/better-auth/better-auth/commit/8654ff2f105bddd80dc04fe6cd28e8bf0c4b7a5d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - fix(sso): apply the default SAML clock skew to samlify's assertion window check
+
+  The documented 5-minute `saml.clockSkew` default was only applied by the plugin's own timestamp step. samlify checked the assertion's `NotBefore` and `NotOnOrAfter` first with no tolerance unless `clockSkew` was set explicitly, so assertions that were up to five minutes past their validity window, or up to five minutes early, were rejected. The default now reaches samlify as well.
+
+## 1.7.19
+
+## 1.7.18
+
+## 1.7.17
+
 ## 1.7.16
 
 ## 1.7.15

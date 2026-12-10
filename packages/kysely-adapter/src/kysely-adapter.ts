@@ -25,11 +25,13 @@ import type {
 } from "kysely";
 import { sql } from "kysely";
 import {
+	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
-	insensitiveIlike,
 	insensitiveIn,
 	insensitiveNe,
 	insensitiveNotIn,
+	normalizeLikeValue,
 } from "./query-builders";
 import { findSchemaProblems } from "./schema-check";
 import type { KyselyDatabaseType } from "./types";
@@ -48,8 +50,10 @@ interface KyselyAdapterConfig {
 	 * `flags: '-FOUND_ROWS'` in your pool config), MySQL will report
 	 * "rows changed" semantics: an idempotent `UPDATE` (where the new
 	 * value equals the old value) will show zero affected rows, causing
-	 * adapter methods like `update`, `incrementOne`, or `updateMany` to
-	 * return `null` or `0` even if a row matched the predicate.
+	 * `updateMany` to return `0` even if a row matched the predicate.
+	 * `update` confirms a zero count against the stored row, and
+	 * `incrementOne` reads back the row it locked, so neither depends
+	 * on the flag.
 	 */
 	type?: KyselyDatabaseType | undefined;
 	/**
@@ -140,6 +144,27 @@ export const kyselyAdapter = (
 				return { allSelectsStr, allSelects };
 			};
 
+			// node-postgres encodes JS arrays as Postgres array literals, which
+			// `json`/`jsonb` columns reject, so top-level JSON arrays are written
+			// as JSON text. Only written values are encoded: `in` and `not_in`
+			// filters also pass arrays and must keep their list shape.
+			const encodeJSONArrays = (
+				modelKey: string,
+				values: Record<string, unknown>,
+			): Record<string, unknown> => {
+				if (config?.type !== "postgres") return values;
+				const fields = schema[getDefaultModelName(modelKey)]?.fields;
+				if (!fields) return values;
+				let encoded: Record<string, unknown> | undefined;
+				for (const [field, attributes] of Object.entries(fields)) {
+					if (attributes.type !== "json") continue;
+					const column = getFieldName({ model: modelKey, field });
+					if (!Array.isArray(values[column])) continue;
+					encoded ??= { ...values };
+					encoded[column] = JSON.stringify(values[column]);
+				}
+				return encoded ?? values;
+			};
 			const withReturning = async (
 				values: Record<string, any>,
 				builder:
@@ -154,20 +179,40 @@ export const kyselyAdapter = (
 					// first, then re-select only after the row count confirms
 					// that the predicate matched. This keeps guarded updates
 					// from reporting success after zero rows matched.
-					//
-					// The gate assumes "rows matched" semantics in
-					// `numUpdatedRows` (mysql2 default via `CLIENT_FOUND_ROWS`).
-					// See `KyselyAdapterConfig.type` JSDoc. Disabling that
-					// flag swaps to "rows changed" and surfaces idempotent
-					// updates as null.
 					if (where.length > 0) {
 						type Builder = UpdateQueryBuilder<any, string, string, any>;
 						const updateResult = await (builder as Builder).executeTakeFirst();
-						if (
-							!updateResult ||
-							Number(updateResult.numUpdatedRows ?? 0) === 0
-						) {
-							return null;
+						if (Number(updateResult?.numUpdatedRows ?? 0) === 0) {
+							// A driver that reports changed rows (`-FOUND_ROWS`)
+							// also returns 0 when the predicate matched but every
+							// assignment already held. Return a row only when it
+							// still satisfies the predicate and holds this call's
+							// values, so a missed guard stays null. The read locks
+							// so it sees the current row, as the UPDATE did, rather
+							// than an older REPEATABLE READ snapshot.
+							const { and, or } = convertWhereClause(model, modelKey, where);
+							let unchanged = db.selectFrom(model).selectAll().forUpdate();
+							if (and) {
+								unchanged = unchanged.where((eb) =>
+									eb.and(and.map((expr) => expr(eb))),
+								);
+							}
+							if (or) {
+								unchanged = unchanged.where((eb) =>
+									eb.or(or.map((expr) => expr(eb))),
+								);
+							}
+							for (const [column, value] of Object.entries(
+								encodeJSONArrays(modelKey, values),
+							)) {
+								if (value === undefined) continue;
+								unchanged = unchanged.where(
+									column,
+									value === null ? "is" : "=",
+									value,
+								);
+							}
+							return (await unchanged.limit(1).executeTakeFirst()) ?? null;
 						}
 
 						// The row count proves a match, not which row to return.
@@ -214,12 +259,13 @@ export const kyselyAdapter = (
 							.executeTakeFirst();
 					}
 
-					// LAST_INSERT_ID() cannot identify this insert on another connection.
-					const insertResult = await builder.executeTakeFirst();
-					const insertId = insertResult?.insertId;
-
 					// Inserts: cascading strategy inside a transaction
 					const fetchInserted = async (trx: any) => {
+						// Insert on the same transaction so a failed read-back rolls it back.
+						// LAST_INSERT_ID() cannot identify this insert on another connection.
+						const insertResult = await trx.executeQuery(builder);
+						const insertId: bigint | undefined = insertResult.insertId;
+
 						// 1. Known id from the data
 						if (values.id) {
 							return await trx
@@ -362,25 +408,29 @@ export const kyselyAdapter = (
 							return eb(f, "not in", Array.isArray(value) ? value : [value]);
 						}
 
-						if (operator === "contains") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}%`, config?.type);
-							}
-							return eb(f, "like", `%${value}%`);
-						}
-
-						if (operator === "starts_with") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `${value}%`, config?.type);
-							}
-							return eb(f, "like", `${value}%`);
-						}
-
-						if (operator === "ends_with") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}`, config?.type);
-							}
-							return eb(f, "like", `%${value}`);
+						if (
+							operator === "contains" ||
+							operator === "starts_with" ||
+							operator === "ends_with"
+						) {
+							const escaped = escapeLikePattern(
+								normalizeLikeValue(value, _field, operator),
+								config?.type,
+							);
+							const pattern =
+								operator === "contains"
+									? `%${escaped}%`
+									: operator === "starts_with"
+										? `${escaped}%`
+										: `%${escaped}`;
+							return escapedLike(
+								f,
+								pattern,
+								config?.type,
+								isInsensitive && typeof value === "string"
+									? "insensitive"
+									: "sensitive",
+							);
 						}
 
 						if (operator === "eq") {
@@ -587,7 +637,9 @@ export const kyselyAdapter = (
 
 			return {
 				async create({ data, model, modelKey = model }) {
-					const builder = db.insertInto(model).values(data);
+					const builder = db
+						.insertInto(model)
+						.values(encodeJSONArrays(modelKey, data));
 					const returned = await withReturning(
 						data,
 						builder,
@@ -779,7 +831,9 @@ export const kyselyAdapter = (
 					}
 					const { and, or } = convertWhereClause(model, modelKey, where);
 
-					let query = db.updateTable(model).set(values as any);
+					let query = db
+						.updateTable(model)
+						.set(encodeJSONArrays(modelKey, values as Record<string, unknown>));
 					if (and) {
 						query = query.where((eb) => eb.and(and.map((expr) => expr(eb))));
 					}
@@ -787,7 +841,7 @@ export const kyselyAdapter = (
 						query = query.where((eb) => eb.or(or.map((expr) => expr(eb))));
 					}
 					return await withReturning(
-						values as any,
+						values as Record<string, unknown>,
 						query,
 						model,
 						modelKey,
@@ -796,7 +850,9 @@ export const kyselyAdapter = (
 				},
 				async updateMany({ model, modelKey = model, where, update: values }) {
 					const { and, or } = convertWhereClause(model, modelKey, where);
-					let query = db.updateTable(model).set(values as any);
+					let query = db
+						.updateTable(model)
+						.set(encodeJSONArrays(modelKey, values));
 					if (and) {
 						query = query.where((eb) => eb.and(and.map((expr) => expr(eb))));
 					}
@@ -952,12 +1008,15 @@ export const kyselyAdapter = (
 						return query;
 					};
 					// Each increment field becomes a self-referential assignment
-					// (`field = field + delta`) so the database, not the
-					// application, performs the arithmetic atomically. Absolute
+					// (`field = COALESCE(field, 0) + delta`) so the database, not
+					// the application, performs the arithmetic atomically, and a
+					// NULL counter starts from 0 instead of staying NULL. Absolute
 					// `set` assignments are applied in the same statement.
-					const assignments: Record<string, any> = { ...(set ?? {}) };
+					const assignments: Record<string, any> = {
+						...encodeJSONArrays(modelKey, set ?? {}),
+					};
 					for (const [field, delta] of Object.entries(increment)) {
-						assignments[field] = sql`${sql.ref(field)} + ${delta}`;
+						assignments[field] = sql`COALESCE(${sql.ref(field)}, 0) + ${delta}`;
 					}
 					const idField = getFieldName({ model: modelKey, field: "id" });
 
@@ -965,8 +1024,10 @@ export const kyselyAdapter = (
 						// MySQL does not support `UPDATE ... RETURNING`. Hold the
 						// target row under `SELECT ... FOR UPDATE`, apply the guarded
 						// update inside the same transaction, then read the row back.
-						// Concurrent claimants block on the lock; a racer that
-						// invalidated the guard observes zero updated rows.
+						// Concurrent claimants block on the lock, then find no row
+						// once the guard stops matching. The locked row cannot stop
+						// matching, so the update count is not a miss signal: a
+						// driver that reports changed rows returns 0 for a no-op.
 						const incrementInTransaction = async (trx: any) => {
 							const target = await applyWhere(
 								trx.selectFrom(model).select(`${model}.${idField}`).forUpdate(),
@@ -976,12 +1037,9 @@ export const kyselyAdapter = (
 							if (!target) return null;
 							const targetId = target[idField] ?? target.id;
 							if (targetId === undefined || targetId === null) return null;
-							const updated = await applyWhere(
-								trx.updateTable(model).set(assignments),
-							)
+							await applyWhere(trx.updateTable(model).set(assignments))
 								.where(`${model}.${idField}`, "=", targetId)
 								.executeTakeFirst();
-							if (Number(updated.numUpdatedRows) === 0) return null;
 							return (
 								(await trx
 									.selectFrom(model)

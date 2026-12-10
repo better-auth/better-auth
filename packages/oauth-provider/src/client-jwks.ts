@@ -1,4 +1,10 @@
-import { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
+import { BetterAuthError } from "@better-auth/core/error";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
+import {
+	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
+	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+} from "@better-auth/core/oauth2";
+import { hasPrivateJwkMember } from "@better-auth/core/oauth2/internal";
 import { APIError } from "better-auth/api";
 import type { JSONWebKeySet } from "jose";
 import type { OAuthClient } from "./types/oauth";
@@ -15,15 +21,42 @@ const EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE = {
 	(typeof PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)[number]
 >;
 const OKP_PRIVATE_KEY_JWT_SIGNING_CURVES = ["Ed25519"] as const;
-const PRIVATE_JWK_MEMBER_NAMES = [
-	"d",
-	"p",
-	"q",
-	"dp",
-	"dq",
-	"qi",
-	"oth",
-] as const;
+
+/**
+ * Throws unless `algorithms` is a non-empty list of distinct algorithms the
+ * provider can verify. Rejects `none` and MAC algorithms (RFC 8414 §2).
+ */
+export function assertValidAssertionSigningAlgorithms(
+	algorithms: readonly string[],
+) {
+	if (algorithms.length === 0) {
+		throw new BetterAuthError("assertionSigningAlgorithms cannot be empty");
+	}
+	const supported: readonly string[] = CLIENT_ASSERTION_SIGNING_ALGORITHMS;
+	const seen = new Set<string>();
+	for (const algorithm of algorithms) {
+		if (!supported.includes(algorithm)) {
+			throw new BetterAuthError(
+				`assertionSigningAlgorithms does not support ${algorithm}. Use one of ${supported.join(", ")}.`,
+			);
+		}
+		if (seen.has(algorithm)) {
+			throw new BetterAuthError(
+				`assertionSigningAlgorithms lists ${algorithm} more than once`,
+			);
+		}
+		seen.add(algorithm);
+	}
+}
+
+/** The algorithms the provider accepts on `private_key_jwt` assertions. */
+export function getAssertionSigningAlgorithms(options: {
+	assertionSigningAlgorithms?: readonly ClientAssertionSigningAlgorithm[];
+}): readonly ClientAssertionSigningAlgorithm[] {
+	return (
+		options.assertionSigningAlgorithms ?? PRIVATE_KEY_JWT_SIGNING_ALGORITHMS
+	);
+}
 
 export type PublicClientJwksValidationResult =
 	| {
@@ -82,37 +115,47 @@ function isSupportedPublicJwk(key: Record<string, unknown>): boolean {
 			);
 		case "OKP":
 			return isSupportedOkpSigningCurve(key.crv) && hasStringMember(key, "x");
+		case "AKP":
+			return hasStringMember(key, "alg") && hasStringMember(key, "pub");
 		default:
 			return false;
 	}
 }
 
-function hasSupportedPrivateKeyJwtAlgorithm(
+function canSignWith(
 	key: Record<string, unknown>,
+	algorithm: ClientAssertionSigningAlgorithm,
 ): boolean {
-	if (key.alg === undefined) return true;
-	if (
-		typeof key.alg !== "string" ||
-		!PRIVATE_KEY_JWT_SIGNING_ALGORITHMS.some(
-			(algorithm) => algorithm === key.alg,
-		)
-	) {
-		return false;
-	}
-
 	switch (key.kty) {
 		case "RSA":
-			return key.alg.startsWith("RS") || key.alg.startsWith("PS");
+			return algorithm.startsWith("RS") || algorithm.startsWith("PS");
 		case "EC":
 			return (
 				isSupportedEcSigningCurve(key.crv) &&
-				EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE[key.crv] === key.alg
+				EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE[key.crv] === algorithm
 			);
 		case "OKP":
-			return isSupportedOkpSigningCurve(key.crv) && key.alg === "EdDSA";
+			return isSupportedOkpSigningCurve(key.crv) && algorithm === "EdDSA";
+		case "AKP":
+			return algorithm.startsWith("ML-DSA-");
 		default:
 			return false;
 	}
+}
+
+/**
+ * Whether the key can sign an assertion with one of `algorithms`. A key that
+ * declares `alg` is usable only with that algorithm (RFC 7517 §4.4).
+ */
+function hasUsableAlgorithm(
+	key: Record<string, unknown>,
+	algorithms: readonly ClientAssertionSigningAlgorithm[],
+): boolean {
+	if (key.alg === undefined) {
+		return algorithms.some((algorithm) => canSignWith(key, algorithm));
+	}
+	const algorithm = algorithms.find((candidate) => candidate === key.alg);
+	return algorithm !== undefined && canSignWith(key, algorithm);
 }
 
 /**
@@ -120,12 +163,14 @@ function hasSupportedPrivateKeyJwtAlgorithm(
  *
  * This boundary accepts only the RFC 7517 `{ keys: [...] }` representation.
  * It performs no I/O and returns the validated set for downstream JOSE
- * verification.
+ * verification. A key counts only when it can sign with one of `algorithms`,
+ * which defaults to every algorithm `assertionSigningAlgorithms` can enable.
  *
  * @internal
  */
 export function validatePublicClientJwks(
 	input: unknown,
+	algorithms: readonly ClientAssertionSigningAlgorithm[] = CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 ): PublicClientJwksValidationResult {
 	const keys =
 		isRecord(input) && Array.isArray(input.keys) ? input.keys : undefined;
@@ -137,52 +182,48 @@ export function validatePublicClientJwks(
 		};
 	}
 
-	for (const key of keys) {
-		if (!isRecord(key)) {
-			return {
-				valid: false,
-				error:
-					"jwks keys must be supported public JWKs with required key parameters",
-			};
-		}
-		if (
-			key.kty === "oct" ||
-			"k" in key ||
-			PRIVATE_JWK_MEMBER_NAMES.some((name) => name in key)
-		) {
-			return {
-				valid: false,
-				error: "jwks must contain only public asymmetric keys",
-			};
-		}
-		if (!isSupportedPublicJwk(key)) {
-			return {
-				valid: false,
-				error:
-					"jwks keys must be supported public JWKs with required key parameters",
-			};
-		}
-		if (!hasSupportedPrivateKeyJwtAlgorithm(key)) {
-			return {
-				valid: false,
-				error:
-					"jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve",
-			};
-		}
+	if (!keys.every(isRecord)) {
+		return {
+			valid: false,
+			error:
+				"jwks keys must be supported public JWKs with required key parameters",
+		};
+	}
+	if (keys.some((key) => key.kty === "oct" || hasPrivateJwkMember(key))) {
+		return {
+			valid: false,
+			error: "jwks must contain only public asymmetric keys",
+		};
 	}
 
+	// Keys this server cannot use are skipped, so a client can publish keys for
+	// other algorithms beside the ones it signs with here.
+	const supportedKeys = keys.filter(
+		(key) => isSupportedPublicJwk(key) && hasUsableAlgorithm(key, algorithms),
+	);
+	if (!supportedKeys.length) {
+		return {
+			valid: false,
+			error: keys.some(isSupportedPublicJwk)
+				? "jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve"
+				: "jwks keys must be supported public JWKs with required key parameters",
+		};
+	}
 	return {
 		valid: true,
-		jwks: { keys } as JSONWebKeySet,
+		jwks: { keys: supportedKeys } as JSONWebKeySet,
 	};
 }
 
 /**
  * Throws `invalid_client_metadata` unless `jwks` is a public JWK Set that
- * {@link validatePublicClientJwks} accepts.
+ * {@link validatePublicClientJwks} accepts for `algorithms`.
  */
-export function assertValidClientJwks(jwks: ClientJwks) {
-	const result = validatePublicClientJwks(jwks);
+export function assertValidClientJwks(
+	jwks: ClientJwks,
+	algorithms?: readonly ClientAssertionSigningAlgorithm[],
+) {
+	const result = validatePublicClientJwks(jwks, algorithms);
 	if (!result.valid) {
 		throw new APIError("BAD_REQUEST", {
 			error: "invalid_client_metadata",

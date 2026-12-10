@@ -22,12 +22,22 @@ let warnedSerialDeterministicId = false;
  * base64url digest is still replaced by a database number, so the record is
  * not single use; this logs a warning once per process.
  *
+ * When the adapter reports an ObjectId id column for `model` (Prisma with
+ * `@db.ObjectId`), the first 12 bytes become 24 hex characters, the only id
+ * that column accepts. Every other column keeps the base64url digest.
+ *
  * @internal Shared by Better Auth packages; not a supported public API.
  * @param digest - A hash of the guarded value, at least 16 bytes long.
+ * @param target - The adapter the record is written through and its model.
+ * Optional so plugins built against an older core keep working.
  */
 export function encodeDeterministicId(
 	digest: Uint8Array,
 	options: Pick<BetterAuthOptions, "advanced">,
+	target?: {
+		adapter: { options?: Record<string, unknown> | undefined };
+		model: string;
+	},
 ): string {
 	const generateId = options.advanced?.database?.generateId;
 	if (generateId === "serial" && !warnedSerialDeterministicId) {
@@ -40,6 +50,10 @@ export function encodeDeterministicId(
 			'Single-use checks (such as SAML assertion IDs, DPoP proofs, and private_key_jwt assertions) need string ids and are not enforced with `advanced.database.generateId: "serial"`.',
 		);
 	}
+	const usesObjectIdKey = target?.adapter.options?.usesObjectIdKey;
+	if (typeof usesObjectIdKey === "function" && usesObjectIdKey(target?.model)) {
+		return hex.encode(digest.slice(0, 12));
+	}
 	if (generateId !== "uuid") {
 		return base64Url.encode(digest, { padding: false });
 	}
@@ -48,6 +62,31 @@ export function encodeDeterministicId(
 	bytes[8] = (bytes[8]! & 0x3f) | 0x80;
 	const value = hex.encode(bytes);
 	return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}`;
+}
+
+/**
+ * Lists the ids a derived record may be stored under, in the order to try
+ * them, starting with the `encodeDeterministicId` id that earlier releases
+ * stored.
+ *
+ * A base64url id of a full digest is 43 characters, longer than the
+ * `varchar(36)` id column the CLI generates for MySQL and SQL Server, so it is
+ * followed by its first 36 characters. Those characters are the id those
+ * databases keep when they truncate instead of rejecting, and the id a newer
+ * release stores where the full id is rejected. Every other database keeps the
+ * full id, so releases that predate the shorter id still collide with it.
+ *
+ * @internal Shared by Better Auth packages; not a supported public API.
+ */
+export function encodeDeterministicIdCandidates(
+	...args: Parameters<typeof encodeDeterministicId>
+): [string] | [string, string] {
+	const id = encodeDeterministicId(...args);
+	// A serial id column never holds a derived id, and looking up a string
+	// prefix there fails on databases that type-check the integer.
+	return id.length > 36 && args[1].advanced?.database?.generateId !== "serial"
+		? [id, id.slice(0, 36)]
+		: [id];
 }
 
 export const initGetIdField = ({

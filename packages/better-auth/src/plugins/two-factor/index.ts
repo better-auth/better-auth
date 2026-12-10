@@ -15,13 +15,13 @@ import {
 	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "../../api";
-import { isSessionOutsideStore } from "../../api/state/session-source";
 import {
 	deleteSessionCookie,
 	expireCookie,
-	setSessionCookie,
+	getSignedCookie,
 } from "../../cookies";
-import { symmetricEncrypt } from "../../crypto";
+import { verifyWithSecrets } from "../../crypto";
+import { getHmacKey } from "../../crypto/hmac-key";
 import { generateRandomString } from "../../crypto/random";
 import { mergeSchema } from "../../db/schema";
 import { shouldRequirePassword, validatePassword } from "../../utils/password";
@@ -36,7 +36,8 @@ import {
 import { TWO_FACTOR_ERROR_CODES } from "./error-code";
 import { otp2fa } from "./otp";
 import { schema } from "./schema";
-import { totp2fa } from "./totp";
+import { replaceSession } from "./session";
+import { encodeTOTPSecret, resolveTOTPOptions, totp2fa } from "./totp";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -68,7 +69,7 @@ async function readSignInTwoFactorState(
 	trustDeviceMaxAge: number,
 ) {
 	const data = ctx.context.newSession;
-	if (!signInPaths.has(ctx.path) || !data?.user.twoFactorEnabled) {
+	if (!data?.user.twoFactorEnabled) {
 		return {
 			requiresTwoFactor: false,
 			trustDeviceCookie: null,
@@ -78,10 +79,7 @@ async function readSignInTwoFactorState(
 		maxAge: trustDeviceMaxAge,
 	});
 	// Check for trust device cookie
-	const trustDeviceCookie = await ctx.getSignedCookie(
-		cookie.name,
-		ctx.context.secret,
-	);
+	const trustDeviceCookie = await getSignedCookie(ctx, cookie.name);
 	if (!trustDeviceCookie) {
 		return {
 			requiresTwoFactor: true,
@@ -95,11 +93,16 @@ async function readSignInTwoFactorState(
 			trustDeviceCookie,
 		};
 	}
-	const expectedToken = await createHMAC("SHA-256", "base64urlnopad").sign(
-		ctx.context.secret,
-		`${data.user.id}!${trustIdentifier}`,
+	const tokenIsValid = await verifyWithSecrets(
+		ctx.context.secretConfig,
+		async (secret) =>
+			(await createHMAC("SHA-256", "base64urlnopad").verify(
+				await getHmacKey(secret),
+				`${data.user.id}!${trustIdentifier}`,
+				token,
+			)) || false,
 	);
-	if (token !== expectedToken) {
+	if (!tokenIsValid) {
 		return {
 			requiresTwoFactor: true,
 			trustDeviceCookie,
@@ -182,6 +185,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 	}
 
 	async function shouldRequireTwoFactor(ctx: GenericEndpointContext) {
+		// Only the built-in sign-in paths are gated by the after hook
+		if (!signInPaths.has(ctx.path)) {
+			return false;
+		}
 		return (await getSignInTwoFactorState(ctx)).requiresTwoFactor;
 	}
 
@@ -262,12 +269,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 				},
 				async (ctx) => {
 					// Enabling replaces the session, so a cached cookie must not outlive a
-					// revocation. Sessions built outside the store have no row to re-read.
-					const session = (await isSessionOutsideStore(
-						ctx.context.session.session.token,
-					))
-						? ctx.context.session
-						: await getAuthoritativeSessionFromCtx(ctx);
+					// revocation. API-key sessions are verified on every request instead.
+					const session = await getAuthoritativeSessionFromCtx(ctx, {
+						allowOutsideStore: true,
+					});
 					if (!session) {
 						throw APIError.from("UNAUTHORIZED", {
 							message: "Unauthorized",
@@ -320,18 +325,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 								twoFactorEnabled: true,
 							},
 						);
-						const newSession = await ctx.context.internalAdapter.createSession(
-							updatedUser.id,
-							false,
-							ctx.context.session.session,
-						);
-						await setSessionCookie(ctx, {
-							session: newSession,
-							user: updatedUser,
-						});
-						await ctx.context.internalAdapter.deleteSession(
-							ctx.context.session.session.token,
-						);
+						await replaceSession(ctx, ctx.context.session.session, updatedUser);
 						return ctx.json({ method: "otp" as const });
 					}
 
@@ -351,10 +345,11 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						backupCodeOptions,
 					);
 					const secret = generateRandomString(32);
-					const encryptedSecret = await symmetricEncrypt({
-						key: ctx.context.secretConfig,
-						data: secret,
-					});
+					const encryptedSecret = await encodeTOTPSecret(
+						ctx,
+						secret,
+						options?.totpOptions,
+					);
 					if (options?.skipVerificationOnEnable) {
 						const updatedUser = await ctx.context.internalAdapter.updateUser(
 							user.id,
@@ -362,18 +357,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 								twoFactorEnabled: true,
 							},
 						);
-						const newSession = await ctx.context.internalAdapter.createSession(
-							updatedUser.id,
-							false,
-							ctx.context.session.session,
-						);
-						await setSessionCookie(ctx, {
-							session: newSession,
-							user: updatedUser,
-						});
-						await ctx.context.internalAdapter.deleteSession(
-							ctx.context.session.session.token,
-						);
+						await replaceSession(ctx, ctx.context.session.session, updatedUser);
 					}
 					const totpData = {
 						secret: encryptedSecret,
@@ -392,10 +376,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							data: { ...totpData, userId: user.id },
 						});
 					}
-					const totpURI = createOTP(secret, {
-						digits: options?.totpOptions?.digits || 6,
-						period: options?.totpOptions?.period,
-					}).url(issuer || options?.issuer || ctx.context.appName, user.email);
+					const totpURI = createOTP(
+						secret,
+						resolveTOTPOptions(options?.totpOptions),
+					).url(issuer || options?.issuer || ctx.context.appName, user.email);
 					return ctx.json({
 						method: "totp" as const,
 						totpURI,
@@ -494,31 +478,16 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							},
 						],
 					});
-					const newSession = await ctx.context.internalAdapter.createSession(
-						updatedUser.id,
-						false,
-						ctx.context.session.session,
-					);
-					/**
-					 * Update the session cookie with the new user data
-					 */
-					await setSessionCookie(ctx, {
-						session: newSession,
-						user: updatedUser,
-					});
-					//remove current session
-					await ctx.context.internalAdapter.deleteSession(
-						ctx.context.session.session.token,
-					);
+					await replaceSession(ctx, ctx.context.session.session, updatedUser);
 					const disableTrustCookie = ctx.context.createAuthCookie(
 						TRUST_DEVICE_COOKIE_NAME,
 						{
 							maxAge: trustDeviceMaxAge,
 						},
 					);
-					const disableTrustValue = await ctx.getSignedCookie(
+					const disableTrustValue = await getSignedCookie(
+						ctx,
 						disableTrustCookie.name,
-						ctx.context.secret,
 					);
 					if (disableTrustValue) {
 						const [, trustId] = disableTrustValue.split("!");
@@ -563,14 +532,20 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 								"SHA-256",
 								"base64urlnopad",
 							).sign(
-								ctx.context.secret,
+								await getHmacKey(ctx.context.secret),
 								`${data.user.id}!${newTrustIdentifier}`,
 							);
-							await ctx.context.internalAdapter.createVerificationValue({
-								value: data.user.id,
-								identifier: newTrustIdentifier,
-								expiresAt: new Date(Date.now() + trustDeviceMaxAge * 1000),
-							});
+							const trustRecord =
+								await ctx.context.internalAdapter.createVerificationValue({
+									value: data.user.id,
+									identifier: newTrustIdentifier,
+									expiresAt: new Date(Date.now() + trustDeviceMaxAge * 1000),
+								});
+							// A vetoed record leaves the device untrusted from now on.
+							if (!trustRecord) {
+								expireCookie(ctx, trustDeviceCookieAttrs);
+								return;
+							}
 							const newTrustDeviceCookie = ctx.context.createAuthCookie(
 								TRUST_DEVICE_COOKIE_NAME,
 								{
@@ -612,19 +587,48 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						);
 						const identifier = `2fa-${generateRandomString(20)}`;
 						const expiresAt = new Date(Date.now() + maxAge * 1000);
-						await ctx.context.internalAdapter.createVerificationValue({
-							value: data.user.id,
-							identifier,
-							expiresAt,
-						});
+						const challenge =
+							await ctx.context.internalAdapter.createVerificationValue({
+								value: data.user.id,
+								identifier,
+								expiresAt,
+							});
+						if (!challenge) {
+							throw APIError.from(
+								"INTERNAL_SERVER_ERROR",
+								BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+							);
+						}
+						const userTwoFactor =
+							await ctx.context.adapter.findOne<TwoFactorTable>({
+								model: opts.twoFactorTable,
+								where: [
+									{
+										field: "userId",
+										value: data.user.id,
+									},
+								],
+							});
 						// Per-challenge attempt counter, consumed atomically by
 						// verify-totp and verify-backup-code as the race gate so a
 						// concurrent burst cannot exceed the budget.
-						await ctx.context.internalAdapter.createVerificationValue({
-							value: "0",
-							identifier: `2fa-attempts-${identifier}`,
-							expiresAt,
-						});
+						const attemptCounter =
+							await ctx.context.internalAdapter.createVerificationValue({
+								value: "0",
+								identifier: `2fa-attempts-${identifier}`,
+								expiresAt,
+							});
+						// Only TOTP and backup codes, which need a twoFactor row, use the
+						// counter. OTP tracks attempts in its own record.
+						if (!attemptCounter && userTwoFactor) {
+							await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+								identifier,
+							);
+							throw APIError.from(
+								"INTERNAL_SERVER_ERROR",
+								BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+							);
+						}
 						await ctx.setSignedCookie(
 							twoFactorCookie.name,
 							identifier,
@@ -637,20 +641,12 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						 * totp requires per-user setup, so we check
 						 * that the user actually has a secret stored.
 						 */
-						if (!options?.totpOptions?.disable) {
-							const userTotpSecret =
-								await ctx.context.adapter.findOne<TwoFactorTable>({
-									model: opts.twoFactorTable,
-									where: [
-										{
-											field: "userId",
-											value: data.user.id,
-										},
-									],
-								});
-							if (userTotpSecret && userTotpSecret.verified !== false) {
-								twoFactorMethods.push("totp");
-							}
+						if (
+							!options?.totpOptions?.disable &&
+							userTwoFactor &&
+							userTwoFactor.verified !== false
+						) {
+							twoFactorMethods.push("totp");
 						}
 
 						/**

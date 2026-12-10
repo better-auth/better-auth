@@ -1,5 +1,6 @@
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
-import { describe, expect, it, vi } from "vitest";
+import { SignJWT } from "jose";
+import { assert, describe, expect, it, vi } from "vitest";
 import { parseSetCookieHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
 
@@ -742,3 +743,63 @@ describe("sign-in password length", async () => {
 		expect(verify).not.toHaveBeenCalled();
 	});
 });
+
+it.each([
+	["profile-subject", false],
+	["token-subject", true],
+	[undefined, true],
+])(
+	"binds the ID token to a provider profile with subject %s",
+	async (sub, valid) => {
+		const token = await new SignJWT({ sub: "token-subject" })
+			.setProtectedHeader({ alg: "HS256" })
+			.sign(new Uint8Array(32));
+		const getUserInfo = vi.fn();
+		const { auth } = await getTestInstance({
+			socialProviders: {
+				microsoft: {
+					clientId: "test",
+					clientSecret: "test",
+					verifyIdToken: async (value) => value === token,
+					getUserInfo,
+				},
+			},
+		});
+
+		getUserInfo.mockResolvedValue({
+			user: {
+				name: "Profile",
+				email: "profile@example.com",
+				emailVerified: true,
+			},
+			data: { oid: "profile-oid", sub },
+		});
+		const result = auth.api.signInSocial({
+			body: {
+				provider: "microsoft",
+				idToken: { token, accessToken: "profile-access" },
+			},
+		});
+		if (valid) {
+			const signedIn = await result;
+			assert("user" in signedIn);
+			expect(signedIn.user.email).toBe("profile@example.com");
+			const context = await auth.$context;
+			expect(
+				await context.internalAdapter.findAccounts(signedIn.user.id),
+			).toEqual([
+				expect.objectContaining({
+					providerId: "microsoft",
+					accountId: "profile-oid",
+				}),
+			]);
+		} else {
+			await expect(result).rejects.toMatchObject({
+				body: { code: BASE_ERROR_CODES.INVALID_TOKEN.code },
+			});
+		}
+		expect(getUserInfo).toHaveBeenCalledWith(
+			expect.objectContaining({ accessToken: "profile-access" }),
+		);
+	},
+);

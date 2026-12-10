@@ -1,6 +1,5 @@
 import type { AuthContext, BetterAuthOptions } from "@better-auth/core";
 import { runWithAdapter } from "@better-auth/core/context";
-import { SchemaMismatchError } from "@better-auth/core/db/internal";
 import { BASE_ERROR_CODES, BetterAuthError } from "@better-auth/core/error";
 import { getEndpoints, router } from "../api";
 import {
@@ -23,16 +22,6 @@ export const createBetterAuth = <Options extends BetterAuthOptions>(
 			ctx.logger[level](
 				`Schema validation is not available for adapter "${ctx.adapter.id}". Skipping schema validation. Database operations will proceed normally.`,
 			);
-		}
-		const pendingSchemaCheck = ctx.checkSchema?.();
-		if (pendingSchemaCheck) {
-			void pendingSchemaCheck.catch((error: unknown) => {
-				ctx.logger.error(
-					error instanceof SchemaMismatchError
-						? error.message
-						: "Could not validate the database schema. Check your database connection.",
-				);
-			});
 		}
 		return ctx;
 	});
@@ -87,6 +76,7 @@ export const createBetterAuth = <Options extends BetterAuthOptions>(
 					);
 				}
 				handlerCtx.baseURL = baseURL;
+				handlerCtx.baseURLSource = "inferred";
 				handlerCtx.options = {
 					...ctx.options,
 					baseURL: getOrigin(baseURL) || undefined,
@@ -94,10 +84,18 @@ export const createBetterAuth = <Options extends BetterAuthOptions>(
 				trustOptions = handlerCtx.options;
 			}
 
-			handlerCtx.trustedOrigins = await getTrustedOrigins(
-				trustOptions,
-				request,
-			);
+			const { trustedOrigins, configuredTrustedOrigins } =
+				await getTrustedOrigins(
+					ctx.baseURLSource === "inferred"
+						? { ...ctx.options, baseURL: undefined }
+						: ctx.options,
+					request,
+				);
+			handlerCtx.trustedOrigins = trustedOrigins;
+			handlerCtx.configuredTrustedOrigins = configuredTrustedOrigins;
+			if (handlerCtx.baseURLSource === "inferred") {
+				handlerCtx.trustedOrigins.unshift(new URL(handlerCtx.baseURL).origin);
+			}
 			handlerCtx.trustedProviders = await getTrustedProviders(
 				trustOptions,
 				request,
