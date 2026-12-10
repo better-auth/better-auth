@@ -48,6 +48,13 @@ function mergeBeforeHookData<T extends Record<string, unknown>>(
 	return next as T;
 }
 
+function hasDefinedField(data: unknown): boolean {
+	if (data === null || typeof data !== "object") {
+		return false;
+	}
+	return Object.values(data).some((value) => value !== undefined);
+}
+
 export function getWithHooks(
 	adapter: DBAdapter<BetterAuthOptions>,
 	ctx: {
@@ -149,6 +156,7 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
+		let hookPatched = false;
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.before;
@@ -169,6 +177,7 @@ export function getWithHooks(
 				}
 				const patch = extractBeforeHookData(result);
 				if (patch) {
+					hookPatched = true;
 					actualData = mergeBeforeHookData(actualData, patch);
 				}
 			}
@@ -177,6 +186,17 @@ export function getWithHooks(
 		const validated = await validateWrite?.(actualData);
 		if (validated) {
 			actualData = validated;
+		}
+
+		if (
+			hookPatched &&
+			(!customUpdateFn || customUpdateFn.executeMainFn) &&
+			!hasDefinedField(actualData)
+		) {
+			return (await getCurrentAdapter(adapter)).findOne<T>({
+				model,
+				where,
+			});
 		}
 
 		const customUpdated = customUpdateFn?.fn
@@ -240,6 +260,7 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
+		let hookPatched = false;
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.before;
@@ -260,9 +281,18 @@ export function getWithHooks(
 				}
 				const patch = extractBeforeHookData(result);
 				if (patch) {
+					hookPatched = true;
 					actualData = mergeBeforeHookData(actualData, patch);
 				}
 			}
+		}
+
+		if (
+			hookPatched &&
+			(!customUpdateFn || customUpdateFn.executeMainFn) &&
+			!hasDefinedField(actualData)
+		) {
+			return 0;
 		}
 
 		const customUpdated = customUpdateFn

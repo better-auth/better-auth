@@ -546,4 +546,78 @@ describe("db", async () => {
 		});
 		expect(updated?.name).toBe("After");
 	});
+
+	it("short-circuits empty update payloads when a before hook strips every field", async () => {
+		const userAfter = vi.fn();
+		const accountAfter = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					user: {
+						update: {
+							async before() {
+								return {
+									data: {
+										name: undefined,
+									},
+								};
+							},
+							async after(user) {
+								userAfter(user);
+							},
+						},
+					},
+					account: {
+						update: {
+							async before() {
+								return {
+									data: {
+										password: undefined,
+									},
+								};
+							},
+							async after(account) {
+								accountAfter(account);
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.createUser(
+			{ email: "empty-update@test.com", name: "Original" },
+			{ method: "test" },
+		);
+		await ctx.internalAdapter.createAccount({
+			userId: created.id,
+			providerId: "credential",
+			accountId: created.id,
+			password: "original-password",
+		});
+
+		const updateSpy = vi.spyOn(ctx.adapter, "update");
+		const updateManySpy = vi.spyOn(ctx.adapter, "updateMany");
+
+		const updatedUser = await ctx.internalAdapter.updateUser(created.id, {
+			name: "Stripped",
+		});
+		expect(updateSpy).not.toHaveBeenCalled();
+		expect(userAfter).not.toHaveBeenCalled();
+		expect(updatedUser?.name).toBe("Original");
+
+		await ctx.internalAdapter.updatePassword(created.id, "stripped-password");
+		expect(updateManySpy).not.toHaveBeenCalled();
+		expect(accountAfter).not.toHaveBeenCalled();
+
+		const credential = await ctx.internalAdapter.findCredentialAccount(
+			created.id,
+		);
+		expect(credential?.password).toBe("original-password");
+
+		updateSpy.mockRestore();
+		updateManySpy.mockRestore();
+	});
 });
