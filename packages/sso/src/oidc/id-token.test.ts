@@ -470,7 +470,7 @@ describe("OIDC JWKS failure cooldown", async () => {
 		await expect(validate(unknownKid, cache)).rejects.toThrow("fetch failed");
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 
-		// Still inside the 30 s window: skipped without extending failedAt.
+		// Still inside the 30 s window: skipped without a new attempt.
 		vi.setSystemTime(Date.now() + 15_000);
 		await expect(validate(unknownKid, cache)).rejects.toThrow();
 		expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -489,7 +489,10 @@ describe("OIDC JWKS failure cooldown", async () => {
 			payload: { sub: "user-1" },
 		});
 		expect(fetchMock).toHaveBeenCalledTimes(4);
-		expect(cache.get(endpoint)?.failedAt).toBeUndefined();
+		const recovered = cache.get(endpoint);
+		expect(recovered?.jwks.uat).toBeGreaterThanOrEqual(
+			recovered?.attemptedAt ?? Number.POSITIVE_INFINITY,
+		);
 	});
 
 	it("fetches on every attempt when no keys are cached and the endpoint is down", async () => {

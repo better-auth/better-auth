@@ -428,7 +428,7 @@ const JWKS_FAILURE_COOLDOWN_MS = 30_000;
 
 interface OIDCJWKSCacheEntry {
 	jwks: JWKSCacheInput;
-	failedAt?: number;
+	attemptedAt?: number;
 }
 
 /**
@@ -477,84 +477,30 @@ function getCachedJWKS(
 	return entry;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isValidJWKSBody(value: unknown): boolean {
-	return (
-		isPlainObject(value) &&
-		Array.isArray(value.keys) &&
-		value.keys.every(isPlainObject)
-	);
-}
-
-function hasCachedKeys(entry: OIDCJWKSCacheEntry, now: number): boolean {
-	return (
-		entry.jwks.jwks !== undefined &&
-		typeof entry.jwks.uat === "number" &&
-		now - entry.jwks.uat < JWKS_CACHE_MAX_AGE_MS
-	);
-}
-
-async function fetchCachedJWKS(
+/**
+ * Refuses a fetch within the cooldown of the previous attempt while fresh keys
+ * are cached. jose applies its cooldown only after a successful fetch (`uat`),
+ * so without this check a down endpoint is fetched again on every unknown
+ * `kid` or failed signature.
+ */
+function fetchJWKSOutsideFailureCooldown(
 	entry: OIDCJWKSCacheEntry,
 	url: string,
 	init: RequestInit,
 	isTrustedOrigin: (url: string) => boolean,
 ): Promise<Response> {
-	// jose stamps freshness only after a successful fetch, so enforce a
-	// failure cooldown here while usable cached keys remain.
 	const now = Date.now();
+	const { uat } = entry.jwks;
 	if (
-		hasCachedKeys(entry, now) &&
-		entry.failedAt !== undefined &&
-		now >= entry.failedAt &&
-		now - entry.failedAt < JWKS_FAILURE_COOLDOWN_MS
+		typeof uat === "number" &&
+		now - uat < JWKS_CACHE_MAX_AGE_MS &&
+		entry.attemptedAt !== undefined &&
+		now - entry.attemptedAt < JWKS_FAILURE_COOLDOWN_MS
 	) {
 		throw new errors.JOSEError("JWKS fetch is cooling down after a failure");
 	}
-	let response: Response;
-	let bodyText: string;
-	try {
-		response = await fetchOIDCEndpointResponse(
-			"jwksEndpoint",
-			url,
-			init,
-			isTrustedOrigin,
-		);
-		if (response.status !== 200) {
-			entry.failedAt = Date.now();
-			await response.body?.cancel().catch(() => {});
-			return response;
-		}
-		bodyText = await response.text();
-	} catch (error) {
-		entry.failedAt = Date.now();
-		throw error;
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(bodyText);
-	} catch {
-		entry.failedAt = Date.now();
-		return new Response(bodyText, {
-			status: response.status,
-			statusText: response.statusText,
-		});
-	}
-	if (!isValidJWKSBody(parsed)) {
-		entry.failedAt = Date.now();
-		return new Response(bodyText, {
-			status: response.status,
-			statusText: response.statusText,
-		});
-	}
-	entry.failedAt = undefined;
-	return new Response(bodyText, {
-		status: response.status,
-		statusText: response.statusText,
-	});
+	entry.attemptedAt = now;
+	return fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin);
 }
 
 /**
@@ -581,7 +527,7 @@ export async function validateOIDCIdToken(
 		cooldownDuration: JWKS_FAILURE_COOLDOWN_MS,
 		[jwksCache]: entry.jwks,
 		[customFetch]: (url, init) =>
-			fetchCachedJWKS(entry, url, init, isTrustedOrigin),
+			fetchJWKSOutsideFailureCooldown(entry, url, init, isTrustedOrigin),
 	});
 	const verify = () =>
 		verifyIdToken(token, {
