@@ -4,7 +4,7 @@ import type Stripe from "stripe";
 import { customerMetadata, subscriptionMetadata } from "./metadata";
 import type { CustomerType, StripeOptions, Subscription } from "./types";
 import {
-	isActiveOrTrialing,
+	activeOrTrialingStatusWhere,
 	isPendingCancel,
 	isStripePendingCancel,
 	resolvePlanItem,
@@ -354,11 +354,16 @@ export async function onSubscriptionUpdated(
 			const subs = await ctx.context.adapter.findMany<Subscription>({
 				model: "subscription",
 				where: [{ field: "stripeCustomerId", value: customerId }],
+				limit: 2,
 			});
 			if (subs.length > 1) {
-				const activeSub = subs.find((sub: Subscription) =>
-					isActiveOrTrialing(sub),
-				);
+				const activeSub = await ctx.context.adapter.findOne<Subscription>({
+					model: "subscription",
+					where: [
+						{ field: "stripeCustomerId", value: customerId },
+						activeOrTrialingStatusWhere,
+					],
+				});
 				if (!activeSub) {
 					ctx.context.logger.warn(
 						`Stripe webhook error: Multiple subscriptions found for customerId: ${customerId} and no active subscription is found`,
