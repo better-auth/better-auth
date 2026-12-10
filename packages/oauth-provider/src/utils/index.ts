@@ -508,7 +508,7 @@ const defaultHasher = async (value: string) => {
  *
  * @internal
  */
-export function getClientSecretStorage(opts: OAuthOptions<Scope[]>) {
+function getClientSecretStorage(opts: OAuthOptions<Scope[]>) {
 	return (
 		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed")
 	);

@@ -285,7 +285,7 @@ To limit a JWT access token, keep `accessTokenExpiresIn` short or end the user's
 To run without the [JWT plugin](/docs/plugins/jwt), set `disableJwtPlugin: true`:
 
 * Access tokens are always opaque, even when a `resource` is requested. The requested resources are still bound to the token and returned by introspection.
-* ID tokens are signed with HS256 using the full `client_secret` as issued, including any configured `prefix.clientSecret`. Public clients have no secret and get no ID token. They can still call UserInfo with the access token.
+* ID tokens are signed with HS256 using the full `client_secret` as issued, including any configured `prefix.clientSecret`. Earlier releases left the prefix out of the key, so after upgrading, ID tokens they issued no longer verify as an `id_token_hint`, and browser logouts with them show the confirmation page. Public clients have no secret and get no ID token. They can still call UserInfo with the access token.
 * `storeClientSecret` defaults to `"encrypted"`, since the secret must be readable to sign ID tokens.
 
 ```ts title="auth.ts"
