@@ -113,7 +113,6 @@ export const electronToken = (_opts: ElectronOptions) =>
 			}
 			const sessions = await ctx.context.internalAdapter.listSessions(
 				tokenRecord.userId,
-				{ onlyActiveSessions: true },
 			);
 			const now = Date.now();
 			const sourceSessionHashes = await Promise.all(
