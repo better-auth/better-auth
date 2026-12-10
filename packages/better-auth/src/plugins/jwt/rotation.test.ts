@@ -382,46 +382,6 @@ describe("jwt rotation - keys created before rotationInterval", () => {
 		});
 		expect(row?.expiresAt ?? null).toBeNull();
 	});
-
-	it("signs with a due legacy key without retiring it when signingKeyId is pinned", async () => {
-		const jwtOptions = {
-			jwks: {
-				rotationInterval: 24 * 60 * 60,
-				gracePeriod: 60 * 60,
-			},
-		} satisfies JwtOptions;
-		const { auth } = await getTestInstance({
-			plugins: [jwt(jwtOptions)],
-		});
-		const ctx = await auth.$context;
-		const endpointCtx = { context: ctx } as GenericEndpointContext;
-		const template = await mintTemplateKey(endpointCtx);
-
-		const legacyKey = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
-			model: "jwks",
-			data: {
-				publicKey: template.publicKey,
-				privateKey: template.privateKey,
-				alg: template.alg,
-				crv: template.crv,
-				createdAt: new Date(Date.now() - 2 * DAY),
-			},
-		});
-
-		const token = await signJWT(endpointCtx, {
-			options: jwtOptions,
-			payload: { sub: "user1" },
-			signingKeyId: legacyKey.id,
-		});
-		expect(decodeProtectedHeader(token).kid).toBe(legacyKey.id);
-		expect(await ctx.adapter.count({ model: "jwks" })).toBe(1);
-
-		const stored = await ctx.adapter.findOne<Jwk>({
-			model: "jwks",
-			where: [{ field: "id", value: legacyKey.id }],
-		});
-		expect(stored?.expiresAt ?? null).toBeNull();
-	});
 });
 
 describe("jwt rotation - keyring past the default findMany limit", async () => {

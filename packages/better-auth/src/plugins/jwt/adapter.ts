@@ -372,10 +372,7 @@ export const getJwksAdapter = (
 		 * created. Guarded on `expiresAt === null` so concurrent signers only
 		 * retire the key once.
 		 */
-		retireKey: async (_ctx: GenericEndpointContext, id: string, at: Date) => {
-			if (options?.adapter?.getJwks || options?.adapter?.createJwk) {
-				return;
-			}
+		retireKey: async (id: string, at: Date) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
 			await adapter.update<Jwk>({
 				model: "jwks",

@@ -113,7 +113,7 @@ async function retireIfDueLegacyKey(
 	}
 	const nowMs = Date.now();
 	if (key.createdAt.getTime() + rotationInterval * 1000 <= nowMs) {
-		await adapter.retireKey(ctx, key.id, new Date(nowMs));
+		await adapter.retireKey(key.id, new Date(nowMs));
 		return undefined;
 	}
 	return key;
