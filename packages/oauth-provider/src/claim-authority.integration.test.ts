@@ -280,16 +280,25 @@ describe("opaque introspection — per-resource customClaims parity", async () =
  * @see https://better-auth.com/docs/reference/options#advanced
  */
 describe("opaque introspection — per-resource customClaims beyond defaultFindManyLimit", async () => {
-	const r1 = "https://api.example.com/claims-1";
-	const r2 = "https://api.example.com/claims-2";
-	const r3 = "https://api.example.com/claims-3";
+	const resource1 = "https://api.example.com/claims-1";
+	const resource2 = "https://api.example.com/claims-2";
+	const resource3 = "https://api.example.com/claims-3";
 	const harness = await bootHarness(
 		{
 			disableJwtPlugin: true,
 			resources: [
-				{ identifier: r1, customClaims: { first: "a", winner: "from-r1" } },
-				{ identifier: r2, customClaims: { second: "b", winner: "from-r2" } },
-				{ identifier: r3, customClaims: { third: "c", winner: "from-r3" } },
+				{
+					identifier: resource1,
+					customClaims: { first: "a", winner: "from-resource1" },
+				},
+				{
+					identifier: resource2,
+					customClaims: { second: "b", winner: "from-resource2" },
+				},
+				{
+					identifier: resource3,
+					customClaims: { third: "c", winner: "from-resource3" },
+				},
 			],
 		},
 		undefined,
@@ -303,7 +312,7 @@ describe("opaque introspection — per-resource customClaims beyond defaultFindM
 
 	it("merges customClaims from all 3 resources in order when defaultFindManyLimit is 2", async () => {
 		const token = await harness.mintToken(oauthClient, {
-			resource: [r1, r2, r3],
+			resource: [resource1, resource2, resource3],
 		});
 		const introspection = await harness.introspect({
 			token,
@@ -316,7 +325,7 @@ describe("opaque introspection — per-resource customClaims beyond defaultFindM
 		expect(data?.first).toBe("a");
 		expect(data?.second).toBe("b");
 		expect(data?.third).toBe("c");
-		expect(data?.winner).toBe("from-r3");
+		expect(data?.winner).toBe("from-resource3");
 	});
 });
 
