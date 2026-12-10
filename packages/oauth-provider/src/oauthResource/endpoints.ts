@@ -145,9 +145,31 @@ export async function listResourcesEndpoint(
 		);
 		if (resolved) combined.push(resolved);
 	}
-	for (const entry of configuredEntries) {
-		if (seenIdentifiers.has(entry.identifier)) continue;
-		const resolved = combineResource(null, entry);
+	// The unfiltered query is capped by the adapter's default limit, so look up
+	// configured identifiers it missed before treating them as config-only.
+	const unseen = configuredEntries.filter(
+		(entry) => !seenIdentifiers.has(entry.identifier),
+	);
+	const unseenRows = unseen.length
+		? await ctx.context.adapter.findMany<OAuthResource>({
+				model: resourceModel(opts),
+				where: [
+					{
+						field: "identifier",
+						operator: "in",
+						value: unseen.map((entry) => entry.identifier),
+					},
+				],
+			})
+		: [];
+	const unseenRowByIdentifier = new Map(
+		(unseenRows ?? []).map((row) => [row.identifier, row]),
+	);
+	for (const entry of unseen) {
+		const resolved = combineResource(
+			unseenRowByIdentifier.get(entry.identifier) ?? null,
+			entry,
+		);
 		if (resolved) combined.push(resolved);
 	}
 	return ctx.json(combined.map(toWireResource));

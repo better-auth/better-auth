@@ -3,7 +3,11 @@ import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProvider } from "../oauth";
-import { getResource, resolveResourcePolicy } from "../resources";
+import {
+	buildResourceRow,
+	getResource,
+	resolveResourcePolicy,
+} from "../resources";
 import type {
 	OAuthClientResource,
 	OAuthOptions,
@@ -1225,6 +1229,34 @@ describe("configured resources in admin endpoints", () => {
 			accessTokenTtl: 180,
 			allowedScopes: ["read"],
 			disabled: true,
+		});
+	});
+
+	it("list reads stored policy for configured resources beyond the default page", async () => {
+		const configuredId = "https://api.example.com/late-row";
+		const instance = await boot({ resources: [configuredId] });
+		const headers = await signedInHeaders(instance);
+		for (let i = 0; i < 100; i++) {
+			await instance.ctx.adapter.create({
+				model: "oauthResource",
+				data: buildResourceRow(
+					{ identifier: `https://filler-${i}.example.com` },
+					new Date(),
+				),
+			});
+		}
+		await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier: configuredId },
+			body: { disabled: true, allowedScopes: ["read"] },
+			headers,
+		});
+
+		const listed = (await instance.auth.api.adminListOAuthResources({
+			headers,
+		})) as OAuthResource[];
+		expect(listed.find((r) => r.identifier === configuredId)).toMatchObject({
+			disabled: true,
+			allowedScopes: ["read"],
 		});
 	});
 
