@@ -147,6 +147,7 @@ export const auth = betterAuth({
 Better Auth signs the client assertion with only `alg`, `typ`, and `kid` in its header. If the IdP needs another header parameter, such as an `x5t#S256` certificate thumbprint, or the key cannot leave your KMS, return `clientAssertion` instead of key material. Better Auth calls it with `{ clientId, tokenEndpoint, grantType }` and sends the returned JWT as `client_assertion`.
 
 ```ts title="auth.ts"
+import { sso } from "@better-auth/sso";
 import { SignJWT } from "jose";
 
 sso({
@@ -171,11 +172,12 @@ sso({
 Return either key material or `clientAssertion`. If `resolvePrivateKey` returns `clientAssertion` together with `privateKeyJwk` or `privateKeyPem`, sign-in fails with `invalid_provider` and the description `client_assertion_with_private_key`, and no token request is sent. With `clientAssertion`, Better Auth ignores the provider's `privateKeyId` and `privateKeyAlgorithm`.
 
 <Callout type="warn">
-  Better Auth sends the assertion you return without checking its `aud`, `exp`, `jti`, or `alg`. The registrant sets the provider's token endpoint, and the assertion goes there.
+  Better Auth sends the assertion you return without checking its `aud`, `exp`, `jti`, or `alg`. The registrant sets the provider's issuer, token endpoint, and client ID.
 
-  * Set `aud` to the `tokenEndpoint` you receive, as in the example, so the assertion works only at that endpoint.
-  * Look the key up by `providerId`, so one registrant cannot use another tenant's key.
-  * Return an externally issued assertion, such as a workload identity token, only for providers you control. Its audience does not depend on `tokenEndpoint`, so whoever runs that endpoint receives a token they can use elsewhere.
+  * Set `aud` to the `tokenEndpoint` you receive, as in the example. Better Auth sends the assertion to that same endpoint, which binds the assertion to its destination.
+  * If an IdP requires the issuer as `aud` ([RFC 10070](https://datatracker.ietf.org/doc/html/rfc10070), which updates RFC 7523), use an issuer audience only when you set or verified that provider's issuer and token endpoint. Otherwise, a registrant could set an honest issuer with their own token endpoint and receive an assertion valid at the honest provider.
+  * Look the key up by `providerId` and confirm that the provider belongs to the tenant the key was issued for. Otherwise, one registrant could use another tenant's key.
+  * Return an externally issued assertion, such as a workload identity token, only for providers you control. Its audience does not depend on `tokenEndpoint`. The recipient may be able to reuse the assertion wherever that audience is accepted.
 </Callout>
 
 ## Shared redirect URI
