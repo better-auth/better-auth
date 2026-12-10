@@ -3667,7 +3667,9 @@ describe("internal adapter test", async () => {
 				}
 				await adapter.create({
 					model: "session",
+					forceAllowId: true,
 					data: {
+						id: `veto-sess-${String(i).padStart(3, "0")}`,
 						userId: user.id,
 						token,
 						expiresAt: future,

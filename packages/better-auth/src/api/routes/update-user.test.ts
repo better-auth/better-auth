@@ -1096,9 +1096,13 @@ describe("delete user when a database statement fails", () => {
 		for (const spy of spies.splice(0)) spy.mockRestore();
 	});
 
-	async function deleteUserWithFailingStatement(failing: string | null) {
+	async function deleteUserWithFailingStatement(
+		failing: string | null,
+		extraOptions: Partial<BetterAuthOptions> = {},
+	) {
 		const { auth, client, db, signInWithTestUser } = await getTestInstance({
 			user: { deleteUser: { enabled: true } },
+			...extraOptions,
 		});
 		const { user, headers } = await signInWithTestUser();
 		const sessionsBefore = await db.findMany({
@@ -1122,6 +1126,7 @@ describe("delete user when a database statement fails", () => {
 			});
 		spies.push(spy);
 		const response = await client.deleteUser({ fetchOptions: { headers } });
+		spy.mockRestore();
 		return {
 			failed,
 			response,
@@ -1156,7 +1161,28 @@ describe("delete user when a database statement fails", () => {
 
 	it("fails and deletes nothing when the account lookup fails", async () => {
 		const result = await deleteUserWithFailingStatement(
-			'select "primary".* from (select * from "account" where "account"."userId" = ? limit ?) as "primary"',
+			'select "primary".* from (select * from "account" where "account"."userId" = ? order by "id" asc limit ? offset ?) as "primary" order by "id" asc',
+			{
+				databaseHooks: {
+					account: {
+						delete: {
+							after: async () => {},
+						},
+					},
+				},
+			},
+		);
+
+		expect(result.failed).toBe(true);
+		expect(result.response.error?.status).toBe(500);
+		expect(result.user).not.toBeNull();
+		expect(result.sessions).toHaveLength(result.sessionCount);
+		expect(result.accounts).toHaveLength(1);
+	});
+
+	it("fails and deletes nothing when the account delete fails", async () => {
+		const result = await deleteUserWithFailingStatement(
+			'delete from "account" where "account"."userId" = ?',
 		);
 
 		expect(result.failed).toBe(true);

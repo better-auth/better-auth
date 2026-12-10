@@ -453,8 +453,6 @@ async function deliverBackchannelLogoutTokens(
 	const logger = ctx.context.logger;
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
 	const iss = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
-	const iat = Math.floor(Date.now() / 1000);
-	const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 	// Resolve the signing key once and reuse it for every RP target. A custom
 	// remote signer (`jwt.sign`) owns its own key material, so skip resolution.
 	const resolvedKey = jwtPluginOptions?.jwt?.sign
@@ -478,6 +476,8 @@ async function deliverBackchannelLogoutTokens(
 					);
 					return;
 				}
+				const iat = Math.floor(Date.now() / 1000);
+				const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
 				const token = await signLogoutToken(
 					ctx,
