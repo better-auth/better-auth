@@ -1492,7 +1492,9 @@ describe("account", async () => {
 		await runWithUser(async () => {
 			const previousAccounts = await client.listAccounts();
 			expect(previousAccounts.data?.length).toBe(3);
-			const unlinkAccountId = previousAccounts.data![1]!.id;
+			const unlinkAccountId = previousAccounts.data!.find(
+				(account) => account.providerId === "google",
+			)!.id;
 			const unlinkRes = await client.unlinkAccount({
 				accountId: unlinkAccountId,
 			});
@@ -1515,7 +1517,9 @@ describe("account", async () => {
 					},
 				],
 			});
-			const unlinkAccountId = previousAccounts.data![0]!.id;
+			const unlinkAccountId = previousAccounts.data!.find(
+				(account) => account.providerId === "credential",
+			)!.id;
 			const unlinkRes = await client.unlinkAccount({
 				accountId: unlinkAccountId,
 			});
