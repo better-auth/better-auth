@@ -1,6 +1,9 @@
 import type { GenerateIdFn, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { runWithTransaction } from "@better-auth/core/context";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import {
@@ -829,10 +832,21 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 
 				const addedTeamIds: string[] = [];
 				let teamsCommitted = false;
+				const previousActiveOrganizationId =
+					session.session.activeOrganizationId ?? null;
+				const previousActiveTeamId =
+					(session.session as { activeTeamId?: string | null }).activeTeamId ??
+					null;
+				let activeTeamUpdated = false;
+				let activeOrgUpdated = false;
 				try {
 					if (teamIds.length > 0) {
 						await runWithTransaction(ctx.context.adapter, async () => {
 							for (const teamId of teamIds) {
+								const existingTeamMember = await adapter.findTeamMember({
+									teamId,
+									userId: session.user.id,
+								});
 								if (
 									typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
 									"undefined"
@@ -866,24 +880,25 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 										userId: session.user.id,
 									});
 								}
-								addedTeamIds.push(teamId);
+								if (!existingTeamMember) {
+									addedTeamIds.push(teamId);
+								}
 							}
 						});
 						teamsCommitted = true;
 					}
 
+					let updatedTeamSession:
+						| Awaited<ReturnType<typeof adapter.setActiveTeam>>
+						| undefined;
 					if (teamIds.length === 1) {
 						const teamId = teamIds[0]!;
-						const updatedSession = await adapter.setActiveTeam(
+						updatedTeamSession = await adapter.setActiveTeam(
 							session.session.token,
 							teamId,
 							ctx,
 						);
-
-						await setSessionCookie(ctx, {
-							session: updatedSession,
-							user: session.user,
-						});
+						activeTeamUpdated = true;
 					}
 
 					await adapter.setActiveOrganization(
@@ -891,26 +906,57 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 						acceptedI.organizationId,
 						ctx,
 					);
+					activeOrgUpdated = true;
+
+					if (updatedTeamSession) {
+						await setSessionCookie(ctx, {
+							session: updatedTeamSession,
+							user: session.user,
+						});
+					}
 
 					return createdMember;
 				} catch (error) {
+					if (activeTeamUpdated) {
+						try {
+							await adapter.setActiveTeam(
+								session.session.token,
+								previousActiveTeamId,
+								ctx,
+							);
+						} catch {}
+					}
+					if (activeOrgUpdated) {
+						try {
+							await adapter.setActiveOrganization(
+								session.session.token,
+								previousActiveOrganizationId,
+								ctx,
+							);
+						} catch {}
+					}
 					if (
 						addedTeamIds.length > 0 &&
 						(teamsCommitted ||
 							ctx.context.adapter.options?.adapterConfig.transaction === false)
 					) {
 						for (const teamId of addedTeamIds) {
-							await adapter.removeTeamMember({
-								teamId,
-								userId: session.user.id,
-							});
+							try {
+								await adapter.removeTeamMember({
+									teamId,
+									userId: session.user.id,
+								});
+							} catch {}
 						}
 					}
-					await deleteMemberById(ctx.context.adapter, {
-						memberId: createdMember.id,
-						organizationId: acceptedI.organizationId,
-						userId: session.user.id,
-					});
+					try {
+						const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
+						await deleteMemberById(currentAdapter, {
+							memberId: createdMember.id,
+							organizationId: acceptedI.organizationId,
+							userId: session.user.id,
+						});
+					} catch {}
 					throw error;
 				}
 			})().catch(async (error) => {

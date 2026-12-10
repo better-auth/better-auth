@@ -62,27 +62,35 @@ describe("organization membership logical uniqueness", () => {
 		const ctx = await auth.$context;
 		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
 		let competingId: string | undefined;
-		const spy = vi
-			.spyOn(ctx.adapter, "create")
-			.mockImplementation(async (args: any) => {
-				if (
-					args.model === "member" &&
-					args.data.userId === user.id &&
-					!competingId
-				) {
-					const competing = await originalCreate({
-						model: "member",
-						data: {
-							organizationId: org!.id,
-							userId: user.id,
-							role: "admin",
-							createdAt: new Date(Date.now() + 10_000),
-						},
-					});
-					competingId = competing.id;
-				}
-				return originalCreate(args);
-			});
+		const spy = vi.spyOn(ctx.adapter, "create").mockImplementation((async (
+			args: Parameters<typeof originalCreate>[0],
+		) => {
+			if (
+				args.model === "member" &&
+				(args.data as { userId?: string }).userId === user.id &&
+				!competingId
+			) {
+				const competing = await originalCreate<
+					{
+						organizationId: string;
+						userId: string;
+						role: string;
+						createdAt: Date;
+					},
+					{ id: string }
+				>({
+					model: "member",
+					data: {
+						organizationId: org!.id,
+						userId: user.id,
+						role: "admin",
+						createdAt: new Date(Date.now() + 10_000),
+					},
+				});
+				competingId = competing.id;
+			}
+			return originalCreate(args);
+		}) as typeof originalCreate);
 
 		try {
 			await expect(
@@ -113,8 +121,8 @@ describe("organization membership logical uniqueness", () => {
 		expect(storedMembers[0]!.role).toBe("admin");
 	});
 
-	it("deletes a late-committing transactional createMember insert even if it has an earlier timestamp", async () => {
-		const store: Record<string, any[]> = {
+	it("deletes all losing transactional createMember inserts after commit even when multiple users conflict", async () => {
+		const store: Record<string, Record<string, unknown>[]> = {
 			user: [],
 			session: [],
 			account: [],
@@ -133,11 +141,18 @@ describe("organization membership logical uniqueness", () => {
 			headers,
 			body: { name: "Delayed Commit Org", slug: "delayed-commit-org" },
 		});
-		const { user } = await auth.api.signUpEmail({
+		const { user: user1 } = await auth.api.signUpEmail({
 			body: {
-				email: "delayed-commit@example.com",
+				email: "delayed-commit-1@example.com",
 				password: "password123",
-				name: "Delayed Commit",
+				name: "Delayed Commit 1",
+			},
+		});
+		const { user: user2 } = await auth.api.signUpEmail({
+			body: {
+				email: "delayed-commit-2@example.com",
+				password: "password123",
+				name: "Delayed Commit 2",
 			},
 		});
 
@@ -152,32 +167,45 @@ describe("organization membership logical uniqueness", () => {
 			allowTxCommit = resolve;
 		});
 
-		// B inserts inside a transaction and pauses before commit.
+		// B adds two members inside one outer transaction and pauses before commit.
 		const txPromise = runWithTransaction(ctx.adapter, async () => {
-			const created = await auth.api.addMember({
+			await auth.api.addMember({
 				body: {
 					organizationId: org!.id,
-					userId: user.id,
+					userId: user1.id,
+					role: "member",
+				},
+			});
+			await auth.api.addMember({
+				body: {
+					organizationId: org!.id,
+					userId: user2.id,
 					role: "member",
 				},
 			});
 			insertedInTx();
 			await releaseTxCommit;
-			return created;
 		});
 
 		await txInserted;
 
-		// A inserts outside the transaction with a later timestamp and succeeds.
-		const winner = await auth.api.addMember({
+		// A inserts both users outside the transaction and succeeds first.
+		const winner1 = await auth.api.addMember({
 			body: {
 				organizationId: org!.id,
-				userId: user.id,
+				userId: user1.id,
+				role: "admin",
+			},
+		});
+		const winner2 = await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: user2.id,
 				role: "admin",
 			},
 		});
 
-		// B now commits; its after-commit check sees A and must delete ONLY B.
+		// B now commits; BOTH queued after-commit checks must run and clean up.
 		allowTxCommit();
 		await expect(txPromise).rejects.toMatchObject({
 			status: "BAD_REQUEST",
@@ -187,16 +215,27 @@ describe("organization membership logical uniqueness", () => {
 			},
 		});
 
-		const storedMembers = await db.findMany<{ id: string; role: string }>({
+		const storedUser1 = await db.findMany<{ id: string; role: string }>({
 			model: "member",
 			where: [
 				{ field: "organizationId", value: org!.id },
-				{ field: "userId", value: user.id },
+				{ field: "userId", value: user1.id },
 			],
 		});
-		expect(storedMembers).toHaveLength(1);
-		expect(storedMembers[0]!.id).toBe(winner!.id);
-		expect(storedMembers[0]!.role).toBe("admin");
+		expect(storedUser1).toHaveLength(1);
+		expect(storedUser1[0]!.id).toBe(winner1!.id);
+		expect(storedUser1[0]!.role).toBe("admin");
+
+		const storedUser2 = await db.findMany<{ id: string; role: string }>({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: org!.id },
+				{ field: "userId", value: user2.id },
+			],
+		});
+		expect(storedUser2).toHaveLength(1);
+		expect(storedUser2[0]!.id).toBe(winner2!.id);
+		expect(storedUser2[0]!.role).toBe("admin");
 	});
 
 	it("rejects acceptInvitation for an existing member and keeps the invitation pending", async () => {
@@ -291,8 +330,8 @@ describe("organization membership logical uniqueness", () => {
 		expect(storedMembers[0]!.role).toBe("admin");
 	});
 
-	it("cleans up losing acceptInvitation insert and rolls back committed team rows on late failure", async () => {
-		const store: Record<string, any[]> = {
+	it("cleans up losing acceptInvitation insert and restores session and team state on late failure", async () => {
+		const store: Record<string, Record<string, unknown>[]> = {
 			user: [],
 			session: [],
 			account: [],
@@ -362,13 +401,23 @@ describe("organization membership logical uniqueness", () => {
 		let competingId: string | undefined;
 		const createSpy = vi
 			.spyOn(ctx.adapter, "create")
-			.mockImplementation(async (args: any) => {
+			.mockImplementation((async (
+				args: Parameters<typeof originalCreate>[0],
+			) => {
 				if (
 					args.model === "member" &&
-					args.data.userId === user.id &&
+					(args.data as { userId?: string }).userId === user.id &&
 					!competingId
 				) {
-					const competing = await originalCreate({
+					const competing = await originalCreate<
+						{
+							organizationId: string;
+							userId: string;
+							role: string;
+							createdAt: Date;
+						},
+						{ id: string }
+					>({
 						model: "member",
 						data: {
 							organizationId: org!.id,
@@ -380,7 +429,7 @@ describe("organization membership logical uniqueness", () => {
 					competingId = competing.id;
 				}
 				return originalCreate(args);
-			});
+			}) as typeof originalCreate);
 
 		try {
 			await expect(
@@ -424,8 +473,8 @@ describe("organization membership logical uniqueness", () => {
 			)?.status,
 		).toBe("pending");
 
-		// Case 2: Team transaction commits, then setActiveOrganization fails on a
-		// transactional adapter -> both member and committed teamMember are removed.
+		// Case 2: Team transaction commits and setActiveTeam persists, then
+		// setActiveOrganization fails -> activeTeamId, teamMember, and member are all rolled back.
 		const invitee2Email = "tx-late-fail@example.com";
 		const invitation2 = await auth.api.createInvitation({
 			headers: ownerHeaders,
@@ -447,20 +496,20 @@ describe("organization membership logical uniqueness", () => {
 			invitee2Email,
 			"password123",
 		);
+		const originalUpdateSession = ctx.internalAdapter.updateSession.bind(
+			ctx.internalAdapter,
+		);
+		let sawRealActiveTeamWrite = false;
 		const updateSessionSpy = vi
 			.spyOn(ctx.internalAdapter, "updateSession")
 			.mockImplementation(async (token, data) => {
-				if ("activeOrganizationId" in data) {
+				if ("activeOrganizationId" in data && data.activeOrganizationId) {
 					throw new Error("simulated session update failure");
 				}
-				return {
-					id: "s",
-					token,
-					userId: user2.id,
-					expiresAt: new Date(Date.now() + 60_000),
-					createdAt: new Date(),
-					updatedAt: new Date(),
-				};
+				if ("activeTeamId" in data && data.activeTeamId === team.id) {
+					sawRealActiveTeamWrite = true;
+				}
+				return originalUpdateSession(token, data);
 			});
 
 		try {
@@ -473,6 +522,17 @@ describe("organization membership logical uniqueness", () => {
 		} finally {
 			updateSessionSpy.mockRestore();
 		}
+
+		expect(sawRealActiveTeamWrite).toBe(true);
+		const user2Session = await db.findOne<{
+			activeTeamId?: string | null;
+			activeOrganizationId?: string | null;
+		}>({
+			model: "session",
+			where: [{ field: "userId", value: user2.id }],
+		});
+		expect(user2Session?.activeTeamId ?? null).toBeNull();
+		expect(user2Session?.activeOrganizationId ?? null).toBeNull();
 
 		expect(
 			await db.findMany({
@@ -733,27 +793,35 @@ describe("organization dynamic role logical uniqueness", () => {
 		const ctx = await auth.$context;
 		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
 		let competingId: string | undefined;
-		const spy = vi
-			.spyOn(ctx.adapter, "create")
-			.mockImplementation(async (args: any) => {
-				if (
-					args.model === "organizationRole" &&
-					args.data.role === "editor" &&
-					!competingId
-				) {
-					const competing = await originalCreate({
-						model: "organizationRole",
-						data: {
-							organizationId: org!.id,
-							role: "editor",
-							permission: JSON.stringify({ project: ["read"] }),
-							createdAt: new Date(Date.now() + 10_000),
-						},
-					});
-					competingId = competing.id;
-				}
-				return originalCreate(args);
-			});
+		const spy = vi.spyOn(ctx.adapter, "create").mockImplementation((async (
+			args: Parameters<typeof originalCreate>[0],
+		) => {
+			if (
+				args.model === "organizationRole" &&
+				(args.data as { role?: string }).role === "editor" &&
+				!competingId
+			) {
+				const competing = await originalCreate<
+					{
+						organizationId: string;
+						role: string;
+						permission: string;
+						createdAt: Date;
+					},
+					{ id: string }
+				>({
+					model: "organizationRole",
+					data: {
+						organizationId: org!.id,
+						role: "editor",
+						permission: JSON.stringify({ project: ["read"] }),
+						createdAt: new Date(Date.now() + 10_000),
+					},
+				});
+				competingId = competing.id;
+			}
+			return originalCreate(args);
+		}) as typeof originalCreate);
 
 		try {
 			await expect(
@@ -819,10 +887,10 @@ describe("organization dynamic role logical uniqueness", () => {
 		let createdCompetingId: string | undefined;
 		const spy = vi
 			.spyOn(ctx.adapter, "updateMany")
-			.mockImplementation(async (query: any) => {
+			.mockImplementation(async (query) => {
 				if (
 					query.model === "organizationRole" &&
-					query.update?.role === "target" &&
+					(query.update as { role?: string }).role === "target" &&
 					!createdCompetingId
 				) {
 					const competing = await db.create<{ id: string }>({
@@ -923,7 +991,7 @@ describe("organization dynamic role logical uniqueness", () => {
 		let recreatedRoleId: string | undefined;
 		const spy = vi
 			.spyOn(ctx.adapter, "deleteMany")
-			.mockImplementation(async (args: any) => {
+			.mockImplementation(async (args) => {
 				if (args.model === "organizationRole" && !recreatedRoleId) {
 					const created = await db.create<{ id: string }>({
 						model: "organizationRole",
@@ -1123,7 +1191,8 @@ describe("organization dynamic role logical uniqueness", () => {
 			).success,
 		).toBe(false);
 
-		// Unrelated predefined owner role can still delete the conflicted dynamic role.
+		// Unrelated predefined owner role retains ac:delete permission despite a
+		// conflicted dynamic role in the same organization.
 		const ownerCanDelete = await auth.api.hasPermission({
 			headers: ownerHeaders,
 			body: { permissions: { ac: ["delete"] } },

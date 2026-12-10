@@ -18,7 +18,11 @@ import type {
 import { toZodSchema } from "../../../db";
 import type { User } from "../../../types";
 import type { AccessControl } from "../../access";
-import { deleteRowsByIds, hasOtherRow } from "../adapter";
+import {
+	deleteRowsByIds,
+	hasConflictingRowAfterUniqueViolation,
+	hasOtherRow,
+} from "../adapter";
 import { orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import {
@@ -302,21 +306,20 @@ export const createOrgRole = <O extends OrganizationOptions>(options: O) => {
 					},
 				});
 			} catch (error) {
-				if (isUniqueViolation(error)) {
-					const conflicting = await adapter.findMany<OrganizationRole>({
+				if (
+					isUniqueViolation(error) &&
+					(await hasConflictingRowAfterUniqueViolation(adapter, baseAdapter, {
 						model: "organizationRole",
 						where: [
 							{ field: "organizationId", value: organizationId },
 							{ field: "role", value: roleName },
 						],
-						limit: 1,
-					});
-					if (conflicting.length > 0) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
-						);
-					}
+					}))
+				) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
+					);
 				}
 				throw error;
 			}
@@ -352,9 +355,16 @@ export const createOrgRole = <O extends OrganizationOptions>(options: O) => {
 				};
 				await reconcile(adapter);
 				if (adapter !== baseAdapter) {
-					await queueAfterTransactionHook(async () => {
-						await reconcile(baseAdapter);
-					});
+					await queueAfterTransactionHook(
+						async () => {
+							await reconcile(baseAdapter);
+						},
+						{
+							onError: (error) => {
+								throw error;
+							},
+						},
+					);
 				}
 			}
 
@@ -1228,21 +1238,21 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 						},
 					});
 				} catch (error) {
-					if (isUniqueViolation(error)) {
-						const conflicting = await adapter.findMany<OrganizationRole>({
+					if (
+						isUniqueViolation(error) &&
+						(await hasConflictingRowAfterUniqueViolation(adapter, baseAdapter, {
 							model: "organizationRole",
 							where: [
 								{ field: "organizationId", value: organizationId },
 								{ field: "role", value: newRoleName },
 							],
-							limit: 2,
-						});
-						if (conflicting.some((row) => String(row.id) !== String(role.id))) {
-							throw APIError.from(
-								"BAD_REQUEST",
-								ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
-							);
-						}
+							excludeId: role.id,
+						}))
+					) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
+						);
 					}
 					throw error;
 				}
@@ -1290,15 +1300,30 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 				await reconcileRename(adapter, renameRevert);
 
 				if (Object.keys(nonRenameUpdate).length > 0) {
-					await adapter.updateMany({
-						model: "organizationRole",
-						where: [
-							{ field: "id", value: role.id },
-							{ field: "organizationId", value: organizationId },
-							{ field: "role", value: newRoleName },
-						],
-						update: nonRenameUpdate,
-					});
+					try {
+						await adapter.updateMany({
+							model: "organizationRole",
+							where: [
+								{ field: "id", value: role.id },
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: newRoleName },
+							],
+							update: nonRenameUpdate,
+						});
+					} catch (updateError) {
+						try {
+							await adapter.updateMany({
+								model: "organizationRole",
+								where: [
+									{ field: "id", value: role.id },
+									{ field: "organizationId", value: organizationId },
+									{ field: "role", value: newRoleName },
+								],
+								update: renameRevert,
+							});
+						} catch {}
+						throw updateError;
+					}
 				}
 				if (adapter !== baseAdapter) {
 					const postCommitRevert: Record<string, unknown> = {
@@ -1310,9 +1335,16 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					for (const key of Object.keys(additionalFields)) {
 						postCommitRevert[key] = rawOriginalRole[key] ?? null;
 					}
-					await queueAfterTransactionHook(async () => {
-						await reconcileRename(baseAdapter, postCommitRevert);
-					});
+					await queueAfterTransactionHook(
+						async () => {
+							await reconcileRename(baseAdapter, postCommitRevert);
+						},
+						{
+							onError: (error) => {
+								throw error;
+							},
+						},
+					);
 				}
 			} else {
 				// Scoped by organization + role: updateMany applies the multi-clause

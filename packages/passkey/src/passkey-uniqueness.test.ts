@@ -180,7 +180,7 @@ describe("passkey credentialID logical uniqueness", () => {
 	});
 
 	it("deletes a late-committing createSession registration and revokes its session when another registration commits first", async () => {
-		const store: Record<string, any[]> = {
+		const store: Record<string, Record<string, unknown>[]> = {
 			user: [],
 			session: [],
 			account: [],
@@ -246,8 +246,10 @@ describe("passkey credentialID logical uniqueness", () => {
 		let pausedOnce = false;
 		const txSpy = vi
 			.spyOn(ctx.adapter, "transaction")
-			.mockImplementation(async (cb: any) => {
-				return originalTransaction(async (trx: any) => {
+			.mockImplementation((async (
+				cb: Parameters<typeof originalTransaction>[0],
+			) => {
+				return originalTransaction(async (trx) => {
 					const result = await cb(trx);
 					if (!pausedOnce) {
 						pausedOnce = true;
@@ -256,7 +258,7 @@ describe("passkey credentialID logical uniqueness", () => {
 					}
 					return result;
 				});
-			});
+			}) as typeof originalTransaction);
 
 		let setCookieOnB: string | null = null;
 		const regBPromise = client.$fetch<Passkey, FetchErrorBody>(

@@ -1,5 +1,6 @@
 import type { LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { whereOperators } from "@better-auth/core/db/adapter";
 import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
@@ -243,7 +244,8 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 						});
 					}
 				} catch (error) {
-					await deleteMemberById(ctx.context.adapter, {
+					const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
+					await deleteMemberById(currentAdapter, {
 						memberId: createdMember.id,
 						organizationId: orgId,
 						userId: user.id,

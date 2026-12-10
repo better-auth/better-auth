@@ -1465,12 +1465,25 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						});
 					} catch (error) {
 						if (isUniqueViolation(error)) {
-							const conflicting = await adapter.findMany<Passkey>({
-								model: "passkey",
-								where: [{ field: "credentialID", value: credential.id }],
-								limit: 1,
-							});
-							if (conflicting.length > 0) {
+							let hasConflict = false;
+							try {
+								const conflicting = await adapter.findMany<Passkey>({
+									model: "passkey",
+									where: [{ field: "credentialID", value: credential.id }],
+									limit: 1,
+								});
+								hasConflict = conflicting.length > 0;
+							} catch {
+								if (adapter !== baseAdapter) {
+									const conflicting = await baseAdapter.findMany<Passkey>({
+										model: "passkey",
+										where: [{ field: "credentialID", value: credential.id }],
+										limit: 1,
+									});
+									hasConflict = conflicting.length > 0;
+								}
+							}
+							if (hasConflict) {
 								throw APIError.from(
 									"BAD_REQUEST",
 									PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
@@ -1488,9 +1501,16 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					await reconcileInsertedPasskey(adapter, passkey.id);
 					if (!user) {
 						if (adapter !== baseAdapter) {
-							await queueAfterTransactionHook(async () => {
-								await reconcileInsertedPasskey(baseAdapter, passkey.id);
-							});
+							await queueAfterTransactionHook(
+								async () => {
+									await reconcileInsertedPasskey(baseAdapter, passkey.id);
+								},
+								{
+									onError: (error) => {
+										throw error;
+									},
+								},
+							);
 						}
 						return { passkey };
 					}
@@ -1510,13 +1530,20 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						);
 					}
 					if (adapter !== baseAdapter) {
-						await queueAfterTransactionHook(async () => {
-							await reconcileInsertedPasskey(
-								baseAdapter,
-								passkey.id,
-								createdSession.token,
-							);
-						});
+						await queueAfterTransactionHook(
+							async () => {
+								await reconcileInsertedPasskey(
+									baseAdapter,
+									passkey.id,
+									createdSession.token,
+								);
+							},
+							{
+								onError: (error) => {
+									throw error;
+								},
+							},
+						);
 					}
 					return { passkey, session: createdSession, user };
 				};

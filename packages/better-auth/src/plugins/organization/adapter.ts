@@ -198,6 +198,40 @@ export async function hasOtherRow(
 	return rows.some((row) => String(row.id) !== String(query.id));
 }
 
+/**
+ * Checks whether a conflicting row exists after a database unique-constraint
+ * violation. On adapters such as PostgreSQL where a constraint error aborts the
+ * current transaction (25P02), falls back to the base adapter.
+ */
+export async function hasConflictingRowAfterUniqueViolation(
+	adapter: Pick<DBAdapter, "findMany">,
+	baseAdapter: Pick<DBAdapter, "findMany">,
+	query: {
+		model: string;
+		where: Where[];
+		excludeId?: string;
+	},
+): Promise<boolean> {
+	const readFrom = async (target: Pick<DBAdapter, "findMany">) => {
+		const rows = await target.findMany<{ id: string }>({
+			model: query.model,
+			where: query.where,
+			limit: query.excludeId ? 2 : 1,
+		});
+		return query.excludeId
+			? rows.some((row) => String(row.id) !== String(query.excludeId))
+			: rows.length > 0;
+	};
+	try {
+		return await readFrom(adapter);
+	} catch {
+		if (adapter !== baseAdapter) {
+			return readFrom(baseAdapter);
+		}
+		return false;
+	}
+}
+
 export async function deleteRowsByIds(
 	adapter: Pick<DBAdapter, "deleteMany">,
 	model: string,
@@ -693,18 +727,17 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				});
 			} catch (error) {
-				if (isUniqueViolation(error)) {
-					const conflicting = await adapter.findMany<InferMember<O, false>>({
+				if (
+					isUniqueViolation(error) &&
+					(await hasConflictingRowAfterUniqueViolation(adapter, baseAdapter, {
 						model: "member",
 						where: inputPairWhere,
-						limit: 1,
-					});
-					if (conflicting.length > 0) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
-						);
-					}
+					}))
+				) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
+					);
 				}
 				throw error;
 			}
@@ -738,9 +771,16 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			};
 			await reconcile(adapter);
 			if (adapter !== baseAdapter) {
-				await queueAfterTransactionHook(async () => {
-					await reconcile(baseAdapter);
-				});
+				await queueAfterTransactionHook(
+					async () => {
+						await reconcile(baseAdapter);
+					},
+					{
+						onError: (error) => {
+							throw error;
+						},
+					},
+				);
 			}
 			return filterMember(member);
 		},
