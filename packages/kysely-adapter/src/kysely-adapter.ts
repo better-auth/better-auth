@@ -25,11 +25,13 @@ import type {
 } from "kysely";
 import { sql } from "kysely";
 import {
+	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
-	insensitiveIlike,
 	insensitiveIn,
 	insensitiveNe,
 	insensitiveNotIn,
+	normalizeLikeValue,
 } from "./query-builders";
 import { findSchemaProblems } from "./schema-check";
 import type { KyselyDatabaseType } from "./types";
@@ -406,25 +408,29 @@ export const kyselyAdapter = (
 							return eb(f, "not in", Array.isArray(value) ? value : [value]);
 						}
 
-						if (operator === "contains") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}%`, config?.type);
-							}
-							return eb(f, "like", `%${value}%`);
-						}
-
-						if (operator === "starts_with") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `${value}%`, config?.type);
-							}
-							return eb(f, "like", `${value}%`);
-						}
-
-						if (operator === "ends_with") {
-							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}`, config?.type);
-							}
-							return eb(f, "like", `%${value}`);
+						if (
+							operator === "contains" ||
+							operator === "starts_with" ||
+							operator === "ends_with"
+						) {
+							const escaped = escapeLikePattern(
+								normalizeLikeValue(value, _field, operator),
+								config?.type,
+							);
+							const pattern =
+								operator === "contains"
+									? `%${escaped}%`
+									: operator === "starts_with"
+										? `${escaped}%`
+										: `%${escaped}`;
+							return escapedLike(
+								f,
+								pattern,
+								config?.type,
+								isInsensitive && typeof value === "string"
+									? "insensitive"
+									: "sensitive",
+							);
 						}
 
 						if (operator === "eq") {

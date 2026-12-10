@@ -945,6 +945,9 @@ export const createInternalAdapter = (
 				id: _,
 				...rest
 			} = override || {};
+			const definedOverride = Object.fromEntries(
+				Object.entries(rest).filter(([, value]) => value !== undefined),
+			) as typeof rest;
 
 			// When secondary storage is the only store, the database adapter
 			// won't run, so we need to generate an id ourselves.
@@ -955,12 +958,16 @@ export const createInternalAdapter = (
 			}
 
 			// we're parsing default values for session additional fields
-			const defaultAdditionalFields = getSessionDefaultFields(options);
+			const defaultAdditionalFields = getSessionDefaultFields(
+				options,
+				definedOverride,
+			);
 			const data = {
+				...defaultAdditionalFields,
 				...(sessionId ? { id: sessionId } : {}),
 				ipAddress: headers ? getIP(headers, options) || "" : "",
 				userAgent: headers?.get("user-agent") || "",
-				...rest,
+				...definedOverride,
 				/**
 				 * If the user doesn't want to be remembered
 				 * set the session to expire in 1 day.
@@ -974,8 +981,7 @@ export const createInternalAdapter = (
 				// todo: we should remove auto setting createdAt and updatedAt in the next major release, since the db generators already handle that
 				createdAt: rest.createdAt ?? new Date(),
 				updatedAt: new Date(),
-				...defaultAdditionalFields,
-				...(overrideAll ? rest : {}),
+				...(overrideAll ? definedOverride : {}),
 			} satisfies Partial<Session>;
 			if (secondaryStorage && isReservedSessionStorageKey(data.token)) {
 				throw new BetterAuthError(
