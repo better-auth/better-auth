@@ -26,7 +26,7 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 		const kid = header.kid;
 
 		if (!kid || typeof kid !== "string") {
-			ctx.context.logger.debug("JWT missing kid in header");
+			ctx.context.logger.debug("JWT header has no string kid");
 			return null;
 		}
 

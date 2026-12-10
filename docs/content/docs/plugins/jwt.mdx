@@ -580,7 +580,7 @@ jwt({
 * `rotationInterval`: The interval in seconds to rotate the key pair.
 * `gracePeriod`: The period in seconds to keep the old key pair valid after rotation. This is useful to allow clients to verify tokens signed by the old key pair. The default value is 30 days.
 
-A key created before `rotationInterval` was set has no expiration date. When such a key is selected for signing and is older than the interval, it is retired at that signature, a new key is created, and the retired key stays published for the grace period. Keys stored through a custom `adapter`, keys a call pins by `kid`, and keys for an algorithm the plugin cannot create (neither `keyPairConfig.alg` nor listed in `keyPairConfigs`) are not retired.
+A key created before `rotationInterval` was set has no expiration date. When such a key is selected for signing and is older than the interval, it is retired at that signature, a new key is created, and the retired key stays published for the grace period. Keys stored through a custom `adapter`, keys a call pins by `kid`, and keys a call requests through `signingAlgorithm` for an algorithm the plugin cannot create (neither `keyPairConfig.alg` nor listed in `keyPairConfigs`) are not retired. Calls without `signingAlgorithm` sign with the `keyPairConfig.alg` key, so when that key is missing, an old key of another algorithm is retired and replaced with a new `keyPairConfig.alg` key.
 
 ### Modify JWT payload
 

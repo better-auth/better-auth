@@ -276,12 +276,13 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 								})) === 0;
 						if (isEmpty) {
 							await createJwk(ctx, options);
-							keySets = await adapter.getPublishableKeys(ctx, cutoff);
-							if (!keySets?.length) {
-								throw new BetterAuthError(
-									"No key sets found. Make sure you have a key in your database.",
-								);
-							}
+						}
+						// Also covers a key inserted concurrently after the first read.
+						keySets = await adapter.getPublishableKeys(ctx, cutoff);
+						if (isEmpty && !keySets?.length) {
+							throw new BetterAuthError(
+								"No key sets found. Make sure you have a key in your database.",
+							);
 						}
 					}
 

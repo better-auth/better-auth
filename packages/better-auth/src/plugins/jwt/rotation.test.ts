@@ -548,6 +548,40 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 		expect(await ctx.adapter.count({ model: "jwks" })).toBe(1);
 	});
 
+	it("publishes a key inserted between the empty read and the emptiness check", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [jwt({ jwks: { gracePeriod: 60 * 60 } })],
+		});
+		const ctx = await auth.$context;
+		const template = await mintTemplateKey(
+			() => auth.api.getJwks(),
+			ctx.adapter,
+		);
+		let inserted: Jwk | undefined;
+		const findManySpy = vi
+			.spyOn(ctx.adapter, "findMany")
+			.mockImplementationOnce(async () => {
+				inserted = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+					model: "jwks",
+					data: {
+						publicKey: template.publicKey,
+						privateKey: template.privateKey,
+						alg: template.alg,
+						createdAt: new Date(),
+					},
+				});
+				return [];
+			});
+		try {
+			const jwks = await auth.api.getJwks();
+			expect(inserted).toBeDefined();
+			expect(jwks.keys.map((key) => key.kid)).toEqual([inserted!.id]);
+			expect(await ctx.adapter.count({ model: "jwks" })).toBe(1);
+		} finally {
+			findManySpy.mockRestore();
+		}
+	});
+
 	it("returns null without querying or throwing for non-numeric kid with serial ids", async () => {
 		const { auth } = await getTestInstance({
 			advanced: { database: { generateId: "serial" } },
