@@ -3535,4 +3535,164 @@ describe("internal adapter test", async () => {
 			expect(second).toBe(true);
 		});
 	});
+
+	describe("paginated session listing and bulk delete hooks", () => {
+		it("lists more than 100 sessions and filters expired rows when onlyActiveSessions is set", async () => {
+			const { auth, testUser } = await getTestInstance();
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			// Clear the sign-up session created by getTestInstance so counts are exact.
+			await internalAdapter.deleteUserSessions(user.id);
+
+			const past = new Date(Date.now() - 60_000);
+			const future = new Date(Date.now() + 3_600_000);
+			for (let i = 0; i < 110; i++) {
+				await adapter.create({
+					model: "session",
+					data: {
+						userId: user.id,
+						token: `expired-list-token-${String(i).padStart(3, "0")}`,
+						expiresAt: past,
+						createdAt: past,
+						updatedAt: past,
+					},
+				});
+			}
+			const activeTokens: string[] = [];
+			for (let i = 0; i < 15; i++) {
+				const token = `active-list-token-${String(i).padStart(3, "0")}`;
+				activeTokens.push(token);
+				await adapter.create({
+					model: "session",
+					data: {
+						userId: user.id,
+						token,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+			}
+
+			const allSessions = await internalAdapter.listSessions(user.id);
+			expect(allSessions).toHaveLength(125);
+
+			const activeSessions = await internalAdapter.listSessions(user.id, {
+				onlyActiveSessions: true,
+			});
+			expect(activeSessions).toHaveLength(15);
+			expect(activeSessions.map((s) => s.token).sort()).toEqual(activeTokens);
+		});
+
+		it("runs delete.before and delete.after hooks for every row past the 100-row default page", async () => {
+			const beforeIds: string[] = [];
+			const afterIds: string[] = [];
+			const { auth, testUser } = await getTestInstance({
+				databaseHooks: {
+					session: {
+						delete: {
+							before: async (session) => {
+								beforeIds.push(session.id);
+							},
+							after: async (session) => {
+								afterIds.push(session.id);
+							},
+						},
+					},
+				},
+			});
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			await internalAdapter.deleteUserSessions(user.id);
+			beforeIds.length = 0;
+			afterIds.length = 0;
+
+			const future = new Date(Date.now() + 3_600_000);
+			const createdIds: string[] = [];
+			for (let i = 0; i < 125; i++) {
+				const row = await adapter.create<{ id: string }>({
+					model: "session",
+					data: {
+						userId: user.id,
+						token: `hook-bulk-token-${String(i).padStart(3, "0")}`,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+				createdIds.push(row.id);
+			}
+
+			await internalAdapter.deleteUserSessions(user.id);
+
+			expect(new Set(beforeIds).size).toBe(125);
+			expect(new Set(afterIds).size).toBe(125);
+			expect(beforeIds.sort()).toEqual([...createdIds].sort());
+			expect(afterIds.sort()).toEqual([...createdIds].sort());
+			expect(await internalAdapter.listSessions(user.id)).toHaveLength(0);
+		});
+
+		it("aborts bulk deletion when a delete.before hook vetoes a row past the first 100 rows", async () => {
+			let vetoToken = "";
+			const afterIds: string[] = [];
+			const { auth, testUser } = await getTestInstance({
+				databaseHooks: {
+					session: {
+						delete: {
+							before: async (session) => {
+								if (session.token === vetoToken) {
+									return false;
+								}
+							},
+							after: async (session) => {
+								afterIds.push(session.id);
+							},
+						},
+					},
+				},
+			});
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			await internalAdapter.deleteUserSessions(user.id);
+			afterIds.length = 0;
+
+			const future = new Date(Date.now() + 3_600_000);
+			for (let i = 0; i < 120; i++) {
+				const token = `veto-bulk-token-${String(i).padStart(3, "0")}`;
+				if (i === 115) {
+					vetoToken = token;
+				}
+				await adapter.create({
+					model: "session",
+					data: {
+						userId: user.id,
+						token,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+			}
+
+			await internalAdapter.deleteUserSessions(user.id);
+
+			expect(afterIds).toHaveLength(0);
+			expect(await internalAdapter.listSessions(user.id)).toHaveLength(120);
+		});
+
+		it("skips the pre-delete snapshot query in deleteManyWithHooks when no delete hooks are registered", async () => {
+			const { auth, testUser } = await getTestInstance();
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+
+			const findManySpy = vi.spyOn(adapter, "findMany");
+			await internalAdapter.deleteUserSessions(user.id);
+			expect(findManySpy).not.toHaveBeenCalled();
+			findManySpy.mockRestore();
+		});
+	});
 });
