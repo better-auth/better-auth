@@ -2845,9 +2845,6 @@ describe("OIDC discovery trustedOrigins policy", () => {
 	);
 });
 
-/**
- * @see https://better-auth.com/docs/plugins/sso/domain-verification#enable-domain-verification
- */
 describe("SSO domain lookup with domain verification", () => {
 	const makeOidcConfig = (id: string) => ({
 		clientId: `client-${id}`,
