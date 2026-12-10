@@ -639,35 +639,27 @@ describe("resource admin CRUD — signingAlgorithm validation (bug #10)", () => 
 	});
 });
 
-describe("path-param decoding for URI-valued identifiers", () => {
-	// better-call 1.3.5 does NOT decode URL path params (tryDecode is only
-	// wired into cookie parsing). Even though the admin endpoints are
-	// SERVER_ONLY today, callers that wrap them (for example a hand-rolled
-	// HTTP exposure that forwards raw URL segments, or a UI router that
-	// pre-encodes) should not lose rows just because the identifier traveled
-	// through a percent-encoded path. We drive auth.api.* with explicitly
-	// encoded params to exercise the handler-side decode without depending
-	// on the HTTP router.
+// @see https://github.com/better-auth/better-auth/issues/13174
+describe("literal resource admin identifiers", () => {
+	const raw = "https://api.example.com/team%2Fprojects";
 
-	const raw = "https://api.example.com/path-decode";
-
-	it("read endpoint decodes a percent-encoded URI identifier", async () => {
+	it("read endpoint preserves percent escapes in a URI identifier", async () => {
 		const instance = await boot();
 		const headers = await signedInHeaders(instance);
 		await instance.auth.api.adminCreateOAuthResource({
-			body: { identifier: raw, name: "Path Decode" },
+			body: { identifier: raw, name: "Projects" },
 			headers,
 		});
 
 		const fetched = (await instance.auth.api.adminGetOAuthResource({
-			params: { identifier: encodeURIComponent(raw) },
+			params: { identifier: raw },
 			headers,
 		})) as OAuthResource;
 		expect(fetched.identifier).toBe(raw);
-		expect(fetched.name).toBe("Path Decode");
+		expect(fetched.name).toBe("Projects");
 	});
 
-	it("update endpoint decodes a percent-encoded URI identifier", async () => {
+	it("update endpoint preserves percent escapes in a URI identifier", async () => {
 		const instance = await boot();
 		const headers = await signedInHeaders(instance);
 		await instance.auth.api.adminCreateOAuthResource({
@@ -676,7 +668,7 @@ describe("path-param decoding for URI-valued identifiers", () => {
 		});
 
 		await instance.auth.api.adminUpdateOAuthResource({
-			params: { identifier: encodeURIComponent(raw) },
+			params: { identifier: raw },
 			body: { accessTokenTtl: 90 },
 			headers,
 		});
@@ -688,7 +680,7 @@ describe("path-param decoding for URI-valued identifiers", () => {
 		expect(fetched.accessTokenTtl).toBe(90);
 	});
 
-	it("delete endpoint decodes a percent-encoded URI identifier", async () => {
+	it("delete endpoint preserves percent escapes in a URI identifier", async () => {
 		const instance = await boot();
 		const headers = await signedInHeaders(instance);
 		await instance.auth.api.adminCreateOAuthResource({
@@ -697,7 +689,7 @@ describe("path-param decoding for URI-valued identifiers", () => {
 		});
 
 		await instance.auth.api.adminDeleteOAuthResource({
-			params: { identifier: encodeURIComponent(raw) },
+			params: { identifier: raw },
 			headers,
 		});
 
@@ -711,8 +703,9 @@ describe("path-param decoding for URI-valued identifiers", () => {
 		});
 	});
 
-	it("link / unlink endpoints decode both percent-encoded path segments", async () => {
-		const instance = await boot();
+	it("link and unlink preserve both identifiers", async () => {
+		const clientId = "test-client%2Fprojects";
+		const instance = await boot({ generateClientId: () => clientId });
 		const headers = await signedInHeaders(instance);
 		await instance.auth.api.adminCreateOAuthResource({
 			body: { identifier: raw },
@@ -725,8 +718,8 @@ describe("path-param decoding for URI-valued identifiers", () => {
 
 		await instance.auth.api.adminLinkClientResource({
 			params: {
-				identifier: encodeURIComponent(raw),
-				client_id: encodeURIComponent(client.client_id),
+				identifier: raw,
+				client_id: clientId,
 			},
 			headers,
 		});
@@ -737,12 +730,13 @@ describe("path-param decoding for URI-valued identifiers", () => {
 			where: [{ field: "resourceId", value: raw }],
 		});
 		expect(after.length).toBe(1);
-		expect(after[0]?.clientId).toBe(client.client_id);
+		expect(client.client_id).toBe(clientId);
+		expect(after[0]?.clientId).toBe(clientId);
 
 		await instance.auth.api.adminUnlinkClientResource({
 			params: {
-				identifier: encodeURIComponent(raw),
-				client_id: encodeURIComponent(client.client_id),
+				identifier: raw,
+				client_id: clientId,
 			},
 			headers,
 		});
@@ -754,11 +748,7 @@ describe("path-param decoding for URI-valued identifiers", () => {
 		expect(afterUnlink.length).toBe(0);
 	});
 
-	it("falls back to raw identifier when decodeURIComponent throws (malformed escape)", async () => {
-		// A malformed percent-escape (single %25 → %, %ZZ → URIError) should
-		// not 500. The handler swallows the URIError and treats the input
-		// as-is; the row lookup then returns NOT_FOUND. This pins the
-		// fallback so the next refactor doesn't accidentally rethrow.
+	it("returns not found for an unknown identifier with malformed percent escapes", async () => {
 		const instance = await boot();
 		const headers = await signedInHeaders(instance);
 		await expect(
