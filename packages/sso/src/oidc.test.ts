@@ -2845,6 +2845,9 @@ describe("OIDC discovery trustedOrigins policy", () => {
 	);
 });
 
+/**
+ * @see https://better-auth.com/docs/reference/options#advanced
+ */
 describe("SSO domain lookup past default findMany limit", () => {
 	const makeOidcConfig = (id: string) => ({
 		clientId: `client-${id}`,
