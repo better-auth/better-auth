@@ -59,7 +59,7 @@ function buildPatchAttributeMap(
 	return map;
 }
 
-export const USER_PATCH_ATTRIBUTES_BY_LOWER = buildPatchAttributeMap([
+const USER_PATCH_ATTRIBUTES_BY_LOWER = buildPatchAttributeMap([
 	...SCIMUserResourceSchema.attributes,
 	// RFC 7643 Section 3.1 common writable attribute not repeated in discovery schema attributes.
 	{
