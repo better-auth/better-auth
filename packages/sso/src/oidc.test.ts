@@ -2845,6 +2845,9 @@ describe("OIDC discovery trustedOrigins policy", () => {
 	);
 });
 
+/**
+ * @see https://better-auth.com/docs/plugins/sso/domain-verification#enable-domain-verification
+ */
 describe("SSO domain lookup with domain verification", () => {
 	const makeOidcConfig = (id: string) => ({
 		clientId: `client-${id}`,
@@ -2910,6 +2913,58 @@ describe("SSO domain lookup with domain verification", () => {
 			encodeURIComponent(
 				"http://localhost:3000/api/auth/sso/callback/verified-exact",
 			),
+		);
+	});
+
+	it("uses a verified parent-domain provider when an unverified provider has the exact subdomain", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-subdomain",
+				issuer: "https://idp.example.com/unverified-subdomain",
+				domain: "eu.acme.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-subdomain")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-parent",
+				issuer: "https://idp.example.com/verified-parent",
+				domain: "acme.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-parent")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "alice@eu.acme.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-parent/authorize",
 		);
 	});
 
