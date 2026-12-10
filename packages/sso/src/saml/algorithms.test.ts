@@ -508,6 +508,24 @@ describe("validateSAMLXmlSignatureAlgorithms", () => {
 		).toThrow(/deprecated signature algorithm/i);
 	});
 
+	it("validates a deprecated default-namespace Response signature next to a secure prefixed Assertion signature", () => {
+		const xml = wrapResponse({
+			responseSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA1,
+				[alg.DigestAlgorithm.SHA256],
+				true,
+			),
+			assertionSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA256,
+				[alg.DigestAlgorithm.SHA256],
+				false,
+			),
+		});
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, { onDeprecated: "reject" }),
+		).toThrow(/deprecated signature algorithm/i);
+	});
+
 	it("validates every Reference DigestMethod in SignedInfo", () => {
 		const xml = wrapResponse({
 			assertionSig: buildSignatureXml(alg.SignatureAlgorithm.RSA_SHA256, [

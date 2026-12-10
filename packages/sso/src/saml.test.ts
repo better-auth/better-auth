@@ -10400,6 +10400,47 @@ describe("SAML single-reader verified extract validation", () => {
 			expect(result.errorDescription).toContain(SignatureAlgorithm.RSA_SHA1);
 		});
 
+		it("rejects a disallowed digest algorithm on a sign-then-encrypt assertion", async () => {
+			const providerId = `post-alg-enc-digest-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA1],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+				encrypted: true,
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			expect(signedXml).toContain(DigestAlgorithm.SHA1);
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			const encryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const result = await postAcs(encryptedBase64);
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_algorithm_not_allowed");
+			expect(result.errorDescription).toContain(
+				`digest algorithm not in allow-list: ${DigestAlgorithm.SHA1}`,
+			);
+		});
+
 		it("reuses decryption for algorithm policy and wantAssertionsSigned on sign-then-encrypt assertions", async () => {
 			const providerId = `post-alg-enc-reuse-${randomUUID()}`;
 			const { postAcs, effectiveSpMetadata } = await setupProvider({
