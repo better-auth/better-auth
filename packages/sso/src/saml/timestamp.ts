@@ -21,11 +21,25 @@ export interface SAMLConditions {
  * @throws {APIError} If timestamps are invalid, expired, or not yet valid
  */
 export function validateSAMLTimestamp(
-	conditions: SAMLConditions | undefined,
+	conditions: SAMLConditions | readonly SAMLConditions[] | undefined,
 	options: TimestampValidationOptions = {},
 ): void {
+	let singleConditions: SAMLConditions | undefined;
+	if (Array.isArray(conditions)) {
+		if (conditions.length > 1) {
+			throw new APIError("BAD_REQUEST", {
+				code: "INVALID_SAML_RESPONSE",
+				message: "SAML assertion must contain at most one Conditions element",
+			});
+		}
+		singleConditions = conditions[0];
+	} else {
+		singleConditions = conditions as SAMLConditions | undefined;
+	}
+
 	const clockSkew = options.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
-	const hasTimestamps = conditions?.notBefore || conditions?.notOnOrAfter;
+	const hasTimestamps =
+		singleConditions?.notBefore || singleConditions?.notOnOrAfter;
 
 	if (!hasTimestamps) {
 		if (options.requireTimestamps) {
@@ -37,19 +51,19 @@ export function validateSAMLTimestamp(
 		}
 		options.logger?.warn(
 			"SAML assertion accepted without timestamp conditions",
-			{ hasConditions: !!conditions },
+			{ hasConditions: !!singleConditions },
 		);
 		return;
 	}
 
 	const now = Date.now();
 
-	if (conditions?.notBefore) {
-		const notBeforeTime = new Date(conditions.notBefore).getTime();
+	if (singleConditions?.notBefore) {
+		const notBeforeTime = new Date(singleConditions.notBefore).getTime();
 		if (Number.isNaN(notBeforeTime)) {
 			throw new APIError("BAD_REQUEST", {
 				message: "SAML assertion has invalid NotBefore timestamp",
-				details: `Unable to parse NotBefore value: ${conditions.notBefore}`,
+				details: `Unable to parse NotBefore value: ${singleConditions.notBefore}`,
 			});
 		}
 		if (now < notBeforeTime - clockSkew) {
@@ -60,12 +74,12 @@ export function validateSAMLTimestamp(
 		}
 	}
 
-	if (conditions?.notOnOrAfter) {
-		const notOnOrAfterTime = new Date(conditions.notOnOrAfter).getTime();
+	if (singleConditions?.notOnOrAfter) {
+		const notOnOrAfterTime = new Date(singleConditions.notOnOrAfter).getTime();
 		if (Number.isNaN(notOnOrAfterTime)) {
 			throw new APIError("BAD_REQUEST", {
 				message: "SAML assertion has invalid NotOnOrAfter timestamp",
-				details: `Unable to parse NotOnOrAfter value: ${conditions.notOnOrAfter}`,
+				details: `Unable to parse NotOnOrAfter value: ${singleConditions.notOnOrAfter}`,
 			});
 		}
 		if (now > notOnOrAfterTime + clockSkew) {
