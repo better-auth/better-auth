@@ -23,10 +23,8 @@ const ID_TOKEN_REQUIRED_CLAIMS = ["iss", "sub", "aud", "exp", "iat"];
  * Builds the jose options shared by every ID token verifier, so the required
  * claims and clock tolerance stay the same across providers. Algorithms come
  * from the caller's trusted configuration, never from the token header.
- *
- * @internal
  */
-export function getIdTokenVerifyOptions(options: {
+function getIdTokenVerifyOptions(options: {
 	issuer?: (string | string[]) | undefined;
 	audience: string | string[];
 	algorithms?: string[] | undefined;

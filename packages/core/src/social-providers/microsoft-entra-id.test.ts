@@ -1,6 +1,15 @@
 import type { JWK } from "jose";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { assertType, beforeEach, describe, expect, it, test, vi } from "vitest";
+import {
+	afterEach,
+	assertType,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	test,
+	vi,
+} from "vitest";
 
 vi.mock("@better-fetch/fetch", () => ({
 	betterFetch: vi.fn(),
@@ -23,6 +32,7 @@ const KID = "ms-test-key";
 
 let privateKey: CryptoKey;
 let publicJWK: JWK;
+const mockedFetch = vi.fn();
 
 beforeEach(async () => {
 	const keyPair = await generateKeyPair("RS256", { extractable: true });
@@ -32,11 +42,15 @@ beforeEach(async () => {
 	publicJWK.use = "sig";
 
 	mockedBetterFetch.mockReset();
-	// getMicrosoftPublicKey resolves the signing key from the discovery endpoint.
-	mockedBetterFetch.mockResolvedValue({
-		data: { keys: [publicJWK] },
-		error: null,
-	} as Awaited<ReturnType<typeof betterFetch>>);
+	mockedFetch.mockReset();
+	mockedFetch.mockImplementation(async () =>
+		Response.json({ keys: [publicJWK] }),
+	);
+	vi.stubGlobal("fetch", mockedFetch);
+});
+
+afterEach(() => {
+	vi.unstubAllGlobals();
 });
 
 async function signMicrosoftToken(opts: {
@@ -340,10 +354,7 @@ describe("microsoft id_token alg omission", () => {
 		ecJWK.alg = "ES256";
 		ecJWK.use = "sig";
 
-		mockedBetterFetch.mockResolvedValueOnce({
-			data: { keys: [ecJWK] },
-			error: null,
-		} as Awaited<ReturnType<typeof betterFetch>>);
+		mockedFetch.mockResolvedValueOnce(Response.json({ keys: [ecJWK] }));
 
 		const provider = microsoft({
 			clientId: CLIENT_ID,

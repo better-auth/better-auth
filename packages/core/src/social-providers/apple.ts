@@ -1,6 +1,6 @@
-import { decodeJwt, importJWK } from "jose";
+import { decodeJwt } from "jose";
 import { logger } from "../env";
-import { APIError, BetterAuthError } from "../error";
+import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
@@ -9,7 +9,9 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
+import { createJwksCache, remoteJwks } from "../oauth2/jwks";
+
+const APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys";
 export interface AppleProfile {
 	/**
 	 * The subject registered claim identifies the principal that’s the subject
@@ -79,6 +81,10 @@ export interface AppleOptions extends ProviderOptions<AppleProfile> {
 
 export const apple = (options: AppleOptions) => {
 	const tokenEndpoint = "https://appleid.apple.com/auth/token";
+	const jwksCache = createJwksCache({ maxEntries: 1 });
+	const jwks = remoteJwks(jwksCache, {
+		url: options.jwksEndpoint ?? APPLE_JWKS_URL,
+	});
 	return {
 		id: "apple",
 		name: "Apple",
@@ -123,7 +129,7 @@ export const apple = (options: AppleOptions) => {
 			});
 		},
 		idToken: {
-			jwks: (header) => getApplePublicKey(header.kid!, options.jwksEndpoint),
+			jwks,
 			issuer: "https://appleid.apple.com",
 			algorithms: ["RS256"],
 			audience:
@@ -188,26 +194,8 @@ export const apple = (options: AppleOptions) => {
 };
 
 export const getApplePublicKey = async (kid: string, jwksEndpoint?: string) => {
-	const APPLE_BASE_URL = "https://appleid.apple.com";
-	const JWKS_APPLE_URI = "/auth/keys";
-	const { data } = await fetchRefusingRedirects<{
-		keys: Array<{
-			kid: string;
-			alg: string;
-			kty: string;
-			use: string;
-			n: string;
-			e: string;
-		}>;
-	}>(jwksEndpoint ?? `${APPLE_BASE_URL}${JWKS_APPLE_URI}`);
-	if (!data?.keys) {
-		throw new APIError("BAD_REQUEST", {
-			message: "Keys not found",
-		});
-	}
-	const jwk = data.keys.find((key) => key.kid === kid);
-	if (!jwk) {
-		throw new Error(`JWK with kid ${kid} not found`);
-	}
-	return await importJWK(jwk, jwk.alg);
+	const getKey = remoteJwks(createJwksCache({ maxEntries: 1 }), {
+		url: jwksEndpoint ?? APPLE_JWKS_URL,
+	});
+	return getKey({ alg: "RS256", kid }, { payload: "", signature: "" });
 };

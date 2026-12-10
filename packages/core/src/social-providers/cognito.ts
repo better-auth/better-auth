@@ -1,7 +1,7 @@
 import { betterFetch } from "@better-fetch/fetch";
-import { decodeJwt, importJWK } from "jose";
+import { decodeJwt } from "jose";
 import { logger } from "../env";
-import { APIError, BetterAuthError } from "../error";
+import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
@@ -10,7 +10,8 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
+import { createJwksCache, remoteJwks } from "../oauth2/jwks";
+import { verifyIdToken } from "../oauth2/verify-id-token";
 
 /**
  * Profile data from a Cognito ID token or userinfo response.
@@ -78,6 +79,25 @@ export const cognito = (options: CognitoOptions) => {
 	const tokenEndpoint = `https://${cleanDomain}/oauth2/token`;
 	const userInfoEndpoint =
 		options.userInfoEndpoint ?? `https://${cleanDomain}/oauth2/userinfo`;
+
+	const jwksCache = createJwksCache({ maxEntries: 2 });
+	const originalJwks = remoteJwks(jwksCache, {
+		url: options.jwksEndpoint ?? `${originalIssuer}/.well-known/jwks.json`,
+	});
+	const updatedJwks = options.jwksEndpoint
+		? originalJwks
+		: remoteJwks(jwksCache, {
+				url: `${updatedIssuer}/.well-known/jwks.json`,
+			});
+	const selectJwks = (token: string) =>
+		decodeJwt(token).iss === updatedIssuer ? updatedJwks : originalJwks;
+	const idTokenBase = {
+		jwks: originalJwks,
+		issuer: [originalIssuer, updatedIssuer],
+		audience: options.clientId,
+		algorithms: ["RS256"],
+		maxTokenAge: "1h",
+	};
 
 	return {
 		id: "cognito",
@@ -165,24 +185,19 @@ export const cognito = (options: CognitoOptions) => {
 					});
 				},
 
-		idToken: {
-			jwks: (header, jws) => {
-				const claims = decodeJwt(
-					`${jws.protected}.${jws.payload}.${jws.signature}`,
-				);
-				return getCognitoPublicKey(
-					header.kid!,
-					options.region,
-					options.userPoolId,
-					claims.iss === updatedIssuer ? updatedIssuer : originalIssuer,
-					options.jwksEndpoint,
-				);
-			},
-			issuer: [originalIssuer, updatedIssuer],
-			audience: options.clientId,
-			algorithms: ["RS256"],
-			maxTokenAge: "1h",
-		},
+		idToken: options.jwksEndpoint
+			? idTokenBase
+			: {
+					...idTokenBase,
+					async verify(token: string, nonce?: string) {
+						await verifyIdToken(
+							token,
+							{ ...idTokenBase, jwks: selectJwks(token) },
+							nonce,
+						);
+						return true;
+					},
+				},
 
 		async getUserInfo(token) {
 			if (options.getUserInfo) {
@@ -274,31 +289,11 @@ export const getCognitoPublicKey = async (
 	jwksEndpoint?: string,
 ) => {
 	const COGNITO_JWKS_URI = jwksEndpoint ?? `${issuer}/.well-known/jwks.json`;
-
+	const getKey = remoteJwks(createJwksCache({ maxEntries: 1 }), {
+		url: COGNITO_JWKS_URI,
+	});
 	try {
-		const { data } = await fetchRefusingRedirects<{
-			keys: Array<{
-				kid: string;
-				alg: string;
-				kty: string;
-				use: string;
-				n: string;
-				e: string;
-			}>;
-		}>(COGNITO_JWKS_URI);
-
-		if (!data?.keys) {
-			throw new APIError("BAD_REQUEST", {
-				message: "Keys not found",
-			});
-		}
-
-		const jwk = data.keys.find((key) => key.kid === kid);
-		if (!jwk) {
-			throw new Error(`JWK with kid ${kid} not found`);
-		}
-
-		return await importJWK(jwk, jwk.alg);
+		return await getKey({ alg: "RS256", kid }, { payload: "", signature: "" });
 	} catch (error) {
 		logger.error("Failed to fetch Cognito public key:", error);
 		throw error;

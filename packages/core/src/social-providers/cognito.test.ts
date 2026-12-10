@@ -164,10 +164,10 @@ it.each(["cognito-idp", "issuer-cognito-idp", "other-pool"])(
 			kid: "cognito-key",
 			alg: "RS256",
 		};
-		mockedBetterFetch.mockResolvedValueOnce({
-			data: { keys: [publicJWK] },
-			error: null,
-		});
+		const fetchMock = vi.fn<
+			(url: string | URL | Request, init?: RequestInit) => Promise<Response>
+		>(async () => Response.json({ keys: [publicJWK] }));
+		vi.stubGlobal("fetch", fetchMock);
 		const token = await new SignJWT({ sub: "user", token_use: "id" })
 			.setProtectedHeader({ alg: "RS256", kid: "cognito-key" })
 			.setIssuer(issuer)
@@ -175,12 +175,16 @@ it.each(["cognito-idp", "issuer-cognito-idp", "other-pool"])(
 			.setIssuedAt()
 			.setExpirationTime("1h")
 			.sign(privateKey);
-		expect(await verifyProviderIdToken(cognito(options), token)).toBe(
-			host !== "other-pool",
-		);
-		expect(mockedBetterFetch).toHaveBeenCalledOnce();
-		expect(mockedBetterFetch.mock.calls[0]?.[0]).toBe(
-			`${trustedIssuer}/.well-known/jwks.json`,
-		);
+		try {
+			expect(await verifyProviderIdToken(cognito(options), token)).toBe(
+				host !== "other-pool",
+			);
+			expect(fetchMock).toHaveBeenCalledOnce();
+			expect(fetchMock.mock.calls[0]?.[0]).toBe(
+				`${trustedIssuer}/.well-known/jwks.json`,
+			);
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	},
 );

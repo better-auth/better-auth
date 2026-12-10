@@ -1,7 +1,7 @@
 import type { JWTPayload } from "jose";
-import { decodeJwt, decodeProtectedHeader, importJWK, jwtVerify } from "jose";
+import { decodeJwt } from "jose";
 import { logger } from "../env";
-import { APIError, BetterAuthError } from "../error";
+import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
@@ -9,8 +9,14 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
-import { getIdTokenVerifyOptions } from "../oauth2/verify-id-token";
+import { createJwksCache, remoteJwks } from "../oauth2/jwks";
+import {
+	GOOGLE_ID_TOKEN_ALGORITHM,
+	GOOGLE_ID_TOKEN_ALGORITHMS,
+	GOOGLE_ID_TOKEN_MAX_AGE,
+	GOOGLE_JWKS_URL,
+	verifyGoogleIdTokenWithCache,
+} from "./google-verify";
 
 /**
  * Claims from a Google ID token.
@@ -74,21 +80,6 @@ export interface GoogleOptions extends ProviderOptions<GoogleProfile> {
 	includeGrantedScopes?: boolean | undefined;
 }
 
-const GOOGLE_ID_TOKEN_MAX_AGE = "1h";
-const GOOGLE_ID_TOKEN_ALGORITHM = "RS256";
-type GoogleIdTokenAlgorithm = typeof GOOGLE_ID_TOKEN_ALGORITHM;
-const GOOGLE_ID_TOKEN_ALGORITHMS: GoogleIdTokenAlgorithm[] = [
-	GOOGLE_ID_TOKEN_ALGORITHM,
-];
-
-function isGoogleIdTokenAlgorithm(
-	algorithm: unknown,
-): algorithm is GoogleIdTokenAlgorithm {
-	return GOOGLE_ID_TOKEN_ALGORITHMS.includes(
-		algorithm as GoogleIdTokenAlgorithm,
-	);
-}
-
 export interface VerifyGoogleIdTokenOptions {
 	token: string;
 	audience: string | string[];
@@ -101,45 +92,9 @@ export interface VerifyGoogleIdTokenOptions {
  * Verifies a Google ID token against Google's issuer, audience, signature,
  * expiry, and maximum token age.
  */
-export const verifyGoogleIdToken = async ({
-	token,
-	audience,
-	nonce,
-	jwksEndpoint,
-}: VerifyGoogleIdTokenOptions): Promise<JWTPayload | null> => {
-	try {
-		const { kid, alg } = decodeProtectedHeader(token);
-		if (!isGoogleIdTokenAlgorithm(alg)) return null;
-
-		const publicKeys = await getGooglePublicKeys(kid, jwksEndpoint);
-		for (const publicKey of publicKeys) {
-			try {
-				const { payload: jwtClaims } = await jwtVerify(
-					token,
-					publicKey,
-					getIdTokenVerifyOptions({
-						issuer: ["https://accounts.google.com", "accounts.google.com"],
-						audience,
-						algorithms: GOOGLE_ID_TOKEN_ALGORITHMS,
-						maxTokenAge: GOOGLE_ID_TOKEN_MAX_AGE,
-					}),
-				);
-
-				if (nonce && jwtClaims.nonce !== nonce) {
-					return null;
-				}
-
-				return jwtClaims;
-			} catch {
-				continue;
-			}
-		}
-
-		return null;
-	} catch {
-		return null;
-	}
-};
+export const verifyGoogleIdToken = async (
+	options: VerifyGoogleIdTokenOptions,
+): Promise<JWTPayload | null> => verifyGoogleIdTokenWithCache(options);
 
 /**
  * Checks whether Google's verified `hd` claim satisfies the configured hosted
@@ -158,6 +113,14 @@ export const isGoogleHostedDomainAllowed = (
 };
 
 export const google = (options: GoogleOptions) => {
+	const jwksCache = createJwksCache({ maxEntries: 1 });
+	const jwks = remoteJwks(jwksCache, {
+		url: options.jwksEndpoint ?? GOOGLE_JWKS_URL,
+	});
+	const verifyClaims = options.hd
+		? (claims: Record<string, unknown>) =>
+				isGoogleHostedDomainAllowed(options.hd, claims.hd)
+		: undefined;
 	return {
 		id: "google",
 		name: "Google",
@@ -233,7 +196,7 @@ export const google = (options: GoogleOptions) => {
 				},
 		idToken: {
 			// https://developers.google.com/identity/sign-in/web/backend-auth#verify-the-integrity-of-the-id-token
-			jwks: (header) => getGooglePublicKey(header.kid!, options.jwksEndpoint),
+			jwks,
 			issuer: ["https://accounts.google.com", "accounts.google.com"],
 			audience: options.clientId,
 			algorithms: GOOGLE_ID_TOKEN_ALGORITHMS,
@@ -241,11 +204,8 @@ export const google = (options: GoogleOptions) => {
 			// Google's `hd` authorization parameter is only a UI hint and can be
 			// removed or changed by the user. When a hosted domain is configured,
 			// the `hd` claim in the verified id token is the authoritative value
-			// and must satisfy the configured restriction, otherwise accounts
-			// outside the workspace domain would be accepted on the id_token path.
-			verifyClaims: options.hd
-				? (claims) => isGoogleHostedDomainAllowed(options.hd, claims.hd)
-				: undefined,
+			// and must satisfy the configured restriction.
+			verifyClaims,
 		},
 		async getUserInfo(token) {
 			if (options.getUserInfo) {
@@ -286,37 +246,11 @@ export const getGooglePublicKey = async (
 	kid: string,
 	jwksEndpoint?: string,
 ) => {
-	const [publicKey] = await getGooglePublicKeys(kid, jwksEndpoint);
-	if (!publicKey) {
-		throw new Error(`JWK with kid ${kid} not found`);
-	}
-	return publicKey;
-};
-
-const getGooglePublicKeys = async (kid?: string, jwksEndpoint?: string) => {
-	const { data } = await fetchRefusingRedirects<{
-		keys: Array<{
-			kid: string;
-			alg?: string;
-			kty: string;
-			use: string;
-			n: string;
-			e: string;
-		}>;
-	}>(jwksEndpoint ?? "https://www.googleapis.com/oauth2/v3/certs");
-
-	if (!data?.keys) {
-		throw new APIError("BAD_REQUEST", {
-			message: "Keys not found",
-		});
-	}
-
-	const jwks = kid ? data.keys.filter((key) => key.kid === kid) : data.keys;
-	if (!jwks.length) {
-		throw new Error(`JWK with kid ${kid} not found`);
-	}
-
-	return Promise.all(
-		jwks.map((jwk) => importJWK(jwk, GOOGLE_ID_TOKEN_ALGORITHM)),
+	const getKey = remoteJwks(createJwksCache({ maxEntries: 1 }), {
+		url: jwksEndpoint ?? GOOGLE_JWKS_URL,
+	});
+	return getKey(
+		{ alg: GOOGLE_ID_TOKEN_ALGORITHM, kid },
+		{ payload: "", signature: "" },
 	);
 };

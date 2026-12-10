@@ -1,5 +1,5 @@
 import { betterFetch } from "@better-fetch/fetch";
-import { createRemoteJWKSet, decodeJwt } from "jose";
+import { decodeJwt } from "jose";
 import { logger } from "../env";
 import { BetterAuthError } from "../error";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
@@ -9,6 +9,7 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { createJwksCache, remoteJwks } from "../oauth2/jwks";
 import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
 import { appendQueryParams } from "../utils/url";
 export interface FacebookGraphProfile {
@@ -120,6 +121,12 @@ export interface FacebookOptions extends ProviderOptions<FacebookProfile> {
 export const facebook = (options: FacebookOptions) => {
 	const userInfoEndpoint =
 		options.userInfoEndpoint ?? "https://graph.facebook.com/me";
+	const jwksCache = createJwksCache({ maxEntries: 1 });
+	const jwks = remoteJwks(jwksCache, {
+		url:
+			options.jwksEndpoint ??
+			"https://limited.facebook.com/.well-known/oauth/openid/jwks/",
+	});
 	return {
 		id: "facebook",
 		name: "Facebook",
@@ -169,12 +176,7 @@ export const facebook = (options: FacebookOptions) => {
 		},
 		idToken: {
 			// https://developers.facebook.com/docs/facebook-login/limited-login/token/#jwks
-			jwks: createRemoteJWKSet(
-				new URL(
-					options.jwksEndpoint ??
-						"https://limited.facebook.com/.well-known/oauth/openid/jwks/",
-				),
-			),
+			jwks,
 			issuer: "https://www.facebook.com",
 			audience: options.clientId,
 			algorithms: ["RS256"],
