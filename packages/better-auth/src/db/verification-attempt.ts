@@ -284,6 +284,11 @@ async function verifyInDatabase(
 		const result = await writeAttempts(row, code, attempts + 1);
 		if (result === false) return { status: "vetoed" };
 		if (result) {
+			// Some adapters read the write back by id alone, so a code sent under
+			// the same id since the write can come back in its place.
+			if (splitVerificationAttempts(result.value)[0] !== code) {
+				return { status: "superseded" };
+			}
 			claimed = result;
 			break;
 		}

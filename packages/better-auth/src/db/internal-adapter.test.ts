@@ -4,7 +4,7 @@ import {
 	runWithEndpointContext,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import type { SecondaryStorage } from "@better-auth/core/db";
+import type { SecondaryStorage, Verification } from "@better-auth/core/db";
 import { encodeDeterministicIdCandidates } from "@better-auth/core/db/internal";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
@@ -3043,6 +3043,51 @@ describe("internal adapter test", async () => {
 			expect((await adapter.findVerificationValue("attempt:veto"))?.value).toBe(
 				"123456:0",
 			);
+		});
+
+		/**
+		 * Some adapters read a guarded write back by id alone, outside the write.
+		 * A code sent in between under the same id must not be consumed by a
+		 * guess that matched the code it replaced.
+		 */
+		it("does not consume a code that replaced the claimed one before the claim was read back", async () => {
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			const adapter = ctx.internalAdapter;
+			await adapter.createVerificationValue({
+				identifier: "attempt:read-back",
+				value: "111111:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			const incrementOne = ctx.adapter.incrementOne.bind(ctx.adapter);
+			vi.spyOn(ctx.adapter, "incrementOne").mockImplementationOnce(
+				async (args) => {
+					const claimed = await incrementOne<Verification>(args);
+					if (!claimed) return null;
+					await ctx.adapter.update({
+						model: "verification",
+						where: [{ field: "id", value: claimed.id }],
+						update: { value: "222222:0" },
+					});
+					return ctx.adapter.findOne({
+						model: "verification",
+						where: [{ field: "id", value: claimed.id }],
+					});
+				},
+			);
+
+			const result = await adapter.verifyVerificationValue(
+				"attempt:read-back",
+				{ allowedAttempts: 3, matches: (code) => code === "111111" },
+			);
+
+			expect(result.status).toBe("superseded");
+			expect(
+				(await adapter.findVerificationValue("attempt:read-back"))?.value,
+			).toBe("222222:0");
 		});
 
 		it("keeps the attempt count of secondary storage until the code expires", async () => {
