@@ -2091,3 +2091,150 @@ describe("passkey user handle", async () => {
 		expect(decodeUserHandle(options.user.id)).toBe(handle);
 	});
 });
+
+describe("passkey session responses", () => {
+	afterEach(() => {
+		serverMocks.verifyRegistrationResponse.mockReset();
+		serverMocks.verifyAuthenticationResponse.mockReset();
+	});
+
+	async function setup() {
+		const instance = await getTestInstance({
+			user: {
+				additionalFields: {
+					internalScore: {
+						type: "number",
+						required: false,
+						input: false,
+						returned: false,
+					},
+				},
+			},
+			session: {
+				additionalFields: {
+					deviceScore: {
+						type: "number",
+						defaultValue: 128,
+						input: false,
+						returned: false,
+					},
+				},
+			},
+			plugins: [passkey()],
+		});
+		const context = await instance.auth.$context;
+		const { headers, user } = await instance.signInWithTestUser();
+		headers.set("origin", "http://localhost:3000");
+		await context.adapter.update({
+			model: "user",
+			where: [{ field: "id", value: user.id }],
+			update: { internalScore: 7 },
+		});
+		const findStored = async (sessionId: string) => {
+			const storedUser = await context.adapter.findOne<Record<string, unknown>>(
+				{
+					model: "user",
+					where: [{ field: "id", value: user.id }],
+				},
+			);
+			const storedSession = await context.adapter.findOne<
+				Record<string, unknown>
+			>({
+				model: "session",
+				where: [{ field: "id", value: sessionId }],
+			});
+			return { storedUser, storedSession };
+		};
+		return { ...instance, context, headers, user, findStored };
+	}
+
+	it("omits fields marked returned: false from the verify-authentication body", async () => {
+		const { auth, client, context, cookieSetter, headers, user, findStored } =
+			await setup();
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "mockPublicKey",
+				name: "mockName",
+				counter: 0,
+				deviceType: "singleDevice",
+				credentialID: "returned-fields-credential-id",
+				createdAt: new Date(),
+				backedUp: false,
+				transports: "internal",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockResolvedValueOnce({
+			verified: true,
+			authenticationInfo: { newCounter: 1 },
+		});
+
+		const response = await auth.api.verifyPasskeyAuthentication({
+			headers,
+			body: {
+				response: {
+					id: "returned-fields-credential-id",
+					rawId: "returned-fields-credential-id",
+					response: {
+						clientDataJSON: "mockClientDataJSON",
+						authenticatorData: "mockAuthenticatorData",
+						signature: "mockSignature",
+						userHandle: "mockUserHandle",
+					},
+					type: "public-key",
+					clientExtensionResults: {},
+				},
+			},
+		});
+
+		const { storedUser, storedSession } = await findStored(response.session.id);
+		expect(storedUser?.internalScore).toBe(7);
+		expect(storedSession?.deviceScore).toBe(128);
+		expect(response.user.id).toBe(user.id);
+		expect(response.user).not.toHaveProperty("internalScore");
+		expect(response.session).not.toHaveProperty("deviceScore");
+	});
+
+	it("omits fields marked returned: false from the verify-registration body with createSession", async () => {
+		const { client, cookieSetter, headers, user, findStored } = await setup();
+		await client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValue(
+			mockRegistrationVerification,
+		);
+
+		const { data: response } = await client.$fetch<{
+			credentialID: string;
+			session: Record<string, unknown> & { id: string };
+			user: Record<string, unknown> & { id: string };
+		}>("/passkey/verify-registration", {
+			method: "POST",
+			headers,
+			body: {
+				response: mockRegistrationResponse,
+				createSession: true,
+			},
+		});
+
+		assert(response);
+		const { storedUser, storedSession } = await findStored(response.session.id);
+		expect(storedUser?.internalScore).toBe(7);
+		expect(storedSession?.deviceScore).toBe(128);
+		expect(response.credentialID).toBe(
+			mockRegistrationVerification.registrationInfo.credential.id,
+		);
+		expect(response.user.id).toBe(user.id);
+		expect(response.user).not.toHaveProperty("internalScore");
+		expect(response.session).not.toHaveProperty("deviceScore");
+	});
+});
