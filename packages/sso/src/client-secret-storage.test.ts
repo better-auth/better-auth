@@ -136,6 +136,9 @@ async function signInThroughProvider(
 	return callbackURL;
 }
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/4291
+ */
 describe("storeClientSecret", () => {
 	it("stores an encrypted secret and sends the original one to the token endpoint", async () => {
 		tokenRequestSecrets = [];
@@ -266,7 +269,7 @@ describe("storeClientSecret", () => {
 		expect(
 			await signInThroughProvider(withoutDecryptor, "custom-provider"),
 		).toContain(
-			"error=server_error&error_description=client_secret_unavailable",
+			"error=server_error&error_description=client_secret_unreadable",
 		);
 		await expect(
 			withoutDecryptor.auth.api.updateSSOProvider({
@@ -331,7 +334,7 @@ describe("storeClientSecret", () => {
 		);
 		expect(
 			await signInThroughProvider(failing, "failing-decrypt-provider"),
-		).toContain("error_description=client_secret_unavailable");
+		).toContain("error_description=client_secret_unreadable");
 
 		const unreadable = logged.find(([message]) =>
 			String(message).includes("Failed to read the OIDC client secret"),
@@ -380,7 +383,7 @@ describe("storeClientSecret", () => {
 		);
 		expect(
 			await signInThroughProvider(rotated, "retired-key-provider"),
-		).toContain("error_description=client_secret_unavailable");
+		).toContain("error_description=client_secret_unreadable");
 
 		const unreadable = logged.find(([message]) =>
 			String(message).includes("Failed to read the OIDC client secret"),

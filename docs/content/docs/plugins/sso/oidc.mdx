@@ -187,7 +187,7 @@ When you return `clientAssertion`, Better Auth sends your JWT unchanged without 
 
 ## Encrypt client secrets
 
-By default, each provider's `clientSecret` is stored as plain text in the `oidcConfig` column. To encrypt it, set `storeClientSecret` to `"encrypted"`. Better Auth then encrypts the secret with a key derived from your Better Auth secret. It decrypts the secret to call the IdP's token endpoint, and to re-encrypt it when you update the provider without a new `clientSecret`.
+To encrypt each provider's `clientSecret` in the database, set `storeClientSecret` to `"encrypted"`. The key is derived from your Better Auth secret.
 
 ```ts title="auth.ts"
 sso({
@@ -195,7 +195,7 @@ sso({
 });
 ```
 
-To use your own key management service instead, pass `encrypt` and `decrypt` functions. `encrypt` receives the secret and returns the string to store. `decrypt` receives that string and returns the secret.
+To use your own key management service, pass `encrypt` and `decrypt` functions instead.
 
 ```ts title="auth.ts"
 sso({
@@ -206,13 +206,7 @@ sso({
 });
 ```
 
-The setting applies when a provider is registered and when its OIDC config is updated, in either direction: with `"plain"`, an update stores an encrypted secret as plain text again. Secrets that are already stored keep working, whichever way they were stored:
-
-* **Plain-text secrets** stay plain text until the provider's OIDC config is next updated through `updateSSOProvider`, which stores the secret the new way.
-* **Encrypted secrets** stay readable if you turn encryption off, as long as the Better Auth secret that encrypted them stays configured. When you rotate with [`secrets`](/docs/reference/options#secrets), keep each retired version in `secrets`. When you move from a single `secret` to `secrets`, keep the original value set as `secret` too, because secrets encrypted before the move can only be decrypted with it.
-* **Custom-encrypted secrets** need your `decrypt` function. Without it, sign-in with that provider fails until you update the provider with a new `clientSecret`.
-
-`storeClientSecret` covers the OIDC client secret only. SAML private keys in `samlConfig` are stored as given.
+Existing secrets keep working and are stored the new way when their provider's OIDC config is next updated. Keep the Better Auth secret versions or `decrypt` function that stored them configured, as described in [secret rotation](/docs/reference/security#secret-rotation).
 
 ## Shared redirect URI
 

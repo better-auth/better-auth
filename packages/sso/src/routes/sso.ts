@@ -1428,7 +1428,7 @@ async function handleOIDCCallback(
 		});
 	} catch (error) {
 		if (isAPIError(error) && error.body?.code === UNREADABLE_CLIENT_SECRET) {
-			return redirectOIDCError("server_error", "client_secret_unavailable");
+			return redirectOIDCError("server_error", "client_secret_unreadable");
 		}
 		throw error;
 	}
