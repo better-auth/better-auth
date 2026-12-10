@@ -554,6 +554,19 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 							continue;
 						}
 
+						// List fields stored as JSON text need a JSON string default.
+						if (
+							(attr.type === "string[]" || attr.type === "number[]") &&
+							(provider === "sqlite" ||
+								provider === "mysql" ||
+								provider === "sqlserver")
+						) {
+							fieldBuilder.attribute(
+								`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+							);
+							continue;
+						}
+
 						if (attr.defaultValue.length === 0) {
 							fieldBuilder.attribute(`default([])`);
 							continue;

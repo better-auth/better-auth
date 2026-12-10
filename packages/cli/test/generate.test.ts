@@ -3247,6 +3247,31 @@ describe("Prisma scalar list fields by provider", () => {
 		},
 	);
 
+	it.each(["sqlite", "mysql", "sqlserver"] as const)(
+		"writes list defaults as JSON strings for %s",
+		async (provider) => {
+			const options: BetterAuthOptions = {
+				database: prismaAdapter({}, { provider }),
+				user: {
+					additionalFields: {
+						emptyTags: { type: "string[]", defaultValue: [] },
+						tags: { type: "string[]", defaultValue: ["a", 'b"c'] },
+						scores: { type: "number[]", defaultValue: [1, 2] },
+					},
+				},
+			};
+			const schema = await generatePrismaSchema({
+				file: `${provider}-list-defaults.prisma`,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+
+			expect(schema.code).toMatch(/emptyTags\s+String\s+@default\("\[\]"\)/);
+			expect(schema.code).toContain('@default("[\\"a\\",\\"b\\\\\\"c\\"]")');
+			expect(schema.code).toMatch(/scores\s+String\s+@default\("\[1,2\]"\)/);
+		},
+	);
+
 	it("emits native scalar lists for cockroachdb", async () => {
 		const options = listFieldsOptions("cockroachdb");
 		const schema = await generatePrismaSchema({
