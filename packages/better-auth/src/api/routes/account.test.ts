@@ -1492,7 +1492,9 @@ describe("account", async () => {
 		await runWithUser(async () => {
 			const previousAccounts = await client.listAccounts();
 			expect(previousAccounts.data?.length).toBe(3);
-			const unlinkAccountId = previousAccounts.data![1]!.id;
+			const unlinkAccountId = previousAccounts.data!.find(
+				(account) => account.providerId === "google",
+			)!.id;
 			const unlinkRes = await client.unlinkAccount({
 				accountId: unlinkAccountId,
 			});
@@ -1515,7 +1517,9 @@ describe("account", async () => {
 					},
 				],
 			});
-			const unlinkAccountId = previousAccounts.data![0]!.id;
+			const unlinkAccountId = previousAccounts.data!.find(
+				(account) => account.providerId === "credential",
+			)!.id;
 			const unlinkRes = await client.unlinkAccount({
 				accountId: unlinkAccountId,
 			});
@@ -4529,5 +4533,49 @@ describe("linkSocialAccount ID-token flow honors account.create.before veto", ()
 		expect(accounts.some((a) => a.providerId === "google")).toBe(false);
 		const storedUser = await ctx.internalAdapter.findUserById(user.id);
 		expect(storedUser?.name).toBe(user.name);
+	});
+});
+
+describe("complete account reads past defaultFindManyLimit", () => {
+	it("returns all linked accounts from /list-accounts and findAccountByUserId past defaultFindManyLimit", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			advanced: {
+				database: {
+					defaultFindManyLimit: 2,
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		const { headers, user } = await signInWithTestUser();
+
+		await ctx.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "github",
+			accountId: "gh-account-1",
+		});
+		await ctx.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "google",
+			accountId: "google-account-1",
+		});
+
+		const listed = await client.listAccounts({
+			fetchOptions: { headers },
+		});
+		expect(listed.error).toBeNull();
+		expect(listed.data).toHaveLength(3);
+		expect(listed.data?.map((a) => a.providerId).sort()).toEqual([
+			"credential",
+			"github",
+			"google",
+		]);
+
+		const byUserId = await ctx.internalAdapter.findAccountByUserId(user.id);
+		expect(byUserId).toHaveLength(3);
+		expect(byUserId.map((a) => a.providerId).sort()).toEqual([
+			"credential",
+			"github",
+			"google",
+		]);
 	});
 });
