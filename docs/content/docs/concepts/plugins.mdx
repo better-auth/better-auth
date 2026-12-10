@@ -366,7 +366,6 @@ Here’s how it works:
 * **Continue as Normal**: If you don't return anything, the request will proceed as usual.
 * **Interrupt the Request**: To stop the request and send a response, return an object with a `response` property that contains a `Response` object. Returning an early response skips routing and skips `onResponse`.
 * **Modify the Request**: You can also return a modified `request` object to change the request before it's sent.
-* **Handle Thrown Errors**: Throwing in `onRequest` stops routing and sends the error through `onAPIError`. By default, an `APIError` keeps its status code and JSON body, while any other error returns a 500 response with an empty body. The resulting error response still runs through `onResponse`.
 
 ```ts title="plugin.ts"
 import type { BetterAuthPlugin } from "better-auth";
@@ -389,7 +388,6 @@ Here’s how to use it:
 
 * **Modify the Response**: You can return a modified response object to change the response before it is sent to the client.
 * **Continue Normally**: If you don't return anything, the response will be sent as is.
-* **Handle Thrown Errors**: Throwing in `onResponse` sends the error through `onAPIError` and replaces the outgoing response without calling `onResponse` again. By default, an `APIError` keeps its status code and JSON body, while any other error returns a 500 response with an empty body.
 
 ```ts title="plugin.ts"
 import type { BetterAuthPlugin } from "better-auth";
