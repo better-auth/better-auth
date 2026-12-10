@@ -630,7 +630,7 @@ jwt({
       // This overrides the default database query
       return await yourCustomStorage.getAllKeys()
     },
-    createJwk: async (ctx, webKey) => {
+    createJwk: async (webKey, ctx) => {
       // Custom implementation to create a new key
       // This overrides the default database insert
       return await yourCustomStorage.createKey(webKey)
