@@ -25,6 +25,7 @@ import {
 	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
+import { findAllRows } from "./utils/find-all";
 
 const BACKCHANNEL_LOGOUT_EVENT_URI =
 	"http://schemas.openid.net/event/backchannel-logout";
@@ -255,11 +256,11 @@ async function prepareBackchannelLogoutPlan(
 		const where = [{ field: "sessionId", value: sessionId }];
 
 		const [accessTokens, refreshTokens] = await Promise.all([
-			adapter.findMany<TokenRow>({
+			findAllRows<TokenRow>(adapter, {
 				model: "oauthAccessToken",
 				where,
 			}),
-			adapter.findMany<TokenRow>({
+			findAllRows<TokenRow>(adapter, {
 				model: "oauthRefreshToken",
 				where,
 			}),
@@ -279,6 +280,7 @@ async function prepareBackchannelLogoutPlan(
 					value: Array.from(affectedClientIds),
 				},
 			],
+			limit: affectedClientIds.size,
 		});
 
 		// Access tokens are always revoked (OP hardening). Refresh tokens follow

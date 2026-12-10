@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import type { OAuthConsent, OAuthOptions, Scope } from "../types";
 import { getClient } from "../utils";
+import { findAllRows } from "../utils/find-all";
 
 async function getConsent(
 	ctx: GenericEndpointContext & { query: { id: string } },
@@ -54,7 +55,7 @@ export async function getConsentsEndpoint(
 	const session = await getSessionFromCtx(ctx);
 	if (!session) throw new APIError("UNAUTHORIZED");
 
-	return await ctx.context.adapter.findMany<OAuthConsent<Scope[]>>({
+	return await findAllRows<OAuthConsent<Scope[]>>(ctx.context.adapter, {
 		model: "oauthConsent",
 		where: [
 			{

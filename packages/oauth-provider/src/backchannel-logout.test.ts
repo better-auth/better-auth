@@ -17,7 +17,7 @@ import { generateRandomString } from "better-auth/crypto";
 import { toNodeHandler } from "better-auth/node";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { createLocalJWKSet, jwtVerify } from "jose";
+import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
 import type { Listener } from "listhen";
 import { listen } from "listhen";
 import {
@@ -1059,5 +1059,329 @@ describe("oauth back-channel logout - secondaryStorage + preserveSessionInDataba
 			where: [{ field: "clientId", value: oauthClient.client_id }],
 		});
 		for (const t of after) expect(t.revoked).toBeInstanceOf(Date);
+	});
+});
+
+describe("oauth back-channel logout — complete reads beyond defaultFindManyLimit", () => {
+	let rp: Awaited<ReturnType<typeof startMockRp>>;
+
+	beforeEach(async () => {
+		lookupMock.mockReset();
+		lookupMock.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
+		rp = await startMockRp();
+		const networkFetch = globalThis.fetch.bind(globalThis);
+		vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+			const requestedUrl =
+				typeof input === "string"
+					? input
+					: input instanceof URL
+						? input.href
+						: input.url;
+			for (const prefix of [rp.publicUrl, "https://93.184.216.34"]) {
+				if (requestedUrl.startsWith(prefix)) {
+					return networkFetch(
+						`${rp.url}${requestedUrl.slice(prefix.length)}`,
+						init,
+					);
+				}
+			}
+			return networkFetch(input, init);
+		});
+	});
+
+	afterEach(async () => {
+		vi.unstubAllGlobals();
+		await rp.close();
+	});
+
+	it("revokes all 3 access and 3 refresh tokens and notifies all 3 clients beyond defaultFindManyLimit", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						scopes: ["openid", "email", "profile", "offline_access"],
+					}),
+					jwt(),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [oauthProviderClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const session = await auth.api.getSession({ headers });
+		expect(session).not.toBeNull();
+		const ctx = await auth.$context;
+
+		const registeredClients = [];
+		for (let i = 0; i < 3; i++) {
+			const created = await auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					redirect_uris: [`${rp.url}/callback-${i}`],
+					application_type: "native",
+					token_endpoint_auth_method: "client_secret_post",
+					skip_consent: true,
+					enable_end_session: true,
+					backchannel_logout_uri: `${rp.publicUrl}/logout/backchannel-${i}`,
+				},
+			});
+			registeredClients.push(created);
+		}
+
+		const now = new Date();
+		const expiresAt = new Date(Date.now() + 60_000);
+		for (let i = 0; i < 3; i++) {
+			const clientId = registeredClients[i]!.client_id;
+			await ctx.adapter.create({
+				model: "oauthAccessToken",
+				data: {
+					token: `live-access-${i}`,
+					clientId,
+					sessionId: session!.session.id,
+					userId: session!.user.id,
+					scopes: ["openid"],
+					expiresAt,
+					createdAt: now,
+					revoked: null,
+				},
+			});
+			await ctx.adapter.create({
+				model: "oauthRefreshToken",
+				data: {
+					token: `live-refresh-${i}`,
+					clientId,
+					sessionId: session!.session.id,
+					userId: session!.user.id,
+					scopes: ["openid"],
+					expiresAt,
+					createdAt: now,
+					revoked: null,
+				},
+			});
+		}
+		// An offline_access refresh token on the same session must remain unrevoked.
+		await ctx.adapter.create({
+			model: "oauthRefreshToken",
+			data: {
+				token: "live-offline-refresh",
+				clientId: registeredClients[0]!.client_id,
+				sessionId: session!.session.id,
+				userId: session!.user.id,
+				scopes: ["openid", "offline_access"],
+				expiresAt,
+				createdAt: now,
+				revoked: null,
+			},
+		});
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		const accessAfter = await ctx.adapter.findMany<{
+			token: string;
+			revoked?: Date | null;
+		}>({
+			model: "oauthAccessToken",
+			where: [{ field: "userId", value: session!.user.id }],
+			limit: 10,
+		});
+		expect(accessAfter).toHaveLength(3);
+		for (const row of accessAfter) {
+			expect(row.revoked).toBeInstanceOf(Date);
+		}
+
+		const refreshAfter = await ctx.adapter.findMany<{
+			token: string;
+			revoked?: Date | null;
+		}>({
+			model: "oauthRefreshToken",
+			where: [{ field: "userId", value: session!.user.id }],
+			limit: 10,
+		});
+		expect(refreshAfter).toHaveLength(4);
+		for (let i = 0; i < 3; i++) {
+			expect(
+				refreshAfter.find((r) => r.token === `live-refresh-${i}`)?.revoked,
+			).toBeInstanceOf(Date);
+		}
+		expect(
+			refreshAfter.find((r) => r.token === "live-offline-refresh")?.revoked ??
+				null,
+		).toBeNull();
+
+		// Every affected client receives exactly one logout token.
+		expect(rp.received).toHaveLength(3);
+		const notifiedAudiences = rp.received
+			.map((req) => decodeJwt(req.logoutToken!).aud)
+			.sort();
+		expect(notifiedAudiences).toEqual(
+			registeredClients.map((c) => c.client_id).sort(),
+		);
+	});
+
+	it("keeps already-revoked token timestamps and revokes every live token beyond defaultFindManyLimit", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						scopes: ["openid", "email", "profile", "offline_access"],
+					}),
+					jwt(),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [oauthProviderClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const session = await auth.api.getSession({ headers });
+		expect(session).not.toBeNull();
+		const ctx = await auth.$context;
+
+		const revokedOnlyClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [`${rp.url}/callback-revoked`],
+				application_type: "native",
+				token_endpoint_auth_method: "client_secret_post",
+				skip_consent: true,
+				enable_end_session: true,
+				backchannel_logout_uri: `${rp.publicUrl}/logout/backchannel-revoked`,
+			},
+		});
+		const liveClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [`${rp.url}/callback-live`],
+				application_type: "native",
+				token_endpoint_auth_method: "client_secret_post",
+				skip_consent: true,
+				enable_end_session: true,
+				backchannel_logout_uri: `${rp.publicUrl}/logout/backchannel-live`,
+			},
+		});
+
+		const previouslyRevokedAt = new Date("2024-01-01T00:00:00.000Z");
+		const now = new Date();
+		const expiresAt = new Date(Date.now() + 60_000);
+		await ctx.adapter.create({
+			model: "oauthAccessToken",
+			data: {
+				token: "already-revoked-access",
+				clientId: revokedOnlyClient.client_id,
+				sessionId: session!.session.id,
+				userId: session!.user.id,
+				scopes: ["openid"],
+				expiresAt,
+				createdAt: now,
+				revoked: previouslyRevokedAt,
+			},
+		});
+		await ctx.adapter.create({
+			model: "oauthRefreshToken",
+			data: {
+				token: "already-revoked-refresh",
+				clientId: revokedOnlyClient.client_id,
+				sessionId: session!.session.id,
+				userId: session!.user.id,
+				scopes: ["openid"],
+				expiresAt,
+				createdAt: now,
+				revoked: previouslyRevokedAt,
+			},
+		});
+		for (let i = 0; i < 3; i++) {
+			await ctx.adapter.create({
+				model: "oauthAccessToken",
+				data: {
+					token: `live-access-${i}`,
+					clientId: liveClient.client_id,
+					sessionId: session!.session.id,
+					userId: session!.user.id,
+					scopes: ["openid"],
+					expiresAt,
+					createdAt: now,
+					revoked: null,
+				},
+			});
+			await ctx.adapter.create({
+				model: "oauthRefreshToken",
+				data: {
+					token: `live-refresh-${i}`,
+					clientId: liveClient.client_id,
+					sessionId: session!.session.id,
+					userId: session!.user.id,
+					scopes: ["openid"],
+					expiresAt,
+					createdAt: now,
+					revoked: null,
+				},
+			});
+		}
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		const accessAfter = await ctx.adapter.findMany<{
+			token: string;
+			revoked?: Date | null;
+		}>({
+			model: "oauthAccessToken",
+			where: [{ field: "userId", value: session!.user.id }],
+			limit: 10,
+		});
+		expect(
+			accessAfter
+				.find((t) => t.token === "already-revoked-access")
+				?.revoked?.getTime(),
+		).toBe(previouslyRevokedAt.getTime());
+		for (let i = 0; i < 3; i++) {
+			expect(
+				accessAfter.find((t) => t.token === `live-access-${i}`)?.revoked,
+			).toBeInstanceOf(Date);
+		}
+
+		const refreshAfter = await ctx.adapter.findMany<{
+			token: string;
+			revoked?: Date | null;
+		}>({
+			model: "oauthRefreshToken",
+			where: [{ field: "userId", value: session!.user.id }],
+			limit: 10,
+		});
+		expect(
+			refreshAfter
+				.find((t) => t.token === "already-revoked-refresh")
+				?.revoked?.getTime(),
+		).toBe(previouslyRevokedAt.getTime());
+		for (let i = 0; i < 3; i++) {
+			expect(
+				refreshAfter.find((t) => t.token === `live-refresh-${i}`)?.revoked,
+			).toBeInstanceOf(Date);
+		}
+
+		// Every client with a token on the session is notified, as before.
+		expect(
+			rp.received.map((r) => decodeJwt(r.logoutToken!).aud).sort(),
+		).toEqual([revokedOnlyClient.client_id, liveClient.client_id].sort());
 	});
 });

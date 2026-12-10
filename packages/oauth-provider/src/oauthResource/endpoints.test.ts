@@ -219,6 +219,43 @@ describe("resource admin CRUD", () => {
 		expect(ids).toContain("https://api.example.com/a");
 		expect(ids).toContain("https://api.example.com/b");
 	});
+
+	it("list returns every resource beyond defaultFindManyLimit", async () => {
+		const opts = {
+			loginPage: "/login",
+			consentPage: "/consent",
+		} as OAuthOptions<Scope[]>;
+		const instance = await getTestInstance({
+			advanced: {
+				database: {
+					defaultFindManyLimit: 2,
+				},
+			},
+			plugins: [jwt(), oauthProvider(opts)],
+		});
+		resetSeedStateForTests();
+		const ctx = await instance.auth.$context;
+		await seedResourcesOnce(ctx as unknown as AuthContext, opts);
+		const { headers } = await instance.signInWithTestUser();
+
+		const expected = [
+			"https://api.example.com/r1",
+			"https://api.example.com/r2",
+			"https://api.example.com/r3",
+		];
+		for (const identifier of expected) {
+			await instance.auth.api.adminCreateOAuthResource({
+				body: { identifier },
+				headers,
+			});
+		}
+
+		const list = (await instance.auth.api.adminListOAuthResources({
+			headers,
+		})) as OAuthResource[];
+		expect(list).toHaveLength(3);
+		expect(list.map((r) => r.identifier).sort()).toEqual(expected);
+	});
 });
 
 describe("resourcePrivileges gate", () => {

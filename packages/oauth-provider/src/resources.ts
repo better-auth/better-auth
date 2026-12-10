@@ -597,11 +597,13 @@ export async function getResourceCustomClaims(
 	resourceIdentifiers: string[],
 ): Promise<Record<string, unknown>> {
 	if (resourceIdentifiers.length === 0) return {};
+	const distinctIdentifiers = Array.from(new Set(resourceIdentifiers));
 	const rows = await ctx.context.adapter.findMany<OAuthResource>({
 		model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
 		where: [
-			{ field: "identifier", operator: "in", value: resourceIdentifiers },
+			{ field: "identifier", operator: "in", value: distinctIdentifiers },
 		],
+		limit: distinctIdentifiers.length,
 	});
 	const rowByIdentifier = new Map(rows.map((row) => [row.identifier, row]));
 	const merged: Record<string, unknown> = {};

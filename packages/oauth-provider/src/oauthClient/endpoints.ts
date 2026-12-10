@@ -19,6 +19,7 @@ import type {
 import type { GrantType } from "../types/oauth";
 import { assertNotTrustedClient, getClient, storeClientSecret } from "../utils";
 import { verifyClientAssertion } from "../utils/client-assertion";
+import { findAllRows } from "../utils/find-all";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
@@ -109,34 +110,36 @@ export async function getClientsEndpoint(
 
 	const referenceId = await opts.clientReference?.(session);
 	if (referenceId) {
-		const dbClients = await ctx.context.adapter
-			.findMany<SchemaClient<Scope[]>>({
+		const dbClients = await findAllRows<SchemaClient<Scope[]>>(
+			ctx.context.adapter,
+			{
 				model: "oauthClient",
 				where: [{ field: "referenceId", value: referenceId }],
-			})
-			.then((res) => {
-				if (!res) return null;
-				return res.map((v) => {
-					const res = schemaToOAuth(v);
-					res.client_secret = undefined;
-					return res;
-				});
+			},
+		).then((res) => {
+			if (!res) return null;
+			return res.map((v) => {
+				const res = schemaToOAuth(v);
+				res.client_secret = undefined;
+				return res;
 			});
+		});
 		return dbClients;
 	} else if (session.user.id) {
-		const dbClients = await ctx.context.adapter
-			.findMany<SchemaClient<Scope[]>>({
+		const dbClients = await findAllRows<SchemaClient<Scope[]>>(
+			ctx.context.adapter,
+			{
 				model: "oauthClient",
 				where: [{ field: "userId", value: session.user.id }],
-			})
-			.then((res) => {
-				if (!res) return null;
-				return res.map((v) => {
-					const res = schemaToOAuth(v);
-					res.client_secret = undefined;
-					return res;
-				});
+			},
+		).then((res) => {
+			if (!res) return null;
+			return res.map((v) => {
+				const res = schemaToOAuth(v);
+				res.client_secret = undefined;
+				return res;
 			});
+		});
 		return dbClients;
 	} else {
 		throw new APIError("BAD_REQUEST", {

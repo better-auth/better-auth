@@ -41,6 +41,7 @@ const introspectHeaders = {
 async function bootHarness(
 	config: Partial<OAuthOptions<Scope[]>> = {},
 	scopes: string[] = ["openid", "profile", "email", "offline_access"],
+	authOptions: { defaultFindManyLimit?: number } = {},
 ) {
 	resetSeedStateForTests();
 
@@ -54,6 +55,15 @@ async function bootHarness(
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: authServerBaseUrl,
+		...(authOptions.defaultFindManyLimit !== undefined
+			? {
+					advanced: {
+						database: {
+							defaultFindManyLimit: authOptions.defaultFindManyLimit,
+						},
+					},
+				}
+			: {}),
 		plugins: [
 			oauthProvider(opts),
 			...(opts.disableJwtPlugin
@@ -263,6 +273,47 @@ describe("opaque introspection — per-resource customClaims parity", async () =
 
 		expect(data?.active).toBe(true);
 		expect(data?.dept).toBe("ops");
+	});
+});
+
+describe("opaque introspection — per-resource customClaims beyond defaultFindManyLimit", async () => {
+	const r1 = "https://api.example.com/claims-1";
+	const r2 = "https://api.example.com/claims-2";
+	const r3 = "https://api.example.com/claims-3";
+	const harness = await bootHarness(
+		{
+			disableJwtPlugin: true,
+			resources: [
+				{ identifier: r1, customClaims: { first: "a", winner: "from-r1" } },
+				{ identifier: r2, customClaims: { second: "b", winner: "from-r2" } },
+				{ identifier: r3, customClaims: { third: "c", winner: "from-r3" } },
+			],
+		},
+		undefined,
+		{ defaultFindManyLimit: 2 },
+	);
+	let oauthClient: OAuthClient;
+
+	beforeAll(async () => {
+		oauthClient = await harness.registerClient();
+	});
+
+	it("merges customClaims from all 3 resources in order when defaultFindManyLimit is 2", async () => {
+		const token = await harness.mintToken(oauthClient, {
+			resource: [r1, r2, r3],
+		});
+		const introspection = await harness.introspect({
+			token,
+			client_id: oauthClient.client_id,
+			client_secret: oauthClient.client_secret,
+		});
+		const data = introspection.data as Record<string, unknown> | undefined;
+
+		expect(data?.active).toBe(true);
+		expect(data?.first).toBe("a");
+		expect(data?.second).toBe("b");
+		expect(data?.third).toBe("c");
+		expect(data?.winner).toBe("from-r3");
 	});
 });
 
