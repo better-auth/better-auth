@@ -294,7 +294,7 @@ oauthProvider({
 })
 ```
 
-A server that does not offer OpenID Connect can store client secrets as hashes instead. Leave `openid` out of `scopes` and set `storeClientSecret` to `"hashed"` or `{ hash, verify? }`:
+A server that does not offer OpenID Connect can store client secrets as hashes instead. Set `scopes` to a list without `openid`, since the default scopes include it, and set `storeClientSecret` to `"hashed"` or `{ hash, verify? }`:
 
 ```ts title="auth.ts"
 oauthProvider({
