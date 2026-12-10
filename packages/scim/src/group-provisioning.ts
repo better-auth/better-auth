@@ -1067,6 +1067,8 @@ export function createSCIMGroup(
 							connectionId: connection.id,
 							scimUserIds,
 						});
+						// Re-verify ownership under subject locks against concurrent User deletion.
+						await assertConnectionOwnsUsers(trx, connection.id, scimUserIds);
 						await applyGroupMembershipDelta(trx, {
 							connectionId: connection.id,
 							groupId: createdGroup.id,
@@ -1384,6 +1386,9 @@ export function replaceSCIMGroup(
 							connectionId: connection.id,
 							scimUserIds: [...affectedSCIMUserIds],
 						});
+						await assertConnectionOwnsUsers(trx, connection.id, [
+							...delta.addedSCIMUserIds,
+						]);
 						await applyGroupMembershipDelta(trx, {
 							connectionId: connection.id,
 							groupId: currentGroup.id,
@@ -1710,6 +1715,11 @@ export function patchSCIMGroup(
 								connectionId: connection.id,
 								scimUserIds: [...affectedSCIMUserIds],
 							});
+							if (delta.addedSCIMUserIds.length > 0) {
+								await assertConnectionOwnsUsers(trx, connection.id, [
+									...delta.addedSCIMUserIds,
+								]);
+							}
 							if (membershipChanged) {
 								await applyGroupMembershipDelta(trx, {
 									connectionId: connection.id,

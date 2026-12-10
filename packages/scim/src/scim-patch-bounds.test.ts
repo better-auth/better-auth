@@ -947,4 +947,69 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 		expect(counters.subjectIncrements).toBe(0);
 		expect(subjectB.revision).toBe(subjectBRevisionBefore);
 	});
+
+	it("returns invalidValue when a target Group member is deleted before subject locks are acquired", async () => {
+		const data = createEmptyData();
+		let deleteBeforeSubjectLockUserId: string | undefined;
+		const raceDatabase = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (trx: DBTransactionAdapter) => Promise<Result>,
+				) =>
+					adapter.transaction(async (trx) => {
+						let inTrxUserLookups = 0;
+						const findMany: DBTransactionAdapter["findMany"] = async <Row>(
+							input: Parameters<DBTransactionAdapter["findMany"]>[0],
+						) => {
+							if (input.model === "scimUser" && deleteBeforeSubjectLockUserId) {
+								inTrxUserLookups++;
+								// Simulate a concurrent READ COMMITTED deletion right after the pre-lock ownership check (lookup #1) and before subject lock acquisition (lookup #2).
+								if (inTrxUserLookups === 2) {
+									const targetId = deleteBeforeSubjectLockUserId;
+									deleteBeforeSubjectLockUserId = undefined;
+									await trx.delete({
+										model: "scimUser",
+										where: [{ field: "id", value: targetId }],
+									});
+								}
+							}
+							return trx.findMany<Row>(input);
+						};
+						return callback({ ...trx, findMany });
+					}),
+			};
+		};
+		const { auth } = createAuth({ data, database: raceDatabase });
+		const headers = { authorization: "Bearer rw-token" };
+		const doomedUser = await auth.api.createSCIMUser({
+			body: { schemas: [SCIM_USER_SCHEMA], userName: "doomed@example.com" },
+			headers,
+		});
+		const group = await auth.api.createSCIMGroup({
+			body: { schemas: [SCIM_GROUP_SCHEMA], displayName: "Race Group" },
+			headers,
+		});
+
+		deleteBeforeSubjectLockUserId = doomedUser.id;
+		await expect(
+			auth.api.patchSCIMGroup({
+				params: { groupId: group.id },
+				headers,
+				body: {
+					schemas: [SCIM_PATCH_SCHEMA],
+					Operations: [
+						{ op: "add", path: "members", value: [{ value: doomedUser.id }] },
+					],
+				},
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: expect.objectContaining({ scimType: "invalidValue" }),
+		});
+		expect(
+			data.scimGroupMember.some((m) => m.scimUserId === doomedUser.id),
+		).toBe(false);
+	});
 });
