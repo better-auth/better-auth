@@ -2896,9 +2896,6 @@ describe("cookies getCookie", () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/reference/options#advanced
- */
 describe("electron token exchange past defaultFindManyLimit", () => {
 	it("loads only active sessions when the user has more expired sessions than defaultFindManyLimit", async () => {
 		const { auth, db } = await getTestInstance({

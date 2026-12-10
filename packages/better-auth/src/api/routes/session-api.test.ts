@@ -3262,9 +3262,6 @@ describe("get-session cache headers", async () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/reference/options#advanced
- */
 describe("complete session reads past defaultFindManyLimit", () => {
 	it("returns all active sessions from /list-sessions past defaultFindManyLimit", async () => {
 		const { auth, client, db, cookieSetter } = await getTestInstance(

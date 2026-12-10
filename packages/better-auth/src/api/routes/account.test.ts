@@ -4469,9 +4469,6 @@ describe("ID token encryption", async () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/reference/options#advanced
- */
 describe("complete account reads past defaultFindManyLimit", () => {
 	it("returns all linked accounts from /list-accounts and findAccountByUserId past defaultFindManyLimit", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance({
