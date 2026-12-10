@@ -58,7 +58,6 @@ export type BaseOAuthProviderOptions = Pick<
 	| "pkce"
 	| "disableImplicitSignUp"
 	| "disableSignUp"
-	| "disableIdTokenSignIn"
 	| "overrideUserInfo"
 >;
 
@@ -546,13 +545,9 @@ export const genericOAuth = <const ID extends string>(
 						return resolveUserInfo(oauthTokens);
 					}
 
-					// This id_token comes from the token endpoint, not the client,
-					// so `disableIdTokenSignIn` must not reject it.
+					// Omit `options` so `disableIdTokenSignIn` only gates client-submitted tokens.
 					const valid = await verifyProviderIdToken(
-						{
-							...provider,
-							options: { ...provider.options, disableIdTokenSignIn: false },
-						},
+						{ id: provider.id, idToken: provider.idToken },
 						oauthTokens.idToken,
 						expectedIdTokenNonce,
 					);

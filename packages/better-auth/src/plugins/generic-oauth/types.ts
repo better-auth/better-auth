@@ -241,9 +241,9 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 */
 	disableSignUp?: boolean | undefined;
 	/**
-	 * Reject a client-submitted `idToken` on `/sign-in/social` and `/link-social`
-	 * for this provider, so it only signs in through the authorization code
-	 * redirect.
+	 * Reject client-submitted `idToken` sign-in and account linking for this
+	 * provider with `ID_TOKEN_NOT_SUPPORTED`, while keeping redirect flows
+	 * working.
 	 * @default false
 	 */
 	disableIdTokenSignIn?: boolean | undefined;

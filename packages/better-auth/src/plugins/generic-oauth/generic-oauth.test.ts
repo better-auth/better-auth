@@ -3139,12 +3139,10 @@ describe("oauth2", async () => {
 				issuer: "https://dev-12345.okta.com/oauth2/default",
 				pkce: true,
 				disableImplicitSignUp: true,
-				disableIdTokenSignIn: true,
 			});
 
 			expect(oktaConfig.pkce).toBe(true);
 			expect(oktaConfig.disableImplicitSignUp).toBe(true);
-			expect(oktaConfig.disableIdTokenSignIn).toBe(true);
 		});
 	});
 
@@ -5525,30 +5523,29 @@ describe("oauth2", async () => {
 		 */
 		it("should reject a client-submitted id_token when disableIdTokenSignIn is set", async () => {
 			const discoveryUrl = `http://localhost:${port}/.well-known/openid-configuration`;
-			const { client, signInWithTestUser, customFetchImpl, cookieSetter } =
-				await getTestInstance({
-					plugins: [
-						genericOAuth({
-							config: [
-								{
-									providerId: "id-token-enabled",
-									discoveryUrl,
-									clientId,
-									clientSecret,
-									pkce: true,
-								},
-								{
-									providerId: "id-token-disabled",
-									discoveryUrl,
-									clientId,
-									clientSecret,
-									pkce: true,
-									disableIdTokenSignIn: true,
-								},
-							],
-						}),
-					],
-				});
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "id-token-enabled",
+								discoveryUrl,
+								clientId,
+								clientSecret,
+								pkce: true,
+							},
+							{
+								providerId: "id-token-disabled",
+								discoveryUrl,
+								clientId,
+								clientSecret,
+								pkce: true,
+								disableIdTokenSignIn: true,
+							},
+						],
+					}),
+				],
+			});
 			const token = await server.issuer.buildToken({
 				scopesOrTransform: (_header, payload) => {
 					Object.assign(payload, {
@@ -5561,9 +5558,11 @@ describe("oauth2", async () => {
 				},
 			});
 
+			const sessionHeaders = new Headers();
 			const enabled = await client.signIn.social({
 				provider: "id-token-enabled",
 				idToken: { token },
+				fetchOptions: { onSuccess: cookieSetter(sessionHeaders) },
 			});
 			expect(enabled.error).toBeNull();
 
@@ -5574,40 +5573,45 @@ describe("oauth2", async () => {
 			expect(signIn.error?.status).toBe(404);
 			expect(signIn.error?.code).toBe("ID_TOKEN_NOT_SUPPORTED");
 
-			const { headers } = await signInWithTestUser();
 			const link = await client.linkSocial(
 				{
 					provider: "id-token-disabled",
 					idToken: { token },
 				},
-				{ headers },
+				{ headers: sessionHeaders },
 			);
 			expect(link.error?.status).toBe(404);
 			expect(link.error?.code).toBe("ID_TOKEN_NOT_SUPPORTED");
 
 			// The redirect flow still verifies the token endpoint's id_token.
+			let wrongNonce = false;
 			const addClaims = (token: { payload: Record<string, unknown> }) => {
 				Object.assign(token.payload, {
 					email: "disabled-id-token-redirect@test.com",
 					email_verified: true,
 					name: "Disabled Id Token Redirect",
+					...(wrongNonce ? { nonce: "wrong-nonce" } : {}),
 				});
 			};
 			server.service.on("beforeTokenSigning", addClaims);
 			try {
-				const stateHeaders = new Headers();
-				const redirect = await client.signIn.social({
-					provider: "id-token-disabled",
-					callbackURL: "http://localhost:3000/dashboard",
-					newUserCallbackURL: "http://localhost:3000/new_user",
-					fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
-				});
-				expect(redirect.error).toBeNull();
-				const callback = await simulateOAuthFlow(
-					redirect.data?.url || "",
-					stateHeaders,
-					customFetchImpl,
-				);
+				const runRedirect = async () => {
+					const stateHeaders = new Headers();
+					const redirect = await client.signIn.social({
+						provider: "id-token-disabled",
+						callbackURL: "http://localhost:3000/dashboard",
+						newUserCallbackURL: "http://localhost:3000/new_user",
+						fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
+					});
+					expect(redirect.error).toBeNull();
+					return simulateOAuthFlow(
+						redirect.data?.url || "",
+						stateHeaders,
+						customFetchImpl,
+					);
+				};
+
+				const callback = await runRedirect();
 				expect(callback.callbackURL).toBe("http://localhost:3000/new_user");
 				const session = await client.getSession({
 					fetchOptions: { headers: callback.headers },
@@ -5615,6 +5619,10 @@ describe("oauth2", async () => {
 				expect(session.data?.user.email).toBe(
 					"disabled-id-token-redirect@test.com",
 				);
+
+				wrongNonce = true;
+				const rejected = await runRedirect();
+				expect(rejected.callbackURL).toContain("error=unable_to_get_user_info");
 			} finally {
 				server.service.off("beforeTokenSigning", addClaims);
 			}
