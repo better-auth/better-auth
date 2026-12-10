@@ -176,13 +176,11 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	options,
 	file,
 }) => {
-	const provider:
-		| "sqlite"
-		| "cockroachdb"
-		| "mysql"
-		| "postgresql"
-		| "sqlserver"
-		| "mongodb" = adapter.options?.provider || "postgresql";
+	const provider: "sqlite" | "mysql" | "postgresql" | "sqlserver" | "mongodb" =
+		adapter.options?.provider || "postgresql";
+	// These providers store lists and JSON as JSON text in a String column.
+	const storesListAsText =
+		provider === "sqlite" || provider === "mysql" || provider === "sqlserver";
 	const tables = getAuthTables(options);
 	const filePath = file || "./prisma/schema.prisma";
 	// `generate` may pass an absolute path resolved against `--cwd`. Do not
@@ -364,35 +362,19 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					return isOptional ? "DateTime?" : "DateTime";
 				}
 				if (type === "json") {
-					if (
-						provider === "sqlite" ||
-						provider === "mysql" ||
-						provider === "sqlserver"
-					) {
+					if (storesListAsText) {
 						return isOptional ? "String?" : "String";
 					}
 					return isOptional ? "Json?" : "Json";
 				}
 				if (type === "string[]") {
-					// SQLite, MySQL, and SQL Server don't support array of strings, so we use string instead
-					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (
-						provider === "sqlite" ||
-						provider === "mysql" ||
-						provider === "sqlserver"
-					) {
+					if (storesListAsText) {
 						return isOptional ? "String?" : "String";
 					}
 					return "String[]";
 				}
 				if (type === "number[]") {
-					// SQLite, MySQL, and SQL Server don't support array of numbers, so we use string instead
-					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (
-						provider === "sqlite" ||
-						provider === "mysql" ||
-						provider === "sqlserver"
-					) {
+					if (storesListAsText) {
 						return isOptional ? "String?" : "String";
 					}
 					return "Int[]";
@@ -493,10 +475,6 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 						// Earlier versions emitted list and Json fields that SQL Server
 						// rejects, and list literal defaults that text columns reject.
 						// Neither schema validated, so rewriting them loses nothing.
-						const storesListAsText =
-							provider === "sqlite" ||
-							provider === "mysql" ||
-							provider === "sqlserver";
 						if (
 							storesListAsText &&
 							fieldType &&
@@ -529,12 +507,14 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 								isAlreadyExist.attributes = isAlreadyExist.attributes?.filter(
 									(attribute) => attribute !== listLiteralDefault,
 								);
-								builder
-									.model(modelName)
-									.field(fieldName)
-									.attribute(
-										`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
-									);
+								if (provider !== "mysql") {
+									builder
+										.model(modelName)
+										.field(fieldName)
+										.attribute(
+											`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+										);
+								}
 							}
 						}
 						if (
@@ -606,15 +586,17 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 						}
 
 						// List fields stored as JSON text need a JSON string default.
+						// On MySQL they get none, like plain strings, because MySQL
+						// rejects defaults on TEXT. Better Auth applies it on create.
 						if (
 							(attr.type === "string[]" || attr.type === "number[]") &&
-							(provider === "sqlite" ||
-								provider === "mysql" ||
-								provider === "sqlserver")
+							storesListAsText
 						) {
-							fieldBuilder.attribute(
-								`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
-							);
+							if (provider !== "mysql") {
+								fieldBuilder.attribute(
+									`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+								);
+							}
 							continue;
 						}
 

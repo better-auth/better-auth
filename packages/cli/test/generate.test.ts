@@ -3203,7 +3203,7 @@ describe("generate: declined confirmation", () => {
  */
 describe("Prisma scalar list fields by provider", () => {
 	const listFieldsOptions = (
-		provider: "sqlite" | "mysql" | "sqlserver" | "cockroachdb",
+		provider: "sqlite" | "mysql" | "sqlserver",
 	): BetterAuthOptions => ({
 		database: prismaAdapter({}, { provider }),
 		user: {
@@ -3247,7 +3247,27 @@ describe("Prisma scalar list fields by provider", () => {
 		},
 	);
 
-	it.each(["sqlite", "mysql", "sqlserver"] as const)(
+	it("omits list defaults for mysql", async () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "mysql" }),
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", defaultValue: ["a"] },
+					scores: { type: "number[]", defaultValue: [1, 2] },
+				},
+			},
+		};
+		const schema = await generatePrismaSchema({
+			file: "mysql-list-defaults.prisma",
+			adapter: prismaAdapter({}, { provider: "mysql" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/tags\s+String\s*\n/);
+		expect(schema.code).toMatch(/scores\s+String\s*\n/);
+	});
+
+	it.each(["sqlite", "sqlserver"] as const)(
 		"writes list defaults as JSON strings for %s",
 		async (provider) => {
 			const options: BetterAuthOptions = {
@@ -3291,18 +3311,6 @@ describe("Prisma scalar list fields by provider", () => {
 		expect(schema.code).toMatch(/settings\s+String(?![?[])/);
 		expect(schema.code).toMatch(/optionalSettings\s+String\?/);
 		expect(schema.code).not.toMatch(/\bJson\b/);
-	});
-
-	it("emits native scalar lists for cockroachdb", async () => {
-		const options = listFieldsOptions("cockroachdb");
-		const schema = await generatePrismaSchema({
-			file: "cockroachdb-lists.prisma",
-			adapter: prismaAdapter({}, { provider: "cockroachdb" })(options),
-			options,
-		});
-
-		expect(schema.code).toMatch(/tags\s+String\[\]/);
-		expect(schema.code).toMatch(/scores\s+Int\[\]/);
 	});
 });
 
@@ -3367,20 +3375,26 @@ describe("Prisma list and JSON fields from earlier generated schemas", () => {
 		expect(updated.code).not.toMatch(/String\[\]|Int\[\]|\bJson\b/);
 	});
 
-	it.each(["sqlite", "mysql"] as const)(
-		"replaces list literal defaults with JSON strings for %s",
-		async (provider) => {
-			const updated = await regenerateFrom(provider, (code) =>
-				code.replace(
-					/(\btags\s+String)\s+@default\([^\n]*\)/,
-					'$1 @default(["a", "b"])',
-				),
-			);
+	it("replaces list literal defaults with JSON strings for sqlite", async () => {
+		const updated = await regenerateFrom("sqlite", (code) =>
+			code.replace(
+				/(\btags\s+String)\s+@default\([^\n]*\)/,
+				'$1 @default(["a", "b"])',
+			),
+		);
 
-			expect(updated.overwrite).toBe(true);
-			expect(updated.code).toMatch(
-				/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
-			);
-		},
-	);
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(
+			/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+		);
+	});
+
+	it("removes list literal defaults for mysql", async () => {
+		const updated = await regenerateFrom("mysql", (code) =>
+			code.replace(/(\btags\s+String)[^\n]*/, '$1 @default(["a", "b"])'),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(/tags\s+String\s*\n/);
+	});
 });

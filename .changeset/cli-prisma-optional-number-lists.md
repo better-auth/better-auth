@@ -2,4 +2,4 @@
 "auth": patch
 ---
 
-Optional `number[]` fields now generate a nullable `String?` column on SQLite and MySQL. Before, they generated a required `String` column.
+The Prisma schema generator now gives optional `number[]` fields a nullable `String?` column on SQLite and MySQL. Before, it generated a required `String` column.
