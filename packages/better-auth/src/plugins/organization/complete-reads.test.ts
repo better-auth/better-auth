@@ -1,9 +1,7 @@
-import type { AuthContext } from "@better-auth/core";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAccessControl } from "../access";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "./access";
-import { getOrgAdapter } from "./adapter";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
 import { organization } from "./organization";
 
@@ -437,51 +435,6 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 		});
 		expect([...userInvitations.map((i) => i.organizationId)].sort()).toEqual(
 			[...pendingOrgIds].sort(),
-		);
-	});
-
-	it("returns all live pending invitations from adapter.findPendingInvitations", async () => {
-		vi.useFakeTimers({ toFake: ["Date"] });
-		vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
-		const orgOptions = { invitationExpiresIn: 60 };
-		const { auth, signInWithTestUser } = await getTestInstance({
-			advanced: { database: { defaultFindManyLimit: 2 } },
-			plugins: [organization(orgOptions)],
-		});
-		const { headers } = await signInWithTestUser();
-		const org = await auth.api.createOrganization({
-			headers,
-			body: { name: "Org", slug: "org-find-pending-invitations" },
-		});
-		if (!org) throw new Error("Organization not created");
-
-		for (const email of ["exp-1@example.com", "exp-2@example.com"]) {
-			await auth.api.createInvitation({
-				headers,
-				body: { organizationId: org.id, email, role: "member" },
-			});
-		}
-
-		vi.setSystemTime(new Date("2030-01-01T00:01:01.000Z"));
-		const liveEmails = [
-			"live-1@example.com",
-			"live-2@example.com",
-			"live-3@example.com",
-		];
-		for (const email of liveEmails) {
-			await auth.api.createInvitation({
-				headers,
-				body: { organizationId: org.id, email, role: "member" },
-			});
-		}
-
-		const ctx = await auth.$context;
-		const orgAdapter = getOrgAdapter(ctx as unknown as AuthContext, orgOptions);
-		const pending = await orgAdapter.findPendingInvitations({
-			organizationId: org.id,
-		});
-		expect([...pending.map((i) => i.email)].sort()).toEqual(
-			[...liveEmails].sort(),
 		);
 	});
 

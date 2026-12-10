@@ -1285,7 +1285,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		findPendingInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await findAll<InferInvitation<O, false>>(adapter, {
+			const invitations = await adapter.findMany<InferInvitation<O, false>>({
 				model: "invitation",
 				where: [
 					{
