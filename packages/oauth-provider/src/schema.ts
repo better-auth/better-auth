@@ -187,15 +187,15 @@ export const schema = {
 		},
 	},
 	/**
-	 * A protected resource the AS issues access tokens for.
+	 * A protected resource the authorization server issues access tokens for.
 	 *
-	 * Promotes protected resources into a first-class persisted entity with
-	 * per-resource token policy. A null value
-	 * on any policy column means "inherit the plugin-level default at token
-	 * issuance time" — admins can later override without re-seeding.
+	 * Stores admin-managed resources, admin overrides for fields omitted from
+	 * plugin `resources` config, and placeholder rows created when a client is
+	 * linked to a configured resource. A null value on any policy column means
+	 * "inherit the plugin-level default at token issuance time".
 	 *
-	 * @see RFC 8707 (Resource Indicators) — `identifier` is the `resource` parameter value
-	 * @see RFC 9068 §2.2 — `customClaims` cannot override reserved JWT claims (enforced server-side)
+	 * @see RFC 8707 (Resource Indicators) - `identifier` is the `resource` parameter value
+	 * @see RFC 9068 §2.2 - `customClaims` cannot override reserved JWT claims (enforced server-side)
 	 */
 	oauthResource: {
 		modelName: "oauthResource",

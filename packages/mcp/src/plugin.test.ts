@@ -1,8 +1,11 @@
+import type { DBAdapter } from "@better-auth/core/db/adapter";
 import {
 	DEVICE_CODE_GRANT_TYPE,
 	oauthDeviceAuthorization,
 } from "@better-auth/oauth-provider";
 import { oauthProviderClient } from "@better-auth/oauth-provider/client";
+import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import {
@@ -962,5 +965,106 @@ describe("mcp refresh_token grant client authentication", async () => {
 		expect(refreshed.data?.access_token).toBeDefined();
 		expect(refreshed.data?.refresh_token).toBeDefined();
 		expect(refreshed.data?.refresh_token).not.toEqual(refreshToken);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11725
+ */
+describe("mcp startup without database access", () => {
+	it("makes zero adapter calls during init and creates a placeholder row only when a client registers", async () => {
+		const resource = "https://mcp.example.com/api";
+		const store = {
+			account: [] as Record<string, unknown>[],
+			jwks: [] as Record<string, unknown>[],
+			oauthAccessToken: [] as Record<string, unknown>[],
+			oauthClient: [] as Record<string, unknown>[],
+			oauthClientAssertion: [] as Record<string, unknown>[],
+			oauthClientResource: [] as Record<string, unknown>[],
+			oauthConsent: [] as Record<string, unknown>[],
+			oauthRefreshToken: [] as Record<string, unknown>[],
+			oauthResource: [] as Record<string, unknown>[],
+			session: [] as Record<string, unknown>[],
+			user: [] as Record<string, unknown>[],
+			verification: [] as Record<string, unknown>[],
+		};
+		const calls: Array<{ method: string; model?: string }> = [];
+		const adapterMethods = new Set([
+			"create",
+			"findOne",
+			"findMany",
+			"update",
+			"updateMany",
+			"delete",
+			"deleteMany",
+			"count",
+			"transaction",
+		]);
+		const baseFactory = memoryAdapter(store);
+		const wrapAdapter = (adapter: DBAdapter): DBAdapter =>
+			new Proxy(adapter, {
+				get(target, property, receiver) {
+					const value: unknown = Reflect.get(target, property, receiver);
+					if (
+						typeof property === "string" &&
+						adapterMethods.has(property) &&
+						typeof value === "function"
+					) {
+						if (property === "transaction") {
+							return async (callback: (trx: DBAdapter) => Promise<unknown>) => {
+								calls.push({ method: "transaction" });
+								return (
+									value as (
+										cb: (trx: DBAdapter) => Promise<unknown>,
+									) => Promise<unknown>
+								).call(target, (trx) => callback(wrapAdapter(trx)));
+							};
+						}
+						return async (...args: unknown[]) => {
+							const first = args[0] as { model?: string } | undefined;
+							calls.push({ method: property, model: first?.model });
+							return (value as (...fnArgs: unknown[]) => unknown).apply(
+								target,
+								args,
+							);
+						};
+					}
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+
+		const auth = betterAuth({
+			baseURL: "https://mcp.example.com",
+			secret: "test-secret-that-is-at-least-32-characters-long",
+			database: (adapterOptions) => wrapAdapter(baseFactory(adapterOptions)),
+			plugins: [
+				jwt(),
+				mcp({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resource,
+					allowDynamicClientRegistration: true,
+					allowUnauthenticatedClientRegistration: true,
+				}),
+			],
+		});
+
+		await auth.$context;
+		expect(calls).toEqual([]);
+		expect(store.oauthResource).toEqual([]);
+
+		// Prove the spy is live: client registration touches the DB and creates one placeholder row.
+		const registered = (await auth.api.registerOAuthClient({
+			body: { redirect_uris: ["https://client.example.com/callback"] },
+		})) as { resources?: string[] };
+		expect(registered.resources).toEqual([resource]);
+		expect(calls.length).toBeGreaterThan(0);
+		expect(store.oauthResource).toHaveLength(1);
+		expect(store.oauthResource[0]).toMatchObject({
+			identifier: resource,
+			name: resource,
+			disabled: false,
+			policyVersion: 2,
+		});
 	});
 });

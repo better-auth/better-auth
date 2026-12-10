@@ -1,15 +1,9 @@
-import type { AuthContext } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProvider } from "../oauth";
-import {
-	invalidateResourceCache,
-	resetSeedStateForTests,
-	resolveResourcePolicy,
-	seedResourcesOnce,
-} from "../resources";
+import { getResource, resolveResourcePolicy } from "../resources";
 import type {
 	OAuthClientResource,
 	OAuthOptions,
@@ -24,7 +18,6 @@ beforeEach(() => {
 });
 afterEach(() => {
 	vi.restoreAllMocks();
-	invalidateResourceCache();
 });
 
 const boot = async (options: Partial<OAuthOptions<Scope[]>> = {}) => {
@@ -36,9 +29,7 @@ const boot = async (options: Partial<OAuthOptions<Scope[]>> = {}) => {
 	const instance = await getTestInstance({
 		plugins: [jwt(), oauthProvider(opts)],
 	});
-	resetSeedStateForTests();
 	const ctx = await instance.auth.$context;
-	await seedResourcesOnce(ctx as unknown as AuthContext, opts);
 	return { ...instance, ctx, opts };
 };
 
@@ -1146,5 +1137,225 @@ describe("resource allowedScopes — legacy rows and explicit null", () => {
 			headers,
 		})) as OAuthResource;
 		expect(fetched.allowedScopes).toBeNull();
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11725
+ */
+describe("configured resources in admin endpoints", () => {
+	it("list and get include configured entries without stored rows and get reads the DB fresh", async () => {
+		const configuredId = "https://api.example.com/config-only";
+		const storedId = "https://api.example.com/db-only";
+		const instance = await boot({
+			resources: [
+				{
+					identifier: configuredId,
+					name: "Config API",
+					accessTokenTtl: 180,
+					allowedScopes: ["read"],
+				},
+			],
+			cachedResources: new Set([configuredId]),
+		});
+		const headers = await signedInHeaders(instance);
+
+		await instance.auth.api.adminCreateOAuthResource({
+			body: { identifier: storedId, name: "Stored API" },
+			headers,
+		});
+
+		// Populate the cache with a null DB row for configuredId.
+		const cached = await getResource(
+			{ context: instance.ctx } as never,
+			instance.opts,
+			configuredId,
+		);
+		expect(cached?.disabled).toBe(false);
+
+		const listed = (await instance.auth.api.adminListOAuthResources({
+			headers,
+		})) as OAuthResource[];
+		expect(listed).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ identifier: storedId, name: "Stored API" }),
+				expect.objectContaining({
+					id: configuredId,
+					identifier: configuredId,
+					name: "Config API",
+					accessTokenTtl: 180,
+					allowedScopes: ["read"],
+				}),
+			]),
+		);
+
+		// Directly insert a row with disabled: true while cache still holds null.
+		await instance.ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier: configuredId,
+				name: "Row Name",
+				disabled: true,
+				allowedScopes: [],
+				policyVersion: 2,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		// Admin get reads the DB fresh (bypassing the cache) and overlays config fields.
+		const fetched = (await instance.auth.api.adminGetOAuthResource({
+			params: { identifier: configuredId },
+			headers,
+		})) as OAuthResource;
+		expect(fetched).toMatchObject({
+			identifier: configuredId,
+			name: "Config API",
+			accessTokenTtl: 180,
+			allowedScopes: ["read"],
+			disabled: true,
+		});
+	});
+
+	it("create and delete reject configured identifiers with 400 invalid_request", async () => {
+		const configuredId = "https://api.example.com/configured";
+		const instance = await boot({
+			resources: [configuredId],
+		});
+		const headers = await signedInHeaders(instance);
+
+		await expect(
+			instance.auth.api.adminCreateOAuthResource({
+				body: { identifier: configuredId },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({ error: "invalid_request" }),
+		});
+
+		await expect(
+			instance.auth.api.adminDeleteOAuthResource({
+				params: { identifier: configuredId },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({
+				error: "invalid_request",
+				error_description: expect.stringMatching(/disabled: true/),
+			}),
+		});
+	});
+
+	it("update rejects fields set in config (naming them) and creates a placeholder row for omitted fields", async () => {
+		const configuredId = "https://api.example.com/partial-config";
+		const instance = await boot({
+			resources: [
+				{
+					identifier: configuredId,
+					accessTokenTtl: 300,
+					allowedScopes: ["read"],
+				},
+			],
+		});
+		const headers = await signedInHeaders(instance);
+
+		// Reject updating config-set fields without inserting a placeholder row.
+		await expect(
+			instance.auth.api.adminUpdateOAuthResource({
+				params: { identifier: configuredId },
+				body: { accessTokenTtl: 60, allowedScopes: ["write"] },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({
+				error: "invalid_request",
+				error_description: expect.stringMatching(
+					/accessTokenTtl.*allowedScopes/,
+				),
+			}),
+		});
+		const rowAfterReject = await instance.ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: configuredId }],
+		});
+		expect(rowAfterReject).toBeNull();
+
+		// Updating an omitted field creates the placeholder, persists the edit,
+		// and returns the combined resource.
+		const updated = (await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier: configuredId },
+			body: { disabled: true, name: "Custom Label" },
+			headers,
+		})) as OAuthResource;
+		expect(updated).toMatchObject({
+			identifier: configuredId,
+			name: "Custom Label",
+			disabled: true,
+			accessTokenTtl: 300,
+			allowedScopes: ["read"],
+		});
+
+		// The stored placeholder row does NOT copy config-set fields.
+		const storedRow = await instance.ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: configuredId }],
+		});
+		expect(storedRow).toMatchObject({
+			identifier: configuredId,
+			name: "Custom Label",
+			disabled: true,
+			accessTokenTtl: null,
+			allowedScopes: [],
+			policyVersion: 2,
+		});
+	});
+
+	it("link creates a placeholder row for a configured resource only when the client exists", async () => {
+		const configuredId = "https://api.example.com/link-placeholder";
+		const instance = await boot({
+			resources: [{ identifier: configuredId, accessTokenTtl: 240 }],
+		});
+		const headers = await signedInHeaders(instance);
+
+		// Missing client returns 404 and leaves oauthResource empty.
+		await expect(
+			instance.auth.api.adminLinkClientResource({
+				params: { identifier: configuredId, client_id: "missing-client" },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "NOT_FOUND",
+			body: expect.objectContaining({ error: "not_found" }),
+		});
+		const rowBeforeClient = await instance.ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: configuredId }],
+		});
+		expect(rowBeforeClient).toBeNull();
+
+		// Existing client succeeds and creates the placeholder row.
+		const client = (await instance.auth.api.adminCreateOAuthClient({
+			body: { redirect_uris: ["https://app.example.com/cb"] },
+			headers,
+		})) as { client_id: string };
+		await instance.auth.api.adminLinkClientResource({
+			params: { identifier: configuredId, client_id: client.client_id },
+			headers,
+		});
+
+		const rowAfterLink = await instance.ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: configuredId }],
+		});
+		expect(rowAfterLink).toMatchObject({
+			identifier: configuredId,
+			accessTokenTtl: null,
+			allowedScopes: [],
+			disabled: false,
+			policyVersion: 2,
+		});
 	});
 });

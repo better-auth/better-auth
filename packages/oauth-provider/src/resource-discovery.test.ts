@@ -1,15 +1,10 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type { GenericEndpointContext } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProvider } from "./oauth";
 import { registerClientMetadataDocument } from "./register";
-import {
-	invalidateResourceCache,
-	resetSeedStateForTests,
-	seedResourcesOnce,
-} from "./resources";
 import type {
 	OAuthClientResource,
 	OAuthOptions,
@@ -24,7 +19,6 @@ beforeEach(() => {
 });
 afterEach(() => {
 	vi.restoreAllMocks();
-	invalidateResourceCache();
 });
 
 const boot = async (
@@ -40,9 +34,7 @@ const boot = async (
 		...(useTransactionalMemory ? { database: undefined } : {}),
 		plugins: [jwt(), oauthProvider(opts)],
 	});
-	resetSeedStateForTests();
 	const ctx = await instance.auth.$context;
-	await seedResourcesOnce(ctx as unknown as AuthContext, opts);
 	return { ...instance, ctx, opts };
 };
 
@@ -173,13 +165,8 @@ describe("DCR — resources field (RFC 7591 §2 extension)", () => {
 		const instance = await boot({
 			allowDynamicClientRegistration: true,
 			allowUnauthenticatedClientRegistration: true,
-			resources: [resource],
+			resources: [{ identifier: resource, disabled: true }],
 			clientRegistrationAllowedResources: [resource],
-		});
-		await instance.ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: resource }],
-			update: { disabled: true },
 		});
 		await expect(
 			instance.auth.api.registerOAuthClient({
@@ -293,14 +280,16 @@ describe("managed client registration resources", () => {
 		"rejects a %s resource before creating a managed client",
 		async (kind, requested, reason) => {
 			const configured = "https://api.example.com/managed-unavailable";
-			const instance = await boot({ resources: [configured] }, true);
-			if (kind === "disabled") {
-				await instance.ctx.adapter.update({
-					model: "oauthResource",
-					where: [{ field: "identifier", value: configured }],
-					update: { disabled: true },
-				});
-			}
+			const instance = await boot(
+				{
+					resources: [
+						kind === "disabled"
+							? { identifier: configured, disabled: true }
+							: configured,
+					],
+				},
+				true,
+			);
 			const { headers } = await instance.signInWithTestUser();
 			const clientName = `managed-${kind}-resource`;
 			await expect(

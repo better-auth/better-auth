@@ -548,9 +548,24 @@ This applies if you set `allowedScopes: []` on a resource, in your `resources` c
 
 Resources that 1.7 stored with an empty list keep denying every scope, and no database migration is needed. The admin endpoints return `allowedScopes: []` for these resources and `null` for a resource with no restriction.
 
-**What to do:** replace `allowedScopes: []` in your config with `disabled: true`, which fails token requests for the resource with `invalid_target`. For a resource that already exists, set `disabled: true` with `adminUpdateOAuthResource`. To remove a scope restriction, pass `allowedScopes: null`.
+**What to do:** replace `allowedScopes: []` in your config with `disabled: true`, which fails token requests for the resource with `invalid_target`. For a stored resource, or a configured resource that omits `disabled` in `resources`, set `disabled: true` with `adminUpdateOAuthResource`. To remove a stored scope restriction when `allowedScopes` is omitted from `resources`, pass `allowedScopes: null` to `adminUpdateOAuthResource`.
 
 If you read the `oauthResource` table directly, `null` means no restriction. 1.8 stores a resource with no restriction as `[]` with `policyVersion: 2`, so that Prisma with PostgreSQL or MongoDB can store it. An empty list at any other `policyVersion` denies every scope.
+
+### Configured resources are no longer seeded at startup
+
+`oauthProvider()` no longer reads or writes the database during initialization to seed `resources`. Configured entries are now read from plugin config on each request and combined with any stored `oauthResource` row. The `resourceSeedMode` and `resourceSeedScope` options have been removed.
+
+* **Config fields win over stored values:** every field set explicitly in `resources` now overrides the stored `oauthResource` row on each request. Any field omitted from `resources` keeps its stored value and stays editable through `adminUpdateOAuthResource`. A string entry, including the one `mcp()` adds automatically, sets no fields, so every stored admin edit keeps applying.
+* **Admin endpoints reject conflicting changes on configured identifiers:** `adminCreateOAuthResource` and `adminDeleteOAuthResource` now return `400 invalid_request` for identifiers listed in `resources`. `adminUpdateOAuthResource` returns `400 invalid_request` naming the fields if the request tries to change any field that `resources` sets explicitly.
+* **Rows are created on demand:** a configured resource appears in `oauthResource` only after a client is linked to it or an admin updates an omitted field on it. That row stores no config-set policy values, so later edits to `resources` take effect without changing the database. `adminListOAuthResources` and `adminGetOAuthResource` still include configured resources that have no stored row yet.
+
+**What to do:**
+
+* Remove `resourceSeedMode` and `resourceSeedScope` from your `oauthProvider()` configuration.
+* If you want to manage a field through `adminUpdateOAuthResource` (including toggling `disabled: true` at runtime), leave that field out of `resources`.
+* To delete a configured resource through `adminDeleteOAuthResource`, remove it from `resources` first, or set `disabled: true` instead to stop issuing new tokens.
+* Update any scripts or tests that expect `oauthResource` rows to exist immediately after startup without linking a client or calling `adminUpdateOAuthResource`.
 
 ### Extension and API authors
 

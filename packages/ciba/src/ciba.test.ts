@@ -785,20 +785,18 @@ describe("ciba poll mode", () => {
 	it("keeps the approval when the resource policy no longer allows openid", async () => {
 		const { authReqId, url } = await start({ resource });
 		await approve(url);
-		const ctx = await auth.$context;
-		const where = [{ field: "identifier", value: resource }];
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where,
-			update: { allowedScopes: ["profile"] },
+		await auth.api.adminUpdateOAuthResource({
+			params: { identifier: resource },
+			body: { allowedScopes: ["profile"] },
+			headers,
 		});
 		try {
 			expect((await poll(authReqId)).body.error).toBe("invalid_scope");
 		} finally {
-			await ctx.adapter.update({
-				model: "oauthResource",
-				where,
-				update: { allowedScopes: null },
+			await auth.api.adminUpdateOAuthResource({
+				params: { identifier: resource },
+				body: { allowedScopes: null },
+				headers,
 			});
 		}
 		expect((await poll(authReqId)).status).toBe(200);

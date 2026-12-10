@@ -1647,20 +1647,23 @@ export interface OAuthOptions<
 	 */
 	allowInsecureRedirectUri?: (url: URL) => boolean;
 	/**
-	 * Protected resources the AS issues access tokens for. Promotes the
-	 * resource model into a first-class persisted entity with per-resource
-	 * token policy.
+	 * Protected resources the authorization server issues access tokens for.
+	 * Configured entries are read from plugin config on each request instead of
+	 * being seeded at startup.
 	 *
-	 * - String form: each string becomes an `oauthResource` row using plugin-level
-	 *   defaults.
-	 * - Object form: explicit per-resource policy (TTL, signing alg, scope
-	 *   allowlist, custom claims, sender-constraint requirements).
-	 *   `allowedScopes` may be omitted for no scope restriction, or set to a
-	 *   non-empty string array as an allowlist. An empty array (`[]`) is rejected
-	 *   (use `disabled: true` to stop issuing tokens).
+	 * - String form: enables the resource with plugin-level defaults. Because it
+	 *   sets no fields, any edits stored in `oauthResource` keep applying.
+	 * - Object form: sets explicit per-resource policy (TTL, signing algorithm,
+	 *   scope allowlist, custom claims, sender-constraint requirements). Fields
+	 *   set explicitly override stored row values; omitted fields stay editable
+	 *   through the admin endpoints. `allowedScopes` may be omitted for no scope
+	 *   restriction (or to inherit a stored restriction), set to `null` to clear
+	 *   any restriction, or set to a non-empty string array as an allowlist. An
+	 *   empty array (`[]`) is rejected (use `disabled: true` to stop issuing
+	 *   tokens).
 	 *
-	 * Seeding is keyed by `identifier`. Behavior on re-seed is controlled by
-	 * {@link OAuthOptions.resourceSeedMode}.
+	 * A row in `oauthResource` is created only when a client is linked to the
+	 * resource or an admin updates an omitted field on it.
 	 *
 	 * @see RFC 8707 — `identifier` is the `resource` parameter value
 	 * @example
@@ -1673,45 +1676,6 @@ export interface OAuthOptions<
 	 * ```
 	 */
 	resources?: Array<string | OAuthResourceInput>;
-	/**
-	 * Controls whether boot-time `resources` config overwrites DB-edited rows.
-	 *
-	 * - `"insertOnly"` (default, safe): only inserts rows whose `identifier` is
-	 *   not already present. Existing rows are untouched — admin edits via CRUD
-	 *   are never reverted on restart.
-	 * - `"merge"`: inserts missing rows; updates only fields present in the
-	 *   config object for existing rows.
-	 * - `"overwrite"`: inserts missing rows; replaces existing rows with the
-	 *   config values. Use only when the config is the source of truth.
-	 *
-	 * Defaults to the safe option to prevent accidental policy reverts in
-	 * production deployments.
-	 *
-	 * @default "insertOnly"
-	 */
-	resourceSeedMode?: "insertOnly" | "merge" | "overwrite";
-	/**
-	 * How long a finished `resources` seed is remembered, so later requests
-	 * skip its database read.
-	 *
-	 * - `"adapter"` (default): per database adapter object. An instance built
-	 *   once and reused seeds once.
-	 * - `"process"`: for the life of the process, per seeded entry. Use it
-	 *   when Better Auth is built per request with a new database client each
-	 *   time (for example on Cloudflare Workers), where `"adapter"` reads the
-	 *   table on every request. Only safe when every instance in the process
-	 *   uses the same database: an instance on another database with the same
-	 *   `resources` skips its seed.
-	 *
-	 * This option is a stopgap. It is superseded by the planned change that
-	 * stops `init` from accessing the database to seed configured resources,
-	 * and can be removed when that ships. The `next` branch (1.8) carries the
-	 * same option with the same name, type, and default.
-	 *
-	 * @see https://github.com/better-auth/better-auth/issues/11725
-	 * @default "adapter"
-	 */
-	resourceSeedScope?: "adapter" | "process";
 	/**
 	 * Access-token format for resources that do not set their own. A resource's
 	 * `accessTokenFormat` replaces the default. A JWT needs a request that names
@@ -1728,12 +1692,15 @@ export interface OAuthOptions<
 	 */
 	resourceDefaults?: OAuthResourceDefaults;
 	/**
-	 * Opt-in cache membership for resources by `identifier`. Mirrors the
+	 * Opt-in cache membership for stored `oauthResource` rows by `identifier`,
+	 * scoped per database adapter. Mirrors the
 	 * {@link OAuthOptions.cachedTrustedClients} pattern.
 	 *
-	 * Cached resources are invalidated on every CRUD write. Resources not in
-	 * this set are looked up from the DB on every request — the safe default
-	 * when admins edit rows through external tooling.
+	 * Cached rows are invalidated on admin writes and placeholder inserts.
+	 * Configured fields from `resources` are combined after the cache lookup.
+	 * Resources not in this set are looked up from the database on every
+	 * request, which is the safe default when admins edit rows through external
+	 * tooling.
 	 */
 	cachedResources?: Set<string>;
 	/**
@@ -3211,13 +3178,17 @@ export interface OAuthResourceDefaults {
 }
 
 /**
- * A persisted protected-resource row as stored in `oauthResource`.
+ * A protected resource resolved from `oauthResource`, plugin `resources`
+ * config, or both combined.
  *
  * `null` on any policy column means "inherit the plugin-level default at
- * token issuance time" — admins can later override without re-seeding.
+ * token issuance time".
  */
 export interface OAuthResource {
-	/** Auto-generated primary key */
+	/**
+	 * Auto-generated primary key when a row exists in `oauthResource`, or equal
+	 * to `identifier` for a configured resource that has no stored row yet.
+	 */
 	id: string;
 	/**
 	 * Business key used in the `aud` claim and as the RFC 8707 `resource` value.
@@ -3261,7 +3232,15 @@ export interface OAuthResource {
 	 * until natural expiry. Compare to delete, which hard-rejects existing tokens.
 	 */
 	disabled: boolean;
+	/**
+	 * Row creation timestamp from `oauthResource`, or the Unix epoch
+	 * (`new Date(0)`) for a configured resource that has no stored row yet.
+	 */
 	createdAt: Date;
+	/**
+	 * Row update timestamp from `oauthResource`, or the Unix epoch
+	 * (`new Date(0)`) for a configured resource that has no stored row yet.
+	 */
 	updatedAt: Date;
 	/**
 	 * Stored policy format. An empty `allowedScopes` represents no restriction
@@ -3721,6 +3700,14 @@ export type OAuthConsent<
 	 */
 	requestedUserInfoClaims?: string[];
 	scopes: Scopes;
+	/**
+	 * Row creation timestamp from `oauthResource`, or the Unix epoch
+	 * (`new Date(0)`) for a configured resource that has no stored row yet.
+	 */
 	createdAt: Date;
+	/**
+	 * Row update timestamp from `oauthResource`, or the Unix epoch
+	 * (`new Date(0)`) for a configured resource that has no stored row yet.
+	 */
 	updatedAt: Date;
 };

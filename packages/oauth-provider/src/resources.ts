@@ -1,4 +1,5 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type { GenericEndpointContext } from "@better-auth/core";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
 import { APIError } from "better-auth/api";
 import type { JWSAlgorithms } from "better-auth/plugins";
@@ -614,10 +615,11 @@ export async function isClientLinkedToAnyResource(
 }
 
 /**
- * Merges `customClaims` from the existing rows of `resourceIdentifiers` in
- * order (later resources win on collision). Missing rows are skipped; disabled
- * rows are included, since an already-issued token keeps its claims until it
- * expires. Returned raw; `resolveAccessTokenClaims` strips reserved names.
+ * Merges `customClaims` from the resolved resources of `resourceIdentifiers`
+ * (combining stored rows with configured entries) in order (later resources
+ * win on collision). Missing resources are skipped; disabled resources are
+ * included, since an already-issued token keeps its claims until it expires.
+ * Returned raw; `resolveAccessTokenClaims` strips reserved names.
  *
  * Unlike {@link resolveResourcePolicy}, this applies none of the new-issuance
  * gates (disabled, scope allowlist, client linkage), so it is the right way to
@@ -641,9 +643,13 @@ export async function getResourceCustomClaims(
 	const merged: Record<string, unknown> = {};
 	// Merge in the token's resource order so "later resource wins" still holds.
 	for (const identifier of resourceIdentifiers) {
-		const row = rowByIdentifier.get(identifier);
-		if (row?.customClaims && typeof row.customClaims === "object") {
-			Object.assign(merged, row.customClaims);
+		const configured = await findConfiguredResource(opts, identifier);
+		const combined = combineResource(
+			rowByIdentifier.get(identifier) ?? null,
+			configured,
+		);
+		if (combined?.customClaims && typeof combined.customClaims === "object") {
+			Object.assign(merged, combined.customClaims);
 		}
 	}
 	return merged;
@@ -678,42 +684,239 @@ function resolveEnforcePerClientResources(
 }
 
 /**
- * In-process cache of {@link OAuthResource} rows, keyed by `identifier`.
+ * Per-adapter cache of raw {@link OAuthResource} row lookups (including `null`
+ * misses), keyed by `identifier`.
  *
  * Opt-in via {@link OAuthOptions.cachedResources} (same membership-Set pattern
  * as `cachedTrustedClients`). Resources outside the set are looked up from the
- * DB on every request — the safe default for deployments that edit rows
- * through external tooling.
- *
- * Module-scoped so admin CRUD handlers can invalidate from anywhere via
- * {@link invalidateResourceCache}.
+ * database on every request.
  */
-const resourceCache = new Map<string, OAuthResource>();
+const resourceCacheByAdapter = new WeakMap<
+	object,
+	Map<string, OAuthResource | null>
+>();
 
 /**
- * Removes an entry from the resource cache. Called by admin CRUD handlers
- * after every write. Pass no argument to clear the entire cache.
+ * Removes cached row lookups for `adapter`. Called by admin CRUD handlers and
+ * {@link ensureResourceRow} after writes. Pass no `identifier` to clear all
+ * entries for that adapter.
  *
  * @internal
  */
-export function invalidateResourceCache(identifier?: string): void {
+export function invalidateResourceCache(
+	adapter: object,
+	identifier?: string,
+): void {
 	if (identifier === undefined) {
-		resourceCache.clear();
+		resourceCacheByAdapter.delete(adapter);
 		return;
 	}
-	resourceCache.delete(identifier);
+	resourceCacheByAdapter.get(adapter)?.delete(identifier);
+}
+
+interface ConfiguredValidationCache {
+	/** Memoized `checkIdentifier` results, strictly for configured identifiers. */
+	identifierValid: Map<string, boolean>;
+	/** Warning keys already emitted for this `opts` object so each bad entry warns once. */
+	warned: Set<string>;
+}
+
+const configuredValidationCache = new WeakMap<
+	object,
+	ConfiguredValidationCache
+>();
+
+function getConfiguredValidationCache(opts: object): ConfiguredValidationCache {
+	let cache = configuredValidationCache.get(opts);
+	if (!cache) {
+		cache = {
+			identifierValid: new Map(),
+			warned: new Set(),
+		};
+		configuredValidationCache.set(opts, cache);
+	}
+	return cache;
+}
+
+function normalizeResourceEntry(
+	entry: string | OAuthResourceInput,
+): OAuthResourceInput {
+	if (typeof entry === "string") {
+		return { identifier: entry };
+	}
+	return { ...entry };
+}
+
+async function validateConfiguredEntry(
+	opts: Pick<OAuthOptions<Scope[]>, "resources" | "identifierValidator">,
+	rawInput: OAuthResourceInput,
+): Promise<OAuthResourceInput | null> {
+	const cache = getConfiguredValidationCache(opts);
+	let idOk = cache.identifierValid.get(rawInput.identifier);
+	if (idOk === undefined) {
+		const check = await checkIdentifier(opts, rawInput.identifier);
+		idOk = check.ok;
+		cache.identifierValid.set(rawInput.identifier, idOk);
+		if (!check.ok) {
+			const warnKey = `id:${rawInput.identifier}`;
+			if (!cache.warned.has(warnKey)) {
+				cache.warned.add(warnKey);
+				logger.warn(
+					`oauth-provider: skipping configured resource ${rawInput.identifier}: ${check.reason}`,
+				);
+			}
+		}
+	}
+	if (!idOk) {
+		return null;
+	}
+
+	if (
+		rawInput.accessTokenFormat != null &&
+		!isAccessTokenFormat(rawInput.accessTokenFormat)
+	) {
+		const warnKey = `format:${rawInput.identifier}:${String(rawInput.accessTokenFormat)}`;
+		if (!cache.warned.has(warnKey)) {
+			cache.warned.add(warnKey);
+			logger.warn(
+				`oauth-provider: skipping configured resource ${rawInput.identifier}: unsupported accessTokenFormat "${rawInput.accessTokenFormat}", must be one of ${ACCESS_TOKEN_FORMATS.join(", ")}`,
+			);
+		}
+		return null;
+	}
+
+	if (
+		rawInput.signingAlgorithm != null &&
+		!JWS_ALGORITHM_SET.has(rawInput.signingAlgorithm)
+	) {
+		const warnKey = `alg:${rawInput.identifier}:${String(rawInput.signingAlgorithm)}`;
+		if (!cache.warned.has(warnKey)) {
+			cache.warned.add(warnKey);
+			logger.warn(
+				`oauth-provider: dropping unsupported signingAlgorithm "${rawInput.signingAlgorithm}" for resource ${rawInput.identifier}: must be one of ${JWS_ALGORITHMS.join(", ")}. Continuing without an algorithm override.`,
+			);
+		}
+		const { signingAlgorithm: _dropped, ...rest } = rawInput;
+		return rest;
+	}
+
+	return rawInput;
 }
 
 /**
- * Looks up an {@link OAuthResource} by `identifier`, consulting the in-process
- * cache when the identifier is in {@link OAuthOptions.cachedResources}.
+ * Scans `opts.resources` for `identifier`, normalizes string entries, and
+ * validates the entry with read-time memoization bounded to configured
+ * identifiers. Returns `null` when absent or skipped as invalid.
  *
- * Triggers the lazy seed via {@link seedResourcesOnce} on first call — the
- * retry path when the startup seed failed (database unreachable, or
- * migrations run after plugin init). The seed is idempotent, so once one
- * call completes, later calls skip it.
+ * @internal
+ */
+export async function findConfiguredResource(
+	opts: Pick<OAuthOptions<Scope[]>, "resources" | "identifierValidator">,
+	identifier: string,
+): Promise<OAuthResourceInput | null> {
+	const resources = opts.resources;
+	if (!resources?.length) return null;
+	for (const entry of resources) {
+		const entryId = typeof entry === "string" ? entry : entry.identifier;
+		if (entryId !== identifier) continue;
+		return validateConfiguredEntry(opts, normalizeResourceEntry(entry));
+	}
+	return null;
+}
+
+/**
+ * Returns every valid configured resource in `opts.resources` in configured
+ * order, deduplicated by identifier.
  *
- * Returns a defensive copy so callers can't mutate cached state.
+ * @internal
+ */
+export async function getConfiguredResources(
+	opts: Pick<OAuthOptions<Scope[]>, "resources" | "identifierValidator">,
+): Promise<OAuthResourceInput[]> {
+	const resources = opts.resources;
+	if (!resources?.length) return [];
+	const results: OAuthResourceInput[] = [];
+	const seen = new Set<string>();
+	for (const entry of resources) {
+		const entryId = typeof entry === "string" ? entry : entry.identifier;
+		if (seen.has(entryId)) continue;
+		seen.add(entryId);
+		const validated = await validateConfiguredEntry(
+			opts,
+			normalizeResourceEntry(entry),
+		);
+		if (validated) {
+			results.push(validated);
+		}
+	}
+	return results;
+}
+
+/**
+ * Combines a stored `oauthResource` row with a configured entry from
+ * `opts.resources`. Config fields win when explicitly set (`!== undefined`),
+ * and omitted fields inherit from the stored row.
+ *
+ * @internal
+ */
+export function combineResource(
+	row: OAuthResource | null,
+	configured: OAuthResourceInput | null,
+): OAuthResource | null {
+	if (!row && !configured) return null;
+	if (row && !configured) return { ...row };
+	if (!row && configured) {
+		return {
+			id: configured.identifier,
+			...buildResourceRow(configured, new Date(0)),
+		};
+	}
+
+	const combined: OAuthResource = { ...row! };
+	const entry = configured!;
+	if (entry.name !== undefined) combined.name = entry.name;
+	if (entry.accessTokenTtl !== undefined) {
+		combined.accessTokenTtl = entry.accessTokenTtl;
+	}
+	if (entry.refreshTokenTtl !== undefined) {
+		combined.refreshTokenTtl = entry.refreshTokenTtl;
+	}
+	if (entry.accessTokenFormat !== undefined) {
+		combined.accessTokenFormat = entry.accessTokenFormat;
+	}
+	if (entry.signingAlgorithm !== undefined) {
+		combined.signingAlgorithm = entry.signingAlgorithm;
+	}
+	if (entry.signingKeyId !== undefined) {
+		combined.signingKeyId = entry.signingKeyId;
+	}
+	if (entry.allowedScopes !== undefined) {
+		combined.allowedScopes = entry.allowedScopes ?? [];
+		combined.policyVersion = RESOURCE_POLICY_VERSION;
+	}
+	if (entry.customClaims !== undefined) {
+		combined.customClaims = entry.customClaims;
+	}
+	if (entry.dpopBoundAccessTokensRequired !== undefined) {
+		combined.dpopBoundAccessTokensRequired =
+			entry.dpopBoundAccessTokensRequired;
+	}
+	if (entry.disabled !== undefined) {
+		combined.disabled = entry.disabled;
+	}
+	if (entry.metadata !== undefined) {
+		combined.metadata = entry.metadata;
+	}
+	return combined;
+}
+
+/**
+ * Looks up an {@link OAuthResource} by `identifier`, consulting the
+ * per-adapter raw-row cache when the identifier is in
+ * {@link OAuthOptions.cachedResources}, then combining with any configured
+ * entry from {@link OAuthOptions.resources}.
+ *
+ * Returns a defensive copy so callers cannot mutate cached state.
  *
  * @internal
  */
@@ -722,28 +925,90 @@ export async function getResource(
 	opts: OAuthOptions<Scope[]>,
 	identifier: string,
 ): Promise<OAuthResource | null> {
-	// TODO(#11725): merge the configured entry here instead of seeding rows.
-	await seedResourcesOnce(ctx.context, opts);
+	const configured = await findConfiguredResource(opts, identifier);
+	const cacheable = opts.cachedResources?.has(identifier) ?? false;
+	const adapterKey = ctx.context.adapter as object;
 
-	if (opts.cachedResources?.has(identifier)) {
-		const cached = resourceCache.get(identifier);
-		if (cached) return Object.assign({}, cached);
+	let row: OAuthResource | null;
+	const adapterCache = cacheable
+		? resourceCacheByAdapter.get(adapterKey)
+		: undefined;
+	if (cacheable && adapterCache?.has(identifier)) {
+		row = adapterCache.get(identifier) ?? null;
+	} else {
+		row =
+			(await ctx.context.adapter.findOne<OAuthResource>({
+				model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+			})) ?? null;
+		if (cacheable) {
+			let cache = adapterCache;
+			if (!cache) {
+				cache = new Map<string, OAuthResource | null>();
+				resourceCacheByAdapter.set(adapterKey, cache);
+			}
+			cache.set(identifier, row ? { ...row } : null);
+		}
 	}
 
-	const dbResource = await ctx.context.adapter.findOne<OAuthResource>({
-		model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
-		where: [{ field: "identifier", value: identifier }],
-	});
-
-	if (dbResource && opts.cachedResources?.has(identifier)) {
-		resourceCache.set(identifier, Object.assign({}, dbResource));
-	}
-	return dbResource;
+	return combineResource(row, configured);
 }
 
 /**
- * Coerces seed-config `resources` entries — string or object form — into a
- * normalized list of {@link OAuthResourceInput}.
+ * Ensures an `oauthResource` row exists for `identifier` so foreign-key links
+ * or admin updates can target it. If the row is missing and `identifier` is
+ * configured in `opts.resources`, inserts an empty placeholder row with no
+ * copied config policy values so later edits to `resources` keep applying.
+ *
+ * Must not be called inside `runWithTransaction`, because a unique violation
+ * aborts an open PostgreSQL transaction.
+ *
+ * @internal
+ */
+export async function ensureResourceRow(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	identifier: string,
+): Promise<OAuthResource | null> {
+	const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
+	const where = [{ field: "identifier", value: identifier }];
+	const existing = await ctx.context.adapter.findOne<OAuthResource>({
+		model: modelName,
+		where,
+	});
+	if (existing) return existing;
+
+	const configured = await findConfiguredResource(opts, identifier);
+	if (!configured) return null;
+
+	try {
+		const created = await ctx.context.adapter.create<
+			ReturnType<typeof buildResourceRow>,
+			OAuthResource
+		>({
+			model: modelName,
+			data: buildResourceRow({ identifier: configured.identifier }, new Date()),
+		});
+		invalidateResourceCache(ctx.context.adapter, identifier);
+		return created;
+	} catch (err) {
+		if (isUniqueViolation(err)) {
+			const winner = await ctx.context.adapter.findOne<OAuthResource>({
+				model: modelName,
+				where,
+			});
+			if (winner) {
+				invalidateResourceCache(ctx.context.adapter, identifier);
+				return winner;
+			}
+		}
+		throw err;
+	}
+}
+
+/**
+ * Coerces `resources` config entries (string or object form) into a normalized
+ * list of {@link OAuthResourceInput}.
  *
  * @internal
  */
@@ -753,23 +1018,16 @@ export function collectResourceInputs(
 	const inputs: OAuthResourceInput[] = [];
 	if (opts.resources?.length) {
 		for (const entry of opts.resources) {
-			if (typeof entry === "string") {
-				inputs.push({ identifier: entry });
-			} else {
-				inputs.push({
-					...entry,
-					allowedScopes:
-						entry.allowedScopes === null ? null : entry.allowedScopes,
-				});
-			}
+			inputs.push(normalizeResourceEntry(entry));
 		}
 	}
 	return inputs;
 }
 
 /**
- * Both admin creation and seeding store unrestricted scopes as a versioned
- * empty list so adapters with non-nullable list columns can persist them.
+ * Builds an `oauthResource` row payload, storing unrestricted scopes as a
+ * versioned empty list so adapters with non-nullable list columns can persist
+ * them.
  *
  * @internal
  */
@@ -791,299 +1049,6 @@ export function buildResourceRow(input: OAuthResourceInput, now: Date) {
 		createdAt: now,
 		updatedAt: now,
 	};
-}
-
-/**
- * Builds the partial update payload when re-seeding an existing row.
- *
- * - `overwrite` mode replaces every policy column with the input value
- *   (omitted fields fall back to `null`, or `[]` for `allowedScopes`, to clear stale state).
- * - `merge` mode updates only fields present in the input — admin edits to
- *   other fields are preserved.
- */
-function buildSeedUpdate(
-	input: OAuthResourceInput,
-	mode: "merge" | "overwrite",
-	now: Date,
-): Record<string, unknown> {
-	if (mode === "overwrite") {
-		const row = buildResourceRow(input, now);
-		// Don't overwrite identifier (it's the key we matched on) or createdAt
-		// (preserves original insertion timestamp).
-		const { identifier: _identifier, createdAt: _createdAt, ...rest } = row;
-		return rest;
-	}
-	const update: Record<string, unknown> = { updatedAt: now };
-	if (input.name !== undefined) update.name = input.name;
-	if (input.accessTokenTtl !== undefined)
-		update.accessTokenTtl = input.accessTokenTtl;
-	if (input.refreshTokenTtl !== undefined)
-		update.refreshTokenTtl = input.refreshTokenTtl;
-	if (input.accessTokenFormat !== undefined)
-		update.accessTokenFormat = input.accessTokenFormat;
-	if (input.signingAlgorithm !== undefined)
-		update.signingAlgorithm = input.signingAlgorithm;
-	if (input.signingKeyId !== undefined)
-		update.signingKeyId = input.signingKeyId;
-	if (input.allowedScopes !== undefined) {
-		update.allowedScopes = input.allowedScopes ?? [];
-		update.policyVersion = RESOURCE_POLICY_VERSION;
-	}
-	if (input.customClaims !== undefined)
-		update.customClaims = input.customClaims;
-	if (input.dpopBoundAccessTokensRequired !== undefined) {
-		update.dpopBoundAccessTokensRequired = input.dpopBoundAccessTokensRequired;
-	}
-	if (input.disabled !== undefined) update.disabled = input.disabled;
-	if (input.metadata !== undefined) update.metadata = input.metadata;
-	return update;
-}
-
-// TODO(#11725): remove with startup seeding, together with
-// logStartupSeedFailure and the seed state below.
-/**
- * Pattern matched against adapter errors to detect the "table not yet
- * created" case — i.e. migrations or `auth generate` haven't run. Only
- * used to keep the expected startup seed failure quiet.
- *
- * Covers SQLite ("no such table"), Postgres ("relation X does not exist"),
- * MySQL ("Table X does not exist" / contracted form), and the Drizzle and
- * Prisma adapters' missing-model errors.
- */
-// cspell:ignore-next-line doesn
-const MISSING_TABLE_PATTERN =
-	/no such table|relation.*does not exist|table.*does(?: not|n'?t) exist|model.*(?:does not exist|was not found in the schema)/i;
-
-/**
- * Logs a failed startup seed. Missing tables are expected before migrations
- * and stay quiet; anything else is an error worth seeing.
- *
- * @internal
- */
-export function logStartupSeedFailure(ctx: AuthContext, error: unknown): void {
-	// Drizzle keeps the driver message on `cause`; its own message is the SQL.
-	// The depth bound guards against a `cause` cycle.
-	let missingTable = false;
-	let current: unknown = error;
-	for (let depth = 0; current && !missingTable && depth < 5; depth++) {
-		missingTable = MISSING_TABLE_PATTERN.test(
-			current instanceof Error ? current.message : String(current),
-		);
-		current = current instanceof Error ? current.cause : undefined;
-	}
-	if (missingTable) {
-		ctx.logger.debug(
-			"oauth-provider: oauthResource table not yet created; deferring resource seed to first access.",
-		);
-		return;
-	}
-	ctx.logger.error(
-		"oauth-provider: could not seed `resources` at startup; retrying on first resource access.",
-		error,
-	);
-}
-
-/**
- * Plugin options whose seed completed, per adapter. A module-level boolean would
- * let one Better Auth instance suppress seeding for every later instance in the
- * same process. Endpoint `AuthContext` objects are not guaranteed to be stable
- * across requests, so the adapter identifies the backing store, and the options
- * object separates instances that share an adapter but configure different
- * `resources`.
- */
-let seededOptions = new WeakMap<object, WeakSet<object>>();
-
-function getSeededOptions(ctx: AuthContext): WeakSet<object> {
-	const adapterKey = ctx.adapter as object;
-	let seeded = seededOptions.get(adapterKey);
-	if (!seeded) {
-		seeded = new WeakSet<object>();
-		seededOptions.set(adapterKey, seeded);
-	}
-	return seeded;
-}
-
-/**
- * `resources` entries seeded in this process, for
- * {@link OAuthOptions.resourceSeedScope} `"process"`. Keyed per entry by what
- * its seed writes, so instances built per request (each with its own adapter)
- * share the mark, an entry one instance's `identifierValidator` skipped is
- * still seeded by another, and a failed seed retries only what didn't finish.
- * An entry the validator rejects is never marked, so each call checks it again.
- */
-let seededEntries = new Set<string>();
-
-/**
- * Resets the lazy-seed state. Used by tests to force re-seeding between
- * cases — should not be called from production code.
- *
- * @internal
- */
-export function resetSeedStateForTests(): void {
-	seededOptions = new WeakMap<object, WeakSet<object>>();
-	seededEntries = new Set<string>();
-}
-
-/**
- * Seeds `oauthResource` rows from plugin config.
- *
- * Behavior is controlled by {@link OAuthOptions.resourceSeedMode}:
- *
- * - `"insertOnly"` (default, safe): inserts rows whose `identifier` is not
- *   already present. Existing rows are untouched — admin edits via CRUD
- *   are never reverted on restart.
- * - `"merge"`: inserts missing rows; updates only specified fields for
- *   existing rows. Useful when config holds the "preferred defaults" but
- *   admins customize per-row.
- * - `"overwrite"`: inserts missing rows; replaces every policy column on
- *   existing rows with the config value (omitted fields → null). Use only
- *   when config is the single source of truth.
- *
- * Race-safety: the `identifier` column carries a UNIQUE constraint, so two
- * processes booting simultaneously can each attempt the insert — one wins,
- * the other re-reads the row and treats the failed insert as a no-op.
- *
- * Throws on storage errors, including a missing table. Callers go through
- * {@link seedResourcesOnce}, which stays incomplete after a failure so the
- * next resource access retries (e.g. after migrations run).
- *
- * Idempotent: safe to call multiple times. `isComplete` reports an entry
- * another seed already finished, which is skipped; `onSeeded` hears each
- * entry this call finishes.
- *
- * @internal
- */
-export async function seedResources(
-	ctx: AuthContext,
-	opts: OAuthOptions<Scope[]>,
-	isComplete?: (input: OAuthResourceInput) => boolean,
-	onSeeded?: (input: OAuthResourceInput) => void,
-): Promise<void> {
-	const inputs = collectResourceInputs(opts);
-	if (inputs.length === 0) return;
-
-	const mode = opts.resourceSeedMode ?? "insertOnly";
-	const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
-
-	for (const rawInput of inputs) {
-		if (isComplete?.(rawInput)) continue;
-		// Apply the same RFC 8707 §2 identifier validation as the admin CRUD
-		// path. A typo in `resources` config should not silently produce a row
-		// the AS will later refuse to issue against — but it shouldn't brick
-		// plugin init either. Warn and skip the offending entry.
-		const check = await checkIdentifier(opts, rawInput.identifier);
-		if (!check.ok) {
-			logger.warn(
-				`oauth-provider: skipping resource seed for ${rawInput.identifier} — ${check.reason}`,
-			);
-			continue;
-		}
-		// Falling back to the default format would hand self-contained tokens
-		// to a resource configured for reference tokens, so skip the entry: a
-		// new resource is not created, and an existing row keeps its stored
-		// format.
-		if (
-			rawInput.accessTokenFormat != null &&
-			!isAccessTokenFormat(rawInput.accessTokenFormat)
-		) {
-			logger.warn(
-				`oauth-provider: skipping resource seed for ${rawInput.identifier} — unsupported accessTokenFormat "${rawInput.accessTokenFormat}", must be one of ${ACCESS_TOKEN_FORMATS.join(", ")}`,
-			);
-			continue;
-		}
-		// Parity with the admin-CRUD zod gate (`z.enum(JWS_ALGORITHMS)`):
-		// reject bad `signingAlgorithm` values from config at seed time so
-		// they never reach signJWT. Strip-and-warn rather than throw so a
-		// single typo doesn't brick init for every other resource entry.
-		let input = rawInput;
-		if (
-			input.signingAlgorithm != null &&
-			!JWS_ALGORITHM_SET.has(input.signingAlgorithm)
-		) {
-			logger.warn(
-				`oauth-provider: dropping unsupported signingAlgorithm "${input.signingAlgorithm}" for resource ${input.identifier} — must be one of ${JWS_ALGORITHMS.join(", ")}. Continuing without an algorithm override.`,
-			);
-			// Strip the bad algorithm so downstream policy treats it as "inherit
-			// plugin default." Cast away `null` in the type since the input
-			// surface uses optional fields (absent = inherit).
-			const { signingAlgorithm: _, ...rest } = input;
-			input = rest as typeof input;
-		}
-		const where = [{ field: "identifier", value: input.identifier }];
-		const existing = await ctx.adapter.findOne<OAuthResource>({
-			model: modelName,
-			where,
-		});
-		const now = new Date();
-
-		if (!existing) {
-			try {
-				await ctx.adapter.create({
-					model: modelName,
-					data: buildResourceRow(input, now),
-				});
-				onSeeded?.(rawInput);
-				continue;
-			} catch (err) {
-				// A concurrent boot inserted the row between our findOne and create.
-				// Re-reading is adapter-agnostic; error shapes differ per driver.
-				// Without a row to show, the insert error is the one to report.
-				const raced = await ctx.adapter
-					.findOne<OAuthResource>({ model: modelName, where })
-					.catch(() => null);
-				if (!raced) throw err;
-			}
-		}
-
-		// Reached for existing rows, and for a row a concurrent boot inserted,
-		// so `merge` and `overwrite` still apply this config.
-		if (mode === "insertOnly") {
-			onSeeded?.(rawInput);
-			continue;
-		}
-		// Skip once another seed in this process has finished, so a late write
-		// does not undo an edit made since then.
-		if (isComplete?.(rawInput)) continue;
-
-		await ctx.adapter.update({
-			model: modelName,
-			where,
-			update: buildSeedUpdate(input, mode, now),
-		});
-		onSeeded?.(rawInput);
-	}
-}
-
-/**
- * Idempotent wrapper around {@link seedResources}, called from plugin `init`
- * and from every resource lookup. Each call runs its own seed until one
- * completes, because on Workers a pending seed started by a request that has
- * ended never settles. The seed tolerates a row a concurrent call inserted.
- * A failure leaves the state incomplete, so the next call retries.
- *
- * @internal
- */
-export async function seedResourcesOnce(
-	ctx: AuthContext,
-	opts: OAuthOptions<Scope[]>,
-): Promise<void> {
-	if (opts.resourceSeedScope === "process") {
-		const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
-		const mode = opts.resourceSeedMode ?? "insertOnly";
-		const key = (input: OAuthResourceInput) =>
-			JSON.stringify([modelName, mode, input]);
-		await seedResources(
-			ctx,
-			opts,
-			(input) => seededEntries.has(key(input)),
-			(input) => seededEntries.add(key(input)),
-		);
-		return;
-	}
-	const seeded = getSeededOptions(ctx);
-	if (seeded.has(opts)) return;
-	await seedResources(ctx, opts, () => seeded.has(opts));
-	seeded.add(opts);
 }
 
 /**

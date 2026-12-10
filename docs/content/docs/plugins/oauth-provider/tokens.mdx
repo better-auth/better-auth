@@ -98,13 +98,9 @@ In a request for several resources, the granted scopes are narrowed to the inter
 
 [RFC 8707 §2.2](https://datatracker.ietf.org/doc/html/rfc8707#section-2.2) says a request for several resources asks for a token that is usable at all of them, and that the provider should downscope the token to what each resource needs. Better Auth issues one scope set for every requested resource instead. A scope that one resource disallows is dropped for all of them, including resources that allow it. The token's `scope` does not record which resource each scope was meant for, so use scope names that mean the same thing at every resource a client can request together.
 
-The resources you configure are written to the `oauthResource` table at startup. Set `resourceSeedMode` to choose what happens to a row that already exists:
+Configured `resources` are read from plugin config on each request instead of being seeded at startup. Every field set explicitly in `resources` wins over the stored `oauthResource` row, and any omitted field stays editable through the admin endpoints. A string entry sets no fields, so every stored edit keeps applying.
 
-* `insertOnly` (default): only adds missing rows, so edits made through the admin endpoints survive restarts.
-* `merge`: adds missing rows and updates the fields present in the config. Leaving out `allowedScopes` keeps the existing row's allowlist. Set `allowedScopes: null` to remove it.
-* `overwrite`: replaces existing rows with the config values. Leaving out `allowedScopes` removes any stored restriction.
-
-Each instance reads the table once per configured resource to seed it. If you build Better Auth per request, for example on Cloudflare Workers with a database client per request, those reads run on every request. Set `resourceSeedScope: "process"` to remember each seeded entry for the life of the process instead, as long as every instance in the process uses the same database.
+A row is created in `oauthResource` only when a client is linked to the resource or an admin updates an omitted field on it. That row stores no config-set fields, so later edits to `resources` take effect without modifying the database.
 
 ### Access token format
 
@@ -125,8 +121,6 @@ oauthProvider({
 ```
 
 A request without a `resource` still gets an opaque token, because a JWT access token needs an audience. When `disableJwtPlugin` is `true`, every access token is opaque.
-
-Startup seeding follows `resourceSeedMode`. With the default, `insertOnly`, adding `accessTokenFormat` to a resource that is already stored has no effect. Change the stored row with `adminUpdateOAuthResource`, or seed with `merge`.
 
 One token cannot be both a JWT and an opaque token. A request for several resources whose formats differ fails with `invalid_target` ([RFC 8707 §2.2](https://datatracker.ietf.org/doc/html/rfc8707#section-2.2)). The client must request them in separate token requests.
 
@@ -150,6 +144,12 @@ await auth.api.adminLinkClientResource({
   headers,
 });
 ```
+
+`adminListOAuthResources` and `adminGetOAuthResource` return stored rows combined with configured `resources` entries, including configured resources that have no stored row yet. For a configured identifier:
+
+* `adminCreateOAuthResource` returns `400 invalid_request`.
+* `adminUpdateOAuthResource` returns `400 invalid_request` and names the fields if the request tries to change any field that `resources` sets explicitly. Updating omitted fields creates a row if one does not exist yet and returns the combined resource.
+* `adminDeleteOAuthResource` returns `400 invalid_request`. Remove the identifier from `resources` first to delete its row, or set `disabled: true` to stop issuing new tokens.
 
 Deleting a resource makes introspection report its tokens as inactive, while `disabled: true` only stops new issuance. If your API verifies JWTs locally with the JWKS, it keeps accepting them until they expire. Use [introspection](/docs/plugins/oauth-provider/resource-server#introspection) if you need deletion to cut off access immediately. To attach resources during dynamic registration, see [Resources for registered clients](/docs/plugins/oauth-provider/clients#resources-for-registered-clients).
 

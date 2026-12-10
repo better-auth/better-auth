@@ -1,4 +1,4 @@
-import type { AuthContext } from "@better-auth/core";
+import type { GenericEndpointContext } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
@@ -6,13 +6,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProvider } from "./oauth";
 import {
 	collectResourceInputs,
+	combineResource,
+	ensureResourceRow,
+	findConfiguredResource,
 	getResource,
+	getResourceAllowedScopes,
+	getResourceCustomClaims,
 	invalidateResourceCache,
-	resetSeedStateForTests,
-	seedResources,
-	seedResourcesOnce,
+	RESOURCE_POLICY_VERSION,
+	resolveResourcePolicy,
 } from "./resources";
-import type { OAuthOptions, OAuthResource, Scope } from "./types";
+import type {
+	OAuthOptions,
+	OAuthResource,
+	OAuthResourceInput,
+	Scope,
+} from "./types";
 
 describe("collectResourceInputs", () => {
 	let warnSpy: ReturnType<typeof vi.spyOn>;
@@ -72,16 +81,129 @@ describe("collectResourceInputs", () => {
 });
 
 /**
- * Helper that boots a fresh in-memory auth instance with the given
- * `oauthProvider` options. Each test gets a clean DB. `loginPage` /
- * `consentPage` are filled with sensible defaults so resource tests only
- * state what's relevant.
- *
- * Better Auth's test harness runs `runMigrations()` AFTER plugin init,
- * so seeding at init silently defers (table doesn't exist yet). The helper
- * runs `seedResources()` explicitly post-migration to give tests the same
- * end state they'd see in production after the first resource request.
+ * @see https://github.com/better-auth/better-auth/issues/11725
  */
+describe("combineResource precedence", () => {
+	const makeRow = (overrides: Partial<OAuthResource> = {}): OAuthResource => ({
+		id: "row-id-1",
+		identifier: "https://api.example.com",
+		name: "Stored Name",
+		accessTokenTtl: 600,
+		refreshTokenTtl: 3600,
+		accessTokenFormat: "opaque",
+		signingAlgorithm: "RS256",
+		signingKeyId: "kid-stored",
+		allowedScopes: ["stored:read"],
+		customClaims: { tier: "stored" },
+		dpopBoundAccessTokensRequired: false,
+		disabled: false,
+		policyVersion: RESOURCE_POLICY_VERSION,
+		metadata: { source: "db" },
+		createdAt: new Date("2025-01-01T00:00:00.000Z"),
+		updatedAt: new Date("2025-01-02T00:00:00.000Z"),
+		...overrides,
+	});
+
+	it("returns null when neither row nor config exists", () => {
+		expect(combineResource(null, null)).toBeNull();
+	});
+
+	it("returns a copy of the row when only the row exists", () => {
+		const row = makeRow();
+		const combined = combineResource(row, null);
+		expect(combined).toEqual(row);
+		expect(combined).not.toBe(row);
+	});
+
+	it("builds a deterministic resource from config when no row exists", () => {
+		const configured: OAuthResourceInput = {
+			identifier: "https://api.example.com/admin",
+			name: "Admin API",
+			accessTokenTtl: 300,
+			allowedScopes: ["admin:read"],
+		};
+		const combined = combineResource(null, configured);
+		expect(combined).toMatchObject({
+			id: configured.identifier,
+			identifier: configured.identifier,
+			name: "Admin API",
+			accessTokenTtl: 300,
+			allowedScopes: ["admin:read"],
+			disabled: false,
+			policyVersion: RESOURCE_POLICY_VERSION,
+		});
+		expect(combined?.createdAt).toEqual(new Date(0));
+		expect(combined?.updatedAt).toEqual(new Date(0));
+	});
+
+	it("config fields win over stored values while omitted fields inherit from the row", () => {
+		const row = makeRow({
+			name: "Stored Name",
+			accessTokenTtl: 600,
+			refreshTokenTtl: 3600,
+			allowedScopes: ["stored:read"],
+			disabled: true,
+		});
+		const combined = combineResource(row, {
+			identifier: row.identifier,
+			accessTokenTtl: 120,
+			customClaims: { tier: "config" },
+		});
+		expect(combined).toMatchObject({
+			id: "row-id-1",
+			name: "Stored Name",
+			accessTokenTtl: 120,
+			refreshTokenTtl: 3600,
+			allowedScopes: ["stored:read"],
+			customClaims: { tier: "config" },
+			disabled: true,
+			policyVersion: RESOURCE_POLICY_VERSION,
+		});
+	});
+
+	it("string entry (identifier-only) preserves stored allowedScopes restriction (1.7 mcp() upgrade)", () => {
+		const row = makeRow({
+			identifier: "https://api.example.com/mcp",
+			allowedScopes: ["mcp:tools"],
+			policyVersion: 1,
+		});
+		const combined = combineResource(row, {
+			identifier: "https://api.example.com/mcp",
+		});
+		expect(combined?.allowedScopes).toEqual(["mcp:tools"]);
+		expect(combined?.policyVersion).toBe(1);
+		expect(getResourceAllowedScopes(combined!)).toEqual(["mcp:tools"]);
+	});
+
+	it("legacy row with allowedScopes: [] at policyVersion 1 keeps denying when config omits allowedScopes", () => {
+		const row = makeRow({
+			allowedScopes: [],
+			policyVersion: 1,
+		});
+		const combined = combineResource(row, {
+			identifier: row.identifier,
+			accessTokenTtl: 120,
+		});
+		expect(combined?.allowedScopes).toEqual([]);
+		expect(combined?.policyVersion).toBe(1);
+		expect(getResourceAllowedScopes(combined!)).toEqual([]);
+	});
+
+	it("config allowedScopes: null over a legacy empty-list row becomes unrestricted at policyVersion 2", () => {
+		const row = makeRow({
+			allowedScopes: [],
+			policyVersion: 1,
+		});
+		const combined = combineResource(row, {
+			identifier: row.identifier,
+			allowedScopes: null,
+		});
+		expect(combined?.allowedScopes).toEqual([]);
+		expect(combined?.policyVersion).toBe(RESOURCE_POLICY_VERSION);
+		expect(getResourceAllowedScopes(combined!)).toBeNull();
+	});
+});
+
 type ResourceTestOptions = Partial<OAuthOptions<Scope[]>>;
 
 const bootWithResourcesOption = async (options: ResourceTestOptions = {}) => {
@@ -93,24 +215,11 @@ const bootWithResourcesOption = async (options: ResourceTestOptions = {}) => {
 	const instance = await getTestInstance({
 		plugins: [jwt(), oauthProvider(resolvedOpts)],
 	});
-	resetSeedStateForTests();
 	const ctx = await instance.auth.$context;
-	await seedResourcesOnce(ctx as unknown as AuthContext, resolvedOpts);
-	return { ...instance, opts: resolvedOpts };
+	return { ...instance, ctx, opts: resolvedOpts };
 };
 
-const readResource = async (
-	auth: Awaited<ReturnType<typeof bootWithResourcesOption>>["auth"],
-	identifier: string,
-) =>
-	auth.$context.then((ctx) =>
-		ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: identifier }],
-		}),
-	);
-
-describe("seedResources (integration via plugin init)", () => {
+describe("config-at-read validation and placeholder behavior", () => {
 	let warnSpy: ReturnType<typeof vi.spyOn>;
 	let infoSpy: ReturnType<typeof vi.spyOn>;
 
@@ -124,63 +233,6 @@ describe("seedResources (integration via plugin init)", () => {
 		infoSpy.mockRestore();
 	});
 
-	it("seeds nothing when no resource config is set", async () => {
-		const { auth } = await bootWithResourcesOption({});
-		const row = await readResource(auth, "https://nope.example.com");
-		expect(row).toBeNull();
-	});
-
-	it("seeds string-form `resources` entries with plugin defaults", async () => {
-		const { auth } = await bootWithResourcesOption({
-			resources: ["https://api.example.com"],
-		});
-		const row = await readResource(auth, "https://api.example.com");
-		expect(row).toMatchObject({
-			identifier: "https://api.example.com",
-			name: "https://api.example.com",
-			disabled: false,
-			policyVersion: 2,
-			accessTokenTtl: null,
-			signingAlgorithm: null,
-			allowedScopes: [],
-		});
-	});
-
-	it("seeds object-form `resources` entries with explicit policy", async () => {
-		const { auth } = await bootWithResourcesOption({
-			resources: [
-				{
-					identifier: "https://api.example.com/admin",
-					name: "Admin API",
-					accessTokenTtl: 300,
-					allowedScopes: ["admin:read", "admin:write"],
-					signingAlgorithm: "EdDSA",
-				},
-			],
-		});
-		const row = await readResource(auth, "https://api.example.com/admin");
-		expect(row).toMatchObject({
-			identifier: "https://api.example.com/admin",
-			name: "Admin API",
-			accessTokenTtl: 300,
-			allowedScopes: ["admin:read", "admin:write"],
-			signingAlgorithm: "EdDSA",
-		});
-	});
-
-	it("stores scope entries verbatim when seeding configured resources", async () => {
-		const { auth } = await bootWithResourcesOption({
-			resources: [
-				{
-					identifier: "https://api.example.com/padded",
-					allowedScopes: ["  read  ", "write "],
-				},
-			],
-		});
-		const row = await readResource(auth, "https://api.example.com/padded");
-		expect(row?.allowedScopes).toEqual(["  read  ", "write "]);
-	});
-
 	it("logs the enforcePerClientResources resolution at init", async () => {
 		await bootWithResourcesOption({
 			resources: ["https://api.example.com"],
@@ -192,229 +244,313 @@ describe("seedResources (integration via plugin init)", () => {
 		expect(allCalls).toMatch(/default/);
 	});
 
-	it("insertOnly (default) preserves existing rows when re-seeded", async () => {
-		const identifier = "https://api.example.com/insert-only";
-
-		// First boot creates the row.
-		const first = await bootWithResourcesOption({
-			resources: [{ identifier, name: "Original" }],
-		});
-		const firstCtx = await first.auth.$context;
-		await firstCtx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: identifier }],
-			update: { name: "Admin edited" },
-		});
-
-		// Simulate a reboot by re-running seedResources against the same context
-		// with a renamed value — insertOnly should leave the admin edit intact.
-		await seedResources(
-			firstCtx as unknown as AuthContext,
-			{
-				loginPage: "/login",
-				consentPage: "/consent",
-				resources: [{ identifier, name: "Config rename attempt" }],
-			} as OAuthOptions<Scope[]>,
+	it("warns once per bad configured entry, skips bad identifier and accessTokenFormat, and strips bad signingAlgorithm", async () => {
+		const validator = vi.fn(
+			async (id: string) => id !== "https://rejected.example.com",
 		);
-
-		const row = await readResource(first.auth, identifier);
-		expect(row?.name).toBe("Admin edited");
-	});
-
-	it("merge mode updates only specified fields on existing rows", async () => {
-		const identifier = "https://api.example.com/merge";
-
-		const first = await bootWithResourcesOption({
+		const opts: OAuthOptions<Scope[]> = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			identifierValidator: validator,
 			resources: [
+				"https://rejected.example.com",
 				{
-					identifier,
-					name: "Original",
-					accessTokenTtl: 600,
-					allowedScopes: ["a", "b"],
+					identifier: "https://bad-format.example.com",
+					accessTokenFormat: "ref" as never,
+				},
+				{
+					identifier: "https://bad-alg.example.com",
+					signingAlgorithm: "HS256" as never,
+					accessTokenTtl: 180,
 				},
 			],
-		});
-		const firstCtx = await first.auth.$context;
+		};
 
-		await seedResources(
-			firstCtx as unknown as AuthContext,
-			{
-				loginPage: "/login",
-				consentPage: "/consent",
-				resources: [{ identifier, accessTokenTtl: 120 }],
-				resourceSeedMode: "merge",
-			} as OAuthOptions<Scope[]>,
+		// Unknown request identifiers never invoke the validator or warn.
+		expect(
+			await findConfiguredResource(opts, "https://arbitrary-1.example.com"),
+		).toBeNull();
+		expect(
+			await findConfiguredResource(opts, "https://arbitrary-2.example.com"),
+		).toBeNull();
+		expect(validator).not.toHaveBeenCalled();
+
+		// Bad identifier warns once and skips on repeat lookups.
+		expect(
+			await findConfiguredResource(opts, "https://rejected.example.com"),
+		).toBeNull();
+		expect(
+			await findConfiguredResource(opts, "https://rejected.example.com"),
+		).toBeNull();
+		expect(validator).toHaveBeenCalledTimes(1);
+
+		// Bad accessTokenFormat warns once and skips.
+		expect(
+			await findConfiguredResource(opts, "https://bad-format.example.com"),
+		).toBeNull();
+		expect(
+			await findConfiguredResource(opts, "https://bad-format.example.com"),
+		).toBeNull();
+
+		// Bad signingAlgorithm warns once and strips only signingAlgorithm.
+		const stripped1 = await findConfiguredResource(
+			opts,
+			"https://bad-alg.example.com",
 		);
-
-		const row = await readResource(first.auth, identifier);
-		expect(row).toMatchObject({
-			name: "Original", // untouched
-			accessTokenTtl: 120, // updated
-			allowedScopes: ["a", "b"], // untouched
+		const stripped2 = await findConfiguredResource(
+			opts,
+			"https://bad-alg.example.com",
+		);
+		expect(stripped1).toEqual({
+			identifier: "https://bad-alg.example.com",
+			accessTokenTtl: 180,
 		});
+		expect(stripped2).toEqual(stripped1);
+
+		expect(warnSpy).toHaveBeenCalledTimes(3);
 	});
 
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11725
 	 */
-	it("merge mode replaces an existing allowlist with the unrestricted policy when re-seeded with allowedScopes: null", async () => {
-		const identifier = "https://api.example.com/merge-null-scopes";
-
-		const first = await bootWithResourcesOption({
+	it("after a placeholder row exists, editing or removing a config field still takes effect", async () => {
+		const identifier = "https://api.example.com/editable-config";
+		const { ctx } = await bootWithResourcesOption({
+			enforcePerClientResources: false,
 			resources: [
 				{
 					identifier,
-					name: "Original",
+					accessTokenTtl: 300,
 					allowedScopes: ["read"],
 				},
 			],
 		});
-		const firstCtx = await first.auth.$context;
+		const initialOpts: OAuthOptions<Scope[]> = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			enforcePerClientResources: false,
+			resources: [
+				{
+					identifier,
+					accessTokenTtl: 300,
+					allowedScopes: ["read"],
+				},
+			],
+		};
 
-		await seedResources(
-			firstCtx as unknown as AuthContext,
-			{
-				loginPage: "/login",
-				consentPage: "/consent",
-				resources: [{ identifier, allowedScopes: null }],
-				resourceSeedMode: "merge",
-			} as OAuthOptions<Scope[]>,
+		const placeholder = await ensureResourceRow(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			initialOpts,
+			identifier,
 		);
+		expect(placeholder).toMatchObject({
+			identifier,
+			accessTokenTtl: null,
+			allowedScopes: [],
+			policyVersion: RESOURCE_POLICY_VERSION,
+			disabled: false,
+		});
 
-		const row = await readResource(first.auth, identifier);
-		expect(row).toMatchObject({ allowedScopes: [], policyVersion: 2 });
+		// Simulate redeploy with edited TTL and removed allowedScopes.
+		const updatedOpts: OAuthOptions<Scope[]> = {
+			...initialOpts,
+			resources: [{ identifier, accessTokenTtl: 90 }],
+		};
+		const policy = await resolveResourcePolicy(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			updatedOpts,
+			{
+				resource: identifier,
+				clientId: "client-1",
+				requestedScopes: ["read", "write"],
+			},
+		);
+		expect(policy.accessTokenTtl).toBe(90);
+		expect(policy.effectiveScopes).toEqual(["read", "write"]);
+	});
+
+	it("getResourceCustomClaims combines stored rows and config-only entries in audience order", async () => {
+		const firstId = "https://api.example.com/claims-1";
+		const secondId = "https://api.example.com/claims-2";
+		const { ctx } = await bootWithResourcesOption();
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier: firstId,
+				name: "First",
+				customClaims: { shared: "from-db-1", onlyDb: true },
+				allowedScopes: [],
+				policyVersion: RESOURCE_POLICY_VERSION,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		const opts: OAuthOptions<Scope[]> = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			resources: [
+				{
+					identifier: firstId,
+					customClaims: { shared: "from-config-1", fromFirst: 1 },
+				},
+				{
+					identifier: secondId,
+					customClaims: { shared: "from-config-2", fromSecond: 2 },
+				},
+			],
+		};
+
+		const claims = await getResourceCustomClaims(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			opts,
+			[firstId, secondId],
+		);
+		expect(claims).toEqual({
+			shared: "from-config-2",
+			fromFirst: 1,
+			fromSecond: 2,
+		});
+	});
+});
+
+describe("getResource + per-adapter cache", () => {
+	it("returns the combined resource when cache is not opt-in", async () => {
+		const identifier = "https://api.example.com/uncached";
+		const { ctx, opts } = await bootWithResourcesOption({
+			resources: [identifier],
+		});
+
+		const resource = await getResource(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			opts,
+			identifier,
+		);
+		expect(resource?.identifier).toBe(identifier);
+	});
+
+	it("caches raw rows (including misses) when identifier is in cachedResources and invalidates per adapter", async () => {
+		const identifier = "https://api.example.com/cached";
+		const cachedResources = new Set([identifier]);
+		const { ctx, opts } = await bootWithResourcesOption({
+			resources: [identifier],
+			cachedResources,
+		});
+
+		// First lookup misses the DB row and caches `null`, returning config-only.
+		const first = await getResource(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			opts,
+			identifier,
+		);
+		expect(first?.name).toBe(identifier);
+
+		// Insert a row directly in the DB while cached.
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Created externally",
+				allowedScopes: [],
+				policyVersion: RESOURCE_POLICY_VERSION,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		// Cached null lookup still wins until invalidated.
+		const second = await getResource(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			opts,
+			identifier,
+		);
+		expect(second?.name).toBe(identifier);
+
+		// After invalidation for this adapter, lookup reads the DB row.
+		invalidateResourceCache(ctx.adapter, identifier);
+		const third = await getResource(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			opts,
+			identifier,
+		);
+		expect(third?.name).toBe("Created externally");
+
+		// Mutate externally again; cache holds previous row.
+		await ctx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+			update: { name: "Updated externally" },
+		});
+		const fourth = await getResource(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			opts,
+			identifier,
+		);
+		expect(fourth?.name).toBe("Created externally");
+
+		invalidateResourceCache(ctx.adapter, identifier);
+		const fifth = await getResource(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			opts,
+			identifier,
+		);
+		expect(fifth?.name).toBe("Updated externally");
 	});
 
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11725
 	 */
-	it.each([
-		{ mode: "insertOnly", allowedScopes: null, policyVersion: 1 },
-		{ mode: "merge", allowedScopes: undefined, policyVersion: 1 },
-		{ mode: "merge", allowedScopes: null, policyVersion: 2 },
-		{ mode: "overwrite", allowedScopes: undefined, policyVersion: 2 },
-	] as const)(
-		"$mode with allowedScopes $allowedScopes leaves an existing empty list at policy version $policyVersion",
-		async ({ mode, allowedScopes, policyVersion }) => {
-			const identifier = "https://api.example.com/legacy-seed";
-			const { auth, opts } = await bootWithResourcesOption({});
-			const ctx = await auth.$context;
-			await ctx.adapter.create({
-				model: "oauthResource",
-				data: {
-					identifier,
-					name: "Legacy resource",
-					allowedScopes: [],
-					policyVersion: 1,
-					createdAt: new Date(),
-					updatedAt: new Date(),
-				},
-			});
-
-			await seedResources(ctx as unknown as AuthContext, {
-				...opts,
-				resources: [{ identifier, allowedScopes }],
-				resourceSeedMode: mode,
-			});
-
-			const row = await readResource(auth, identifier);
-			expect(row).toMatchObject({ allowedScopes: [], policyVersion });
-		},
-	);
-
-	it("overwrite mode replaces every field on existing rows", async () => {
-		const identifier = "https://api.example.com/overwrite";
-
-		const first = await bootWithResourcesOption({
-			resources: [
-				{
-					identifier,
-					name: "Original",
-					accessTokenTtl: 600,
-					allowedScopes: ["a", "b"],
-				},
-			],
-		});
-		const firstCtx = await first.auth.$context;
-
-		await seedResources(
-			firstCtx as unknown as AuthContext,
-			{
-				loginPage: "/login",
-				consentPage: "/consent",
-				resources: [{ identifier, accessTokenTtl: 120 }],
-				resourceSeedMode: "overwrite",
-			} as OAuthOptions<Scope[]>,
-		);
-
-		const row = await readResource(first.auth, identifier);
-		expect(row).toMatchObject({
-			name: identifier, // overwrite uses identifier as default name
-			accessTokenTtl: 120,
-			allowedScopes: [], // cleared
-		});
-	});
-});
-
-describe("getResource + cache", () => {
-	afterEach(() => {
-		invalidateResourceCache();
-	});
-
-	it("returns the row from the DB when cache is not opt-in", async () => {
-		const { auth } = await bootWithResourcesOption({
-			resources: ["https://api.example.com/uncached"],
-		});
-		const ctx = await auth.$context;
-
-		const row = await getResource(
-			{ context: ctx } as never,
-			{ resources: ["https://api.example.com/uncached"] } as never,
-			"https://api.example.com/uncached",
-		);
-		expect(row?.identifier).toBe("https://api.example.com/uncached");
-	});
-
-	it("caches when identifier is in cachedResources", async () => {
-		const identifier = "https://api.example.com/cached";
+	it("isolates cached rows per adapter across separate instances", async () => {
+		const identifier = "https://api.example.com/shared-id";
 		const cachedResources = new Set([identifier]);
-		const { auth } = await bootWithResourcesOption({
+
+		const firstInstance = await bootWithResourcesOption({
 			resources: [identifier],
 			cachedResources,
 		});
-		const ctx = await auth.$context;
-		const opts = { resources: [identifier], cachedResources } as never;
-
-		// First lookup populates the cache.
-		const first = await getResource(
-			{ context: ctx } as never,
-			opts,
-			identifier,
-		);
-		expect(first?.identifier).toBe(identifier);
-
-		// Mutate the row directly in the DB.
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: identifier }],
-			update: { name: "Mutated externally" },
+		const secondInstance = await bootWithResourcesOption({
+			resources: [identifier],
+			cachedResources,
 		});
 
-		// Cached lookup still returns the old name (cache wins until invalidation).
-		const second = await getResource(
-			{ context: ctx } as never,
-			opts,
-			identifier,
-		);
-		expect(second?.name).toBe(identifier); // pre-mutation value
+		await firstInstance.ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Instance One",
+				allowedScopes: [],
+				policyVersion: RESOURCE_POLICY_VERSION,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await secondInstance.ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Instance Two",
+				allowedScopes: [],
+				policyVersion: RESOURCE_POLICY_VERSION,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
 
-		// After invalidation the next lookup hits the DB.
-		invalidateResourceCache(identifier);
-		const third = await getResource(
-			{ context: ctx } as never,
-			opts,
+		const fromFirst = await getResource(
+			{ context: firstInstance.ctx } as unknown as GenericEndpointContext,
+			firstInstance.opts,
 			identifier,
 		);
-		expect(third?.name).toBe("Mutated externally");
+		const fromSecond = await getResource(
+			{ context: secondInstance.ctx } as unknown as GenericEndpointContext,
+			secondInstance.opts,
+			identifier,
+		);
+
+		expect(fromFirst?.name).toBe("Instance One");
+		expect(fromSecond?.name).toBe("Instance Two");
 	});
 });

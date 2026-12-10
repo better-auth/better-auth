@@ -14,7 +14,6 @@ import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
 import { checkOAuthClient, oauthToSchema, schemaToOAuth } from "./register";
-import { resetSeedStateForTests } from "./resources";
 import type { OAuthOptions } from "./types";
 import type { OAuthClient } from "./types/oauth";
 
@@ -382,8 +381,8 @@ describe("oauth register", async () => {
 		);
 	});
 
-	it("lazy-seeds configured resources before DCR validation", async () => {
-		const identifier = "https://api.example.com/dcr-lazy-seed";
+	it("creates a placeholder row for a configured resource during DCR", async () => {
+		const identifier = "https://api.example.com/dcr-placeholder";
 		const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
 			{
 				baseURL: baseUrl,
@@ -400,11 +399,12 @@ describe("oauth register", async () => {
 			},
 		);
 		const ctx = await auth.$context;
-		await ctx.adapter.delete({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: identifier }],
-		});
-		resetSeedStateForTests();
+		expect(
+			await ctx.adapter.findOne({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+			}),
+		).toBeNull();
 		const { headers } = await signInWithTestUser();
 		const client = createAuthClient({
 			plugins: [oauthProviderClient()],
@@ -427,6 +427,12 @@ describe("oauth register", async () => {
 
 		expect(response.error).toBeNull();
 		expect(response.data?.resources).toEqual([identifier]);
+		expect(
+			await ctx.adapter.findOne({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+			}),
+		).toMatchObject({ identifier, disabled: false, policyVersion: 2 });
 	});
 
 	it("should register client with metadata field", async () => {
