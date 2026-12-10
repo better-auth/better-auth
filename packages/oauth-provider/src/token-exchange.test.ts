@@ -785,7 +785,7 @@ describe("oauthTokenExchange", () => {
 		expect(error).toMatchObject({
 			error: "invalid_dpop_proof",
 			error_description:
-				"DPoP proof header is required to exchange a sender-constrained subject_token",
+				"A DPoP proof or a client authentication confirmation is required to exchange a sender-constrained subject_token",
 		});
 		expect(allowExchange).not.toHaveBeenCalled();
 	});

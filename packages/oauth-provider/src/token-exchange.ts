@@ -528,7 +528,7 @@ async function exchangeToken(
 		tokenError(
 			"BAD_REQUEST",
 			"invalid_dpop_proof",
-			"DPoP proof header is required to exchange a sender-constrained subject_token",
+			"A DPoP proof or a client authentication confirmation is required to exchange a sender-constrained subject_token",
 		);
 	}
 	const request: OAuthTokenExchangeRequest = {
