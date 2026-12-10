@@ -58,12 +58,11 @@ import { pickClaims } from "./userinfo";
 import {
 	canSignIdTokens,
 	clientAllowsGrant,
-	decryptStoredClientSecret,
 	destructureCredentials,
 	extractClientCredentials,
 	getAuthEndpointUrl,
 	getClient,
-	getClientSecretStorage,
+	getIssuedClientSecret,
 	getJwtPlugin,
 	getStoredToken,
 	isInvalidJwtError,
@@ -389,11 +388,7 @@ async function createIdToken(
 				.setProtectedHeader({ alg: "HS256" })
 				.sign(
 					new TextEncoder().encode(
-						await decryptStoredClientSecret(
-							ctx,
-							getClientSecretStorage(opts),
-							client.clientSecret!,
-						),
+						await getIssuedClientSecret(ctx, opts, client.clientSecret!),
 					),
 				)
 		: await signJWT(ctx, {
