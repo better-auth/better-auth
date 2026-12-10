@@ -7019,28 +7019,35 @@ describe("oauth2", async () => {
 					});
 				}),
 			);
-			const { auth: unsupportedAuth } = await getTestInstance(
-				{
-					plugins: [
-						genericOAuth({
-							config: [
-								{
-									providerId: "unsupported-alg-idp",
-									clientId,
-									clientSecret: hmacSecret,
-									discoveryUrl: `${origin}/.well-known/openid-configuration`,
-									// @ts-expect-error only HS256, HS384, and HS512 are accepted
-									idTokenSignedResponseAlg: "RS256",
-								},
-							],
-						}),
-					],
-				},
-				{ disableTestUser: true },
-			);
-			await expect(unsupportedAuth.$context).rejects.toThrow(
-				/unsupported-alg-idp.*not supported/,
-			);
+			const unsupported: GenericOAuthConfig["idTokenSignedResponseAlg"][] = [
+				// @ts-expect-error only HS256, HS384, and HS512 are accepted
+				"RS256",
+				// @ts-expect-error an empty string is not an algorithm
+				"",
+			];
+			for (const idTokenSignedResponseAlg of unsupported) {
+				const { auth: unsupportedAuth } = await getTestInstance(
+					{
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "unsupported-alg-idp",
+										clientId,
+										clientSecret: hmacSecret,
+										discoveryUrl: `${origin}/.well-known/openid-configuration`,
+										idTokenSignedResponseAlg,
+									},
+								],
+							}),
+						],
+					},
+					{ disableTestUser: true },
+				);
+				await expect(unsupportedAuth.$context).rejects.toThrow(
+					/unsupported-alg-idp.*not supported/,
+				);
+			}
 			expect(discoveryFetches).toBe(0);
 		});
 	});

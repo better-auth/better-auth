@@ -351,7 +351,7 @@ export const genericOAuth = <const ID extends string>(
 
 			const signedResponseAlg = c.idTokenSignedResponseAlg;
 			let hmacKey: Uint8Array | undefined;
-			if (signedResponseAlg) {
+			if (signedResponseAlg !== undefined) {
 				const hmacMinKeyBytes = HMAC_MIN_KEY_BYTES.get(signedResponseAlg);
 				if (!hmacMinKeyBytes) {
 					throw new Error(
