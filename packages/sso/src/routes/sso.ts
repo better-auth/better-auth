@@ -1,3 +1,4 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { HIDE_METADATA } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
@@ -80,7 +81,12 @@ import {
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
-import { domainMatches, safeJsonParse, validateEmailDomain } from "../utils";
+import {
+	domainMatches,
+	parseProviderDomains,
+	safeJsonParse,
+	validateEmailDomain,
+} from "../utils";
 import { getVerificationIdentifier } from "./domain-verification";
 import {
 	assertSAMLIdentityProviderAuthority,
@@ -895,6 +901,70 @@ const signInSSOBodySchema = z.object({
 		.optional(),
 });
 
+const DEFAULT_FIND_MANY_LIMIT = 100;
+/**
+ * Providers read past a full first page. Bounds the read on an
+ * unauthenticated path until 1.8 stores normalized domains.
+ */
+const PAST_PAGE_PROVIDER_LIMIT = 1000;
+
+function matchedDomainLength(search: string, domainList: string) {
+	let longest = 0;
+	for (const entry of parseProviderDomains(domainList) ?? []) {
+		if (search === entry || search.endsWith(`.${entry}`)) {
+			longest = Math.max(longest, entry.length);
+		}
+	}
+	return longest;
+}
+
+/**
+ * Finds a provider for `domain` beyond the first page of providers, with one
+ * read of `providerId` and `domain`. The most specific matching entry wins,
+ * then the lowest `providerId`.
+ */
+async function findProviderPastFirstPage(
+	ctx: GenericEndpointContext,
+	domain: string,
+	pageSize: number,
+	{
+		verifiedOnly,
+		isUsable,
+	}: {
+		verifiedOnly: boolean;
+		isUsable: (provider: SSOProvider<SSOOptions>) => boolean;
+	},
+): Promise<SSOProvider<SSOOptions> | null> {
+	const search = domain.trim().toLowerCase();
+	if (!search) return null;
+	const candidates = await ctx.context.adapter.findMany<{
+		providerId: string;
+		domain: string;
+	}>({
+		model: "ssoProvider",
+		select: ["providerId", "domain"],
+		...(verifiedOnly
+			? { where: [{ field: "domainVerified", value: true }] }
+			: {}),
+		sortBy: { field: "providerId", direction: "asc" },
+		limit: Math.max(PAST_PAGE_PROVIDER_LIMIT, pageSize),
+	});
+	let best: { providerId: string; length: number } | undefined;
+	for (const candidate of candidates) {
+		const length = matchedDomainLength(search, candidate.domain);
+		// Strictly longer, so the lowest `providerId` wins a tie.
+		if (length > (best?.length ?? 0)) {
+			best = { providerId: candidate.providerId, length };
+		}
+	}
+	if (!best) return null;
+	const row = await ctx.context.adapter.findOne<SSOProvider<SSOOptions>>({
+		model: "ssoProvider",
+		where: [{ field: "providerId", value: best.providerId }],
+	});
+	return row && domainMatches(domain, row.domain) && isUsable(row) ? row : null;
+}
+
 export const signInSSO = (options?: SSOOptions) => {
 	return createAuthEndpoint(
 		"/sign-in/sso",
@@ -1137,8 +1207,19 @@ export const signInSSO = (options?: SSOOptions) => {
 						const matches = allProviders.filter((p) =>
 							domainMatches(domain, p.domain),
 						);
+						const usableMatch = matches.find(isUsable);
+						const pageSize =
+							ctx.context.options.advanced?.database?.defaultFindManyLimit ??
+							DEFAULT_FIND_MANY_LIMIT;
+						const pastPageMatch =
+							!usableMatch && allProviders.length >= pageSize
+								? await findProviderPastFirstPage(ctx, domain, pageSize, {
+										verifiedOnly: !!options?.domainVerification?.enabled,
+										isUsable,
+									})
+								: null;
 						provider = parseProvider(
-							matches.find(isUsable) ?? exactMatch ?? matches[0] ?? null,
+							usableMatch ?? pastPageMatch ?? exactMatch ?? matches[0] ?? null,
 						);
 					}
 				}
