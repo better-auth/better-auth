@@ -73,6 +73,7 @@ const levelColors: Record<LogLevel, string> = {
 const CONTROL_CHAR_TEST_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 const STACK_FRAME_LINE_RE = /^[ \t]+at /;
+const CUSTOM_INSPECT_SYMBOL = Symbol.for("nodejs.util.inspect.custom");
 const MAX_LOG_DEPTH = 8;
 const MAX_LOG_NODES = 1_000;
 
@@ -205,9 +206,11 @@ const sanitizeLogError = (
 	budget: { remaining: number },
 ): Error => {
 	const proto = Object.getPrototypeOf(error);
-	const snapshot = Object.create(
-		proto && typeof proto === "object" ? proto : Error.prototype,
-	) as Error;
+	const safeProto =
+		proto && typeof proto === "object" && !(CUSTOM_INSPECT_SYMBOL in proto)
+			? proto
+			: Error.prototype;
+	const snapshot = Object.create(safeProto) as Error;
 
 	const nameProp = readSafeProperty(error, "name");
 	const rawName =

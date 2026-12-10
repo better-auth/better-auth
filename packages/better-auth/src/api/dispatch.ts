@@ -214,9 +214,18 @@ async function runBeforeHooks(
 			throw e;
 		})) as { response?: unknown; headers?: Headers | null } | undefined;
 
+		const hookReturn = result?.response;
+		if (isAPIError(hookReturn)) {
+			// `ctx.redirect()` reuses `ctx.responseHeaders` as `error.headers`.
+			// Avoid copying the same Headers instance twice so Set-Cookie is not duplicated.
+			if (result?.headers && hookReturn.headers !== result.headers) {
+				mergeResponseHeaders(context.context, result.headers);
+			}
+			mergeResponseHeaders(context.context, mergeAPIErrorHeaders(hookReturn));
+			return hookReturn;
+		}
 		mergeResponseHeaders(context.context, result?.headers);
 
-		const hookReturn = result?.response;
 		if (hookReturn && typeof hookReturn === "object") {
 			if (
 				"context" in hookReturn &&
@@ -409,12 +418,6 @@ export async function dispatchAuthEndpoint(
 				} else if (before) {
 					// A before hook short-circuited. Serialize the response headers it
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
-					if (isAPIError(before)) {
-						mergeResponseHeaders(
-							internalContext.context,
-							mergeAPIErrorHeaders(before),
-						);
-					}
 					let responseHeaders = internalContext.context.responseHeaders;
 					if (
 						(

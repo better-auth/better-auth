@@ -3285,6 +3285,10 @@ describe("get-session cache headers", async () => {
 									{ "Retry-After": "60" },
 								);
 							}
+							if (ctx.headers?.get("x-short-circuit") === "redirect") {
+								ctx.setCookie("short_cookie", "1");
+								return ctx.redirect("/after-hook");
+							}
 						}),
 					},
 				],
@@ -3325,6 +3329,17 @@ describe("get-session cache headers", async () => {
 		expect(shortErrRes.headers.get("retry-after")).toBe("60");
 		expect(shortErrRes.headers.get("cache-control")).toBe("no-store");
 		expect(shortErrRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortRedirectRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "redirect" },
+			}),
+		);
+		expect(shortRedirectRes.status).toBe(302);
+		expect(shortRedirectRes.headers.get("location")).toBe("/after-hook");
+		expect(shortRedirectRes.headers.getSetCookie()).toEqual(["short_cookie=1"]);
+		expect(shortRedirectRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortRedirectRes.headers.get("pragma")).toBe("no-cache");
 	});
 });
 

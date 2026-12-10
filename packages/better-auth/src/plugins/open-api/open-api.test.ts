@@ -1228,7 +1228,9 @@ describe("open-api reference HTML", () => {
 		);
 		expect(html).toContain('crossorigin="anonymous"');
 		expect(html).toContain('nonce="abc123"');
-		expect(html).not.toContain("var configuration");
+		expect(html).not.toMatch(
+			/<script(?![^>]*(?:\bsrc=|type="application\/json"))[^>]*>[\s\S]*?<\/script>/,
+		);
 		expect(html).toContain("data-configuration=");
 	});
 
@@ -1275,6 +1277,15 @@ describe("open-api reference HTML", () => {
 			/<script\s+id="api-reference"\s+type="application\/json"\s+data-configuration="([^"]*)">([\s\S]*?)<\/script>/,
 		);
 		expect(match).not.toBeNull();
+		expect(match![1]).not.toContain('"');
+		const decodedConfig = match![1]!
+			.replace(/&quot;/g, '"')
+			.replace(/&#39;/g, "'")
+			.replace(/&lt;/g, "<")
+			.replace(/&gt;/g, ">")
+			.replace(/&amp;/g, "&");
+		const parsedConfig = JSON.parse(decodedConfig) as { theme?: string };
+		expect(parsedConfig.theme).toBe('default"};alert(1);//');
 		const parsedSchema = JSON.parse(match![2]!) as {
 			paths: Record<string, { get?: { description?: string } }>;
 		};
