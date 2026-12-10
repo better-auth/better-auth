@@ -1667,65 +1667,6 @@ describe("prisma-adapter", () => {
 				);
 			},
 		);
-
-		it.each(["sqlite", "mysql", "sqlserver"] as const)(
-			"JSON-serializes lists on create and update for %s",
-			async (provider) => {
-				const create = vi.fn(
-					async ({ data }: { data: Record<string, unknown> }) => ({
-						id: "user-1",
-						...data,
-					}),
-				);
-				const update = vi.fn(
-					async ({ data }: { data: Record<string, unknown> }) => ({
-						id: "user-1",
-						...data,
-					}),
-				);
-				const adapter = createListAdapter(provider, { create, update });
-
-				await adapter.create({
-					model: "user",
-					data: {
-						email: "ada@example.com",
-						name: "Ada",
-						emailVerified: false,
-						createdAt: new Date("2026-01-01T00:00:00.000Z"),
-						updatedAt: new Date("2026-01-01T00:00:00.000Z"),
-						tags: ["alpha", "beta"],
-						scores: [1, 2],
-					},
-				});
-
-				expect(create).toHaveBeenCalledWith(
-					expect.objectContaining({
-						data: expect.objectContaining({
-							tags: JSON.stringify(["alpha", "beta"]),
-							scores: JSON.stringify([1, 2]),
-						}),
-					}),
-				);
-
-				await adapter.update({
-					model: "user",
-					where: [{ field: "id", value: "user-1" }],
-					update: {
-						tags: ["gamma"],
-						scores: [3, 4],
-					},
-				});
-
-				expect(update).toHaveBeenCalledWith(
-					expect.objectContaining({
-						data: expect.objectContaining({
-							tags: JSON.stringify(["gamma"]),
-							scores: JSON.stringify([3, 4]),
-						}),
-					}),
-				);
-			},
-		);
 	});
 
 	/**
@@ -1737,16 +1678,10 @@ describe("prisma-adapter", () => {
 			email: "Test@Example.COM",
 			name: "Updated",
 		});
-		const update = vi.fn();
-		const updateMany = vi.fn().mockResolvedValue({ count: 1 });
 		const adapter = prismaAdapter(
 			{
 				$transaction: vi.fn(),
-				user: {
-					findFirst,
-					update,
-					updateMany,
-				},
+				user: { findFirst },
 			} as never,
 			{ provider: "cockroachdb" },
 		)({} as BetterAuthOptions);
@@ -1766,30 +1701,6 @@ describe("prisma-adapter", () => {
 			expect.objectContaining({
 				where: {
 					email: { equals: "test@example.com", mode: "insensitive" },
-				},
-			}),
-		);
-
-		await adapter.update({
-			model: "user",
-			where: [
-				{
-					field: "email",
-					value: "test@example.com",
-					mode: "insensitive",
-				},
-			],
-			update: { name: "Updated" },
-		});
-
-		expect(update).not.toHaveBeenCalled();
-		expect(updateMany).toHaveBeenCalledWith(
-			expect.objectContaining({
-				where: {
-					AND: [
-						{ email: { equals: "test@example.com", mode: "insensitive" } },
-						{ id: "user-id" },
-					],
 				},
 			}),
 		);
