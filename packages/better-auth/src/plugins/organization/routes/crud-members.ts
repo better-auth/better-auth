@@ -1,7 +1,6 @@
 import type { LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { whereOperators } from "@better-auth/core/db/adapter";
-import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
@@ -677,20 +676,15 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 			);
 			if (unknownRoles.length > 0) {
 				if (ctx.context.orgOptions.dynamicAccessControl?.enabled) {
-					const foundRoles = await findAllPages<{ role: string }>(
-						ctx.context.adapter,
-						{
-							model: "organizationRole",
-							where: [
-								{ field: "organizationId", value: organizationId },
-								{ field: "role", value: unknownRoles, operator: "in" },
-							],
-						},
-						{
-							defaultPageSize:
-								ctx.context.options.advanced?.database?.defaultFindManyLimit,
-						},
-					);
+					const foundRoles = await ctx.context.adapter.findMany<{
+						role: string;
+					}>({
+						model: "organizationRole",
+						where: [
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", value: unknownRoles, operator: "in" },
+						],
+					});
 					const foundRoleNames = foundRoles.map((role) => role.role);
 					const stillInvalid = unknownRoles.filter(
 						(role) => !foundRoleNames.includes(role),

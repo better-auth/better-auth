@@ -181,6 +181,13 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 	options?: O | undefined,
 ) => {
 	const baseAdapter = context.adapter;
+	const findAll = <T>(
+		adapter: Parameters<typeof findAllPages>[0],
+		query: Parameters<typeof findAllPages>[1],
+	) =>
+		findAllPages<T>(adapter, query, {
+			defaultPageSize: context.options.advanced?.database?.defaultFindManyLimit,
+		});
 	const orgAdditionalFields = options?.schema?.organization?.additionalFields;
 	const memberAdditionalFields = options?.schema?.member?.additionalFields;
 	const invitationAdditionalFields =
@@ -534,17 +541,10 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					],
 				});
 				if (options?.teams?.enabled) {
-					const teams = await findAllPages<Team>(
-						adapter,
-						{
-							model: "team",
-							where: [{ field: "organizationId", value: organizationId }],
-						},
-						{
-							defaultPageSize:
-								context.options.advanced?.database?.defaultFindManyLimit,
-						},
-					);
+					const teams = await findAll<Team>(adapter, {
+						model: "team",
+						where: [{ field: "organizationId", value: organizationId }],
+					});
 					for (const team of teams) {
 						const deleted = await adapter.deleteMany({
 							model: "teamMember",
@@ -779,27 +779,20 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			userId: string,
 		): Promise<InferOrganization<O>[]> => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const result = await findAllPages<
+			const result = await findAll<
 				InferMember<O, false> & { organization: InferOrganization<O, false> }
-			>(
-				adapter,
-				{
-					model: "member",
-					where: [
-						{
-							field: "userId",
-							value: userId,
-						},
-					],
-					join: {
-						organization: true,
+			>(adapter, {
+				model: "member",
+				where: [
+					{
+						field: "userId",
+						value: userId,
 					},
+				],
+				join: {
+					organization: true,
 				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			});
 
 			if (!result || result.length === 0) {
 				return [];
@@ -943,22 +936,15 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeams: async (organizationId: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const teams = await findAllPages<InferTeam<O, false>>(
-				adapter,
-				{
-					model: "team",
-					where: [
-						{
-							field: "organizationId",
-							value: organizationId,
-						},
-					],
-				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			const teams = await findAll<InferTeam<O, false>>(adapter, {
+				model: "team",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+					},
+				],
+			});
 			return teams.map(
 				(team) =>
 					filterTeam(
@@ -1020,22 +1006,15 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeamMembers: async (data: { teamId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const members = await findAllPages<StoredTeamMember>(
-				adapter,
-				{
-					model: "teamMember",
-					where: [
-						{
-							field: "teamId",
-							value: data.teamId,
-						},
-					],
-				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			const members = await findAll<StoredTeamMember>(adapter, {
+				model: "teamMember",
+				where: [
+					{
+						field: "teamId",
+						value: data.teamId,
+					},
+				],
+			});
 
 			return stripTeamMembershipKeys(members);
 		},
@@ -1057,25 +1036,18 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listTeamsByUser: async (data: { userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const results = await findAllPages<TeamMember & { team: Team }>(
-				adapter,
-				{
-					model: "teamMember",
-					where: [
-						{
-							field: "userId",
-							value: data.userId,
-						},
-					],
-					join: {
-						team: true,
+			const results = await findAll<TeamMember & { team: Team }>(adapter, {
+				model: "teamMember",
+				where: [
+					{
+						field: "userId",
+						value: data.userId,
 					},
+				],
+				join: {
+					team: true,
 				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			});
 
 			return results.map(
 				(result) =>
@@ -1214,27 +1186,17 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listUserInvitations: async (email: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await findAllPages<
+			const invitations = await findAll<
 				InferInvitation<O, false> & {
 					organization: InferOrganization<O, false>;
 				}
-			>(
-				adapter,
-				{
-					model: "invitation",
-					where: [
-						{ field: "email", value: email.toLowerCase() },
-						{ field: "status", value: "pending", connector: "AND" },
-					],
-					join: {
-						organization: true,
-					},
+			>(adapter, {
+				model: "invitation",
+				where: [{ field: "email", value: email.toLowerCase() }],
+				join: {
+					organization: true,
 				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			});
 			return invitations.filter(Boolean).map(({ organization, ...inv }) => ({
 				...filterInvitation(inv),
 				organizationName: organization?.name,
@@ -1300,92 +1262,57 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			organizationId: string;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const now = new Date();
-			const invitation = await findAllPages<InferInvitation<O, false>>(
-				adapter,
-				{
-					model: "invitation",
-					where: [
-						{
-							field: "email",
-							value: data.email.toLowerCase(),
-						},
-						{
-							field: "organizationId",
-							value: data.organizationId,
-						},
-						{
-							field: "status",
-							value: "pending",
-						},
-						{
-							field: "expiresAt",
-							operator: "gt",
-							value: now,
-							connector: "AND",
-						},
-					],
-				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			const invitation = await findAll<InferInvitation<O, false>>(adapter, {
+				model: "invitation",
+				where: [
+					{
+						field: "email",
+						value: data.email.toLowerCase(),
+					},
+					{
+						field: "organizationId",
+						value: data.organizationId,
+					},
+					{
+						field: "status",
+						value: "pending",
+					},
+				],
+			});
 			return invitation
-				.filter((invite) => new Date(invite.expiresAt) > now)
+				.filter((invite) => new Date(invite.expiresAt) > new Date())
 				.map(filterInvitation);
 		},
 		findPendingInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const now = new Date();
-			const invitations = await findAllPages<InferInvitation<O, false>>(
-				adapter,
-				{
-					model: "invitation",
-					where: [
-						{
-							field: "organizationId",
-							value: data.organizationId,
-						},
-						{
-							field: "status",
-							value: "pending",
-						},
-						{
-							field: "expiresAt",
-							operator: "gt",
-							value: now,
-							connector: "AND",
-						},
-					],
-				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			const invitations = await findAll<InferInvitation<O, false>>(adapter, {
+				model: "invitation",
+				where: [
+					{
+						field: "organizationId",
+						value: data.organizationId,
+					},
+					{
+						field: "status",
+						value: "pending",
+					},
+				],
+			});
 			return invitations
-				.filter((invite) => new Date(invite.expiresAt) > now)
+				.filter((invite) => new Date(invite.expiresAt) > new Date())
 				.map(filterInvitation);
 		},
 		listInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await findAllPages<InferInvitation<O, false>>(
-				adapter,
-				{
-					model: "invitation",
-					where: [
-						{
-							field: "organizationId",
-							value: data.organizationId,
-						},
-					],
-				},
-				{
-					defaultPageSize:
-						context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			const invitations = await findAll<InferInvitation<O, false>>(adapter, {
+				model: "invitation",
+				where: [
+					{
+						field: "organizationId",
+						value: data.organizationId,
+					},
+				],
+			});
 			return invitations.map(filterInvitation);
 		},
 		updateInvitation: async (data: {

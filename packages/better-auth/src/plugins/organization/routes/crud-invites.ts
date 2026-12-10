@@ -1,7 +1,6 @@
 import type { GenerateIdFn, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { runWithTransaction } from "@better-auth/core/context";
-import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import {
@@ -312,21 +311,14 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 
 			if (unknownRoles.length > 0) {
 				if (ctx.context.orgOptions.dynamicAccessControl?.enabled) {
-					const foundRoles = await findAllPages<{ role: string }>(
-						ctx.context.adapter,
-						{
-							model: "organizationRole",
-							where: [
-								{ field: "organizationId", value: organizationId },
-								{ field: "role", value: unknownRoles, operator: "in" },
-							],
-						},
-						{
-							defaultPageSize:
-								ctx.context.options.advanced?.database?.defaultFindManyLimit,
-						},
-					);
-					const foundRoleNames = foundRoles.map((r) => r.role);
+					const foundRoles = await ctx.context.adapter.findMany({
+						model: "organizationRole",
+						where: [
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", value: unknownRoles, operator: "in" },
+						],
+					});
+					const foundRoleNames = foundRoles.map((r: any) => r.role);
 					const stillInvalid = unknownRoles.filter(
 						(r) => !foundRoleNames.includes(r),
 					);
