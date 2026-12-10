@@ -110,9 +110,6 @@ describe("jwt rotation", async () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/plugins/jwt#key-rotation
- */
 describe("jwt rotation - keys created before rotationInterval", () => {
 	const HOUR = 60 * 60 * 1000;
 	const DAY = 24 * HOUR;
