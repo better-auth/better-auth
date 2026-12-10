@@ -4,4 +4,4 @@
 
 A throwing plugin hook or rate-limit storage no longer ends a plain Node server, and a malformed request gets a 400.
 
-Errors thrown in plugin `onRequest` or `onResponse` hooks, or in rate-limit storage, now flow through `onAPIError` and return the matching HTTP response instead of rejecting `auth.handler`. `APIError` throws keep their status code and JSON body, and unexpected errors return a 500 response with an empty body. `toNodeHandler` also answers 400 when a request cannot be built, forwards handler failures to a `next` callback when provided, and otherwise returns 500 instead of leaving an unhandled rejection.
+By default, errors thrown in plugin `onRequest` or `onResponse` hooks, or by rate-limit storage, now go through `onAPIError` and return an error response instead of rejecting `auth.handler`. An `APIError` keeps its status code and JSON body, and any other error returns an empty 500. With `onAPIError.throw: true`, such an error still rejects `auth.handler`. `toNodeHandler` answers 400 when it cannot build a request, passes a later failure to Express's `next` when one is given, and otherwise answers 500.

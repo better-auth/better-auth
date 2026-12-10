@@ -147,6 +147,7 @@ describe("hook error boundary on node:http", () => {
 			signal: AbortSignal.timeout(2000),
 		});
 		expect(failed.status).toBe(401);
+		expect(failed.headers.get("content-type")).toContain("application/json");
 		expect(await failed.json()).toEqual({
 			message: "Blocked by onRequest hook",
 		});
