@@ -8,12 +8,12 @@ import {
 	collectResourceInputs,
 	combineResource,
 	ensureResourceRow,
-	findConfiguredResource,
 	getResource,
 	getResourceAllowedScopes,
 	getResourceCustomClaims,
 	invalidateResourceCache,
 	isAudienceClaimAllowed,
+	lookupConfiguredResource,
 	RESOURCE_POLICY_VERSION,
 	resolveResourcePolicy,
 } from "./resources";
@@ -292,42 +292,51 @@ describe("config-at-read validation and placeholder behavior", () => {
 
 		// Unknown request identifiers never invoke the validator or warn.
 		expect(
-			await findConfiguredResource(opts, "https://arbitrary-1.example.com"),
-		).toBeNull();
+			(await lookupConfiguredResource(opts, "https://arbitrary-1.example.com"))
+				.status,
+		).toBe("missing");
 		expect(
-			await findConfiguredResource(opts, "https://arbitrary-2.example.com"),
-		).toBeNull();
+			(await lookupConfiguredResource(opts, "https://arbitrary-2.example.com"))
+				.status,
+		).toBe("missing");
 		expect(validator).not.toHaveBeenCalled();
 
 		// Bad identifier warns once and skips on repeat lookups.
 		expect(
-			await findConfiguredResource(opts, "https://rejected.example.com"),
-		).toBeNull();
+			(await lookupConfiguredResource(opts, "https://rejected.example.com"))
+				.status,
+		).toBe("invalid");
 		expect(
-			await findConfiguredResource(opts, "https://rejected.example.com"),
-		).toBeNull();
+			(await lookupConfiguredResource(opts, "https://rejected.example.com"))
+				.status,
+		).toBe("invalid");
 		expect(validator).toHaveBeenCalledTimes(1);
 
 		// Bad accessTokenFormat warns once and skips.
 		expect(
-			await findConfiguredResource(opts, "https://bad-format.example.com"),
-		).toBeNull();
+			(await lookupConfiguredResource(opts, "https://bad-format.example.com"))
+				.status,
+		).toBe("invalid");
 		expect(
-			await findConfiguredResource(opts, "https://bad-format.example.com"),
-		).toBeNull();
+			(await lookupConfiguredResource(opts, "https://bad-format.example.com"))
+				.status,
+		).toBe("invalid");
 
 		// Bad signingAlgorithm warns once and strips only signingAlgorithm.
-		const stripped1 = await findConfiguredResource(
+		const stripped1 = await lookupConfiguredResource(
 			opts,
 			"https://bad-alg.example.com",
 		);
-		const stripped2 = await findConfiguredResource(
+		const stripped2 = await lookupConfiguredResource(
 			opts,
 			"https://bad-alg.example.com",
 		);
 		expect(stripped1).toEqual({
-			identifier: "https://bad-alg.example.com",
-			accessTokenTtl: 180,
+			status: "valid",
+			entry: {
+				identifier: "https://bad-alg.example.com",
+				accessTokenTtl: 180,
+			},
 		});
 		expect(stripped2).toEqual(stripped1);
 

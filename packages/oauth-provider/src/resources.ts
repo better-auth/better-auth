@@ -846,21 +846,6 @@ export async function lookupConfiguredResource(
 }
 
 /**
- * Scans `opts.resources` for `identifier`, normalizes string entries, and
- * validates the entry with read-time memoization bounded to configured
- * identifiers. Returns `null` when absent or skipped as invalid.
- *
- * @internal
- */
-export async function findConfiguredResource(
-	opts: Pick<OAuthOptions<Scope[]>, "resources" | "identifierValidator">,
-	identifier: string,
-): Promise<OAuthResourceInput | null> {
-	const result = await lookupConfiguredResource(opts, identifier);
-	return result.status === "valid" ? result.entry : null;
-}
-
-/**
  * Partitions deduplicated entries in `opts.resources` into valid entries (in
  * configured order) and invalid identifiers.
  *

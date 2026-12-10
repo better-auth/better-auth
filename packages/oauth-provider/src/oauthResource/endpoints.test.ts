@@ -1321,6 +1321,23 @@ describe("configured resources in admin endpoints", () => {
 			accessTokenTtl: null,
 			allowedScopes: [],
 			policyVersion: 2,
+			configManaged: true,
+		});
+
+		// Re-enabling while the entry is still configured keeps the marker, so a
+		// later removal from `resources` still disables the row.
+		await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier: configuredId },
+			body: { disabled: false },
+			headers,
+		});
+		const reenabledRow = await instance.ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: configuredId }],
+		});
+		expect(reenabledRow).toMatchObject({
+			disabled: false,
+			configManaged: true,
 		});
 	});
 
