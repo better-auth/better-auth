@@ -57,8 +57,7 @@ export async function tryReuseOTP(
 			{ expiresAt: getDate(opts.expiresIn, "sec") },
 		);
 	// The code may have been consumed since the read, or the extension vetoed.
-	if (!extended) return null;
-	return plainOtp;
+	return extended ? plainOtp : null;
 }
 
 export const defaultOTPGenerator = (options: EmailOTPOptions) =>

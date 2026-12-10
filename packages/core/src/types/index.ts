@@ -9,7 +9,6 @@ export type {
 	InternalAdapter,
 	PluginContext,
 	UserWriteOptions,
-	VerificationAttemptResult,
 } from "./context";
 export type {
 	BetterAuthCookie,

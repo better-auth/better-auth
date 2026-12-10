@@ -46,7 +46,10 @@ import {
 	parseSessionOutput,
 	parseUserOutput,
 } from "./schema";
-import { verifyVerificationAttempt } from "./verification-attempt";
+import {
+	hydrateVerification,
+	verifyVerificationAttempt,
+} from "./verification-attempt";
 import {
 	getStorageOption,
 	processIdentifier,
@@ -146,7 +149,6 @@ export const createInternalAdapter = (
 		deleteWithHooks,
 		deleteManyWithHooks,
 		consumeOneWithHooks,
-		incrementOneWithHooks,
 	} = getWithHooks(adapter, ctx);
 
 	/**
@@ -1859,27 +1861,11 @@ export const createInternalAdapter = (
 
 			// After a JSON round-trip `expiresAt` arrives as a string, so coerce
 			// it back to a valid `Date` to match what the DB adapter returns.
-			const hydrateCachedVerification = (raw: unknown): Verification | null => {
-				if (!raw) return null;
-				const candidate =
-					typeof raw === "string"
-						? safeJSONParse<Verification>(raw)
-						: typeof raw === "object"
-							? (raw as Verification)
-							: null;
-				if (!candidate) return null;
-				const expiresAt = new Date(candidate.expiresAt);
-				if (!Number.isFinite(expiresAt.getTime())) return null;
-				return { ...candidate, expiresAt };
-			};
-
 			let consumed: Verification | null = null;
 
 			if (secondaryStorage && !options.verification?.storeInDatabase) {
 				const consumeCacheKey = async (key: string) => {
-					return hydrateCachedVerification(
-						await secondaryStorage.getAndDelete(key),
-					);
+					return hydrateVerification(await secondaryStorage.getAndDelete(key));
 				};
 
 				for (const stored of identifiersToTry) {
@@ -1976,7 +1962,7 @@ export const createInternalAdapter = (
 			return verifyVerificationAttempt(
 				{
 					adapter,
-					hooks: { consumeOneWithHooks, incrementOneWithHooks },
+					hooks: { consumeOneWithHooks, updateWithHooks },
 					secondaryStorage,
 					storeInDatabase: options.verification?.storeInDatabase,
 				},

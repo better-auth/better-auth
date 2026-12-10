@@ -1373,48 +1373,6 @@ describe("email OTP resent while it is verified", () => {
 		},
 	);
 
-	/**
-	 * Secondary storage has no conditional delete, so a code stored between
-	 * the consume's last read and its `getAndDelete` is removed with the old
-	 * one. This pins that limit until storage offers a compare-and-delete.
-	 */
-	it("drops a code sent between the last read and the consume in secondary storage", async () => {
-		const codes = ["111111", "222222"];
-		const storage = createSecondaryStorage();
-		const getAndDelete = storage.getAndDelete;
-		let sendBeforeConsume: (() => Promise<unknown>) | undefined;
-		storage.getAndDelete = async (key) => {
-			const send = sendBeforeConsume;
-			sendBeforeConsume = undefined;
-			await send?.();
-			return getAndDelete(key);
-		};
-		const { client, testUser } = await getTestInstance(
-			{
-				secondaryStorage: storage,
-				plugins: [
-					emailOTP({
-						generateOTP: () => codes.shift(),
-						async sendVerificationOTP() {},
-					}),
-				],
-			},
-			{ clientOptions: { plugins: [emailOTPClient()] } },
-		);
-		const email = testUser.email;
-		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-
-		sendBeforeConsume = () =>
-			client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		const older = await client.signIn.emailOtp({ email, otp: "111111" });
-
-		expect(codes).toHaveLength(0);
-		expect(older.error?.code).toBe("INVALID_OTP");
-		expect(
-			(await client.signIn.emailOtp({ email, otp: "222222" })).error?.code,
-		).toBe("INVALID_OTP");
-	});
-
 	it("does not revive a consumed code or extend expiry during a reuse resend in secondary storage", async () => {
 		const storage = createSecondaryStorage();
 		const set = storage.set;

@@ -2,7 +2,6 @@ import type {
 	BetterAuthOptions,
 	GenericEndpointContext,
 	InternalAdapter,
-	VerificationAttemptResult,
 } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import type { SecondaryStorage, Verification } from "@better-auth/core/db";
@@ -13,10 +12,13 @@ import { createHash } from "@better-auth/utils/hash";
 import type { getWithHooks } from "./with-hooks";
 
 type VerifyOptions = Parameters<InternalAdapter["verifyVerificationValue"]>[1];
+type VerificationAttemptResult = Awaited<
+	ReturnType<InternalAdapter["verifyVerificationValue"]>
+>;
 
 type AttemptHooks = Pick<
 	ReturnType<typeof getWithHooks>,
-	"consumeOneWithHooks" | "incrementOneWithHooks"
+	"consumeOneWithHooks" | "updateWithHooks"
 >;
 
 // Each retry follows a write by another request: a counted attempt, or one
@@ -43,7 +45,7 @@ function attemptCountTtl(verification: Verification) {
 	return Math.max(Math.ceil((expiresAt - Date.now()) / 1000), 1);
 }
 
-function hydrate(raw: unknown): Verification | null {
+export function hydrateVerification(raw: unknown): Verification | null {
 	const parsed =
 		typeof raw === "string"
 			? safeJSONParse<Verification>(raw)
@@ -98,7 +100,7 @@ async function verifyInSecondaryStorage(
 	let stored: Verification | null = null;
 	for (const identifier of identifiers) {
 		key = `verification:${identifier}`;
-		stored = hydrate(await storage.get(key));
+		stored = hydrateVerification(await storage.get(key));
 		if (stored) break;
 	}
 	if (!stored || !key) return { status: "missing" };
@@ -135,7 +137,7 @@ async function verifyInSecondaryStorage(
 	if (isExpired(stored)) return { status: "expired" };
 
 	if (keep) {
-		const current = hydrate(await storage.get(key));
+		const current = hydrateVerification(await storage.get(key));
 		if (!current || !isSameCode(current, stored)) {
 			return { status: "superseded" };
 		}
@@ -144,11 +146,11 @@ async function verifyInSecondaryStorage(
 	}
 
 	// A code sent during the comparison replaced this one, so it stays.
-	const current = hydrate(await storage.get(key));
+	const current = hydrateVerification(await storage.get(key));
 	if (!current || !isSameCode(current, stored)) {
 		return { status: "superseded" };
 	}
-	const taken = hydrate(await storage.getAndDelete(key));
+	const taken = hydrateVerification(await storage.getAndDelete(key));
 	// Without a conditional delete, a code sent between these two calls is
 	// taken instead. It is dropped rather than written back, since writing back
 	// could revive a code that was used.
@@ -185,22 +187,37 @@ async function verifyInDatabase(
 			? current
 			: null;
 	};
-	const writeAttempts = (row: Verification, code: string, attempts: number) =>
-		hooks.incrementOneWithHooks<Verification>(
-			"verification",
+	// Resolves to `false` when an `update.before` hook vetoes the write, so the
+	// caller can fail instead of retrying as if the guard had missed.
+	const writeAttempts = async (
+		row: Verification,
+		code: string,
+		attempts: number,
+	) => {
+		let vetoed = true;
+		const written = await hooks.updateWithHooks<Verification>(
 			{ value: `${code}:${attempts}`, updatedAt: new Date() },
-			(set) =>
-				db.incrementOne<Verification>({
-					model: "verification",
-					where: [
-						{ field: "id", value: row.id },
-						{ field: "value", value: row.value },
-						{ field: "expiresAt", operator: "gt", value: new Date() },
-					],
-					increment: {},
-					set,
-				}),
+			[],
+			"verification",
+			{
+				fn: (set) => {
+					vetoed = false;
+					return db.incrementOne<Verification>({
+						model: "verification",
+						where: [
+							{ field: "id", value: row.id },
+							{ field: "value", value: row.value },
+							{ field: "expiresAt", operator: "gt", value: new Date() },
+						],
+						increment: {},
+						set,
+					});
+				},
+				executeMainFn: false,
+			},
 		);
+		return vetoed ? false : written;
+	};
 	// Consumes the row together with any older row of the identifier, which a
 	// lookup would otherwise return once this one is gone.
 	const consume = async (row: Verification, code: string) => {

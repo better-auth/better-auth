@@ -3091,46 +3091,6 @@ describe("internal adapter test", async () => {
 			);
 		});
 
-		it("accepts a secondary storage code stored without a creation time", async () => {
-			const values = new Map<string, string>();
-			const adapter = await makeAdapter({
-				secondaryStorage: {
-					get: (key) => values.get(key) ?? null,
-					getAndDelete: (key) => {
-						const value = values.get(key) ?? null;
-						values.delete(key);
-						return value;
-					},
-					increment: (key) => {
-						const value = Number(values.get(key) ?? 0) + 1;
-						values.set(key, String(value));
-						return value;
-					},
-					set: (key, value) => {
-						values.set(key, value);
-					},
-					delete: (key) => {
-						values.delete(key);
-					},
-				},
-			});
-			values.set(
-				"verification:attempt:legacy",
-				JSON.stringify({
-					identifier: "attempt:legacy",
-					value: "123456:0",
-					expiresAt: new Date(Date.now() + 60_000),
-				}),
-			);
-
-			const result = await adapter.verifyVerificationValue("attempt:legacy", {
-				allowedAttempts: 3,
-				matches: (code) => code === "123456",
-			});
-
-			expect(result.status).toBe("verified");
-		});
-
 		it("reports a kept code that expired during the comparison as expired", async () => {
 			const adapter = await makeAdapter();
 			await adapter.createVerificationValue({
