@@ -237,7 +237,7 @@ To run your own code when an SSO sign-in creates a user, set `provisionUser`. It
 
 `userInfo` holds the mapped profile, including any `mapping.extraFields`. `token` holds the OIDC tokens and is `undefined` for SAML.
 
-`provider` is the provider record. Its `oidcConfig` and `samlConfig` are objects, or `undefined` when the provider has no config for that protocol. The provider includes no credentials: the OIDC client secret, the SAML private keys, and a `defaultSSO` provider's `privateKey` are left out.
+`provider` is the provider record. Its `oidcConfig` and `samlConfig` are objects, or `undefined` when the provider has no config for that protocol. The provider leaves out the built-in credentials: the OIDC client secret, the SAML private keys, and a `defaultSSO` provider's `privateKey`. Fields you add through `schema.ssoProvider.additionalFields` are passed as stored.
 
 ```ts title="auth.ts"
 sso({
