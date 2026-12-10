@@ -9,6 +9,7 @@
     "@better-auth/core": "workspace:*",
     "@better-auth/drizzle-adapter": "workspace:*",
     "@better-auth/scim": "workspace:*",
+    "@better-auth/sso": "workspace:*",
     "@better-auth/test-utils": "workspace:*",
     "better-auth": "workspace:*"
   }

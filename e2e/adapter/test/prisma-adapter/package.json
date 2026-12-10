@@ -12,6 +12,7 @@
     "@better-auth/oauth-provider": "workspace:*",
     "@better-auth/prisma-adapter": "workspace:*",
     "@better-auth/scim": "workspace:*",
+    "@better-auth/sso": "workspace:*",
     "@better-auth/test-utils": "workspace:*",
     "@prisma/adapter-better-sqlite3": "^7.10.1",
     "@prisma/adapter-mariadb": "^7.10.1",

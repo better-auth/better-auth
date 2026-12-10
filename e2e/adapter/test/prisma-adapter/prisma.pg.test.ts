@@ -12,6 +12,7 @@ import {
 } from "../adapter-factory";
 import { cimdRefreshTestSuite } from "../adapter-factory/cimd-refresh-test-suite";
 import { scimHttpTestSuite } from "../adapter-factory/scim-http-test-suite";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 import { generateAuthConfigFile } from "./generate-auth-config";
 import { generatePrismaSchema } from "./generate-prisma-schema";
 import {
@@ -53,6 +54,7 @@ const { execute } = await testAdapter({
 			testId: "prisma-postgres",
 		}),
 		cimdRefreshTestSuite(),
+		ssoDomainLookupTestSuite(),
 	],
 	onFinish: async () => {},
 	prefixTests: "pg",

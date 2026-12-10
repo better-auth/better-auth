@@ -1128,52 +1128,67 @@ export const signInSSO = (options?: SSOOptions) => {
 							where: [{ field: "domain", value: domain }],
 						}),
 					);
-					// One bounded read per domain suffix, most specific first. A suffix
-					// matches only where a stored entry can start (after a separator
-					// or whitespace that `parseProviderDomains` trims, or `/` in a
-					// URL-shaped entry), so `tenant.acme.com`
-					// rows cannot fill the limit for `acme.com`, and a row is accepted
-					// only through an entry equal to the suffix, so a broader entry in
-					// the same list cannot win early. LIKE wildcards cannot appear in a
-					// matching hostname.
+					// Scan the default page in JS first: `domainMatches` ignores case on
+					// every adapter, while some Prisma connectors drop `mode:
+					// "insensitive"`. Only past a full page, run bounded suffix queries.
 					if (!provider) {
-						const search = domain.trim().toLowerCase();
-						if (search && !/[%_\\]/.test(search)) {
-							const labels = search
-								.split(".")
-								.filter(Boolean)
-								.slice(-MAX_DOMAIN_SUFFIXES);
-							for (let i = 0; i < labels.length; i++) {
-								const suffix = labels.slice(i).join(".");
-								const candidates = await ctx.context.adapter.findMany<
-									SSOProvider<SSOOptions>
-								>({
-									model: "ssoProvider",
-									where: [
-										{
-											field: "domain",
-											operator: "starts_with",
-											value: suffix,
-											mode: "insensitive",
-											connector: "OR",
-										},
-										...[",", " ", "\t", "\n", "\r", "/"].map((separator) => ({
-											field: "domain",
-											operator: "contains" as const,
-											value: `${separator}${suffix}`,
-											mode: "insensitive" as const,
-											connector: "OR" as const,
-										})),
-									],
-									sortBy: { field: "providerId", direction: "asc" },
-									limit: SSO_PROVIDER_PAGE_SIZE,
-								});
-								const matchingProvider = candidates.find((p) =>
-									parseProviderDomains(p.domain)?.includes(suffix),
-								);
-								if (matchingProvider) {
-									provider = parseProvider(matchingProvider);
-									break;
+						const providers = await ctx.context.adapter.findMany<
+							SSOProvider<SSOOptions>
+						>({
+							model: "ssoProvider",
+						});
+						const legacyMatch = providers.find((p) =>
+							domainMatches(domain, p.domain),
+						);
+						if (legacyMatch) {
+							provider = parseProvider(legacyMatch);
+						} else if (
+							providers.length >=
+							(ctx.context.options.advanced?.database?.defaultFindManyLimit ??
+								SSO_PROVIDER_PAGE_SIZE)
+						) {
+							const search = domain.trim().toLowerCase();
+							const rawLabels = search.split(".");
+							if (
+								search &&
+								!/[%_\\]/.test(search) &&
+								rawLabels.every(Boolean)
+							) {
+								const labels = rawLabels.slice(-MAX_DOMAIN_SUFFIXES);
+								for (let i = 0; i < labels.length; i++) {
+									const suffix = labels.slice(i).join(".");
+									const candidates = await ctx.context.adapter.findMany<
+										SSOProvider<SSOOptions>
+									>({
+										model: "ssoProvider",
+										where: [
+											{
+												field: "domain",
+												operator: "starts_with",
+												value: suffix,
+												mode: "insensitive",
+												connector: "OR",
+											},
+											...[",", " ", "\t", "\n", "\r", "/", "@"].map(
+												(separator) => ({
+													field: "domain",
+													operator: "contains" as const,
+													value: `${separator}${suffix}`,
+													mode: "insensitive" as const,
+													connector: "OR" as const,
+												}),
+											),
+										],
+										sortBy: { field: "providerId", direction: "asc" },
+										limit: SSO_PROVIDER_PAGE_SIZE,
+									});
+									const matchingProvider = candidates.find((p) =>
+										parseProviderDomains(p.domain)?.includes(suffix),
+									);
+									if (matchingProvider) {
+										provider = parseProvider(matchingProvider);
+										break;
+									}
 								}
 							}
 						}

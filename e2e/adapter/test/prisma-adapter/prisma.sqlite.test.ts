@@ -10,6 +10,7 @@ import {
 	transactionsTestSuite,
 	uuidTestSuite,
 } from "../adapter-factory";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 import { generateAuthConfigFile } from "./generate-auth-config";
 import { generatePrismaSchema } from "./generate-prisma-schema";
 import {
@@ -55,6 +56,7 @@ const { execute } = await testAdapter({
 				"deleteMany - where with mode insensitive": true,
 			},
 		}),
+		ssoDomainLookupTestSuite(),
 	],
 	onFinish: async () => {},
 	prefixTests: dialect,

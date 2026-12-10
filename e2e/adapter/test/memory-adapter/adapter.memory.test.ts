@@ -10,6 +10,7 @@ import {
 	transactionsTestSuite,
 	uuidTestSuite,
 } from "../adapter-factory";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 
 let db: Record<string, any[]> = {};
 
@@ -37,6 +38,7 @@ const { execute } = await testAdapter({
 		joinsTestSuite(),
 		uuidTestSuite(),
 		caseInsensitiveTestSuite(),
+		ssoDomainLookupTestSuite(),
 	],
 	async onFinish() {},
 });

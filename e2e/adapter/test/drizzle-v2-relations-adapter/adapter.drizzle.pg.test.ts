@@ -11,6 +11,7 @@ import {
 	transactionsTestSuite,
 	uuidTestSuite,
 } from "../adapter-factory";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 import { pushDrizzleSchema } from "../drizzle-adapter/push-drizzle-schema";
 import { generateDrizzleSchema, resetGenerationCount } from "./generate-schema";
 
@@ -73,6 +74,7 @@ const { execute } = await testAdapter({
 		joinsTestSuite(),
 		uuidTestSuite(),
 		caseInsensitiveTestSuite(),
+		ssoDomainLookupTestSuite(),
 	],
 	async onFinish() {
 		await cleanupDatabase(true);

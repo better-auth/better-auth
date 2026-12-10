@@ -13,6 +13,7 @@ import {
 	uuidTestSuite,
 } from "../adapter-factory";
 import { compoundIndexTestSuite } from "../adapter-factory/compound-index-test-suite";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 
 const dbClient = async (connectionString: string, dbName: string) => {
 	const client = new MongoClient(connectionString);
@@ -255,6 +256,7 @@ const { execute } = await testAdapter({
 		transactionsTestSuite(),
 		joinsTestSuite(),
 		caseInsensitiveTestSuite(),
+		ssoDomainLookupTestSuite(),
 		updateObjectIdTestSuite(),
 		uuidTestSuite(),
 		fieldLevelIndexTestSuite(),

@@ -15,6 +15,7 @@ import {
 } from "../adapter-factory";
 import { compoundIndexTestSuite } from "../adapter-factory/compound-index-test-suite";
 import { emailLookupTestSuite } from "../adapter-factory/email-lookup-test-suite";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 
 // We are not allowed to handle the mssql connection
 // we must let kysely handle it. This is because if kysely is already
@@ -348,6 +349,7 @@ const { execute } = await testAdapter({
 		numberIdTestSuite(),
 		joinsTestSuite(),
 		uuidTestSuite(),
+		ssoDomainLookupTestSuite(),
 		compoundIndexTestSuite({
 			async rerunMigrations(options) {
 				try {

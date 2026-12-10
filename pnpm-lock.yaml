@@ -714,6 +714,9 @@ importers:
       '@better-auth/scim':
         specifier: workspace:*
         version: link:../../../../packages/scim
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../packages/sso
       '@better-auth/test-utils':
         specifier: workspace:*
         version: link:../../../../packages/test-utils
@@ -732,6 +735,9 @@ importers:
       '@better-auth/scim':
         specifier: workspace:*
         version: link:../../../../packages/scim
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../packages/sso
       '@better-auth/test-utils':
         specifier: workspace:*
         version: link:../../../../packages/test-utils
@@ -747,6 +753,9 @@ importers:
       '@better-auth/drizzle-adapter':
         specifier: workspace:*
         version: link:../../../../packages/drizzle-adapter
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../packages/sso
       '@better-auth/test-utils':
         specifier: workspace:*
         version: link:../../../../packages/test-utils
@@ -771,6 +780,9 @@ importers:
       '@better-auth/scim':
         specifier: workspace:*
         version: link:../../../../packages/scim
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../packages/sso
       '@better-auth/test-utils':
         specifier: workspace:*
         version: link:../../../../packages/test-utils
@@ -786,6 +798,9 @@ importers:
       '@better-auth/memory-adapter':
         specifier: workspace:*
         version: link:../../../../packages/memory-adapter
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../packages/sso
       '@better-auth/test-utils':
         specifier: workspace:*
         version: link:../../../../packages/test-utils
@@ -801,6 +816,9 @@ importers:
       '@better-auth/mongo-adapter':
         specifier: workspace:*
         version: link:../../../../packages/mongo-adapter
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../packages/sso
       '@better-auth/test-utils':
         specifier: workspace:*
         version: link:../../../../packages/test-utils
@@ -828,6 +846,9 @@ importers:
       '@better-auth/scim':
         specifier: workspace:*
         version: link:../../../../packages/scim
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../packages/sso
       '@better-auth/test-utils':
         specifier: workspace:*
         version: link:../../../../packages/test-utils

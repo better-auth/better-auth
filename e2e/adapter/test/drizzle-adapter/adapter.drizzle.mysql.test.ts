@@ -14,6 +14,7 @@ import {
 } from "../adapter-factory";
 import { emailLookupTestSuite } from "../adapter-factory/email-lookup-test-suite";
 import { scimHttpTestSuite } from "../adapter-factory/scim-http-test-suite";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 import { generateDrizzleSchema, resetGenerationCount } from "./generate-schema";
 import { pushDrizzleSchema } from "./push-drizzle-schema";
 
@@ -82,6 +83,7 @@ const { execute } = await testAdapter({
 			token: "drizzle-mysql-scim-token",
 			testId: "drizzle-mysql",
 		}),
+		ssoDomainLookupTestSuite(),
 	],
 	async onFinish() {
 		await mysqlDB.end();

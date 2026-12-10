@@ -16,6 +16,7 @@ import {
 } from "../adapter-factory";
 import { compoundIndexTestSuite } from "../adapter-factory/compound-index-test-suite";
 import { emailLookupTestSuite } from "../adapter-factory/email-lookup-test-suite";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 
 const dbPath = path.join(__dirname, "test.db");
 let database = new Database(dbPath);
@@ -54,6 +55,7 @@ const { execute } = await testAdapter({
 		joinsTestSuite(),
 		uuidTestSuite(),
 		caseInsensitiveTestSuite(),
+		ssoDomainLookupTestSuite(),
 		compoundIndexTestSuite({
 			async rerunMigrations(options) {
 				const migrations = await getMigrations({ ...options, database });

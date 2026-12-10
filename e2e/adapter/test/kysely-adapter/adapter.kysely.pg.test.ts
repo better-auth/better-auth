@@ -15,6 +15,7 @@ import {
 } from "../adapter-factory";
 import { compoundIndexTestSuite } from "../adapter-factory/compound-index-test-suite";
 import { scimHttpTestSuite } from "../adapter-factory/scim-http-test-suite";
+import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 import {
 	DEFAULT_SCHEMA_REFERENCE,
 	schemaRefJoinTestSuite,
@@ -60,6 +61,7 @@ const { execute } = await testAdapter({
 		joinsTestSuite(),
 		uuidTestSuite(),
 		caseInsensitiveTestSuite(),
+		ssoDomainLookupTestSuite(),
 		schemaRefTestSuite(),
 		schemaRefJoinTestSuite(),
 		scimHttpTestSuite({
