@@ -19,26 +19,144 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: npm-dist-tag
+  cancel-in-progress: false
+
 jobs:
   dist-tag:
-    if: github.repository == 'better-auth/better-auth'
+    if: >-
+      github.repository == 'better-auth/better-auth' && (
+        github.ref == 'refs/heads/main' ||
+        github.ref == 'refs/heads/next' ||
+        (startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '.x'))
+      )
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.x
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
 
-      - name: Add dist-tag
+      - name: Validate inputs
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+          PACKAGE: ${{ inputs.package }}
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
         run: |
-          if [[ "$TAG" == "latest" && "$VERSION" == *"-"* ]]; then
-            echo "::error::Cannot tag a pre-release version ($VERSION) as latest."
-            exit 1
-          fi
-          npm dist-tag add "${PACKAGE}@${VERSION}" "${TAG}"
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const dispatchRef = process.env.DISPATCH_REF ?? '';
+          const pkg = process.env.PACKAGE ?? '';
+          const version = process.env.VERSION ?? '';
+          const tag = process.env.TAG ?? '';
+
+          function fail(message) {
+            console.error(`::error::${message}`);
+            process.exit(1);
+          }
+
+          if (!/^refs\/heads\/(main|next|v[0-9]+\.[0-9]+\.x)$/.test(dispatchRef)) {
+            fail(`Unsupported dispatch ref '${dispatchRef}'. Use main, next, or a v<major>.<minor>.x release branch.`);
+          }
+
+          for (const [label, value] of [
+            ['package', pkg],
+            ['version', version],
+            ['tag', tag],
+          ]) {
+            if (value.length === 0) {
+              fail(`Input '${label}' must not be empty.`);
+            }
+            if (value !== value.trim() || /[\r\n\t\0]/.test(value)) {
+              fail(`Input '${label}' must not contain surrounding whitespace or control characters.`);
+            }
+            if (value.startsWith('-')) {
+              fail(`Input '${label}' must not start with '-'.`);
+            }
+          }
+
+          if (!/^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(pkg)) {
+            fail('Input package is not a valid npm package name.');
+          }
+
+          const allowlist = new Set();
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isSymbolicLink()) continue;
+              if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.')) {
+                continue;
+              }
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                walk(fullPath);
+              } else if (entry.isFile() && entry.name === 'package.json') {
+                const manifest = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+                if (typeof manifest.name === 'string' && manifest.name.length > 0 && manifest.private !== true) {
+                  allowlist.add(manifest.name);
+                }
+              }
+            }
+          }
+          walk('packages');
+
+          if (!allowlist.has(pkg)) {
+            fail(`Package '${pkg}' is not a publishable workspace package.`);
+          }
+
+          const strictSemver =
+            /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$/;
+          if (!strictSemver.test(version)) {
+            fail('Input version must be a strict SemVer 2.0.0 version without leading v or build metadata.');
+          }
+
+          let semverValidRange = null;
+          try {
+            const semver = require(path.join(path.dirname(process.execPath), '../lib/node_modules/npm/node_modules/semver'));
+            if (typeof semver.validRange === 'function') {
+              semverValidRange = semver.validRange;
+            }
+          } catch {
+            // Fall back to strict regex checks below if npm's bundled semver is absent.
+          }
+
+          if (
+            !/^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/.test(tag) ||
+            /^[vV]?([0-9]|[xX]([.-]|$))/.test(tag) ||
+            (semverValidRange !== null && semverValidRange(tag) !== null)
+          ) {
+            fail('Input tag must be a valid non-semver npm dist-tag.');
+          }
+
+          if (tag === 'latest' && version.includes('-')) {
+            fail(`Cannot tag a pre-release version (${version}) as latest.`);
+          }
+
+          console.log(`Validated dist-tag target: ${pkg}@${version} -> ${tag}`);
+          NODE
+
+      - name: Add dist-tag
         env:
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
           TAG: ${{ inputs.tag }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm dist-tag add -- "${PACKAGE}@${VERSION}" "${TAG}"
