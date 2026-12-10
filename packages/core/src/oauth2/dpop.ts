@@ -15,6 +15,7 @@ export const DPOP_PROOF_TYPE = "dpop+jwt";
 
 export const DPOP_SIGNING_ALGORITHMS = [
 	"EdDSA",
+	"Ed25519",
 	"ES256",
 	"ES512",
 	"PS256",
@@ -380,6 +381,19 @@ export async function verifyDpopProof({
 	}
 	assertSupportedDpopAlgorithm(protectedHeader.alg, signingAlgorithms);
 	assertPublicJwk(protectedHeader.jwk);
+	// RFC 7517 §4.4: if the embedded JWK declares an `alg`, it must match the
+	// proof header exactly. Both `EdDSA` and `Ed25519` import to the same
+	// WebCrypto Ed25519 key, so `importJWK` + `jwtVerify` alone would not reject
+	// cross-name pairs.
+	if (
+		protectedHeader.jwk.alg !== undefined &&
+		protectedHeader.jwk.alg !== protectedHeader.alg
+	) {
+		throw createDpopProofError(
+			"invalid_dpop_proof",
+			"DPoP proof jwk alg does not match header alg",
+		);
+	}
 
 	let payload: JWTPayload;
 	try {

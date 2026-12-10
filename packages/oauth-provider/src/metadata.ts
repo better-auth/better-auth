@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { DpopSigningAlgorithm } from "@better-auth/core/oauth2";
 import { DPOP_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins";
 import { LEVEL_0_ACR } from "./authentication-context";
@@ -36,7 +37,10 @@ export function authServerMetadata(
 		token_endpoint_auth_methods_supported?: TokenEndpointAuthMethod[];
 		endpoint_auth_methods_supported?: TokenEndpointAuthMethod[];
 		jwt_disabled?: boolean;
-		dpop_signing_alg_values_supported?: JWSAlgorithms[];
+		dpop_signing_alg_values_supported?: (
+			| DpopSigningAlgorithm
+			| JWSAlgorithms
+		)[];
 		endpoint_auth_signing_alg_values_supported?: OAuthOptions<
 			Scope[]
 		>["assertionSigningAlgorithms"];
@@ -113,8 +117,9 @@ export function authServerMetadata(
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
 		dpop_signing_alg_values_supported:
-			overrides?.dpop_signing_alg_values_supported ??
-			([...DPOP_SIGNING_ALGORITHMS] as JWSAlgorithms[]),
+			overrides?.dpop_signing_alg_values_supported ?? [
+				...DPOP_SIGNING_ALGORITHMS,
+			],
 		backchannel_logout_supported: backchannelSupported,
 		backchannel_logout_session_supported: backchannelSupported,
 	};
