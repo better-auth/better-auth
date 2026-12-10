@@ -6,10 +6,10 @@ import {
 	buildResourceRow,
 	combineResource,
 	ensureResourceRow,
-	findConfiguredResource,
-	getConfiguredResources,
 	getResourceAllowedScopes,
 	invalidateResourceCache,
+	listConfiguredResources,
+	lookupConfiguredResource,
 	RESOURCE_POLICY_VERSION,
 } from "../resources";
 import type {
@@ -61,6 +61,7 @@ function toWireResource(row: OAuthResource): OAuthResource {
 	return {
 		...row,
 		allowedScopes: getResourceAllowedScopes(row),
+		configManaged: row.configManaged ?? false,
 	};
 }
 
@@ -80,8 +81,8 @@ export async function createResourceEndpoint(
 	}
 	await assertIdentifierValid(opts, input.identifier);
 
-	const configured = await findConfiguredResource(opts, input.identifier);
-	if (configured) {
+	const configured = await lookupConfiguredResource(opts, input.identifier);
+	if (configured.status !== "missing") {
 		throw new APIError("BAD_REQUEST", {
 			error: "invalid_request",
 			error_description: `resource ${input.identifier} is configured in plugin resources and cannot be created through the admin API`,
@@ -123,12 +124,13 @@ export async function listResourcesEndpoint(
 ) {
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "list");
-	const [rows, configuredEntries] = await Promise.all([
-		ctx.context.adapter.findMany<OAuthResource>({
-			model: resourceModel(opts),
-		}),
-		getConfiguredResources(opts),
-	]);
+	const [rows, { valid: configuredEntries, invalid: invalidIdentifiers }] =
+		await Promise.all([
+			ctx.context.adapter.findMany<OAuthResource>({
+				model: resourceModel(opts),
+			}),
+			listConfiguredResources(opts),
+		]);
 	const configuredByIdentifier = new Map(
 		configuredEntries.map((entry) => [entry.identifier, entry]),
 	);
@@ -136,6 +138,7 @@ export async function listResourcesEndpoint(
 	const combined: OAuthResource[] = [];
 	for (const row of rows ?? []) {
 		seenIdentifiers.add(row.identifier);
+		if (invalidIdentifiers.has(row.identifier)) continue;
 		const resolved = combineResource(
 			row,
 			configuredByIdentifier.get(row.identifier) ?? null,
@@ -162,9 +165,15 @@ export async function getResourceByIdentifierEndpoint(
 			model: resourceModel(opts),
 			where: [{ field: "identifier", value: identifier }],
 		}),
-		findConfiguredResource(opts, identifier),
+		lookupConfiguredResource(opts, identifier),
 	]);
-	const combined = combineResource(row ?? null, configured);
+	const combined =
+		configured.status === "invalid"
+			? null
+			: combineResource(
+					row ?? null,
+					configured.status === "valid" ? configured.entry : null,
+				);
 	if (!combined) {
 		throw new APIError("NOT_FOUND", {
 			error: "not_found",
@@ -198,13 +207,15 @@ export async function updateResourceEndpoint(
 		"disabled",
 		"metadata",
 	];
-	const configured = await findConfiguredResource(opts, identifier);
-	if (configured) {
+	const configured = await lookupConfiguredResource(opts, identifier);
+	const configuredEntry =
+		configured.status === "valid" ? configured.entry : null;
+	if (configuredEntry) {
 		const conflictingFields = allowed.filter(
 			(key) =>
 				Object.hasOwn(ctx.body, key) &&
 				ctx.body[key] !== undefined &&
-				configured[key] !== undefined,
+				configuredEntry[key] !== undefined,
 		);
 		if (conflictingFields.length > 0) {
 			throw new APIError("BAD_REQUEST", {
@@ -235,6 +246,13 @@ export async function updateResourceEndpoint(
 		}
 		update[key] = ctx.body[key];
 	}
+	if (
+		configured.status === "missing" &&
+		existing.configManaged === true &&
+		ctx.body.disabled === false
+	) {
+		update.configManaged = false;
+	}
 
 	await ctx.context.adapter.update<OAuthResource>({
 		model: resourceModel(opts),
@@ -257,7 +275,7 @@ export async function updateResourceEndpoint(
 			error_description: `resource ${identifier} not found`,
 		});
 	}
-	return ctx.json(toWireResource(combineResource(refreshed, configured)!));
+	return ctx.json(toWireResource(combineResource(refreshed, configuredEntry)!));
 }
 
 export async function deleteResourceEndpoint(
@@ -268,8 +286,8 @@ export async function deleteResourceEndpoint(
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "delete", identifier);
 
-	const configured = await findConfiguredResource(opts, identifier);
-	if (configured) {
+	const configured = await lookupConfiguredResource(opts, identifier);
+	if (configured.status !== "missing") {
 		throw new APIError("BAD_REQUEST", {
 			error: "invalid_request",
 			error_description: `resource ${identifier} is configured in plugin resources and cannot be deleted; remove it from resources first, or set disabled: true`,

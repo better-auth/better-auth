@@ -13,6 +13,7 @@ import {
 	getResourceAllowedScopes,
 	getResourceCustomClaims,
 	invalidateResourceCache,
+	isAudienceClaimAllowed,
 	RESOURCE_POLICY_VERSION,
 	resolveResourcePolicy,
 } from "./resources";
@@ -201,6 +202,29 @@ describe("combineResource precedence", () => {
 		expect(combined?.allowedScopes).toEqual([]);
 		expect(combined?.policyVersion).toBe(RESOURCE_POLICY_VERSION);
 		expect(getResourceAllowedScopes(combined!)).toBeNull();
+	});
+
+	it("marks a removed configManaged row as disabled while leaving unmarked rows unchanged", () => {
+		const placeholderRow = makeRow({
+			configManaged: true,
+			disabled: false,
+			allowedScopes: [],
+		});
+		const removedManaged = combineResource(placeholderRow, null);
+		expect(removedManaged).toMatchObject({
+			identifier: placeholderRow.identifier,
+			configManaged: true,
+			disabled: true,
+		});
+
+		const legacyRow = makeRow({
+			configManaged: false,
+			disabled: false,
+			allowedScopes: ["read"],
+			policyVersion: 1,
+		});
+		const removedLegacy = combineResource(legacyRow, null);
+		expect(removedLegacy).toEqual(legacyRow);
 	});
 });
 
@@ -412,6 +436,260 @@ describe("config-at-read validation and placeholder behavior", () => {
 			fromSecond: 2,
 		});
 	});
+
+	it("invalid config entry resolves to null even when a placeholder row exists (no fail-open)", async () => {
+		const formatId = "https://api.example.com/invalid-format-with-row";
+		const validatorId = "https://api.example.com/invalid-id-with-row";
+		const algId = "https://api.example.com/invalid-alg-with-row";
+		const { ctx } = await bootWithResourcesOption({
+			enforcePerClientResources: false,
+		});
+
+		const initialOpts: OAuthOptions<Scope[]> = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			enforcePerClientResources: false,
+			resources: [
+				{ identifier: formatId, allowedScopes: ["read"] },
+				{ identifier: validatorId, allowedScopes: ["read"] },
+				{ identifier: algId, allowedScopes: ["read"] },
+			],
+		};
+
+		// Create placeholder rows as client linking does, and add stored customClaims on formatId.
+		await ensureResourceRow(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			initialOpts,
+			formatId,
+		);
+		await ctx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: formatId }],
+			update: { customClaims: { leaked: true } },
+		});
+		await ensureResourceRow(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			initialOpts,
+			validatorId,
+		);
+		await ensureResourceRow(
+			{ context: ctx } as unknown as GenericEndpointContext,
+			initialOpts,
+			algId,
+		);
+
+		// Redeploy with invalid accessTokenFormat + disabled: true, rejected identifierValidator,
+		// and unsupported signingAlgorithm.
+		const redeployedOpts: OAuthOptions<Scope[]> = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			enforcePerClientResources: false,
+			identifierValidator: async (id) => id !== validatorId,
+			resources: [
+				{
+					identifier: formatId,
+					accessTokenFormat: "bogus" as never,
+					disabled: true,
+				},
+				{
+					identifier: validatorId,
+					allowedScopes: ["read"],
+				},
+				{
+					identifier: algId,
+					signingAlgorithm: "HS256" as never,
+					allowedScopes: ["read"],
+				},
+			],
+		};
+		const epCtx = { context: ctx } as unknown as GenericEndpointContext;
+
+		// Invalid accessTokenFormat fails closed to null / invalid_target despite stored row.
+		expect(await getResource(epCtx, redeployedOpts, formatId)).toBeNull();
+		await expect(
+			resolveResourcePolicy(epCtx, redeployedOpts, {
+				resource: formatId,
+				clientId: "client-1",
+				requestedScopes: ["write"],
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({ error: "invalid_target" }),
+		});
+		expect(await isAudienceClaimAllowed(epCtx, redeployedOpts, formatId)).toBe(
+			false,
+		);
+		expect(
+			await getResourceCustomClaims(epCtx, redeployedOpts, [formatId]),
+		).toEqual({});
+
+		// Rejected identifierValidator fails closed to null / invalid_target despite stored row.
+		expect(await getResource(epCtx, redeployedOpts, validatorId)).toBeNull();
+		await expect(
+			resolveResourcePolicy(epCtx, redeployedOpts, {
+				resource: validatorId,
+				clientId: "client-1",
+				requestedScopes: ["read"],
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({ error: "invalid_target" }),
+		});
+		expect(
+			await isAudienceClaimAllowed(epCtx, redeployedOpts, validatorId),
+		).toBe(false);
+
+		// Unsupported signingAlgorithm still strips-and-warns and resolves normally.
+		const algPolicy = await resolveResourcePolicy(epCtx, redeployedOpts, {
+			resource: algId,
+			clientId: "client-1",
+			requestedScopes: ["read"],
+		});
+		expect(algPolicy.signingAlgorithm).toBeNull();
+		expect(algPolicy.effectiveScopes).toEqual(["read"]);
+
+		// Warn-once still holds across repeat lookups.
+		await getResource(epCtx, redeployedOpts, formatId);
+		await getResource(epCtx, redeployedOpts, validatorId);
+		await getResource(epCtx, redeployedOpts, algId);
+		expect(warnSpy).toHaveBeenCalledTimes(3);
+	});
+
+	it("removing a configured entry disables its configManaged placeholder, re-adding restores config overlay, and unmarked 1.7 / admin rows keep their stored policy", async () => {
+		const removedId = "https://api.example.com/removed-object";
+		const disabledId = "https://api.example.com/removed-disabled";
+		const legacyId = "https://api.example.com/legacy-1-7-row";
+		const adminId = "https://api.example.com/admin-created-row";
+		const { ctx } = await bootWithResourcesOption({
+			enforcePerClientResources: false,
+		});
+		const epCtx = { context: ctx } as unknown as GenericEndpointContext;
+
+		const initialOpts: OAuthOptions<Scope[]> = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			enforcePerClientResources: false,
+			resources: [
+				{ identifier: removedId, allowedScopes: ["read"], accessTokenTtl: 180 },
+				{ identifier: disabledId, disabled: true },
+			],
+		};
+
+		// Create placeholder rows for both configured entries.
+		const removedPlaceholder = await ensureResourceRow(
+			epCtx,
+			initialOpts,
+			removedId,
+		);
+		expect(removedPlaceholder?.configManaged).toBe(true);
+		const disabledPlaceholder = await ensureResourceRow(
+			epCtx,
+			initialOpts,
+			disabledId,
+		);
+		expect(disabledPlaceholder?.configManaged).toBe(true);
+
+		// Insert an unmarked 1.7 row (policyVersion: 1, allowedScopes: ["read"])
+		// and an admin-created row (configManaged: false).
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier: legacyId,
+				name: "Legacy 1.7",
+				allowedScopes: ["read"],
+				policyVersion: 1,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier: adminId,
+				name: "Admin Created",
+				allowedScopes: [],
+				policyVersion: RESOURCE_POLICY_VERSION,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		// Redeploy with all configured entries removed.
+		const removedOpts: OAuthOptions<Scope[]> = {
+			loginPage: "/login",
+			consentPage: "/consent",
+			enforcePerClientResources: false,
+			resources: [],
+		};
+
+		// Removed object entry with placeholder: invalid_target for read and write.
+		for (const scope of ["read", "write"]) {
+			await expect(
+				resolveResourcePolicy(epCtx, removedOpts, {
+					resource: removedId,
+					clientId: "client-1",
+					requestedScopes: [scope],
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: expect.objectContaining({ error: "invalid_target" }),
+			});
+		}
+
+		// Config set disabled: true, then entry removed: still disabled.
+		await expect(
+			resolveResourcePolicy(epCtx, removedOpts, {
+				resource: disabledId,
+				clientId: "client-1",
+				requestedScopes: ["read"],
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({ error: "invalid_target" }),
+		});
+
+		// Unmarked 1.7 row with policyVersion: 1 and ["read"]: enabled and restricted to "read".
+		const legacyPolicy = await resolveResourcePolicy(epCtx, removedOpts, {
+			resource: legacyId,
+			clientId: "client-1",
+			requestedScopes: ["read", "write"],
+		});
+		expect(legacyPolicy.effectiveScopes).toEqual(["read"]);
+		await expect(
+			resolveResourcePolicy(epCtx, removedOpts, {
+				resource: legacyId,
+				clientId: "client-1",
+				requestedScopes: ["write"],
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({ error: "invalid_scope" }),
+		});
+
+		// Admin-created row stays enabled.
+		const adminPolicy = await resolveResourcePolicy(epCtx, removedOpts, {
+			resource: adminId,
+			clientId: "client-1",
+			requestedScopes: ["read", "write"],
+		});
+		expect(adminPolicy.effectiveScopes).toEqual(["read", "write"]);
+
+		// Re-adding the entry to resources restores the config overlay with configManaged kept.
+		const readdedPolicy = await resolveResourcePolicy(epCtx, initialOpts, {
+			resource: removedId,
+			clientId: "client-1",
+			requestedScopes: ["read", "write"],
+		});
+		expect(readdedPolicy.effectiveScopes).toEqual(["read"]);
+		expect(readdedPolicy.accessTokenTtl).toBe(180);
+		const storedAfterReadd = await ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: removedId }],
+		});
+		expect(storedAfterReadd?.configManaged).toBe(true);
+	});
 });
 
 describe("getResource + per-adapter cache", () => {
@@ -429,27 +707,43 @@ describe("getResource + per-adapter cache", () => {
 		expect(resource?.identifier).toBe(identifier);
 	});
 
-	it("caches raw rows (including misses) when identifier is in cachedResources and invalidates per adapter", async () => {
-		const identifier = "https://api.example.com/cached";
-		const cachedResources = new Set([identifier]);
+	it("caches found rows only (never misses) when identifier is in cachedResources and invalidates per adapter", async () => {
+		const configuredId = "https://api.example.com/cached";
+		const externalId = "https://api.example.com/created-elsewhere";
+		const cachedResources = new Set([configuredId, externalId]);
 		const { ctx, opts } = await bootWithResourcesOption({
-			resources: [identifier],
+			resources: [configuredId],
 			cachedResources,
 		});
+		const epCtx = { context: ctx } as unknown as GenericEndpointContext;
 
-		// First lookup misses the DB row and caches `null`, returning config-only.
-		const first = await getResource(
-			{ context: ctx } as unknown as GenericEndpointContext,
-			opts,
-			identifier,
-		);
-		expect(first?.name).toBe(identifier);
-
-		// Insert a row directly in the DB while cached.
+		// Non-configured miss is NOT cached: when another instance creates the row,
+		// the next lookup sees it immediately instead of staying null (invalid_target).
+		expect(await getResource(epCtx, opts, externalId)).toBeNull();
 		await ctx.adapter.create({
 			model: "oauthResource",
 			data: {
-				identifier,
+				identifier: externalId,
+				name: "Created On Another Instance",
+				allowedScopes: [],
+				policyVersion: RESOURCE_POLICY_VERSION,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		const foundExternal = await getResource(epCtx, opts, externalId);
+		expect(foundExternal?.name).toBe("Created On Another Instance");
+
+		// Configured miss is also NOT cached: first lookup returns config-only,
+		// and an externally inserted row is visible on the very next lookup.
+		const first = await getResource(epCtx, opts, configuredId);
+		expect(first?.name).toBe(configuredId);
+
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier: configuredId,
 				name: "Created externally",
 				allowedScopes: [],
 				policyVersion: RESOURCE_POLICY_VERSION,
@@ -459,43 +753,21 @@ describe("getResource + per-adapter cache", () => {
 			},
 		});
 
-		// Cached null lookup still wins until invalidated.
-		const second = await getResource(
-			{ context: ctx } as unknown as GenericEndpointContext,
-			opts,
-			identifier,
-		);
-		expect(second?.name).toBe(identifier);
+		const second = await getResource(epCtx, opts, configuredId);
+		expect(second?.name).toBe("Created externally");
 
-		// After invalidation for this adapter, lookup reads the DB row.
-		invalidateResourceCache(ctx.adapter, identifier);
-		const third = await getResource(
-			{ context: ctx } as unknown as GenericEndpointContext,
-			opts,
-			identifier,
-		);
-		expect(third?.name).toBe("Created externally");
-
-		// Mutate externally again; cache holds previous row.
+		// Now that the row was found and cached, an external update is masked until invalidated.
 		await ctx.adapter.update({
 			model: "oauthResource",
-			where: [{ field: "identifier", value: identifier }],
+			where: [{ field: "identifier", value: configuredId }],
 			update: { name: "Updated externally" },
 		});
-		const fourth = await getResource(
-			{ context: ctx } as unknown as GenericEndpointContext,
-			opts,
-			identifier,
-		);
-		expect(fourth?.name).toBe("Created externally");
+		const third = await getResource(epCtx, opts, configuredId);
+		expect(third?.name).toBe("Created externally");
 
-		invalidateResourceCache(ctx.adapter, identifier);
-		const fifth = await getResource(
-			{ context: ctx } as unknown as GenericEndpointContext,
-			opts,
-			identifier,
-		);
-		expect(fifth?.name).toBe("Updated externally");
+		invalidateResourceCache(ctx.adapter, configuredId);
+		const fourth = await getResource(epCtx, opts, configuredId);
+		expect(fourth?.name).toBe("Updated externally");
 	});
 
 	/**

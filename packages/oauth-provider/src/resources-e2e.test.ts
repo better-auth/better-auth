@@ -388,6 +388,103 @@ describe("introspection accepts entity-issued JWTs and rejects deleted-resource 
 		expect(result.code).toBeNull();
 		expect(result.redirected).toMatch(/invalid_target/);
 	});
+
+	it("disables a linked placeholder when removed from config, keeps existing token active until admin delete", async () => {
+		const resourceIdentifier = "https://api.example.com/removed-config-e2e";
+		const configuredResources: Array<{
+			identifier: string;
+			allowedScopes?: string[];
+		}> = [
+			{ identifier: resourceIdentifier, allowedScopes: ["openid", "profile"] },
+		];
+		const harness = await bootCodeFlowHarness({
+			resources: configuredResources,
+		});
+
+		// Link the client so a configManaged placeholder row is persisted.
+		await harness.auth.api.adminLinkClientResource({
+			params: {
+				identifier: resourceIdentifier,
+				client_id: harness.oauthClient.client_id!,
+			},
+			headers: harness.headers,
+		});
+
+		// Issue an access token while the entry is configured.
+		const issued = await harness.runCodeFlow({
+			authorizeResource: resourceIdentifier,
+			tokenResource: resourceIdentifier,
+			scopes: ["openid", "profile"],
+		});
+		const accessToken = issued.tokens?.data?.access_token;
+		expect(accessToken).toBeDefined();
+
+		// Remove the entry from plugin `resources`.
+		configuredResources.length = 0;
+
+		// New issuance fails with invalid_target for both allowed and other scopes.
+		const blockedRead = await harness.runCodeFlow({
+			authorizeResource: resourceIdentifier,
+			tokenResource: resourceIdentifier,
+			scopes: ["openid", "profile"],
+		});
+		expect(blockedRead.code).toBeNull();
+		expect(blockedRead.redirected).toMatch(/invalid_target/);
+
+		const blockedWrite = await harness.runCodeFlow({
+			authorizeResource: resourceIdentifier,
+			tokenResource: resourceIdentifier,
+			scopes: ["openid", "email"],
+		});
+		expect(blockedWrite.code).toBeNull();
+		expect(blockedWrite.redirected).toMatch(/invalid_target/);
+
+		// Admin get shows disabled: true.
+		const fetched = (await harness.auth.api.adminGetOAuthResource({
+			params: { identifier: resourceIdentifier },
+			headers: harness.headers,
+		})) as OAuthResource;
+		expect(fetched.disabled).toBe(true);
+		expect(fetched.configManaged).toBe(true);
+
+		// Previously issued token still introspects active while row exists.
+		const beforeDelete = await harness.client.oauth2.introspect(
+			{
+				client_id: harness.oauthClient.client_id,
+				client_secret: harness.oauthClient.client_secret,
+				token: accessToken!,
+				token_type_hint: "access_token",
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+		expect(beforeDelete.data?.active).toBe(true);
+
+		// Admin delete works once removed from config and invalidates the token.
+		await harness.auth.api.adminDeleteOAuthResource({
+			params: { identifier: resourceIdentifier },
+			headers: harness.headers,
+		});
+		const afterDelete = await harness.client.oauth2.introspect(
+			{
+				client_id: harness.oauthClient.client_id,
+				client_secret: harness.oauthClient.client_secret,
+				token: accessToken!,
+				token_type_hint: "access_token",
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+		expect(afterDelete.data?.active).toBe(false);
+	});
 });
 
 // ────────────────────────────────────────────────────────────────────────────

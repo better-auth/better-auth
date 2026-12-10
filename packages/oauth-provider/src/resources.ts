@@ -643,10 +643,11 @@ export async function getResourceCustomClaims(
 	const merged: Record<string, unknown> = {};
 	// Merge in the token's resource order so "later resource wins" still holds.
 	for (const identifier of resourceIdentifiers) {
-		const configured = await findConfiguredResource(opts, identifier);
+		const configured = await lookupConfiguredResource(opts, identifier);
+		if (configured.status === "invalid") continue;
 		const combined = combineResource(
 			rowByIdentifier.get(identifier) ?? null,
-			configured,
+			configured.status === "valid" ? configured.entry : null,
 		);
 		if (combined?.customClaims && typeof combined.customClaims === "object") {
 			Object.assign(merged, combined.customClaims);
@@ -684,8 +685,9 @@ function resolveEnforcePerClientResources(
 }
 
 /**
- * Per-adapter cache of raw {@link OAuthResource} row lookups (including `null`
- * misses), keyed by `identifier`.
+ * Per-adapter cache of found {@link OAuthResource} rows, keyed by `identifier`.
+ * Misses are not cached so a row created on another instance becomes visible
+ * immediately.
  *
  * Opt-in via {@link OAuthOptions.cachedResources} (same membership-Set pattern
  * as `cachedTrustedClients`). Resources outside the set are looked up from the
@@ -693,7 +695,7 @@ function resolveEnforcePerClientResources(
  */
 const resourceCacheByAdapter = new WeakMap<
 	object,
-	Map<string, OAuthResource | null>
+	Map<string, OAuthResource>
 >();
 
 /**
@@ -804,6 +806,46 @@ async function validateConfiguredEntry(
 }
 
 /**
+ * Result of looking up an identifier in `opts.resources`. Distinguishes an
+ * absent identifier (`"missing"`) from a configured entry that failed
+ * validation (`"invalid"`), so callers never fall back to a stored row when a
+ * configured entry is invalid.
+ *
+ * @internal
+ */
+export type ConfiguredResourceLookup =
+	| { status: "valid"; entry: OAuthResourceInput }
+	| { status: "invalid" }
+	| { status: "missing" };
+
+/**
+ * Scans `opts.resources` for `identifier`, normalizes string entries, and
+ * validates the entry with read-time memoization bounded to configured
+ * identifiers.
+ *
+ * @internal
+ */
+export async function lookupConfiguredResource(
+	opts: Pick<OAuthOptions<Scope[]>, "resources" | "identifierValidator">,
+	identifier: string,
+): Promise<ConfiguredResourceLookup> {
+	const resources = opts.resources;
+	if (!resources?.length) return { status: "missing" };
+	for (const entry of resources) {
+		const entryId = typeof entry === "string" ? entry : entry.identifier;
+		if (entryId !== identifier) continue;
+		const validated = await validateConfiguredEntry(
+			opts,
+			normalizeResourceEntry(entry),
+		);
+		return validated
+			? { status: "valid", entry: validated }
+			: { status: "invalid" };
+	}
+	return { status: "missing" };
+}
+
+/**
  * Scans `opts.resources` for `identifier`, normalizes string entries, and
  * validates the entry with read-time memoization bounded to configured
  * identifiers. Returns `null` when absent or skipped as invalid.
@@ -814,28 +856,23 @@ export async function findConfiguredResource(
 	opts: Pick<OAuthOptions<Scope[]>, "resources" | "identifierValidator">,
 	identifier: string,
 ): Promise<OAuthResourceInput | null> {
-	const resources = opts.resources;
-	if (!resources?.length) return null;
-	for (const entry of resources) {
-		const entryId = typeof entry === "string" ? entry : entry.identifier;
-		if (entryId !== identifier) continue;
-		return validateConfiguredEntry(opts, normalizeResourceEntry(entry));
-	}
-	return null;
+	const result = await lookupConfiguredResource(opts, identifier);
+	return result.status === "valid" ? result.entry : null;
 }
 
 /**
- * Returns every valid configured resource in `opts.resources` in configured
- * order, deduplicated by identifier.
+ * Partitions deduplicated entries in `opts.resources` into valid entries (in
+ * configured order) and invalid identifiers.
  *
  * @internal
  */
-export async function getConfiguredResources(
+export async function listConfiguredResources(
 	opts: Pick<OAuthOptions<Scope[]>, "resources" | "identifierValidator">,
-): Promise<OAuthResourceInput[]> {
+): Promise<{ valid: OAuthResourceInput[]; invalid: Set<string> }> {
 	const resources = opts.resources;
-	if (!resources?.length) return [];
-	const results: OAuthResourceInput[] = [];
+	if (!resources?.length) return { valid: [], invalid: new Set() };
+	const valid: OAuthResourceInput[] = [];
+	const invalid = new Set<string>();
 	const seen = new Set<string>();
 	for (const entry of resources) {
 		const entryId = typeof entry === "string" ? entry : entry.identifier;
@@ -846,10 +883,12 @@ export async function getConfiguredResources(
 			normalizeResourceEntry(entry),
 		);
 		if (validated) {
-			results.push(validated);
+			valid.push(validated);
+		} else {
+			invalid.add(entryId);
 		}
 	}
-	return results;
+	return { valid, invalid };
 }
 
 /**
@@ -864,11 +903,13 @@ export function combineResource(
 	configured: OAuthResourceInput | null,
 ): OAuthResource | null {
 	if (!row && !configured) return null;
-	if (row && !configured) return { ...row };
+	if (row && !configured) {
+		return row.configManaged === true ? { ...row, disabled: true } : { ...row };
+	}
 	if (!row && configured) {
 		return {
 			id: configured.identifier,
-			...buildResourceRow(configured, new Date(0)),
+			...buildResourceRow(configured, new Date(0), { configManaged: true }),
 		};
 	}
 
@@ -925,7 +966,12 @@ export async function getResource(
 	opts: OAuthOptions<Scope[]>,
 	identifier: string,
 ): Promise<OAuthResource | null> {
-	const configured = await findConfiguredResource(opts, identifier);
+	const configured = await lookupConfiguredResource(opts, identifier);
+	if (configured.status === "invalid") {
+		return null;
+	}
+	const configuredEntry =
+		configured.status === "valid" ? configured.entry : null;
 	const cacheable = opts.cachedResources?.has(identifier) ?? false;
 	const adapterKey = ctx.context.adapter as object;
 
@@ -934,24 +980,24 @@ export async function getResource(
 		? resourceCacheByAdapter.get(adapterKey)
 		: undefined;
 	if (cacheable && adapterCache?.has(identifier)) {
-		row = adapterCache.get(identifier) ?? null;
+		row = adapterCache.get(identifier)!;
 	} else {
 		row =
 			(await ctx.context.adapter.findOne<OAuthResource>({
 				model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
 				where: [{ field: "identifier", value: identifier }],
 			})) ?? null;
-		if (cacheable) {
+		if (cacheable && row) {
 			let cache = adapterCache;
 			if (!cache) {
-				cache = new Map<string, OAuthResource | null>();
+				cache = new Map<string, OAuthResource>();
 				resourceCacheByAdapter.set(adapterKey, cache);
 			}
-			cache.set(identifier, row ? { ...row } : null);
+			cache.set(identifier, { ...row });
 		}
 	}
 
-	return combineResource(row, configured);
+	return combineResource(row, configuredEntry);
 }
 
 /**
@@ -970,6 +1016,9 @@ export async function ensureResourceRow(
 	opts: OAuthOptions<Scope[]>,
 	identifier: string,
 ): Promise<OAuthResource | null> {
+	const configured = await lookupConfiguredResource(opts, identifier);
+	if (configured.status === "invalid") return null;
+
 	const modelName = opts.schema?.oauthResource?.modelName ?? "oauthResource";
 	const where = [{ field: "identifier", value: identifier }];
 	const existing = await ctx.context.adapter.findOne<OAuthResource>({
@@ -978,8 +1027,7 @@ export async function ensureResourceRow(
 	});
 	if (existing) return existing;
 
-	const configured = await findConfiguredResource(opts, identifier);
-	if (!configured) return null;
+	if (configured.status !== "valid") return null;
 
 	try {
 		const created = await ctx.context.adapter.create<
@@ -987,7 +1035,11 @@ export async function ensureResourceRow(
 			OAuthResource
 		>({
 			model: modelName,
-			data: buildResourceRow({ identifier: configured.identifier }, new Date()),
+			data: buildResourceRow(
+				{ identifier: configured.entry.identifier },
+				new Date(),
+				{ configManaged: true },
+			),
 		});
 		invalidateResourceCache(ctx.context.adapter, identifier);
 		return created;
@@ -1031,7 +1083,11 @@ export function collectResourceInputs(
  *
  * @internal
  */
-export function buildResourceRow(input: OAuthResourceInput, now: Date) {
+export function buildResourceRow(
+	input: OAuthResourceInput,
+	now: Date,
+	options?: { configManaged?: boolean },
+) {
 	return {
 		identifier: input.identifier,
 		name: input.name ?? input.identifier,
@@ -1044,6 +1100,7 @@ export function buildResourceRow(input: OAuthResourceInput, now: Date) {
 		customClaims: input.customClaims ?? null,
 		dpopBoundAccessTokensRequired: input.dpopBoundAccessTokensRequired ?? false,
 		disabled: input.disabled ?? false,
+		configManaged: options?.configManaged ?? false,
 		policyVersion: RESOURCE_POLICY_VERSION,
 		metadata: input.metadata ?? null,
 		createdAt: now,

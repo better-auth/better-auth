@@ -3233,6 +3233,14 @@ export interface OAuthResource {
 	 */
 	disabled: boolean;
 	/**
+	 * True for placeholder rows created automatically for a configured entry in
+	 * {@link OAuthOptions.resources}. When that entry is removed from
+	 * `resources`, the resource resolves as disabled until deleted or explicitly
+	 * handed over to admin management via `adminUpdateOAuthResource` with
+	 * `disabled: false`.
+	 */
+	configManaged?: boolean;
+	/**
 	 * Row creation timestamp from `oauthResource`, or the Unix epoch
 	 * (`new Date(0)`) for a configured resource that has no stored row yet.
 	 */
@@ -3700,14 +3708,6 @@ export type OAuthConsent<
 	 */
 	requestedUserInfoClaims?: string[];
 	scopes: Scopes;
-	/**
-	 * Row creation timestamp from `oauthResource`, or the Unix epoch
-	 * (`new Date(0)`) for a configured resource that has no stored row yet.
-	 */
 	createdAt: Date;
-	/**
-	 * Row update timestamp from `oauthResource`, or the Unix epoch
-	 * (`new Date(0)`) for a configured resource that has no stored row yet.
-	 */
 	updatedAt: Date;
 };

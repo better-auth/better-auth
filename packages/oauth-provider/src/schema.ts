@@ -256,6 +256,14 @@ export const schema = {
 				required: false,
 				defaultValue: false,
 			},
+			// True for placeholder rows created automatically for a configured
+			// `resources` entry. Removing the entry disables the row until deleted
+			// or explicitly re-enabled through the admin API.
+			configManaged: {
+				type: "boolean",
+				required: false,
+				defaultValue: false,
+			},
 			createdAt: {
 				type: "date",
 				required: false,

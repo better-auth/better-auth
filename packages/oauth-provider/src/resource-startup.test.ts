@@ -287,6 +287,10 @@ describe("oauth-provider startup without database access", () => {
 		expect(firstClient.resources).toEqual([resource]);
 		expect(secondClient.resources).toEqual([resource]);
 		expect(store.oauthResource).toHaveLength(1);
+		expect(store.oauthResource[0]).toMatchObject({
+			identifier: resource,
+			configManaged: true,
+		});
 		expect(store.oauthClientResource).toHaveLength(2);
 		expect(
 			store.oauthClientResource.map((link) => link.clientId).sort(),

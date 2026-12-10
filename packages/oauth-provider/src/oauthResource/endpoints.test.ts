@@ -1165,14 +1165,6 @@ describe("configured resources in admin endpoints", () => {
 			headers,
 		});
 
-		// Populate the cache with a null DB row for configuredId.
-		const cached = await getResource(
-			{ context: instance.ctx } as never,
-			instance.opts,
-			configuredId,
-		);
-		expect(cached?.disabled).toBe(false);
-
 		const listed = (await instance.auth.api.adminListOAuthResources({
 			headers,
 		})) as OAuthResource[];
@@ -1189,19 +1181,38 @@ describe("configured resources in admin endpoints", () => {
 			]),
 		);
 
-		// Directly insert a row with disabled: true while cache still holds null.
+		// Insert a row and populate the found-row cache with disabled: false.
 		await instance.ctx.adapter.create({
 			model: "oauthResource",
 			data: {
 				identifier: configuredId,
 				name: "Row Name",
-				disabled: true,
+				disabled: false,
 				allowedScopes: [],
 				policyVersion: 2,
 				createdAt: new Date(),
 				updatedAt: new Date(),
 			},
 		});
+		const cachedBeforeUpdate = await getResource(
+			{ context: instance.ctx } as never,
+			instance.opts,
+			configuredId,
+		);
+		expect(cachedBeforeUpdate?.disabled).toBe(false);
+
+		// Mutate the DB directly to disabled: true while cache still holds disabled: false.
+		await instance.ctx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: configuredId }],
+			update: { disabled: true },
+		});
+		const cachedAfterUpdate = await getResource(
+			{ context: instance.ctx } as never,
+			instance.opts,
+			configuredId,
+		);
+		expect(cachedAfterUpdate?.disabled).toBe(false);
 
 		// Admin get reads the DB fresh (bypassing the cache) and overlays config fields.
 		const fetched = (await instance.auth.api.adminGetOAuthResource({
@@ -1357,5 +1368,205 @@ describe("configured resources in admin endpoints", () => {
 			disabled: false,
 			policyVersion: 2,
 		});
+	});
+
+	it("treats an invalid configured entry as configured for create/delete and resolves to missing for get/list/registration even with a stored row", async () => {
+		const invalidId = "https://api.example.com/invalid-configured";
+		const instance = await boot({
+			allowDynamicClientRegistration: true,
+			allowUnauthenticatedClientRegistration: true,
+			resources: [
+				{
+					identifier: invalidId,
+					accessTokenFormat: "bogus" as never,
+					disabled: true,
+				},
+			],
+			clientRegistrationDefaultResources: [invalidId],
+		});
+		const headers = await signedInHeaders(instance);
+
+		// Insert an existing placeholder row as if a client was linked before the bad deploy.
+		await instance.ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier: invalidId,
+				name: invalidId,
+				allowedScopes: [],
+				disabled: false,
+				policyVersion: 2,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		// Admin create and delete still treat it as configured (400 invalid_request).
+		await expect(
+			instance.auth.api.adminCreateOAuthResource({
+				body: { identifier: invalidId },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({
+				error: "invalid_request",
+				error_description: expect.stringMatching(
+					/configured in plugin resources/,
+				),
+			}),
+		});
+		await expect(
+			instance.auth.api.adminDeleteOAuthResource({
+				params: { identifier: invalidId },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({
+				error: "invalid_request",
+				error_description: expect.stringMatching(
+					/configured in plugin resources/,
+				),
+			}),
+		});
+
+		// Admin get returns 404 and admin list omits the invalid configured resource.
+		await expect(
+			instance.auth.api.adminGetOAuthResource({
+				params: { identifier: invalidId },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "NOT_FOUND",
+			body: expect.objectContaining({ error: "not_found" }),
+		});
+		const listed = (await instance.auth.api.adminListOAuthResources({
+			headers,
+		})) as OAuthResource[];
+		expect(listed.find((r) => r.identifier === invalidId)).toBeUndefined();
+
+		// Client registration targeting the invalid resource rejects with invalid_target.
+		await expect(
+			instance.auth.api.registerOAuthClient({
+				body: { redirect_uris: ["https://app.example.com/cb"] },
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({ error: "invalid_target" }),
+		});
+	});
+
+	it("disables an admin-edited placeholder after config removal and hands over to admin management on disabled: false", async () => {
+		const configuredId = "https://api.example.com/handover-resource";
+		const configuredList: Array<
+			| string
+			| {
+					identifier: string;
+					allowedScopes?: string[];
+					accessTokenTtl?: number;
+			  }
+		> = [
+			{
+				identifier: configuredId,
+				allowedScopes: ["read"],
+				accessTokenTtl: 180,
+			},
+		];
+		const instance = await boot({
+			enforcePerClientResources: false,
+			resources: configuredList,
+		});
+		const headers = await signedInHeaders(instance);
+
+		// Admin edits an omitted field (`name` only), creating a configManaged placeholder row.
+		const edited = (await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier: configuredId },
+			body: { name: "Admin Label" },
+			headers,
+		})) as OAuthResource;
+		expect(edited).toMatchObject({
+			identifier: configuredId,
+			name: "Admin Label",
+			disabled: false,
+			configManaged: true,
+			allowedScopes: ["read"],
+		});
+
+		// Remove the entry from plugin `resources`.
+		configuredList.length = 0;
+
+		// Admin get & list show disabled: true, configManaged: true; issuance rejects.
+		const afterRemove = (await instance.auth.api.adminGetOAuthResource({
+			params: { identifier: configuredId },
+			headers,
+		})) as OAuthResource;
+		expect(afterRemove).toMatchObject({
+			identifier: configuredId,
+			name: "Admin Label",
+			disabled: true,
+			configManaged: true,
+		});
+		await expect(
+			resolveResourcePolicy(
+				{ context: instance.ctx, body: {} } as never,
+				instance.opts,
+				{
+					resource: configuredId,
+					clientId: "client-1",
+					requestedScopes: ["read"],
+				},
+			),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({ error: "invalid_target" }),
+		});
+
+		// Any other admin update (without disabled: false) keeps configManaged: true and disabled: true.
+		const renamedWhileDisabled =
+			(await instance.auth.api.adminUpdateOAuthResource({
+				params: { identifier: configuredId },
+				body: { name: "Still Disabled" },
+				headers,
+			})) as OAuthResource;
+		expect(renamedWhileDisabled).toMatchObject({
+			name: "Still Disabled",
+			disabled: true,
+			configManaged: true,
+		});
+
+		// Explicit hand-over with disabled: false enables the row with its stored policy and clears configManaged.
+		const handedOver = (await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier: configuredId },
+			body: { disabled: false },
+			headers,
+		})) as OAuthResource;
+		expect(handedOver).toMatchObject({
+			identifier: configuredId,
+			name: "Still Disabled",
+			disabled: false,
+			configManaged: false,
+		});
+
+		const storedAfterHandover =
+			await instance.ctx.adapter.findOne<OAuthResource>({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: configuredId }],
+			});
+		expect(storedAfterHandover).toMatchObject({
+			identifier: configuredId,
+			disabled: false,
+			configManaged: false,
+		});
+
+		const policyAfterHandover = await resolveResourcePolicy(
+			{ context: instance.ctx, body: {} } as never,
+			instance.opts,
+			{
+				resource: configuredId,
+				clientId: "client-1",
+				requestedScopes: ["read", "write"],
+			},
+		);
+		expect(policyAfterHandover.effectiveScopes).toEqual(["read", "write"]);
 	});
 });

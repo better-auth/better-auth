@@ -97,6 +97,7 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 					expect(rowAfterLink).not.toBeNull();
 					expect(rowAfterLink?.allowedScopes).toEqual([]);
 					expect(rowAfterLink?.policyVersion).toBe(RESOURCE_POLICY_VERSION);
+					expect(rowAfterLink?.configManaged).toBe(true);
 				},
 			},
 		"rejects allowedScopes: [] in config and admin schemas": {
