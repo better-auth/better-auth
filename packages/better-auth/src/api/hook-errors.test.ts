@@ -68,9 +68,6 @@ function sendRawRequest(
 	});
 }
 
-/**
- * @see https://github.com/better-auth/better-call/pull/244
- */
 describe("hook error boundary on node:http", () => {
 	it("returns 500, calls onAPIError.onError once, and skips the endpoint when plugin onRequest throws Error", async () => {
 		const failure = new Error("onRequest boom");
