@@ -76,6 +76,7 @@ describe("hook error boundary on node:http", () => {
 		const failure = new Error("onRequest boom");
 		const endpointHandler = vi.fn(async () => ({ ok: true }));
 		const onError = vi.fn();
+		const responseStatuses: number[] = [];
 
 		const plugin: BetterAuthPlugin = {
 			id: "throwing-on-request",
@@ -90,6 +91,9 @@ describe("hook error boundary on node:http", () => {
 				if (new URL(request.url).pathname.endsWith("/guarded")) {
 					throw failure;
 				}
+			},
+			async onResponse(response) {
+				responseStatuses.push(response.status);
 			},
 		};
 
@@ -106,6 +110,8 @@ describe("hook error boundary on node:http", () => {
 		expect(await failed.text()).toBe("");
 		expect(onError).toHaveBeenCalledExactlyOnceWith(failure, expect.anything());
 		expect(endpointHandler).not.toHaveBeenCalled();
+		// The error response still runs through onResponse.
+		expect(responseStatuses).toEqual([500]);
 
 		const healthy = await fetch(`${baseURL}/api/auth/ok`, {
 			signal: AbortSignal.timeout(2000),
