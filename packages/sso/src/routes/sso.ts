@@ -1129,7 +1129,9 @@ export const signInSSO = (options?: SSOOptions) => {
 						}),
 					);
 					// One bounded read per domain suffix, most specific first. A suffix
-					// matches only where a stored entry can start, so `tenant.acme.com`
+					// matches only where a stored entry can start (after a separator
+					// or whitespace that `parseProviderDomains` trims, or `/` in a
+					// URL-shaped entry), so `tenant.acme.com`
 					// rows cannot fill the limit for `acme.com`, and a row is accepted
 					// only through an entry equal to the suffix, so a broader entry in
 					// the same list cannot win early. LIKE wildcards cannot appear in a
@@ -1155,7 +1157,7 @@ export const signInSSO = (options?: SSOOptions) => {
 											mode: "insensitive",
 											connector: "OR",
 										},
-										...[",", " ", "/"].map((separator) => ({
+										...[",", " ", "\t", "\n", "\r", "/"].map((separator) => ({
 											field: "domain",
 											operator: "contains" as const,
 											value: `${separator}${suffix}`,

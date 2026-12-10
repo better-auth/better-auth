@@ -3527,6 +3527,44 @@ describe("SSO domain lookup past default findMany limit", () => {
 		expect(res.url).toContain("https://idp.example.com/z-child/authorize");
 	});
 
+	it("matches a listed domain that follows a newline or tab", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "multiline",
+				issuer: "https://idp.example.com/multiline",
+				domain: "primary.org,\nsubsidiary.com,\tother.net",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("multiline")),
+			},
+		});
+
+		for (const email of ["user@subsidiary.com", "user@other.net"]) {
+			const res = await client.signIn.sso({
+				email,
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+				},
+			});
+			expect(res.url).toContain("https://idp.example.com/multiline/authorize");
+		}
+	});
+
 	it("skips fallback findMany queries when the domain contains SQL LIKE wildcards", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(
 			{
