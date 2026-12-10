@@ -18,6 +18,7 @@ import {
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import {
 	encodeDeterministicIdCandidates,
+	findAllPages,
 	isUniqueViolation,
 	isValueTooLong,
 } from "@better-auth/core/db/internal";
@@ -758,15 +759,21 @@ export const createInternalAdapter = (
 				// The database holds every session, including ones whose cached copy
 				// failed to write, so list from it. Expired rows are skipped, as the
 				// cached list does.
-				const sessions = await (
-					await getCurrentAdapter(adapter)
-				).findMany<Session>({
-					model: "session",
-					where: [
-						{ field: "userId", value: userId },
-						{ field: "expiresAt", value: new Date(), operator: "gt" },
-					],
-				});
+				const now = new Date();
+				const sessions = await findAllPages<Session>(
+					await getCurrentAdapter(adapter),
+					{
+						model: "session",
+						where: [
+							{ field: "userId", value: userId },
+							{ field: "expiresAt", value: now, operator: "gt" },
+						],
+					},
+					{
+						defaultPageSize:
+							ctx.options.advanced?.database?.defaultFindManyLimit,
+					},
+				);
 				return sessions.map((session) =>
 					parseSessionOutput(ctx.options, session),
 				);
@@ -814,26 +821,31 @@ export const createInternalAdapter = (
 				return sessions;
 			}
 
-			const sessions = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Session>({
-				model: "session",
-				where: [
-					{
-						field: "userId",
-						value: userId,
-					},
-					...(options?.onlyActiveSessions
-						? [
-								{
-									field: "expiresAt",
-									value: new Date(),
-									operator: "gt",
-								} satisfies Where,
-							]
-						: []),
-				],
-			});
+			const now = new Date();
+			const sessions = await findAllPages<Session>(
+				await getCurrentAdapter(adapter),
+				{
+					model: "session",
+					where: [
+						{
+							field: "userId",
+							value: userId,
+						},
+						...(options?.onlyActiveSessions
+							? [
+									{
+										field: "expiresAt",
+										value: now,
+										operator: "gt",
+									} satisfies Where,
+								]
+							: []),
+					],
+				},
+				{
+					defaultPageSize: ctx.options.advanced?.database?.defaultFindManyLimit,
+				},
+			);
 			return sessions;
 		},
 		listUsers: async (
