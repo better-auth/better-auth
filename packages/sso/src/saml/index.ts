@@ -8,8 +8,10 @@ export {
 	SignatureAlgorithm,
 	validateConfigAlgorithms,
 	validateSAMLAlgorithms,
+	validateSAMLDigestAlgorithm,
 	validateSAMLEncryptionAlgorithms,
 	validateSAMLSignatureAlgorithm,
+	validateSAMLXmlSignatureAlgorithms,
 } from "./algorithms";
 export {
 	validateSingleAssertion,

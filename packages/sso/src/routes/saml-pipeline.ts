@@ -28,6 +28,7 @@ import {
 	validateSAMLEncryptionAlgorithms,
 	validateSAMLResponseBinding,
 	validateSAMLSignatureAlgorithm,
+	validateSAMLXmlSignatureAlgorithms,
 	validateSingleAssertion,
 	verifySAMLAssertionSignature,
 } from "../saml";
@@ -452,11 +453,11 @@ export async function processSAMLResponse(
 	// (SAML Core §3.2.2) are enforced below in validateSAMLResponseBinding
 	// from the verified extract (the SP sets wantAudienceCheck: false).
 
-	// 10. Signature algorithm validation (encryption algorithms validated in 8b)
+	// 10. Signature and digest algorithm validation (encryption algorithms validated in 8b)
 	// In sign-then-encrypt flows samlify leaves parsedResponse.samlContent
-	// encrypted after verification; decrypt once here so wantAssertionsSigned
-	// and NameID/@Format extraction inspect the verified Assertion without
-	// decrypting twice.
+	// encrypted after verification; decrypt once here so the XML
+	// signature/digest policy, wantAssertionsSigned, and NameID/@Format
+	// extraction inspect the verified Assertion without decrypting twice.
 	let verifiedSamlContent = samlContent;
 	if (
 		hasSAMLEncryptedAssertion(samlContent) &&
@@ -474,6 +475,10 @@ export async function processSAMLResponse(
 	}
 	validateSAMLSignatureAlgorithm(
 		parsedResponse.sigAlg,
+		options?.saml?.algorithms,
+	);
+	validateSAMLXmlSignatureAlgorithms(
+		verifiedSamlContent,
 		options?.saml?.algorithms,
 	);
 
