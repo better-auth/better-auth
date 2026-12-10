@@ -1668,4 +1668,77 @@ describe("siwe", async () => {
 			expect(accounts).toHaveLength(1);
 		});
 	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc2606.html#section-2
+	 * @see https://www.rfc-editor.org/rfc/rfc6761.html#section-6.4
+	 */
+	it("ignores reserved placeholder email claims when anonymous is false and preserves wallet enrollment", async () => {
+		const otherWallet = "0x1111111111111111111111111111111111111111";
+		let nonceCounter = 0;
+		const { client, auth } = await getTestInstance(
+			{
+				plugins: [
+					siwe({
+						domain,
+						anonymous: false,
+						async getNonce() {
+							nonceCounter += 1;
+							return `A1b2C3d4E5f6G7h8${nonceCounter}`;
+						},
+						async verifyMessage({ signature }) {
+							return signature === "valid_signature";
+						},
+					}),
+				],
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [siweClient()],
+				},
+			},
+		);
+
+		const targetPlaceholder = `${otherWallet.toLowerCase()}@siwe.placeholder.invalid`;
+		const firstNonce = await client.siwe.nonce();
+		const first = await client.siwe.verify({
+			message: siweMessage({
+				address: walletAddress,
+				nonce: firstNonce.data!.nonce,
+			}),
+			signature: "valid_signature",
+			email: targetPlaceholder,
+		});
+
+		expect(first.error).toBeNull();
+		expect(first.data?.success).toBe(true);
+
+		const ctx = await auth.$context;
+		const claimedUser =
+			await ctx.internalAdapter.findUserByEmail(targetPlaceholder);
+		expect(claimedUser).toBeNull();
+
+		const ownUser = await ctx.internalAdapter.findUserByEmail(
+			`${walletAddress.toLowerCase()}@siwe.placeholder.invalid`,
+		);
+		expect(ownUser).not.toBeNull();
+
+		// The second wallet can still enroll with its own wallet-derived placeholder.
+		const secondNonce = await client.siwe.nonce();
+		const second = await client.siwe.verify({
+			message: siweMessage({
+				address: otherWallet,
+				nonce: secondNonce.data!.nonce,
+			}),
+			signature: "valid_signature",
+			email: targetPlaceholder,
+		});
+		expect(second.error).toBeNull();
+		expect(second.data?.success).toBe(true);
+		const otherUser =
+			await ctx.internalAdapter.findUserByEmail(targetPlaceholder);
+		expect(otherUser).not.toBeNull();
+		expect(otherUser?.user.id).not.toBe(ownUser?.user.id);
+	});
 });
