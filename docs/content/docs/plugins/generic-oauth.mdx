@@ -254,13 +254,9 @@ interface GenericOAuthConfig {
 
 **requireIdTokenVerification**: (Optional) Require discovery to provide a usable issuer and `jwks_uri` before registering the provider. Enable this when `accountSubject` or `getUserInfo` derives identity from ID-token claims. If configured discovery is unavailable or incomplete, Better Auth skips the provider instead of falling back to unverified token decoding. Without `discoveryUrl`, missing verification metadata remains an invalid static configuration and initialization fails. The `microsoftEntraId` helper enables this automatically.
 
-**idTokenSignedResponseAlg**: (Optional) Sets the HMAC algorithm (`"HS256"`, `"HS384"`, or `"HS512"`) the provider signs this client's ID tokens with, matching the client's `id_token_signed_response_alg` registration (OpenID Connect Dynamic Client Registration 1.0 §2). Use this for providers that sign ID tokens with the client secret (OIDC Core 1.0 §10.1), including Better Auth's `oauthProvider({ disableJwtPlugin: true })`.
+**idTokenSignedResponseAlg**: (Optional) The algorithm (`"HS256"`, `"HS384"`, or `"HS512"`) the provider signs this client's ID tokens with when it uses the client secret as the key. Set it to the client's registered `id_token_signed_response_alg`. Better Auth then verifies ID tokens with `clientSecret`, and every callback must return an ID token.
 
-Better Auth verifies ID tokens with the UTF-8 bytes of `clientSecret`, which must be at least 32, 48, or 64 bytes long for `HS256`, `HS384`, and `HS512` (RFC 7518 §3.2). Requires `discoveryUrl`; omitting `discoveryUrl`, passing an unsupported algorithm, or supplying a missing or shorter `clientSecret` throws at initialization before any discovery request.
-
-Discovery must provide a valid `issuer`; no `jwks_uri` is required or fetched. If discovery omits a usable `issuer`, Better Auth skips the provider, logs the error, and retries discovery on the next request. If discovery publishes `id_token_signing_alg_values_supported` without the configured algorithm, Better Auth logs a warning at initialization and still enforces the configured algorithm; discovery documents without that list are accepted.
-
-When set, Better Auth accepts only ID tokens signed with the configured algorithm and rejects any other algorithm. Tokens must have `aud` matching only `clientId` (as a string or single-element array) with no mismatched `azp`. The provider is treated as OIDC: Better Auth adds the `openid` scope on redirect sign-in, uses the verified ID token `sub` as the default account subject (unless `accountSubject` is set), and requires an `id_token` in the token response instead of falling back to the userinfo endpoint. Client-submitted ID tokens on `signIn.social` and `linkSocial` are refused with `ID_TOKEN_NOT_SUPPORTED`. Without this option, ID tokens can use any asymmetric algorithm that discovery lists, or any asymmetric algorithm when discovery publishes no list, and HMAC-signed ID tokens are rejected even if discovery lists them.
+This option requires `discoveryUrl` and a `clientSecret` of at least 32, 48, or 64 bytes for `HS256`, `HS384`, or `HS512`. Otherwise, initialization fails.
 
 ```ts
 genericOAuth({
@@ -277,7 +273,7 @@ genericOAuth({
 ```
 
 <Callout type="warn">
-  With an HMAC algorithm, anyone who holds `clientSecret` can mint valid ID tokens for this provider. Use it only for a confidential client registered with that algorithm, and keep `clientSecret` on the server. Better Auth refuses client-submitted ID tokens for HMAC providers and verifies them only on the authorization-code callback.
+  Anyone who holds `clientSecret` can create valid ID tokens for this provider. Use this option only for a confidential client registered with that algorithm, and keep `clientSecret` on the server.
 </Callout>
 
 **disableIdTokenNonceBinding**: (Optional) Turn off OIDC `nonce` binding for a discovery provider's `id_token`. Binding is on by default and rejects an `id_token` that does not echo the server-generated `nonce` (OIDC Core 1.0 §3.1.3.7). Set this to `true` only for providers that do not return the `nonce` claim in the authorization-code flow; it removes `id_token` replay protection for the provider.
