@@ -269,11 +269,15 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 					if (!keySets || keySets.length === 0) {
 						const isEmpty = options?.adapter?.getJwks
 							? true
-							: (await (
-									await getCurrentAdapter(ctx.context.adapter)
-								).count({
-									model: "jwks",
-								})) === 0;
+							: (
+									await (
+										await getCurrentAdapter(ctx.context.adapter)
+									).findMany<{ id: string }>({
+										model: "jwks",
+										select: ["id"],
+										limit: 1,
+									})
+								).length === 0;
 						if (isEmpty) {
 							await createJwk(ctx, options);
 						}
