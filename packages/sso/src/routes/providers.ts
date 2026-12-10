@@ -1186,10 +1186,6 @@ const MAX_MIGRATION_BATCH_SIZE = 1000;
 
 const migrateSSOClientSecretsBodySchema = z.object({
 	/**
-	 * Report what would change without writing.
-	 */
-	dryRun: z.boolean().optional(),
-	/**
 	 * Providers to scan in this call. Defaults to 100, at most 1000.
 	 */
 	limit: z.number().int().min(1).max(MAX_MIGRATION_BATCH_SIZE).optional(),
@@ -1206,7 +1202,7 @@ type ClientSecretMigrationFailure = {
 
 /**
  * Stores every OIDC client secret the way `storeClientSecret` is currently
- * set, including re-encrypting with the current Better Auth secret version.
+ * set.
  * Server only. Call it repeatedly with `nextCursor` until it returns `null`.
  */
 export const migrateSSOClientSecrets = (options?: SSOOptions) => {
@@ -1217,21 +1213,18 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 		},
 		async (ctx) => {
 			const limit = ctx.body.limit ?? DEFAULT_MIGRATION_BATCH_SIZE;
-			const dryRun = ctx.body.dryRun ?? false;
-			if (!dryRun) {
-				// The row lock only holds inside a real transaction. Without one, a
-				// concurrent update could be overwritten by the migrated snapshot.
-				assertSSONativeTransactionSupport(ctx.context.adapter, {
-					code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_NATIVE_TRANSACTIONS",
-					message:
-						"Migrating SSO client secrets requires a database adapter with native transaction support",
-				});
-				await assertSSOAsyncContextSupport({
-					code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_ASYNC_CONTEXT",
-					message:
-						"Migrating SSO client secrets requires database transaction async context support",
-				});
-			}
+			// The row lock only holds inside a real transaction. Without one, a
+			// concurrent update could be overwritten by the migrated snapshot.
+			assertSSONativeTransactionSupport(ctx.context.adapter, {
+				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_NATIVE_TRANSACTIONS",
+				message:
+					"Migrating SSO client secrets requires a database adapter with native transaction support",
+			});
+			await assertSSOAsyncContextSupport({
+				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_ASYNC_CONTEXT",
+				message:
+					"Migrating SSO client secrets requires database transaction async context support",
+			});
 			const providers = await ctx.context.adapter.findMany<SSOProviderRecord>({
 				model: "ssoProvider",
 				where: ctx.body.cursor
@@ -1254,7 +1247,6 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 						ctx.context,
 						options,
 						provider,
-						dryRun,
 					);
 				} catch (error) {
 					outcome =
@@ -1290,17 +1282,7 @@ async function migrateProviderClientSecret(
 	context: AuthContext,
 	options: SSOOptions | undefined,
 	provider: SSOProviderRecord,
-	dryRun: boolean,
 ): Promise<"migrated" | "unchanged" | "invalid_config"> {
-	if (dryRun) {
-		const result = await migrateOIDCConfig(
-			context,
-			options,
-			provider.oidcConfig as string | null | undefined,
-			provider.providerId,
-		);
-		return result.status;
-	}
 	return runWithTransaction(context.adapter, async () => {
 		// Re-read under the row lock so a concurrent update is not overwritten.
 		const locked = await lockSSOProviderRow(context, provider);

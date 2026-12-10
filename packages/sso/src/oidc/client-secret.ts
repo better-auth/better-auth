@@ -2,7 +2,6 @@ import type { AuthContext } from "@better-auth/core";
 import { APIError } from "better-auth/api";
 import {
 	deriveEncryptionKey,
-	parseEnvelope,
 	symmetricDecrypt,
 	symmetricEncrypt,
 } from "better-auth/crypto";
@@ -178,24 +177,18 @@ export async function serializeOIDCConfig(
 
 /**
  * Whether a stored client secret is already in the form `storeClientSecret`
- * selects, including the current Better Auth secret version.
+ * selects.
  */
 function isStoredAsConfigured(
-	context: SecretContext,
 	options: SSOOptions | undefined,
 	stored: unknown,
 ): boolean {
 	const method = options?.storeClientSecret ?? "plain";
 	if (typeof stored === "string") return method === "plain";
 	if (!isStoredClientSecret(stored) || method === "plain") return false;
-	if (typeof method === "object") return stored.codec === "custom";
-	if (stored.codec !== "better-auth") return false;
-	const key = context.secretConfig;
-	const envelope = parseEnvelope(stored.value);
-	// A single secret reads only bare ciphertext, not a versioned envelope.
-	return typeof key === "string"
-		? envelope === null
-		: envelope?.version === key.currentVersion;
+	return (
+		stored.codec === (typeof method === "object" ? "custom" : "better-auth")
+	);
 }
 
 /**
@@ -228,7 +221,7 @@ export async function migrateOIDCConfig(
 		clientSecret === undefined ||
 		clientSecret === null ||
 		clientSecret === "" ||
-		isStoredAsConfigured(context, options, clientSecret)
+		isStoredAsConfigured(options, clientSecret)
 	) {
 		return { status: "unchanged" };
 	}

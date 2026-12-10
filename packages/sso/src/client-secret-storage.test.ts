@@ -3,7 +3,7 @@ import { memoryAdapter } from "better-auth/adapters/memory";
 import { getTestInstance } from "better-auth/test";
 import { exportJWK, generateKeyPair } from "jose";
 import { OAuth2Server } from "oauth2-mock-server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { sso } from ".";
 import { ssoClient } from "./client";
 import type { SSOOptions } from "./types";
@@ -532,16 +532,12 @@ describe("storeClientSecret", () => {
 });
 
 describe("migrateSSOClientSecrets", () => {
-	const SECRET_V1 = "migration-secret-version-1-0123456789";
-	const SECRET_V2 = "migration-secret-version-2-0123456789";
-
 	async function registerProviders(
 		db: Record<string, Record<string, unknown>[]>,
 		options: SSOOptions,
 		providers: Array<{ providerId: string; clientSecret: string }>,
-		secrets?: Array<{ version: number; value: string }>,
 	) {
-		const instance = await createInstance(db, options, { secrets });
+		const instance = await createInstance(db, options);
 		const { headers } = await instance.signInWithTestUser();
 		for (const { providerId, clientSecret } of providers) {
 			await instance.auth.api.registerSSOProvider({
@@ -597,48 +593,7 @@ describe("migrateSSOClientSecrets", () => {
 		expect(tokenRequestSecrets).toEqual(["second-secret"]);
 	});
 
-	it("re-encrypts with the current secret version so a retired version can be removed", async () => {
-		tokenRequestSecrets = [];
-		const db = createDatabase();
-		await registerProviders(
-			db,
-			{ storeClientSecret: "encrypted" },
-			[{ providerId: "rotated-provider", clientSecret: "rotated-secret" }],
-			[{ version: 1, value: SECRET_V1 }],
-		);
-		const storedValue = () =>
-			JSON.parse(storedOIDCConfig(db, "rotated-provider")).clientSecret
-				.value as string;
-		expect(storedValue().startsWith("$ba$1$")).toBe(true);
-
-		const rotated = await createInstance(
-			db,
-			{ storeClientSecret: "encrypted" },
-			{
-				disableTestUser: true,
-				secrets: [
-					{ version: 2, value: SECRET_V2 },
-					{ version: 1, value: SECRET_V1 },
-				],
-			},
-		);
-		expect(
-			await rotated.auth.api.migrateSSOClientSecrets({ body: {} }),
-		).toMatchObject({ migrated: 1, failed: [] });
-		expect(storedValue().startsWith("$ba$2$")).toBe(true);
-
-		const retired = await createInstance(
-			db,
-			{ storeClientSecret: "encrypted" },
-			{ disableTestUser: true, secrets: [{ version: 2, value: SECRET_V2 }] },
-		);
-		expect(await signInThroughProvider(retired, "rotated-provider")).toContain(
-			"/dashboard",
-		);
-		expect(tokenRequestSecrets).toEqual(["rotated-secret"]);
-	});
-
-	it("reports unreadable secrets, pages with a cursor, and writes nothing in a dry run", async () => {
+	it("reports unreadable secrets and pages with a cursor", async () => {
 		const db = createDatabase();
 		await registerProviders(db, { storeClientSecret: "plain" }, [
 			{ providerId: "a-custom-provider", clientSecret: "custom-secret" },
@@ -658,20 +613,6 @@ describe("migrateSSOClientSecrets", () => {
 			{ storeClientSecret: "encrypted" },
 			{ disableTestUser: true },
 		);
-		const dryRun = await encrypted.auth.api.migrateSSOClientSecrets({
-			body: { dryRun: true },
-		});
-		expect(dryRun).toEqual({
-			scanned: 2,
-			migrated: 1,
-			unchanged: 0,
-			failed: [
-				{ providerId: "a-custom-provider", reason: "unreadable_secret" },
-			],
-			nextCursor: null,
-		});
-		expect(db.ssoProvider!.map((row) => row.oidcConfig)).toEqual(before);
-
 		const firstPage = await encrypted.auth.api.migrateSSOClientSecrets({
 			body: { limit: 1 },
 		});
@@ -727,39 +668,7 @@ describe("migrateSSOClientSecrets", () => {
 		expect(tokenRequestSecrets).toEqual(["decrypted-secret"]);
 	});
 
-	it("reports versioned ciphertext a single secret cannot read and malformed configs", async () => {
-		const db = createDatabase();
-		await registerProviders(
-			db,
-			{ storeClientSecret: "encrypted" },
-			[{ providerId: "versioned-provider", clientSecret: "versioned-secret" }],
-			[{ version: 1, value: SECRET_V1 }],
-		);
-		db.ssoProvider!.push({
-			...db.ssoProvider![0]!,
-			id: "array-provider-id",
-			providerId: "array-provider",
-			oidcConfig: "[]",
-		});
-
-		const singleSecret = await createInstance(
-			db,
-			{ storeClientSecret: "encrypted" },
-			{ disableTestUser: true },
-		);
-		expect(
-			await singleSecret.auth.api.migrateSSOClientSecrets({ body: {} }),
-		).toMatchObject({
-			migrated: 0,
-			unchanged: 0,
-			failed: [
-				{ providerId: "array-provider", reason: "invalid_config" },
-				{ providerId: "versioned-provider", reason: "unreadable_secret" },
-			],
-		});
-	});
-
-	it("refuses to write without native transactions but still runs a dry run", async () => {
+	it("refuses to write without native transactions", async () => {
 		const db = createDatabase();
 		await registerProviders(db, { storeClientSecret: "plain" }, [
 			{ providerId: "untransacted-provider", clientSecret: "plain-secret" },
@@ -783,14 +692,50 @@ describe("migrateSSOClientSecrets", () => {
 				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_NATIVE_TRANSACTIONS",
 			},
 		});
-		expect(
-			await encrypted.auth.api.migrateSSOClientSecrets({
-				body: { dryRun: true },
-			}),
-		).toMatchObject({ migrated: 1 });
 		expect(storedOIDCConfig(db, "untransacted-provider")).toContain(
 			"plain-secret",
 		);
+	});
+
+	it("keeps a secret updated after the provider page was read", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		await registerProviders(db, { storeClientSecret: "plain" }, [
+			{ providerId: "updated-provider", clientSecret: "stale-secret" },
+		]);
+		const encrypted = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+		const context = await encrypted.auth.$context;
+		const findMany = context.adapter.findMany;
+		context.adapter.findMany = async <T>(
+			args: Parameters<typeof findMany>[0],
+		) => {
+			const rows = await findMany<T>(args);
+			if (args.model === "ssoProvider") {
+				// A concurrent update lands after the page is read.
+				const row = db.ssoProvider![0]!;
+				db.ssoProvider![0] = {
+					...row,
+					oidcConfig: storedOIDCConfig(db, "updated-provider").replace(
+						"stale-secret",
+						"updated-secret",
+					),
+				};
+			}
+			return rows;
+		};
+
+		expect(
+			await encrypted.auth.api.migrateSSOClientSecrets({ body: {} }),
+		).toMatchObject({ migrated: 1 });
+		context.adapter.findMany = findMany;
+		expect(
+			await signInThroughProvider(encrypted, "updated-provider"),
+		).toContain("/dashboard");
+		expect(tokenRequestSecrets).toEqual(["updated-secret"]);
 	});
 
 	it("leaves secrets stored by custom functions to the key service", async () => {
