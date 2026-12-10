@@ -359,7 +359,19 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 
 			const pendingSchemaCheck = ctx.checkSchema?.();
-			if (pendingSchemaCheck) await pendingSchemaCheck;
+			if (pendingSchemaCheck) {
+				try {
+					await pendingSchemaCheck;
+				} catch (error) {
+					// Answer here so better-call's fallback does not also print the error
+					// on every request until the migration runs, bypassing the logger.
+					await onError(error);
+					return new Response(null, {
+						status: 500,
+						statusText: "Internal Server Error",
+					});
+				}
+			}
 
 			let currentRequest = req;
 
