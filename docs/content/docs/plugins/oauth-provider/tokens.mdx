@@ -304,7 +304,7 @@ oauthProvider({
 })
 ```
 
-In this mode, requests for `openid` are rejected with `invalid_scope` (at authorization, code exchange, refresh, and device authorization), `openid` is left out of default scopes, and the end-session endpoint cannot verify an `id_token_hint`.
+In this mode, `openid` is left out of default scopes, and requests for it are rejected with `invalid_scope` at authorization, code exchange, refresh, device authorization, and token issuance from extension grants. An authorization request with the `claims` parameter needs `openid`, so it returns `invalid_request`. The end-session endpoint cannot verify an `id_token_hint`.
 
 Before switching an existing deployment, remove `openid` from stored client `scopes`. Any existing refresh token that still carries `openid` fails with `invalid_scope` unless the client refreshes it with a narrowed `scope` that omits `openid` or the user signs in again. Existing encrypted secrets do not verify against a hash, so replace each stored value with the hash of its decrypted secret before switching, or rotate each client's secret after switching so the new secret is stored as a hash.
 
