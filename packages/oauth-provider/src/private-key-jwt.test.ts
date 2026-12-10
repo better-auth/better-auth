@@ -637,7 +637,7 @@ describe("private_key_jwt authentication", async () => {
 				baseURL: new URL(audience).origin,
 				clientId,
 				clientDiscoveryId: "ed25519-discovery",
-				fetchClientMetadataResource: vi.fn().mockResolvedValue(
+				fetchClientMetadataResource: vi.fn(async () =>
 					Response.json({
 						keys: [
 							{
