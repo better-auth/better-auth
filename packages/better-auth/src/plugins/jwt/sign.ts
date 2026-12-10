@@ -188,18 +188,22 @@ export async function resolveSigningKey(
 		// this is operationally tolerable but the contract is "at least
 		// one key per alg," not "exactly one." Tightening would require a
 		// transactional mint primitive on the adapter.
-		key = await retireIfDueLegacyKey(
-			ctx,
-			adapter,
-			options,
-			await adapter.getLatestKeyByAlg(ctx, overrides.signingAlgorithm),
+		const primaryAlg = getDefaultKeyAlg(options);
+		const preconfig = options?.jwks?.keyPairConfigs?.find(
+			(c) => c.alg === overrides.signingAlgorithm,
 		);
+		const isPrimary = primaryAlg === overrides.signingAlgorithm;
+		const latestForAlg = await adapter.getLatestKeyByAlg(
+			ctx,
+			overrides.signingAlgorithm,
+		);
+		// Retiring a key the plugin cannot replace would leave the algorithm
+		// without a signing key, so manually provisioned algorithms keep theirs.
+		key =
+			preconfig || isPrimary
+				? await retireIfDueLegacyKey(ctx, adapter, options, latestForAlg)
+				: latestForAlg;
 		if (!key) {
-			const primaryAlg = getDefaultKeyAlg(options);
-			const preconfig = options?.jwks?.keyPairConfigs?.find(
-				(c) => c.alg === overrides.signingAlgorithm,
-			);
-			const isPrimary = primaryAlg === overrides.signingAlgorithm;
 			if (preconfig || isPrimary) {
 				key = await createJwk(ctx, {
 					...options,

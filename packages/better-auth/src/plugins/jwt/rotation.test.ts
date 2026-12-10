@@ -825,6 +825,49 @@ describe("jwt rotation - keys created before rotationInterval", () => {
 		expect(replacementRow!.expiresAt!.getTime()).toBeGreaterThan(afterSign);
 	});
 
+	it("keeps signing with a due provisioned key for an algorithm the plugin cannot mint", async () => {
+		const jwtOptions = {
+			jwks: {
+				keyPairConfig: { alg: "EdDSA" },
+				rotationInterval: 24 * 60 * 60,
+				gracePeriod: 60 * 60,
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+		const template = await mintTemplateKey(endpointCtx, {
+			jwks: { keyPairConfig: { alg: "ES256" } },
+		});
+		const provisionedEs256 = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: template.publicKey,
+				privateKey: template.privateKey,
+				alg: "ES256",
+				crv: template.crv,
+				createdAt: new Date(Date.now() - 2 * DAY),
+			},
+		});
+
+		const sign = () =>
+			signJWT(endpointCtx, {
+				options: jwtOptions,
+				payload: { sub: "user1" },
+				signingAlgorithm: "ES256",
+			});
+
+		expect(decodeProtectedHeader(await sign()).kid).toBe(provisionedEs256.id);
+		expect(decodeProtectedHeader(await sign()).kid).toBe(provisionedEs256.id);
+		const row = await ctx.adapter.findOne<Jwk>({
+			model: "jwks",
+			where: [{ field: "id", value: provisionedEs256.id }],
+		});
+		expect(row?.expiresAt ?? null).toBeNull();
+	});
+
 	it("signs with a due legacy key without retiring it when signingKeyId is pinned", async () => {
 		const jwtOptions = {
 			jwks: {
