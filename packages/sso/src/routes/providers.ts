@@ -447,6 +447,12 @@ async function isOrgAdmin(
 	return member ? hasOrgAdminRole(member) : false;
 }
 
+/**
+ * Organization ids sent in one `in` query. Keeps the bound parameters well
+ * below database limits such as SQLite's 999 and SQL Server's 2,100.
+ */
+const ORGANIZATION_ID_BATCH_SIZE = 100;
+
 async function batchCheckOrgAdmin(
 	ctx: {
 		context: AuthContext;
@@ -578,19 +584,29 @@ export const listSSOProviders = (options?: SSOOptions) => {
 			if (ctx.context.hasPlugin("organization")) {
 				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId);
 
-				const orgAccessibleProviders =
-					adminOrgIds.size === 0
-						? []
-						: await findAllRows<SSOProviderRecord>(ctx.context.adapter, {
-								model: "ssoProvider",
-								where: [
-									{
-										field: "organizationId",
-										value: [...adminOrgIds],
-										operator: "in",
-									},
-								],
-							});
+				const adminOrgIdList = [...adminOrgIds];
+				const orgAccessibleProviders: SSOProviderRecord[] = [];
+				for (
+					let start = 0;
+					start < adminOrgIdList.length;
+					start += ORGANIZATION_ID_BATCH_SIZE
+				) {
+					orgAccessibleProviders.push(
+						...(await findAllRows<SSOProviderRecord>(ctx.context.adapter, {
+							model: "ssoProvider",
+							where: [
+								{
+									field: "organizationId",
+									value: adminOrgIdList.slice(
+										start,
+										start + ORGANIZATION_ID_BATCH_SIZE,
+									),
+									operator: "in",
+								},
+							],
+						})),
+					);
+				}
 
 				accessibleProviders = [
 					...userProviders.filter((p) => !p.organizationId),
