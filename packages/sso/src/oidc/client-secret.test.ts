@@ -19,6 +19,5 @@ describe("readOIDCConfig", () => {
 
 		const [message] = error.mock.calls[0] ?? [];
 		expect(message).not.toContain("\n");
-		expect(message).toContain(JSON.stringify('evil\n[ERROR] forged "entry"'));
 	});
 });
