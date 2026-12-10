@@ -376,10 +376,14 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		const currentAdapter = await getCurrentAdapter(adapter);
-		const entitiesToDelete = await findAllRows<T>(currentAdapter, {
-			model,
-			where,
-		});
+		// The rows are read only to pass to delete hooks.
+		const hasDeleteHooks = hooksEntries.some(
+			({ hooks }) =>
+				hooks[model]?.delete?.before || hooks[model]?.delete?.after,
+		);
+		const entitiesToDelete = hasDeleteHooks
+			? await findAllRows<T>(currentAdapter, { model, where })
+			: [];
 
 		for (const entity of entitiesToDelete) {
 			for (const { source, hooks } of hooksEntries) {
