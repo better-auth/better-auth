@@ -1136,7 +1136,7 @@ A [`clientAuthentication` strategy](/docs/plugins/oauth-provider/reference#provi
 When the subject token is DPoP-bound, the rules depend on who exchanges it:
 
 * **The client the token was issued to** must prove the same key. It sends a proof signed by that key, as it does for a refresh, or its `clientAuthentication` strategy returns that key as `confirmation`. The exchanged token stays bound to that key. A request with neither a proof nor a `confirmation` fails with `invalid_dpop_proof`. So does a proof or `confirmation` with another key.
-* **A resource server of the token's audience**, such as the MCP server that received it, does not hold the client's key. It sends its own proof, or its `clientAuthentication` strategy returns a `confirmation`, and the exchanged token is bound to that key. A request with neither fails with `invalid_dpop_proof`.
+* **A resource server of the token's audience**, such as the MCP server that received it, does not hold the client's key. It sends its own proof, or its `clientAuthentication` strategy returns a `confirmation`, and the exchanged token is bound to that key. A request with neither fails with `invalid_dpop_proof`, unless `allowBearerDowngrade` is set.
 
 A subject token can also be bound by another mechanism, such as an mTLS certificate in `cnf["x5t#S256"]` that came from a strategy's `confirmation`. When the client the token was issued to exchanges it, its strategy must return the same `confirmation` again. The exchanged token then stays bound to that certificate. The exchange fails with `invalid_request` in any of these cases:
 
@@ -1161,7 +1161,7 @@ oauthTokenExchange({
 });
 ```
 
-A bearer token works for anyone who holds it, so use this only when the resource server keeps exchanged tokens as safe as its own credentials. A proof is still required when the resource server is registered with `dpop_bound_access_tokens: true`, or when the target resource sets `dpopBoundAccessTokensRequired: true`.
+A bearer token works for anyone who holds it, so use this only when the resource server keeps exchanged tokens as safe as its own credentials. The exchanged token must still be DPoP-bound when the resource server is registered with `dpop_bound_access_tokens: true`, or when the target resource sets `dpopBoundAccessTokensRequired: true`. The resource server then sends a proof, or its strategy returns a DPoP key (`jkt`) as `confirmation`.
 
 To refuse a resource server's exchange of a sender-constrained token entirely, accept such a subject token, such as a DPoP-bound one, only from the client it was issued to:
 
@@ -1183,7 +1183,7 @@ The provider applies these rules to every exchange, before your `allowExchange` 
 | The client is registered for the token-exchange grant and is confidential, or is a public client allowed by [`publicClients`](#exchange-as-a-public-client)         | Someone who only holds a leaked token cannot exchange it                                                                              |
 | The subject token is an access token this server issued to a user                                                                                                   | Tokens from other issuers and machine tokens from `client_credentials` are rejected                                                   |
 | The subject token carries no `authorization_details`                                                                                                                | The exchanged token would drop the details the user approved, which the resource server must receive (RFC 9396 §9)                    |
-| The client is the subject token's client, or is listed in `serverClientIds` of a resource in the token's audience                                                   | A client cannot exchange a token that was never sent to it. Linking a client to a resource does not make it a server of that resource |
+| The client is the subject token's client, or is a confidential client listed in `serverClientIds` of a resource in the token's audience                             | A client cannot exchange a token that was never sent to it. Linking a client to a resource does not make it a server of that resource |
 | A client that exchanges its own sender-constrained token proves the same binding: the same DPoP key, or the same strategy `confirmation`                            | An exchange cannot remove or replace the client's binding                                                                             |
 | A resource server that exchanges another client's sender-constrained token proves its own DPoP key or strategy `confirmation`, unless `allowBearerDowngrade` is set | An exchange cannot turn a sender-constrained token into a bearer token                                                                |
 | The requested scopes are a subset of the subject token's scopes and the client's registered scopes. `openid` and `offline_access` are never exchanged               | An exchange cannot add access. An exchange is not a sign-in                                                                           |

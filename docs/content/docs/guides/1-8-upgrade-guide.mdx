@@ -28,7 +28,7 @@ Some areas change behavior or types. Use this table to choose the sections that 
 
 ## Schema changes
 
-Only the OAuth provider plugins add columns in 1.8. Every `oauthProvider()` setup needs them, even when the feature that uses a column is off. Every new column is optional, so no data step is needed. Other projects can skip this section.
+Only the OAuth provider plugins add columns in 1.8. Every `oauthProvider()` setup needs them, even when the feature that uses a column is off. Every new column is optional. The only data step applies if a resource server introspects or exchanges tokens issued to other clients: list it in `serverClientIds`, as [Resource servers are listed on the resource](#resource-servers-are-listed-on-the-resource) describes. Other projects can skip this section.
 
 * `oauthProvider()` adds:
   * `acr`, `amr`, and `grantId` on `oauthRefreshToken`

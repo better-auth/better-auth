@@ -331,6 +331,8 @@ await auth.api.adminUpdateOAuthResource({
 });
 ```
 
+An update replaces the whole `serverClientIds` list, so include every resource server that should stay listed.
+
 Linking a client to a resource, through `resources` at registration or `adminLinkClientResource`, lets the client request tokens for that resource. It does not let the client introspect tokens issued to other clients. Any caller that is neither the token's client nor a listed resource server gets `{ active: false }`, the same response as for an unknown or expired token. Only the client that requested a refresh token can introspect it.
 
 An access token tied to a session is reported inactive once that session ends. A refresh token without `offline_access` that was issued in a session is tied to that session too: it is reported inactive once the session expires or is deleted, and Better Auth revokes it at sign-out. Device authorization and [CIBA](/docs/plugins/ciba) tokens have no associated session. A refresh token can lose `offline_access` when a refresh narrows its scopes. A refresh token with `offline_access` stays active after its session ends, until it expires or is revoked, and its response omits `sid`. See [Back-channel logout](/docs/plugins/oauth-provider/openid-connect#back-channel-logout).

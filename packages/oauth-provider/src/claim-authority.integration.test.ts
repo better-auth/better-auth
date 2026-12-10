@@ -163,7 +163,7 @@ async function bootHarness(
 		});
 	};
 
-	/** Lists `clientId` in the resource's `serverClientIds`. */
+	/** Sets the resource's `serverClientIds` to `[clientId]`, replacing any earlier list. */
 	const designateResourceServer = async (
 		clientId: string,
 		identifier: string,
