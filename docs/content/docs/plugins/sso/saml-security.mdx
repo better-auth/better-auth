@@ -11,7 +11,7 @@ The ACS endpoint, `{baseURL}/sso/saml2/sp/acs/{providerId}`, runs these checks o
 2. **One assertion**: the response must contain exactly one assertion.
 3. **Decryption algorithms**: when the assertion is encrypted, its key-encryption and data-encryption algorithms must be allowed before decryption uses the SP private key.
 4. **Signature**: the response or assertion signature must verify against the IdP certificate. When the provider sets `wantAssertionsSigned`, the assertion must carry its own signature as well ([Metadata §2.4.4](https://docs.oasis-open.org/security/saml/v2.0/saml-metadata-2.0-os.pdf)).
-5. **Signature algorithms**: the response's signature algorithm must be allowed.
+5. **Signature and digest algorithms**: the signature and digest algorithms on the verified response and assertion XML signatures (and `SigAlg` when present) must be allowed.
 6. **Timestamps**: the assertion may contain at most one `Conditions` element ([SAML Core §2.5](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf)). The current time must not be past the bearer `SubjectConfirmationData` `NotOnOrAfter`, and must fall within the `Conditions` `NotBefore` and `NotOnOrAfter` that the assertion sets. `requireTimestamps` decides whether `Conditions` must set them.
 7. **Audience, recipient, and destination**: the response must be addressed to this service provider and its ACS URL ([Profiles §4.1.4.2](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)).
 8. **InResponseTo**: the response must answer an AuthnRequest this server sent, using the `InResponseTo` on the verified assertion's bearer `SubjectConfirmationData`, or the response's `InResponseTo` when the confirmation has none, unless IdP-initiated SSO is allowed or `enableInResponseToValidation` is `false`.
@@ -91,16 +91,16 @@ sso({
 
 ## Algorithm validation
 
-Algorithm validation flags weak algorithms, such as RSA-SHA1, RSA 1.5, and 3DES, and can reject them. It also rejects unknown signature and digest algorithms. For encrypted assertions, Better Auth checks the key-encryption and data-encryption algorithms declared on `EncryptedAssertion` before decryption uses the SP private key ([XML Encryption 1.1 §5.4.1](https://www.w3.org/TR/xmlenc-core1/)). Registration and provider updates check the config's `signatureAlgorithm` and `digestAlgorithm`, and a rejected value fails the request with a 400 error.
+Algorithm validation flags weak algorithms, such as RSA-SHA1, SHA-1, RSA 1.5, and 3DES, and can reject them. It also rejects unknown signature and digest algorithms. For HTTP-POST responses, Better Auth checks every `SignatureMethod` and `Reference` `DigestMethod` on the XML signatures covering the verified `Response` and `Assertion` (after decryption when the assertion is encrypted), in addition to checking `SigAlg` when present. For encrypted assertions, Better Auth checks the key-encryption and data-encryption algorithms declared on `EncryptedAssertion` before decryption uses the SP private key ([XML Encryption 1.1 §5.4.1](https://www.w3.org/TR/xmlenc-core1/)). Registration and provider updates check the config's `signatureAlgorithm` and `digestAlgorithm`, and a rejected value fails the request with a 400 error.
 
 Configure each IdP to sign with RSA-SHA256 or stronger and, when it encrypts assertions, to use RSA-OAEP and AES-GCM.
 
-| Kind            | Accepted                                     | Deprecated |
-| --------------- | -------------------------------------------- | ---------- |
-| Signature       | RSA and ECDSA with SHA-256, SHA-384, SHA-512 | RSA-SHA1   |
-| Digest          | SHA-256, SHA-384, SHA-512                    | SHA-1      |
-| Key encryption  | RSA-OAEP                                     | RSA 1.5    |
-| Data encryption | AES-CBC, AES-GCM                             | 3DES       |
+| Kind            | Accepted                                                                  | Deprecated |
+| --------------- | ------------------------------------------------------------------------- | ---------- |
+| Signature       | RSA and ECDSA with SHA-256, SHA-384, or SHA-512, and RSA-PSS with SHA-256 | RSA-SHA1   |
+| Digest          | SHA-256, SHA-384, SHA-512                                                 | SHA-1      |
+| Key encryption  | RSA-OAEP                                                                  | RSA 1.5    |
+| Data encryption | AES-CBC, AES-GCM                                                          | 3DES       |
 
 To control what happens when a deprecated algorithm appears, set `algorithms.onDeprecated`:
 

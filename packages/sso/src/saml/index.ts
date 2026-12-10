@@ -9,6 +9,7 @@ export {
 	validateConfigAlgorithms,
 	validateSAMLEncryptionAlgorithms,
 	validateSAMLSignatureAlgorithm,
+	validateSAMLXmlSignatureAlgorithms,
 } from "./algorithms";
 export {
 	validateSingleAssertion,
