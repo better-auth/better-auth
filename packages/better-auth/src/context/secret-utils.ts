@@ -1,5 +1,6 @@
 import type { SecretConfig } from "@better-auth/core";
 import type { createLogger } from "@better-auth/core/env";
+import { isProduction } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import { DEFAULT_SECRET } from "../utils/constants";
 
@@ -66,6 +67,11 @@ export function validateSecretsArray(
 		if (!s.value) {
 			throw new BetterAuthError(
 				`Empty secret value for version ${version} in \`secrets\`.`,
+			);
+		}
+		if (isProduction && s.value === DEFAULT_SECRET) {
+			throw new BetterAuthError(
+				`You are using the default secret for version ${version}. Replace it in \`secrets\` or \`BETTER_AUTH_SECRETS\`.`,
 			);
 		}
 		if (seen.has(version)) {

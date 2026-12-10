@@ -828,9 +828,11 @@ describe("delete user", async () => {
 			},
 		});
 
-		// Only the revocation cutoff remains after deleting all sessions.
 		expect(store.get(`active-sessions-${userId}`)).toBeUndefined();
-		expect([...store.keys()]).toEqual([`revoked-sessions-before-${userId}`]);
+		expect([...store.keys()].sort()).toEqual([
+			`revoked-sessions-before-${userId}`,
+			`revoked-sessions-gen-${userId}`,
+		]);
 	});
 
 	it("should delete with verification flow and password", async () => {

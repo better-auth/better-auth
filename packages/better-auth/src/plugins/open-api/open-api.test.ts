@@ -439,6 +439,35 @@ describe("open-api", async () => {
 		expect(schemas["User"]!.required).toContain("scores");
 	});
 
+	it("should map enum additionalFields to OpenAPI string enums", async () => {
+		const { auth } = await getTestInstance(
+			{
+				plugins: [openAPI()],
+				user: {
+					additionalFields: {
+						plan: {
+							type: ["free", "pro"],
+							required: false,
+							input: false,
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const schema = await auth.api.generateOpenAPISchema();
+		const schemas = schema.components.schemas as Record<
+			string,
+			{ properties: Record<string, unknown> }
+		>;
+
+		expect(schemas["User"]!.properties.plan).toEqual({
+			type: "string",
+			enum: ["free", "pro"],
+			readOnly: true,
+		});
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10430
 	 */

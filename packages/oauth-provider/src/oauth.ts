@@ -18,6 +18,7 @@ import * as z from "zod";
 import type { AuthorizeEndpointSettings } from "./authorize";
 import { authorizeEndpoint, authorizeRedirectOnError } from "./authorize";
 import { claimsRequestParameterSchema } from "./claims-request";
+import { assertValidAssertionSigningAlgorithms } from "./client-jwks";
 import { consentEndpoint } from "./consent";
 import { continueEndpoint } from "./continue";
 import {
@@ -248,6 +249,10 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		throw new BetterAuthError(
 			"pairwiseSecret must be at least 32 characters long for adequate HMAC-SHA256 security",
 		);
+	}
+
+	if (opts.assertionSigningAlgorithms) {
+		assertValidAssertionSigningAlgorithms(opts.assertionSigningAlgorithms);
 	}
 
 	// TODO: device_code grant also allows for refresh tokens
@@ -650,7 +655,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						const query = ctx.body.oauth_query;
 						const isValid = await verifyOAuthQueryParams(
 							query,
-							ctx.context.secret,
+							ctx.context.secretConfig,
 						);
 						if (!isValid) {
 							throw new APIError("BAD_REQUEST", {

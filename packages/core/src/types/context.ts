@@ -109,6 +109,22 @@ export type CookieCacheSigner = {
 	} | null>;
 };
 
+export type UserWriteOptions = {
+	/**
+	 * Runs after every `before` database hook has merged its changes and
+	 * immediately before the user row is written. Throwing aborts the write;
+	 * returning an object replaces the write payload with the normalized data.
+	 */
+	validateWrite?:
+		| ((
+				data: Record<string, unknown>,
+		  ) =>
+				| Record<string, unknown>
+				| void
+				| Promise<Record<string, unknown> | void>)
+		| undefined;
+};
+
 export interface InternalAdapter<
 	_Options extends BetterAuthOptions = BetterAuthOptions,
 > {
@@ -127,6 +143,7 @@ export interface InternalAdapter<
 		 * runs the `user.validateUserInfo` gate.
 		 */
 		source: UserProvisioningSource,
+		options?: UserWriteOptions | undefined,
 	): Promise<T & User>;
 
 	createAccount<T extends Record<string, any>>(
@@ -159,12 +176,11 @@ export interface InternalAdapter<
 		storageOptions?:
 			| {
 					/**
-					 * Write the secondary-storage copy only after the current
-					 * transaction commits, so a rollback can't leave it cached.
-					 * Ignored when secondary storage is the session store
-					 * (`storeSessionInDatabase` off or `preserveSessionInDatabase`
-					 * on): the write then stays inside the transaction so a failure
-					 * rolls it back.
+					 * Inside a transaction, the secondary-storage copy is always
+					 * published after commit, so a rollback can't leave it cached.
+					 * This option also makes a failed copy non-fatal when the
+					 * database can serve the session (`storeSessionInDatabase` on
+					 * and `preserveSessionInDatabase` off).
 					 */
 					deferSecondaryStorageWrites?: boolean | undefined;
 			  }
@@ -239,6 +255,7 @@ export interface InternalAdapter<
 	updateUser<T extends Record<string, any>>(
 		userId: string,
 		data: Partial<User> & Record<string, any>,
+		options?: UserWriteOptions | undefined,
 	): Promise<User & T>;
 
 	updateUserByEmail<T extends Record<string, any>>(
@@ -299,6 +316,12 @@ export interface InternalAdapter<
 	 * wins. The database path is atomic via the primary key. Secondary-storage-only
 	 * verification is not supported for reservation and runtime implementations
 	 * should fail closed unless verification is backed by the database.
+	 *
+	 * The marker commits outside any transaction opened with
+	 * `runWithTransaction`, so a rollback of the caller's work does not release
+	 * it. Reserve before opening a transaction: on a store with a single
+	 * connection, a reservation inside a transaction waits for the connection
+	 * that transaction holds.
 	 */
 	reserveVerificationValue(data: {
 		identifier: string;
@@ -375,7 +398,13 @@ export type AuthContext<Options extends BetterAuthOptions = BetterAuthOptions> =
 	PluginContext<Options> &
 		InfoContext & {
 			options: Options;
+			/** @internal */
+			baseURLSource: "configured" | "dynamic-allowed" | "inferred";
 			trustedOrigins: string[];
+			/** @internal */
+			configuredTrustedOrigins: string[];
+			/** @internal Checks origins authorized by configuration. */
+			isConfiguredTrustedOrigin: (url: string) => boolean;
 			/**
 			 * Resolved list of trusted providers for account linking.
 			 * Populated from "account.accountLinking.trustedProviders" (supports static array or async function).

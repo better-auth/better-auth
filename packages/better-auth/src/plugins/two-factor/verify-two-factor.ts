@@ -2,8 +2,8 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError } from "@better-auth/core/error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { getAuthoritativeSessionFromCtx } from "../../api";
-import { isSessionOutsideStore } from "../../api/state/session-source";
-import { expireCookie, setSessionCookie } from "../../cookies";
+import { expireCookie, getSignedCookie, setSessionCookie } from "../../cookies";
+import { getHmacKey } from "../../crypto/hmac-key";
 import { generateRandomString } from "../../crypto/random";
 import { parseUserOutput } from "../../db/schema";
 import {
@@ -25,21 +25,18 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 		throw APIError.from("UNAUTHORIZED", TWO_FACTOR_ERROR_CODES[errorKey]);
 	};
 
-	// Sessions built outside the store have no row to re-read. The API key is
-	// verified on every request instead.
-	const requestSession = ctx.context.session;
-	const session =
-		requestSession &&
-		(await isSessionOutsideStore(requestSession.session.token))
-			? requestSession
-			: await getAuthoritativeSessionFromCtx(ctx);
+	// API-key sessions have no store row to re-read. The key is verified on
+	// every request instead.
+	const session = await getAuthoritativeSessionFromCtx(ctx, {
+		allowOutsideStore: true,
+	});
 	if (!session) {
 		const twoFactorCookie = ctx.context.createAuthCookie(
 			TWO_FACTOR_COOKIE_NAME,
 		);
-		const signedTwoFactorCookie = await ctx.getSignedCookie(
+		const signedTwoFactorCookie = await getSignedCookie(
+			ctx,
 			twoFactorCookie.name,
-			ctx.context.secret,
 		);
 		if (!signedTwoFactorCookie) {
 			throw APIError.from(
@@ -69,9 +66,9 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
 			);
 		}
-		const dontRememberMe = await ctx.getSignedCookie(
+		const dontRememberMe = await getSignedCookie(
+			ctx,
 			ctx.context.authCookies.dontRememberToken.name,
-			ctx.context.secret,
 		);
 		return {
 			valid: async (ctx: GenericEndpointContext) => {
@@ -124,7 +121,7 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 					 */
 					const trustIdentifier = `trust-device-${generateRandomString(32)}`;
 					const token = await createHMAC("SHA-256", "base64urlnopad").sign(
-						ctx.context.secret,
+						await getHmacKey(ctx.context.secret),
 						`${user.id}!${trustIdentifier}`,
 					);
 					const trustRecord =

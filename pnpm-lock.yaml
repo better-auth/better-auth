@@ -189,14 +189,14 @@ settings:
 catalogs:
   default:
     '@better-auth/utils':
-      specifier: 0.5.2
-      version: 0.5.2
+      specifier: 0.5.3
+      version: 0.5.3
     '@better-fetch/fetch':
       specifier: 1.3.3
       version: 1.3.3
     better-call:
-      specifier: 1.4.6
-      version: 1.4.6
+      specifier: 1.4.7
+      version: 1.4.7
     nanostores:
       specifier: ^1.3.0
       version: 1.3.0
@@ -209,10 +209,10 @@ catalogs:
   peer:
     '@better-auth/utils':
       specifier: ^0.4.2 || ^0.5.0
-      version: 0.5.2
+      version: 0.5.3
     better-call:
       specifier: ~1.4.5
-      version: 1.4.6
+      version: 1.4.7
   react19:
     '@types/react':
       specifier: ^19.2.17
@@ -348,7 +348,7 @@ importers:
         version: 3.0.315(react@19.3.1)(zod@4.6.7)
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
@@ -1250,10 +1250,10 @@ importers:
     dependencies:
       '@better-auth/utils':
         specifier: catalog:peer
-        version: 0.5.2
+        version: 0.5.3
       better-call:
         specifier: catalog:peer
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       zod:
         specifier: 4.6.7
         version: 4.6.7
@@ -1293,7 +1293,7 @@ importers:
         version: link:../telemetry
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
@@ -1308,7 +1308,7 @@ importers:
         version: 7.10.1(prisma@7.10.1(@types/node@25.9.4)(@types/react-dom@19.2.3(@types/react@19.2.17))(@types/react@19.2.17)(magicast@0.5.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@6.0.3))(typescript@6.0.3)
       better-call:
         specifier: 'catalog:'
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       defu:
         specifier: ^6.1.4
         version: 6.1.7
@@ -1426,7 +1426,7 @@ importers:
     dependencies:
       better-call:
         specifier: catalog:peer
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
     devDependencies:
       '@better-auth/core':
         specifier: workspace:*
@@ -1472,7 +1472,7 @@ importers:
         version: link:../telemetry
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       '@clack/prompts':
         specifier: ^1.6.0
         version: 1.8.1
@@ -1561,7 +1561,7 @@ importers:
     devDependencies:
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
@@ -1582,7 +1582,7 @@ importers:
         version: 1.41.1
       better-call:
         specifier: 'catalog:'
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       jose:
         specifier: ^6.2.3
         version: 6.2.3
@@ -1603,7 +1603,7 @@ importers:
         version: link:../core
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       drizzle-orm:
         specifier: ^0.45.2
         version: 0.45.4
@@ -1618,13 +1618,13 @@ importers:
     dependencies:
       '@better-auth/utils':
         specifier: catalog:peer
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
       better-call:
         specifier: catalog:peer
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       conf:
         specifier: ^15.0.2
         version: 15.1.0
@@ -1668,7 +1668,7 @@ importers:
         version: link:../better-auth
       better-call:
         specifier: 'catalog:'
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       expo:
         specifier: ~58.0.26
         version: 58.0.26(@babel/core@7.29.7(supports-color@8.1.1))(react-native@0.88.1(@babel/core@7.29.7(supports-color@8.1.1))(react@19.3.1)(supports-color@8.1.1))(react@19.3.1)(supports-color@8.1.1)(typescript@6.0.3)
@@ -1713,7 +1713,7 @@ importers:
         version: link:../core
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       '@cloudflare/workers-types':
         specifier: ^4.20250121.0
         version: 4.20260226.1
@@ -1756,7 +1756,7 @@ importers:
         version: link:../better-auth
       better-call:
         specifier: 'catalog:'
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       tsdown:
         specifier: 'catalog:'
         version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
@@ -1768,7 +1768,7 @@ importers:
         version: link:../core
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       tsdown:
         specifier: 'catalog:'
         version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
@@ -1783,7 +1783,7 @@ importers:
         version: link:../core
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       mongodb:
         specifier: ^7.1.0
         version: 7.1.0
@@ -1798,7 +1798,7 @@ importers:
     dependencies:
       '@better-auth/utils':
         specifier: catalog:peer
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
@@ -1807,7 +1807,7 @@ importers:
         version: 2.2.0
       better-call:
         specifier: catalog:peer
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       jose:
         specifier: ^6.2.3
         version: 6.2.3
@@ -1835,7 +1835,7 @@ importers:
     dependencies:
       '@better-auth/utils':
         specifier: catalog:peer
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
@@ -1847,7 +1847,7 @@ importers:
         version: 13.3.3
       better-call:
         specifier: catalog:peer
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       zod:
         specifier: 4.6.7
         version: 4.6.7
@@ -1879,7 +1879,7 @@ importers:
         version: link:../core
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.2
+        version: 0.5.3
       tsdown:
         specifier: 'catalog:'
         version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
@@ -1970,7 +1970,7 @@ importers:
     dependencies:
       '@better-auth/utils':
         specifier: catalog:peer
-        version: 0.5.2
+        version: 0.5.3
       '@noble/hashes':
         specifier: ^2.2.0
         version: 2.2.0
@@ -1979,7 +1979,7 @@ importers:
         version: link:../better-auth
       better-call:
         specifier: catalog:peer
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       zod:
         specifier: 4.6.7
         version: 4.6.7
@@ -2010,7 +2010,7 @@ importers:
     dependencies:
       '@better-auth/utils':
         specifier: catalog:peer
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
@@ -2053,7 +2053,7 @@ importers:
         version: link:../better-auth
       better-call:
         specifier: 'catalog:'
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       body-parser:
         specifier: ^2.3.0
         version: 2.4.0(supports-color@7.2.0)
@@ -2087,7 +2087,7 @@ importers:
         version: link:../better-auth
       better-call:
         specifier: 'catalog:'
-        version: 1.4.6(zod@4.6.7)
+        version: 1.4.7(zod@4.6.7)
       stripe:
         specifier: ^23.0.0
         version: 23.0.0(@types/node@25.9.4)
@@ -2099,7 +2099,7 @@ importers:
     dependencies:
       '@better-auth/utils':
         specifier: catalog:peer
-        version: 0.5.2
+        version: 0.5.3
       '@better-fetch/fetch':
         specifier: 'catalog:'
         version: 1.3.3
@@ -2700,8 +2700,8 @@ packages:
     resolution: {integrity: sha512-c+xgSWboV2pdwXP67BUWDVRHi2BO5Q3KwxyFVs7taVTY+fsK47/L51ZXQoV9rozHJDNHvJ4v4WEsI/IlxV2l2A==}
     engines: {node: ^22.18.0 || >=24.11.0}
 
-  '@better-auth/utils@0.5.2':
-    resolution: {integrity: sha512-EGmQ2H+kKxmGoCZdRJTwQXQfTxN7N8x+ILYxRv42EscBNtHIyvSTRzeB/8GNfq26O3AK0ypqGhLc2cVQAyw7og==}
+  '@better-auth/utils@0.5.3':
+    resolution: {integrity: sha512-UnfEmnnjA7guhVS3Z4R4y1yOA1AZPoST/4W/BVTSQK3cEjnnmh7QEStC7cGMkV2J3jRS1EoyfnnohzatpC/nTw==}
 
   '@better-fetch/fetch@1.3.3':
     resolution: {integrity: sha512-U6SlDt/GUWtK2JAxS/NhdoYTEim+EL1G5byz2TUj83KjLZBUpYzb5SmX0aXaCnbGkAjFKnV/o/0+cyXMbEcqqg==}
@@ -8373,8 +8373,8 @@ packages:
     peerDependencies:
       better-auth: ^1.0.3
 
-  better-call@1.4.6:
-    resolution: {integrity: sha512-tJ3lkMFeQProwiuZiQApwgVmYmBfXM4sAP7HxMsnAFtl4NWZhamG+RGoMNgHwGYkmcB+3eWyo3vgt4sWUUSdQA==}
+  better-call@1.4.7:
+    resolution: {integrity: sha512-hcbbOADov4YJnKX3ZL3US1QuV5SRvsmAqQqUtqABvZvBR7+YjKCJBZ7MCaGS0fKHZzSmU334/mc/Vz4mwKWqsQ==}
     peerDependencies:
       zod: 4.6.7
     peerDependenciesMeta:
@@ -16567,7 +16567,7 @@ snapshots:
       '@babel/helper-string-parser': 8.0.6
       '@babel/helper-validator-identifier': 8.0.6
 
-  '@better-auth/utils@0.5.2':
+  '@better-auth/utils@0.5.3':
     dependencies:
       '@noble/hashes': 2.2.0
 
@@ -23220,9 +23220,9 @@ snapshots:
       mailchecker: 6.0.19
       validator: 13.15.26
 
-  better-call@1.4.6(zod@4.6.7):
+  better-call@1.4.7(zod@4.6.7):
     dependencies:
-      '@better-auth/utils': 0.5.2
+      '@better-auth/utils': 0.5.3
       '@better-fetch/fetch': 1.3.3
       rou3: 0.9.2
       set-cookie-parser: 3.1.2

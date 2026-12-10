@@ -36,7 +36,6 @@ import { isUserDelegatedScope } from "./oauthClient/client-credentials";
 import type { ResolvedResourcePolicy } from "./resources";
 import { resolveResourcePolicy } from "./resources";
 import { getSupportedClaims, STANDARD_CLAIM_NAMES } from "./standard-claims";
-import type { TokenHashDigest } from "./token-hash";
 import { computeTokenHash, resolveTokenHashDigest } from "./token-hash";
 import type {
 	Confirmation,
@@ -305,33 +304,6 @@ async function createJwtAccessToken(
 }
 
 /**
- * Computes an ID Token hash claim (`at_hash`, `c_hash`): hashes the token,
- * takes the left half, and base64url-encodes it.
- *
- * @see https://openid.net/specs/openid-connect-core-1_0.html#CodeIDToken
- * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
- */
-async function computeOidcHash(
-	token: string,
-	signingAlg: string,
-): Promise<string> {
-	// ML-DSA hashes with SHAKE256. Other algorithms keep the digest chosen from
-	// the algorithm name, which matches the draft for every built-in key type.
-	const mlDsaDigest = signingAlg.startsWith("ML-DSA-")
-		? resolveTokenHashDigest({ alg: signingAlg })
-		: undefined;
-	const digest: TokenHashDigest = mlDsaDigest ?? {
-		name:
-			signingAlg === "EdDSA" || signingAlg.endsWith("512")
-				? "SHA-512"
-				: signingAlg.endsWith("384")
-					? "SHA-384"
-					: "SHA-256",
-	};
-	return computeTokenHash(token, digest);
-}
-
-/**
  * Creates a user id token in code_authorization with scope of 'openid'
  * and hybrid/implicit (not yet implemented) flows
  */
@@ -378,7 +350,7 @@ async function createIdToken(
 		? "HS256"
 		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
 	const atHash = accessToken
-		? await computeOidcHash(accessToken, signingAlg)
+		? await computeTokenHash(accessToken, resolveTokenHashDigest(signingAlg))
 		: undefined;
 
 	const emitSid = Boolean(

@@ -1,4 +1,4 @@
-import type { BetterAuthOptions } from "@better-auth/core";
+import type { BetterAuthOptions, UserWriteOptions } from "@better-auth/core";
 import {
 	getCurrentAdapter,
 	queueAfterTransactionHook,
@@ -36,6 +36,7 @@ export function getWithHooks(
 					executeMainFn?: boolean;
 			  }
 			| undefined,
+		validateWrite?: UserWriteOptions["validateWrite"],
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
@@ -64,6 +65,11 @@ export function getWithHooks(
 					};
 				}
 			}
+		}
+
+		const validated = await validateWrite?.(actualData);
+		if (validated) {
+			actualData = validated as T;
 		}
 
 		let created: any = null;
@@ -112,6 +118,7 @@ export function getWithHooks(
 					onUpdated?: (updated: T) => Promise<void>;
 			  }
 			| undefined,
+		validateWrite?: UserWriteOptions["validateWrite"],
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
@@ -141,6 +148,11 @@ export function getWithHooks(
 					};
 				}
 			}
+		}
+
+		const validated = await validateWrite?.(actualData);
+		if (validated) {
+			actualData = validated;
 		}
 
 		const customUpdated = customUpdateFn?.fn
@@ -272,8 +284,9 @@ export function getWithHooks(
 		model: BaseModelNames,
 		customDeleteFn?:
 			| {
-					fn: (where: Where[]) => void | Promise<any>;
+					fn?: (where: Where[]) => void | Promise<unknown>;
 					executeMainFn?: boolean;
+					onDeleted?: () => Promise<void>;
 			  }
 			| undefined,
 	) {
@@ -308,9 +321,7 @@ export function getWithHooks(
 			}
 		}
 
-		const customDeleted = customDeleteFn
-			? await customDeleteFn.fn(where)
-			: null;
+		const customDeleted = (await customDeleteFn?.fn?.(where)) ?? null;
 
 		const shouldRunAdapterDelete =
 			!customDeleteFn || customDeleteFn.executeMainFn;
@@ -321,6 +332,10 @@ export function getWithHooks(
 						where,
 					})
 				: customDeleted;
+		const onDeletedError = await customDeleteFn?.onDeleted?.().then(
+			() => undefined,
+			(error: unknown) => ({ error }),
+		);
 
 		if (entityToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -343,6 +358,7 @@ export function getWithHooks(
 			}
 		}
 
+		if (onDeletedError) throw onDeletedError.error;
 		return deleted;
 	}
 
@@ -351,8 +367,9 @@ export function getWithHooks(
 		model: BaseModelNames,
 		customDeleteFn?:
 			| {
-					fn: (where: Where[]) => void | Promise<any>;
+					fn?: (where: Where[]) => void | Promise<unknown>;
 					executeMainFn?: boolean;
+					onDeleted?: () => Promise<void>;
 			  }
 			| undefined,
 	) {
@@ -385,9 +402,7 @@ export function getWithHooks(
 			}
 		}
 
-		const customDeleted = customDeleteFn
-			? await customDeleteFn.fn(where)
-			: null;
+		const customDeleted = (await customDeleteFn?.fn?.(where)) ?? null;
 
 		const deleted =
 			!customDeleteFn || customDeleteFn.executeMainFn
@@ -396,6 +411,10 @@ export function getWithHooks(
 						where,
 					})
 				: customDeleted;
+		const onDeletedError = await customDeleteFn?.onDeleted?.().then(
+			() => undefined,
+			(error: unknown) => ({ error }),
+		);
 
 		for (const entity of entitiesToDelete) {
 			for (const { source, hooks } of hooksEntries) {
@@ -419,6 +438,7 @@ export function getWithHooks(
 			}
 		}
 
+		if (onDeletedError) throw onDeletedError.error;
 		return deleted;
 	}
 

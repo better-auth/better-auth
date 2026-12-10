@@ -12,6 +12,7 @@ import {
 	decodeJwt,
 	exportJWK,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
 	SignJWT,
 } from "jose";
@@ -286,13 +287,18 @@ describe("jwt", async () => {
 				alg: "ES512",
 			},
 		},
+		/**
+		 * `n` lengths are the base64url form of a 3072-bit modulus.
+		 *
+		 * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+		 */
 		{
 			keyPairConfig: {
 				alg: "PS256",
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "PS256",
 			},
 		},
@@ -302,7 +308,7 @@ describe("jwt", async () => {
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "RS256",
 			},
 		},
@@ -1164,13 +1170,16 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		if (!token) {
 			throw new Error("Cookie-cache JWT not found");
 		}
+		// The stored RSA key signs RS256, so a PS256 header must not be honored.
+		const { alg: _, ...rsaPrivateJwk } = await exportJWK(rsaKey.privateKey);
+		const pssKey = await importJWK(rsaPrivateJwk, "PS256");
 		const headerSigned = await new SignJWT(decodeJwt(token))
 			.setProtectedHeader({
-				alg: "RS256",
+				alg: "PS256",
 				kid: "rsa-key-without-alg",
 				typ: SESSION_COOKIE_JWT_TYPE,
 			})
-			.sign(rsaKey.privateKey);
+			.sign(pssKey);
 		const ctx = { context: await auth.$context } as GenericEndpointContext;
 		const signer = createCookieCacheSigner(jwtOptions);
 
@@ -1290,4 +1299,22 @@ describe("jwt - unresolved issuer and audience", async () => {
 			expect.stringContaining("verifying a JWT without checking its issuer"),
 		);
 	});
+});
+
+/**
+ * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+ */
+it.each<[JWKOptions, number]>([
+	[{ alg: "RS256" }, 3072],
+	[{ alg: "PS256", modulusLength: undefined }, 3072],
+	[{ alg: "RS256", modulusLength: 2048 }, 2048],
+])("generates %o with a %i-bit modulus", async (keyPairConfig, bits) => {
+	const { publicWebKey } = await generateExportedKeyPair({
+		jwks: {
+			keyPairConfig,
+		},
+	});
+	expect(Buffer.from(publicWebKey.n ?? "", "base64url").byteLength * 8).toBe(
+		bits,
+	);
 });

@@ -8,6 +8,7 @@ export type {
 	InfoContext,
 	InternalAdapter,
 	PluginContext,
+	UserWriteOptions,
 } from "./context";
 export type {
 	BetterAuthCookie,

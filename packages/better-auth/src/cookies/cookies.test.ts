@@ -7,6 +7,7 @@ import { safeJSONParse } from "@better-auth/core/utils/json";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHMAC } from "@better-auth/utils/hmac";
 import { serializeCookie } from "better-call";
+import { parseCookies as parseBetterCallCookies } from "better-call/cookies";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
@@ -1363,6 +1364,37 @@ describe("Cookie Cache Field Filtering", () => {
 		expect(cache).toBeNull();
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12891
+	 */
+	it.for([
+		["value", "not base64!"],
+		[
+			"signature",
+			base64Url.encode(
+				JSON.stringify({
+					session: {},
+					expiresAt: Date.now() + 60_000,
+					signature: "not base64!",
+				}),
+				{ padding: false },
+			),
+		],
+	])(
+		"should return null when a compact cookie's %s is not base64url",
+		async ([, sessionData]) => {
+			const request = new Request("https://example.com/api/auth/session", {
+				headers: { cookie: `better-auth.session_data=${sessionData}` },
+			});
+
+			const cache = await getCookieCache(request, {
+				secret: "better-auth.secret",
+				strategy: "compact",
+			});
+			expect(cache).toBeNull();
+		},
+	);
+
 	it("should require a secret when helper verification has no JWKS", async () => {
 		const headers = new Headers();
 		headers.set("cookie", "better-auth.session_data=token");
@@ -2110,12 +2142,23 @@ describe("parseCookies validation", () => {
 		expect(map.get("ok")).toBe("v2");
 	});
 
-	it("rejects values containing control chars, double-quote, or backslash", () => {
-		const map = parseCookies('a=ok; b=has\rcr; c=has"quote; d=has\\slash');
+	it("rejects values containing control chars", () => {
+		const map = parseCookies("a=ok; b=has\rcr; c=has\x7fdel");
 		expect(map.get("a")).toBe("ok");
 		expect(map.has("b")).toBe(false);
 		expect(map.has("c")).toBe(false);
-		expect(map.has("d")).toBe(false);
+	});
+
+	it("accepts inner double-quotes and backslashes like the session read", () => {
+		const map = parseCookies('c=has"quote; d=has\\slash');
+		expect(map.get("c")).toBe('has"quote');
+		expect(map.get("d")).toBe("has\\slash");
+	});
+
+	it("keeps an unbalanced double-quote", () => {
+		const map = parseCookies('a="abc; b=abc"');
+		expect(map.get("a")).toBe('"abc');
+		expect(map.get("b")).toBe('abc"');
 	});
 
 	it("accepts values with space and comma (real-world deviation)", () => {
@@ -2142,6 +2185,54 @@ describe("parseCookies validation", () => {
 		expect(map.get("a")).toBe("hello");
 		expect(map.get("b")).toBe("plain");
 		expect(map.get("c")).toBe("with space");
+	});
+});
+
+/**
+ * Browsers send the cookie with the longest path first, and better-call reads
+ * `ctx.getCookie` with first-wins semantics. Every reader must agree.
+ *
+ * @see https://datatracker.ietf.org/doc/html/rfc6265#section-5.4
+ */
+describe("repeated cookie names", () => {
+	it("parseCookies keeps the first valid value", () => {
+		const map = parseCookies("a=first; a=second; bad name=x; b=\x01; b=ok");
+		expect(map.get("a")).toBe("first");
+		expect(map.get("b")).toBe("ok");
+	});
+
+	it("parseCookies matches better-call's parser", () => {
+		const headers = [
+			"a=1; a=2",
+			'a="quoted"; b="unbalanced; c=x"',
+			"a=%E0%A4%A; b=%20ok",
+			"bad name=1; ok=2; b=\x7f; b=3",
+			"a=1;b=2;\tc=3",
+			"=novalue; noequals; a=",
+		];
+		for (const header of headers) {
+			expect(parseCookies(header)).toEqual(parseBetterCallCookies(header));
+		}
+	});
+
+	it("getSessionCookie returns the session that getSession reads", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance();
+		const first = await signInWithTestUser();
+		const second = await signInWithTestUser();
+		const firstCookie = first.headers.get("cookie") ?? "";
+		const secondCookie = second.headers.get("cookie") ?? "";
+		expect(firstCookie).not.toBe(secondCookie);
+
+		const headers = new Headers({
+			cookie: `${firstCookie}; ${secondCookie}`,
+		});
+		const session = await auth.api.getSession({ headers });
+		const cookieValue = getSessionCookie(headers);
+
+		const firstToken = getSessionCookie(first.headers)?.split(".")[0];
+		expect(firstToken).toBeTruthy();
+		expect(session?.session.token).toBe(firstToken);
+		expect(cookieValue?.split(".")[0]).toBe(session?.session.token);
 	});
 });
 
@@ -2499,5 +2590,70 @@ describe("getCookieCache expiry (compact strategy)", () => {
 		);
 		const cache = await getCookieCache(requestWith(cookie), { secret: SECRET });
 		expect(cache).toBeNull();
+	});
+});
+
+describe("compact cookie cache signature", () => {
+	it("should not read a cookie cache whose text differs from what was signed", async () => {
+		const secret = "better-auth.secret";
+		const { client, auth, testUser, cookieSetter } = await getTestInstance({
+			secret,
+			user: {
+				additionalFields: {
+					staffLevel: {
+						type: "number",
+						required: false,
+						input: false,
+					},
+				},
+			},
+			session: {
+				cookieCache: {
+					enabled: true,
+					strategy: "compact",
+				},
+			},
+		});
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: testUser.email,
+				password: testUser.password,
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+		const cookie = headers.get("cookie")!;
+		const signed = parseCookies(cookie).get("better-auth.session_data")!;
+		const config = {
+			secret,
+			isSecure: false,
+		};
+		const cache = await getCookieCache(headers, config);
+		expect(cache?.user).toMatchObject({
+			email: testUser.email,
+			staffLevel: null,
+		});
+
+		const text = new TextDecoder().decode(base64Url.decode(signed));
+		const edited = base64Url.encode(
+			new TextEncoder().encode(
+				text.replace('"staffLevel":null', '"staffLevel":1e999'),
+			),
+			{ padding: false },
+		);
+		const editedHeaders = new Headers({
+			cookie: cookie.replace(signed, edited),
+		});
+
+		const session = await auth.api.getSession({
+			headers: editedHeaders,
+		});
+		expect(session?.user).toMatchObject({
+			email: testUser.email,
+			staffLevel: null,
+		});
+		expect(await getCookieCache(editedHeaders, config)).toBeNull();
 	});
 });
