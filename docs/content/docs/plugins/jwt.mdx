@@ -580,6 +580,8 @@ jwt({
 * `rotationInterval`: The interval in seconds to rotate the key pair.
 * `gracePeriod`: The period in seconds to keep the old key pair valid after rotation. This is useful to allow clients to verify tokens signed by the old key pair. The default value is 30 days.
 
+Keys created before `rotationInterval` was set are retired at the next signature once they are older than the interval, and stay published for the grace period.
+
 ### Modify JWT payload
 
 By default the entire user object is added to the JWT payload. You can modify the payload by providing a function to the `definePayload` option.
@@ -630,7 +632,7 @@ jwt({
       // This overrides the default database query
       return await yourCustomStorage.getAllKeys()
     },
-    createJwk: async (ctx, webKey) => {
+    createJwk: async (webKey, ctx) => {
       // Custom implementation to create a new key
       // This overrides the default database insert
       return await yourCustomStorage.createKey(webKey)

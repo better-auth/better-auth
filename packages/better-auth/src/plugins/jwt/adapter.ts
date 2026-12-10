@@ -3,8 +3,9 @@ import type {
 	GenericEndpointContext,
 } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
-import type { DBAdapter } from "@better-auth/core/db/adapter";
+import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import type { JWK } from "jose";
+import { findAllRows } from "../../db/find-all";
 import type { JWSAlgorithms, Jwk, JwtOptions } from "./types";
 
 /**
@@ -51,18 +52,32 @@ export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 	return defaultAlg;
 }
 
+/**
+ * Filter for keys that never expire or expire after `threshold`. Uses only
+ * `OR` connectors so every adapter, including the memory adapter's
+ * left-to-right folding, evaluates the disjunction consistently.
+ */
+function expiresAfterOrNeverWhere(threshold: Date): Where[] {
+	return [
+		{ field: "expiresAt", operator: "eq", value: null, connector: "OR" },
+		{ field: "expiresAt", operator: "gt", value: threshold, connector: "OR" },
+	];
+}
+
 export const getJwksAdapter = (
 	baseAdapter: DBAdapter<BetterAuthOptions>,
 	options?: JwtOptions,
 ) => {
 	return {
-		getAllKeys: async (ctx: GenericEndpointContext) => {
+		getPublishableKeys: async (ctx: GenericEndpointContext, cutoff: Date) => {
 			if (options?.adapter?.getJwks) {
 				return await options.adapter.getJwks(ctx);
 			}
 			const adapter = await getCurrentAdapter(baseAdapter);
-			return await adapter.findMany<Jwk>({
+			return await findAllRows<Jwk>(adapter, {
 				model: "jwks",
+				where: expiresAfterOrNeverWhere(cutoff),
+				sortBy: { field: "createdAt", direction: "desc" },
 			});
 		},
 		getLatestKey: async (ctx: GenericEndpointContext) => {
@@ -80,6 +95,9 @@ export const getJwksAdapter = (
 			const adapter = await getCurrentAdapter(baseAdapter);
 			const keys = await adapter.findMany<Jwk>({
 				model: "jwks",
+				where: expiresAfterOrNeverWhere(now),
+				sortBy: { field: "createdAt", direction: "desc" },
+				limit: 1,
 			});
 			return keys
 				?.filter(isLive)
@@ -94,9 +112,20 @@ export const getJwksAdapter = (
 		 * isn't required to implement an id index.
 		 */
 		getKeyById: async (ctx: GenericEndpointContext, id: string) => {
+			if (!id || typeof id !== "string") {
+				return undefined;
+			}
 			if (options?.adapter?.getJwks) {
 				const keys = await options.adapter.getJwks(ctx);
 				return keys?.find((k) => k.id === id);
+			}
+			// Serial ids are coerced with `Number()` in the query, and `id` can be
+			// an untrusted token `kid`.
+			if (
+				ctx.context.options.advanced?.database?.generateId === "serial" &&
+				(!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)))
+			) {
+				return undefined;
 			}
 			const adapter = await getCurrentAdapter(baseAdapter);
 			return (
@@ -124,13 +153,15 @@ export const getJwksAdapter = (
 			ctx: GenericEndpointContext,
 			alg: NonNullable<Jwk["alg"]>,
 		) => {
+			const now = new Date();
 			const candidates = options?.adapter?.getJwks
 				? await options.adapter.getJwks(ctx)
-				: await (await getCurrentAdapter(baseAdapter)).findMany<Jwk>({
+				: await findAllRows<Jwk>(await getCurrentAdapter(baseAdapter), {
 						model: "jwks",
+						where: expiresAfterOrNeverWhere(now),
+						sortBy: { field: "createdAt", direction: "desc" },
 					});
 			if (!candidates) return undefined;
-			const now = new Date();
 			return candidates
 				.filter((k) => !k.expiresAt || k.expiresAt > now)
 				.filter((k) => getKeyAlg(k, options) === alg)
@@ -150,6 +181,27 @@ export const getJwksAdapter = (
 			});
 
 			return jwk;
+		},
+		/**
+		 * Stamps `expiresAt` on a built-in key that had no expiry when it was
+		 * created. Guarded on `expiresAt === null` so concurrent signers only
+		 * retire the key once.
+		 */
+		retireKey: async (_ctx: GenericEndpointContext, id: string, at: Date) => {
+			if (options?.adapter?.getJwks || options?.adapter?.createJwk) {
+				return;
+			}
+			const adapter = await getCurrentAdapter(baseAdapter);
+			await adapter.update<Jwk>({
+				model: "jwks",
+				where: [
+					{ field: "id", value: id },
+					{ field: "expiresAt", operator: "eq", value: null },
+				],
+				update: {
+					expiresAt: at,
+				},
+			});
 		},
 	};
 };
