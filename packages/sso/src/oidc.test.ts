@@ -2844,3 +2844,114 @@ describe("OIDC discovery trustedOrigins policy", () => {
 		},
 	);
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13071
+ */
+describe("OIDC JWKS reuse between sign-ins", async () => {
+	const createInstance = () =>
+		getTestInstance(
+			{
+				trustedOrigins: ["http://localhost:8080"],
+				plugins: [sso()],
+			},
+			{ clientOptions: { plugins: [ssoClient()] } },
+		);
+	const first = await createInstance();
+	const second = await createInstance();
+
+	const userinfoHandler = (userInfoResponse: any) => {
+		userInfoResponse.body = {
+			sub: "jwks-reuse-user",
+			email: "jwks-reuse@test.com",
+			name: "JWKS Reuse User",
+			email_verified: true,
+		};
+		userInfoResponse.statusCode = 200;
+	};
+	const tokenHandler = (token: any) => {
+		token.payload.sub = "jwks-reuse-user";
+		token.payload.email = "jwks-reuse@test.com";
+		token.payload.email_verified = true;
+		token.payload.name = "JWKS Reuse User";
+	};
+
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.on("beforeUserinfo", userinfoHandler);
+		server.service.on("beforeTokenSigning", tokenHandler);
+		await server.start(8080, "localhost");
+
+		for (const instance of [first, second]) {
+			const { headers } = await instance.signInWithTestUser();
+			await instance.auth.api.registerSSOProvider({
+				body: {
+					issuer: server.issuer.url!,
+					domain: "jwks-reuse.com",
+					providerId: "jwks-reuse",
+					oidcConfig: {
+						clientId: "jwks-reuse",
+						clientSecret: "jwks-reuse-secret",
+						authorizationEndpoint: `${server.issuer.url}/authorize`,
+						tokenEndpoint: `${server.issuer.url}/token`,
+						jwksEndpoint: `${server.issuer.url}/jwks`,
+						discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
+					},
+				},
+				headers,
+			});
+		}
+	});
+
+	afterAll(async () => {
+		vi.restoreAllMocks();
+		server.service.removeListener("beforeUserinfo", userinfoHandler);
+		server.service.removeListener("beforeTokenSigning", tokenHandler);
+		await server.stop().catch(() => {});
+	});
+
+	async function signIn(instance: typeof first) {
+		const headers = new Headers();
+		const res = await instance.client.signIn.sso({
+			email: "user@jwks-reuse.com",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true, onSuccess: instance.cookieSetter(headers) },
+		});
+		let location: string | null = null;
+		await betterFetch(res.url, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+		if (!location) throw new Error("No redirect location found");
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl: instance.customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+			},
+		});
+		return callbackURL;
+	}
+
+	it("fetches the provider's keys once per auth instance", async () => {
+		const jwksURL = `${server.issuer.url}/jwks`;
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const jwksFetches = () =>
+			fetchSpy.mock.calls.filter(([input]) => String(input) === jwksURL).length;
+
+		expect(await signIn(first)).toContain("/dashboard");
+		expect(await signIn(first)).toContain("/dashboard");
+		expect(jwksFetches()).toBe(1);
+
+		// Another auth instance keeps its own key sets.
+		expect(await signIn(second)).toContain("/dashboard");
+		expect(jwksFetches()).toBe(2);
+	});
+});

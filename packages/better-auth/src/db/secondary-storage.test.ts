@@ -2700,4 +2700,46 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		);
 		expect(store.has("no-trusted-ip|/sign-in/email")).toBe(false);
 	});
+
+	it.each([
+		{ label: "secondary storage with database persistence", storeInDb: true },
+		{ label: "secondary storage only", storeInDb: false },
+	])(
+		"lists and revokes more than 100 other sessions in $label mode",
+		async ({ storeInDb }) => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: createStringSecondaryStorage(store),
+				session: {
+					storeSessionInDatabase: storeInDb,
+				},
+			});
+			const { headers, user } = await signInWithTestUser();
+			const { internalAdapter } = await auth.$context;
+
+			const initialCount = (await internalAdapter.listSessions(user.id)).length;
+			const otherTokens: string[] = [];
+			for (let i = 0; i < 115; i++) {
+				const created = await internalAdapter.createSession(user.id);
+				otherTokens.push(created.token);
+			}
+
+			const listed = await internalAdapter.listSessions(user.id);
+			expect(listed).toHaveLength(initialCount + 115);
+
+			const response = await client.revokeOtherSessions({
+				fetchOptions: { headers },
+			});
+			expect(response.error).toBeNull();
+			expect(response.data?.status).toBe(true);
+
+			const remaining = await internalAdapter.listSessions(user.id);
+			expect(remaining).toHaveLength(1);
+			expect(await internalAdapter.findSession(otherTokens[0]!)).toBeNull();
+			expect(
+				await internalAdapter.findSession(otherTokens[otherTokens.length - 1]!),
+			).toBeNull();
+			expect(await auth.api.getSession({ headers })).not.toBeNull();
+		},
+	);
 });

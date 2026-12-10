@@ -3026,4 +3026,312 @@ describe("stripe webhook", () => {
 			},
 		);
 	});
+
+	describe("customer.subscription.updated customer fallback", () => {
+		test("should update an active subscription beyond the default findMany limit", async ({
+			memory,
+			stripeOptions,
+		}) => {
+			const updateEvent = createSubscriptionEvent(
+				"customer.subscription.updated",
+				{
+					id: "sub_fallback_new",
+					customer: "cus_fallback_limit",
+					status: "active",
+					metadata: {},
+					items: {
+						object: "list",
+						data: [
+							createSubscriptionItem({
+								price: createPrice({ id: TEST_PRICES.premium }),
+								quantity: 3,
+							}),
+						],
+						has_more: false,
+						url: "/v1/subscription_items",
+					},
+				},
+			);
+			const onSubscriptionUpdate = vi.fn();
+
+			const { auth: testAuth } = await getTestInstance(
+				{
+					database: memory,
+					advanced: { database: { defaultFindManyLimit: 2 } },
+					plugins: [
+						stripe({
+							...stripeOptions,
+							stripeClient: {
+								...stripeOptions.stripeClient,
+								webhooks: {
+									constructEventAsync: vi.fn().mockResolvedValue(updateEvent),
+								},
+							} as unknown as Stripe,
+							subscription: {
+								...stripeOptions.subscription,
+								onSubscriptionUpdate,
+							},
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+
+			const ctx = await testAuth.$context;
+			const { id: userId } = await ctx.adapter.create({
+				model: "user",
+				data: { email: "fallback-limit@email.com" },
+			});
+
+			const { id: firstId } = await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userId,
+					stripeCustomerId: "cus_fallback_limit",
+					stripeSubscriptionId: "sub_canceled_1",
+					status: "canceled",
+					plan: "starter",
+					seats: 1,
+				},
+			});
+			const { id: secondId } = await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userId,
+					stripeCustomerId: "cus_fallback_limit",
+					stripeSubscriptionId: "sub_canceled_2",
+					status: "canceled",
+					plan: "starter",
+					seats: 1,
+				},
+			});
+			const { id: thirdId } = await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userId,
+					stripeCustomerId: "cus_fallback_limit",
+					status: "active",
+					plan: "starter",
+					seats: 1,
+				},
+			});
+
+			const response = await testAuth.handler(
+				new Request("http://localhost:3000/api/auth/stripe/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": "test_signature" },
+					body: JSON.stringify(updateEvent),
+				}),
+			);
+
+			expect(response.status).toBe(200);
+			expect(onSubscriptionUpdate).toHaveBeenCalledTimes(1);
+
+			const thirdSub = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: thirdId }],
+			});
+			expect(thirdSub?.plan).toBe("premium");
+			expect(thirdSub?.seats).toBe(3);
+			expect(thirdSub?.stripeSubscriptionId).toBe("sub_fallback_new");
+			expect(thirdSub?.status).toBe("active");
+
+			const firstSub = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: firstId }],
+			});
+			const secondSub = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: secondId }],
+			});
+			expect(firstSub?.status).toBe("canceled");
+			expect(firstSub?.plan).toBe("starter");
+			expect(secondSub?.status).toBe("canceled");
+			expect(secondSub?.plan).toBe("starter");
+		});
+
+		test("should update a sole non-active subscription when matching by customer", async ({
+			memory,
+			stripeOptions,
+		}) => {
+			const updateEvent = createSubscriptionEvent(
+				"customer.subscription.updated",
+				{
+					id: "sub_fallback_sole",
+					customer: "cus_fallback_sole",
+					status: "active",
+					metadata: {},
+					items: {
+						object: "list",
+						data: [
+							createSubscriptionItem({
+								price: createPrice({ id: TEST_PRICES.premium }),
+								quantity: 2,
+							}),
+						],
+						has_more: false,
+						url: "/v1/subscription_items",
+					},
+				},
+			);
+			const onSubscriptionUpdate = vi.fn();
+
+			const { auth: testAuth } = await getTestInstance(
+				{
+					database: memory,
+					advanced: { database: { defaultFindManyLimit: 2 } },
+					plugins: [
+						stripe({
+							...stripeOptions,
+							stripeClient: {
+								...stripeOptions.stripeClient,
+								webhooks: {
+									constructEventAsync: vi.fn().mockResolvedValue(updateEvent),
+								},
+							} as unknown as Stripe,
+							subscription: {
+								...stripeOptions.subscription,
+								onSubscriptionUpdate,
+							},
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+
+			const ctx = await testAuth.$context;
+			const { id: userId } = await ctx.adapter.create({
+				model: "user",
+				data: { email: "fallback-sole@email.com" },
+			});
+			const { id: onlyId } = await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userId,
+					stripeCustomerId: "cus_fallback_sole",
+					status: "incomplete",
+					plan: "starter",
+					seats: 1,
+				},
+			});
+
+			const response = await testAuth.handler(
+				new Request("http://localhost:3000/api/auth/stripe/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": "test_signature" },
+					body: JSON.stringify(updateEvent),
+				}),
+			);
+
+			expect(response.status).toBe(200);
+			expect(onSubscriptionUpdate).toHaveBeenCalledTimes(1);
+
+			const updatedSub = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: onlyId }],
+			});
+			expect(updatedSub?.status).toBe("active");
+			expect(updatedSub?.plan).toBe("premium");
+			expect(updatedSub?.seats).toBe(2);
+			expect(updatedSub?.stripeSubscriptionId).toBe("sub_fallback_sole");
+		});
+
+		test("should warn and skip update when customer has multiple subscriptions and none is active or trialing", async ({
+			memory,
+			stripeOptions,
+		}) => {
+			const updateEvent = createSubscriptionEvent(
+				"customer.subscription.updated",
+				{
+					id: "sub_fallback_inactive",
+					customer: "cus_fallback_inactive",
+					status: "active",
+					metadata: {},
+					items: {
+						object: "list",
+						data: [
+							createSubscriptionItem({
+								price: createPrice({ id: TEST_PRICES.premium }),
+								quantity: 2,
+							}),
+						],
+						has_more: false,
+						url: "/v1/subscription_items",
+					},
+				},
+			);
+			const onSubscriptionUpdate = vi.fn();
+			const log = vi.fn();
+
+			const { auth: testAuth } = await getTestInstance(
+				{
+					database: memory,
+					logger: { log },
+					advanced: { database: { defaultFindManyLimit: 2 } },
+					plugins: [
+						stripe({
+							...stripeOptions,
+							stripeClient: {
+								...stripeOptions.stripeClient,
+								webhooks: {
+									constructEventAsync: vi.fn().mockResolvedValue(updateEvent),
+								},
+							} as unknown as Stripe,
+							subscription: {
+								...stripeOptions.subscription,
+								onSubscriptionUpdate,
+							},
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+
+			const ctx = await testAuth.$context;
+			const { id: userId } = await ctx.adapter.create({
+				model: "user",
+				data: { email: "fallback-inactive@email.com" },
+			});
+
+			const subIds: string[] = [];
+			for (const index of [1, 2, 3]) {
+				const { id } = await ctx.adapter.create({
+					model: "subscription",
+					data: {
+						referenceId: userId,
+						stripeCustomerId: "cus_fallback_inactive",
+						stripeSubscriptionId: `sub_inactive_${index}`,
+						status: "canceled",
+						plan: "starter",
+						seats: 1,
+					},
+				});
+				subIds.push(id);
+			}
+
+			const response = await testAuth.handler(
+				new Request("http://localhost:3000/api/auth/stripe/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": "test_signature" },
+					body: JSON.stringify(updateEvent),
+				}),
+			);
+
+			expect(response.status).toBe(200);
+			expect(onSubscriptionUpdate).not.toHaveBeenCalled();
+			expect(log).toHaveBeenCalledWith(
+				"warn",
+				"Stripe webhook error: Multiple subscriptions found for customerId: cus_fallback_inactive and no active subscription is found",
+			);
+
+			for (const id of subIds) {
+				const sub = await ctx.adapter.findOne<Subscription>({
+					model: "subscription",
+					where: [{ field: "id", value: id }],
+				});
+				expect(sub?.status).toBe("canceled");
+				expect(sub?.plan).toBe("starter");
+			}
+		});
+	});
 });
