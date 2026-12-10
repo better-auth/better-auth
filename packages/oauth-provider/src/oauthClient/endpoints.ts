@@ -121,7 +121,6 @@ export async function getClientsEndpoint(
 					ctx.context.options.advanced?.database?.defaultFindManyLimit,
 			},
 		).then((res) => {
-			if (!res) return null;
 			return res.map((v) => {
 				const res = schemaToOAuth(v);
 				res.client_secret = undefined;
@@ -141,7 +140,6 @@ export async function getClientsEndpoint(
 					ctx.context.options.advanced?.database?.defaultFindManyLimit,
 			},
 		).then((res) => {
-			if (!res) return null;
 			return res.map((v) => {
 				const res = schemaToOAuth(v);
 				res.client_secret = undefined;
