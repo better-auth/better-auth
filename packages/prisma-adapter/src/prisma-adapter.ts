@@ -1153,7 +1153,9 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "postgresql" ? true : false,
 			supportsArrays:
-				config.provider === "postgresql" || config.provider === "mongodb"
+				config.provider === "postgresql" ||
+				config.provider === "cockroachdb" ||
+				config.provider === "mongodb"
 					? true
 					: false,
 			transaction:
