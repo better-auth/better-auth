@@ -1,5 +1,6 @@
 import type { AuthContext, HookEndpointContext } from "@better-auth/core";
 import type { AuthMiddleware } from "@better-auth/core/api";
+import { NO_STORE_HEADERS } from "@better-auth/core/api";
 import { runWithEndpointContext } from "@better-auth/core/context";
 import { shouldPublishLog } from "@better-auth/core/env";
 import { APIError } from "@better-auth/core/error";
@@ -408,7 +409,19 @@ export async function dispatchAuthEndpoint(
 				} else if (before) {
 					// A before hook short-circuited. Serialize the response headers it
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
-					const responseHeaders = internalContext.context.responseHeaders;
+					let responseHeaders = internalContext.context.responseHeaders;
+					if (
+						(
+							endpoint.options as
+								| { metadata?: { noStore?: boolean } }
+								| undefined
+						)?.metadata?.noStore === true
+					) {
+						responseHeaders ??= new Headers();
+						for (const [name, value] of Object.entries(NO_STORE_HEADERS)) {
+							responseHeaders.set(name, value);
+						}
+					}
 					return shouldReturnResponse
 						? toResponse(before, { headers: responseHeaders })
 						: input.returnHeaders

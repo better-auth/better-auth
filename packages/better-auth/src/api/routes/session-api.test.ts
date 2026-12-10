@@ -1,6 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { GenericEndpointContext } from "@better-auth/core";
-import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	createAuthEndpoint,
+	createAuthMiddleware,
+} from "@better-auth/core/api";
 import {
 	runWithEndpointContext,
 	runWithRequestState,
@@ -3259,6 +3262,75 @@ describe("get-session cache headers", async () => {
 
 		expect(res.status).toBe(200);
 		expect(res.headers.get("cache-control")).toBeNull();
+	});
+
+	it("sets no-store headers on /get-session handler errors and before-hook short-circuits", async () => {
+		const shortCircuitPlugin = {
+			id: "short-circuit-get-session",
+			hooks: {
+				before: [
+					{
+						matcher: (ctx: { path?: string }) => ctx.path === "/get-session",
+						handler: createAuthMiddleware(async (ctx) => {
+							if (ctx.headers?.get("x-short-circuit") === "1") {
+								return {
+									session: { token: "synthetic-token" },
+									user: { id: "u1" },
+								};
+							}
+						}),
+					},
+				],
+			},
+		};
+		const { auth } = await getTestInstance({
+			plugins: [shortCircuitPlugin],
+		});
+
+		const errRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				method: "POST",
+			}),
+		);
+		expect(errRes.status).toBe(405);
+		expect(errRes.headers.get("cache-control")).toBe("no-store");
+		expect(errRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "1" },
+			}),
+		);
+		expect(shortRes.status).toBe(200);
+		expect(await shortRes.json()).toEqual({
+			session: { token: "synthetic-token" },
+			user: { id: "u1" },
+		});
+		expect(shortRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortRes.headers.get("pragma")).toBe("no-cache");
+	});
+});
+
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+ */
+describe("list-sessions cache headers", () => {
+	it("sets no-store headers on GET /list-sessions", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance();
+		const { headers } = await signInWithTestUser();
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/list-sessions", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+
+		expect(res.status).toBe(200);
+		const sessions = (await res.json()) as { token?: string }[];
+		expect(sessions.length).toBeGreaterThan(0);
+		expect(sessions[0]?.token).toBeTruthy();
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("pragma")).toBe("no-cache");
 	});
 });
 
