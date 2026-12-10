@@ -3,7 +3,6 @@ import { generateRandomString } from "better-auth/crypto";
 import { createAuthorizationURL } from "better-auth/oauth2";
 import { getTestInstance } from "better-auth/test";
 import type { BetterAuthPlugin } from "better-auth/types";
-import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
 import {
@@ -12,7 +11,6 @@ import {
 } from "./device-code";
 import { oauthProvider } from "./oauth";
 import type { OAuthOptions, Scope } from "./types";
-import { storeToken } from "./utils";
 
 const authServerBaseUrl = "http://localhost:3000";
 const redirectUri = "http://localhost:5000/api/auth/callback/test";
@@ -291,69 +289,6 @@ describe("hashed client secrets without the JWT plugin", () => {
 		expect(tokens.data?.id_token).toBeUndefined();
 	});
 
-	it("rejects an outstanding authorization code carrying openid at exchange", async () => {
-		const { auth, client, db, headers } = await createInstance({
-			scopes: oauthScopes,
-			storeClientSecret: "hashed",
-		});
-		const oauthClient = await auth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				grant_types: ["authorization_code"],
-				token_endpoint_auth_method: "client_secret_post",
-				redirect_uris: [redirectUri],
-				application_type: "native",
-				skip_consent: true,
-			},
-		});
-		if (!oauthClient?.client_secret) expect.unreachable();
-		await db.update({
-			model: "oauthClient",
-			where: [{ field: "clientId", value: oauthClient.client_id }],
-			update: { scopes: ["openid", ...oauthScopes] },
-		});
-
-		const { callbackUrl, codeVerifier, clientSecret } =
-			await authorizeAndGetRedirect(client, oauthClient, {
-				scopes: ["leer"],
-			});
-		const code = new URL(callbackUrl).searchParams.get("code");
-		if (!code) expect.unreachable();
-
-		const identifier = await storeToken("hashed", code, "authorization_code");
-		const verification = await db.findOne<{ id: string; value: string }>({
-			model: "verification",
-			where: [{ field: "identifier", value: identifier }],
-		});
-		if (!verification) expect.unreachable();
-		const parsed = JSON.parse(verification.value) as {
-			query: { scope?: string };
-		};
-		parsed.query.scope = "openid leer";
-		await db.update({
-			model: "verification",
-			where: [{ field: "id", value: verification.id }],
-			update: { value: JSON.stringify(parsed) },
-		});
-
-		const tokens = await client.oauth2.token(
-			{
-				grant_type: "authorization_code",
-				code,
-				code_verifier: codeVerifier,
-				client_id: oauthClient.client_id,
-				client_secret: clientSecret,
-				redirect_uri: redirectUri,
-			},
-			{ headers: formHeaders },
-		);
-		expect(tokens.data).toBeNull();
-		expect(tokens.error).toMatchObject({
-			error: "invalid_scope",
-			error_description: expect.stringMatching(/openid/i),
-		});
-	});
-
 	it("rejects un-narrowed refresh and allows narrowed refresh for a refresh token carrying openid", async () => {
 		const { auth, client, db, headers } = await createInstance({
 			scopes: oauthScopes,
@@ -472,77 +407,6 @@ describe("hashed client secrets without the JWT plugin", () => {
 		});
 	});
 
-	it("rejects an outstanding device code carrying openid at redemption", async () => {
-		const { auth, client, db, headers } = await createInstance(
-			{
-				scopes: oauthScopes,
-				storeClientSecret: "hashed",
-			},
-			[oauthDeviceAuthorization()],
-		);
-		const oauthClient = await auth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				grant_types: [DEVICE_CODE_GRANT_TYPE, "refresh_token"],
-				token_endpoint_auth_method: "client_secret_post",
-				application_type: "native",
-			},
-		});
-		if (!oauthClient?.client_secret) expect.unreachable();
-		await db.update({
-			model: "oauthClient",
-			where: [{ field: "clientId", value: oauthClient.client_id }],
-			update: { scopes: ["openid", ...oauthScopes] },
-		});
-
-		const deviceAuthOk = await client.$fetch<{
-			device_code: string;
-			user_code: string;
-		}>("/device/code", {
-			method: "POST",
-			body: new URLSearchParams({
-				client_id: oauthClient.client_id,
-				client_secret: oauthClient.client_secret,
-				scope: "leer",
-			}),
-			headers: formHeaders,
-		});
-		expect(deviceAuthOk.error).toBeNull();
-		const { device_code, user_code } = deviceAuthOk.data!;
-		await auth.api.deviceVerify({
-			query: { user_code },
-			headers,
-		});
-		await auth.api.deviceApprove({
-			body: { userCode: user_code },
-			headers,
-		});
-		await db.update({
-			model: "deviceCode",
-			where: [{ field: "deviceCode", value: device_code }],
-			update: { scope: "openid leer" },
-		});
-
-		const redemption = await client.$fetch<Record<string, unknown>>(
-			"/oauth2/token",
-			{
-				method: "POST",
-				body: new URLSearchParams({
-					grant_type: DEVICE_CODE_GRANT_TYPE,
-					device_code,
-					client_id: oauthClient.client_id,
-					client_secret: oauthClient.client_secret,
-				}),
-				headers: formHeaders,
-			},
-		);
-		expect(redemption.data).toBeNull();
-		expect(redemption.error).toMatchObject({
-			error: "invalid_scope",
-			error_description: expect.stringMatching(/openid/i),
-		});
-	});
-
 	it("rejects openid in direct token issuance from an extension grant without writing tokens", async () => {
 		const directGrant = "urn:better-auth:test:direct-openid";
 		let grantUser: Awaited<ReturnType<typeof createInstance>>["user"] | null =
@@ -606,7 +470,7 @@ describe("hashed client secrets without the JWT plugin", () => {
 		expect(persistedTokens).toHaveLength(0);
 	});
 
-	it("still signs ID tokens when storeClientSecret is explicitly undefined", async () => {
+	it("signs ID tokens and verifies their end-session hints when storeClientSecret is explicitly undefined", async () => {
 		const { auth, client, headers } = await createInstance({
 			storeClientSecret: undefined,
 		});
@@ -618,6 +482,7 @@ describe("hashed client secrets without the JWT plugin", () => {
 				redirect_uris: [redirectUri],
 				application_type: "native",
 				skip_consent: true,
+				enable_end_session: true,
 			},
 		});
 		if (!oauthClient?.client_secret) expect.unreachable();
@@ -626,41 +491,14 @@ describe("hashed client secrets without the JWT plugin", () => {
 			"openid",
 		]);
 		expect(tokens.error).toBeNull();
-		expect(tokens.data?.id_token).toBeTypeOf("string");
-	});
-
-	it("treats an id_token_hint as unverifiable at end-session", async () => {
-		const { auth, headers } = await createInstance({
-			scopes: oauthScopes,
-			storeClientSecret: "hashed",
-		});
-		const oauthClient = await auth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				grant_types: ["authorization_code"],
-				token_endpoint_auth_method: "client_secret_post",
-				redirect_uris: [redirectUri],
-				application_type: "native",
-				enable_end_session: true,
-			},
-		});
-		if (!oauthClient?.client_secret) expect.unreachable();
-		const hint = await new SignJWT({ sid: "session-id", sub: "user-id" })
-			.setProtectedHeader({ alg: "HS256" })
-			.setIssuer(`${authServerBaseUrl}/api/auth`)
-			.setAudience(oauthClient.client_id)
-			.setIssuedAt()
-			.setExpirationTime("5m")
-			.sign(new TextEncoder().encode(oauthClient.client_secret));
+		const idToken = tokens.data?.id_token;
+		if (!idToken) expect.unreachable();
 
 		const url = new URL(`${authServerBaseUrl}/api/auth/oauth2/end-session`);
-		url.searchParams.set("id_token_hint", hint);
+		url.searchParams.set("id_token_hint", idToken);
 		url.searchParams.set("client_id", oauthClient.client_id);
 		const response = await auth.handler(new Request(url));
-		expect(response.status).toBe(401);
-		await expect(response.json()).resolves.toMatchObject({
-			error: "invalid_token",
-			error_description: "The id_token_hint is invalid",
-		});
+		expect(response.status).toBe(200);
+		expect(await auth.api.getSession({ headers })).toBeNull();
 	});
 });

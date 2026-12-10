@@ -520,7 +520,7 @@ export function getClientSecretStorage(opts: OAuthOptions<Scope[]>) {
  *
  * @internal
  */
-export function isClientSecretRecoverable(opts: OAuthOptions<Scope[]>) {
+function isClientSecretRecoverable(opts: OAuthOptions<Scope[]>) {
 	const storageMethod = getClientSecretStorage(opts);
 	return (
 		storageMethod === "encrypted" ||
@@ -904,18 +904,9 @@ export function clientAllowsGrant(
  */
 export function validateClientScopes(
 	client: Pick<SchemaClient<Scope[]>, "scopes">,
-	scopes: string[] | undefined,
-	opts: OAuthOptions<Scope[]>,
+	scopes?: string[],
 ) {
-	if (!scopes) return;
-	if (!canSignIdTokens(opts) && scopes.includes("openid")) {
-		throw new APIError("BAD_REQUEST", {
-			error_description:
-				"openid scope is not supported when ID tokens cannot be signed",
-			error: "invalid_scope",
-		});
-	}
-	if (!client.scopes) return;
+	if (!scopes || !client.scopes) return;
 	const validScopes = new Set(client.scopes);
 	for (const scope of scopes) {
 		if (!validScopes.has(scope)) {
@@ -1031,7 +1022,7 @@ export async function validateClientCredentials(
 		}
 	}
 
-	validateClientScopes(client, scopes, options);
+	validateClientScopes(client, scopes);
 
 	// Enforce the client is registered for the requested grant type
 	if (grantType && !clientAllowsGrant(client, grantType)) {

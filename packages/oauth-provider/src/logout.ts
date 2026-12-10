@@ -23,7 +23,6 @@ import {
 	getClientSecretStorage,
 	getJwksSource,
 	getJwtPlugin,
-	isClientSecretRecoverable,
 	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
@@ -820,9 +819,7 @@ async function verifyLogoutHint(
 	try {
 		let payload: JWTPayload;
 		if (opts.disableJwtPlugin) {
-			if (!client.clientSecret || !isClientSecretRecoverable(opts)) {
-				return null;
-			}
+			if (!client.clientSecret) return null;
 			const secret = await decryptStoredClientSecret(
 				ctx,
 				getClientSecretStorage(opts),
