@@ -643,36 +643,71 @@ function resolveEnforcePerClientResources(
 	return { value: true, source: "default" };
 }
 
+interface ResourceCacheState {
+	entries: Map<string, OAuthResource>;
+	/**
+	 * Monotonic counter incremented on every invalidation for this instance so
+	 * in-flight DB reads that started before a write or clear cannot repopulate
+	 * the cache with stale data.
+	 */
+	epoch: number;
+}
+
 /**
- * In-process cache of {@link OAuthResource} rows, keyed by `identifier`.
+ * In-process cache of {@link OAuthResource} rows, scoped per provider `opts`
+ * instance via a `WeakMap` so separate provider or test instances never share
+ * cached resource policies.
  *
  * Opt-in via {@link OAuthOptions.cachedResources} (same membership-Set pattern
  * as `cachedTrustedClients`). Resources outside the set are looked up from the
  * DB on every request — the safe default for deployments that edit rows
  * through external tooling.
- *
- * Module-scoped so admin CRUD handlers can invalidate from anywhere via
- * {@link invalidateResourceCache}.
  */
-const resourceCache = new Map<string, OAuthResource>();
+let resourceCaches = new WeakMap<object, ResourceCacheState>();
 
-/**
- * Removes an entry from the resource cache. Called by admin CRUD handlers
- * after every write. Pass no argument to clear the entire cache.
- *
- * @internal
- */
-export function invalidateResourceCache(identifier?: string): void {
-	if (identifier === undefined) {
-		resourceCache.clear();
-		return;
+function getResourceCacheState(opts: object): ResourceCacheState {
+	let state = resourceCaches.get(opts);
+	if (!state) {
+		state = {
+			entries: new Map<string, OAuthResource>(),
+			epoch: 0,
+		};
+		resourceCaches.set(opts, state);
 	}
-	resourceCache.delete(identifier);
+	return state;
 }
 
 /**
- * Looks up an {@link OAuthResource} by `identifier`, consulting the in-process
- * cache when the identifier is in {@link OAuthOptions.cachedResources}.
+ * Removes an entry from a provider instance's resource cache and advances its
+ * invalidation epoch so concurrent reads cannot write stale rows back.
+ * Called by admin CRUD handlers after every write. Pass no arguments to reset
+ * all instance caches (for tests), or pass `opts` alone to clear that instance.
+ *
+ * @internal
+ */
+export function invalidateResourceCache(
+	opts?: OAuthOptions<Scope[]>,
+	identifier?: string,
+): void {
+	if (opts === undefined) {
+		resourceCaches = new WeakMap<object, ResourceCacheState>();
+		return;
+	}
+	const state = resourceCaches.get(opts);
+	if (!state) {
+		return;
+	}
+	if (identifier === undefined) {
+		state.entries.clear();
+	} else {
+		state.entries.delete(identifier);
+	}
+	state.epoch += 1;
+}
+
+/**
+ * Looks up an {@link OAuthResource} by `identifier`, consulting the per-instance
+ * in-process cache when the identifier is in {@link OAuthOptions.cachedResources}.
  *
  * Triggers the lazy seed via {@link seedResourcesOnce} on first call — the
  * retry path when the startup seed failed (database unreachable, or
@@ -691,18 +726,26 @@ export async function getResource(
 	// TODO(#11725): merge the configured entry here instead of seeding rows.
 	await seedResourcesOnce(ctx.context, opts);
 
-	if (opts.cachedResources?.has(identifier)) {
-		const cached = resourceCache.get(identifier);
+	const shouldCache = Boolean(opts.cachedResources?.has(identifier));
+	const cacheState = shouldCache ? getResourceCacheState(opts) : undefined;
+	if (cacheState) {
+		const cached = cacheState.entries.get(identifier);
 		if (cached) return Object.assign({}, cached);
 	}
+	const startEpoch = cacheState?.epoch ?? 0;
 
 	const dbResource = await ctx.context.adapter.findOne<OAuthResource>({
 		model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
 		where: [{ field: "identifier", value: identifier }],
 	});
 
-	if (dbResource && opts.cachedResources?.has(identifier)) {
-		resourceCache.set(identifier, Object.assign({}, dbResource));
+	if (
+		dbResource &&
+		cacheState &&
+		resourceCaches.get(opts) === cacheState &&
+		cacheState.epoch === startEpoch
+	) {
+		cacheState.entries.set(identifier, Object.assign({}, dbResource));
 	}
 	return dbResource;
 }

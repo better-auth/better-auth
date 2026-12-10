@@ -1464,6 +1464,13 @@ export const createAdapterFactory =
 						"incrementOne requires a non-empty `increment` or `set`; both were empty.",
 					);
 				}
+				for (const [field, delta] of Object.entries(unsafeIncrement)) {
+					if (typeof delta !== "number" || !Number.isFinite(delta)) {
+						throw new BetterAuthError(
+							`incrementOne requires finite increments, but "${field}" is not a finite number.`,
+						);
+					}
+				}
 				transactionId++;
 				const thisTransactionId = transactionId;
 				const modelKey = getDefaultModelName(inputModel);
@@ -1482,14 +1489,42 @@ export const createAdapterFactory =
 
 				const mappedKeys = config.mapKeysTransformInput ?? {};
 				const increment: Record<string, number> = {};
+				const callerFieldByColumn: Record<string, string> = {};
 				for (const [field, delta] of Object.entries(unsafeIncrement)) {
-					increment[
-						mappedKeys[field] || getFieldName({ model: modelKey, field })
-					] = delta;
+					const column =
+						mappedKeys[field] || getFieldName({ model: modelKey, field });
+					increment[column] = delta;
+					callerFieldByColumn[column] = field;
+				}
+				// Adapters disagree on which assignment wins when one column is both
+				// incremented and set, so the caller cannot request both. Check the
+				// caller's own fields before `onUpdate` adds generated values.
+				const modelFields = schema[modelKey]?.fields ?? {};
+				const overlappingColumn = Object.entries(unsafeSet ?? {})
+					.flatMap(([field, value]) => {
+						if (value === undefined) return [];
+						if (config.disableTransformInput) return [field];
+						// `transformInput` drops fields the schema does not know.
+						const attributes = modelFields[field];
+						return attributes
+							? [mappedKeys[field] || attributes.fieldName || field]
+							: [];
+					})
+					.find((column) => column in callerFieldByColumn);
+				if (overlappingColumn !== undefined) {
+					throw new BetterAuthError(
+						`incrementOne cannot both increment and set "${callerFieldByColumn[overlappingColumn]}" in one call.`,
+					);
 				}
 				let set: Record<string, unknown> | undefined;
 				if (unsafeSet && !config.disableTransformInput) {
-					set = await transformInput(unsafeSet, modelKey, "update");
+					// The increment replaces an `onUpdate` value generated for the
+					// same column.
+					set = Object.fromEntries(
+						Object.entries(
+							await transformInput(unsafeSet, modelKey, "update"),
+						).filter(([column]) => !(column in increment)),
+					);
 				} else {
 					set = unsafeSet;
 				}

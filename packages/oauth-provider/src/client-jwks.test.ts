@@ -1,3 +1,4 @@
+import { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import { describe, expect, it } from "vitest";
 import { validatePublicClientJwks } from "./client-jwks";
 
@@ -78,6 +79,11 @@ describe("validatePublicClientJwks", () => {
 			x: "public-x",
 			alg: "EdDSA",
 		},
+		{
+			kty: "AKP",
+			pub: "public",
+			alg: "ML-DSA-65",
+		},
 	])("accepts $alg for a compatible public $kty key", (key) => {
 		expect(validatePublicClientJwks({ keys: [key] })).toMatchObject({
 			valid: true,
@@ -118,8 +124,16 @@ describe("validatePublicClientJwks", () => {
 			jwks: { keys: [{ kty: "RSA", n: "n" }] },
 		},
 		{
-			name: "unsupported key type",
-			jwks: { keys: [{ kty: "AKP", alg: "ML-DSA-65", pub: "public" }] },
+			name: "unknown key type",
+			jwks: { keys: [{ kty: "unknown", x: "public-x" }] },
+		},
+		{
+			name: "AKP key without its required alg",
+			jwks: { keys: [{ kty: "AKP", pub: "public" }] },
+		},
+		{
+			name: "AKP key with an RSA algorithm",
+			jwks: { keys: [{ kty: "AKP", alg: "RS256", pub: "public" }] },
 		},
 		{
 			name: "symmetric RSA algorithm",
@@ -209,6 +223,39 @@ describe("validatePublicClientJwks", () => {
 	});
 
 	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc7517#section-5
+	 */
+	it("skips keys it cannot use and keeps the rest", () => {
+		const rsaKey = { kty: "RSA", n: "public-modulus", e: "AQAB" };
+		expect(
+			validatePublicClientJwks({
+				keys: [
+					{ kty: "OKP", crv: "X25519", x: "public-x" },
+					{ kty: "OKP", crv: "Ed448", x: "public-x" },
+					rsaKey,
+				],
+			}),
+		).toEqual({
+			valid: true,
+			jwks: { keys: [rsaKey] },
+		});
+	});
+
+	it("rejects a set when any key carries private key material", () => {
+		expect(
+			validatePublicClientJwks({
+				keys: [
+					{ kty: "RSA", n: "public-modulus", e: "AQAB" },
+					{ kty: "OKP", crv: "Ed448", x: "public-x", d: "private" },
+				],
+			}),
+		).toMatchObject({
+			valid: false,
+			error: "jwks must contain only public asymmetric keys",
+		});
+	});
+
+	/**
 	 * @see https://www.rfc-editor.org/rfc/rfc9964#section-3.1
 	 */
 	it("rejects an AKP key carrying its private seed as private key material", () => {
@@ -221,6 +268,34 @@ describe("validatePublicClientJwks", () => {
 		).toEqual({
 			valid: false,
 			error: "jwks must contain only public asymmetric keys",
+		});
+	});
+
+	describe("with the provider's assertion signing algorithms", () => {
+		const rsaKey = { kty: "RSA", n: "public-modulus", e: "AQAB" };
+		const ecKey = { kty: "EC", crv: "P-256", x: "public-x", y: "public-y" };
+		const mlDsaKey = { kty: "AKP", pub: "public", alg: "ML-DSA-65" };
+
+		it("rejects a set with no key for an enabled algorithm", () => {
+			expect(validatePublicClientJwks({ keys: [rsaKey] }, ["ES256"])).toEqual({
+				valid: false,
+				error:
+					"jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve",
+			});
+			expect(
+				validatePublicClientJwks(
+					{ keys: [mlDsaKey] },
+					PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+				),
+			).toMatchObject({ valid: false });
+		});
+
+		it("keeps only the keys an enabled algorithm can use", () => {
+			expect(
+				validatePublicClientJwks({ keys: [rsaKey, ecKey, mlDsaKey] }, [
+					"ES256",
+				]),
+			).toEqual({ valid: true, jwks: { keys: [ecKey] } });
 		});
 	});
 });

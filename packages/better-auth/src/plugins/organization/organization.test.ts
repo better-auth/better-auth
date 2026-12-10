@@ -4394,3 +4394,163 @@ describe("delete cascade rollback", async () => {
 		expect(teamMemberCount).toBe(1);
 	});
 });
+
+describe("organization hooks normalize returned roles", () => {
+	it("normalizes role returned by beforeUpdateMemberRole", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						organizationHooks: {
+							beforeUpdateMemberRole: async () => {
+								return {
+									data: {
+										role: " admin , member ",
+									},
+								};
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Hook Role Org",
+			slug: "hook-role-org",
+			fetchOptions: { headers },
+		});
+		const organizationId = org.data!.id;
+
+		const memberUser = await client.signUp.email({
+			email: "hook-member@test.com",
+			password: "password123",
+			name: "Hook Member",
+		});
+		const addedMember = await auth.api.addMember({
+			body: {
+				organizationId,
+				userId: memberUser.data!.user.id,
+				role: "member",
+			},
+		});
+
+		const updated = await client.organization.updateMemberRole({
+			memberId: addedMember!.id,
+			organizationId,
+			role: "admin",
+			fetchOptions: { headers },
+		});
+
+		expect(updated.data?.role).toBe("admin,member");
+	});
+
+	it("normalizes role returned by beforeCreateInvitation", async () => {
+		const { client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						organizationHooks: {
+							beforeCreateInvitation: async () => {
+								return {
+									data: {
+										role: " admin , member ",
+									},
+								};
+							},
+						},
+						async sendInvitationEmail() {},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Hook Invite Org",
+			slug: "hook-invite-org",
+			fetchOptions: { headers },
+		});
+
+		const invitation = await client.organization.inviteMember({
+			email: "hook-invitee@test.com",
+			role: "member",
+			organizationId: org.data!.id,
+			fetchOptions: { headers },
+		});
+
+		expect(invitation.data?.role).toBe("admin,member");
+	});
+
+	it("preserves explicit empty role returned by beforeCreateInvitation and beforeUpdateMemberRole", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						organizationHooks: {
+							beforeCreateInvitation: async () => ({
+								data: { role: "" },
+							}),
+							beforeUpdateMemberRole: async () => ({
+								data: { role: " , " },
+							}),
+						},
+						async sendInvitationEmail() {},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Hook Empty Role Org",
+			slug: "hook-empty-role-org",
+			fetchOptions: { headers },
+		});
+		const organizationId = org.data!.id;
+
+		const invitation = await client.organization.inviteMember({
+			email: "hook-empty-invitee@test.com",
+			role: "admin",
+			organizationId,
+			fetchOptions: { headers },
+		});
+		expect(invitation.data?.role).toBe("");
+
+		const memberUser = await client.signUp.email({
+			email: "hook-empty-member@test.com",
+			password: "password123",
+			name: "Hook Empty Member",
+		});
+		const addedMember = await auth.api.addMember({
+			body: {
+				organizationId,
+				userId: memberUser.data!.user.id,
+				role: "member",
+			},
+		});
+		const updated = await client.organization.updateMemberRole({
+			memberId: addedMember!.id,
+			organizationId,
+			role: "admin",
+			fetchOptions: { headers },
+		});
+		expect(updated.data?.role).toBe("");
+	});
+});

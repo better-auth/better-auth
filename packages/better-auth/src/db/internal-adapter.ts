@@ -4,17 +4,23 @@ import type {
 	GenericEndpointContext,
 	InternalAdapter,
 	UserProvisioningSource,
+	UserWriteOptions,
 	ValidateUserInfoSource,
 } from "@better-auth/core";
 import {
 	getCurrentAdapter,
 	getCurrentAuthEndpointContext,
+	getCurrentDBAdapterAsyncLocalStorage,
 	queueAfterTransactionHook,
 	runWithTransaction,
 	tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { encodeDeterministicId } from "@better-auth/core/db/internal";
+import {
+	encodeDeterministicIdCandidates,
+	isUniqueViolation,
+	isValueTooLong,
+} from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
 import {
@@ -50,12 +56,58 @@ function getTTLSeconds(expiresAt: Date | number, now = Date.now()): number {
 	return Math.max(Math.floor((expiresMs - now) / 1000), 0);
 }
 
+function getSessionTTLSeconds(
+	expiresAt: Date | number,
+	now = Date.now(),
+): number {
+	const expiresMs =
+		typeof expiresAt === "number" ? expiresAt : expiresAt.getTime();
+	return Number.isFinite(expiresMs) && expiresMs > now
+		? Math.ceil((expiresMs - now) / 1000)
+		: 0;
+}
+
 type ActiveSessionReference = {
 	readonly token: string;
 	readonly expiresAt: number;
 };
 
+type CachedSession = {
+	session: Session;
+	user: User | null;
+	revocation?: RevocationGeneration | null;
+};
+
+type RevocationGeneration = { epoch: string; seq: number };
+type StoredRevocationGeneration = RevocationGeneration & { expiresAt: number };
+
+type PendingRevocation = {
+	references: ActiveSessionReference[];
+	revokedAt: number;
+	revision: number;
+	generation?: RevocationGeneration;
+};
+
 const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
+const REVOCATION_GENERATION_MAX_ATTEMPTS = 10;
+
+const RESERVED_SESSION_STORAGE_PREFIXES = [
+	"active-sessions-",
+	"revoked-sessions-before-",
+	"revoked-sessions-gen-",
+	"revoked-session-",
+	"pending-session-",
+	"verification:",
+	"dpop-proof:",
+	"api-key:",
+] as const;
+
+function isReservedSessionStorageKey(token: string): boolean {
+	if (!token || token.includes("|")) return true;
+	return RESERVED_SESSION_STORAGE_PREFIXES.some((prefix) =>
+		token.startsWith(prefix),
+	);
+}
 
 export const createInternalAdapter = (
 	adapter: DBAdapter<BetterAuthOptions>,
@@ -70,6 +122,11 @@ export const createInternalAdapter = (
 	const options = ctx.options;
 	const secondaryStorage = options.secondaryStorage;
 	const verificationConsumeLocks = new Map<string, Promise<void>>();
+	const revocationGenerationLocks = new Map<string, Promise<void>>();
+	const pendingRevocations = new WeakMap<
+		object,
+		Map<string, PendingRevocation>
+	>();
 	let nextVerificationCleanupAt = 0;
 	const sessionExpiration = options.session?.expiresIn || 60 * 60 * 24 * 7; // 7 days
 	// With secondary storage, the database is the authoritative session store
@@ -102,7 +159,7 @@ export const createInternalAdapter = (
 	 * or `deleteUserSessions` sweeping a user's accumulated preserved rows) would
 	 * re-match it and re-fire the hooks, re-dispatching back-channel logout.
 	 */
-	const endPreservedSessions = (
+	const endPreservedSessions = async (
 		where: Where[],
 		afterEnd?: () => Promise<void>,
 	) => {
@@ -110,49 +167,105 @@ export const createInternalAdapter = (
 			...where,
 			{ field: "expiresAt", value: new Date(), operator: "gt" },
 		];
-		return deleteManyWithHooks(liveSessions, "session", {
-			fn: async () => {
-				await (await getCurrentAdapter(adapter)).updateMany({
-					model: "session",
-					where: liveSessions,
-					update: { expiresAt: new Date() },
-				});
-				await afterEnd?.();
-			},
-			executeMainFn: false,
-		});
+		const canRollback =
+			Boolean(await getActiveTransaction()) &&
+			adapter.options?.adapterConfig.transaction !== false;
+		let evicted = false;
+		const runAfterEnd = afterEnd
+			? async () => {
+					if (evicted) return;
+					evicted = true;
+					await afterEnd();
+				}
+			: undefined;
+		try {
+			return await deleteManyWithHooks(liveSessions, "session", {
+				fn: async () => {
+					await (await getCurrentAdapter(adapter)).updateMany({
+						model: "session",
+						where: liveSessions,
+						update: { expiresAt: new Date() },
+					});
+				},
+				executeMainFn: false,
+				onDeleted: runAfterEnd,
+			});
+		} catch (error) {
+			// Outside a rollback-capable transaction, secondary storage is
+			// authoritative when database rows are kept for audit. Still evict
+			// the cached session even if the audit-row update fails, then
+			// rethrow the DB error.
+			if (!canRollback && runAfterEnd) {
+				await runAfterEnd();
+			}
+			throw error;
+		}
 	};
 
-	async function refreshUserSessions(user: User) {
+	async function refreshUserSessions({ id: userId }: User) {
 		if (!secondaryStorage) return;
-
-		const listRaw = await secondaryStorage.get(`active-sessions-${user.id}`);
-		if (!listRaw) return;
-
+		const references = await getActiveSessionReferences(userId);
+		if (!references.length) return;
+		const user = await findUser(userId);
+		if (!user) return;
 		const now = Date.now();
-		const list =
-			safeJSONParse<{ token: string; expiresAt: number }[]>(listRaw) || [];
-		const validSessions = list.filter((s) => s.expiresAt > now);
-
 		await Promise.all(
-			validSessions.map(async ({ token }) => {
-				const cached = await secondaryStorage.get(token);
-				if (!cached) return;
-				const parsed = safeJSONParse<{ session: Session; user: User }>(cached);
-				if (!parsed) return;
-
-				const sessionTTL = getTTLSeconds(parsed.session.expiresAt, now);
-
-				await secondaryStorage.set(
-					token,
-					JSON.stringify({
-						session: parsed.session,
-						user,
-					}),
-					Math.floor(sessionTTL),
-				);
+			references.map(async ({ token, expiresAt }) => {
+				if (expiresAt <= now) return;
+				const cached = await getCachedSession(token);
+				if (cached) await writeCachedSession({ ...cached, user });
 			}),
 		);
+	}
+
+	async function readCachedSession(key: string) {
+		const cached = safeJSONParse<CachedSession>(
+			await secondaryStorage?.get(key),
+		);
+		return cached?.session ? cached : null;
+	}
+
+	async function getCachedSession(token: string) {
+		if (isReservedSessionStorageKey(token)) return null;
+		return readCachedSession(token);
+	}
+
+	async function writeCachedSession(cached: CachedSession, index = false) {
+		if (!secondaryStorage) return false;
+		const { session } = cached;
+		if (isReservedSessionStorageKey(session.token)) return false;
+		if (await isRevokedSession(cached)) return false;
+		const now = Date.now();
+		const expiresAt = new Date(session.expiresAt).getTime();
+		const ttl = getSessionTTLSeconds(expiresAt, now);
+		if (!ttl) return false;
+
+		await secondaryStorage.set(session.token, JSON.stringify(cached), ttl);
+		if (index) {
+			const references = await getActiveSessionReferences(session.userId);
+			await setActiveSessionReferences(
+				session.userId,
+				[
+					...references.filter(
+						(reference) =>
+							reference.expiresAt > now && reference.token !== session.token,
+					),
+					{ token: session.token, expiresAt },
+				],
+				now,
+			);
+		}
+		if (await isRevokedSession(cached)) {
+			await secondaryStorage.delete(session.token);
+			if (index) {
+				await removeActiveSessionReferences(
+					session.userId,
+					new Set([session.token]),
+				);
+			}
+			return false;
+		}
+		return true;
 	}
 
 	async function getActiveSessionReferences(userId: string) {
@@ -174,8 +287,7 @@ export const createInternalAdapter = (
 		const sorted = [...sessionReferences].sort(
 			(a, b) => a.expiresAt - b.expiresAt,
 		);
-		// Secondary storage reads a zero ttl as no expiry, so drop the list instead.
-		const ttl = getTTLSeconds(sorted.at(-1)?.expiresAt ?? 0, now);
+		const ttl = getSessionTTLSeconds(sorted.at(-1)?.expiresAt ?? 0, now);
 		if (ttl > 0) {
 			await secondaryStorage.set(
 				`active-sessions-${userId}`,
@@ -187,11 +299,28 @@ export const createInternalAdapter = (
 		await secondaryStorage.delete(`active-sessions-${userId}`);
 	}
 
-	// The session index is a read-modify-write list, so concurrent writers can
-	// drop a token from it. Bulk revocation also records a cutoff, and sessions
-	// created before it count as revoked even when the index missed them.
+	async function removeActiveSessionReferences(
+		userId: string,
+		removed: ReadonlySet<string>,
+	) {
+		const references = await getActiveSessionReferences(userId);
+		const now = Date.now();
+		await setActiveSessionReferences(
+			userId,
+			references.filter(
+				({ token, expiresAt }) => expiresAt > now && !removed.has(token),
+			),
+			now,
+		);
+	}
+
+	// The index can omit tokens after concurrent writes. The generation also
+	// covers those sessions, and the cutoff covers legacy cache entries.
 	const revokedBeforeKey = (userId: string) =>
 		`revoked-sessions-before-${userId}`;
+	const revocationGenerationKey = (userId: string) =>
+		`revoked-sessions-gen-${userId}`;
+	const tombstoneKey = (token: string) => `revoked-session-${token}`;
 	// The cutoff must outlive every session created before it, including the
 	// one-day sessions of `dontRememberMe` and admin impersonation sessions,
 	// which can be longer than `session.expiresIn`.
@@ -204,24 +333,186 @@ export const createInternalAdapter = (
 		) || 0,
 	);
 
-	async function isRevokedSession(
-		session: Pick<Session, "userId" | "createdAt">,
-		revokedBeforeByUser?: Map<string, number>,
+	function parseRevocationGeneration(raw: unknown) {
+		if (raw == null) return null;
+		const generation = safeJSONParse<StoredRevocationGeneration>(raw);
+		if (
+			typeof generation?.epoch !== "string" ||
+			!generation.epoch ||
+			!Number.isSafeInteger(generation.seq) ||
+			generation.seq < 1 ||
+			!Number.isFinite(generation.expiresAt)
+		) {
+			throw new BetterAuthError(
+				"Invalid secondary storage revocation generation",
+			);
+		}
+		return generation;
+	}
+
+	async function getRevocationGeneration(userId: string) {
+		return parseRevocationGeneration(
+			await secondaryStorage?.get(revocationGenerationKey(userId)),
+		);
+	}
+
+	async function getActiveTransaction() {
+		const storage = await getCurrentDBAdapterAsyncLocalStorage().catch(
+			() => null,
+		);
+		const transaction = storage?.getStore();
+		return transaction?.isTransactionActive ? transaction : undefined;
+	}
+
+	async function getPendingRevocations(create = false) {
+		const transaction = await getActiveTransaction();
+		if (!transaction) return;
+		let pending = pendingRevocations.get(transaction);
+		if (create && !pending) {
+			pending = new Map();
+			pendingRevocations.set(transaction, pending);
+		}
+		return pending;
+	}
+
+	function nextRevocationGeneration(
+		current: StoredRevocationGeneration | null,
+		ttl: number,
+		freshEpoch = false,
 	) {
+		const now = Date.now();
+		const next: StoredRevocationGeneration = {
+			epoch: freshEpoch ? generateId() : (current?.epoch ?? generateId()),
+			seq: (current?.seq ?? 0) + 1,
+			// The lifetime is stored in the value so an advance never shortens it.
+			expiresAt: Math.max(current?.expiresAt ?? 0, now + ttl * 1000),
+		};
+		return {
+			generation: { epoch: next.epoch, seq: next.seq },
+			value: JSON.stringify(next),
+			ttl: getSessionTTLSeconds(next.expiresAt, now),
+		};
+	}
+
+	async function advanceRevocationGeneration(
+		userId: string,
+		ttl: number,
+	): Promise<RevocationGeneration | undefined> {
+		if (!secondaryStorage) return;
+		const key = revocationGenerationKey(userId);
+		if (secondaryStorage.compareAndSet) {
+			for (
+				let attempt = 0;
+				attempt < REVOCATION_GENERATION_MAX_ATTEMPTS;
+				attempt++
+			) {
+				const raw = await secondaryStorage.get(key);
+				// A store whose `get` parses JSON returns an object. Serializing it
+				// restores the string core stored, which `compareAndSet` compares.
+				const expected =
+					raw == null
+						? null
+						: typeof raw === "string"
+							? raw
+							: JSON.stringify(raw);
+				const next = nextRevocationGeneration(
+					parseRevocationGeneration(raw),
+					ttl,
+				);
+				if (
+					await secondaryStorage.compareAndSet(
+						key,
+						expected,
+						next.value,
+						next.ttl,
+					)
+				) {
+					return next.generation;
+				}
+			}
+			throw new BetterAuthError(
+				"Secondary storage revocation generation changed on every attempt",
+			);
+		}
+		// Without compareAndSet, updates are serialized only in this instance.
+		// Across instances the read and write are still separate, so mint a fresh
+		// epoch on every advance; a delayed write from another instance cannot
+		// match an earlier session's epoch and reactivate it.
+		return withStorageLock(revocationGenerationLocks, userId, async () => {
+			const next = nextRevocationGeneration(
+				await getRevocationGeneration(userId),
+				ttl,
+				true,
+			);
+			await secondaryStorage.set(key, next.value, next.ttl);
+			return next.generation;
+		});
+	}
+
+	async function isRevokedSession({ session, revocation }: CachedSession) {
 		if (!secondaryStorage) return false;
-		const revokedBefore =
-			revokedBeforeByUser?.get(session.userId) ??
-			Number(await secondaryStorage.get(revokedBeforeKey(session.userId)));
-		revokedBeforeByUser?.set(session.userId, revokedBefore);
-		return new Date(session.createdAt).getTime() < revokedBefore;
+		if (isReservedSessionStorageKey(session.token)) return true;
+		if (await secondaryStorage.get(tombstoneKey(session.token))) return true;
+		if (revocation === undefined) {
+			const cutoff = Number(
+				await secondaryStorage.get(revokedBeforeKey(session.userId)),
+			);
+			return new Date(session.createdAt).getTime() < cutoff;
+		}
+		const current = await getRevocationGeneration(session.userId);
+		return (
+			current !== null &&
+			(revocation?.epoch !== current.epoch || revocation.seq < current.seq)
+		);
+	}
+
+	async function deleteCachedSessions(tokens: string[]) {
+		if (!secondaryStorage) return;
+		const byUser = new Map<string, Set<string>>();
+		for (const token of new Set(tokens)) {
+			if (isReservedSessionStorageKey(token)) continue;
+			const cached = await getCachedSession(token);
+			const ttl = cached
+				? getSessionTTLSeconds(new Date(cached.session.expiresAt))
+				: 0;
+			await secondaryStorage.set(
+				tombstoneKey(token),
+				"1",
+				Math.max(revokedBeforeTTL, ttl),
+			);
+			await secondaryStorage.delete(token);
+			if (cached) {
+				const { userId } = cached.session;
+				const removed = byUser.get(userId) ?? new Set<string>();
+				removed.add(token);
+				byUser.set(userId, removed);
+			}
+		}
+		for (const [userId, removed] of byUser) {
+			await removeActiveSessionReferences(userId, removed);
+		}
+	}
+
+	async function queueCachedSessionDeletion(tokens: string[]) {
+		await queueAfterTransactionHook(() => deleteCachedSessions(tokens), {
+			onError(error) {
+				throw error;
+			},
+		});
 	}
 
 	async function deleteCachedUserSessions(
 		userId: string,
-		sessionReferences: readonly ActiveSessionReference[],
-		revokedAt: number,
+		pending: PendingRevocation,
 	) {
 		if (!secondaryStorage) return;
+		const { references, revokedAt } = pending;
+		const now = Date.now();
+		const ttl = references.reduce(
+			(max, { expiresAt }) =>
+				Math.max(max, getSessionTTLSeconds(expiresAt, now)),
+			revokedBeforeTTL,
+		);
 
 		const previousRevokedBefore = Number(
 			await secondaryStorage.get(revokedBeforeKey(userId)),
@@ -229,22 +520,20 @@ export const createInternalAdapter = (
 		await secondaryStorage.set(
 			revokedBeforeKey(userId),
 			String(Math.max(revokedAt, previousRevokedBefore || 0)),
-			revokedBeforeTTL,
+			ttl,
 		);
+		pending.generation = await advanceRevocationGeneration(userId, ttl + 300);
 
 		const deletedTokens = new Set(
-			sessionReferences.map((session) => session.token),
+			references
+				.map((session) => session.token)
+				.filter((token) => !isReservedSessionStorageKey(token)),
 		);
 		for (const token of deletedTokens) {
 			await secondaryStorage.delete(token);
 		}
 
-		const currentSessionReferences = await getActiveSessionReferences(userId);
-		const now = Date.now();
-		const remainingSessionReferences = currentSessionReferences.filter(
-			(session) => session.expiresAt > now && !deletedTokens.has(session.token),
-		);
-		await setActiveSessionReferences(userId, remainingSessionReferences, now);
+		await removeActiveSessionReferences(userId, deletedTokens);
 	}
 
 	async function queueCachedUserSessionDeletion(
@@ -258,12 +547,26 @@ export const createInternalAdapter = (
 		const references =
 			sessionReferences ?? (await getActiveSessionReferences(userId));
 		const revokedAt = Date.now();
+		const pending = await getPendingRevocations(true);
+		const queued = pending?.get(userId);
+		if (queued) {
+			queued.references.push(...references);
+			queued.revokedAt = Math.max(queued.revokedAt, revokedAt);
+			queued.revision++;
+			return;
+		}
+
+		const revocation = { references: [...references], revokedAt, revision: 0 };
+		pending?.set(userId, revocation);
 		await queueAfterTransactionHook(
-			() => deleteCachedUserSessions(userId, references, revokedAt),
+			() => deleteCachedUserSessions(userId, revocation),
 			{
 				// Queued with onError so it runs after another hook fails, then rethrown.
 				onError(error) {
 					throw error;
+				},
+				async onRollback() {
+					pending?.delete(userId);
 				},
 			},
 		);
@@ -312,28 +615,29 @@ export const createInternalAdapter = (
 		});
 	}
 
-	async function withVerificationConsumeLock<T>(
+	async function withStorageLock<T>(
+		locks: Map<string, Promise<void>>,
 		key: string,
 		fn: () => Promise<T>,
 	): Promise<T> {
 		// Workers never settle I/O of a request that has ended, so a lock held
 		// by that request would never be released. Callers race at the database
-		// instead, so a `delete.before` hook can run for one that loses.
+		// instead. Storage integrations can provide atomic operations.
 		if (isWorkerd()) return fn();
-		const previous = verificationConsumeLocks.get(key) ?? Promise.resolve();
+		const previous = locks.get(key) ?? Promise.resolve();
 		let release!: () => void;
 		const current = new Promise<void>((resolve) => {
 			release = resolve;
 		});
 		const next = previous.catch(() => {}).then(() => current);
-		verificationConsumeLocks.set(key, next);
+		locks.set(key, next);
 		await previous.catch(() => {});
 		try {
 			return await fn();
 		} finally {
 			release();
-			if (verificationConsumeLocks.get(key) === next) {
-				verificationConsumeLocks.delete(key);
+			if (locks.get(key) === next) {
+				locks.delete(key);
 			}
 		}
 	}
@@ -383,6 +687,7 @@ export const createInternalAdapter = (
 				Partial<User> &
 				Record<string, any>,
 			source: UserProvisioningSource,
+			writeOptions?: UserWriteOptions | undefined,
 		) => {
 			const data = {
 				// todo: we should remove auto setting createdAt and updatedAt in the next major release, since the db generators already handle that
@@ -418,7 +723,12 @@ export const createInternalAdapter = (
 				});
 			}
 
-			const createdUser = await createWithHooks(data, "user", undefined);
+			const createdUser = await createWithHooks(
+				data,
+				"user",
+				undefined,
+				writeOptions?.validateWrite,
+			);
 
 			return createdUser as T & User;
 		},
@@ -472,37 +782,33 @@ export const createInternalAdapter = (
 
 				const seenTokens = new Set<string>();
 				const sessions: Session[] = [];
-				const revokedBeforeByUser = new Map<string, number>();
 
 				for (const { token, expiresAt } of list) {
-					if (expiresAt <= now || seenTokens.has(token)) continue;
+					if (
+						expiresAt <= now ||
+						seenTokens.has(token) ||
+						isReservedSessionStorageKey(token)
+					)
+						continue;
 					seenTokens.add(token);
 
 					const data = await secondaryStorage.get(token);
 					if (!data) continue;
 
-					try {
-						const parsed = (
-							typeof data === "string" ? JSON.parse(data) : data
-						) as {
-							session: Session;
-							user: User;
-						};
-						if (
-							!parsed?.session ||
-							(await isRevokedSession(parsed.session, revokedBeforeByUser))
-						)
-							continue;
-
-						sessions.push(
-							parseSessionOutput(ctx.options, {
-								...parsed.session,
-								expiresAt: new Date(parsed.session.expiresAt),
-							}),
-						);
-					} catch {
+					const cached = safeJSONParse<CachedSession>(data);
+					if (
+						!cached?.session ||
+						!getSessionTTLSeconds(new Date(cached.session.expiresAt), now) ||
+						(await isRevokedSession(cached))
+					) {
 						continue;
 					}
+					sessions.push(
+						parseSessionOutput(ctx.options, {
+							...cached.session,
+							expiresAt: new Date(cached.session.expiresAt),
+						}),
+					);
 				}
 				return sessions;
 			}
@@ -613,6 +919,9 @@ export const createInternalAdapter = (
 				return ctx?.headers || ctx?.request?.headers;
 			})();
 			const storeInDb = options.session?.storeSessionInDatabase;
+			const inTransaction = secondaryStorage
+				? !!(await getActiveTransaction())
+				: false;
 			// Deferring is only safe when the database can serve the session. When
 			// secondary storage is the session store, its write is the session
 			// itself and must fail inside the caller's transaction.
@@ -656,76 +965,92 @@ export const createInternalAdapter = (
 				...defaultAdditionalFields,
 				...(overrideAll ? rest : {}),
 			} satisfies Partial<Session>;
-			const mirrorSessionToSecondaryStorage = async (sessionData: Session) => {
-				if (!secondaryStorage) return sessionData;
-				const currentList = await secondaryStorage.get(
-					`active-sessions-${userId}`,
+			if (secondaryStorage && isReservedSessionStorageKey(data.token)) {
+				throw new BetterAuthError(
+					"Session token uses a reserved secondary-storage key format.",
 				);
-
-				let list: { token: string; expiresAt: number }[] = [];
-				const now = Date.now();
-				if (currentList) {
-					list = safeJSONParse(currentList) || [];
-					list = list.filter(
-						(session) =>
-							session.expiresAt > now && session.token !== data.token,
-					);
-				}
-
-				await setActiveSessionReferences(
-					userId,
-					[...list, { token: data.token, expiresAt: data.expiresAt.getTime() }],
-					now,
-				);
-
-				const user = await (await getCurrentAdapter(adapter)).findOne<User>({
-					model: "user",
-					where: [{ field: "id", value: userId }],
-				});
-				const sessionTTL = getTTLSeconds(data.expiresAt, now);
-				if (sessionTTL > 0) {
-					await secondaryStorage.set(
-						data.token,
-						// Keep the millisecond creation time: a database column without
-						// fractional seconds rounds it, and revocation cutoffs compare it.
-						JSON.stringify({
-							session: { ...sessionData, createdAt: data.createdAt },
-							user,
-						}),
-						sessionTTL,
-					);
-				}
-				return sessionData;
-			};
+			}
+			const generation = secondaryStorage
+				? await getRevocationGeneration(data.userId)
+				: null;
+			const revocation = generation
+				? { epoch: generation.epoch, seq: generation.seq }
+				: null;
+			const pending = secondaryStorage
+				? (await getPendingRevocations())?.get(data.userId)
+				: undefined;
+			const pendingRevision = pending?.revision;
 			const res = await createWithHooks(
 				data,
 				"session",
 				secondaryStorage
 					? {
-							fn: async (sessionData) => {
-								if (!deferMirror) {
-									return mirrorSessionToSecondaryStorage(
-										sessionData as Session,
+							async fn(sessionRecord) {
+								const sessionData = sessionRecord as Session;
+								if (isReservedSessionStorageKey(sessionData.token)) {
+									throw new BetterAuthError(
+										"Session token uses a reserved secondary-storage key format.",
 									);
 								}
-								// Queued here, before createWithHooks queues the session's
-								// after hooks, so a hook that revokes the session runs after
-								// the cached copy exists and removes it.
+								const session = { ...sessionData, createdAt: data.createdAt };
+								const user = await findUser(session.userId);
+								if (!inTransaction && !deferMirror) {
+									await writeCachedSession({ session, user, revocation }, true);
+									return sessionData;
+								}
+
+								// A rollback must not leave a readable session, so it is
+								// published only after commit. When secondary storage is the
+								// session store, stage it now so a storage failure still rolls
+								// back the transaction.
+								const stageKey = `pending-session-${session.token}`;
+								const ttl = getSessionTTLSeconds(new Date(session.expiresAt));
+								const stage = !databaseSessionFallbackEnabled && ttl > 0;
+								const cleanup = async () => {
+									if (stage) await secondaryStorage.delete(stageKey);
+								};
 								await queueAfterTransactionHook(
 									async () => {
-										await mirrorSessionToSecondaryStorage(
-											sessionData as Session,
-										);
+										try {
+											if (
+												pending &&
+												(!pending.generation ||
+													pending.revision !== pendingRevision)
+											)
+												return;
+											const cached = stage
+												? await readCachedSession(stageKey)
+												: { session, user };
+											if (!cached) return;
+											await writeCachedSession(
+												{
+													...cached,
+													revocation: pending?.generation ?? revocation,
+												},
+												true,
+											);
+										} finally {
+											await cleanup();
+										}
 									},
 									{
-										onError(error: unknown) {
+										onError(error) {
+											if (!databaseSessionFallbackEnabled) throw error;
 											logger.error(
 												"Failed to mirror committed session to secondary storage",
 												error,
 											);
 										},
+										onRollback: cleanup,
 									},
 								);
+								if (stage) {
+									await secondaryStorage.set(
+										stageKey,
+										JSON.stringify({ session, user }),
+										ttl,
+									);
+								}
 								return sessionData;
 							},
 							executeMainFn: storeInDb,
@@ -741,40 +1066,49 @@ export const createInternalAdapter = (
 			user: User & Record<string, any>;
 		} | null> => {
 			if (secondaryStorage) {
+				if (isReservedSessionStorageKey(token)) return null;
 				const sessionStringified = await secondaryStorage.get(token);
 				// When preserveSessionInDatabase is enabled, revoked sessions
 				// remain in the database for audit purposes. Skip the database
 				// fallback to prevent those revoked sessions from being restored.
 				if (
 					!sessionStringified &&
-					(!options.session?.storeSessionInDatabase ||
-						ctx.options.session?.preserveSessionInDatabase)
+					(!databaseSessionFallbackEnabled ||
+						(await secondaryStorage.get(tombstoneKey(token))))
 				) {
 					return null;
 				}
 				if (sessionStringified) {
-					const s = safeJSONParse<{
-						session: Session;
-						user: User | null;
-					}>(sessionStringified);
-					if (!s || (await isRevokedSession(s.session))) return null;
-					const user = s.user ?? (await findUser(s.session.userId));
-					if (!user) return null;
-					const parsedSession = parseSessionOutput(ctx.options, {
-						...s.session,
-						expiresAt: new Date(s.session.expiresAt),
-						createdAt: new Date(s.session.createdAt),
-						updatedAt: new Date(s.session.updatedAt),
-					});
-					const parsedUser = parseUserOutput(ctx.options, {
-						...user,
-						createdAt: new Date(user.createdAt),
-						updatedAt: new Date(user.updatedAt),
-					});
-					return {
-						session: parsedSession,
-						user: parsedUser,
-					};
+					const s = safeJSONParse<CachedSession>(sessionStringified);
+					if (s?.session?.token !== token) return null;
+					const expiresAt = new Date(s.session.expiresAt);
+					const active = getSessionTTLSeconds(expiresAt) > 0;
+					if (
+						!Number.isFinite(expiresAt.getTime()) ||
+						(!active && !databaseSessionFallbackEnabled) ||
+						(await isRevokedSession(s))
+					) {
+						return null;
+					}
+					if (active) {
+						const user = s.user ?? (await findUser(s.session.userId));
+						if (!user) return null;
+						const parsedSession = parseSessionOutput(ctx.options, {
+							...s.session,
+							expiresAt,
+							createdAt: new Date(s.session.createdAt),
+							updatedAt: new Date(s.session.updatedAt),
+						});
+						const parsedUser = parseUserOutput(ctx.options, {
+							...user,
+							createdAt: new Date(user.createdAt),
+							updatedAt: new Date(user.updatedAt),
+						});
+						return {
+							session: parsedSession,
+							user: parsedUser,
+						};
+					}
 				}
 			}
 
@@ -798,7 +1132,11 @@ export const createInternalAdapter = (
 			const { user, ...session } = result;
 			// Bulk revocation deletes database rows, so a row read here outlived
 			// it. Its `createdAt` may be rounded, so the cutoff is not compared.
-			if (!user) return null;
+			if (
+				!user ||
+				(secondaryStorage && !getSessionTTLSeconds(new Date(session.expiresAt)))
+			)
+				return null;
 			const parsedSession = parseSessionOutput(ctx.options, session);
 			const parsedUser = parseUserOutput(ctx.options, user);
 			return {
@@ -825,44 +1163,44 @@ export const createInternalAdapter = (
 				session: Session;
 				user: User | null;
 			}[] = [];
-			const revokedBeforeByUser = new Map<string, number>();
 			if (secondaryStorage) {
-				for (const sessionToken of uniqueTokens) {
-					const sessionStringified = await secondaryStorage.get(sessionToken);
-					if (sessionStringified) {
-						try {
-							const s = (
-								typeof sessionStringified === "string"
-									? JSON.parse(sessionStringified)
-									: sessionStringified
-							) as {
-								session: Session;
-								user: User | null;
-							};
-							if (
-								!s ||
-								(await isRevokedSession(s.session, revokedBeforeByUser))
-							)
-								continue;
-							const expiresAt = new Date(s.session.expiresAt);
-							if (options?.onlyActiveSessions && expiresAt <= new Date()) {
-								continue;
-							}
-							cachedSessions.push({
-								token: sessionToken,
-								session: { ...s.session, expiresAt },
-								user: s.user,
-							});
-						} catch {
-							// Skip invalid/corrupt session data
-							continue;
+				for (const token of uniqueTokens) {
+					if (isReservedSessionStorageKey(token)) continue;
+					const raw = await secondaryStorage.get(token);
+					if (!raw) {
+						if (
+							databaseSessionFallbackEnabled &&
+							!(await secondaryStorage.get(tombstoneKey(token)))
+						) {
+							missingTokens.push(token);
 						}
-					} else {
-						missingTokens.push(sessionToken);
+						continue;
 					}
+					const cached = safeJSONParse<CachedSession>(raw);
+					if (cached?.session?.token !== token) continue;
+					const expiresAt = new Date(cached.session.expiresAt);
+					const active = getSessionTTLSeconds(expiresAt) > 0;
+					if (
+						!Number.isFinite(expiresAt.getTime()) ||
+						(!active && !databaseSessionFallbackEnabled) ||
+						(await isRevokedSession(cached))
+					) {
+						continue;
+					}
+					if (!active) {
+						missingTokens.push(token);
+						continue;
+					}
+					cachedSessions.push({
+						token,
+						session: {
+							...cached.session,
+							expiresAt,
+						},
+						user: cached.user,
+					});
 				}
 			}
-			// Outside the try, so a failed user read is not dropped as corrupt data.
 			for (const cached of cachedSessions) {
 				const user = cached.user ?? (await findUser(cached.session.userId));
 				if (!user) continue;
@@ -920,133 +1258,103 @@ export const createInternalAdapter = (
 		},
 		updateSession: async (
 			sessionToken: string,
-			session: Partial<Session> & Record<string, any>,
+			session: Partial<Session> & Record<string, unknown>,
 		) => {
-			const updatedSession = await updateWithHooks<Session>(
-				session,
-				[{ field: "token", value: sessionToken }],
-				"session",
-				secondaryStorage
-					? {
-							async fn(data) {
-								const currentSession = await secondaryStorage.get(sessionToken);
-								if (!currentSession) {
-									return null;
-								}
+			const where: Where[] = [{ field: "token", value: sessionToken }];
+			if (!secondaryStorage)
+				return updateWithHooks<Session>(session, where, "session");
+			if (isReservedSessionStorageKey(sessionToken)) return null;
 
-								const parsedSession = safeJSONParse<{
-									session: Session;
-									user: User;
-								}>(currentSession);
-								if (!parsedSession) return null;
+			const cached = await getCachedSession(sessionToken);
+			if (
+				(await secondaryStorage.get(tombstoneKey(sessionToken))) ||
+				(cached && (await isRevokedSession(cached)))
+			)
+				return null;
 
-								const mergedSession = {
-									...parsedSession.session,
-									...data,
-									expiresAt: new Date(
-										data.expiresAt ?? parsedSession.session.expiresAt,
-									),
-									createdAt: new Date(parsedSession.session.createdAt),
-									updatedAt: new Date(
-										data.updatedAt ?? parsedSession.session.updatedAt,
-									),
-								};
-
-								const updatedSession = parseSessionOutput(
-									ctx.options,
-									mergedSession,
-								);
-
-								const now = Date.now();
-								const expiresMs = new Date(updatedSession.expiresAt).getTime();
-								const sessionTTL = getTTLSeconds(expiresMs, now);
-
-								if (sessionTTL > 0) {
-									await secondaryStorage.set(
-										sessionToken,
-										JSON.stringify({
-											session: updatedSession,
-											user: parsedSession.user,
-										}),
-										sessionTTL,
-									);
-
-									const listKey = `active-sessions-${updatedSession.userId}`;
-									const listRaw = await secondaryStorage.get(listKey);
-									const list: { token: string; expiresAt: number }[] = listRaw
-										? safeJSONParse(listRaw) || []
-										: [];
-
-									const filtered = list
-										.filter(
-											(s) => s.token !== sessionToken && s.expiresAt > now,
-										)
-										.concat([{ token: sessionToken, expiresAt: expiresMs }]);
-
-									await setActiveSessionReferences(
-										updatedSession.userId,
-										filtered,
-										now,
-									);
-								}
-
-								return updatedSession;
-							},
-							executeMainFn: options.session?.storeSessionInDatabase,
-						}
-					: undefined,
-			);
-			return updatedSession;
-		},
-		deleteSession: async (token: string) => {
-			if (secondaryStorage) {
-				// remove the session from the active sessions list
-				const data = await secondaryStorage.get(token);
-				if (data) {
-					const { session } =
-						safeJSONParse<{
-							session: Session;
-							user: User;
-						}>(data) ?? {};
-					if (!session) {
-						logger.error("Session not found in secondary storage");
-						return;
-					}
-					const userId = session.userId;
-
-					const currentList = await secondaryStorage.get(
-						`active-sessions-${userId}`,
-					);
-					if (currentList) {
-						const list: { token: string; expiresAt: number }[] =
-							safeJSONParse(currentList) || [];
-						const now = Date.now();
-
-						const filtered = list.filter(
-							(session) => session.expiresAt > now && session.token !== token,
-						);
-						await setActiveSessionReferences(userId, filtered, now);
-					} else {
-						logger.error("Active sessions list not found in secondary storage");
-					}
-				}
-
-				await secondaryStorage.delete(token);
-
-				if (!options.session?.storeSessionInDatabase) {
-					return;
-				}
-				if (ctx.options.session?.preserveSessionInDatabase) {
-					await endPreservedSessions([{ field: "token", value: token }]);
-					return;
-				}
+			if (!options.session?.storeSessionInDatabase) {
+				if (
+					!cached ||
+					!getSessionTTLSeconds(new Date(cached.session.expiresAt))
+				)
+					return null;
+				return updateWithHooks<Session>(session, where, "session", {
+					async fn(data) {
+						const updated = parseSessionOutput(ctx.options, {
+							...cached.session,
+							...data,
+							createdAt: new Date(data.createdAt ?? cached.session.createdAt),
+							updatedAt: new Date(data.updatedAt ?? cached.session.updatedAt),
+							expiresAt: new Date(data.expiresAt ?? cached.session.expiresAt),
+						});
+						if (
+							!(await writeCachedSession({ ...cached, session: updated }, true))
+						)
+							return null;
+						return updated;
+					},
+				});
 			}
 
-			await deleteWithHooks(
-				[{ field: "token", value: token }],
+			if (options.session?.preserveSessionInDatabase) {
+				if (!cached) return null;
+				where.push({ field: "expiresAt", value: new Date(), operator: "gt" });
+			}
+			let mirrored = true;
+			const updated = await updateWithHooks<Session>(
+				session,
+				where,
 				"session",
-				undefined,
+				{
+					executeMainFn: true,
+					async onUpdated(updated) {
+						if (await secondaryStorage.get(tombstoneKey(sessionToken))) {
+							mirrored = false;
+							return;
+						}
+						if (!cached) return;
+						await queueAfterTransactionHook(
+							async () => {
+								mirrored = await writeCachedSession(
+									{
+										...cached,
+										session: {
+											...updated,
+											createdAt: cached.session.createdAt,
+										},
+									},
+									true,
+								);
+							},
+							{
+								onError(error) {
+									throw error;
+								},
+							},
+						);
+					},
+				},
 			);
+			return mirrored ? updated : null;
+		},
+		deleteSession: async (token: string) => {
+			if (secondaryStorage && isReservedSessionStorageKey(token)) return;
+			const where: Where[] = [{ field: "token", value: token }];
+			if (!secondaryStorage) {
+				await deleteWithHooks(where, "session");
+			} else if (!options.session?.storeSessionInDatabase) {
+				await deleteCachedSessions([token]);
+			} else {
+				const onDeleted = () => queueCachedSessionDeletion([token]);
+				if (options.session?.preserveSessionInDatabase) {
+					await endPreservedSessions(where, onDeleted);
+				} else {
+					await deleteWithHooks(where, "session", {
+						executeMainFn: true,
+						onDeleted,
+					});
+				}
+			}
 		},
 		deleteAccounts: async (userId: string) => {
 			await deleteManyWithHooks(
@@ -1108,32 +1416,28 @@ export const createInternalAdapter = (
 			await deleteSessionRows(userId, revokeCachedSessions);
 		},
 		deleteSessions: async (sessionTokens: string[]) => {
-			if (secondaryStorage) {
-				await Promise.all(
-					sessionTokens.map((token) => secondaryStorage.delete(token)),
-				);
-
-				if (!options.session?.storeSessionInDatabase) {
-					return;
-				}
-				if (ctx.options.session?.preserveSessionInDatabase) {
-					await endPreservedSessions([
-						{ field: "token", value: sessionTokens, operator: "in" },
-					]);
-					return;
+			const tokens = secondaryStorage
+				? sessionTokens.filter((token) => !isReservedSessionStorageKey(token))
+				: sessionTokens;
+			if (!tokens.length) return;
+			const where: Where[] = [
+				{ field: "token", value: tokens, operator: "in" },
+			];
+			if (!secondaryStorage) {
+				await deleteManyWithHooks(where, "session");
+			} else if (!options.session?.storeSessionInDatabase) {
+				await deleteCachedSessions(tokens);
+			} else {
+				const onDeleted = () => queueCachedSessionDeletion(tokens);
+				if (options.session?.preserveSessionInDatabase) {
+					await endPreservedSessions(where, onDeleted);
+				} else {
+					await deleteManyWithHooks(where, "session", {
+						executeMainFn: true,
+						onDeleted,
+					});
 				}
 			}
-			await deleteManyWithHooks(
-				[
-					{
-						field: "token",
-						value: sessionTokens,
-						operator: "in",
-					},
-				],
-				"session",
-				undefined,
-			);
 		},
 		findAccountOwnerByKey: async ({ providerId, accountId }) => {
 			const accountsWithUsers = await (
@@ -1223,6 +1527,7 @@ export const createInternalAdapter = (
 		updateUser: async (
 			userId: string,
 			data: Partial<User> & Record<string, any>,
+			writeOptions?: UserWriteOptions | undefined,
 		) => {
 			const user = await updateWithHooks<User>(
 				{
@@ -1237,6 +1542,7 @@ export const createInternalAdapter = (
 				],
 				"user",
 				undefined,
+				writeOptions?.validateWrite,
 			);
 			await queueAfterTransactionHook(() => refreshUserSessions(user), {
 				onError(error) {
@@ -1599,7 +1905,7 @@ export const createInternalAdapter = (
 				const consumeByIdentifier = async (
 					id: string,
 				): Promise<Verification | null> =>
-					withVerificationConsumeLock(`verification:${id}`, () =>
+					withStorageLock(verificationConsumeLocks, `verification:${id}`, () =>
 						runWithTransaction(adapter, async () => {
 							const txAdapter = await getCurrentAdapter(adapter);
 							const where = [{ field: "identifier", value: id }];
@@ -1679,8 +1985,13 @@ export const createInternalAdapter = (
 		 * encoded by `encodeDeterministicId` so the configured id strategy keeps
 		 * it; see its note on `generateId: "serial"`).
 		 * The database path is atomic: the primary key turns the INSERT into the
-		 * first-writer-wins gate, and a duplicate is detected portably by
-		 * re-reading the row rather than matching adapter-specific errors.
+		 * first-writer-wins gate. A failed insert reports a duplicate only when
+		 * re-reading finds the row. When a key conflict leaves no row, because
+		 * its holder already released it, the insert is retried up to three times.
+		 * The full id is tried first so markers keep colliding with releases that
+		 * store it. The 36-character id is checked before and inserted only when
+		 * the id column rejects the full id as too long, as a CLI-generated
+		 * `varchar(36)` column does on MySQL and SQL Server.
 		 * Secondary-storage-only verification cannot enforce the deterministic
 		 * primary-key gate, so this operation fails closed unless verification is
 		 * backed by the database.
@@ -1689,6 +2000,12 @@ export const createInternalAdapter = (
 		 * duplicate primary key on insert, which every real database enforces. The
 		 * in-memory adapter does not enforce primary-key uniqueness, so reservation
 		 * is best-effort there (it is intended for development and tests).
+		 *
+		 * The marker is written through the base adapter, outside any transaction
+		 * opened with `runWithTransaction`, so it commits on its own and survives
+		 * a rollback of the caller's work. Reserve before opening a transaction:
+		 * on a store with a single connection, a reservation inside a transaction
+		 * waits for the connection that transaction holds.
 		 */
 		reserveVerificationValue: async (data: {
 			identifier: string;
@@ -1701,7 +2018,7 @@ export const createInternalAdapter = (
 				);
 			}
 
-			const reservationId = encodeDeterministicId(
+			const [fullId, shortId] = encodeDeterministicIdCandidates(
 				new Uint8Array(
 					await createHash("SHA-256").digest(
 						new TextEncoder().encode("reserve:" + data.identifier),
@@ -1718,12 +2035,17 @@ export const createInternalAdapter = (
 				data.identifier,
 				storageOption,
 			);
+			const findMarker = (id: string) =>
+				adapter.findOne<Verification>({
+					model: "verification",
+					where: [{ field: "id", value: id }],
+				});
 
-			try {
-				await adapter.create({
+			const createMarker = (id: string) =>
+				adapter.create({
 					model: "verification",
 					data: {
-						id: reservationId,
+						id,
 						identifier: storedIdentifier,
 						value: data.value,
 						expiresAt: data.expiresAt,
@@ -1732,16 +2054,79 @@ export const createInternalAdapter = (
 					},
 					forceAllowId: true,
 				});
-			} catch (error) {
-				// A create error is ambiguous across adapters: confirm it was a
-				// duplicate (the row exists) rather than a real failure before
-				// reporting "lost".
-				const existing = await adapter.findOne<Verification>({
-					model: "verification",
-					where: [{ field: "id", value: reservationId }],
-				});
-				if (existing) return false;
+
+			// A column widened while short-id markers are still valid would
+			// otherwise accept the full id beside them.
+			if (shortId && (await findMarker(shortId))) return false;
+
+			let reservationId = fullId;
+			const recordCreated = (
+				created: Awaited<ReturnType<typeof createMarker>> | null,
+			) => {
+				if (created) {
+					reservationId = created.id;
+				} else if (shortId) {
+					// MySQL without strict mode stores the full id truncated to the
+					// short id, so its read-back by the full id finds no row.
+					reservationId = shortId;
+				}
+			};
+			// A create error is ambiguous across adapters: report "lost" only when
+			// one of `markerIds` exists. Holders may delete their markers between
+			// a key conflict and the lookup, so a unique violation with no marker
+			// left inserts again. The bound keeps a conflict on another unique
+			// index, which no lookup can explain, surfacing the original error.
+			const createAfterFailure = async (
+				id: string,
+				error: unknown,
+				markerIds: string[],
+			) => {
+				const isTaken = async () => {
+					for (const markerId of markerIds) {
+						if (await findMarker(markerId).catch(() => null)) return true;
+					}
+					return false;
+				};
+				let lastError = error;
+				for (let attempt = 0; attempt < 3; attempt++) {
+					if (await isTaken()) return false;
+					if (!isUniqueViolation(lastError)) throw error;
+					try {
+						recordCreated(await createMarker(id));
+						return true;
+					} catch (retryError) {
+						lastError = retryError;
+					}
+				}
+				if (await isTaken()) return false;
 				throw error;
+			};
+			try {
+				recordCreated(await createMarker(fullId));
+			} catch (error) {
+				// Only a column too narrow for the full id moves to the short id.
+				// No copy can have stored the full id there. After any other
+				// failure, such as a busy database, a concurrent copy may hold the
+				// full id, so reserving the short id could let both copies win.
+				if (shortId && isValueTooLong(error)) {
+					reservationId = shortId;
+					try {
+						await createMarker(shortId);
+					} catch (shortError) {
+						if (!(await createAfterFailure(shortId, shortError, [shortId]))) {
+							return false;
+						}
+					}
+				} else if (
+					// MySQL without strict mode collides on the truncated short id.
+					!(await createAfterFailure(
+						fullId,
+						error,
+						shortId ? [fullId, shortId] : [fullId],
+					))
+				) {
+					return false;
+				}
 			}
 
 			if (secondaryStorage) {

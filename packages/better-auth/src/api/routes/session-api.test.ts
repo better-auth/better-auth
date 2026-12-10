@@ -6,6 +6,7 @@ import {
 	runWithRequestState,
 } from "@better-auth/core/context";
 import { memoryAdapter } from "@better-auth/memory-adapter";
+import { base64Url } from "@better-auth/utils/base64";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import {
 	afterEach,
@@ -955,7 +956,9 @@ describe("session storage", async () => {
 			expect(res.data?.status).toBe(true);
 			const response = await client.listSessions();
 			expect(response.data).toBe(null);
-			expect(store.size).toBe(0);
+			expect([...store.keys()]).toEqual([
+				`revoked-session-${session.data!.session.token}`,
+			]);
 		});
 	});
 
@@ -1088,6 +1091,49 @@ describe("cookie cache", () => {
 
 			const session = await client.getSession({ fetchOptions: { headers } });
 			expect(session.data).toBeNull();
+		},
+	);
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12891
+	 */
+	it.for([
+		["value", "not base64!"],
+		[
+			"signature",
+			base64Url.encode(
+				JSON.stringify({
+					session: {},
+					expiresAt: Date.now() + 60_000,
+					signature: "not base64!",
+				}),
+				{ padding: false },
+			),
+		],
+	])(
+		"falls back to the database when the cached %s is not base64url",
+		async ([, sessionData]) => {
+			const { client, headers, cookieSetter, findOne } =
+				await createCachedSession();
+			const cached = await client.getSession({ fetchOptions: { headers } });
+			const signedSessionToken = parseCookies(headers.get("cookie") || "").get(
+				"better-auth.session_token",
+			);
+			headers.set(
+				"cookie",
+				`better-auth.session_token=${signedSessionToken}; better-auth.session_data=${sessionData}`,
+			);
+
+			const session = await client.getSession({
+				fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+			});
+			expect(session.error).toBeNull();
+			expect(session.data?.session.token).toBe(cached.data?.session.token);
+			expect(findOne).toHaveBeenCalledOnce();
+
+			const replaced = await client.getSession({ fetchOptions: { headers } });
+			expect(replaced.data).toEqual(session.data);
+			expect(findOne).toHaveBeenCalledOnce();
 		},
 	);
 });
@@ -1269,7 +1315,9 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 				refreshCache: false,
 			},
 		},
-		plugins: [jwt({ sessionCookieCache: true })],
+		// The `set-auth-jwt` header re-checks cached sessions against the store,
+		// so it is off to observe the cookie cache alone.
+		plugins: [jwt({ sessionCookieCache: true, disableSettingJwtHeader: true })],
 	});
 	const ctx = await auth.$context;
 
@@ -1754,6 +1802,58 @@ describe("cookie cache refreshCache", () => {
 			expect(findOne).not.toHaveBeenCalled();
 		},
 	);
+
+	it("keeps a refreshed cache of a session that should not be remembered as a browser-session cookie", async () => {
+		const { auth, testUser } = await getTestInstance({
+			database: undefined,
+			session: {
+				cookieCache: {
+					enabled: true,
+					maxAge: 300,
+					strategy: "compact",
+					refreshCache: { updateAge: 60 },
+				},
+			},
+		});
+		const signIn = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: false,
+			},
+			returnHeaders: true,
+		});
+		const cookie = signIn.headers
+			.getSetCookie()
+			.map((value) => value.split(";")[0])
+			.join("; ");
+
+		vi.useFakeTimers();
+		await vi.advanceTimersByTimeAsync(241_000);
+		const response = await auth.api.getSession({
+			headers: new Headers({ cookie }),
+			asResponse: true,
+		});
+
+		expect(await response.json()).not.toBeNull();
+		const sessionData = parseSetCookieHeader(
+			response.headers.get("set-cookie") || "",
+		).get("better-auth.session_data");
+		expect(sessionData?.value).toBeTruthy();
+		expect(sessionData?.["max-age"]).toBeUndefined();
+
+		// The refreshed cache keeps the configured lifetime, not a 60-second one.
+		await vi.advanceTimersByTimeAsync(120_000);
+		const later = await auth.api.getSession({
+			headers: new Headers({
+				cookie: cookie.replace(
+					/better-auth\.session_data=[^;]*/,
+					`better-auth.session_data=${sessionData?.value}`,
+				),
+			}),
+		});
+		expect(later).not.toBeNull();
+	});
 
 	it("should not refresh cache when refreshCache is disabled (false)", async () => {
 		const {

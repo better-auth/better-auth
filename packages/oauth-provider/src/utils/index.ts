@@ -1,4 +1,8 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type {
+	AuthContext,
+	GenericEndpointContext,
+	SecretConfig,
+} from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
 import { decodeBasicCredentials } from "@better-auth/core/oauth2";
 import { isLoopbackHost } from "@better-auth/core/utils/host";
@@ -9,6 +13,7 @@ import {
 	makeSignature,
 	symmetricDecrypt,
 	symmetricEncrypt,
+	verifyWithSecrets,
 } from "better-auth/crypto";
 import type { jwt } from "better-auth/plugins";
 import type { Session } from "better-auth/types";
@@ -374,34 +379,37 @@ function getTrustedClientCache(
 
 /**
  * Verify the signature and expiration of an OAuth query issued by this provider.
- * Use the provider's current auth secret on the server before displaying a
- * consent page. A valid signature does not replace client or session checks.
+ * Call it on the server before displaying a consent page. A valid signature
+ * does not replace client or session checks.
+ *
+ * Pass `ctx.context.secretConfig` (or `(await auth.$context).secretConfig`) so
+ * a query signed before a `secrets` rotation still verifies while the earlier
+ * secret stays configured. A plain secret string checks that secret only.
  */
 export async function verifyOAuthQueryParams(
 	oauth_query: string,
-	secret: string,
+	secret: string | SecretConfig,
 ) {
 	const queryParams = new URLSearchParams(oauth_query);
 	const sig = queryParams.get("sig");
 	const sigs = queryParams.getAll("sig");
 	const exp = Number(queryParams.get("exp"));
 	queryParams.delete("sig");
-	const verifySig = await makeSignature(
-		canonicalizeOAuthQueryParams(queryParams).toString(),
-		secret,
-	);
+	if (sigs.length !== 1 || !sig || !(new Date(exp * 1000) >= new Date())) {
+		return false;
+	}
+	const canonicalQuery = canonicalizeOAuthQueryParams(queryParams).toString();
 	// A standard base64 `sig` can carry `+`, which reads back as a space once
 	// something in front of the server decodes the query. Restore it, then
 	// compare both sides in base64url so either alphabet matches.
-	return (
-		sigs.length === 1 &&
-		!!sig &&
+	const providedSig = toBase64Url(sig.replace(/ /g, "+"));
+	const verified = await verifyWithSecrets(secret, async (candidate) =>
 		constantTimeEqual(
-			toBase64Url(sig.replace(/ /g, "+")),
-			toBase64Url(verifySig),
-		) &&
-		new Date(exp * 1000) >= new Date()
+			providedSig,
+			toBase64Url(await makeSignature(canonicalQuery, candidate)),
+		),
 	);
+	return verified !== null;
 }
 
 /**

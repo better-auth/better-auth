@@ -177,6 +177,25 @@ describe("client key rotation", async () => {
 		expect(await authenticate(clientId, oldKey)).toBe(401);
 	});
 
+	it("keeps the current keys when the new set has none the provider accepts", async () => {
+		const oldKey = await createKey("old");
+		const clientId = await createClient([oldKey]);
+
+		// ML-DSA is not in the default assertionSigningAlgorithms.
+		const rotated = await rotate({
+			clientId,
+			signer: oldKey,
+			next: [],
+			jwks: {
+				keys: [{ kty: "AKP", alg: "ML-DSA-65", pub: "public", kid: "pq" }],
+			},
+		});
+
+		expect(rotated.status).toBe(400);
+		expect(rotated.body).toMatchObject({ error: "invalid_client_metadata" });
+		expect(await authenticate(clientId, oldKey)).toBe(200);
+	});
+
 	it("rolls a key in two steps without breaking the old key in between", async () => {
 		const oldKey = await createKey("old");
 		const newKey = await createKey("new");

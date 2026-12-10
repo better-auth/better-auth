@@ -13,8 +13,7 @@ import type { JWSAlgorithms, Jwk, JwtOptions } from "./types";
 export const DEFAULT_JWK_ALG = "EdDSA";
 
 /**
- * Algorithm for new keys, and for stored RSA keys saved before the `alg`
- * column existed.
+ * Algorithm for new keys.
  */
 export function getDefaultKeyAlg(options?: JwtOptions | undefined) {
 	return options?.jwks?.keyPairConfig?.alg ?? DEFAULT_JWK_ALG;
@@ -29,7 +28,8 @@ const ALG_BY_CURVE: Record<string, JWSAlgorithms> = {
 
 /**
  * Algorithm a stored key signs with. Rows saved before the `alg` column carry
- * it in the key itself, except RSA keys, which fit both RS256 and PS256.
+ * it in the key itself, except RSA keys, which fit both RS256 and PS256: they
+ * follow `keyPairConfig.alg` when it is one of those, and RS256 otherwise.
  */
 export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 	if (key.alg) return key.alg;
@@ -43,7 +43,12 @@ export function getKeyAlg(key: Jwk, options?: JwtOptions | undefined) {
 		return jwk.alg;
 	}
 	const curveAlg = jwk.crv ? ALG_BY_CURVE[jwk.crv] : undefined;
-	return curveAlg ?? getDefaultKeyAlg(options);
+	if (curveAlg) return curveAlg;
+	const defaultAlg = getDefaultKeyAlg(options);
+	if (jwk.kty === "RSA" && defaultAlg !== "RS256" && defaultAlg !== "PS256") {
+		return "RS256";
+	}
+	return defaultAlg;
 }
 
 export const getJwksAdapter = (

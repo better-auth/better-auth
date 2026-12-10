@@ -4,20 +4,18 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import {
 	authorizationCodeRequest,
+	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 	createAuthorizationURL,
 	createPrivateKeyJwtClientAssertionGetter,
 	getOAuth2Tokens,
-	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 	parseStringBoolean,
 } from "@better-auth/core/oauth2";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
-import type {
-	PrivateKeyJwtSigningAlgorithm,
-	TokenEndpointAuth,
-} from "better-auth";
+import type { TokenEndpointAuth } from "better-auth";
 import {
 	APIError,
 	addOAuthServerContext,
@@ -37,6 +35,7 @@ import {
 	handleOAuthUserInfo,
 	parseState,
 } from "better-auth/oauth2";
+import type { JWK } from "jose";
 import type { BindingContext } from "samlify/types/src/entity";
 import type { RequestInfo } from "samlify/types/src/types";
 import * as z from "zod";
@@ -523,8 +522,9 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 
 			if (body.oidcConfig) {
 				try {
-					validateOIDCEndpointUrls(body.oidcConfig, (url) =>
-						ctx.context.isTrustedOrigin(url),
+					validateOIDCEndpointUrls(
+						body.oidcConfig,
+						(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					);
 				} catch (error) {
 					if (error instanceof DiscoveryError) {
@@ -549,6 +549,8 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 								body.oidcConfig.tokenEndpointAuthentication,
 						},
 						isTrustedOrigin: (url: string) => ctx.context.isTrustedOrigin(url),
+						isConfiguredTrustedOrigin: (url: string) =>
+							ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					});
 				} catch (error) {
 					if (error instanceof DiscoveryError) {
@@ -1168,6 +1170,7 @@ export const signInSSO = (options?: SSOOptions) => {
 						provider.oidcConfig,
 						provider.issuer,
 						(url) => ctx.context.isTrustedOrigin(url),
+						(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					);
 				} catch (error) {
 					if (error instanceof DiscoveryError) {
@@ -1423,8 +1426,11 @@ async function handleOIDCCallback(
 	}
 
 	try {
-		config = await ensureRuntimeDiscovery(config, provider.issuer, (url) =>
-			ctx.context.isTrustedOrigin(url),
+		config = await ensureRuntimeDiscovery(
+			config,
+			provider.issuer,
+			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 	} catch (error) {
 		if (error instanceof DiscoveryError) {
@@ -1451,7 +1457,7 @@ async function handleOIDCCallback(
 
 	if (config.tokenEndpointAuthentication === "private_key_jwt") {
 		type PrivateKeyResult = {
-			privateKeyJwk?: JsonWebKey;
+			privateKeyJwk?: JWK;
 			privateKeyPem?: string;
 			kid?: string;
 			algorithm?: string;
@@ -1481,10 +1487,12 @@ async function handleOIDCCallback(
 		}
 
 		const rawAlg = config.privateKeyAlgorithm ?? resolved.algorithm;
-		const algorithm: PrivateKeyJwtSigningAlgorithm | undefined =
+		const algorithm: ClientAssertionSigningAlgorithm | undefined =
 			rawAlg &&
-			(PRIVATE_KEY_JWT_SIGNING_ALGORITHMS as readonly string[]).includes(rawAlg)
-				? (rawAlg as PrivateKeyJwtSigningAlgorithm)
+			(CLIENT_ASSERTION_SIGNING_ALGORITHMS as readonly string[]).includes(
+				rawAlg,
+			)
+				? (rawAlg as ClientAssertionSigningAlgorithm)
 				: undefined;
 
 		tokenEndpointAuth = {
@@ -1529,7 +1537,7 @@ async function handleOIDCCallback(
 				body,
 				headers,
 			},
-			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 		if (error) {
 			return redirectOIDCError(
@@ -1596,7 +1604,7 @@ async function handleOIDCCallback(
 			tokenResponse.idToken,
 			jwksEndpoint,
 			{ audience: config.clientId, issuer: provider.issuer },
-			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		).catch((error) => {
 			if (error instanceof DiscoveryError) {
 				return redirectOIDCError("invalid_provider", error.message);
@@ -1628,7 +1636,7 @@ async function handleOIDCCallback(
 					Authorization: `Bearer ${tokenResponse.accessToken}`,
 				},
 			},
-			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		).catch((e) => {
 			if (e instanceof DiscoveryError) {
 				return redirectOIDCError("invalid_provider", e.message);
@@ -1967,8 +1975,11 @@ async function bounceIfIdpInitiated(
 
 	let config = provider.oidcConfig;
 	try {
-		config = await ensureRuntimeDiscovery(config, provider.issuer, (url) =>
-			ctx.context.isTrustedOrigin(url),
+		config = await ensureRuntimeDiscovery(
+			config,
+			provider.issuer,
+			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 	} catch (error) {
 		ctx.context.logger.error(

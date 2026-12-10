@@ -24,6 +24,7 @@ import { parseAccountOutput } from "../../db/schema";
 import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
+import { hasMismatchedIdTokenSubject } from "../../oauth2/id-token-subject";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
 import {
@@ -312,6 +313,12 @@ export const linkSocialAccount = createAuthEndpoint(
 				);
 			}
 
+			if (
+				!provider.getUserInfoFromIdToken &&
+				hasMismatchedIdTokenSubject(token, linkingUserInfo.data)
+			) {
+				throw APIError.from("UNAUTHORIZED", BASE_ERROR_CODES.INVALID_TOKEN);
+			}
 			if (!linkingUserInfo.user.email) {
 				c.context.logger.error(
 					missingEmailLogMessage(c.body.provider, { source: "id_token" }),
@@ -351,7 +358,7 @@ export const linkSocialAccount = createAuthEndpoint(
 							c.body.idToken.accessToken,
 							c.context,
 						),
-						idToken: token,
+						idToken: await setTokenUtil(token, c.context),
 						refreshToken: await setTokenUtil(
 							c.body.idToken.refreshToken,
 							c.context,
@@ -421,7 +428,7 @@ export const linkSocialAccount = createAuthEndpoint(
 						c.body.idToken.accessToken,
 						c.context,
 					),
-					idToken: token,
+					idToken: await setTokenUtil(token, c.context),
 					refreshToken: await setTokenUtil(
 						c.body.idToken.refreshToken,
 						c.context,
@@ -735,7 +742,9 @@ async function getValidAccessToken(
 					: account.refreshToken,
 				refreshTokenExpiresAt:
 					newTokens?.refreshTokenExpiresAt ?? account.refreshTokenExpiresAt,
-				idToken: newTokens?.idToken || account.idToken,
+				idToken: newTokens?.idToken
+					? await setTokenUtil(newTokens.idToken, ctx.context)
+					: account.idToken,
 			};
 			let updatedAccount: Partial<Account> | null = null;
 			if (account.id) {
@@ -774,7 +783,11 @@ async function getValidAccessToken(
 				(await decryptOAuthToken(account.accessToken ?? "", ctx.context)),
 			accessTokenExpiresAt,
 			scopes: parseStoredScopes(account.scope),
-			idToken: newTokens?.idToken ?? account.idToken ?? undefined,
+			idToken:
+				newTokens?.idToken ??
+				(account.idToken
+					? await decryptOAuthToken(account.idToken, ctx.context)
+					: undefined),
 		};
 	} catch (_error) {
 		throw APIError.from("BAD_REQUEST", {
@@ -936,7 +949,9 @@ export const refreshToken = createAuthEndpoint(
 				refreshToken: resolvedRefreshToken,
 				accessTokenExpiresAt: tokens.accessTokenExpiresAt,
 				refreshTokenExpiresAt: resolvedRefreshTokenExpiresAt,
-				idToken: tokens.idToken || account.idToken,
+				idToken: tokens.idToken
+					? await setTokenUtil(tokens.idToken, ctx.context)
+					: account.idToken,
 			};
 			let updatedAccount: Account | null = null;
 
@@ -969,7 +984,11 @@ export const refreshToken = createAuthEndpoint(
 				accessTokenExpiresAt: tokens.accessTokenExpiresAt,
 				refreshTokenExpiresAt: resolvedRefreshTokenExpiresAt,
 				scope: responseScope,
-				idToken: tokens.idToken || account.idToken,
+				idToken:
+					tokens.idToken ||
+					(account.idToken
+						? await decryptOAuthToken(account.idToken, ctx.context)
+						: account.idToken),
 				providerId: account.providerId,
 				accountId: account.id,
 			});
@@ -1072,9 +1091,14 @@ export const accountInfo = createAuthEndpoint(
 				code: "ACCESS_TOKEN_NOT_FOUND",
 			});
 		}
+		// Facebook validates opaque idTokens via debug_token alongside accessToken.
+		// After an access token refresh, the account row may retain an expired opaque
+		// idToken from initial sign-in; omit it here because /account-info already
+		// authenticates the linked account with its current Graph accessToken.
 		const info = await provider.getUserInfo({
 			...tokens,
 			accessToken: tokens.accessToken,
+			...(provider.id === "facebook" ? { idToken: undefined } : {}),
 		});
 		if (!info) {
 			throw APIError.from(
