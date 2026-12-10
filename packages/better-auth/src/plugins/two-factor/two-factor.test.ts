@@ -3287,6 +3287,52 @@ describe("two-factor session rotation", () => {
 		expect(rotated?.session.deviceKey).toEqual(expect.any(String));
 		expect(rotated?.session.deviceKey).not.toBe(source!.session.deviceKey);
 	});
+
+	it("preserves non-defaulted additional fields while regenerating defaulted fields on rotation", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				secret: DEFAULT_SECRET,
+				session: {
+					additionalFields: {
+						deviceKey: {
+							type: "string",
+							unique: true,
+							defaultValue: () => crypto.randomUUID(),
+						},
+						tenantId: {
+							type: "string",
+							required: false,
+						},
+					},
+				},
+				plugins: [anonymous(), twoFactor({ allowPasswordless: true })],
+			},
+			{ disableTestUser: true },
+		);
+		const headers = new Headers();
+		await client.$fetch("/sign-in/anonymous", {
+			method: "POST",
+			onSuccess: cookieSetter(headers),
+		});
+		const source = await auth.api.getSession({ headers });
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateSession(source!.session.token, {
+			tenantId: "tenant-alpha",
+		});
+
+		const res = await client.$fetch("/two-factor/disable", {
+			method: "POST",
+			body: {},
+			headers,
+			onSuccess: cookieSetter(headers),
+		});
+		expect(res.error).toBeNull();
+
+		const rotated = await auth.api.getSession({ headers });
+		expect(rotated?.session.token).not.toBe(source!.session.token);
+		expect(rotated?.session.deviceKey).not.toBe(source!.session.deviceKey);
+		expect(rotated?.session.tenantId).toBe("tenant-alpha");
+	});
 });
 
 /**

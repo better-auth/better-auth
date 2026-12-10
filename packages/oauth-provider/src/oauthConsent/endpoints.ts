@@ -1,8 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import type { OAuthConsent, OAuthOptions, Scope } from "../types";
 import { getClient } from "../utils";
-import { findAllRows } from "../utils/find-all";
 
 async function getConsent(
 	ctx: GenericEndpointContext & { query: { id: string } },
@@ -55,15 +55,22 @@ export async function getConsentsEndpoint(
 	const session = await getSessionFromCtx(ctx);
 	if (!session) throw new APIError("UNAUTHORIZED");
 
-	return await findAllRows<OAuthConsent<Scope[]>>(ctx.context.adapter, {
-		model: "oauthConsent",
-		where: [
-			{
-				field: "userId",
-				value: session.user.id,
-			},
-		],
-	});
+	return await findAllPages<OAuthConsent<Scope[]>>(
+		ctx.context.adapter,
+		{
+			model: "oauthConsent",
+			where: [
+				{
+					field: "userId",
+					value: session.user.id,
+				},
+			],
+		},
+		{
+			defaultPageSize:
+				ctx.context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
 }
 
 export async function deleteConsentEndpoint(

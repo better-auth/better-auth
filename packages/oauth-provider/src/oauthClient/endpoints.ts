@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
@@ -19,7 +20,6 @@ import type {
 import type { GrantType } from "../types/oauth";
 import { assertNotTrustedClient, getClient, storeClientSecret } from "../utils";
 import { verifyClientAssertion } from "../utils/client-assertion";
-import { findAllRows } from "../utils/find-all";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
@@ -110,11 +110,15 @@ export async function getClientsEndpoint(
 
 	const referenceId = await opts.clientReference?.(session);
 	if (referenceId) {
-		const dbClients = await findAllRows<SchemaClient<Scope[]>>(
+		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
 			ctx.context.adapter,
 			{
 				model: "oauthClient",
 				where: [{ field: "referenceId", value: referenceId }],
+			},
+			{
+				defaultPageSize:
+					ctx.context.options.advanced?.database?.defaultFindManyLimit,
 			},
 		).then((res) => {
 			if (!res) return null;
@@ -126,11 +130,15 @@ export async function getClientsEndpoint(
 		});
 		return dbClients;
 	} else if (session.user.id) {
-		const dbClients = await findAllRows<SchemaClient<Scope[]>>(
+		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
 			ctx.context.adapter,
 			{
 				model: "oauthClient",
 				where: [{ field: "userId", value: session.user.id }],
+			},
+			{
+				defaultPageSize:
+					ctx.context.options.advanced?.database?.defaultFindManyLimit,
 			},
 		).then((res) => {
 			if (!res) return null;

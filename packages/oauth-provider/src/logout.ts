@@ -1,5 +1,12 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
+import {
+	chunkArray,
+	findAllPages,
+	isPaginationProgressError,
+} from "@better-auth/core/db/internal";
+import { mapConcurrent } from "@better-auth/core/utils/async";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import {
 	classifyHost,
@@ -25,7 +32,6 @@ import {
 	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
-import { findAllRows } from "./utils/find-all";
 
 const BACKCHANNEL_LOGOUT_EVENT_URI =
 	"http://schemas.openid.net/event/backchannel-logout";
@@ -41,6 +47,7 @@ const LOGOUT_TOKEN_LIFETIME_SECONDS = 120;
 const BACKCHANNEL_DISPATCH_TIMEOUT_MS = 5_000;
 
 const BACKCHANNEL_DNS_CONCURRENCY = 16;
+const BACKCHANNEL_DELIVERY_CONCURRENCY = 16;
 let activeDnsLookups = 0;
 const dnsWaiters: Array<() => void> = [];
 
@@ -251,19 +258,31 @@ async function prepareBackchannelLogoutPlan(
 	if (!userId) return null;
 
 	const logger = ctx.context.logger;
+	const defaultPageSize =
+		ctx.context.options.advanced?.database?.defaultFindManyLimit;
 	try {
 		const adapter = await getCurrentAdapter(ctx.context.adapter);
 		const where = [{ field: "sessionId", value: sessionId }];
 
 		const [accessTokens, refreshTokens] = await Promise.all([
-			findAllRows<TokenRow>(adapter, {
-				model: "oauthAccessToken",
-				where,
-			}),
-			findAllRows<TokenRow>(adapter, {
-				model: "oauthRefreshToken",
-				where,
-			}),
+			findAllPages<TokenRow>(
+				adapter,
+				{
+					model: "oauthAccessToken",
+					where,
+					select: ["id", "clientId", "scopes", "revoked"],
+				},
+				{ defaultPageSize },
+			),
+			findAllPages<TokenRow>(
+				adapter,
+				{
+					model: "oauthRefreshToken",
+					where,
+					select: ["id", "clientId", "scopes", "revoked"],
+				},
+				{ defaultPageSize },
+			),
 		]);
 
 		const affectedClientIds = new Set<string>();
@@ -272,14 +291,22 @@ async function prepareBackchannelLogoutPlan(
 		if (affectedClientIds.size === 0) return null;
 
 		const clients: SchemaClient<Scope[]>[] = [];
-		for (const clientIds of inBatches(Array.from(affectedClientIds))) {
-			clients.push(
-				...(await adapter.findMany<SchemaClient<Scope[]>>({
+		for (const clientIdChunk of chunkArray(Array.from(affectedClientIds))) {
+			const chunkClients = await findAllPages<SchemaClient<Scope[]>>(
+				adapter,
+				{
 					model: "oauthClient",
-					where: [{ field: "clientId", operator: "in", value: clientIds }],
-					limit: clientIds.length,
-				})),
+					where: [
+						{
+							field: "clientId",
+							operator: "in",
+							value: clientIdChunk,
+						},
+					],
+				},
+				{ defaultPageSize },
 			);
+			clients.push(...chunkClients);
 		}
 
 		// Access tokens are always revoked (OP hardening). Refresh tokens follow
@@ -326,16 +353,39 @@ async function prepareBackchannelLogoutPlan(
 		};
 	} catch (error) {
 		logger.error("back-channel logout planning failed", error);
+		if (isPaginationProgressError(error)) {
+			throw error;
+		}
 		return null;
 	}
 }
 
-// 99 ids plus one other bound value fit Cloudflare D1's 100 parameters per statement.
-const ID_BATCH_SIZE = 99;
-
-function* inBatches(ids: string[]): Generator<string[]> {
-	for (let start = 0; start < ids.length; start += ID_BATCH_SIZE) {
-		yield ids.slice(start, start + ID_BATCH_SIZE);
+async function revokeTokenRows(
+	adapter: Pick<DBAdapter, "updateMany">,
+	model: "oauthAccessToken" | "oauthRefreshToken",
+	ids: readonly string[],
+	revokedAt: Date,
+): Promise<void> {
+	const errors: unknown[] = [];
+	for (const idChunk of chunkArray(ids)) {
+		try {
+			await adapter.updateMany({
+				model,
+				where: [{ field: "id", operator: "in", value: idChunk }],
+				update: { revoked: revokedAt },
+			});
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		throw new AggregateError(
+			errors,
+			`Failed to revoke ${errors.length} ${model} batches`,
+		);
 	}
 }
 
@@ -350,21 +400,23 @@ async function applyBackchannelLogoutPlan(
 ): Promise<void> {
 	const revokedAt = new Date();
 	const adapter = await getCurrentAdapter(ctx.context.adapter);
-	const revoke = async (
-		model: "oauthAccessToken" | "oauthRefreshToken",
-		ids: string[],
-	) => {
-		for (const batch of inBatches(ids)) {
-			await adapter.updateMany({
-				model,
-				where: [{ field: "id", operator: "in", value: batch }],
-				update: { revoked: revokedAt },
-			});
-		}
-	};
 	const revocations = await Promise.allSettled([
-		revoke("oauthAccessToken", plan.accessTokenIds),
-		revoke("oauthRefreshToken", plan.refreshTokenIds),
+		plan.accessTokenIds.length > 0
+			? revokeTokenRows(
+					adapter,
+					"oauthAccessToken",
+					plan.accessTokenIds,
+					revokedAt,
+				)
+			: Promise.resolve(),
+		plan.refreshTokenIds.length > 0
+			? revokeTokenRows(
+					adapter,
+					"oauthRefreshToken",
+					plan.refreshTokenIds,
+					revokedAt,
+				)
+			: Promise.resolve(),
 	]);
 	// The refresh grant and introspection check the session at use, but
 	// operators still need a signal when this revocation fails.
@@ -401,16 +453,15 @@ async function deliverBackchannelLogoutTokens(
 	const logger = ctx.context.logger;
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
 	const iss = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
-	const iat = Math.floor(Date.now() / 1000);
-	const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 	// Resolve the signing key once and reuse it for every RP target. A custom
 	// remote signer (`jwt.sign`) owns its own key material, so skip resolution.
 	const resolvedKey = jwtPluginOptions?.jwt?.sign
 		? null
 		: await resolveSigningKey(ctx, jwtPluginOptions);
 
-	await Promise.allSettled(
-		plan.targets.map(async ({ client, sub }) => {
+	await mapConcurrent(
+		plan.targets,
+		async ({ client, sub }) => {
 			try {
 				const uri = client.backchannelLogoutUri!;
 				const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
@@ -425,6 +476,8 @@ async function deliverBackchannelLogoutTokens(
 					);
 					return;
 				}
+				const iat = Math.floor(Date.now() / 1000);
+				const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
 				const token = await signLogoutToken(
 					ctx,
@@ -464,7 +517,8 @@ async function deliverBackchannelLogoutTokens(
 					error,
 				);
 			}
-		}),
+		},
+		{ concurrency: BACKCHANNEL_DELIVERY_CONCURRENCY },
 	);
 }
 

@@ -5,6 +5,7 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
+import { assertQueryableField } from "../../../db/query-field";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
@@ -1024,6 +1025,18 @@ export const listMembers = <O extends OrganizationOptions>(options: O) =>
 					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
 				);
 			}
+			assertQueryableField(
+				ctx.context.tables,
+				"member",
+				ctx.query?.filterField,
+				ctx.context.options,
+			);
+			assertQueryableField(
+				ctx.context.tables,
+				"member",
+				ctx.query?.sortBy,
+				ctx.context.options,
+			);
 			const { members, total } = await adapter.listMembers({
 				organizationId,
 				limit: ctx.query?.limit ? Number(ctx.query.limit) : undefined,

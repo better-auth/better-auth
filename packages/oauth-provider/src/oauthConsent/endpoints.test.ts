@@ -143,7 +143,11 @@ describe("oauthConsent", async () => {
 	it("should get user's consents", async () => {
 		const consents = await authClient.oauth2.getConsents();
 		expect(consents.data?.length).toBe(2);
-		expect(consents.data).toStrictEqual([consent1, consent2]);
+		const byId = (a: { id: string }, b: { id: string }) =>
+			a.id.localeCompare(b.id);
+		expect([...(consents.data ?? [])].sort(byId)).toStrictEqual(
+			[consent1, consent2].sort(byId),
+		);
 	});
 
 	it("should not allow updates to scopes not granted to client", async () => {
