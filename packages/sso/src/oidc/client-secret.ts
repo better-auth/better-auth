@@ -207,6 +207,7 @@ export async function migrateOIDCConfig(
 	context: SecretContext,
 	options: SSOOptions | undefined,
 	stored: string | StoredOIDCConfig | null | undefined,
+	providerId: string,
 ): Promise<
 	| { status: "unchanged" }
 	| { status: "invalid_config" }
@@ -231,7 +232,12 @@ export async function migrateOIDCConfig(
 	) {
 		return { status: "unchanged" };
 	}
-	const revealed = await revealClientSecret(context, options, clientSecret);
+	const revealed = await revealClientSecret(
+		context,
+		options,
+		clientSecret,
+		providerId,
+	);
 	return {
 		status: "migrated",
 		oidcConfig: await serializeOIDCConfig(context, options, {
