@@ -3456,6 +3456,38 @@ describe("Prisma SQL Server string lengths", () => {
 		}
 	});
 
+	it("leaves an existing bare token field unchanged", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-mssql-bare-"));
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+		};
+		const generate = () =>
+			generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		try {
+			const current = await generate();
+			const earlier = current.code!.replace(
+				/(\baccessToken\s+String\?)\s+@db\.NVarChar\(Max\)/,
+				"$1",
+			);
+			expect(earlier).not.toBe(current.code);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), earlier);
+
+			const updated = await generate();
+			// An empty result means the schema needs no changes.
+			expect(updated.code).toBe("");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
 	it("bounds an existing NVarChar(Max) field when a table index adds it", async () => {
 		const tmpDir = fs.mkdtempSync(
 			path.join(os.tmpdir(), "prisma-mssql-index-"),
