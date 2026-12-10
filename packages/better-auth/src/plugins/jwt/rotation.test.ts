@@ -113,6 +113,9 @@ describe("jwt rotation", async () => {
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/reference/options#advanced
+ */
 describe("jwt rotation - keyring past the default findMany limit", async () => {
 	const DAY = 24 * 60 * 60 * 1000;
 	const { auth } = await getTestInstance({
@@ -183,6 +186,9 @@ describe("jwt rotation - keyring past the default findMany limit", async () => {
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/reference/options#advanced
+ */
 describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 	const HOUR = 60 * 60 * 1000;
 	const DAY = 24 * HOUR;
@@ -592,6 +598,9 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/plugins/jwt#key-rotation
+ */
 describe("jwt rotation - keys created before rotationInterval", () => {
 	const HOUR = 60 * 60 * 1000;
 	const DAY = 24 * HOUR;
