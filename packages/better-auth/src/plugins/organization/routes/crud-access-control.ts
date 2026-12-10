@@ -5,6 +5,7 @@ import { APIError } from "@better-auth/core/error";
 import * as z from "zod";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
+import { findAllRows } from "../../../db/find-all";
 import type { User } from "../../../types";
 import type { AccessControl } from "../../access";
 import { orgSessionMiddleware } from "../call";
@@ -486,7 +487,7 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			// Check if any members are assigned to this role
 			const roleToDelete = existingRoleInDB.role;
-			const members = await ctx.context.adapter.findMany<Member>({
+			const members = await findAllRows<Member>(ctx.context.adapter, {
 				model: "member",
 				where: [
 					{
@@ -632,19 +633,20 @@ export const listOrgRoles = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
-			let roles = await ctx.context.adapter.findMany<
-				OrganizationRole & ReturnAdditionalFields
-			>({
-				model: "organizationRole",
-				where: [
-					{
-						field: "organizationId",
-						value: organizationId,
-						operator: "eq",
-						connector: "AND",
-					},
-				],
-			});
+			let roles = await findAllRows<OrganizationRole & ReturnAdditionalFields>(
+				ctx.context.adapter,
+				{
+					model: "organizationRole",
+					where: [
+						{
+							field: "organizationId",
+							value: organizationId,
+							operator: "eq",
+							connector: "AND",
+						},
+					],
+				},
+			);
 
 			roles = roles.map((x) => ({
 				...x,

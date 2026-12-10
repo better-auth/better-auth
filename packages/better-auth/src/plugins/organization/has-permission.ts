@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState, hasRequestState } from "@better-auth/core/context";
 import * as z from "zod";
 import { APIError } from "../../api";
+import { findAllRows } from "../../db/find-all";
 import { defaultRoles } from "./access";
 import type { HasPermissionBaseInput } from "./permission";
 import { hasPermissionFn } from "./permission";
@@ -72,9 +73,9 @@ export const hasPermission = async (
 	}
 
 	// Load roles from database
-	const roles = await ctx.context.adapter.findMany<
+	const roles = await findAllRows<
 		Omit<OrganizationRole, "permission"> & { permission: string }
-	>({
+	>(ctx.context.adapter, {
 		model: "organizationRole",
 		where: [
 			{

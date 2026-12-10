@@ -13,6 +13,7 @@ import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
 import { parseJSON } from "../../client/parser";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../db";
+import { findAllRows } from "../../db/find-all";
 import type { Session, User } from "../../types";
 import { getDate } from "../../utils/date";
 import type {
@@ -516,7 +517,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					],
 				});
 				if (options?.teams?.enabled) {
-					const teams = await adapter.findMany<Team>({
+					const teams = await findAllRows<Team>(adapter, {
 						model: "team",
 						where: [{ field: "organizationId", value: organizationId }],
 					});
@@ -751,9 +752,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			userId: string,
 		): Promise<InferOrganization<O>[]> => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const result = await adapter.findMany<
+			const result = await findAllRows<
 				InferMember<O, false> & { organization: InferOrganization<O, false> }
-			>({
+			>(adapter, {
 				model: "member",
 				where: [
 					{
@@ -916,7 +917,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeams: async (organizationId: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const teams = await adapter.findMany<InferTeam<O, false>>({
+			const teams = await findAllRows<InferTeam<O, false>>(adapter, {
 				model: "team",
 				where: [
 					{
@@ -990,7 +991,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeamMembers: async (data: { teamId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const members = await adapter.findMany<StoredTeamMember>({
+			const members = await findAllRows<StoredTeamMember>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1020,7 +1021,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listTeamsByUser: async (data: { userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const results = await adapter.findMany<TeamMember & { team: Team }>({
+			const results = await findAllRows<TeamMember & { team: Team }>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1173,13 +1174,16 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listUserInvitations: async (email: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<
+			const invitations = await findAllRows<
 				InferInvitation<O, false> & {
 					organization: InferOrganization<O, false>;
 				}
-			>({
+			>(adapter, {
 				model: "invitation",
-				where: [{ field: "email", value: email.toLowerCase() }],
+				where: [
+					{ field: "email", value: email.toLowerCase() },
+					{ field: "status", value: "pending", connector: "AND" },
+				],
 				join: {
 					organization: true,
 				},
@@ -1249,7 +1253,8 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			organizationId: string;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitation = await adapter.findMany<InferInvitation<O, false>>({
+			const now = new Date();
+			const invitation = await findAllRows<InferInvitation<O, false>>(adapter, {
 				model: "invitation",
 				where: [
 					{
@@ -1264,42 +1269,57 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 						field: "status",
 						value: "pending",
 					},
+					{
+						field: "expiresAt",
+						operator: "gt",
+						value: now,
+						connector: "AND",
+					},
 				],
 			});
-			return invitation.filter(
-				(invite) => new Date(invite.expiresAt) > new Date(),
-			);
+			return invitation.filter((invite) => new Date(invite.expiresAt) > now);
 		},
 		findPendingInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<InferInvitation<O, false>>({
-				model: "invitation",
-				where: [
-					{
-						field: "organizationId",
-						value: data.organizationId,
-					},
-					{
-						field: "status",
-						value: "pending",
-					},
-				],
-			});
-			return invitations.filter(
-				(invite) => new Date(invite.expiresAt) > new Date(),
+			const now = new Date();
+			const invitations = await findAllRows<InferInvitation<O, false>>(
+				adapter,
+				{
+					model: "invitation",
+					where: [
+						{
+							field: "organizationId",
+							value: data.organizationId,
+						},
+						{
+							field: "status",
+							value: "pending",
+						},
+						{
+							field: "expiresAt",
+							operator: "gt",
+							value: now,
+							connector: "AND",
+						},
+					],
+				},
 			);
+			return invitations.filter((invite) => new Date(invite.expiresAt) > now);
 		},
 		listInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<InferInvitation<O, false>>({
-				model: "invitation",
-				where: [
-					{
-						field: "organizationId",
-						value: data.organizationId,
-					},
-				],
-			});
+			const invitations = await findAllRows<InferInvitation<O, false>>(
+				adapter,
+				{
+					model: "invitation",
+					where: [
+						{
+							field: "organizationId",
+							value: data.organizationId,
+						},
+					],
+				},
+			);
 			return invitations;
 		},
 		updateInvitation: async (data: {

@@ -5,6 +5,7 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
+import { findAllRows } from "../../../db/find-all";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
@@ -675,18 +676,19 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 			);
 			if (unknownRoles.length > 0) {
 				if (ctx.context.orgOptions.dynamicAccessControl?.enabled) {
-					const foundRoles = await ctx.context.adapter.findMany<{
-						role: string;
-					}>({
-						model: "organizationRole",
-						where: [
-							{ field: "organizationId", value: organizationId },
-							{ field: "role", value: unknownRoles, operator: "in" },
-						],
-					});
-					const foundRoleNames = foundRoles.map((role) => role.role);
+					const foundRoles = await findAllRows<{ role: string }>(
+						ctx.context.adapter,
+						{
+							model: "organizationRole",
+							where: [
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: unknownRoles, operator: "in" },
+							],
+						},
+					);
+					const foundRoleNames = new Set(foundRoles.map((role) => role.role));
 					const stillInvalid = unknownRoles.filter(
-						(role) => !foundRoleNames.includes(role),
+						(role) => !foundRoleNames.has(role),
 					);
 					if (stillInvalid.length > 0) {
 						throw new APIError("BAD_REQUEST", {

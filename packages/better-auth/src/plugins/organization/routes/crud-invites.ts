@@ -10,6 +10,7 @@ import {
 import { setSessionCookie } from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
+import { findAllRows } from "../../../db/find-all";
 import { getDate } from "../../../utils/date";
 import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
@@ -311,16 +312,19 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 
 			if (unknownRoles.length > 0) {
 				if (ctx.context.orgOptions.dynamicAccessControl?.enabled) {
-					const foundRoles = await ctx.context.adapter.findMany({
-						model: "organizationRole",
-						where: [
-							{ field: "organizationId", value: organizationId },
-							{ field: "role", value: unknownRoles, operator: "in" },
-						],
-					});
-					const foundRoleNames = foundRoles.map((r: any) => r.role);
+					const foundRoles = await findAllRows<{ role: string }>(
+						ctx.context.adapter,
+						{
+							model: "organizationRole",
+							where: [
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: unknownRoles, operator: "in" },
+							],
+						},
+					);
+					const foundRoleNames = new Set(foundRoles.map((r) => r.role));
 					const stillInvalid = unknownRoles.filter(
-						(r) => !foundRoleNames.includes(r),
+						(r) => !foundRoleNames.has(r),
 					);
 
 					if (stillInvalid.length > 0) {
