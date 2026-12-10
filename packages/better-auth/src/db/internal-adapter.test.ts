@@ -3535,4 +3535,257 @@ describe("internal adapter test", async () => {
 			expect(second).toBe(true);
 		});
 	});
+
+	describe("account key lookups on a collation-insensitive database", () => {
+		const foldCollation = (value: string) =>
+			value
+				.replace(/ +$/g, "")
+				.normalize("NFD")
+				.replace(/\p{M}/gu, "")
+				.toLowerCase();
+
+		function createCollatingDatabase(
+			db: Record<string, Record<string, unknown>[]>,
+		) {
+			return (options: BetterAuthOptions) => {
+				const base = memoryAdapter(db)(options);
+				const matchesWhere = (
+					row: Record<string, unknown>,
+					where?: Parameters<typeof base.findMany>[0]["where"],
+				) => {
+					if (!where || where.length === 0) return true;
+					return where.every((clause) => {
+						const rowValue = row[clause.field];
+						const operator = clause.operator ?? "eq";
+						if (
+							operator === "eq" &&
+							typeof rowValue === "string" &&
+							typeof clause.value === "string"
+						) {
+							return foldCollation(rowValue) === foldCollation(clause.value);
+						}
+						return rowValue === clause.value;
+					});
+				};
+				const queryRows = (
+					model: string,
+					query: {
+						where?: Parameters<typeof base.findMany>[0]["where"];
+						sortBy?: { field: string; direction: "asc" | "desc" };
+						offset?: number;
+						limit?: number;
+					},
+				) => {
+					const rows = [...(db[model] ?? [])].filter((row) =>
+						matchesWhere(row, query.where),
+					);
+					if (query.sortBy) {
+						const { field, direction } = query.sortBy;
+						rows.sort((a, b) => {
+							const left = String(a[field] ?? "");
+							const right = String(b[field] ?? "");
+							const cmp = left.localeCompare(right);
+							return direction === "desc" ? -cmp : cmp;
+						});
+					}
+					const offset = query.offset ?? 0;
+					const limit = query.limit ?? rows.length;
+					return rows.slice(offset, offset + limit);
+				};
+				const findOne: typeof base.findOne = async <T>(
+					query: Parameters<typeof base.findOne>[0],
+				): Promise<T | null> => {
+					if (query.model !== "account" && query.model !== "user") {
+						return base.findOne<T>(query);
+					}
+					const [row] = queryRows(query.model, {
+						where: query.where,
+						limit: 1,
+					});
+					return (row ?? null) as T | null;
+				};
+				const findMany: typeof base.findMany = async <T>(
+					query: Parameters<typeof base.findMany>[0],
+				): Promise<T[]> => {
+					if (query.model !== "account") {
+						return base.findMany<T>(query);
+					}
+					const rows = queryRows(query.model, query);
+					if (query.join && "user" in query.join && query.join.user) {
+						return rows.map((row) => {
+							const matchedUser =
+								(db.user ?? []).find(
+									(candidate) =>
+										typeof candidate.id === "string" &&
+										typeof row.userId === "string" &&
+										foldCollation(candidate.id) === foldCollation(row.userId),
+								) ?? null;
+							return { ...row, user: matchedUser };
+						}) as T[];
+					}
+					return rows as T[];
+				};
+				return { ...base, findOne, findMany };
+			};
+		}
+
+		it("rejects case, accent, trailing-space, and providerId collation-only matches", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const user = await ctx.internalAdapter.createUser(
+				{ name: "Owner", email: "owner@collation.test" },
+				{ method: "test" },
+			);
+			await ctx.internalAdapter.createAccount({
+				userId: user.id,
+				providerId: "github",
+				accountId: "café-sub",
+			});
+
+			// Confirm the simulated collation adapter returns the near-match row.
+			const collated = await ctx.adapter.findMany({
+				model: "account",
+				where: [
+					{ field: "providerId", value: "GitHub" },
+					{ field: "accountId", value: "cafe-sub   " },
+				],
+			});
+			expect(collated).toHaveLength(1);
+
+			for (const key of [
+				{ providerId: "github", accountId: "CAFÉ-SUB" },
+				{ providerId: "github", accountId: "cafe-sub" },
+				{ providerId: "github", accountId: "cafe\u0301-sub" },
+				{ providerId: "github", accountId: "café-sub   " },
+				{ providerId: "GitHub", accountId: "café-sub" },
+			]) {
+				await expect(
+					ctx.internalAdapter.findAccountByKey(key),
+				).resolves.toBeNull();
+				await expect(
+					ctx.internalAdapter.findAccountOwnerByKey(key),
+				).resolves.toBeNull();
+			}
+
+			await expect(
+				ctx.internalAdapter.findAccountByKey({
+					providerId: "github",
+					accountId: "café-sub",
+				}),
+			).resolves.toMatchObject({
+				userId: user.id,
+				providerId: "github",
+				accountId: "café-sub",
+			});
+		});
+
+		it("resolves an exact account behind near-matches across page boundaries without false conflicts", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const exactUser = await ctx.internalAdapter.createUser(
+				{ name: "Exact User", email: "exact@collation.test" },
+				{ method: "test" },
+			);
+
+			const now = new Date();
+			// Seed 105 near-match rows with lexicographically earlier IDs than the exact row.
+			for (let i = 0; i < 105; i++) {
+				db.account!.push({
+					id: `acc-${String(i).padStart(4, "0")}`,
+					userId: exactUser.id,
+					providerId: "oidc",
+					accountId: i % 2 === 0 ? "SUB-EXACT" : "sub-exact ",
+					createdAt: now,
+					updatedAt: now,
+				});
+			}
+			db.account!.push({
+				id: "acc-0200",
+				userId: exactUser.id,
+				providerId: "oidc",
+				accountId: "sub-exact",
+				createdAt: now,
+				updatedAt: now,
+			});
+
+			await expect(
+				ctx.internalAdapter.findAccountByKey({
+					providerId: "oidc",
+					accountId: "sub-exact",
+				}),
+			).resolves.toMatchObject({
+				id: "acc-0200",
+				accountId: "sub-exact",
+			});
+			await expect(
+				ctx.internalAdapter.findAccountOwnerByKey({
+					providerId: "oidc",
+					accountId: "sub-exact",
+				}),
+			).resolves.toMatchObject({
+				kind: "owned",
+				user: { id: exactUser.id },
+				account: { id: "acc-0200", accountId: "sub-exact" },
+			});
+		});
+
+		it("reports orphaned when the joined user id only collation-matches account.userId", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const now = new Date();
+			db.user!.push({
+				id: "user-lower",
+				name: "Lower User",
+				email: "lower@collation.test",
+				emailVerified: true,
+				createdAt: now,
+				updatedAt: now,
+			});
+			db.account!.push({
+				id: "acc-orphan",
+				userId: "USER-LOWER",
+				providerId: "github",
+				accountId: "exact-sub",
+				createdAt: now,
+				updatedAt: now,
+			});
+
+			await expect(
+				ctx.internalAdapter.findAccountOwnerByKey({
+					providerId: "github",
+					accountId: "exact-sub",
+				}),
+			).resolves.toMatchObject({
+				kind: "orphaned",
+				account: { id: "acc-orphan", userId: "USER-LOWER" },
+			});
+		});
+	});
 });
