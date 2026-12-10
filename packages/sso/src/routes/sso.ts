@@ -1499,9 +1499,6 @@ async function handleOIDCCallback(
 					try {
 						return await getCustomAssertion(assertionCtx);
 					} catch (error) {
-						if (isAPIError(error)) {
-							throw error;
-						}
 						ctx.context.logger.error(
 							`Failed to build client assertion for SSO provider "${provider.providerId}"`,
 							error,
