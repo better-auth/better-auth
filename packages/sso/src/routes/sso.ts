@@ -116,6 +116,8 @@ const BUILT_IN_ACCOUNT_PROVIDER_IDS = [
 	"siwe",
 ] as const;
 
+const SSO_PROVIDER_PAGE_SIZE = 100;
+
 /**
  * Builds the OIDC redirect URI. Uses the shared `redirectURI` option
  * when set, otherwise falls back to `/sso/callback/:providerId`.
@@ -1120,17 +1122,30 @@ export const signInSSO = (options?: SSOOptions) => {
 							where: [{ field: "domain", value: domain }],
 						}),
 					);
-					// If not found, search all providers for comma-separated domain match
+					// If not found, page through providers for comma-separated or subdomain matches
 					if (!provider) {
-						const allProviders = await ctx.context.adapter.findMany<
-							SSOProvider<SSOOptions>
-						>({
-							model: "ssoProvider",
-						});
-						const matchingProvider = allProviders.find((p) =>
-							domainMatches(domain, p.domain),
-						);
-						provider = parseProvider(matchingProvider ?? null);
+						let offset = 0;
+						while (true) {
+							const page = await ctx.context.adapter.findMany<
+								SSOProvider<SSOOptions>
+							>({
+								model: "ssoProvider",
+								sortBy: { field: "providerId", direction: "asc" },
+								limit: SSO_PROVIDER_PAGE_SIZE,
+								offset,
+							});
+							const matchingProvider = page.find((p) =>
+								domainMatches(domain, p.domain),
+							);
+							if (matchingProvider) {
+								provider = parseProvider(matchingProvider);
+								break;
+							}
+							if (page.length < SSO_PROVIDER_PAGE_SIZE) {
+								break;
+							}
+							offset += page.length;
+						}
 					}
 				}
 			}

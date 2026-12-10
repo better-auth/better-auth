@@ -2844,3 +2844,298 @@ describe("OIDC discovery trustedOrigins policy", () => {
 		},
 	);
 });
+
+describe("SSO domain lookup past default findMany limit", () => {
+	const makeOidcConfig = (id: string) => ({
+		clientId: `client-${id}`,
+		clientSecret: `secret-${id}`,
+		authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+		tokenEndpoint: `https://idp.example.com/${id}/token`,
+		jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+		discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+		skipDiscovery: true,
+	});
+
+	it("resolves a comma-separated domain provider beyond defaultFindManyLimit", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+
+		for (const [providerId, domain] of [
+			["provider-a", "alpha.example.com"],
+			["provider-b", "beta.example.com"],
+			["provider-c", "gamma.example.com,target.example.com"],
+		] as const) {
+			await auth.api.registerSSOProvider({
+				body: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain,
+					oidcConfig: makeOidcConfig(providerId),
+				},
+				headers,
+			});
+		}
+
+		const res = await client.signIn.sso({
+			email: "alice@target.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain("https://idp.example.com/provider-c/authorize");
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/provider-c",
+			),
+		);
+	});
+
+	it("resolves a subdomain match on a provider beyond defaultFindManyLimit", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+
+		for (const [providerId, domain] of [
+			["provider-a", "alpha.example.com"],
+			["provider-b", "beta.example.com"],
+			["provider-c", "corp.example.com"],
+		] as const) {
+			await auth.api.registerSSOProvider({
+				body: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain,
+					oidcConfig: makeOidcConfig(providerId),
+				},
+				headers,
+			});
+		}
+
+		const res = await client.signIn.sso({
+			email: "bob@eng.corp.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain("https://idp.example.com/provider-c/authorize");
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/provider-c",
+			),
+		);
+	});
+
+	it("pages past 100 providers to find comma-separated and subdomain matches", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		for (let i = 0; i < 100; i++) {
+			const providerId = `provider-${String(i).padStart(3, "0")}`;
+			await context.adapter.create({
+				model: "ssoProvider",
+				data: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain: `tenant-${i}.example.com`,
+					userId: user.id,
+					oidcConfig: JSON.stringify(makeOidcConfig(providerId)),
+				},
+			});
+		}
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "zz-target-provider",
+				issuer: "https://idp.example.com/zz-target-provider",
+				domain: "primary.example.com,paged-target.example.com",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("zz-target-provider")),
+			},
+		});
+
+		const commaRes = await client.signIn.sso({
+			email: "carol@paged-target.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+		expect(commaRes.redirect).toBe(true);
+		expect(commaRes.url).toContain(
+			"https://idp.example.com/zz-target-provider/authorize",
+		);
+		expect(commaRes.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/zz-target-provider",
+			),
+		);
+
+		const subdomainRes = await client.signIn.sso({
+			email: "dave@sub.paged-target.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+		expect(subdomainRes.redirect).toBe(true);
+		expect(subdomainRes.url).toContain(
+			"https://idp.example.com/zz-target-provider/authorize",
+		);
+		expect(subdomainRes.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/zz-target-provider",
+			),
+		);
+
+		const missingRes = await client.signIn.sso({
+			email: "nobody@unregistered.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(missingRes.error?.status).toBe(404);
+		expect(missingRes.error?.message).toBe("No provider found for the issuer");
+	});
+
+	it("preserves exact-match priority and domain verification eligibility beyond defaultFindManyLimit", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [
+					sso({
+						domainVerification: {
+							enabled: true,
+						},
+					}),
+				],
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "provider-a",
+				issuer: "https://idp.example.com/provider-a",
+				domain: "shared.example.com,exact.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("provider-a")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "provider-b",
+				issuer: "https://idp.example.com/provider-b",
+				domain: "beta.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("provider-b")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "provider-c",
+				issuer: "https://idp.example.com/provider-c",
+				domain: "gamma.example.com,unverified-target.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("provider-c")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "provider-z",
+				issuer: "https://idp.example.com/provider-z",
+				domain: "exact.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("provider-z")),
+			},
+		});
+
+		const exactRes = await client.signIn.sso({
+			email: "eve@exact.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+		expect(exactRes.url).toContain(
+			"https://idp.example.com/provider-z/authorize",
+		);
+		expect(exactRes.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/provider-z",
+			),
+		);
+
+		const unverifiedRes = await client.signIn.sso({
+			email: "frank@unverified-target.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(unverifiedRes.error?.status).toBe(401);
+		expect(unverifiedRes.error?.message).toBe(
+			"Provider domain has not been verified",
+		);
+	});
+});
