@@ -44,8 +44,6 @@ export async function exportSearchIndexes() {
 					description: page.data.description,
 					breadcrumbs,
 					tag: version.id,
-					// The Typesense adapter applies collection settings only to records with a locale.
-					locale: "en",
 				};
 			});
 	});
