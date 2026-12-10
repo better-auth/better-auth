@@ -135,7 +135,10 @@ function canSignWith(
 				EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE[key.crv] === algorithm
 			);
 		case "OKP":
-			return isSupportedOkpSigningCurve(key.crv) && algorithm === "EdDSA";
+			return (
+				isSupportedOkpSigningCurve(key.crv) &&
+				(algorithm === "EdDSA" || algorithm === "Ed25519")
+			);
 		case "AKP":
 			return algorithm.startsWith("ML-DSA-");
 		default:
