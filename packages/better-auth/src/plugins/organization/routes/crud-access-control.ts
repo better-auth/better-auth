@@ -308,7 +308,7 @@ export const createOrgRole = <O extends OrganizationOptions>(options: O) => {
 			} catch (error) {
 				if (
 					isUniqueViolation(error) &&
-					(await hasConflictingRowAfterUniqueViolation(adapter, baseAdapter, {
+					(await hasConflictingRowAfterUniqueViolation(adapter, {
 						model: "organizationRole",
 						where: [
 							{ field: "organizationId", value: organizationId },
@@ -1240,7 +1240,7 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 				} catch (error) {
 					if (
 						isUniqueViolation(error) &&
-						(await hasConflictingRowAfterUniqueViolation(adapter, baseAdapter, {
+						(await hasConflictingRowAfterUniqueViolation(adapter, {
 							model: "organizationRole",
 							where: [
 								{ field: "organizationId", value: organizationId },

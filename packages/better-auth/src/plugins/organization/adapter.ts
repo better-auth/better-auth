@@ -200,20 +200,20 @@ export async function hasOtherRow(
 
 /**
  * Checks whether a conflicting row exists after a database unique-constraint
- * violation. On adapters such as PostgreSQL where a constraint error aborts the
- * current transaction (25P02), falls back to the base adapter.
+ * violation. Never falls back to `baseAdapter` while inside an active
+ * transaction (`adapter !== baseAdapter`), which would deadlock a
+ * single-connection pool.
  */
 export async function hasConflictingRowAfterUniqueViolation(
 	adapter: Pick<DBAdapter, "findMany">,
-	baseAdapter: Pick<DBAdapter, "findMany">,
 	query: {
 		model: string;
 		where: Where[];
 		excludeId?: string;
 	},
 ): Promise<boolean> {
-	const readFrom = async (target: Pick<DBAdapter, "findMany">) => {
-		const rows = await target.findMany<{ id: string }>({
+	try {
+		const rows = await adapter.findMany<{ id: string }>({
 			model: query.model,
 			where: query.where,
 			limit: query.excludeId ? 2 : 1,
@@ -221,13 +221,7 @@ export async function hasConflictingRowAfterUniqueViolation(
 		return query.excludeId
 			? rows.some((row) => String(row.id) !== String(query.excludeId))
 			: rows.length > 0;
-	};
-	try {
-		return await readFrom(adapter);
 	} catch {
-		if (adapter !== baseAdapter) {
-			return readFrom(baseAdapter);
-		}
 		return false;
 	}
 }
@@ -729,7 +723,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			} catch (error) {
 				if (
 					isUniqueViolation(error) &&
-					(await hasConflictingRowAfterUniqueViolation(adapter, baseAdapter, {
+					(await hasConflictingRowAfterUniqueViolation(adapter, {
 						model: "member",
 						where: inputPairWhere,
 					}))

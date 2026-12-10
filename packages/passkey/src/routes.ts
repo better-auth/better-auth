@@ -1445,52 +1445,21 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						);
 					}
 					const pubKey = base64.encode(credential.publicKey);
-					let passkey: Passkey;
-					try {
-						passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
-							model: "passkey",
-							data: {
-								name: resolvedName,
-								userId: targetUserId,
-								credentialID: credential.id,
-								publicKey: pubKey,
-								counter: credential.counter,
-								deviceType: credentialDeviceType,
-								transports: resp.response.transports?.join(",") ?? "",
-								backedUp: credentialBackedUp,
-								createdAt: new Date(),
-								aaguid,
-							},
-						});
-					} catch (error) {
-						if (isUniqueViolation(error)) {
-							let hasConflict = false;
-							try {
-								const conflicting = await adapter.findMany<Passkey>({
-									model: "passkey",
-									where: [{ field: "credentialID", value: credential.id }],
-									limit: 1,
-								});
-								hasConflict = conflicting.length > 0;
-							} catch {
-								if (adapter !== baseAdapter) {
-									const conflicting = await baseAdapter.findMany<Passkey>({
-										model: "passkey",
-										where: [{ field: "credentialID", value: credential.id }],
-										limit: 1,
-									});
-									hasConflict = conflicting.length > 0;
-								}
-							}
-							if (hasConflict) {
-								throw APIError.from(
-									"BAD_REQUEST",
-									PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
-								);
-							}
-						}
-						throw error;
-					}
+					const passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
+						model: "passkey",
+						data: {
+							name: resolvedName,
+							userId: targetUserId,
+							credentialID: credential.id,
+							publicKey: pubKey,
+							counter: credential.counter,
+							deviceType: credentialDeviceType,
+							transports: resp.response.transports?.join(",") ?? "",
+							backedUp: credentialBackedUp,
+							createdAt: new Date(),
+							aaguid,
+						},
+					});
 					if (!passkey) {
 						throw APIError.from(
 							"INTERNAL_SERVER_ERROR",
@@ -1546,9 +1515,35 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					}
 					return { passkey, session: createdSession, user };
 				};
-				const registration = ctx.body.createSession
-					? await runWithTransaction(ctx.context.adapter, persistRegistration)
-					: await persistRegistration();
+				let registration: Awaited<ReturnType<typeof persistRegistration>>;
+				try {
+					registration = ctx.body.createSession
+						? await runWithTransaction(ctx.context.adapter, persistRegistration)
+						: await persistRegistration();
+				} catch (error) {
+					if (isUniqueViolation(error)) {
+						// Run the conflict lookup after any transaction opened here has
+						// rolled back and released its connection; if still inside a
+						// caller's outer transaction, query that transaction adapter only.
+						const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
+						let hasConflict = false;
+						try {
+							const conflicting = await currentAdapter.findMany<Passkey>({
+								model: "passkey",
+								where: [{ field: "credentialID", value: credential.id }],
+								limit: 1,
+							});
+							hasConflict = conflicting.length > 0;
+						} catch {}
+						if (hasConflict) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
+							);
+						}
+					}
+					throw error;
+				}
 
 				if (registration.session && registration.user) {
 					await setSessionCookie(ctx, {
