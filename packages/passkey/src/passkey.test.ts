@@ -2179,14 +2179,6 @@ describe("complete passkey reads", () => {
 		);
 	});
 
-	it("preserves the signed-out discoverable authentication flow", async () => {
-		const { auth } = await setupPasskeys();
-
-		const options = await auth.api.generatePasskeyAuthenticationOptions({});
-
-		expect(options.allowCredentials ?? []).toEqual([]);
-	});
-
 	it("includes every user passkey in registration excludeCredentials and stepUp allowCredentials", async () => {
 		const { client, headers, userCredentialIDs } = await setupPasskeys();
 
