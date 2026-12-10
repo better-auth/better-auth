@@ -3228,8 +3228,9 @@ export interface OAuthResource {
 	 */
 	dpopBoundAccessTokensRequired?: boolean;
 	/**
-	 * Client IDs of the resource servers that serve this resource. Stored as
-	 * `[]` when none are designated.
+	 * Client IDs of the resource servers that serve this resource. New rows
+	 * store `[]` when none are designated; rows that predate the column hold
+	 * `null`, which also means none.
 	 */
 	serverClientIds?: string[] | null;
 	/**
@@ -3299,8 +3300,10 @@ export interface OAuthResourceInput {
 	dpopBoundAccessTokensRequired?: boolean;
 	/**
 	 * Client IDs of the resource servers that serve this resource. A listed
-	 * client may introspect tokens issued to other clients for this resource
-	 * and exchange them with `oauthTokenExchange()`. Linking a client to the
+	 * client may introspect tokens issued to other clients for this resource.
+	 * A listed confidential client may also exchange them with
+	 * `oauthTokenExchange()`, under the binding rules in the token exchange
+	 * docs. Linking a client to the
 	 * resource for its own token requests does not grant this.
 	 *
 	 * Set only through this option or the admin resource endpoints.

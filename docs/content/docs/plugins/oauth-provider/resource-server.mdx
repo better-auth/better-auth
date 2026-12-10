@@ -331,7 +331,7 @@ await auth.api.adminUpdateOAuthResource({
 });
 ```
 
-An update replaces the whole `serverClientIds` list, so include every resource server that should stay listed.
+An update replaces the whole `serverClientIds` list, so include every resource server that should stay listed. When the resource's entry in the `resources` option sets `serverClientIds`, the update fails with `400`; change the list in `resources` instead.
 
 Linking a client to a resource, through `resources` at registration or `adminLinkClientResource`, lets the client request tokens for that resource. It does not let the client introspect tokens issued to other clients. Any caller that is neither the token's client nor a listed resource server gets `{ active: false }`, the same response as for an unknown or expired token. Only the client that requested a refresh token can introspect it.
 
