@@ -539,11 +539,11 @@ export function canSignIdTokens(opts: OAuthOptions<Scope[]>) {
 }
 
 /**
- * Decrypts a storedClientSecret for signing
+ * Decrypts a stored client secret without its configured prefix.
  *
  * @internal
  */
-export async function decryptStoredClientSecret(
+async function decryptStoredClientSecret(
 	ctx: GenericEndpointContext,
 	storageMethod: OAuthOptions<Scope[]>["storeClientSecret"],
 	storedClientSecret: string,
@@ -559,6 +559,27 @@ export async function decryptStoredClientSecret(
 
 	throw new BetterAuthError(
 		`Unsupported decryption storageMethod type '${storageMethod}'`,
+	);
+}
+
+/**
+ * Reconstructs the issued client secret (configured prefix plus decrypted
+ * stored secret) for HS256 ID token signing and end-session hint verification.
+ *
+ * @internal
+ */
+export async function getIssuedClientSecret(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	storedClientSecret: string,
+) {
+	return (
+		(opts.prefix?.clientSecret ?? "") +
+		(await decryptStoredClientSecret(
+			ctx,
+			getClientSecretStorage(opts),
+			storedClientSecret,
+		))
 	);
 }
 

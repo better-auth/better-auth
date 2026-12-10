@@ -18,9 +18,8 @@ import type { OAuthRedirectResult } from "./authorize";
 import { getAcceptedIssuers, handleRedirect } from "./authorize";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
-	decryptStoredClientSecret,
 	getClient,
-	getClientSecretStorage,
+	getIssuedClientSecret,
 	getJwksSource,
 	getJwtPlugin,
 	isRedirectUriTransportAllowed,
@@ -820,9 +819,9 @@ async function verifyLogoutHint(
 		let payload: JWTPayload;
 		if (opts.disableJwtPlugin) {
 			if (!client.clientSecret) return null;
-			const secret = await decryptStoredClientSecret(
+			const secret = await getIssuedClientSecret(
 				ctx,
-				getClientSecretStorage(opts),
+				opts,
 				client.clientSecret,
 			);
 			const { payload: verifiedPayload } = await compactVerify(
