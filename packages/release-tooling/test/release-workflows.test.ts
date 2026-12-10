@@ -922,7 +922,9 @@ describe("workflow permission gating and input parsing", () => {
 		}
 
 		const authChangeset = getJob(autoChangesetWorkflow, "authorize-changeset");
+		const changeset = getJob(autoChangesetWorkflow, "changeset");
 		const authApply = getJob(autoChangesetWorkflow, "authorize-apply");
+		const reportBlocked = getJob(autoChangesetWorkflow, "report-blocked");
 		const apply = getJob(autoChangesetWorkflow, "apply");
 		expect(authChangeset.uses).toBe(
 			"./.github/workflows/_authorize-collaborator.yml",
@@ -933,7 +935,12 @@ describe("workflow permission gating and input parsing", () => {
 		);
 		expect(authApply.permissions).toEqual({});
 		expect(autoChangesetWorkflow.workflow.concurrency).toBeUndefined();
-		expect(apply.concurrency?.["cancel-in-progress"]).toBe(false);
+		expect(changeset.concurrency).toEqual({
+			group: "auto-changeset-${{ github.event.issue.number }}",
+			"cancel-in-progress": false,
+		});
+		expect(reportBlocked.concurrency).toEqual(changeset.concurrency);
+		expect(apply.concurrency).toEqual(changeset.concurrency);
 		expect(autoChangesetWorkflow.content).not.toContain("PR_AUTHOR");
 		expect(autoChangesetWorkflow.content).toContain("changes.body.from");
 		expect(getStep(apply, "Commit changeset").run).toContain(".body == $body");

@@ -31,8 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
-      group: auto-changeset-generate-${{ github.event.issue.number }}
-      cancel-in-progress: true
+      group: auto-changeset-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
@@ -276,7 +276,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     concurrency:
-      group: auto-changeset-apply-${{ github.event.issue.number }}
+      group: auto-changeset-${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
       issues: write
@@ -331,7 +331,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: auto-changeset-apply-${{ github.event.issue.number }}
+      group: auto-changeset-${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
       contents: write

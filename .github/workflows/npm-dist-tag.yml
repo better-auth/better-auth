@@ -127,18 +127,25 @@ jobs:
           }
 
           let semverValidRange = null;
-          try {
-            const semver = require(path.join(path.dirname(process.execPath), '../lib/node_modules/npm/node_modules/semver'));
-            if (typeof semver.validRange === 'function') {
-              semverValidRange = semver.validRange;
+          for (const candidate of [
+            path.join(path.dirname(process.execPath), '../lib/node_modules/npm/node_modules/semver'),
+            '/usr/lib/node_modules/npm/node_modules/semver',
+          ]) {
+            try {
+              const semver = require(candidate);
+              if (typeof semver.validRange === 'function') {
+                semverValidRange = semver.validRange;
+                break;
+              }
+            } catch {
+              // Try next location.
             }
-          } catch {
-            // Fall back to strict regex checks below if npm's bundled semver is absent.
           }
 
           if (
             !/^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/.test(tag) ||
-            /^[vV]?([0-9]|[xX]([.-]|$))/.test(tag) ||
+            /^[vV]?([0-9]+|[xX])(\.([0-9]+|[xX]))*$/.test(tag) ||
+            /^[vV]?[0-9]+\.[0-9]+\.[0-9]+(-|$)/.test(tag) ||
             (semverValidRange !== null && semverValidRange(tag) !== null)
           ) {
             fail('Input tag must be a valid non-semver npm dist-tag.');
