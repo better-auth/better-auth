@@ -80,7 +80,12 @@ import {
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
-import { domainMatches, safeJsonParse, validateEmailDomain } from "../utils";
+import {
+	domainMatches,
+	parseProviderDomains,
+	safeJsonParse,
+	validateEmailDomain,
+} from "../utils";
 import { getVerificationIdentifier } from "./domain-verification";
 import {
 	assertSAMLIdentityProviderAuthority,
@@ -1123,9 +1128,12 @@ export const signInSSO = (options?: SSOOptions) => {
 							where: [{ field: "domain", value: domain }],
 						}),
 					);
-					// One bounded read per domain suffix, most specific first, so short
-					// suffixes such as `co.uk` cannot fill the limit before the real
-					// match. LIKE wildcards cannot appear in a matching hostname.
+					// One bounded read per domain suffix, most specific first. A suffix
+					// matches only where a stored entry can start, so `tenant.acme.com`
+					// rows cannot fill the limit for `acme.com`, and a row is accepted
+					// only through an entry equal to the suffix, so a broader entry in
+					// the same list cannot win early. LIKE wildcards cannot appear in a
+					// matching hostname.
 					if (!provider) {
 						const search = domain.trim().toLowerCase();
 						if (search && !/[%_\\]/.test(search)) {
@@ -1142,16 +1150,24 @@ export const signInSSO = (options?: SSOOptions) => {
 									where: [
 										{
 											field: "domain",
-											operator: "contains",
+											operator: "starts_with",
 											value: suffix,
 											mode: "insensitive",
+											connector: "OR",
 										},
+										...[",", " ", "/"].map((separator) => ({
+											field: "domain",
+											operator: "contains" as const,
+											value: `${separator}${suffix}`,
+											mode: "insensitive" as const,
+											connector: "OR" as const,
+										})),
 									],
 									sortBy: { field: "providerId", direction: "asc" },
 									limit: SSO_PROVIDER_PAGE_SIZE,
 								});
 								const matchingProvider = candidates.find((p) =>
-									domainMatches(domain, p.domain),
+									parseProviderDomains(p.domain)?.includes(suffix),
 								);
 								if (matchingProvider) {
 									provider = parseProvider(matchingProvider);

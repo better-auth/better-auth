@@ -3430,6 +3430,103 @@ describe("SSO domain lookup past default findMany limit", () => {
 		);
 	});
 
+	it("finds a provider listed after more than 100 subdomain tenants of its domain", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		for (let i = 0; i < 105; i++) {
+			const providerId = `a-tenant-${String(i).padStart(3, "0")}`;
+			await context.adapter.create({
+				model: "ssoProvider",
+				data: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain: `tenant-${i}.acme.com`,
+					userId: user.id,
+					oidcConfig: JSON.stringify(makeOidcConfig(providerId)),
+				},
+			});
+		}
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "zz-target",
+				issuer: "https://idp.example.com/zz-target",
+				domain: "other.com,acme.com",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("zz-target")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "user@acme.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.url).toContain("https://idp.example.com/zz-target/authorize");
+	});
+
+	it("does not let a broader entry in the same list win a more specific suffix", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "a-parent",
+				issuer: "https://idp.example.com/a-parent",
+				domain: "example.net,notteam.example.net",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("a-parent")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "z-child",
+				issuer: "https://idp.example.com/z-child",
+				domain: "other.test,team.example.net",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("z-child")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "user@team.example.net",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.url).toContain("https://idp.example.com/z-child/authorize");
+	});
+
 	it("skips fallback findMany queries when the domain contains SQL LIKE wildcards", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(
 			{
