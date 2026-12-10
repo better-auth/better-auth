@@ -10,6 +10,7 @@ import { parseUserOutput } from "../../db/schema";
 import {
 	createOrFindVerification,
 	restoreVerification,
+	verificationSuperseded,
 } from "../../db/verification";
 import { HIDE_METADATA } from "../../utils";
 import { getDate } from "../../utils/date";
@@ -141,7 +142,7 @@ export const signInPhoneNumber = (opts: RequiredPhoneNumberOptions) =>
 							BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
 						);
 					}
-					if (opts.sendOTP) {
+					if (otp !== verificationSuperseded && opts.sendOTP) {
 						await ctx.context.runInBackgroundOrAwait(
 							opts.sendOTP(
 								{
@@ -299,6 +300,9 @@ export const sendPhoneNumberOTP = (opts: RequiredPhoneNumberOptions) =>
 				opts,
 				phoneNumberOTPIdentifier(ctx.body.phoneNumber),
 			);
+			if (code === verificationSuperseded) {
+				return ctx.json({ message: "code sent" });
+			}
 			if (!code) {
 				throw APIError.from(
 					"INTERNAL_SERVER_ERROR",
@@ -765,6 +769,7 @@ export const requestPasswordResetPhoneNumber = (
 				opts,
 				phoneNumberResetIdentifier(ctx.body.phoneNumber),
 			);
+			if (code === verificationSuperseded) return ctx.json({ status: true });
 			// Answer the same for a missing number and, with requireVerification, an
 			// unverified one, so the response does not reveal either.
 			if (!user || (opts.requireVerification && !user.phoneNumberVerified)) {
@@ -985,7 +990,10 @@ async function verifyPhoneNumberOTP(
 			message: "Unable to complete OTP verification",
 		});
 	}
-	if (restored.value !== consumed.value) {
+	if (
+		restored === verificationSuperseded ||
+		restored.value !== consumed.value
+	) {
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
 	}
 }
@@ -994,7 +1002,7 @@ async function issuePhoneNumberOTP(
 	ctx: GenericEndpointContext,
 	opts: RequiredPhoneNumberOptions,
 	identifier: string,
-) {
+): Promise<string | typeof verificationSuperseded | null> {
 	const code = generateOTP(opts.otpLength);
 	const verification = {
 		value: `${code}:0`,
@@ -1003,6 +1011,7 @@ async function issuePhoneNumberOTP(
 	};
 	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
 	const stored = await createOrFindVerification(ctx, verification);
+	if (stored === verificationSuperseded) return stored;
 	// A verification.create.before hook can veto the create by returning false.
 	if (!stored) return null;
 	if (stored.value === verification.value) return code;

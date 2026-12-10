@@ -17,7 +17,10 @@ import {
 import { symmetricDecrypt } from "../../crypto";
 import { revokeUnprovenAccountAccess } from "../../db/revoke-unproven-account-access";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
-import { restoreVerification } from "../../db/verification";
+import {
+	restoreVerification,
+	verificationSuperseded,
+} from "../../db/verification";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
@@ -46,7 +49,7 @@ async function resolveOTP(
 	opts: RequiredEmailOTPOptions,
 	email: string,
 	type: (typeof types)[number],
-): Promise<string | null> {
+): Promise<string | typeof verificationSuperseded | null> {
 	const identifier = toOTPIdentifier(type, email);
 
 	if (opts.resendStrategy === "reuse") {
@@ -139,6 +142,7 @@ export const sendVerificationOTP = (opts: RequiredEmailOTPOptions) =>
 			}
 			const identifier = toOTPIdentifier(ctx.body.type, email);
 			const otp = await resolveOTP(ctx, opts, email, ctx.body.type);
+			if (otp === verificationSuperseded) return ctx.json({ success: true });
 
 			const shouldSendOTP = ctx.body.type === "sign-in" && !opts.disableSignUp;
 			const user = await ctx.context.internalAdapter.findUserByEmail(email);
@@ -218,6 +222,11 @@ export const createVerificationOTP = (opts: RequiredEmailOTPOptions) =>
 					type: ctx.body.type,
 				},
 			);
+			if (otp === verificationSuperseded) {
+				throw APIError.fromStatus("CONFLICT", {
+					message: "OTP was superseded. Request a new code.",
+				});
+			}
 			if (!otp) {
 				throw APIError.from(
 					"INTERNAL_SERVER_ERROR",
@@ -757,6 +766,7 @@ export const requestPasswordResetEmailOTP = (opts: RequiredEmailOTPOptions) =>
 			}
 			const identifier = toOTPIdentifier("forget-password", email);
 			const otp = await resolveOTP(ctx, opts, email, "forget-password");
+			if (otp === verificationSuperseded) return ctx.json({ success: true });
 			const user = await ctx.context.internalAdapter.findUserByEmail(email);
 			if (!user) {
 				await ctx.context.internalAdapter.deleteVerificationByIdentifier(
@@ -860,6 +870,7 @@ export const forgetPasswordEmailOTP = (opts: RequiredEmailOTPOptions) => {
 			}
 			const identifier = toOTPIdentifier("forget-password", email);
 			const otp = await resolveOTP(ctx, opts, email, "forget-password");
+			if (otp === verificationSuperseded) return ctx.json({ success: true });
 			const user = await ctx.context.internalAdapter.findUserByEmail(email);
 			if (!user) {
 				await ctx.context.internalAdapter.deleteVerificationByIdentifier(
@@ -1104,6 +1115,7 @@ export const requestEmailChangeEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				email: newEmail,
 				type: "change-email",
 			});
+			if (otp === verificationSuperseded) return ctx.json({ success: true });
 
 			const user = await ctx.context.internalAdapter.findUserByEmail(newEmail);
 			if (user) {
@@ -1351,7 +1363,10 @@ async function atomicVerifyOTP(
 			message: "Unable to complete OTP verification",
 		});
 	}
-	if (restored.value !== consumed.value) {
+	if (
+		restored === verificationSuperseded ||
+		restored.value !== consumed.value
+	) {
 		throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_OTP);
 	}
 }

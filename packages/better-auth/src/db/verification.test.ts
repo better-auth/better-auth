@@ -35,10 +35,12 @@ describe("createOrFindVerification", () => {
 			value: "second",
 		});
 
-		expect(created?.id).toMatch(
-			/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-		);
-		expect(found?.value).toBe("first");
+		expect(created).toMatchObject({
+			id: expect.stringMatching(
+				/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+			),
+		});
+		expect(found).toMatchObject({ value: "first" });
 	});
 
 	it("keeps the id from a custom id strategy", async () => {
@@ -55,7 +57,7 @@ describe("createOrFindVerification", () => {
 			expiresAt: new Date(Date.now() + 60_000),
 		});
 
-		expect(created?.id).toMatch(/^custom-/);
+		expect(created).toMatchObject({ id: expect.stringMatching(/^custom-/) });
 	});
 });
 
@@ -77,8 +79,8 @@ describe.runIf(isMysqlAvailable || Boolean(process.env.CI))(
 				value: "second",
 			});
 
-			expect(created?.value).toBe("first");
-			expect(found?.value).toBe("first");
+			expect(created).toMatchObject({ value: "first" });
+			expect(found).toMatchObject({ value: "first" });
 		});
 
 		it("reserves a marker once in the varchar(36) id column", async () => {

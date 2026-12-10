@@ -15,6 +15,55 @@ import { emailOTP } from "../email-otp";
 import { phoneNumber } from ".";
 import { phoneNumberClient } from "./client";
 
+describe("superseded phone OTPs", () => {
+	// @see https://github.com/better-auth/better-auth/issues/13147
+	it.for(["send", "verify"] as const)(
+		"handles a vanished verification row on %s",
+		async (operation) => {
+			const sendOTP = vi.fn(async () => {});
+			const { auth, client } = await getTestInstance(
+				{ plugins: [phoneNumber({ sendOTP })] },
+				{ clientOptions: { plugins: [phoneNumberClient()] } },
+			);
+			const { internalAdapter } = await auth.$context;
+			const number = "+251911121314";
+			const identifier = `phone-number-otp-${number}`;
+			if (operation === "verify") {
+				const result = await client.phoneNumber.sendOtp({
+					phoneNumber: number,
+				});
+				expect(result.data).toEqual({ message: "code sent" });
+				sendOTP.mockClear();
+			}
+
+			const create = vi
+				.spyOn(internalAdapter, "createVerificationValue")
+				.mockRejectedValueOnce({ code: "SQLITE_CONSTRAINT_PRIMARYKEY" });
+
+			if (operation === "send") {
+				const result = await client.phoneNumber.sendOtp({
+					phoneNumber: number,
+				});
+				expect(result.data).toEqual({ message: "code sent" });
+			} else {
+				const result = await client.phoneNumber.verify({
+					phoneNumber: number,
+					code: "wrong-code",
+				});
+				expect(result.error).toMatchObject({
+					status: 400,
+					code: "INVALID_OTP",
+				});
+			}
+			expect(create).toHaveBeenCalledTimes(1);
+			expect(sendOTP).not.toHaveBeenCalled();
+			expect(
+				await internalAdapter.findVerificationValue(identifier),
+			).toBeNull();
+		},
+	);
+});
+
 describe("phone-number", async () => {
 	let otp = "";
 
