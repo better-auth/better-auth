@@ -3278,6 +3278,13 @@ describe("get-session cache headers", async () => {
 									user: { id: "u1" },
 								};
 							}
+							if (ctx.headers?.get("x-short-circuit") === "error") {
+								return ctx.error(
+									"TOO_MANY_REQUESTS",
+									{ message: "slow down" },
+									{ "Retry-After": "60" },
+								);
+							}
 						}),
 					},
 				],
@@ -3308,6 +3315,16 @@ describe("get-session cache headers", async () => {
 		});
 		expect(shortRes.headers.get("cache-control")).toBe("no-store");
 		expect(shortRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortErrRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "error" },
+			}),
+		);
+		expect(shortErrRes.status).toBe(429);
+		expect(shortErrRes.headers.get("retry-after")).toBe("60");
+		expect(shortErrRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortErrRes.headers.get("pragma")).toBe("no-cache");
 	});
 });
 

@@ -409,6 +409,12 @@ export async function dispatchAuthEndpoint(
 				} else if (before) {
 					// A before hook short-circuited. Serialize the response headers it
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
+					if (isAPIError(before)) {
+						mergeResponseHeaders(
+							internalContext.context,
+							mergeAPIErrorHeaders(before),
+						);
+					}
 					let responseHeaders = internalContext.context.responseHeaders;
 					if (
 						(
