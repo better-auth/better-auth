@@ -2092,9 +2092,6 @@ describe("passkey user handle", async () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/reference/options#advanced
- */
 describe("complete passkey reads", () => {
 	async function setupPasskeys(count = 3) {
 		const instance = await getTestInstance({
