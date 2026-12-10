@@ -1,11 +1,12 @@
 import type { LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { whereOperators } from "@better-auth/core/db/adapter";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
-import { findAllRows } from "../../../db/find-all";
+import { assertQueryableField } from "../../../db/query-field";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
@@ -375,20 +376,27 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
 					);
 				}
-				const members = await findAllRows<Member>(ctx.context.adapter, {
-					model: "member",
-					where: [
-						{
-							field: "organizationId",
-							value: organizationId,
-						},
-						{
-							field: "role",
-							operator: "contains",
-							value: creatorRole,
-						},
-					],
-				});
+				const members = await findAllPages<Member>(
+					ctx.context.adapter,
+					{
+						model: "member",
+						where: [
+							{
+								field: "organizationId",
+								value: organizationId,
+							},
+							{
+								field: "role",
+								operator: "contains",
+								value: creatorRole,
+							},
+						],
+					},
+					{
+						defaultPageSize:
+							ctx.context.options.advanced?.database?.defaultFindManyLimit,
+					},
+				);
 				const owners = members.filter((member) =>
 					parseRoleList(member.role).includes(creatorRole),
 				);
@@ -638,20 +646,27 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 			}
 
 			if (updaterIsCreator && memberIsUpdatingThemselves) {
-				const members = await findAllRows<Member>(ctx.context.adapter, {
-					model: "member",
-					where: [
-						{
-							field: "organizationId",
-							value: organizationId,
-						},
-						{
-							field: "role",
-							operator: "contains",
-							value: creatorRole,
-						},
-					],
-				});
+				const members = await findAllPages<Member>(
+					ctx.context.adapter,
+					{
+						model: "member",
+						where: [
+							{
+								field: "organizationId",
+								value: organizationId,
+							},
+							{
+								field: "role",
+								operator: "contains",
+								value: creatorRole,
+							},
+						],
+					},
+					{
+						defaultPageSize:
+							ctx.context.options.advanced?.database?.defaultFindManyLimit,
+					},
+				);
 				const owners = members.filter((member: Member) =>
 					parseRoleList(member.role).includes(creatorRole),
 				);
@@ -902,20 +917,27 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
 			const isOwnerLeaving = parseRoleList(member.role).includes(creatorRole);
 			if (isOwnerLeaving) {
-				const members = await findAllRows<Member>(ctx.context.adapter, {
-					model: "member",
-					where: [
-						{
-							field: "organizationId",
-							value: ctx.body.organizationId,
-						},
-						{
-							field: "role",
-							operator: "contains",
-							value: creatorRole,
-						},
-					],
-				});
+				const members = await findAllPages<Member>(
+					ctx.context.adapter,
+					{
+						model: "member",
+						where: [
+							{
+								field: "organizationId",
+								value: ctx.body.organizationId,
+							},
+							{
+								field: "role",
+								operator: "contains",
+								value: creatorRole,
+							},
+						],
+					},
+					{
+						defaultPageSize:
+							ctx.context.options.advanced?.database?.defaultFindManyLimit,
+					},
+				);
 				const owners = members.filter((member) =>
 					parseRoleList(member.role).includes(creatorRole),
 				);
@@ -1046,6 +1068,18 @@ export const listMembers = <O extends OrganizationOptions>(options: O) =>
 					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
 				);
 			}
+			assertQueryableField(
+				ctx.context.tables,
+				"member",
+				ctx.query?.filterField,
+				ctx.context.options,
+			);
+			assertQueryableField(
+				ctx.context.tables,
+				"member",
+				ctx.query?.sortBy,
+				ctx.context.options,
+			);
 			const { members, total } = await adapter.listMembers({
 				organizationId,
 				limit: ctx.query?.limit ? Number(ctx.query.limit) : undefined,

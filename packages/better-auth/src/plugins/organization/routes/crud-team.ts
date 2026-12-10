@@ -3,13 +3,13 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx } from "../../../api";
 import { setSessionCookie } from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
-import { findAllRows } from "../../../db/find-all";
 import type { PrettifyDeep } from "../../../types/helper";
 import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
@@ -357,14 +357,21 @@ export const removeTeam = <O extends OrganizationOptions>(options: O) =>
 				// Drop the removed team from pending invitations so they stay
 				// acceptable; an emptied list degrades to an org-level invitation.
 				const trx = await getCurrentAdapter(ctx.context.adapter);
-				const pendingInvitations = await findAllRows<Invitation>(trx, {
-					model: "invitation",
-					where: [
-						{ field: "organizationId", value: organizationId },
-						{ field: "status", value: "pending" },
-						{ field: "teamId", operator: "contains", value: team.id },
-					],
-				});
+				const pendingInvitations = await findAllPages<Invitation>(
+					trx,
+					{
+						model: "invitation",
+						where: [
+							{ field: "organizationId", value: organizationId },
+							{ field: "status", value: "pending" },
+							{ field: "teamId", operator: "contains", value: team.id },
+						],
+					},
+					{
+						defaultPageSize:
+							ctx.context.options.advanced?.database?.defaultFindManyLimit,
+					},
+				);
 				for (const invitation of pendingInvitations) {
 					if (!("teamId" in invitation) || !invitation.teamId) {
 						continue;
