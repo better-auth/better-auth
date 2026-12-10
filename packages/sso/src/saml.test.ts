@@ -46,7 +46,9 @@ import { getMigrations } from "../../better-auth/src/db/get-migration";
 import { getAuthStateVerificationIdentifier } from "../../better-auth/src/state";
 import {
 	DataEncryptionAlgorithm,
+	DigestAlgorithm,
 	KeyEncryptionAlgorithm,
+	SignatureAlgorithm,
 	sso,
 	validateSAMLTimestamp,
 } from ".";
@@ -9511,6 +9513,7 @@ describe("SAML single-reader verified extract validation", () => {
 		conditionsXml?: string;
 		authnStatementsXml?: string;
 		signMode?: "response" | "assertion";
+		signatureAlgorithm?: string;
 		extraResponseXml?: string;
 	}
 
@@ -9568,7 +9571,8 @@ describe("SAML single-reader verified extract validation", () => {
 				: undefined,
 			privateKey: idPk,
 			privateKeyPass: "jXmKf9By6ruLnUdRo90G",
-			signatureAlgorithm: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+			signatureAlgorithm:
+				opts.signatureAlgorithm ?? SignatureAlgorithm.RSA_SHA256,
 			signingCert: saml.Utility.normalizeCerString(
 				extractSigningCertificateFromMetadata(idpMetadata),
 			),
@@ -10198,6 +10202,290 @@ describe("SAML single-reader verified extract validation", () => {
 			expect(JSON.parse(record!.value).sessionIndex).toBe(
 				"_first-session-index",
 			);
+		});
+	});
+
+	/**
+	 * @see https://www.w3.org/TR/xmldsig-core1/ (§4.1, §6.2, §6.4)
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§5.4)
+	 */
+	describe("HTTP-POST XML signature and digest algorithm policy", () => {
+		it("accepts a POST response signed with RSA-SHA1 by default with a deprecation warning", async () => {
+			const providerId = `post-alg-warn-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+				expect(result.signedIn).toBe(true);
+				expect(result.error).toBeNull();
+				expect(warnSpy).toHaveBeenCalledWith(
+					expect.stringContaining("SAML Security Warning"),
+				);
+			} finally {
+				warnSpy.mockRestore();
+			}
+		});
+
+		it("rejects a POST response signed with RSA-SHA1 when onDeprecated is reject", async () => {
+			const providerId = `post-alg-reject-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_deprecated_algorithm");
+			expect(result.errorDescription).toContain(SignatureAlgorithm.RSA_SHA1);
+		});
+
+		it("rejects a POST assertion-signed response using RSA-SHA1 when onDeprecated is reject", async () => {
+			const providerId = `post-alg-assertion-reject-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_deprecated_algorithm");
+			expect(result.errorDescription).toContain(SignatureAlgorithm.RSA_SHA1);
+		});
+
+		it("rejects a POST response whose signature algorithm is not in allowedSignatureAlgorithms", async () => {
+			const providerId = `post-alg-sig-allowlist-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA256],
+					},
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_algorithm_not_allowed");
+			expect(result.errorDescription).toBe(
+				`SAML signature algorithm not in allow-list: ${SignatureAlgorithm.RSA_SHA1}`,
+			);
+		});
+
+		it("rejects a POST response whose SHA-1 digest algorithm is not in allowedDigestAlgorithms", async () => {
+			const providerId = `post-alg-digest-allowlist-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA1],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_algorithm_not_allowed");
+			expect(result.errorDescription).toBe(
+				`SAML digest algorithm not in allow-list: ${DigestAlgorithm.SHA1}`,
+			);
+		});
+
+		it("accepts a POST response signed with RSA-SHA256 under a strict allowlist", async () => {
+			const providerId = `post-alg-strict-ok-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						onDeprecated: "reject",
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA256],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA256,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(true);
+			expect(result.error).toBeNull();
+		});
+
+		it("accepts a POST response signed with RSA-PSS (sha256-rsa-MGF1) when onDeprecated is reject", async () => {
+			const providerId = `post-alg-pss-ok-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA256_MGF1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(true);
+			expect(result.error).toBeNull();
+		});
+
+		it("rejects a sign-then-encrypt assertion signed with RSA-SHA1 when onDeprecated is reject", async () => {
+			const providerId = `post-alg-enc-reject-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+				encrypted: true,
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			const encryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const result = await postAcs(encryptedBase64);
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_deprecated_algorithm");
+			expect(result.errorDescription).toContain(SignatureAlgorithm.RSA_SHA1);
+		});
+
+		it("rejects a disallowed digest algorithm on a sign-then-encrypt assertion", async () => {
+			const providerId = `post-alg-enc-digest-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA1],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+				encrypted: true,
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			expect(signedXml).toContain(DigestAlgorithm.SHA1);
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			const encryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const result = await postAcs(encryptedBase64);
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_algorithm_not_allowed");
+			expect(result.errorDescription).toContain(
+				`digest algorithm not in allow-list: ${DigestAlgorithm.SHA1}`,
+			);
+		});
+
+		it("reuses decryption for algorithm policy and wantAssertionsSigned on sign-then-encrypt assertions", async () => {
+			const providerId = `post-alg-enc-reuse-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						onDeprecated: "reject",
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA256],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+				wantAssertionsSigned: true,
+				encrypted: true,
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA256,
+			});
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			const encryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const decryptSpy = vi.spyOn(saml.SamlLib, "decryptAssertion");
+			try {
+				const result = await postAcs(encryptedBase64);
+				expect(result.signedIn).toBe(true);
+				expect(result.error).toBeNull();
+				// Once inside samlify's postFlow and once in saml-pipeline.ts (shared
+				// between XML algorithm policy and wantAssertionsSigned verification).
+				expect(decryptSpy).toHaveBeenCalledTimes(2);
+			} finally {
+				decryptSpy.mockRestore();
+			}
 		});
 	});
 });
