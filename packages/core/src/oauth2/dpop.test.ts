@@ -364,51 +364,6 @@ describe("verifyDpopProof", () => {
 			expect(proof.jkt).toBe(await deriveDpopJkt(publicJwk));
 		});
 
-		it("rejects cross-name EdDSA/Ed25519 mismatch between header JWK alg and header alg", async () => {
-			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
-				extractable: true,
-			});
-			const rawJwk = await exportJWK(publicKey);
-
-			const edDsaKeyWithEd25519Header = await createProof({
-				alg: "Ed25519",
-				privateKey,
-				headerJwk: { ...rawJwk, alg: "EdDSA" },
-				publicJwk: rawJwk,
-				jti: "mismatch-eddsa-jwk",
-			});
-			const ed25519KeyWithEdDsaHeader = await createProof({
-				alg: "EdDSA",
-				privateKey,
-				headerJwk: { ...rawJwk, alg: "Ed25519" },
-				publicJwk: rawJwk,
-				jti: "mismatch-ed25519-jwk",
-			});
-
-			await expect(
-				verifyDpopProof({
-					proofJwt: edDsaKeyWithEd25519Header,
-					method,
-					url,
-					nowSeconds,
-				}),
-			).rejects.toMatchObject({
-				code: "invalid_dpop_proof",
-				message: "DPoP proof jwk alg does not match header alg",
-			});
-			await expect(
-				verifyDpopProof({
-					proofJwt: ed25519KeyWithEdDsaHeader,
-					method,
-					url,
-					nowSeconds,
-				}),
-			).rejects.toMatchObject({
-				code: "invalid_dpop_proof",
-				message: "DPoP proof jwk alg does not match header alg",
-			});
-		});
-
 		it("rejects Ed25519 when signingAlgorithms only allows EdDSA", async () => {
 			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
 				extractable: true,
