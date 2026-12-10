@@ -65,7 +65,6 @@ import type {
 	InferSSOProvider,
 	Member,
 	OIDCConfig,
-	PrivateKeyJwtKeyResult,
 	ResolvePrivateKeyResult,
 	SAMLConfig,
 	SAMLSessionRecord,
@@ -1458,6 +1457,7 @@ async function handleOIDCCallback(
 
 	if (config.tokenEndpointAuthentication === "private_key_jwt") {
 		let resolved: ResolvePrivateKeyResult | undefined;
+		let resolvedFromDefault = false;
 
 		const matchingDefault = options?.defaultSSO?.find(
 			(p: Record<string, unknown>) =>
@@ -1465,8 +1465,13 @@ async function handleOIDCCallback(
 				"privateKey" in p &&
 				p.privateKey,
 		);
-		if (matchingDefault && "privateKey" in matchingDefault) {
-			resolved = matchingDefault.privateKey as PrivateKeyJwtKeyResult;
+		if (
+			matchingDefault &&
+			"privateKey" in matchingDefault &&
+			matchingDefault.privateKey
+		) {
+			resolved = matchingDefault.privateKey;
+			resolvedFromDefault = true;
 		}
 
 		if (!resolved && options?.resolvePrivateKey) {
@@ -1477,7 +1482,7 @@ async function handleOIDCCallback(
 			});
 		}
 
-		if (resolved?.clientAssertion) {
+		if (!resolvedFromDefault && resolved?.clientAssertion) {
 			if (resolved.privateKeyJwk || resolved.privateKeyPem) {
 				ctx.context.logger.error(
 					`resolvePrivateKey returned both clientAssertion and private key material for SSO provider "${provider.providerId}". Return one or the other.`,
@@ -1487,9 +1492,26 @@ async function handleOIDCCallback(
 					"client_assertion_with_private_key",
 				);
 			}
+			const getCustomAssertion = resolved.clientAssertion;
 			tokenEndpointAuth = {
 				method: "private_key_jwt",
-				getClientAssertion: resolved.clientAssertion,
+				getClientAssertion: async (assertionCtx) => {
+					try {
+						return await getCustomAssertion(assertionCtx);
+					} catch (error) {
+						if (isAPIError(error)) {
+							throw error;
+						}
+						ctx.context.logger.error(
+							`Failed to build client assertion for SSO provider "${provider.providerId}"`,
+							error,
+						);
+						return redirectOIDCError(
+							"invalid_provider",
+							"client_assertion_failed",
+						);
+					}
+				},
 			};
 		} else {
 			if (!resolved || (!resolved.privateKeyJwk && !resolved.privateKeyPem)) {

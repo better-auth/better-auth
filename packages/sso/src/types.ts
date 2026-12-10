@@ -397,7 +397,7 @@ export interface SSOProviderMutationGuardContext {
 }
 
 /** Key material Better Auth signs the `private_key_jwt` client assertion with. */
-export interface PrivateKeyJwtKeyResult {
+interface PrivateKeyJwtKeyResult {
 	privateKeyJwk?: JWK;
 	privateKeyPem?: string;
 	kid?: string;
@@ -409,7 +409,7 @@ export interface PrivateKeyJwtKeyResult {
  * A client assertion built by the caller. Better Auth sends it unchanged and
  * ignores the provider's `privateKeyId` and `privateKeyAlgorithm`.
  */
-export interface PrivateKeyJwtAssertionResult {
+interface PrivateKeyJwtAssertionResult {
 	/**
 	 * Returns the signed client assertion JWT. Use it when the provider needs
 	 * header parameters Better Auth does not set, such as an `x5t#S256`
@@ -419,6 +419,8 @@ export interface PrivateKeyJwtAssertionResult {
 	clientAssertion: ClientAssertionGetter;
 	privateKeyJwk?: never;
 	privateKeyPem?: never;
+	kid?: never;
+	algorithm?: never;
 }
 
 export type ResolvePrivateKeyResult =

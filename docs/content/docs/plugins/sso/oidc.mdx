@@ -169,13 +169,12 @@ sso({
 });
 ```
 
-Returning `clientAssertion` together with `privateKeyJwk` or `privateKeyPem` fails sign-in with `invalid_provider`.
+When you return `clientAssertion`, Better Auth sends your JWT unchanged without applying `privateKeyId` or `privateKeyAlgorithm` (though `privateKeyId` is still passed as `keyId`). Returning `clientAssertion` together with `privateKeyJwk` or `privateKeyPem` fails sign-in with `invalid_provider`.
 
 <Callout type="warn">
   Better Auth sends the assertion you return without checking it. The registrant sets the provider's token endpoint.
 
   * Set `aud` to the `tokenEndpoint` you receive, as in the example, so the assertion is valid only where Better Auth sends it.
-  * Look the key up by `providerId`, as described above.
   * Return an assertion issued elsewhere, such as a workload identity token, only for providers you control.
 </Callout>
 
