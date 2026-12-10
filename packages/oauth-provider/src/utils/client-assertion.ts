@@ -4,10 +4,19 @@ import {
 	CLIENT_ASSERTION_TYPE,
 	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 } from "@better-auth/core/oauth2";
+import type { JwksCache } from "@better-auth/core/oauth2/internal";
+import {
+	createJwksCache,
+	DEFAULT_JWKS_TIMEOUT_MS,
+	DEFAULT_JWKS_TTL_MS,
+	getJwksErrorMetadata,
+	remoteJwks,
+} from "@better-auth/core/oauth2/internal";
 import { isPublicRoutableHost } from "@better-auth/core/utils/host";
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { createHash } from "@better-auth/utils/hash";
 import { APIError } from "better-call";
-import type { JSONWebKeySet } from "jose";
+import type { JSONWebKeySet, JWTVerifyGetKey } from "jose";
 import {
 	createLocalJWKSet,
 	decodeJwt,
@@ -21,7 +30,6 @@ import { getIssuer } from "../issuer";
 import { PUSHED_AUTHORIZATION_REQUEST_PATH } from "../par";
 import type {
 	ClientDiscovery,
-	ClientMetadataResourceFetch,
 	OAuthOptions,
 	SchemaClient,
 	Scope,
@@ -33,128 +41,125 @@ import {
 	getClient,
 } from "./index";
 import {
+	hasTransientAbortCode,
 	isLocalCapacityRefusal,
-	isTransientAbort,
 	isTransientHttpStatus,
 	isTransientNetworkError,
 } from "./transient-fetch-failure";
 
-type FetchedJwksResult =
-	| { valid: true; jwks: JSONWebKeySet }
-	| { valid: false };
-type JwksCacheEntry = {
-	/** Start time of the last unknown-key refetch, including a failed one. */
-	refetchedAt?: number;
-	jwks: JSONWebKeySet;
-	fetchedAt: number;
-	sequence: number;
-};
-type JwksFetch = {
-	promise: Promise<FetchedJwksResult>;
-	startedAt: number;
-	/** Start order of this fetch; finer than `startedAt`, which ties within a millisecond. */
-	sequence: number;
-};
-/** How the last failed fetch of a `jwks_uri` failed, since its last success. */
-type JwksFetchFailure =
-	| { transient: true; failedAt: number; reason: string }
-	| { transient: false };
-type JwksCache = {
-	/** Last valid key set per `jwks_uri`. */
-	sets: Map<string, JwksCacheEntry>;
-	/** Fetch in flight per `jwks_uri`, kept apart so failures never evict a set. */
-	fetches: Map<string, JwksFetch>;
-	/** Evicting a terminal failure also evicts its key set. */
-	failures: Map<string, JwksFetchFailure & { sequence: number }>;
-	/** Sequence the next fetch takes. */
-	nextSequence: number;
+type ClientJwksStore = {
+	cache: JwksCache;
+	/**
+	 * Last transient failure timestamp per cached key set, used solely to bound
+	 * stale-if-error fallback on local capacity refusals. Independently capped at
+	 * `JWKS_CACHE_MAX_ENTRIES`, skipped when a late fetch fails after eviction,
+	 * and cleaned up on eviction and expiry.
+	 */
+	lastTransientFailures: Map<string, number>;
 };
 
 // Provider-scoped JWKS URI caches with 5-minute TTL and bounded size.
-const jwksCaches = new WeakMap<OAuthOptions<Scope[]>, JwksCache>();
-const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const jwksStores = new WeakMap<OAuthOptions<Scope[]>, ClientJwksStore>();
+const JWKS_CACHE_TTL_MS = DEFAULT_JWKS_TTL_MS;
 const JWKS_REFETCH_COOLDOWN_MS = 60_000;
 const JWKS_CACHE_MAX_ENTRIES = 500;
-const JWKS_FETCH_TIMEOUT_MS = 5_000;
-// A transport that honors the abort settles the fetch before this backstop, so
-// its classification of the timeout wins. The backstop settles one that ignores
-// the signal.
-const JWKS_FETCH_SETTLE_DEADLINE_MS = JWKS_FETCH_TIMEOUT_MS + 1_000;
-const MAX_JWKS_RESPONSE_BYTES = 64 * 1024;
-const JSON_CONTENT_TYPE = /^application\/(?:[-\w.]+\+)?json\s*(?:;|$)/i;
+const JWKS_FETCH_TIMEOUT_MS = DEFAULT_JWKS_TIMEOUT_MS;
 const MAX_JWKS_STALE_IF_ERROR_SECONDS = 24 * 60 * 60;
-const JWKS_STALE_REFETCH_INTERVAL_MS = 60_000;
 const JWKS_STALE_REFUSAL_WINDOW_MS = 5 * 60_000;
 
-const transientJwksFetchFailures = new WeakSet<Error>();
+const invalidClientJwksErrors = new WeakSet<Error>();
 
-function createTransientJwksFetchFailure(
-	message: string,
-	cause?: unknown,
-): Error {
-	const failure = new Error(message, { cause });
-	transientJwksFetchFailures.add(failure);
-	return failure;
+function createInvalidClientJwksError(): Error {
+	const error = new Error("Client JWKS failed public key validation");
+	invalidClientJwksErrors.add(error);
+	return error;
 }
 
-function isTransientJwksFetchFailure(error: unknown): error is Error {
-	return error instanceof Error && transientJwksFetchFailures.has(error);
+function getErrorCode(error: unknown): string | undefined {
+	if (typeof error !== "object" || error === null) return undefined;
+	const code = (error as { code?: unknown }).code;
+	return typeof code === "string" ? code : undefined;
 }
 
-// Without an error code, a failed connection and a refused address look the
-// same, so these are neither transient nor terminal.
-const jwksTransportErrors = new WeakSet<Error>();
-
-function isJwksTransportError(error: unknown): boolean {
-	return error instanceof Error && jwksTransportErrors.has(error);
-}
-
-function createJwksTransportError(message: string, cause?: unknown): Error {
-	const failure = new Error(message, { cause });
-	jwksTransportErrors.add(failure);
-	return failure;
-}
-
-function classifyJwksTransportError(
-	error: unknown,
-	signal: AbortSignal,
-): unknown {
-	const reason = error instanceof Error ? error.message : String(error);
-	if (isTransientAbort(error, signal) || isTransientNetworkError(error)) {
-		return createTransientJwksFetchFailure(
-			`JWKS fetch failed: ${reason}`,
-			error,
-		);
+function isInvalidClientJwksOrJson(error: unknown): boolean {
+	if (error instanceof Error && invalidClientJwksErrors.has(error)) {
+		return true;
 	}
-	if (isLocalCapacityRefusal(error)) return error;
-	return createJwksTransportError(`JWKS fetch failed: ${reason}`, error);
+	return (
+		getErrorCode(error) === joseErrors.JWKSInvalid.code &&
+		error instanceof Error &&
+		error.message === "JWKS response is not valid JSON"
+	);
 }
 
-function getJwksCache(opts: OAuthOptions<Scope[]>): JwksCache {
-	let cache = jwksCaches.get(opts);
-	if (!cache) {
-		cache = {
-			sets: new Map(),
-			fetches: new Map(),
-			failures: new Map(),
-			nextSequence: 0,
-		};
-		jwksCaches.set(opts, cache);
+type JwksErrorClassification =
+	| { kind: "transient"; reason: string }
+	| { kind: "terminal" }
+	| { kind: "capacity-refusal" }
+	| { kind: "transport-error" };
+
+function classifyJwksFetchError(error: unknown): JwksErrorClassification {
+	if (isLocalCapacityRefusal(error)) {
+		return { kind: "capacity-refusal" };
 	}
-	return cache;
+	const metadata = getJwksErrorMetadata(error);
+	if (metadata?.kind === "http-status") {
+		return isTransientHttpStatus(metadata.status)
+			? { kind: "transient", reason: `JWKS fetch returned ${metadata.status}` }
+			: { kind: "terminal" };
+	}
+	if (metadata?.kind === "redirect") {
+		return { kind: "terminal" };
+	}
+	if (
+		(error instanceof Error && invalidClientJwksErrors.has(error)) ||
+		getErrorCode(error) === joseErrors.JWKSInvalid.code
+	) {
+		return { kind: "terminal" };
+	}
+	if (metadata?.kind === "body-timeout") {
+		return { kind: "transient", reason: "JWKS fetch timed out" };
+	}
+	if (getErrorCode(error) === joseErrors.JWKSTimeout.code) {
+		return hasTransientAbortCode(error)
+			? { kind: "transient", reason: "JWKS fetch failed: request aborted" }
+			: { kind: "transport-error" };
+	}
+	if (isTransientNetworkError(error)) {
+		const message = error instanceof Error ? error.message : String(error);
+		return { kind: "transient", reason: `JWKS fetch failed: ${message}` };
+	}
+	return { kind: "transport-error" };
 }
 
-// Map iterates in insertion order, so re-inserting an entry on each read and
-// write keeps the least recently used key set first in line for eviction.
-function readJwksCache(
-	cache: JwksCache,
+function recordTransientFailure(
+	failures: Map<string, number>,
 	cacheKey: string,
-): JwksCacheEntry | undefined {
-	const entry = cache.sets.get(cacheKey);
-	if (!entry) return undefined;
-	cache.sets.delete(cacheKey);
-	cache.sets.set(cacheKey, entry);
-	return entry;
+	now: number,
+): void {
+	failures.delete(cacheKey);
+	failures.set(cacheKey, now);
+	while (failures.size > JWKS_CACHE_MAX_ENTRIES) {
+		const oldestKey = failures.keys().next().value;
+		if (oldestKey === undefined) break;
+		failures.delete(oldestKey);
+	}
+}
+
+function getJwksStore(opts: OAuthOptions<Scope[]>): ClientJwksStore {
+	let store = jwksStores.get(opts);
+	if (!store) {
+		const lastTransientFailures = new Map<string, number>();
+		const cache = createJwksCache({
+			maxEntries: JWKS_CACHE_MAX_ENTRIES,
+			onEvict(cacheKey) {
+				lastTransientFailures.delete(cacheKey);
+			},
+		});
+		store = { cache, lastTransientFailures };
+		jwksStores.set(opts, store);
+	}
+	return store;
 }
 
 function getJwksStaleIfErrorMs(discovery: ClientDiscovery | undefined): number {
@@ -165,205 +170,6 @@ function getJwksStaleIfErrorMs(discovery: ClientDiscovery | undefined): number {
 	return Math.min(seconds, MAX_JWKS_STALE_IF_ERROR_SECONDS) * 1000;
 }
 
-function toJwksFetchFailure(
-	error: unknown,
-): JwksFetchFailure | "transport-error" | null {
-	if (isLocalCapacityRefusal(error)) return null;
-	if (isJwksTransportError(error)) return "transport-error";
-	return isTransientJwksFetchFailure(error)
-		? { transient: true, failedAt: Date.now(), reason: error.message }
-		: { transient: false };
-}
-
-function recordJwksFetchFailure(
-	cache: JwksCache,
-	cacheKey: string,
-	failure: JwksFetchFailure | "transport-error" | null,
-	sequence: number,
-): void {
-	if (!failure) return;
-	// A fetch that started before the cached set's fetch says nothing about it.
-	const cached = cache.sets.get(cacheKey);
-	if (cached && cached.sequence > sequence) return;
-	const terminal = failure !== "transport-error" && !failure.transient;
-	if (!terminal && cache.failures.get(cacheKey)?.transient === false) return;
-	cache.failures.delete(cacheKey);
-	if (failure === "transport-error") return;
-	cache.failures.set(cacheKey, { ...failure, sequence });
-	if (cache.failures.size > JWKS_CACHE_MAX_ENTRIES) {
-		const oldest = cache.failures.keys().next().value;
-		if (oldest !== undefined) {
-			if (cache.failures.get(oldest)?.transient === false) {
-				cache.sets.delete(oldest);
-			}
-			cache.failures.delete(oldest);
-		}
-	}
-}
-
-function setJwksCache(
-	cache: JwksCache,
-	cacheKey: string,
-	jwks: JSONWebKeySet,
-	fetchedAt: number,
-	sequence: number,
-): JSONWebKeySet {
-	const current = cache.sets.get(cacheKey);
-	if (current && current.sequence > sequence) return current.jwks;
-	cache.sets.delete(cacheKey);
-	cache.sets.set(cacheKey, {
-		jwks,
-		fetchedAt,
-		sequence,
-		refetchedAt: current?.refetchedAt,
-	});
-	if (cache.sets.size > JWKS_CACHE_MAX_ENTRIES) {
-		const leastRecentlyUsed = cache.sets.keys().next().value;
-		if (leastRecentlyUsed !== undefined) cache.sets.delete(leastRecentlyUsed);
-	}
-	return jwks;
-}
-
-// A fetch older than its own timeout is dead: some runtimes cancel a
-// request's I/O when that request ends, so its promise may never settle.
-function isFetching(fetch: JwksFetch | undefined, now: number): boolean {
-	return fetch !== undefined && now - fetch.startedAt < JWKS_FETCH_TIMEOUT_MS;
-}
-
-/**
- * Loads a key set, sharing one request per `jwks_uri` between callers. A
- * caller joins a fetch in flight only when `canJoin` accepts it, so a request
- * can require a fetch that started after it did. Each caller bounds its own
- * wait, since the request that started a fetch may end before it settles.
- * A caller whose joined fetch throws or returns an invalid key set makes one
- * fetch of its own, as it would without sharing, so a failure that is not its
- * own does not fail it.
- */
-async function loadJwks(
-	cache: JwksCache,
-	cacheKey: string,
-	jwksUri: string,
-	fetchClientMetadataResource: ClientMetadataResourceFetch | undefined,
-	{
-		canJoin = () => true,
-		recordsFailures = false,
-		retryJoinedFailure = true,
-	}: {
-		canJoin?: (fetch: JwksFetch) => boolean;
-		recordsFailures?: boolean;
-		retryJoinedFailure?: boolean;
-	} = {},
-): Promise<FetchedJwksResult> {
-	const start = (joinable: (fetch: JwksFetch) => boolean) => {
-		const now = Date.now();
-		// On runtimes that cancel a request's I/O, a fetch past its timeout may
-		// never settle and run its own cleanup, so its entry is dropped here.
-		for (const [key, fetch] of cache.fetches) {
-			if (!isFetching(fetch, now)) cache.fetches.delete(key);
-		}
-		const current = cache.fetches.get(cacheKey);
-		if (current && isFetching(current, now) && joinable(current)) {
-			return { fetch: current, joined: true };
-		}
-		const startedAt = Date.now();
-		const sequence = cache.nextSequence++;
-		const fetch: JwksFetch = {
-			startedAt,
-			sequence,
-			promise: fetchJwksFromUri(jwksUri, fetchClientMetadataResource)
-				.then((result): FetchedJwksResult => {
-					if (!result.valid) return result;
-					// A fetch that started before the failed fetch cannot clear its failure.
-					const failure = cache.failures.get(cacheKey);
-					if (!failure || sequence > failure.sequence) {
-						cache.failures.delete(cacheKey);
-					}
-					// A newer fetch may have stored its set while this one ran; answer
-					// with that one rather than the older set.
-					return {
-						valid: true,
-						jwks: setJwksCache(
-							cache,
-							cacheKey,
-							result.jwks,
-							startedAt,
-							sequence,
-						),
-					};
-				})
-				.finally(() => {
-					if (cache.fetches.get(cacheKey) === fetch) {
-						cache.fetches.delete(cacheKey);
-					}
-				}),
-		};
-		cache.fetches.set(cacheKey, fetch);
-		return { fetch, joined: false };
-	};
-	const settle = async (fetch: JwksFetch): Promise<FetchedJwksResult> => {
-		let timeout: ReturnType<typeof setTimeout> | undefined;
-		try {
-			return await Promise.race([
-				fetch.promise,
-				new Promise<never>((_, reject) => {
-					timeout = setTimeout(
-						() => reject(createJwksTransportError("JWKS fetch timed out")),
-						Math.max(
-							0,
-							fetch.startedAt + JWKS_FETCH_SETTLE_DEADLINE_MS - Date.now(),
-						),
-					);
-				}),
-			]);
-		} finally {
-			clearTimeout(timeout);
-			if (
-				cache.fetches.get(cacheKey) === fetch &&
-				!isFetching(fetch, Date.now())
-			) {
-				cache.fetches.delete(cacheKey);
-			}
-		}
-	};
-
-	const answer = async (fetch: JwksFetch): Promise<FetchedJwksResult> => {
-		if (!recordsFailures) return settle(fetch);
-		try {
-			const result = await settle(fetch);
-			if (!result.valid) {
-				recordJwksFetchFailure(
-					cache,
-					cacheKey,
-					{ transient: false },
-					fetch.sequence,
-				);
-			}
-			return result;
-		} catch (error) {
-			recordJwksFetchFailure(
-				cache,
-				cacheKey,
-				toJwksFetchFailure(error),
-				fetch.sequence,
-			);
-			throw error;
-		}
-	};
-
-	const first = start(canJoin);
-	if (!first.joined || !retryJoinedFailure) return answer(first.fetch);
-	try {
-		const result = await settle(first.fetch);
-		if (result.valid) return result;
-	} catch {}
-	return answer(
-		start((fetch) => fetch !== first.fetch && canJoin(fetch)).fetch,
-	);
-}
-
-function getJwksCacheKey(client: SchemaClient<Scope[]>): string {
-	return `${client.clientDiscoveryId ?? "managed"}:${client.jwksUri ?? ""}`;
-}
 const ALGORITHMS_LIST: string[] = [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS];
 
 // RFC 7519 §4.1.4 allows leeway "usually no more than a few minutes". Raising
@@ -489,111 +295,6 @@ function urlClientIdOrigin(clientId: string): string | undefined {
 	}
 }
 
-/** Resolves to `null` when the body exceeds 64 KiB. */
-async function readBoundedResponseBody(
-	response: Response,
-): Promise<string | null> {
-	const contentLength = response.headers.get("content-length");
-	if (
-		contentLength !== null &&
-		Number.isFinite(Number(contentLength)) &&
-		Number(contentLength) > MAX_JWKS_RESPONSE_BYTES
-	) {
-		await response.body?.cancel();
-		return null;
-	}
-
-	if (!response.body) {
-		return "";
-	}
-
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let totalBytes = 0;
-	while (true) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		totalBytes += value.byteLength;
-		if (totalBytes > MAX_JWKS_RESPONSE_BYTES) {
-			await reader.cancel();
-			return null;
-		}
-		chunks.push(value);
-	}
-
-	const bytes = new Uint8Array(totalBytes);
-	let offset = 0;
-	for (const chunk of chunks) {
-		bytes.set(chunk, offset);
-		offset += chunk.byteLength;
-	}
-	return new TextDecoder().decode(bytes);
-}
-
-async function fetchJwksFromUri(
-	jwksUri: string,
-	fetchClientMetadataResource: ClientMetadataResourceFetch = globalThis.fetch,
-): Promise<FetchedJwksResult> {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), JWKS_FETCH_TIMEOUT_MS);
-	try {
-		let response: Response;
-		try {
-			response = await fetchClientMetadataResource(jwksUri, {
-				signal: controller.signal,
-				headers: { accept: "application/json" },
-				// Not "error": Workers rejects it. The status check refuses 3xx and opaque redirects.
-				redirect: "manual",
-			});
-		} catch (error) {
-			throw classifyJwksTransportError(error, controller.signal);
-		}
-		if (response.redirected) {
-			throw new Error("JWKS fetch redirected");
-		}
-		if (isTransientHttpStatus(response.status)) {
-			throw createTransientJwksFetchFailure(
-				`JWKS fetch returned ${response.status}`,
-			);
-		}
-		if (response.status !== 200) {
-			throw new Error(`JWKS fetch returned ${response.status}`);
-		}
-		const contentType = response.headers.get("content-type");
-		if (!contentType || !JSON_CONTENT_TYPE.test(contentType)) {
-			throw new Error("JWKS response must use a JSON media type");
-		}
-		let responseBody: string | null;
-		try {
-			responseBody = await readBoundedResponseBody(response);
-		} catch (error) {
-			// The host answered, so a timeout while reading the body is transient.
-			throw controller.signal.aborted
-				? createTransientJwksFetchFailure("JWKS fetch timed out", error)
-				: classifyJwksTransportError(error, controller.signal);
-		}
-		if (responseBody === null) {
-			throw new Error("JWKS response exceeds 64 KiB");
-		}
-		let parsedBody: unknown;
-		try {
-			parsedBody = JSON.parse(responseBody);
-		} catch {
-			return { valid: false };
-		}
-		const result = validatePublicClientJwks(parsedBody);
-		if (!result.valid) {
-			return { valid: false };
-		}
-		return { valid: true, jwks: result.jwks };
-	} finally {
-		clearTimeout(timeout);
-		// A refused response may still be streaming; aborting lets the transport
-		// release its connection instead of holding it until the server closes it.
-		controller.abort();
-	}
-}
-
 function createClientJwksFetchError(): APIError {
 	return new APIError("BAD_REQUEST", {
 		error_description: "failed to fetch client JWKS",
@@ -601,13 +302,19 @@ function createClientJwksFetchError(): APIError {
 	});
 }
 
-async function fetchClientJwks(
+function createClientJwksResolver(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	client: SchemaClient<Scope[]>,
-): Promise<JSONWebKeySet> {
+): {
+	getKey: JWTVerifyGetKey;
+	isColdOrExpiredFetchError: (error: unknown) => boolean;
+} {
 	if (client.jwks) {
-		return JSON.parse(client.jwks) as JSONWebKeySet;
+		return {
+			getKey: createLocalJWKSet(JSON.parse(client.jwks) as JSONWebKeySet),
+			isColdOrExpiredFetchError: () => false,
+		};
 	}
 
 	if (!client.jwksUri) {
@@ -629,134 +336,105 @@ async function fetchClientJwks(
 			error: "invalid_client",
 		});
 	}
-	await validateJwksUri(ctx, client.jwksUri, client, discovery);
 
-	const now = Date.now();
-	const cacheKey = getJwksCacheKey(client);
-	const cache = getJwksCache(opts);
-	const cached = readJwksCache(cache, cacheKey);
-	if (cached && now - cached.fetchedAt < JWKS_CACHE_TTL_MS) {
-		return cached.jwks;
-	}
-
-	// Return stale cache on transient failures, but only within a grace period.
-	// After 2x the TTL, stale keys are no longer trusted (prevents accepting
-	// revoked keys indefinitely when the JWKS endpoint is down) unless the
-	// discovery's `jwksStaleIfError` still covers them.
+	const jwksUri = client.jwksUri;
+	const store = getJwksStore(opts);
 	const staleLimitMs = JWKS_CACHE_TTL_MS * 2;
 	const staleIfErrorMs = getJwksStaleIfErrorMs(discovery);
-	const serveStaleKeys = (keys: JwksCacheEntry, reason: string) => {
-		ctx.context.logger.warn(
-			`oauth-provider is verifying client ${client.clientId} with cached keys from ${client.jwksUri} because refreshing them failed: ${reason}`,
-		);
-		return keys.jwks;
-	};
-	const lastFailure = cache.failures.get(cacheKey);
-	if (
-		cached &&
-		lastFailure?.transient &&
-		now - cached.fetchedAt >= staleLimitMs &&
-		now - cached.fetchedAt <= staleIfErrorMs &&
-		now - lastFailure.failedAt < JWKS_STALE_REFETCH_INTERVAL_MS
-	) {
-		return serveStaleKeys(cached, lastFailure.reason);
-	}
+	const recordsFailures = staleIfErrorMs > 0;
+	let coldOrExpiredFetchError: unknown;
 
-	let result: FetchedJwksResult;
-	try {
-		result = await loadJwks(
-			cache,
-			cacheKey,
-			client.jwksUri,
-			discovery?.fetchClientMetadataResource,
-			{ recordsFailures: staleIfErrorMs > 0 },
-		);
-	} catch (error) {
-		// A concurrent refresh may have replaced or evicted the set while we waited.
-		const current = readJwksCache(cache, cacheKey);
-		const failedAt = Date.now();
-		if (current && failedAt - current.fetchedAt < staleLimitMs) {
-			return current.jwks;
-		}
-		const failure = cache.failures.get(cacheKey);
-		if (
-			current &&
-			failure?.transient !== false &&
-			failedAt - current.fetchedAt <= staleIfErrorMs
-		) {
-			if (isTransientJwksFetchFailure(error)) {
-				return serveStaleKeys(current, error.message);
+	const fetchClientMetadataResource = discovery?.fetchClientMetadataResource;
+	const getKey = remoteJwks(store.cache, {
+		url: jwksUri,
+		scope: client.clientDiscoveryId ?? "managed",
+		fetch: fetchClientMetadataResource
+			? async (input, init) => fetchClientMetadataResource(input, init)
+			: undefined,
+		authorize: (url) => validateJwksUri(ctx, url, client, discovery),
+		cooldownMs: JWKS_REFETCH_COOLDOWN_MS,
+		ttlMs: JWKS_CACHE_TTL_MS,
+		timeoutMs: JWKS_FETCH_TIMEOUT_MS,
+		validate(body) {
+			const result = validatePublicClientJwks(body);
+			if (!result.valid) {
+				throw createInvalidClientJwksError();
 			}
-			if (
-				isLocalCapacityRefusal(error) &&
-				failure?.transient &&
-				failedAt - failure.failedAt <= JWKS_STALE_REFUSAL_WINDOW_MS
-			) {
-				return serveStaleKeys(current, failure.reason);
-			}
-		}
-		throw createClientJwksFetchError();
-	}
-	if (!result.valid) throw createClientJwksFetchError();
-	return result.jwks;
-}
-
-/**
- * Refetch JWKS from jwks_uri when signature verification fails with cached keys.
- * Handles key rotation: the client may have published a new key that isn't in our cache yet.
- *
- * Only a fetch that started after the assertion arrived is shared, that is one
- * whose sequence is at least `requestedSequence`. An earlier one may predate the
- * key the assertion names, so it cannot answer for it.
- */
-async function refetchClientJwks(
-	opts: OAuthOptions<Scope[]>,
-	client: SchemaClient<Scope[]>,
-	requestedSequence: number,
-	failedJwks: JSONWebKeySet,
-): Promise<JSONWebKeySet | null> {
-	if (!client.jwksUri) return null;
-	const discovery = client.clientDiscoveryId
-		? getClientDiscoveries(opts).find(
-				(candidate) => candidate.id === client.clientDiscoveryId,
-			)
-		: undefined;
-	if (client.clientDiscoveryId && !discovery?.fetchClientMetadataResource) {
-		return null;
-	}
-	const cache = getJwksCache(opts);
-	const cacheKey = getJwksCacheKey(client);
-	const cached = readJwksCache(cache, cacheKey);
-	if (cached && cached.jwks !== failedJwks) return cached.jwks;
-
-	const canJoin = (fetch: JwksFetch) => fetch.sequence >= requestedSequence;
-	const inFlight = cache.fetches.get(cacheKey);
-	const now = Date.now();
-	if (cached && !(inFlight && isFetching(inFlight, now) && canJoin(inFlight))) {
-		if (
-			cached.refetchedAt !== undefined &&
-			now - cached.refetchedAt < JWKS_REFETCH_COOLDOWN_MS
-		) {
-			return null;
-		}
-		cached.refetchedAt = now;
-	}
-	try {
-		const result = await loadJwks(
-			cache,
-			cacheKey,
-			client.jwksUri,
-			discovery?.fetchClientMetadataResource,
-			{
-				canJoin,
-				retryJoinedFailure: false,
-				recordsFailures: getJwksStaleIfErrorMs(discovery) > 0,
+			return result.jwks;
+		},
+		staleIfError: {
+			maxAgeMs: Math.max(staleLimitMs, staleIfErrorMs),
+			requireKidMatch: false,
+			isTerminalError: recordsFailures
+				? (error) => classifyJwksFetchError(error).kind === "terminal"
+				: undefined,
+			canFallback({ cacheKey, error, ageMs, hasTerminalFailure }) {
+				if (ageMs < staleLimitMs) {
+					return !isInvalidClientJwksOrJson(error);
+				}
+				if (!recordsFailures || ageMs > staleIfErrorMs || hasTerminalFailure) {
+					return false;
+				}
+				const classification = classifyJwksFetchError(error);
+				if (classification.kind === "transient") {
+					return true;
+				}
+				if (classification.kind !== "capacity-refusal") {
+					return false;
+				}
+				const failedAt = store.lastTransientFailures.get(cacheKey);
+				if (failedAt === undefined) return false;
+				if (Date.now() - failedAt > JWKS_STALE_REFUSAL_WINDOW_MS) {
+					store.lastTransientFailures.delete(cacheKey);
+					return false;
+				}
+				return true;
 			},
-		);
-		return result.valid ? result.jwks : null;
-	} catch {
-		return null;
-	}
+			onStale({ error, ageMs }) {
+				if (ageMs < staleLimitMs) return;
+				const classification = classifyJwksFetchError(error);
+				const reason =
+					classification.kind === "transient"
+						? classification.reason
+						: error instanceof Error
+							? error.message
+							: String(error ?? "refresh failed");
+				ctx.context.logger.warn(
+					`oauth-provider is verifying client ${client.clientId} with cached keys from ${jwksUri} because refreshing them failed: ${reason}`,
+				);
+			},
+		},
+		onFetchSuccess({ cacheKey }) {
+			store.lastTransientFailures.delete(cacheKey);
+		},
+		onFetchError({ cacheKey, error, reason, stale, cached }) {
+			if (reason === "cold" || reason === "expired") {
+				coldOrExpiredFetchError = error;
+			}
+			if (!recordsFailures || stale || reason === "cold") return;
+			if (!cached) {
+				store.lastTransientFailures.delete(cacheKey);
+				return;
+			}
+			const kind = classifyJwksFetchError(error).kind;
+			if (kind === "transient") {
+				recordTransientFailure(
+					store.lastTransientFailures,
+					cacheKey,
+					Date.now(),
+				);
+			} else if (kind !== "capacity-refusal") {
+				store.lastTransientFailures.delete(cacheKey);
+			}
+		},
+	});
+
+	return {
+		getKey,
+		isColdOrExpiredFetchError: (error) =>
+			coldOrExpiredFetchError !== undefined &&
+			error === coldOrExpiredFetchError,
+	};
 }
 
 /**
@@ -1042,7 +720,6 @@ export async function verifyClientAssertion(
 		assertClient?: (client: SchemaClient<Scope[]>) => void;
 	},
 ): Promise<{ clientId: string; client: SchemaClient<Scope[]> }> {
-	const requestedSequence = getJwksCache(opts).nextSequence;
 	if (clientAssertionType !== CLIENT_ASSERTION_TYPE) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: "unsupported client_assertion_type",
@@ -1118,7 +795,11 @@ export async function verifyClientAssertion(
 	options?.assertClient?.(client);
 
 	// Fetch JWKS and verify signature + claims
-	const jwks = await fetchClientJwks(ctx, opts, client);
+	const { getKey, isColdOrExpiredFetchError } = createClientJwksResolver(
+		ctx,
+		opts,
+		client,
+	);
 	const acceptedAudiences = getClientAssertionAudiences(ctx, opts, endpoint, {
 		endpointAudienceOnly: options?.endpointAudienceOnly,
 	});
@@ -1136,56 +817,17 @@ export async function verifyClientAssertion(
 	// and ensures the JTI tombstone always outlives the assertion.
 	let payload: Awaited<ReturnType<typeof jwtVerify>>["payload"];
 	try {
-		({ payload } = await jwtVerify(
-			clientAssertion,
-			createLocalJWKSet(jwks),
-			verifyOpts,
-		));
+		({ payload } = await jwtVerify(clientAssertion, getKey, verifyOpts));
 	} catch (verifyErr) {
-		// Only refetch JWKS on key-related errors (e.g., no matching key after
-		// rotation). Claim validation failures (expired, bad audience) should
-		// not trigger a refetch.
-		const isKeyError =
-			verifyErr instanceof Error &&
-			/no matching key|no applicable key/i.test(verifyErr.message);
-		if (isKeyError) {
-			const refreshed = await refetchClientJwks(
-				opts,
-				client,
-				requestedSequence,
-				jwks,
-			);
-			if (refreshed) {
-				try {
-					({ payload } = await jwtVerify(
-						clientAssertion,
-						createLocalJWKSet(refreshed),
-						verifyOpts,
-					));
-				} catch {
-					throw new APIError(
-						"UNAUTHORIZED",
-						{
-							error_description:
-								"client assertion signature verification failed",
-							error: "invalid_client",
-						},
-						challengeHeaders(BASIC_CHALLENGE),
-					);
-				}
-			} else {
-				throw new APIError(
-					"UNAUTHORIZED",
-					{
-						error_description: "client assertion signature verification failed",
-						error: "invalid_client",
-					},
-					challengeHeaders(BASIC_CHALLENGE),
-				);
-			}
-		} else if (
-			verifyErr instanceof joseErrors.JWTClaimValidationFailed &&
-			verifyErr.claim === "aud"
+		if (isAPIError(verifyErr)) {
+			throw verifyErr;
+		}
+		if (isColdOrExpiredFetchError(verifyErr)) {
+			throw createClientJwksFetchError();
+		}
+		if (
+			getErrorCode(verifyErr) === joseErrors.JWTClaimValidationFailed.code &&
+			(verifyErr as { claim?: unknown }).claim === "aud"
 		) {
 			throw new APIError(
 				"UNAUTHORIZED",
@@ -1199,16 +841,15 @@ export async function verifyClientAssertion(
 				},
 				challengeHeaders(BASIC_CHALLENGE),
 			);
-		} else {
-			throw new APIError(
-				"UNAUTHORIZED",
-				{
-					error_description: "client assertion signature verification failed",
-					error: "invalid_client",
-				},
-				challengeHeaders(BASIC_CHALLENGE),
-			);
 		}
+		throw new APIError(
+			"UNAUTHORIZED",
+			{
+				error_description: "client assertion signature verification failed",
+				error: "invalid_client",
+			},
+			challengeHeaders(BASIC_CHALLENGE),
+		);
 	}
 
 	// jose only requires one `aud` value to match. The sole-audience rule of

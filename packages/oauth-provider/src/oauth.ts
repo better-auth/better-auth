@@ -1,6 +1,7 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
 import { BetterAuthError } from "@better-auth/core/error";
+import { createJwksCache } from "@better-auth/core/oauth2/internal";
 import type { DispatchContext } from "better-auth/api";
 import {
 	APIError,
@@ -704,6 +705,9 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 			// dynamic baseURL). Core runs delete.after only after the session row is
 			// consumed and queues it until the surrounding transaction commits.
 			return {
+				context: {
+					oauthProviderJwksCache: createJwksCache(),
+				} as Partial<AuthContext>,
 				options: {
 					databaseHooks: {
 						session: {

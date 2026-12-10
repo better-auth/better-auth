@@ -467,12 +467,20 @@ describe("private_key_jwt authentication", async () => {
 			vi.useRealTimers();
 		});
 
-		it("refetches the key set when an assertion names a kid the cache lacks", async () => {
+		it("refetches the key set when an assertion names a kid the cache lacks after the 60 s cooldown", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
 			const fixture = await setup("share-rotation");
 			await fixture.verify("old", fixture.oldKey);
 			expect(fixture.transport).toHaveBeenCalledTimes(1);
 
 			fixture.publishNewKey();
+			// Cooldown is measured from max(fetchedAt, attemptedAt).
+			await expect(fixture.verify("new", fixture.newKey)).rejects.toMatchObject(
+				{ statusCode: 401 },
+			);
+			expect(fixture.transport).toHaveBeenCalledTimes(1);
+
+			vi.setSystemTime(Date.now() + 60_000);
 			await expect(
 				fixture.verify("new", fixture.newKey),
 			).resolves.toMatchObject({ clientId: fixture.clientId });
@@ -483,8 +491,10 @@ describe("private_key_jwt authentication", async () => {
 		});
 
 		it("does not refetch for a known kid with a bad signature", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
 			const fixture = await setup("share-known-kid");
 			await fixture.verify("old", fixture.oldKey);
+			vi.setSystemTime(Date.now() + 60_000);
 
 			await expect(fixture.verify("old", fixture.newKey)).rejects.toMatchObject(
 				{
@@ -503,6 +513,7 @@ describe("private_key_jwt authentication", async () => {
 			const fixture = await setup("cooldown-repeat");
 			await fixture.verify("old", fixture.oldKey);
 
+			vi.setSystemTime(Date.now() + 60_000);
 			await expect(
 				fixture.verify("ghost", fixture.oldKey),
 			).rejects.toBeDefined();
@@ -515,7 +526,13 @@ describe("private_key_jwt authentication", async () => {
 			).rejects.toBeDefined();
 			expect(fixture.transport).toHaveBeenCalledTimes(2);
 
-			vi.setSystemTime(Date.now() + 60_000 + 1);
+			vi.setSystemTime(Date.now() + 59_999);
+			await expect(
+				fixture.verify("ghost-3", fixture.oldKey),
+			).rejects.toBeDefined();
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+
+			vi.setSystemTime(Date.now() + 2);
 			await expect(
 				fixture.verify("ghost", fixture.oldKey),
 			).rejects.toBeDefined();
@@ -526,6 +543,7 @@ describe("private_key_jwt authentication", async () => {
 			vi.useFakeTimers({ toFake: ["Date"] });
 			const fixture = await setup("cooldown-new-key");
 			await fixture.verify("old", fixture.oldKey);
+			vi.setSystemTime(Date.now() + 60_000);
 			await expect(
 				fixture.verify("ghost", fixture.oldKey),
 			).rejects.toBeDefined();
@@ -553,28 +571,32 @@ describe("private_key_jwt authentication", async () => {
 		])(
 			"counts a refetch that $name toward the cooldown",
 			async ({ response }) => {
+				vi.useFakeTimers({ toFake: ["Date"] });
 				const fixture = await setup("cooldown-failed-refetch");
 				await fixture.verify("old", fixture.oldKey);
+				vi.setSystemTime(Date.now() + 60_000);
 				fixture.transport.mockImplementationOnce(() =>
 					Promise.resolve(response()),
 				);
 
 				await expect(
 					fixture.verify("new", fixture.newKey),
-				).rejects.toBeDefined();
+				).rejects.toMatchObject({ statusCode: 401 });
 				expect(fixture.transport).toHaveBeenCalledTimes(2);
 
 				fixture.publishNewKey();
 				await expect(
 					fixture.verify("new", fixture.newKey),
-				).rejects.toBeDefined();
+				).rejects.toMatchObject({ statusCode: 401 });
 				expect(fixture.transport).toHaveBeenCalledTimes(2);
 			},
 		);
 
 		it("does not start the cooldown for a known kid with a bad signature", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
 			const fixture = await setup("cooldown-known-kid");
 			await fixture.verify("old", fixture.oldKey);
+			vi.setSystemTime(Date.now() + 60_000);
 			await expect(fixture.verify("old", fixture.newKey)).rejects.toBeDefined();
 			expect(fixture.transport).toHaveBeenCalledTimes(1);
 
@@ -585,29 +607,77 @@ describe("private_key_jwt authentication", async () => {
 			expect(fixture.transport).toHaveBeenCalledTimes(2);
 		});
 
-		it("shares one fetch across concurrent assertions on a cold cache", async () => {
-			const fixture = await setup("share-cold");
-			fixture.delayFetches(50);
+		it("does not share in-flight promises so a hung cold fetch never blocks another request", async () => {
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			const fixture = await setup("no-shared-promise");
+			const fetchJwks = fixture.transport.getMockImplementation()!;
+			let hungStarted!: () => void;
+			const started = new Promise<void>((resolve) => {
+				hungStarted = resolve;
+			});
+			fixture.transport.mockImplementationOnce(() => {
+				hungStarted();
+				return new Promise(() => {});
+			});
+			fixture.transport.mockImplementation(fetchJwks);
 
-			const results = await fixture.verifyTogether(5, "old", fixture.oldKey);
-			expect(results.map((r) => r.status)).toEqual(Array(5).fill("fulfilled"));
-			expect(fixture.transport).toHaveBeenCalledTimes(1);
+			const hung = fixture.verify("old", fixture.oldKey);
+			void hung.catch(() => {});
+			await started;
+
+			// Without advancing the 5 s timeout, the second request must resolve
+			// immediately with its own fetch instead of awaiting the hung promise.
+			await expect(
+				fixture.verify("old", fixture.oldKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
 		});
 
-		it("shares one refetch across concurrent assertions with a new kid", async () => {
-			const fixture = await setup("share-refetch");
+		it("reserves the unknown-kid cooldown before I/O so concurrent misses issue one refetch", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const fixture = await setup("cooldown-before-io");
 			await fixture.verify("old", fixture.oldKey);
+			vi.setSystemTime(Date.now() + 60_000);
 			fixture.publishNewKey();
-			fixture.delayFetches(50);
+			const fetchJwks = fixture.transport.getMockImplementation()!;
+			let releaseFetch!: () => void;
+			const held = new Promise<void>((resolve) => {
+				releaseFetch = resolve;
+			});
+			let fetchStarted!: () => void;
+			const started = new Promise<void>((resolve) => {
+				fetchStarted = resolve;
+			});
+			fixture.transport.mockImplementationOnce(async (...args) => {
+				fetchStarted();
+				await held;
+				return fetchJwks(...args);
+			});
 
-			const results = await fixture.verifyTogether(5, "new", fixture.newKey);
-			expect(results.map((r) => r.status)).toEqual(Array(5).fill("fulfilled"));
+			const first = fixture.verify("new", fixture.newKey);
+			await started;
+			// Cooldown was reserved before I/O, so a concurrent miss does not
+			// multiply fetches or wait on the first request's promise.
+			await expect(fixture.verify("new", fixture.newKey)).rejects.toMatchObject(
+				{ statusCode: 401 },
+			);
+			expect(fixture.transport).toHaveBeenCalledTimes(2);
+
+			releaseFetch();
+			await expect(first).resolves.toMatchObject({
+				clientId: fixture.clientId,
+			});
+			await expect(
+				fixture.verify("new", fixture.newKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
 			expect(fixture.transport).toHaveBeenCalledTimes(2);
 		});
 
 		it("fails simultaneous assertions after one unsuccessful unknown-key refetch", async () => {
+			vi.useFakeTimers({ toFake: ["Date"] });
 			const fixture = await setup("share-failed");
 			await fixture.verify("old", fixture.oldKey);
+			vi.setSystemTime(Date.now() + 60_000);
 			fixture.publishNewKey();
 			fixture.transport.mockImplementation(async () => {
 				await new Promise((resolve) => setTimeout(resolve, 50));
@@ -635,83 +705,6 @@ describe("private_key_jwt authentication", async () => {
 			expect(signals.every((signal) => signal?.aborted === true)).toBe(true);
 		});
 
-		it("lets a joiner make its own fetch when the shared fetch fails", async () => {
-			const fixture = await setup("share-transient");
-			fixture.publishNewKey();
-			const fetchJwks = fixture.transport.getMockImplementation()!;
-			fixture.transport.mockImplementationOnce(async () => {
-				await new Promise((resolve) => setTimeout(resolve, 50));
-				return new Response("blip", { status: 500 });
-			});
-			fixture.transport.mockImplementation(fetchJwks);
-
-			const results = await fixture.verifyTogether(3, "new", fixture.newKey);
-			// The assertion that started the failed fetch fails as it would without
-			// sharing; the joiners succeed on one shared retry.
-			expect(results.map((r) => r.status).sort()).toEqual([
-				"fulfilled",
-				"fulfilled",
-				"rejected",
-			]);
-			expect(fixture.transport).toHaveBeenCalledTimes(2);
-		});
-
-		it("does not join a fetch that started before the assertion arrived", async () => {
-			const fixture = await setup("share-published-after");
-			await fixture.verify("old", fixture.oldKey);
-			// A fetch in flight returns the key set as it was when the fetch began.
-			const fetchJwks = fixture.transport.getMockImplementation()!;
-			fixture.transport.mockImplementation(async (...args) => {
-				const response = await fetchJwks(...args);
-				await new Promise((resolve) => setTimeout(resolve, 100));
-				return response;
-			});
-
-			const ghost = fixture.verify("ghost", fixture.oldKey);
-			const ghostResult = expect(ghost).rejects.toBeDefined();
-			await vi.waitFor(() =>
-				expect(fixture.transport).toHaveBeenCalledTimes(2),
-			);
-			await new Promise((resolve) => setTimeout(resolve, 5));
-			fixture.publishNewKey();
-			await expect(fixture.verify("new", fixture.newKey)).rejects.toMatchObject(
-				{ status: "UNAUTHORIZED" },
-			);
-			await ghostResult;
-			expect(fixture.transport).toHaveBeenCalledTimes(2);
-		});
-
-		/**
-		 * @see https://datatracker.ietf.org/doc/html/rfc7517#section-5
-		 */
-		it("does not join a fetch that started in the same millisecond as the assertion", async () => {
-			const fixture = await setup("share-same-millisecond");
-			await fixture.verify("old", fixture.oldKey);
-			const fetchJwks = fixture.transport.getMockImplementation()!;
-			let fetchStarted!: () => void;
-			const started = new Promise<void>((resolve) => {
-				fetchStarted = resolve;
-			});
-			fixture.transport.mockImplementation(async (...args) => {
-				const response = await fetchJwks(...args);
-				fetchStarted();
-				await new Promise((resolve) => setTimeout(resolve, 100));
-				return response;
-			});
-			// Frozen, so the fetch and the next assertion share one millisecond.
-			vi.useFakeTimers({ toFake: ["Date"] });
-
-			const ghost = fixture.verify("ghost", fixture.oldKey);
-			const ghostResult = expect(ghost).rejects.toBeDefined();
-			await started;
-			fixture.publishNewKey();
-			await expect(fixture.verify("new", fixture.newKey)).rejects.toMatchObject(
-				{ status: "UNAUTHORIZED" },
-			);
-			await ghostResult;
-			expect(fixture.transport).toHaveBeenCalledTimes(2);
-		});
-
 		/**
 		 * @see https://datatracker.ietf.org/doc/html/rfc7517#section-5
 		 */
@@ -719,6 +712,7 @@ describe("private_key_jwt authentication", async () => {
 			const fixture = await setup("share-stale-finish");
 			vi.useFakeTimers({ toFake: ["Date"] });
 			await fixture.verify("old", fixture.oldKey);
+			vi.setSystemTime(Date.now() + 60_000);
 			const fetchJwks = fixture.transport.getMockImplementation()!;
 			let releaseOlderFetch!: () => void;
 			const olderFetchHeld = new Promise<void>((resolve) => {
@@ -730,14 +724,7 @@ describe("private_key_jwt authentication", async () => {
 				return response;
 			});
 
-			const [first, second] = await Promise.all([
-				fixture.sign("new", fixture.newKey),
-				fixture.sign("new", fixture.newKey),
-			]);
-			const slowResults = Promise.allSettled([
-				fixture.verifyAssertion(first),
-				fixture.verifyAssertion(second),
-			]);
+			const slow = fixture.verify("new", fixture.newKey);
 			await vi.waitFor(() =>
 				expect(fixture.transport).toHaveBeenCalledTimes(2),
 			);
@@ -748,34 +735,21 @@ describe("private_key_jwt authentication", async () => {
 			).resolves.toMatchObject({ clientId: fixture.clientId });
 			releaseOlderFetch();
 
-			const results = await slowResults;
-			expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
-			expect(fixture.transport).toHaveBeenCalledTimes(3);
-		});
-
-		it("lets a joiner make its own fetch when the shared fetch returns an invalid key set", async () => {
-			const fixture = await setup("share-invalid");
-			fixture.publishNewKey();
-			const fetchJwks = fixture.transport.getMockImplementation()!;
-			fixture.transport.mockImplementationOnce(async () => {
-				await new Promise((resolve) => setTimeout(resolve, 50));
-				return Response.json({ keys: "malformed" });
+			await expect(slow).resolves.toMatchObject({
+				clientId: fixture.clientId,
 			});
-			fixture.transport.mockImplementation(fetchJwks);
-
-			const results = await fixture.verifyTogether(3, "new", fixture.newKey);
-			expect(results.map((r) => r.status).sort()).toEqual([
-				"fulfilled",
-				"fulfilled",
-				"rejected",
-			]);
-			expect(fixture.transport).toHaveBeenCalledTimes(2);
+			// Cache keeps the newer set so a subsequent verification hits cache.
+			await expect(
+				fixture.verify("new", fixture.newKey),
+			).resolves.toMatchObject({ clientId: fixture.clientId });
+			expect(fixture.transport).toHaveBeenCalledTimes(3);
 		});
 
 		it("replaces a fetch that outlived its timeout", async () => {
 			const fixture = await setup("share-dead-fetch");
-			await fixture.verify("old", fixture.oldKey);
 			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			await fixture.verify("old", fixture.oldKey);
+			vi.setSystemTime(Date.now() + 60_000);
 			let fetchStarted!: () => void;
 			const started = new Promise<void>((resolve) => {
 				fetchStarted = resolve;
@@ -800,6 +774,155 @@ describe("private_key_jwt authentication", async () => {
 				fixture.verify("new", fixture.newKey),
 			).resolves.toMatchObject({ clientId: fixture.clientId });
 			expect(fixture.transport).toHaveBeenCalledTimes(3);
+		});
+
+		it("enforces the 64 KiB cap while streaming without Content-Length and refuses redirects", async () => {
+			const fixture = await setup("streaming-cap-and-redirect");
+			let canceled = false;
+			fixture.transport.mockImplementationOnce(async () => {
+				let sent = 0;
+				const chunk = new TextEncoder().encode("a".repeat(20_000));
+				const stream = new ReadableStream<Uint8Array>({
+					pull(controller) {
+						if (sent === 0) {
+							controller.enqueue(new TextEncoder().encode('{"keys":[],"p":"'));
+						}
+						if (sent < 4) {
+							sent += 1;
+							controller.enqueue(chunk);
+							return;
+						}
+						controller.enqueue(new TextEncoder().encode('"}'));
+						controller.close();
+					},
+					cancel() {
+						canceled = true;
+					},
+				});
+				return new Response(stream, {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			});
+
+			await expect(fixture.verify("old", fixture.oldKey)).rejects.toMatchObject(
+				{
+					statusCode: 400,
+					body: { error_description: "failed to fetch client JWKS" },
+				},
+			);
+			expect(canceled).toBe(true);
+
+			fixture.transport.mockImplementationOnce(
+				async () =>
+					new Response(null, {
+						status: 302,
+						headers: { location: "https://other.example.com/jwks.json" },
+					}),
+			);
+			await expect(fixture.verify("old", fixture.oldKey)).rejects.toMatchObject(
+				{
+					statusCode: 400,
+					body: { error_description: "failed to fetch client JWKS" },
+				},
+			);
+		});
+
+		it("runs authorize (validateJwksUri) on a cache hit", async () => {
+			const audience = "https://authz-hit-provider.example.com/oauth2/token";
+			const clientId = "https://authz-hit-client.example.com/client.json";
+			const jwksUri = "https://authz-hit-keys.example.net/jwks.json";
+			const keyPair = await generateKeyPair("RS256", { extractable: true });
+			const publicJwk = await exportJWK(keyPair.publicKey);
+			const transport = vi.fn(async () =>
+				Response.json({
+					keys: [{ ...publicJwk, kid: "k1", alg: "RS256" }],
+				}),
+			);
+			let allowed = true;
+			const isCrossOriginJwksUriAllowed = vi.fn(() => allowed);
+			const opts = {
+				loginPage: "/login",
+				consentPage: "/consent",
+				extensions: [
+					{
+						clientDiscovery: {
+							id: "authz-hit-discovery",
+							matches: (candidate: string) => candidate === clientId,
+							resolve: (
+								_ctx: GenericEndpointContext,
+								_clientId: string,
+								existingClient: SchemaClient<Scope[]> | null,
+							) => existingClient,
+							fetchClientMetadataResource: transport,
+							isCrossOriginJwksUriAllowed,
+						},
+					},
+				],
+			} satisfies OAuthOptions<Scope[]>;
+			const instance = await getTestInstance({
+				baseURL: new URL(audience).origin,
+				plugins: [jwt(), oauthProvider(opts)],
+			});
+			const context = await instance.auth.$context;
+			await context.adapter.create<SchemaClient<Scope[]>>({
+				model: "oauthClient",
+				data: {
+					clientId,
+					clientDiscoveryId: "authz-hit-discovery",
+					name: "Cross-origin JWKS client",
+					redirectUris: ["https://authz-hit-client.example.com/callback"],
+					tokenEndpointAuthMethod: "private_key_jwt",
+					applicationType: "web",
+					grantTypes: ["authorization_code"],
+					responseTypes: ["code"],
+					jwksUri,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+			const run = async () =>
+				verifyClientAssertion(
+					{ context } as unknown as GenericEndpointContext,
+					opts,
+					await new SignJWT({})
+						.setProtectedHeader({ alg: "RS256", kid: "k1" })
+						.setIssuer(clientId)
+						.setSubject(clientId)
+						.setAudience(context.baseURL)
+						.setIssuedAt()
+						.setExpirationTime("2m")
+						.setJti(crypto.randomUUID())
+						.sign(keyPair.privateKey),
+					CLIENT_ASSERTION_TYPE,
+					clientId,
+					audience,
+				);
+
+			await expect(run()).resolves.toMatchObject({ clientId });
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(isCrossOriginJwksUriAllowed).toHaveBeenCalledTimes(1);
+
+			allowed = false;
+			await expect(run()).rejects.toMatchObject({
+				statusCode: 400,
+				body: {
+					error: "invalid_client",
+					error_description: "client jwks_uri is not trusted",
+				},
+			});
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(isCrossOriginJwksUriAllowed).toHaveBeenCalledTimes(2);
+		});
+
+		it("isolates cached client JWKS across provider instances", async () => {
+			const first = await setup("isolated-provider-a");
+			const second = await setup("isolated-provider-b");
+
+			await first.verify("old", first.oldKey);
+			expect(first.transport).toHaveBeenCalledTimes(1);
+			await second.verify("old", second.oldKey);
+			expect(second.transport).toHaveBeenCalledTimes(1);
 		});
 	});
 
@@ -1056,23 +1179,29 @@ describe("private_key_jwt authentication", async () => {
 		});
 
 		it("treats a refetched key set as just used when other sets were stored during the refetch", async () => {
-			const fixture = await setup(1000);
-			await fixture.requestTokens(0, 500);
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				const fixture = await setup(1000);
+				await fixture.requestTokens(0, 500);
+				vi.setSystemTime(Date.now() + 60_000);
 
-			fixture.rotateKey(0);
-			const release = fixture.holdNextFetch(0);
-			const rotation = fixture.requestToken(0, { rotatedKey: true });
-			await vi.waitFor(() => expect(fixture.fetchesFor(0)).toBe(2));
-			// Stored while client 0's refetch is in flight, so ahead of its result.
-			await fixture.requestTokens(500, 510);
-			release();
-			await rotation;
+				fixture.rotateKey(0);
+				const release = fixture.holdNextFetch(0);
+				const rotation = fixture.requestToken(0, { rotatedKey: true });
+				await vi.waitFor(() => expect(fixture.fetchesFor(0)).toBe(2));
+				// Stored while client 0's refetch is in flight, so ahead of its result.
+				await fixture.requestTokens(500, 510);
+				release();
+				await rotation;
 
-			// 490 new sets evict the 489 stored before client 0's assertion arrived,
-			// then one more.
-			await fixture.requestTokens(510, 1000);
-			await fixture.requestToken(0, { rotatedKey: true });
-			expect(fixture.fetchesFor(0)).toBe(2);
+				// 490 new sets evict the 489 stored before client 0's assertion arrived,
+				// then one more.
+				await fixture.requestTokens(510, 1000);
+				await fixture.requestToken(0, { rotatedKey: true });
+				expect(fixture.fetchesFor(0)).toBe(2);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 	});
 

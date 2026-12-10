@@ -1,8 +1,9 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { CLIENT_ASSERTION_TYPE } from "@better-auth/core/oauth2";
+import { createJwksCache, remoteJwks } from "@better-auth/core/oauth2/internal";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { exportJWK, generateKeyPair, jwtVerify, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { oauthProvider } from "./oauth";
 import type {
@@ -132,6 +133,29 @@ function untilAborted(init?: RequestInit): Promise<Response> {
 
 const transientFailures: { failure: string; answer: KeyAnswer }[] = [
 	{ failure: "the fetch timeout", answer: untilAborted },
+	{
+		failure: "an async abort rejection after the fetch timeout",
+		answer: (init?: RequestInit) =>
+			new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener(
+					"abort",
+					() => {
+						void Promise.resolve()
+							.then(() => Promise.resolve())
+							.then(() => Promise.resolve())
+							.then(() => Promise.resolve())
+							.then(() =>
+								reject(
+									Object.assign(new Error("request aborted"), {
+										code: "ERR_CIMD_REQUEST_ABORTED",
+									}),
+								),
+							);
+					},
+					{ once: true },
+				);
+			}),
+	},
 	...[500, 502, 503, 504].map((status) => ({
 		failure: `HTTP ${status}`,
 		answer: () => new Response(null, { status }),
@@ -698,4 +722,107 @@ describe("jwksStaleIfError on a client discovery", () => {
 			});
 		},
 	);
+
+	it("does not serve expired cached keys while an expiry refresh is still in flight with no failure yet", async () => {
+		const verifier = await createVerifier({ jwksStaleIfError: 3_600 });
+		const replacement = await generateKeyPair("RS256", { extractable: true });
+		const replacementJwk = await exportJWK(replacement.publicKey);
+		vi.useFakeTimers({ toFake: ["Date"], now: START_MS });
+		await verifier.verify();
+
+		// Expire the entry (still inside the 10-minute Tier 1 grace window).
+		vi.setSystemTime(START_MS + 6 * MINUTE_MS);
+		const pending = Promise.withResolvers<Response>();
+		const started = Promise.withResolvers<void>();
+		verifier.transport.mockImplementationOnce(() => {
+			started.resolve();
+			return pending.promise;
+		});
+		const first = verifier.verify().catch((e) => e);
+		await started.promise;
+
+		// While the first expiry refresh has not failed, a concurrent assertion
+		// signed with the revoked key must NOT be accepted via cooldown fallback.
+		verifier.transport.mockResolvedValueOnce(
+			Response.json({
+				keys: [{ ...replacementJwk, kid: "replacement-key", alg: "RS256" }],
+			}),
+		);
+		await expect(verifier.verify()).rejects.toMatchObject({
+			statusCode: 401,
+		});
+		expect(verifier.transport).toHaveBeenCalledTimes(3);
+
+		pending.resolve(
+			Response.json({
+				keys: [{ ...replacementJwk, kid: "replacement-key", alg: "RS256" }],
+			}),
+		);
+		await first;
+	});
+
+	it("reports cached: false to onFetchError when a delayed refresh fails after eviction", async () => {
+		vi.useFakeTimers({ toFake: ["Date"], now: START_MS });
+		const keyA = await generateKeyPair("RS256", { extractable: true });
+		const keyB = await generateKeyPair("RS256", { extractable: true });
+		const jwkA = {
+			...(await exportJWK(keyA.publicKey)),
+			kid: "k-a",
+			alg: "RS256",
+		};
+		const jwkB = {
+			...(await exportJWK(keyB.publicKey)),
+			kid: "k-b",
+			alg: "RS256",
+		};
+		const sign = (privateKey: CryptoKey, kid: string) =>
+			new SignJWT({ sub: "client" })
+				.setProtectedHeader({ alg: "RS256", kid })
+				.setIssuedAt()
+				.setExpirationTime("2h")
+				.sign(privateKey);
+		const tokenA = await sign(keyA.privateKey, "k-a");
+		const tokenB = await sign(keyB.privateKey, "k-b");
+
+		const recordedErrors: Array<{ cacheKey: string; cached: boolean }> = [];
+		const cache = createJwksCache({ maxEntries: 1 });
+		const pendingFailure = Promise.withResolvers<Response>();
+		const failureStarted = Promise.withResolvers<void>();
+		let callsA = 0;
+		const getKeyA = remoteJwks(cache, {
+			url: "https://client-a.example.com/jwks.json",
+			fetch: async () => {
+				callsA += 1;
+				if (callsA === 1) {
+					return Response.json({ keys: [jwkA] });
+				}
+				failureStarted.resolve();
+				return pendingFailure.promise;
+			},
+			onFetchError({ cacheKey, cached }) {
+				recordedErrors.push({ cacheKey, cached });
+			},
+		});
+		const getKeyB = remoteJwks(cache, {
+			url: "https://client-b.example.com/jwks.json",
+			fetch: async () => Response.json({ keys: [jwkB] }),
+		});
+
+		await jwtVerify(tokenA, getKeyA);
+		// Expire A and start a refresh that hangs.
+		vi.setSystemTime(START_MS + 6 * MINUTE_MS);
+		const delayedRefresh = jwtVerify(tokenA, getKeyA).catch((e) => e);
+		await failureStarted.promise;
+
+		// Evict A from the 1-entry cache by fetching B.
+		await jwtVerify(tokenB, getKeyB);
+
+		// Let A's delayed refresh fail with a transient 503 after eviction.
+		pendingFailure.resolve(new Response(null, { status: 503 }));
+		await delayedRefresh;
+
+		expect(recordedErrors).toEqual([
+			{ cacheKey: "https://client-a.example.com/jwks.json", cached: false },
+		]);
+	});
 });

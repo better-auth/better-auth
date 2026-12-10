@@ -61,6 +61,14 @@ export function isTransientHttpStatus(status: number): boolean {
 	return TRANSIENT_HTTP_STATUSES.has(status);
 }
 
+export function hasTransientAbortCode(error: unknown): boolean {
+	return someErrorInCauseChain(
+		error,
+		(candidate) =>
+			(candidate as { code?: unknown }).code === REQUEST_ABORTED_CODE,
+	);
+}
+
 /**
  * Whether aborting `signal` ended a request the transport had already sent to
  * the host, which it reports with the code `ERR_CIMD_REQUEST_ABORTED`. An
@@ -68,12 +76,5 @@ export function isTransientHttpStatus(status: number): boolean {
  * lookups, which any caller can cause, so it does not count.
  */
 export function isTransientAbort(error: unknown, signal: AbortSignal): boolean {
-	return (
-		signal.aborted &&
-		someErrorInCauseChain(
-			error,
-			(candidate) =>
-				(candidate as { code?: unknown }).code === REQUEST_ABORTED_CODE,
-		)
-	);
+	return signal.aborted && hasTransientAbortCode(error);
 }
