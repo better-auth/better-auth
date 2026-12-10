@@ -20,6 +20,8 @@ export function getDefaultKeyAlg(options?: JwtOptions | undefined) {
 	return options?.jwks?.keyPairConfig?.alg ?? DEFAULT_JWK_ALG;
 }
 
+const LATEST_KEY_PAGE_SIZE = 100;
+
 const ALG_BY_CURVE: Record<string, JWSAlgorithms> = {
 	Ed25519: "EdDSA",
 	"P-256": "ES256",
@@ -154,18 +156,30 @@ export const getJwksAdapter = (
 			alg: NonNullable<Jwk["alg"]>,
 		) => {
 			const now = new Date();
-			const candidates = options?.adapter?.getJwks
-				? await options.adapter.getJwks(ctx)
-				: await findAllRows<Jwk>(await getCurrentAdapter(baseAdapter), {
-						model: "jwks",
-						where: expiresAfterOrNeverWhere(now),
-						sortBy: { field: "createdAt", direction: "desc" },
-					});
-			if (!candidates) return undefined;
-			return candidates
-				.filter((k) => !k.expiresAt || k.expiresAt > now)
-				.filter((k) => getKeyAlg(k, options) === alg)
-				.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+			if (options?.adapter?.getJwks) {
+				const candidates = await options.adapter.getJwks(ctx);
+				if (!candidates) return undefined;
+				return candidates
+					.filter((k) => !k.expiresAt || k.expiresAt > now)
+					.filter((k) => getKeyAlg(k, options) === alg)
+					.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+			}
+			const adapter = await getCurrentAdapter(baseAdapter);
+			const query = {
+				model: "jwks",
+				where: expiresAfterOrNeverWhere(now),
+				sortBy: { field: "createdAt", direction: "desc" as const },
+			};
+			const matchesAlg = (k: Jwk) => getKeyAlg(k, options) === alg;
+			// Signing usually finds its key among the newest live keys; read the
+			// whole live set only when that page is full and has no match.
+			const newest = await adapter.findMany<Jwk>({
+				...query,
+				limit: LATEST_KEY_PAGE_SIZE,
+			});
+			const match = newest.find(matchesAlg);
+			if (match || newest.length < LATEST_KEY_PAGE_SIZE) return match;
+			return (await findAllRows<Jwk>(adapter, query)).find(matchesAlg);
 		},
 		createJwk: async (ctx: GenericEndpointContext, webKey: Omit<Jwk, "id">) => {
 			if (options?.adapter?.createJwk) {
