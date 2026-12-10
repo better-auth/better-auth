@@ -903,7 +903,7 @@ There are two types of hooks you can define:
 #### 1. Before Hook
 
 * **Purpose**: This hook is called before the respective entity (user, session, account, or verification) is created, updated, or deleted.
-* **Behavior**: If the hook returns `false`, the operation will be aborted. And If it returns a data object, it'll replace the original payload. On MongoDB with transactions, a before hook can run more than once for one operation: when MongoDB aborts the transaction because of a concurrent write, the adapter runs it again. Send emails and call other services from an after hook instead. When a `verification` write that stores a code, link, or token is aborted, such as the create on a first send or the update that replaces a code on a repeated send, endpoints that would hand it out fail with `FAILED_TO_CREATE_VERIFICATION` instead. A few endpoints handle it differently:
+* **Behavior**: If the hook returns `false`, the operation will be aborted. If it returns `{ data }`, those fields are merged onto the accumulated payload from any earlier hooks (plugin hooks run before your configured `databaseHooks`): omitted keys keep their previous values, keys explicitly set to `undefined` are removed from the write payload, and keys set to `null` are written as `null`. Each `update.before` hook receives a shallow copy of the accumulated payload produced by earlier hooks rather than the original input, so return `{ data }` to modify fields rather than mutating the argument in place. On MongoDB with transactions, a before hook can run more than once for one operation: when MongoDB aborts the transaction because of a concurrent write, the adapter runs it again. Send emails and call other services from an after hook instead. When a `verification` write that stores a code, link, or token is aborted, such as the create on a first send or the update that replaces a code on a repeated send, endpoints that would hand it out fail with `FAILED_TO_CREATE_VERIFICATION` instead. A few endpoints handle it differently:
   * Endpoints whose reply hides whether an account exists, such as password reset and the email OTP and phone number reset requests, send nothing and return their usual reply.
   * The OAuth authorization endpoint redirects to the client with `error=server_error`.
   * Optional records, such as a trusted device or the `set-ott` header on sign-in, are skipped, and sign-in still succeeds.
@@ -911,7 +911,7 @@ There are two types of hooks you can define:
 #### 2. After Hook
 
 * **Purpose**: This hook is called after the respective entity is created or updated.
-* **Behavior**: You can perform additional actions or modifications after the entity has been successfully created or updated. When the operation is part of a transaction, the hook runs after it commits and is skipped if it rolls back. If transactions aren't enabled for your database adapter, the hook also runs when a later step of the same request fails, because the database change was already applied.
+* **Behavior**: You can perform additional actions or modifications after the entity has been successfully created or updated. When the operation is part of a transaction, the hook runs after it commits and is skipped if it rolls back. If transactions aren't enabled for your database adapter, the hook also runs when a later step of the same request fails, because the database change was already applied (including when an `account.create.before` hook aborts sign-up and Better Auth cleans up the newly created user row).
 
 **Example Usage**
 

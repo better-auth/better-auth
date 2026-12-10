@@ -263,6 +263,51 @@ describe("internal adapter test", async () => {
 		}
 	});
 
+	it("should roll back user creation when account.create.before vetoes in createOAuthUser", async () => {
+		const database = new DatabaseSync(":memory:");
+		const abortingOptions = {
+			...opts,
+			database,
+			databaseHooks: {
+				account: {
+					create: {
+						async before() {
+							return false;
+						},
+					},
+				},
+			},
+			plugins: [],
+		} satisfies BetterAuthOptions;
+		try {
+			await (await getMigrations(abortingOptions)).runMigrations();
+			const abortingContext = await init(abortingOptions);
+
+			await expect(
+				abortingContext.internalAdapter.createOAuthUser(
+					{
+						email: "account-vetoed@email.com",
+						name: "Blocked Account",
+						emailVerified: false,
+					},
+					{
+						providerId: "provider",
+						accountId: "account",
+						accessTokenExpiresAt: new Date(),
+						refreshTokenExpiresAt: new Date(),
+					},
+				),
+			).rejects.toThrow("Failed to create account");
+
+			const storedUser = await abortingContext.internalAdapter.findUserByEmail(
+				"account-vetoed@email.com",
+			);
+			expect(storedUser).toBeNull();
+		} finally {
+			database.close();
+		}
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/pull/9864
 	 */

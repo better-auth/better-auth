@@ -331,4 +331,219 @@ describe("db", async () => {
 			expect.any(Object),
 		);
 	});
+
+	it("passes accumulated update.before payload across hooks and removes keys set to undefined", async () => {
+		const observedBySecondHook: Array<Record<string, unknown>> = [];
+		const observedHasImageKey: boolean[] = [];
+		let stripImage = true;
+
+		const { auth, db } = await getTestInstance(
+			{
+				user: {
+					additionalFields: {
+						nickname: {
+							type: "string",
+							required: false,
+						},
+					},
+				},
+				plugins: [
+					{
+						id: "first-update-hook",
+						init() {
+							return {
+								options: {
+									databaseHooks: {
+										user: {
+											update: {
+												async before(user) {
+													// Mutating the passed copy without returning it must not leak
+													(user as Record<string, unknown>).leakedMutation =
+														"should-not-leak";
+													return {
+														data: {
+															name: `${user.name ?? ""}-plugin`,
+															...(stripImage ? { image: undefined } : {}),
+														},
+													};
+												},
+											},
+										},
+									},
+								},
+							};
+						},
+					},
+				],
+				databaseHooks: {
+					user: {
+						update: {
+							async before(user) {
+								observedBySecondHook.push({ ...user });
+								observedHasImageKey.push("image" in user);
+								return {
+									data: {
+										name: `${user.name ?? ""}-user`,
+									},
+								};
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.createUser(
+			{
+				email: "accumulate-update@test.com",
+				name: "Initial",
+				image: "https://example.com/original.png",
+			},
+			{ method: "test" },
+		);
+
+		const updated = await ctx.internalAdapter.updateUser(created.id, {
+			name: "Next",
+			image: "https://example.com/override.png",
+			nickname: "nick",
+		});
+
+		expect(observedBySecondHook).toEqual([
+			expect.objectContaining({
+				name: "Next-plugin",
+				nickname: "nick",
+			}),
+		]);
+		expect(observedBySecondHook[0]).not.toHaveProperty("leakedMutation");
+		expect(observedHasImageKey).toEqual([false]);
+		expect(updated?.name).toBe("Next-plugin-user");
+		expect(updated?.image).toBe("https://example.com/original.png");
+
+		const stored = await db.findOne<User & { nickname?: string | null }>({
+			model: "user",
+			where: [{ field: "id", value: created.id }],
+		});
+		expect(stored?.name).toBe("Next-plugin-user");
+		expect(stored?.image).toBe("https://example.com/original.png");
+		expect(stored?.nickname).toBe("nick");
+
+		// Explicit null still clears nullable columns when not stripped
+		stripImage = false;
+		const cleared = await ctx.internalAdapter.updateUser(created.id, {
+			image: null,
+		});
+		expect(cleared?.image).toBeNull();
+	});
+
+	it("passes accumulated updateMany.before payload across hooks and removes keys set to undefined", async () => {
+		const observedBySecondHook: Array<Record<string, unknown>> = [];
+		const observedHasScopeKey: boolean[] = [];
+
+		const { auth, db } = await getTestInstance(
+			{
+				plugins: [
+					{
+						id: "first-account-update-hook",
+						init() {
+							return {
+								options: {
+									databaseHooks: {
+										account: {
+											update: {
+												async before(account) {
+													return {
+														data: {
+															password: `${account.password ?? ""}-plugin`,
+															scope: undefined,
+														},
+													};
+												},
+											},
+										},
+									},
+								},
+							};
+						},
+					},
+				],
+				databaseHooks: {
+					account: {
+						update: {
+							async before(account) {
+								observedBySecondHook.push({ ...account });
+								observedHasScopeKey.push("scope" in account);
+								return {
+									data: {
+										password: `${account.password ?? ""}-user`,
+									},
+								};
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.createUser(
+			{
+				email: "accumulate-updatemany@test.com",
+				name: "Bulk",
+			},
+			{ method: "test" },
+		);
+		await ctx.internalAdapter.createAccount({
+			userId: created.id,
+			providerId: "credential",
+			accountId: created.id,
+			password: "old-password",
+			scope: "keep-scope",
+		});
+
+		await ctx.internalAdapter.updatePassword(created.id, "new-password");
+
+		expect(observedBySecondHook).toEqual([
+			expect.objectContaining({
+				password: "new-password-plugin",
+			}),
+		]);
+		expect(observedHasScopeKey).toEqual([false]);
+
+		const account = await db.findOne<{ password?: string; scope?: string }>({
+			model: "account",
+			where: [{ field: "userId", value: created.id }],
+		});
+		expect(account?.password).toBe("new-password-plugin-user");
+		expect(account?.scope).toBe("keep-scope");
+	});
+
+	it("tolerates a before hook returning null without throwing", async () => {
+		const { auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					user: {
+						update: {
+							async before() {
+								return null as unknown as void;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.createUser(
+			{ email: "null-hook@test.com", name: "Before" },
+			{ method: "test" },
+		);
+
+		const updated = await ctx.internalAdapter.updateUser(created.id, {
+			name: "After",
+		});
+		expect(updated?.name).toBe("After");
+	});
 });

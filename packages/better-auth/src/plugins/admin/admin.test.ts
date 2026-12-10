@@ -3234,3 +3234,102 @@ describe("adminRoles canonicalization and impersonation role trimming", () => {
 		expect(permRes.data?.success).toBe(false);
 	});
 });
+
+describe("admin account.create.before veto handling", () => {
+	it("rolls back admin createUser when account.create.before vetoes the credential account", async () => {
+		let vetoAccountCreate = false;
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [admin({ defaultRole: "admin" })],
+				databaseHooks: {
+					account: {
+						create: {
+							async before(account) {
+								if (vetoAccountCreate && account.providerId === "credential") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				testUser: { name: "Admin" },
+				clientOptions: {
+					plugins: [adminClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		vetoAccountCreate = true;
+
+		const email = "admin-vetoed-create@test.com";
+		const res = await client.admin.createUser(
+			{
+				email,
+				password: "password123",
+				name: "Vetoed Admin User",
+			},
+			{ headers },
+		);
+
+		expect(res.data).toBeNull();
+		expect(res.error?.status).toBe(500);
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+	});
+
+	it("rejects admin setUserPassword when account.create.before vetoes creating a credential account", async () => {
+		let vetoAccountCreate = false;
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [admin({ defaultRole: "admin" })],
+				databaseHooks: {
+					account: {
+						create: {
+							async before(account) {
+								if (vetoAccountCreate && account.providerId === "credential") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				testUser: { name: "Admin" },
+				clientOptions: {
+					plugins: [adminClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const ctx = await auth.$context;
+		const passwordlessUser = await ctx.internalAdapter.createUser(
+			{
+				email: "admin-set-pw-veto@test.com",
+				name: "No Password User",
+				emailVerified: true,
+			},
+			{ method: "test" },
+		);
+
+		vetoAccountCreate = true;
+		const res = await client.admin.setUserPassword(
+			{
+				userId: passwordlessUser.id,
+				newPassword: "new-password-123",
+			},
+			{ headers },
+		);
+
+		expect(res.data).toBeNull();
+		expect(res.error?.status).toBe(400);
+		expect(
+			await ctx.internalAdapter.findCredentialAccount(passwordlessUser.id),
+		).toBeNull();
+	});
+});

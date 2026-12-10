@@ -18,6 +18,36 @@ export type DatabaseHooksEntry = {
 	hooks: Exclude<BetterAuthOptions["databaseHooks"], undefined>;
 };
 
+function extractBeforeHookData(
+	result: unknown,
+): Record<string, unknown> | null {
+	if (
+		result !== null &&
+		typeof result === "object" &&
+		"data" in result &&
+		result.data !== null &&
+		typeof result.data === "object"
+	) {
+		return result.data as Record<string, unknown>;
+	}
+	return null;
+}
+
+function mergeBeforeHookData<T extends Record<string, unknown>>(
+	actualData: T,
+	patch: Record<string, unknown>,
+): T {
+	const next: Record<string, unknown> = { ...actualData };
+	for (const [key, value] of Object.entries(patch)) {
+		if (value === undefined) {
+			delete next[key];
+		} else {
+			next[key] = value;
+		}
+	}
+	return next as T;
+}
+
 export function getWithHooks(
 	adapter: DBAdapter<BetterAuthOptions>,
 	ctx: {
@@ -57,12 +87,9 @@ export function getWithHooks(
 				if (result === false) {
 					return null;
 				}
-				const isObject = typeof result === "object" && "data" in result;
-				if (isObject) {
-					actualData = {
-						...actualData,
-						...result.data,
-					};
+				const patch = extractBeforeHookData(result);
+				if (patch) {
+					actualData = mergeBeforeHookData(actualData, patch);
 				}
 			}
 		}
@@ -135,17 +162,14 @@ export function getWithHooks(
 					},
 					() =>
 						// @ts-expect-error context type mismatch
-						toRun(data as any, context),
+						toRun({ ...actualData } as any, context),
 				);
 				if (result === false) {
 					return null;
 				}
-				const isObject = typeof result === "object" && "data" in result;
-				if (isObject) {
-					actualData = {
-						...actualData,
-						...result.data,
-					};
+				const patch = extractBeforeHookData(result);
+				if (patch) {
+					actualData = mergeBeforeHookData(actualData, patch);
 				}
 			}
 		}
@@ -229,17 +253,14 @@ export function getWithHooks(
 					},
 					() =>
 						// @ts-expect-error context type mismatch
-						toRun(data as any, context),
+						toRun({ ...actualData } as any, context),
 				);
 				if (result === false) {
 					return null;
 				}
-				const isObject = typeof result === "object" && "data" in result;
-				if (isObject) {
-					actualData = {
-						...actualData,
-						...result.data,
-					};
+				const patch = extractBeforeHookData(result);
+				if (patch) {
+					actualData = mergeBeforeHookData(actualData, patch);
 				}
 			}
 		}
