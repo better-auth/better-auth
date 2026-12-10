@@ -2900,7 +2900,7 @@ describe("cookies getCookie", () => {
  * @see https://better-auth.com/docs/reference/options#advanced
  */
 describe("electron token exchange past defaultFindManyLimit", () => {
-	it("succeeds when the user has more expired sessions than defaultFindManyLimit", async () => {
+	it("loads only active sessions when the user has more expired sessions than defaultFindManyLimit", async () => {
 		const { auth, db } = await getTestInstance({
 			plugins: [electron()],
 			advanced: {
@@ -2985,8 +2985,9 @@ describe("electron token exchange past defaultFindManyLimit", () => {
 		};
 		expect(body.token).toBeTypeOf("string");
 		expect(body.user?.id).toBe(signedUp.user.id);
-		expect(listSessionsSpy).toHaveBeenCalledWith(signedUp.user.id, {
-			onlyActiveSessions: true,
-		});
+		const loaded = await listSessionsSpy.mock.results[0]!.value;
+		expect(loaded.map((s: { token: string }) => s.token)).toEqual([
+			active.token,
+		]);
 	});
 });
