@@ -686,9 +686,9 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 							],
 						},
 					);
-					const foundRoleNames = new Set(foundRoles.map((role) => role.role));
+					const foundRoleNames = foundRoles.map((role) => role.role);
 					const stillInvalid = unknownRoles.filter(
-						(role) => !foundRoleNames.has(role),
+						(role) => !foundRoleNames.includes(role),
 					);
 					if (stillInvalid.length > 0) {
 						throw new APIError("BAD_REQUEST", {

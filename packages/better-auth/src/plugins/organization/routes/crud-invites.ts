@@ -322,9 +322,9 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 							],
 						},
 					);
-					const foundRoleNames = new Set(foundRoles.map((r) => r.role));
+					const foundRoleNames = foundRoles.map((r) => r.role);
 					const stillInvalid = unknownRoles.filter(
-						(r) => !foundRoleNames.has(r),
+						(r) => !foundRoleNames.includes(r),
 					);
 
 					if (stillInvalid.length > 0) {
