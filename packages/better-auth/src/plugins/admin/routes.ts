@@ -15,6 +15,7 @@ import {
 	getSignedCookie,
 	setSessionCookie,
 } from "../../cookies";
+import { assertQueryableField } from "../../db/query-field";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
 import { getDate } from "../../utils/date";
 import {
@@ -702,6 +703,21 @@ export const listUsers = (opts: AdminOptions) =>
 				);
 			}
 
+			for (const field of [
+				ctx.query?.searchField ||
+					(ctx.query?.searchValue ? "email" : undefined),
+				ctx.query?.filterField ||
+					(ctx.query?.filterValue !== undefined ? "email" : undefined),
+				ctx.query?.sortBy,
+			]) {
+				assertQueryableField(
+					ctx.context.tables,
+					"user",
+					field,
+					ctx.context.options,
+				);
+			}
+
 			const where: Where[] = [];
 
 			if (ctx.query?.searchValue) {
@@ -1201,7 +1217,7 @@ export const impersonateUser = (opts: AdminOptions) =>
 				true,
 			);
 			return ctx.json({
-				session: session,
+				session: parseSessionOutput(ctx.context.options, session),
 				user: parseUserOutput(ctx.context.options, targetUser) as UserWithRole,
 			});
 		},

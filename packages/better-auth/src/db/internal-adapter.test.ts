@@ -3536,3 +3536,204 @@ describe("internal adapter test", async () => {
 		});
 	});
 });
+
+describe("createSession additionalFields precedence", () => {
+	it("preserves explicit additional field values over defaults and keeps identity fields authoritative in DB mode", async () => {
+		let factoryCalls = 0;
+		const { auth } = await getTestInstance({
+			session: {
+				additionalFields: {
+					label: {
+						type: "string",
+						required: false,
+						defaultValue: "default-label",
+					},
+					flag: {
+						type: "boolean",
+						required: false,
+						defaultValue: true,
+					},
+					count: {
+						type: "number",
+						required: false,
+						defaultValue: 7,
+					},
+					nullableNote: {
+						type: "string",
+						required: false,
+						defaultValue: "default-note",
+					},
+					generatedKey: {
+						type: "string",
+						required: false,
+						defaultValue: () => {
+							factoryCalls += 1;
+							return `gen-${factoryCalls}`;
+						},
+					},
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		factoryCalls = 0;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Session Precedence User",
+				email: "session-precedence@example.com",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+
+		// Without override, defaults apply
+		const defaultSession = await ctx.internalAdapter.createSession(user.id);
+		expect((defaultSession as any).label).toBe("default-label");
+		expect((defaultSession as any).flag).toBe(true);
+		expect((defaultSession as any).count).toBe(7);
+		expect((defaultSession as any).nullableNote).toBe("default-note");
+		expect((defaultSession as any).generatedKey).toBe("gen-1");
+		expect(factoryCalls).toBe(1);
+
+		// Explicit override values (including falsy and null) beat defaults,
+		// while forged identity fields are ignored when overrideAll is false
+		const pastDate = new Date("2020-01-01T00:00:00.000Z");
+		const carriedCreatedAt = new Date("2024-06-01T00:00:00.000Z");
+		const explicitSession = await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				id: "forged-id",
+				userId: "forged-user",
+				token: "forged-token",
+				expiresAt: pastDate,
+				createdAt: carriedCreatedAt,
+				updatedAt: pastDate,
+				label: "",
+				flag: false,
+				count: 0,
+				nullableNote: null,
+				generatedKey: "explicit-key",
+			},
+		);
+		expect(explicitSession.id).not.toBe("forged-id");
+		expect(explicitSession.userId).toBe(user.id);
+		expect(explicitSession.token).not.toBe("forged-token");
+		expect(explicitSession.expiresAt.getTime()).toBeGreaterThan(Date.now());
+		expect(explicitSession.createdAt).toEqual(carriedCreatedAt);
+		expect(explicitSession.updatedAt.getTime()).toBeGreaterThan(
+			pastDate.getTime(),
+		);
+		expect((explicitSession as any).label).toBe("");
+		expect((explicitSession as any).flag).toBe(false);
+		expect((explicitSession as any).count).toBe(0);
+		expect((explicitSession as any).nullableNote).toBeNull();
+		expect((explicitSession as any).generatedKey).toBe("explicit-key");
+		expect(factoryCalls).toBe(1);
+
+		const stored = await ctx.internalAdapter.findSession(explicitSession.token);
+		expect((stored?.session as any).label).toBe("");
+		expect((stored?.session as any).flag).toBe(false);
+		expect((stored?.session as any).count).toBe(0);
+		expect((stored?.session as any).nullableNote).toBeNull();
+		expect((stored?.session as any).generatedKey).toBe("explicit-key");
+
+		// Explicit undefined falls back to defaults
+		const undefinedOverride = await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				label: undefined,
+				generatedKey: undefined,
+			},
+		);
+		expect((undefinedOverride as any).label).toBe("default-label");
+		expect((undefinedOverride as any).generatedKey).toBe("gen-2");
+		expect(factoryCalls).toBe(2);
+
+		// overrideAll still honors explicit expiresAt, ignores id, and does not
+		// clobber generated token with undefined
+		const customExpiry = new Date(Date.now() + 120_000);
+		const overrideAllSession = await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				id: "forged-override-all-id",
+				expiresAt: customExpiry,
+				token: undefined,
+				label: "override-all-label",
+			},
+			true,
+		);
+		expect(overrideAllSession.id).not.toBe("forged-override-all-id");
+		expect(overrideAllSession.token).toEqual(expect.any(String));
+		expect(overrideAllSession.token.length).toBeGreaterThan(0);
+		expect(overrideAllSession.expiresAt).toEqual(customExpiry);
+		expect((overrideAllSession as any).label).toBe("override-all-label");
+	});
+
+	it("preserves explicit additional fields and falls back on undefined in secondary-storage-only mode", async () => {
+		const store = new Map<string, string>();
+		const { auth } = await getTestInstance({
+			secondaryStorage: {
+				get: async (key) => store.get(key) ?? null,
+				set: async (key, value) => {
+					store.set(key, value);
+				},
+				delete: async (key) => {
+					store.delete(key);
+				},
+				getAndDelete: async (key) => {
+					const val = store.get(key) ?? null;
+					store.delete(key);
+					return val;
+				},
+				increment: async (key) => {
+					const next = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(next));
+					return next;
+				},
+			},
+			session: {
+				additionalFields: {
+					tier: {
+						type: "string",
+						required: false,
+						defaultValue: "free",
+					},
+					enabled: {
+						type: "boolean",
+						required: false,
+						defaultValue: true,
+					},
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Secondary Session User",
+				email: "secondary-session-precedence@example.com",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+
+		const explicit = await ctx.internalAdapter.createSession(user.id, false, {
+			tier: "enterprise",
+			enabled: false,
+		});
+		expect((explicit as any).tier).toBe("enterprise");
+		expect((explicit as any).enabled).toBe(false);
+
+		const cached = await ctx.internalAdapter.findSession(explicit.token);
+		expect((cached?.session as any).tier).toBe("enterprise");
+		expect((cached?.session as any).enabled).toBe(false);
+
+		const fallback = await ctx.internalAdapter.createSession(user.id, false, {
+			tier: undefined,
+			enabled: undefined,
+		});
+		expect((fallback as any).tier).toBe("free");
+		expect((fallback as any).enabled).toBe(true);
+	});
+});
