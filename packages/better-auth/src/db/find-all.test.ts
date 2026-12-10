@@ -2,13 +2,17 @@ import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { describe, expect, it, vi } from "vitest";
 import { findAllRows } from "./find-all";
 
-function fakeAdapter(rows: number[], onCount?: () => void) {
+function fakeAdapter(
+	rows: number[],
+	onCount?: () => void,
+	countRows: () => number = () => rows.length,
+) {
 	const findMany = vi.fn(async ({ limit }: { limit?: number }) =>
 		rows.slice(0, limit),
 	);
 	const count = vi.fn(async () => {
 		onCount?.();
-		return rows.length;
+		return countRows();
 	});
 	return {
 		adapter: { findMany, count } as unknown as Pick<
@@ -46,6 +50,15 @@ describe("findAllRows", () => {
 		await expect(findAllRows(adapter, { model: "m" })).resolves.toHaveLength(
 			152,
 		);
+	});
+
+	it("doubles the limit when the count reports fewer rows than the read", async () => {
+		const rows = Array.from({ length: 1000 }, (_, i) => i);
+		const { adapter, findMany } = fakeAdapter(rows, undefined, () => 0);
+		await expect(findAllRows(adapter, { model: "m" })).resolves.toEqual(rows);
+		expect(findMany.mock.calls.map(([query]) => query.limit)).toEqual([
+			100, 200, 400, 800, 1600,
+		]);
 	});
 
 	it("passes the query through without an offset", async () => {

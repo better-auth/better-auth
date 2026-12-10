@@ -14,8 +14,10 @@ const INITIAL_LIMIT = 100;
  * `advanced.database.defaultFindManyLimit`.
  *
  * A read that returns fewer rows than its limit is complete. A full read is
- * repeated with a limit above the current count until a read comes back
- * short, so rows inserted between the count and the read are not lost.
+ * repeated with a limit above the current count, and at least double the
+ * previous limit, until a read comes back short. Rows inserted between the
+ * count and the read are not lost, and a count that disagrees with the read
+ * cannot force more than a logarithmic number of rereads.
  */
 export async function findAllRows<T>(
 	adapter: Pick<DBAdapter, "findMany" | "count">,
@@ -31,6 +33,6 @@ export async function findAllRows<T>(
 			model: query.model,
 			where: query.where,
 		});
-		limit = Math.max(total, limit) + 1;
+		limit = Math.max(total + 1, limit * 2);
 	}
 }
