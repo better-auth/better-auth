@@ -1,16 +1,24 @@
 import * as z from "zod";
 import {
-	canonicalizeSCIMAttributeNames,
+	canonicalizeSCIMAttributeNamesWithTable,
 	canonicalizeSCIMResourceAttributeNames,
 } from "./attribute-names";
 import type { SCIMCanonicalEmail, SCIMEmail, SCIMName } from "./configuration";
 import type { SCIMPatchValueTarget } from "./null-attributes";
 import { expandSCIMPatchNullValues } from "./null-attributes";
-import type { SCIMUser } from "./persistence";
+import type { ResolvedSCIMPatchOptions, SCIMPatchBudget } from "./patch-limits";
 import {
-	resolveSCIMCanonicalAttributePath,
-	stripSCIMCoreAttributePrefix,
-} from "./resource-schema-registry";
+	createSCIMPatchBudget,
+	DEFAULT_SCIM_PATCH_OPTIONS,
+	SCIM_MAX_VALUE_DEPTH,
+} from "./patch-limits";
+import type { ParsedSCIMUserPatchPath } from "./patch-path";
+import {
+	ENTERPRISE_USER_NAME_TABLE,
+	ENTERPRISE_USER_PATCH_ATTRIBUTES_BY_LOWER,
+	parseSCIMUserPatchPath,
+} from "./patch-path";
+import type { SCIMUser } from "./persistence";
 import { createSCIMError } from "./scim-error";
 import { readSCIMUserAttributes } from "./user-attributes";
 import { createSCIMEmailTupleKey } from "./user-email";
@@ -24,16 +32,9 @@ import {
 	hasUniqueSCIMDefinedTypes,
 	SCIM_ENTERPRISE_USER_SCHEMA,
 	SCIMEnterpriseUserInputSchema,
-	SCIMEnterpriseUserResourceSchema,
-	SCIMUserResourceSchema,
 } from "./user-schemas";
 
 const SCIM_PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
-const EMAIL_TYPE_VALUE_PATH =
-	/^emails\s*\[\s*type\s+eq\s+"([^"]+)"\s*\]\s*\.\s*value$/i;
-/** Matches Microsoft Entra's `emails[primary eq true].value` PATCH path. */
-const EMAIL_PRIMARY_VALUE_PATH =
-	/^emails\s*\[\s*primary\s+eq\s+"?true"?\s*\]\s*\.\s*value$/i;
 const scimEmailValueSchema = z.email().max(254);
 
 export const patchSCIMUserBodySchema = z.object({
@@ -77,14 +78,35 @@ export interface SCIMUserPatchState {
 	attributes: SCIMCanonicalUserAttributes;
 }
 
-function createComparableSCIMPatchValue(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(createComparableSCIMPatchValue);
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function invalidPatchValue(detail: string): never {
+	throw createSCIMError("BAD_REQUEST", {
+		detail,
+		scimType: "invalidValue",
+	});
+}
+
+function createComparableSCIMPatchValue(value: unknown, depth = 0): unknown {
+	if (depth > SCIM_MAX_VALUE_DEPTH) {
+		return invalidPatchValue(
+			`SCIM PATCH value exceeds maximum nesting depth of ${SCIM_MAX_VALUE_DEPTH}`,
+		);
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => createComparableSCIMPatchValue(item, depth + 1));
+	}
 	if (!isRecord(value)) return value;
 	return Object.fromEntries(
 		Object.entries(value)
 			.filter(([, item]) => item !== undefined)
 			.sort(([left], [right]) => left.localeCompare(right))
-			.map(([key, item]) => [key, createComparableSCIMPatchValue(item)]),
+			.map(([key, item]) => [
+				key,
+				createComparableSCIMPatchValue(item, depth + 1),
+			]),
 	);
 }
 
@@ -92,8 +114,9 @@ function createComparableSCIMPatchValue(value: unknown): unknown {
 export function scimUserPatchChangesState(
 	user: SCIMUser,
 	state: SCIMUserPatchState,
+	preReadAttributes?: SCIMCanonicalUserAttributes,
 ): boolean {
-	const attributes = readSCIMUserAttributes(user);
+	const attributes = preReadAttributes ?? readSCIMUserAttributes(user);
 	return (
 		user.userName !== state.userName ||
 		user.primaryEmail !== state.primaryEmail ||
@@ -111,17 +134,6 @@ export function scimUserPatchChangesState(
 		JSON.stringify(createComparableSCIMPatchValue(attributes)) !==
 			JSON.stringify(createComparableSCIMPatchValue(state.attributes))
 	);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function invalidPatchValue(detail: string): never {
-	throw createSCIMError("BAD_REQUEST", {
-		detail,
-		scimType: "invalidValue",
-	});
 }
 
 /**
@@ -345,169 +357,73 @@ function replacePrimaryEmail(state: SCIMUserPatchState, value: unknown): void {
 	);
 }
 
-function normalizePatchPath(path: string): string {
-	return resolveSCIMCanonicalAttributePath("User", path.trim()).toLowerCase();
-}
-
-interface SCIMPatchAttributeDescriptor {
-	name: string;
-	type: string;
-	multiValued: boolean;
-	mutability?: string;
-	subAttributes?: readonly SCIMPatchAttributeDescriptor[];
-}
-
-interface ResolvedSCIMPatchPath {
-	attribute: SCIMPatchAttributeDescriptor;
-	attributeName: string;
-	enterprise: boolean;
-	selectorType?: string;
-	selectorPrimary?: boolean;
-	subAttribute?: SCIMPatchAttributeDescriptor;
-	subAttributeName?: string;
-}
-
-const SCIM_VALUE_PATH =
-	/^([A-Za-z$][\w$-]*)\s*\[\s*type\s+eq\s+"([^"]+)"\s*\](?:\s*\.\s*([A-Za-z$][\w$-]*))?$/i;
-/** Matches Microsoft Entra's `attr[primary eq true]` and `attr[primary eq "true"]` filters. */
-const SCIM_PRIMARY_VALUE_PATH =
-	/^([A-Za-z$][\w$-]*)\s*\[\s*primary\s+eq\s+"?(true|false)"?\s*\](?:\s*\.\s*([A-Za-z$][\w$-]*))?$/i;
-
-function clonePatchValue(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(clonePatchValue);
+function clonePatchValue(value: unknown, depth = 0): unknown {
+	if (depth > SCIM_MAX_VALUE_DEPTH) {
+		return invalidPatchValue(
+			`SCIM PATCH value exceeds maximum nesting depth of ${SCIM_MAX_VALUE_DEPTH}`,
+		);
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => clonePatchValue(item, depth + 1));
+	}
 	if (!isRecord(value)) return value;
-	return clonePatchRecord(value);
+	return clonePatchRecord(value, depth);
 }
 
 function clonePatchRecord(
 	value: Readonly<Record<string, unknown>>,
+	depth = 0,
 ): Record<string, unknown> {
+	if (depth > SCIM_MAX_VALUE_DEPTH) {
+		return invalidPatchValue(
+			`SCIM PATCH value exceeds maximum nesting depth of ${SCIM_MAX_VALUE_DEPTH}`,
+		);
+	}
 	return Object.fromEntries(
-		Object.entries(value).map(([key, item]) => [key, clonePatchValue(item)]),
+		Object.entries(value).map(([key, item]) => [
+			key,
+			clonePatchValue(item, depth + 1),
+		]),
 	);
 }
 
-function findPatchAttribute(
-	attributes: readonly SCIMPatchAttributeDescriptor[],
-	name: string,
-): SCIMPatchAttributeDescriptor | undefined {
-	return attributes.find(
-		(attribute) => attribute.name.toLowerCase() === name.toLowerCase(),
-	);
-}
-
-function resolveSCIMUserPatchPath(
+function resolveUserPatchPathOrThrow(
 	path: string,
-): ResolvedSCIMPatchPath | { enterpriseRoot: true } {
-	const canonicalPath = resolveSCIMCanonicalAttributePath("User", path.trim());
-	const enterprisePrefix = "enterprise.";
-	const enterprise =
-		canonicalPath.toLowerCase() === "enterprise" ||
-		canonicalPath.toLowerCase().startsWith(enterprisePrefix);
-	if (canonicalPath.toLowerCase() === "enterprise") {
-		return { enterpriseRoot: true };
-	}
-	const relativePath = enterprise
-		? canonicalPath.slice(enterprisePrefix.length)
-		: canonicalPath;
-	const attributes = (
-		enterprise
-			? SCIMEnterpriseUserResourceSchema.attributes
-			: SCIMUserResourceSchema.attributes
-	) as readonly SCIMPatchAttributeDescriptor[];
-	const valuePathMatch = SCIM_VALUE_PATH.exec(relativePath);
-	const primaryValuePathMatch = valuePathMatch
-		? null
-		: SCIM_PRIMARY_VALUE_PATH.exec(relativePath);
-	const filterMatch = valuePathMatch ?? primaryValuePathMatch;
-	const pathSegments = relativePath.split(".");
-	const [attributePath, subAttributePath] = filterMatch
-		? [filterMatch[1], filterMatch[3]]
-		: pathSegments;
-	if (
-		!attributePath ||
-		(!filterMatch &&
-			(pathSegments.length > 2 ||
-				pathSegments.some((segment) => segment.length === 0)))
-	) {
+	maxPathLength?: number,
+): ParsedSCIMUserPatchPath {
+	const parsed = parseSCIMUserPatchPath(path, maxPathLength);
+	if (!parsed.ok) {
 		throw createSCIMError("BAD_REQUEST", {
-			detail: `User PATCH path ${path} is not supported`,
+			detail: parsed.detail,
 			scimType: "invalidPath",
 		});
 	}
-	const attribute = findPatchAttribute(attributes, attributePath);
-	if (!attribute) {
-		throw createSCIMError("BAD_REQUEST", {
-			detail: `User PATCH path ${path} is not supported`,
-			scimType: "invalidPath",
-		});
-	}
-
-	const subAttribute = subAttributePath
-		? findPatchAttribute(attribute.subAttributes ?? [], subAttributePath)
-		: undefined;
-	if (subAttributePath && !subAttribute) {
-		throw createSCIMError("BAD_REQUEST", {
-			detail: `User PATCH path ${path} is not supported`,
-			scimType: "invalidPath",
-		});
-	}
-	if (filterMatch && !attribute.multiValued) {
-		throw createSCIMError("BAD_REQUEST", {
-			detail: `User PATCH path ${path} is not a multi-valued attribute`,
-			scimType: "invalidPath",
-		});
-	}
-
-	return {
-		attribute,
-		attributeName: attribute.name,
-		enterprise,
-		...(valuePathMatch?.[2]
-			? { selectorType: valuePathMatch[2].trim().toLowerCase() }
-			: {}),
-		...(primaryValuePathMatch
-			? { selectorPrimary: primaryValuePathMatch[2]?.toLowerCase() === "true" }
-			: {}),
-		...(subAttribute
-			? {
-					subAttribute,
-					subAttributeName: subAttribute.name,
-				}
-			: {}),
-	};
+	return parsed.target;
 }
 
-function resolveMutableSCIMUserPatchPath(
+function resolveSCIMUserPatchValueTarget(
 	path: string,
-): ResolvedSCIMPatchPath | { enterpriseRoot: true } {
-	const resolved = resolveSCIMUserPatchPath(path);
-	if (
-		!("enterpriseRoot" in resolved) &&
-		(resolved.attribute.mutability === "readOnly" ||
-			resolved.subAttribute?.mutability === "readOnly")
-	) {
-		rejectReadOnlyAttribute(path);
-	}
-	return resolved;
-}
-
-function resolveSCIMUserPatchValueTarget(path: string): SCIMPatchValueTarget {
-	if (normalizePatchPath(path) === "active") return { kind: "notNullable" };
-	let resolved: ReturnType<typeof resolveSCIMUserPatchPath>;
-	try {
-		resolved = resolveSCIMUserPatchPath(path);
-	} catch {
+	maxPathLength?: number,
+): SCIMPatchValueTarget {
+	const parsed = parseSCIMUserPatchPath(path, maxPathLength);
+	if (!parsed.ok) {
 		// Unsupported paths keep their original operation, which reports the error.
 		return { kind: "value" };
 	}
-	if ("enterpriseRoot" in resolved) {
-		// The URN joins its attributes with ":", and the `enterprise` alias with ".".
-		const separator = path.trim().toLowerCase() === "enterprise" ? "." : ":";
+	const resolved = parsed.target;
+	if (resolved.kind === "readOnly") return { kind: "readOnly" };
+	if (resolved.kind === "enterpriseRoot") {
 		return {
 			kind: "merge",
-			subPath: (attribute) => `${path}${separator}${attribute}`,
+			subPath: (attribute) => `${path}${resolved.separator}${attribute}`,
 		};
+	}
+	if (
+		!resolved.enterprise &&
+		resolved.attributeName === "active" &&
+		!resolved.subAttribute
+	) {
+		return { kind: "notNullable" };
 	}
 	if (
 		resolved.attribute.mutability === "readOnly" ||
@@ -530,51 +446,158 @@ function resolveSCIMUserPatchValueTarget(path: string): SCIMPatchValueTarget {
 	return { kind: "merge", subPath: (attribute) => `${path}.${attribute}` };
 }
 
-/**
- * Rewrite a User PATCH value's attribute keys to the names its target
- * declares. Pathless keys may be aliases or qualified paths, such as
- * `manager` or `name.givenName`, so each entry resolves through its own path.
- */
-export function canonicalizeSCIMUserPatchValue(
-	path: string | undefined,
+function canonicalizeParsedUserPatchValue(
+	parsed: ParsedSCIMUserPatchPath,
 	value: unknown,
 ): unknown {
-	if (path) return canonicalizeSCIMUserPatchPathValue(path, value);
-	const resource = canonicalizeSCIMResourceAttributeNames("User", value);
-	if (!isRecord(resource)) return resource;
-	const entries = Object.entries(resource).map(
-		([key, entry]): [string, unknown] => [
-			key,
-			canonicalizeSCIMUserPatchPathValue(key, entry),
-		],
-	);
-	return entries.every(([key, entry]) => entry === resource[key])
-		? resource
-		: Object.fromEntries(entries);
-}
-
-function canonicalizeSCIMUserPatchPathValue(
-	path: string,
-	value: unknown,
-): unknown {
-	let resolved: ReturnType<typeof resolveSCIMUserPatchPath>;
-	try {
-		resolved = resolveSCIMUserPatchPath(path);
-	} catch {
-		return value;
-	}
-	if ("enterpriseRoot" in resolved) {
-		return canonicalizeSCIMAttributeNames(
+	if (parsed.kind === "readOnly") return value;
+	if (parsed.kind === "enterpriseRoot") {
+		return canonicalizeSCIMAttributeNamesWithTable(
 			value,
-			SCIMEnterpriseUserResourceSchema.attributes,
+			ENTERPRISE_USER_NAME_TABLE,
 		);
 	}
-	const subAttributes = resolved.subAttribute
-		? resolved.subAttribute.subAttributes
-		: resolved.attribute.subAttributes;
-	return subAttributes
-		? canonicalizeSCIMAttributeNames(value, subAttributes)
+	const subTable = parsed.subAttribute
+		? parsed.subAttribute.subAttributeNameTable
+		: parsed.attribute.subAttributeNameTable;
+	return subTable
+		? canonicalizeSCIMAttributeNamesWithTable(value, subTable)
 		: value;
+}
+
+function canonicalizePathlessUserPatchValue(value: unknown): unknown {
+	const resource = canonicalizeSCIMResourceAttributeNames("User", value);
+	if (!isRecord(resource)) return resource;
+	let changed = false;
+	const entries: [string, unknown][] = [];
+	for (const [key, entry] of Object.entries(resource)) {
+		const parsed = parseSCIMUserPatchPath(key);
+		const canonical = parsed.ok
+			? canonicalizeParsedUserPatchValue(parsed.target, entry)
+			: entry;
+		if (canonical !== entry) changed = true;
+		entries.push([key, canonical]);
+	}
+	return changed ? Object.fromEntries(entries) : resource;
+}
+
+function countOperationTargetCharge(
+	parsedPath: ParsedSCIMUserPatchPath | undefined,
+	value: unknown,
+): number {
+	if (Array.isArray(value)) {
+		return Math.max(1, value.length);
+	}
+	if (
+		isRecord(value) &&
+		parsedPath &&
+		(parsedPath.kind === "enterpriseRoot" ||
+			(parsedPath.kind === "attribute" &&
+				!parsedPath.subAttribute &&
+				!parsedPath.attribute.multiValued &&
+				parsedPath.attribute.type === "complex"))
+	) {
+		return Math.max(1, Object.keys(value).length);
+	}
+	return 1;
+}
+
+/**
+ * Enforce User PATCH aggregate bounds (operation count, path length, target
+ * count, value depth) and optionally canonicalize attribute names in a single
+ * linear pass before Zod schema validation.
+ */
+export function prepareSCIMUserPatchBody(
+	body: unknown,
+	limits: ResolvedSCIMPatchOptions,
+	options: { canonicalize: boolean },
+): unknown {
+	if (!isRecord(body) || !Array.isArray(body.Operations)) return body;
+	const budget = createSCIMPatchBudget(limits);
+	budget.checkOperationsCount(body.Operations.length);
+
+	let changed = false;
+	const normalizedOperations: unknown[] = [];
+
+	for (const operation of body.Operations) {
+		if (!isRecord(operation)) {
+			budget.chargeTargets(1);
+			normalizedOperations.push(operation);
+			continue;
+		}
+		if (operation.path !== undefined && typeof operation.path !== "string") {
+			budget.chargeTargets(1);
+			normalizedOperations.push(operation);
+			continue;
+		}
+
+		const rawPath = operation.path;
+		if (rawPath !== undefined) {
+			budget.checkPathLength(rawPath);
+		}
+		const trimmedPath = rawPath?.trim();
+
+		if (trimmedPath) {
+			const parsed = parseSCIMUserPatchPath(trimmedPath, limits.maxPathLength);
+			budget.chargeTargets(
+				countOperationTargetCharge(
+					parsed.ok ? parsed.target : undefined,
+					operation.value,
+				),
+			);
+			if (operation.value !== undefined) {
+				budget.inspectValue(operation.value);
+			}
+			const nextValue =
+				options.canonicalize && parsed.ok
+					? canonicalizeParsedUserPatchValue(parsed.target, operation.value)
+					: operation.value;
+			if (nextValue !== operation.value) {
+				changed = true;
+				normalizedOperations.push({ ...operation, value: nextValue });
+			} else {
+				normalizedOperations.push(operation);
+			}
+			continue;
+		}
+
+		if (operation.value !== undefined) {
+			budget.inspectValue(operation.value);
+		}
+		if (!isRecord(operation.value)) {
+			budget.chargeTargets(1);
+			normalizedOperations.push(operation);
+			continue;
+		}
+
+		const rawEntries = Object.entries(operation.value);
+		if (rawEntries.length === 0) {
+			budget.chargeTargets(1);
+		} else {
+			for (const [key, entryValue] of rawEntries) {
+				budget.checkPathLength(key);
+				const parsed = parseSCIMUserPatchPath(key, limits.maxPathLength);
+				budget.chargeTargets(
+					countOperationTargetCharge(
+						parsed.ok ? parsed.target : undefined,
+						entryValue,
+					),
+				);
+			}
+		}
+
+		const nextValue = options.canonicalize
+			? canonicalizePathlessUserPatchValue(operation.value)
+			: operation.value;
+		if (nextValue !== operation.value) {
+			changed = true;
+			normalizedOperations.push({ ...operation, value: nextValue });
+		} else {
+			normalizedOperations.push(operation);
+		}
+	}
+
+	return changed ? { ...body, Operations: normalizedOperations } : body;
 }
 
 function getSCIMPatchContainer(
@@ -639,12 +662,7 @@ function parseEnterprisePatchObject(
 		return invalidPatchValue(`${attribute} must be an object`);
 	}
 	for (const key of Object.keys(value)) {
-		if (
-			!findPatchAttribute(
-				SCIMEnterpriseUserResourceSchema.attributes as readonly SCIMPatchAttributeDescriptor[],
-				key,
-			)
-		) {
+		if (!ENTERPRISE_USER_PATCH_ATTRIBUTES_BY_LOWER.has(key.toLowerCase())) {
 			throw createSCIMError("BAD_REQUEST", {
 				detail: `User PATCH path ${SCIM_ENTERPRISE_USER_SCHEMA}:${key} is not supported`,
 				scimType: "invalidPath",
@@ -706,7 +724,9 @@ function withoutNullAttributes(
 }
 
 function normalizeMultiValueAdditions(value: unknown): unknown[] {
-	return (Array.isArray(value) ? value : [value]).map(clonePatchValue);
+	return (Array.isArray(value) ? value : [value]).map((item) =>
+		clonePatchValue(item),
+	);
 }
 
 function valueSetsPrimary(value: unknown): boolean {
@@ -715,41 +735,206 @@ function valueSetsPrimary(value: unknown): boolean {
 		: isRecord(value) && value.primary === true;
 }
 
-function enforceSinglePatchedPrimary(
-	values: unknown[],
+/**
+ * Indexed in-place accumulator for a User multi-valued attribute so repeated
+ * PATCH operations run in linear time without cloning the full array per op.
+ */
+interface SCIMMultiValueAccumulator {
+	entries: Array<unknown | undefined>;
+	readonly liveIndices: Set<number>;
+	readonly byType: Map<string, Set<number>>;
+	readonly primaryTrue: Set<number>;
+	readonly primaryFalse: Set<number>;
+	cleared: boolean;
+	modified: boolean;
+}
+
+function getEntryNormalizedType(entry: unknown): string | undefined {
+	if (!isRecord(entry) || typeof entry.type !== "string") return undefined;
+	return entry.type.trim().toLowerCase();
+}
+
+function indexEntryInAccumulator(
+	acc: SCIMMultiValueAccumulator,
+	index: number,
+	entry: unknown,
+): void {
+	acc.entries[index] = entry;
+	acc.liveIndices.add(index);
+	const normalizedType = getEntryNormalizedType(entry);
+	if (normalizedType !== undefined) {
+		let bucket = acc.byType.get(normalizedType);
+		if (!bucket) {
+			bucket = new Set();
+			acc.byType.set(normalizedType, bucket);
+		}
+		bucket.add(index);
+	}
+	if (isRecord(entry)) {
+		if (entry.primary === true) acc.primaryTrue.add(index);
+		else if (entry.primary === false) acc.primaryFalse.add(index);
+	}
+}
+
+function unindexEntryInAccumulator(
+	acc: SCIMMultiValueAccumulator,
+	index: number,
+): void {
+	const existing = acc.entries[index];
+	acc.entries[index] = undefined;
+	acc.liveIndices.delete(index);
+	const normalizedType = getEntryNormalizedType(existing);
+	if (normalizedType !== undefined) {
+		const bucket = acc.byType.get(normalizedType);
+		if (bucket) {
+			bucket.delete(index);
+			if (bucket.size === 0) acc.byType.delete(normalizedType);
+		}
+	}
+	acc.primaryTrue.delete(index);
+	acc.primaryFalse.delete(index);
+}
+
+function replaceEntryInAccumulator(
+	acc: SCIMMultiValueAccumulator,
+	index: number,
+	nextEntry: unknown,
+): void {
+	const previous = acc.entries[index];
+	const previousType = getEntryNormalizedType(previous);
+	if (previousType !== undefined) {
+		const bucket = acc.byType.get(previousType);
+		if (bucket) {
+			bucket.delete(index);
+			if (bucket.size === 0) acc.byType.delete(previousType);
+		}
+	}
+	acc.primaryTrue.delete(index);
+	acc.primaryFalse.delete(index);
+
+	acc.entries[index] = nextEntry;
+	const nextType = getEntryNormalizedType(nextEntry);
+	if (nextType !== undefined) {
+		let bucket = acc.byType.get(nextType);
+		if (!bucket) {
+			bucket = new Set();
+			acc.byType.set(nextType, bucket);
+		}
+		bucket.add(index);
+	}
+	if (isRecord(nextEntry)) {
+		if (nextEntry.primary === true) acc.primaryTrue.add(index);
+		else if (nextEntry.primary === false) acc.primaryFalse.add(index);
+	}
+}
+
+function createMultiValueAccumulator(
+	initial: unknown,
+): SCIMMultiValueAccumulator {
+	const acc: SCIMMultiValueAccumulator = {
+		entries: [],
+		liveIndices: new Set(),
+		byType: new Map(),
+		primaryTrue: new Set(),
+		primaryFalse: new Set(),
+		cleared: false,
+		modified: false,
+	};
+	if (Array.isArray(initial)) {
+		for (const item of initial) {
+			const index = acc.entries.length;
+			indexEntryInAccumulator(acc, index, item);
+		}
+	}
+	return acc;
+}
+
+function clearMultiValueAccumulator(acc: SCIMMultiValueAccumulator): void {
+	acc.entries = [];
+	acc.liveIndices.clear();
+	acc.byType.clear();
+	acc.primaryTrue.clear();
+	acc.primaryFalse.clear();
+}
+
+function demoteOtherPrimaries(
+	acc: SCIMMultiValueAccumulator,
 	preferredIndex: number | undefined,
+): void {
+	if (preferredIndex === undefined) return;
+	for (const index of [...acc.primaryTrue]) {
+		if (index === preferredIndex) continue;
+		const existing = acc.entries[index];
+		if (!isRecord(existing) || existing.primary !== true) continue;
+		const updated = { ...existing, primary: false };
+		acc.entries[index] = updated;
+		acc.primaryTrue.delete(index);
+		acc.primaryFalse.add(index);
+	}
+}
+
+function compactMultiValueAccumulator(
+	acc: SCIMMultiValueAccumulator,
 ): unknown[] {
-	if (preferredIndex === undefined) return values;
-	return values.map((item, index) =>
-		isRecord(item) && item.primary === true && index !== preferredIndex
-			? { ...item, primary: false }
-			: item,
-	);
+	const result: unknown[] = [];
+	for (const index of acc.liveIndices) {
+		result.push(acc.entries[index]);
+	}
+	return result;
 }
 
-function matchesSCIMType(value: unknown, selectorType: string): boolean {
-	return (
-		isRecord(value) &&
-		typeof value.type === "string" &&
-		value.type.trim().toLowerCase() === selectorType
-	);
+function getOrCreateMultiValueAccumulator(
+	accumulators: Map<string, SCIMMultiValueAccumulator>,
+	container: Record<string, unknown>,
+	enterprise: boolean,
+	attributeName: string,
+): SCIMMultiValueAccumulator {
+	const key = enterprise
+		? `${SCIM_ENTERPRISE_USER_SCHEMA}:${attributeName}`
+		: attributeName;
+	let acc = accumulators.get(key);
+	if (!acc) {
+		acc = createMultiValueAccumulator(container[attributeName]);
+		accumulators.set(key, acc);
+	}
+	return acc;
 }
 
-function matchesSCIMPrimary(value: unknown, selectorPrimary: boolean): boolean {
-	return isRecord(value) && value.primary === selectorPrimary;
+function flushMultiValueAccumulators(
+	document: Record<string, unknown>,
+	accumulators: Map<string, SCIMMultiValueAccumulator>,
+): void {
+	for (const [key, acc] of accumulators) {
+		if (!acc.modified) continue;
+		const enterprisePrefix = `${SCIM_ENTERPRISE_USER_SCHEMA}:`;
+		const enterprise = key.startsWith(enterprisePrefix);
+		const attributeName = enterprise ? key.slice(enterprisePrefix.length) : key;
+		const container = getSCIMPatchContainer(document, enterprise, false);
+		if (!container) continue;
+		if (acc.cleared && acc.liveIndices.size === 0) {
+			delete container[attributeName];
+		} else {
+			container[attributeName] = compactMultiValueAccumulator(acc);
+		}
+	}
+	removeEmptyEnterpriseExtension(document);
 }
 
 function applySCIMMultiValuePatch(
+	accumulators: Map<string, SCIMMultiValueAccumulator>,
 	container: Record<string, unknown>,
-	resolved: ResolvedSCIMPatchPath,
+	resolved: Extract<ParsedSCIMUserPatchPath, { kind: "attribute" }>,
 	op: "add" | "remove" | "replace",
 	value: unknown,
 	path: string,
+	budget: SCIMPatchBudget,
 ): void {
-	const current = container[resolved.attributeName];
-	const currentValues = Array.isArray(current)
-		? current.map(clonePatchValue)
-		: [];
+	const acc = getOrCreateMultiValueAccumulator(
+		accumulators,
+		container,
+		resolved.enterprise,
+		resolved.attributeName,
+	);
 
 	if (
 		!resolved.selectorType &&
@@ -757,98 +942,113 @@ function applySCIMMultiValuePatch(
 		!resolved.subAttributeName
 	) {
 		if (op === "remove") {
-			delete container[resolved.attributeName];
+			clearMultiValueAccumulator(acc);
+			acc.cleared = true;
+			acc.modified = true;
 			return;
 		}
+		acc.cleared = false;
+		acc.modified = true;
 		const additions = normalizeMultiValueAdditions(value);
-		const nextValues =
-			op === "add" ? [...currentValues, ...additions] : additions;
-		const firstAddedPrimary = additions.findIndex(
-			(item) => isRecord(item) && item.primary === true,
-		);
-		const preferredPrimary =
-			firstAddedPrimary < 0
-				? undefined
-				: (op === "add" ? currentValues.length : 0) + firstAddedPrimary;
-		container[resolved.attributeName] = enforceSinglePatchedPrimary(
-			nextValues,
-			preferredPrimary,
-		);
+		budget.chargeTargets(Math.max(1, additions.length));
+		if (op === "replace") {
+			clearMultiValueAccumulator(acc);
+		}
+		let preferredPrimary: number | undefined;
+		for (const item of additions) {
+			const index = acc.entries.length;
+			indexEntryInAccumulator(acc, index, item);
+			if (
+				preferredPrimary === undefined &&
+				isRecord(item) &&
+				item.primary === true
+			) {
+				preferredPrimary = index;
+			}
+		}
+		demoteOtherPrimaries(acc, preferredPrimary);
 		return;
 	}
 
-	const matches = currentValues.map((item) => {
-		if (resolved.selectorPrimary !== undefined) {
-			return matchesSCIMPrimary(item, resolved.selectorPrimary);
-		}
-		return resolved.selectorType
-			? matchesSCIMType(item, resolved.selectorType)
-			: true;
-	});
-	const hasTarget = matches.some(Boolean);
+	const matchedIndices: number[] =
+		resolved.selectorPrimary !== undefined
+			? [...(resolved.selectorPrimary ? acc.primaryTrue : acc.primaryFalse)]
+			: resolved.selectorType !== undefined
+				? [...(acc.byType.get(resolved.selectorType) ?? [])]
+				: [...acc.liveIndices];
+	matchedIndices.sort((left, right) => left - right);
+
 	// A selector miss creates the value instead of returning RFC 7644 noTarget: Entra replaces values that do not exist yet, and rejecting would void the whole PATCH.
-	if (!hasTarget) {
+	if (matchedIndices.length === 0) {
 		if (op === "remove") return;
 		if (!resolved.subAttributeName) {
-			const additions = normalizeMultiValueAdditions(value).flatMap((item) => {
-				if (!isRecord(item)) return [item];
+			const rawAdditions = normalizeMultiValueAdditions(value);
+			budget.chargeTargets(Math.max(1, rawAdditions.length));
+			let preferredPrimary: number | undefined;
+			let addedAny = false;
+			for (const item of rawAdditions) {
+				if (!isRecord(item)) {
+					const index = acc.entries.length;
+					indexEntryInAccumulator(acc, index, item);
+					addedAny = true;
+					continue;
+				}
 				const assigned = withoutNullAttributes(item);
 				// Clearing fields of an entry that does not exist is a no-op, like a remove.
 				const clearsOnly =
 					Object.keys(assigned).length === 0 && Object.keys(item).length > 0;
-				if (clearsOnly) return [];
-				return [
-					{
-						...assigned,
-						...(resolved.selectorType ? { type: resolved.selectorType } : {}),
-						...(resolved.selectorPrimary === undefined
-							? {}
-							: { primary: resolved.selectorPrimary }),
-					},
-				];
-			});
-			if (additions.length === 0) return;
-			const nextValues = [...currentValues, ...additions];
-			const firstAddedPrimary = additions.findIndex(
-				(item) => isRecord(item) && item.primary === true,
-			);
-			container[resolved.attributeName] = enforceSinglePatchedPrimary(
-				nextValues,
-				firstAddedPrimary < 0
-					? undefined
-					: currentValues.length + firstAddedPrimary,
-			);
+				if (clearsOnly) continue;
+				const created = {
+					...assigned,
+					...(resolved.selectorType ? { type: resolved.selectorType } : {}),
+					...(resolved.selectorPrimary === undefined
+						? {}
+						: { primary: resolved.selectorPrimary }),
+				};
+				const index = acc.entries.length;
+				indexEntryInAccumulator(acc, index, created);
+				addedAny = true;
+				if (preferredPrimary === undefined && created.primary === true) {
+					preferredPrimary = index;
+				}
+			}
+			if (addedAny) {
+				acc.cleared = false;
+				acc.modified = true;
+			}
+			demoteOtherPrimaries(acc, preferredPrimary);
 			return;
 		}
-		const nextValues = [
-			...currentValues,
-			{
-				...(resolved.selectorType ? { type: resolved.selectorType } : {}),
-				...(resolved.selectorPrimary === undefined
-					? {}
-					: { primary: resolved.selectorPrimary }),
-				[resolved.subAttributeName]: clonePatchValue(value),
-			},
-		];
-		container[resolved.attributeName] = enforceSinglePatchedPrimary(
-			nextValues,
-			resolved.subAttributeName.toLowerCase() === "primary" && value === true
-				? nextValues.length - 1
-				: undefined,
-		);
+		acc.cleared = false;
+		acc.modified = true;
+		budget.chargeTargets(1);
+		const created: Record<string, unknown> = {
+			...(resolved.selectorType ? { type: resolved.selectorType } : {}),
+			...(resolved.selectorPrimary === undefined
+				? {}
+				: { primary: resolved.selectorPrimary }),
+			[resolved.subAttributeName]: clonePatchValue(value),
+		};
+		const index = acc.entries.length;
+		indexEntryInAccumulator(acc, index, created);
+		if (
+			resolved.subAttributeName.toLowerCase() === "primary" &&
+			value === true
+		) {
+			demoteOtherPrimaries(acc, index);
+		}
 		return;
 	}
 
+	budget.chargeTargets(matchedIndices.length);
+	acc.modified = true;
+
 	if (!resolved.subAttributeName) {
 		if (op === "remove") {
-			const remainingValues = currentValues.filter(
-				(_, index) => !matches[index],
-			);
-			if (remainingValues.length === 0) {
-				delete container[resolved.attributeName];
-			} else {
-				container[resolved.attributeName] = remainingValues;
+			for (const index of matchedIndices) {
+				unindexEntryInAccumulator(acc, index);
 			}
+			if (acc.liveIndices.size === 0) acc.cleared = true;
 			return;
 		}
 		const replacements = normalizeMultiValueAdditions(value);
@@ -858,64 +1058,66 @@ function applySCIMMultiValuePatch(
 			);
 		}
 		const replacement = replacements[0];
-		const nextValues = currentValues.map((item, index) => {
-			if (!matches[index]) return item;
+		const firstReplacedIndex = matchedIndices[0];
+		for (const index of matchedIndices) {
+			const item = acc.entries[index];
 			if (!isRecord(item)) {
 				return invalidPatchValue(
 					`${resolved.attributeName} must contain objects`,
 				);
 			}
-			return withoutNullAttributes({ ...item, ...replacement });
-		});
-		const firstReplacedIndex = matches.findIndex(Boolean);
-		container[resolved.attributeName] = enforceSinglePatchedPrimary(
-			nextValues,
-			replacement.primary === true && firstReplacedIndex >= 0
-				? firstReplacedIndex
-				: undefined,
-		);
+			const updated = withoutNullAttributes({ ...item, ...replacement });
+			replaceEntryInAccumulator(acc, index, updated);
+		}
+		if (replacement.primary === true && firstReplacedIndex !== undefined) {
+			demoteOtherPrimaries(acc, firstReplacedIndex);
+		}
 		return;
 	}
 
 	const subAttributeName = resolved.subAttributeName;
-	const nextValues = currentValues.map((item, index) => {
-		if (!matches[index]) return item;
+	const selectedIndex = matchedIndices[0];
+	for (const index of matchedIndices) {
+		const item = acc.entries[index];
 		if (!isRecord(item)) {
 			return invalidPatchValue(
 				`${resolved.attributeName} must contain objects`,
 			);
 		}
+		let updated: Record<string, unknown>;
 		if (op === "remove") {
-			const { [resolved.subAttributeName as string]: _removed, ...remaining } =
-				item;
-			return remaining;
+			const { [subAttributeName]: _removed, ...remaining } = item;
+			updated = remaining;
+		} else {
+			updated = {
+				...item,
+				[subAttributeName]: clonePatchValue(value),
+			};
 		}
-		return {
-			...item,
-			[subAttributeName]: clonePatchValue(value),
-		};
-	});
-	const selectedIndex = matches.findIndex(Boolean);
-	container[resolved.attributeName] = enforceSinglePatchedPrimary(
-		nextValues,
-		subAttributeName.toLowerCase() === "primary" &&
-			value === true &&
-			selectedIndex >= 0
-			? selectedIndex
-			: valueSetsPrimary(value)
-				? selectedIndex
-				: undefined,
-	);
+		replaceEntryInAccumulator(acc, index, updated);
+	}
+	if (
+		selectedIndex !== undefined &&
+		((subAttributeName.toLowerCase() === "primary" && value === true) ||
+			valueSetsPrimary(value))
+	) {
+		demoteOtherPrimaries(acc, selectedIndex);
+	}
 }
 
 function applyGenericSCIMUserAttributePatch(
 	document: Record<string, unknown>,
+	accumulators: Map<string, SCIMMultiValueAccumulator>,
+	resolved: ParsedSCIMUserPatchPath,
 	op: "add" | "remove" | "replace",
 	path: string,
 	value: unknown,
+	budget: SCIMPatchBudget,
 ): void {
-	const resolved = resolveMutableSCIMUserPatchPath(path);
-	if ("enterpriseRoot" in resolved) {
+	if (resolved.kind === "readOnly") {
+		rejectReadOnlyAttribute(path);
+	}
+	if (resolved.kind === "enterpriseRoot") {
 		if (op === "remove") {
 			delete document[SCIM_ENTERPRISE_USER_SCHEMA];
 			setEnterpriseSchemaDeclaration(document, false);
@@ -928,6 +1130,12 @@ function applyGenericSCIMUserAttributePatch(
 		);
 		setEnterpriseSchemaDeclaration(document, true);
 		return;
+	}
+	if (
+		resolved.attribute.mutability === "readOnly" ||
+		resolved.subAttribute?.mutability === "readOnly"
+	) {
+		rejectReadOnlyAttribute(path);
 	}
 	if (
 		!resolved.enterprise &&
@@ -950,8 +1158,15 @@ function applyGenericSCIMUserAttributePatch(
 	}
 
 	if (resolved.attribute.multiValued) {
-		applySCIMMultiValuePatch(container, resolved, op, value, path);
-		removeEmptyEnterpriseExtension(document);
+		applySCIMMultiValuePatch(
+			accumulators,
+			container,
+			resolved,
+			op,
+			value,
+			path,
+			budget,
+		);
 		return;
 	}
 
@@ -1031,7 +1246,9 @@ function createSCIMUserPatchDocument(
 function finalizeSCIMUserPatch(
 	state: SCIMUserPatchState,
 	document: Record<string, unknown>,
+	accumulators: Map<string, SCIMMultiValueAccumulator>,
 ): SCIMUserPatchState {
+	flushMultiValueAccumulators(document, accumulators);
 	document.userName = state.userName;
 	document.externalId = state.externalId;
 	document.displayName = state.displayName;
@@ -1081,9 +1298,15 @@ function finalizeSCIMUserPatch(
 export function applySCIMUserPatch(
 	user: SCIMUser,
 	operations: z.infer<typeof patchSCIMUserBodySchema>["Operations"],
+	limits: ResolvedSCIMPatchOptions = DEFAULT_SCIM_PATCH_OPTIONS,
+	preReadAttributes?: SCIMCanonicalUserAttributes,
 ): SCIMUserPatchState {
-	const attributes = readSCIMUserAttributes(user);
+	const budget = createSCIMPatchBudget(limits);
+	budget.checkOperationsCount(operations.length);
+
+	const attributes = preReadAttributes ?? readSCIMUserAttributes(user);
 	const document = createSCIMUserPatchDocument(user, attributes);
+	const accumulators = new Map<string, SCIMMultiValueAccumulator>();
 	const state: SCIMUserPatchState = {
 		userName: user.userName,
 		primaryEmail: user.primaryEmail,
@@ -1105,179 +1328,223 @@ export function applySCIMUserPatch(
 		path: string,
 		value: unknown,
 	): void {
-		const schemaRelativePath = stripSCIMCoreAttributePrefix(
-			"User",
-			path.trim(),
-		);
-		const normalizedPath = normalizePatchPath(path);
-		if (
-			normalizedPath === "id" ||
-			normalizedPath === "schemas" ||
-			normalizedPath === "meta" ||
-			normalizedPath.startsWith("meta.")
-		) {
+		budget.checkPathLength(path);
+		const resolved = resolveUserPatchPathOrThrow(path, limits.maxPathLength);
+		if (resolved.kind === "readOnly") {
 			rejectReadOnlyAttribute(path);
 		}
 
-		switch (normalizedPath) {
-			case "username":
-				if (op === "remove") rejectReadOnlyAttribute("userName");
-				state.userName = readNonEmptyString(value, "userName");
-				return;
-			case "externalid":
-				state.externalId =
-					op === "remove" ? undefined : readNonEmptyString(value, "externalId");
-				return;
-			case "active": {
-				if (op === "remove") {
-					state.active = true;
-					return;
+		if (resolved.kind === "attribute" && !resolved.enterprise) {
+			const hasSelector =
+				resolved.selectorType !== undefined ||
+				resolved.selectorPrimary !== undefined;
+			if (!hasSelector && !resolved.subAttributeName) {
+				switch (resolved.attributeName) {
+					case "userName":
+						budget.chargeTargets(1);
+						if (op === "remove") rejectReadOnlyAttribute("userName");
+						state.userName = readNonEmptyString(value, "userName");
+						return;
+					case "externalId":
+						budget.chargeTargets(1);
+						state.externalId =
+							op === "remove"
+								? undefined
+								: readNonEmptyString(value, "externalId");
+						return;
+					case "active": {
+						budget.chargeTargets(1);
+						if (op === "remove") {
+							state.active = true;
+							return;
+						}
+						const scalar = unwrapSinglePatchValue(value);
+						if (typeof scalar !== "boolean") {
+							invalidPatchValue("active must be a boolean");
+						}
+						state.active = scalar;
+						return;
+					}
+					case "displayName":
+						budget.chargeTargets(1);
+						state.displayName =
+							op === "remove"
+								? state.formattedName
+								: readNonEmptyString(value, "displayName");
+						return;
+					case "name": {
+						budget.chargeTargets(
+							isRecord(value) ? Math.max(1, Object.keys(value).length) : 1,
+						);
+						if (op === "remove") {
+							state.givenName = undefined;
+							state.familyName = undefined;
+							state.middleName = undefined;
+							state.honorificPrefix = undefined;
+							state.honorificSuffix = undefined;
+							setFormattedName(state, state.displayName || state.primaryEmail);
+							return;
+						}
+						const name = readName(value);
+						if (name.givenName !== undefined) {
+							setNamePart(state, "givenName", name.givenName);
+						}
+						if (name.familyName !== undefined) {
+							setNamePart(state, "familyName", name.familyName);
+						}
+						if (name.middleName !== undefined) {
+							setNamePart(state, "middleName", name.middleName);
+						}
+						if (name.honorificPrefix !== undefined) {
+							setNamePart(state, "honorificPrefix", name.honorificPrefix);
+						}
+						if (name.honorificSuffix !== undefined) {
+							setNamePart(state, "honorificSuffix", name.honorificSuffix);
+						}
+						if (name.formatted !== undefined) {
+							setFormattedName(state, name.formatted);
+						}
+						return;
+					}
+					case "emails":
+						budget.chargeTargets(
+							Array.isArray(value) ? Math.max(1, value.length) : 1,
+						);
+						if (op === "remove") {
+							invalidPatchValue("emails cannot be removed");
+						}
+						if (op === "add") {
+							addEmails(state, value);
+							return;
+						}
+						setEmails(state, readEmailSet(value, state.userName));
+						return;
 				}
-				const scalar = unwrapSinglePatchValue(value);
-				if (typeof scalar !== "boolean") {
-					invalidPatchValue("active must be a boolean");
-				}
-				state.active = scalar;
-				return;
 			}
-			case "displayname":
-				state.displayName =
-					op === "remove"
-						? state.formattedName
-						: readNonEmptyString(value, "displayName");
-				return;
-			case "name": {
-				if (op === "remove") {
-					state.givenName = undefined;
-					state.familyName = undefined;
-					state.middleName = undefined;
-					state.honorificPrefix = undefined;
-					state.honorificSuffix = undefined;
-					setFormattedName(state, state.displayName || state.primaryEmail);
-					return;
+
+			if (
+				!hasSelector &&
+				resolved.attributeName === "name" &&
+				resolved.subAttributeName
+			) {
+				budget.chargeTargets(1);
+				switch (resolved.subAttributeName) {
+					case "formatted":
+						setFormattedName(
+							state,
+							op === "remove"
+								? composeName(state) || state.displayName || state.primaryEmail
+								: readNonEmptyString(value, "name.formatted"),
+						);
+						return;
+					case "givenName":
+						setNamePart(
+							state,
+							"givenName",
+							op === "remove"
+								? undefined
+								: readNonEmptyString(value, "name.givenName"),
+						);
+						return;
+					case "familyName":
+						setNamePart(
+							state,
+							"familyName",
+							op === "remove"
+								? undefined
+								: readNonEmptyString(value, "name.familyName"),
+						);
+						return;
+					case "middleName":
+						setNamePart(
+							state,
+							"middleName",
+							op === "remove"
+								? undefined
+								: readNonEmptyString(value, "name.middleName"),
+						);
+						return;
+					case "honorificPrefix":
+						setNamePart(
+							state,
+							"honorificPrefix",
+							op === "remove"
+								? undefined
+								: readNonEmptyString(value, "name.honorificPrefix"),
+						);
+						return;
+					case "honorificSuffix":
+						setNamePart(
+							state,
+							"honorificSuffix",
+							op === "remove"
+								? undefined
+								: readNonEmptyString(value, "name.honorificSuffix"),
+						);
+						return;
 				}
-				const name = readName(value);
-				if (name.givenName !== undefined) {
-					setNamePart(state, "givenName", name.givenName);
-				}
-				if (name.familyName !== undefined) {
-					setNamePart(state, "familyName", name.familyName);
-				}
-				if (name.middleName !== undefined) {
-					setNamePart(state, "middleName", name.middleName);
-				}
-				if (name.honorificPrefix !== undefined) {
-					setNamePart(state, "honorificPrefix", name.honorificPrefix);
-				}
-				if (name.honorificSuffix !== undefined) {
-					setNamePart(state, "honorificSuffix", name.honorificSuffix);
-				}
-				if (name.formatted !== undefined) {
-					setFormattedName(state, name.formatted);
-				}
-				return;
 			}
-			case "name.formatted":
-				setFormattedName(
-					state,
-					op === "remove"
-						? composeName(state) || state.displayName || state.primaryEmail
-						: readNonEmptyString(value, "name.formatted"),
-				);
-				return;
-			case "name.givenname":
-				setNamePart(
-					state,
-					"givenName",
-					op === "remove"
-						? undefined
-						: readNonEmptyString(value, "name.givenName"),
-				);
-				return;
-			case "name.familyname":
-				setNamePart(
-					state,
-					"familyName",
-					op === "remove"
-						? undefined
-						: readNonEmptyString(value, "name.familyName"),
-				);
-				return;
-			case "name.middlename":
-				setNamePart(
-					state,
-					"middleName",
-					op === "remove"
-						? undefined
-						: readNonEmptyString(value, "name.middleName"),
-				);
-				return;
-			case "name.honorificprefix":
-				setNamePart(
-					state,
-					"honorificPrefix",
-					op === "remove"
-						? undefined
-						: readNonEmptyString(value, "name.honorificPrefix"),
-				);
-				return;
-			case "name.honorificsuffix":
-				setNamePart(
-					state,
-					"honorificSuffix",
-					op === "remove"
-						? undefined
-						: readNonEmptyString(value, "name.honorificSuffix"),
-				);
-				return;
-			case "emails":
-				if (op === "remove") {
-					invalidPatchValue("emails cannot be removed");
-				}
-				if (op === "add") {
-					addEmails(state, value);
+
+			if (
+				resolved.attributeName === "emails" &&
+				resolved.subAttributeName === "value"
+			) {
+				if (!hasSelector) {
+					budget.chargeTargets(Math.max(1, state.emails.length));
+					if (op === "remove") {
+						invalidPatchValue("emails.value cannot be removed");
+					}
+					replaceAllEmailValues(state, value);
 					return;
 				}
-				setEmails(state, readEmailSet(value, state.userName));
-				return;
-			case "emails.value":
-				if (op === "remove") {
-					invalidPatchValue("emails.value cannot be removed");
-				}
-				replaceAllEmailValues(state, value);
-				return;
-			default: {
-				const emailTypeMatch = EMAIL_TYPE_VALUE_PATH.exec(schemaRelativePath);
-				if (emailTypeMatch?.[1]) {
-					const selectorType = emailTypeMatch[1].trim().toLowerCase();
+				if (resolved.selectorType !== undefined) {
+					budget.chargeTargets(1);
 					if (op === "remove") {
 						const remaining = state.emails.filter(
-							(email) => email.type !== selectorType,
+							(email) => email.type !== resolved.selectorType,
 						);
 						if (remaining.length === state.emails.length) return;
 						setEmails(state, remaining);
 						return;
 					}
-					replaceSelectedEmail(state, selectorType, value);
+					replaceSelectedEmail(state, resolved.selectorType, value);
 					return;
 				}
-				if (EMAIL_PRIMARY_VALUE_PATH.test(schemaRelativePath)) {
+				if (resolved.selectorPrimary === true) {
+					budget.chargeTargets(1);
 					if (op === "remove") {
 						invalidPatchValue("emails.value cannot be removed");
 					}
 					replacePrimaryEmail(state, value);
 					return;
 				}
-				applyGenericSCIMUserAttributePatch(document, op, path, value);
-				return;
 			}
 		}
+
+		if (
+			!(
+				resolved.kind === "attribute" &&
+				resolved.attribute.multiValued &&
+				(resolved.enterprise || resolved.attributeName !== "emails")
+			)
+		) {
+			budget.chargeTargets(countOperationTargetCharge(resolved, value));
+		}
+		applyGenericSCIMUserAttributePatch(
+			document,
+			accumulators,
+			resolved,
+			op,
+			path,
+			value,
+			budget,
+		);
 	}
 
-	for (const operation of expandSCIMPatchNullValues(
-		operations,
-		resolveSCIMUserPatchValueTarget,
-	)) {
+	const expanded = expandSCIMPatchNullValues(operations, (targetPath) =>
+		resolveSCIMUserPatchValueTarget(targetPath, limits.maxPathLength),
+	);
+	for (const operation of expanded) {
 		const path = operation.path?.trim();
 		if (path) {
 			applyAttribute(operation.op, path, operation.value);
@@ -1297,5 +1564,5 @@ export function applySCIMUserPatch(
 		}
 	}
 
-	return finalizeSCIMUserPatch(state, document);
+	return finalizeSCIMUserPatch(state, document, accumulators);
 }

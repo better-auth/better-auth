@@ -400,6 +400,32 @@ export interface SCIMCompatibilityOptions {
 	microsoftEntra?: SCIMMicrosoftEntraCompatibilityOptions;
 }
 
+/** Aggregate ingress limits for SCIM PATCH requests. */
+export interface SCIMPatchOptions {
+	/**
+	 * Maximum UTF-8 byte size of a PATCH request body.
+	 * Must be a positive safe integer. Defaults to `1_048_576` (1 MiB).
+	 */
+	maxDocumentBytes?: number;
+	/**
+	 * Maximum number of entries in a PATCH `Operations` array.
+	 * Must be a positive safe integer. Defaults to `2_000`.
+	 */
+	maxOperations?: number;
+	/**
+	 * Maximum aggregate number of targeted attributes, values, or member
+	 * entries across all operations in a single PATCH request.
+	 * Must be a positive safe integer. Defaults to `4_000`.
+	 */
+	maxTargets?: number;
+	/**
+	 * Maximum character length of a PATCH operation `path` or pathless
+	 * attribute key.
+	 * Must be a positive safe integer. Defaults to `1_024`.
+	 */
+	maxPathLength?: number;
+}
+
 /** Configuration for the SCIM plugin. */
 export interface SCIMOptions {
 	/**
@@ -418,4 +444,6 @@ export interface SCIMOptions {
 	projection?: SCIMProjection;
 	/** Narrow ingress compatibility for documented provider request shapes. */
 	compatibility?: SCIMCompatibilityOptions;
+	/** Optional aggregate limits applied to SCIM PATCH requests. */
+	patch?: SCIMPatchOptions;
 }

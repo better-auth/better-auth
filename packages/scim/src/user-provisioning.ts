@@ -33,6 +33,8 @@ import {
 	concurrentIdentityMutation,
 	runIdentityMutationTransaction,
 } from "./identity";
+import type { ResolvedSCIMPatchOptions } from "./patch-limits";
+import { DEFAULT_SCIM_PATCH_OPTIONS } from "./patch-limits";
 import type {
 	SCIMGroup,
 	SCIMGroupMember,
@@ -571,6 +573,7 @@ export function createSCIMUser(
 		"/scim/v2/Users",
 		{
 			method: "POST",
+			disableBody: true,
 			body: APIUserSchema,
 			query: scimAttributeProjectionQuerySchema.optional(),
 			metadata: defineSCIMEndpointMetadata({
@@ -954,6 +957,7 @@ export function replaceSCIMUser(
 		"/scim/v2/Users/:userId",
 		{
 			method: "PUT",
+			disableBody: true,
 			body: APIUserSchema,
 			query: scimAttributeProjectionQuerySchema.optional(),
 			metadata: defineSCIMEndpointMetadata({
@@ -1060,15 +1064,34 @@ export function replaceSCIMUser(
 	);
 }
 
+function scimUserMatchesSnapshot(left: SCIMUser, right: SCIMUser): boolean {
+	return (
+		left.userId === right.userId &&
+		left.userName === right.userName &&
+		left.primaryEmail === right.primaryEmail &&
+		left.displayName === right.displayName &&
+		left.formattedName === right.formattedName &&
+		left.givenName === right.givenName &&
+		left.familyName === right.familyName &&
+		left.serializedEmails === right.serializedEmails &&
+		left.serializedAttributes === right.serializedAttributes &&
+		left.externalId === right.externalId &&
+		left.active === right.active &&
+		left.updatedAt.getTime() === right.updatedAt.getTime()
+	);
+}
+
 export function patchSCIMUser(
 	authMiddleware: SCIMConnectionMiddleware,
 	identity: SCIMIdentityCoordinator,
 	projection: SCIMProjectionCoordinator,
+	patchLimits: ResolvedSCIMPatchOptions = DEFAULT_SCIM_PATCH_OPTIONS,
 ) {
 	return createAuthEndpoint(
 		"/scim/v2/Users/:userId",
 		{
 			method: "PATCH",
+			disableBody: true,
 			body: patchSCIMUserBodySchema,
 			query: scimAttributeProjectionQuerySchema.optional(),
 			metadata: defineSCIMEndpointMetadata({
@@ -1091,9 +1114,10 @@ export function patchSCIMUser(
 			const adapter: DBAdapter = ctx.context.adapter;
 			const query = ctx.query ?? {};
 			const attributeProjection = requireUserAttributeProjection(query);
+			const connection = ctx.context.scimConnection;
 			const scimUser = await findSCIMUser(
 				adapter,
-				ctx.context.scimConnection,
+				connection,
 				ctx.params.userId,
 			);
 			if (!scimUser) {
@@ -1102,7 +1126,49 @@ export function patchSCIMUser(
 				});
 			}
 
-			const connection = ctx.context.scimConnection;
+			// Validate and compute the PATCH delta before opening a transaction or locking the subject.
+			const initialAttributes = readSCIMUserAttributes(scimUser);
+			const initialPatch = applySCIMUserPatch(
+				scimUser,
+				ctx.body.Operations,
+				patchLimits,
+				initialAttributes,
+			);
+			const initialChangesState = scimUserPatchChangesState(
+				scimUser,
+				initialPatch,
+				initialAttributes,
+			);
+			if (initialChangesState) {
+				const initialUserNameKey = createUserNameKey(
+					connection.id,
+					initialPatch.userName.toLowerCase(),
+				);
+				const initialExternalIdKey = createExternalIdKey(
+					connection.id,
+					initialPatch.externalId,
+				);
+				await assertSCIMUserKeysAvailable(adapter, {
+					connectionId: connection.id,
+					userNameKey: initialUserNameKey,
+					externalIdKey: initialExternalIdKey,
+					excludeSCIMUserId: scimUser.id,
+				});
+				if (initialPatch.primaryEmail !== scimUser.primaryEmail) {
+					const initialSubject = await adapter.findOne<SCIMSubject>({
+						model: "scimSubject",
+						where: [{ field: "userId", value: scimUser.userId }],
+					});
+					if (initialSubject?.profileSourceId === scimUser.id) {
+						await assertBetterAuthEmailAvailable(
+							adapter,
+							initialPatch.primaryEmail,
+							scimUser.userId,
+						);
+					}
+				}
+			}
+
 			let attemptedUpdate:
 				| Parameters<typeof assertSCIMUserUpdateAvailable>[1]
 				| undefined;
@@ -1119,6 +1185,31 @@ export function patchSCIMUser(
 							throw createSCIMError("NOT_FOUND", {
 								detail: "SCIM User not found",
 							});
+						}
+						const sameAsInitial = scimUserMatchesSnapshot(
+							scimUser,
+							sourceBeforeLock,
+						);
+						let preLockPatch = initialPatch;
+						let preLockChangesState = initialChangesState;
+						if (!sameAsInitial) {
+							const preLockAttributes =
+								readSCIMUserAttributes(sourceBeforeLock);
+							preLockPatch = applySCIMUserPatch(
+								sourceBeforeLock,
+								ctx.body.Operations,
+								patchLimits,
+								preLockAttributes,
+							);
+							preLockChangesState = scimUserPatchChangesState(
+								sourceBeforeLock,
+								preLockPatch,
+								preLockAttributes,
+							);
+						}
+						if (!preLockChangesState) {
+							await fenceActiveSCIMConnection(trx, connection.id);
+							return sourceBeforeLock;
 						}
 						const subjectBeforeLock = await requireSCIMSubject(
 							trx,
@@ -1145,13 +1236,25 @@ export function patchSCIMUser(
 								detail: "The SCIM User identity changed concurrently",
 							});
 						}
-						const patch = applySCIMUserPatch(
-							currentSource,
-							ctx.body.Operations,
-						);
-						if (!scimUserPatchChangesState(currentSource, patch)) {
-							await fenceActiveSCIMConnection(trx, connection.id);
-							return currentSource;
+						let patch = preLockPatch;
+						if (!scimUserMatchesSnapshot(sourceBeforeLock, currentSource)) {
+							const currentAttributes = readSCIMUserAttributes(currentSource);
+							patch = applySCIMUserPatch(
+								currentSource,
+								ctx.body.Operations,
+								patchLimits,
+								currentAttributes,
+							);
+							if (
+								!scimUserPatchChangesState(
+									currentSource,
+									patch,
+									currentAttributes,
+								)
+							) {
+								await fenceActiveSCIMConnection(trx, connection.id);
+								return currentSource;
+							}
 						}
 						const userNameKey = createUserNameKey(
 							connection.id,
@@ -1261,6 +1364,7 @@ export function deleteSCIMUser(
 		"/scim/v2/Users/:userId",
 		{
 			method: "DELETE",
+			disableBody: true,
 			metadata: defineSCIMEndpointMetadata({
 				...HIDE_METADATA,
 				allowedMediaTypes: SCIM_REQUEST_MEDIA_TYPES,
