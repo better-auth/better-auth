@@ -56,6 +56,7 @@ import type { GrantType } from "./types/oauth";
 import { verificationValueSchema } from "./types/zod";
 import { pickClaims } from "./userinfo";
 import {
+	canSignIdTokens,
 	clientAllowsGrant,
 	decryptStoredClientSecret,
 	destructureCredentials,
@@ -1283,6 +1284,13 @@ async function createUserTokens(
 		});
 	}
 	const isJwtAccessToken = audienceClaim && !opts.disableJwtPlugin;
+	if (user && effectiveScopes.includes("openid") && !canSignIdTokens(opts)) {
+		throw new APIError("BAD_REQUEST", {
+			error_description:
+				"openid scope is not supported when ID tokens cannot be signed",
+			error: "invalid_scope",
+		});
+	}
 	// Without the JWT plugin, ID tokens are signed with the client secret, so
 	// a client whose secret is missing or hashed cannot receive one.
 	const isIdToken =
@@ -1719,7 +1727,7 @@ async function handleAuthorizationCodeGrant(
 			error: "invalid_scope",
 		});
 	}
-	validateClientScopes(client, scopes);
+	validateClientScopes(client, scopes, opts);
 
 	// Parse scopes from the authorization request
 	const requestedScopes =
@@ -2084,7 +2092,7 @@ async function handleRefreshTokenGrant(
 		}
 	}
 
-	validateClientScopes(client, requestedScopes ?? scopes);
+	validateClientScopes(client, requestedScopes ?? scopes, opts);
 
 	// A session-bound refresh token is never rotated, so presenting one that was
 	// revoked at sign-out is not replay and must not tear down the client's

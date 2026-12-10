@@ -155,7 +155,7 @@ async function exchangeOAuthDeviceCode(
 			if (record.oauthClientId !== authentication.client.clientId) {
 				tokenError("BAD_REQUEST", "invalid_grant", "Client ID mismatch");
 			}
-			validateClientScopes(authentication.client, scopes);
+			validateClientScopes(authentication.client, scopes, input.opts);
 			return {
 				ownershipWhere: {
 					field: "oauthClientId",

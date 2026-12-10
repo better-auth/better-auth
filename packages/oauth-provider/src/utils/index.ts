@@ -529,6 +529,16 @@ export function isClientSecretRecoverable(opts: OAuthOptions<Scope[]>) {
 }
 
 /**
+ * Whether the provider can sign ID tokens, either with the JWT plugin or with
+ * a recoverable client secret when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+export function canSignIdTokens(opts: OAuthOptions<Scope[]>) {
+	return !opts.disableJwtPlugin || isClientSecretRecoverable(opts);
+}
+
+/**
  * Decrypts a storedClientSecret for signing
  *
  * @internal
@@ -894,9 +904,18 @@ export function clientAllowsGrant(
  */
 export function validateClientScopes(
 	client: Pick<SchemaClient<Scope[]>, "scopes">,
-	scopes?: string[],
+	scopes: string[] | undefined,
+	opts: OAuthOptions<Scope[]>,
 ) {
-	if (!scopes || !client.scopes) return;
+	if (!scopes) return;
+	if (!canSignIdTokens(opts) && scopes.includes("openid")) {
+		throw new APIError("BAD_REQUEST", {
+			error_description:
+				"openid scope is not supported when ID tokens cannot be signed",
+			error: "invalid_scope",
+		});
+	}
+	if (!client.scopes) return;
 	const validScopes = new Set(client.scopes);
 	for (const scope of scopes) {
 		if (!validScopes.has(scope)) {
@@ -1012,7 +1031,7 @@ export async function validateClientCredentials(
 		}
 	}
 
-	validateClientScopes(client, scopes);
+	validateClientScopes(client, scopes, options);
 
 	// Enforce the client is registered for the requested grant type
 	if (grantType && !clientAllowsGrant(client, grantType)) {
