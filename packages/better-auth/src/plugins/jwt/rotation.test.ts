@@ -798,11 +798,11 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 		}
 	});
 
-	it("caps /jwks at MAX_PUBLISHED_KEYS plus each configured algorithm's live signing key without private material", async () => {
+	it("caps /jwks at MAX_PUBLISHED_KEYS plus each configured algorithm's live signing key, including a legacy key, without private material", async () => {
 		const jwtOptions = {
 			jwks: {
 				keyPairConfig: { alg: "RS256" },
-				keyPairConfigs: [{ alg: "ES256" }],
+				keyPairConfigs: [{ alg: "ES256" }, { alg: "EdDSA" }],
 				rotationInterval: 24 * 60 * 60,
 				gracePeriod: 30 * 24 * 60 * 60,
 			},
@@ -822,9 +822,15 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 			payload: { sub: "seed" },
 			signingAlgorithm: "ES256",
 		});
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+			signingAlgorithm: "EdDSA",
+		});
 		const seeded = await ctx.adapter.findMany<Jwk>({ model: "jwks" });
 		const primaryTemplate = seeded.find((k) => k.alg === "RS256")!;
 		const secondaryTemplate = seeded.find((k) => k.alg === "ES256")!;
+		const legacyTemplate = seeded.find((k) => k.alg === "EdDSA")!;
 		for (const row of seeded) {
 			await ctx.adapter.delete({
 				model: "jwks",
@@ -840,6 +846,17 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 				privateKey: secondaryTemplate.privateKey,
 				alg: secondaryTemplate.alg,
 				createdAt: new Date(now - (MAX_PUBLISHED_KEYS + 10) * 1000),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+		// Written before the `alg` column existed; its algorithm comes from the
+		// public key.
+		const legacySigner = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: legacyTemplate.publicKey,
+				privateKey: legacyTemplate.privateKey,
+				createdAt: new Date(now - (MAX_PUBLISHED_KEYS + 20) * 1000),
 				expiresAt: new Date(now + DAY),
 			},
 		});
@@ -863,15 +880,26 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 			}
 		}
 		newestPrimaryIds.reverse();
+		const legacyToken = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "legacy-user" },
+			signingAlgorithm: "EdDSA",
+		});
 
 		const findManySpy = vi.spyOn(ctx.adapter, "findMany");
 		try {
 			const jwks = await auth.api.getJwks();
-			expect(jwks.keys.length).toBe(MAX_PUBLISHED_KEYS + 1);
+			expect(jwks.keys.length).toBe(MAX_PUBLISHED_KEYS + 2);
 			expect(jwks.keys.map((k) => k.kid)).toEqual([
 				...newestPrimaryIds,
 				olderSecondary.id,
+				legacySigner.id,
 			]);
+			const { protectedHeader } = await jwtVerify(
+				legacyToken,
+				createLocalJWKSet(jwks),
+			);
+			expect(protectedHeader.kid).toBe(legacySigner.id);
 			const publishedIds = new Set(jwks.keys.map((k) => k.kid));
 			for (const droppedId of droppedPrimaryIds) {
 				expect(publishedIds.has(droppedId)).toBe(false);
