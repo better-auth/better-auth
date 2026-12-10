@@ -606,18 +606,27 @@ If `allowedRoles` is omitted, any organization member is accepted. Members with 
 
 #### `deriveEncryptionKey`
 
-Derives a key from the Better Auth secret for one purpose, so a value your plugin encrypts for that purpose cannot be decrypted as another. Pass a label unique to your plugin, and use the key with `symmetricEncrypt` and `symmetricDecrypt`.
+Derives a key from the Better Auth secret for one purpose, so a value your plugin encrypts for that purpose cannot be decrypted as another. Pass a label unique to your plugin, and use the key with `symmetricEncrypt` and `symmetricDecrypt`. In an endpoint, pass `ctx.context`.
 
 ```ts title="plugin.ts"
+import type { AuthContext } from "better-auth";
 import {
     deriveEncryptionKey,
     symmetricDecrypt,
     symmetricEncrypt,
 } from "better-auth/crypto";
 
-const key = deriveEncryptionKey(ctx.context.secretConfig, "my-plugin:api-token");
-const stored = await symmetricEncrypt({ key, data: apiToken });
-const decrypted = await symmetricDecrypt({ key, data: stored });
+const PURPOSE = "my-plugin:api-token";
+
+export function encryptApiToken(context: AuthContext, apiToken: string) {
+    const key = deriveEncryptionKey(context.secretConfig, PURPOSE);
+    return symmetricEncrypt({ key, data: apiToken });
+}
+
+export function decryptApiToken(context: AuthContext, stored: string) {
+    const key = deriveEncryptionKey(context.secretConfig, PURPOSE);
+    return symmetricDecrypt({ key, data: stored });
+}
 ```
 
 ## Creating a client plugin
