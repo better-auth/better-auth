@@ -1207,12 +1207,12 @@ describe("drizzle-adapter", () => {
 				capturedWhere.push(...clauses);
 				return Promise.resolve([]);
 			});
-			const db = {
+			const db: DB = {
 				_: { fullSchema: { user: userTable } },
 				select: vi.fn().mockReturnValue({
 					from: vi.fn().mockReturnValue(builder),
 				}),
-			} as any;
+			};
 			const adapter = adapterFactory(db, { provider })({
 				secret: defaultSecret,
 			});
@@ -1308,9 +1308,13 @@ describe("drizzle-adapter", () => {
 				model: "user",
 				where: [{ field: "name", operator: "contains", value: 42 }],
 			});
-			expect(compileWhere("sqlite", capturedWhere[0]!).params).toEqual([
-				"%42%",
-			]);
+			await adapter.findMany({
+				model: "user",
+				where: [{ field: "name", operator: "starts_with", value: true }],
+			});
+			expect(
+				capturedWhere.map((clause) => compileWhere("sqlite", clause).params),
+			).toEqual([["%42%"], ["true%"]]);
 
 			for (const invalid of [null, undefined, { nested: 1 }, ["a"]]) {
 				await expect(
