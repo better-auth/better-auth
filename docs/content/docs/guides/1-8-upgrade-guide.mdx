@@ -24,7 +24,7 @@ Some areas change behavior or types. Use this table to choose the sections that 
 | Verifies access tokens as a resource server  | [Resource servers](#resource-servers)                                                     |
 | Uses the device authorization plugin         | [Device authorization](#device-authorization)                                             |
 | Uses SAML SSO                                | [Enterprise SSO](#enterprise-sso)                                                         |
-| Uses passkeys, Electron, or Drizzle          | [Other plugins and adapters](#other-plugins-and-adapters)                                 |
+| Uses JWT, passkeys, Electron, or Drizzle     | [Other plugins and adapters](#other-plugins-and-adapters)                                 |
 
 ## Schema changes
 
@@ -719,6 +719,15 @@ A Better Auth 1.8 authorization server accepts only its issuer as the audience b
 
 ## Other plugins and adapters
 
+### JWT signing follows `keyPairConfig.alg`
+
+This applies if you use the JWT plugin with the built-in JWKS store and have a live key in the database whose algorithm differs from `jwks.keyPairConfig.alg` (default `EdDSA`). On the next signature without an explicit algorithm override, including OAuth provider ID tokens and `/token` responses, Better Auth now mints a key for `keyPairConfig.alg` instead of continuing to sign with the older key. Before, a key of another algorithm kept signing even after you changed `keyPairConfig.alg`, permanently when it had no expiration, which could leave ID tokens signed with an algorithm outside OpenID Connect discovery's `id_token_signing_alg_values_supported`.
+
+* Existing keys created with `rotationInterval` keep the `expiresAt` timestamp set at creation and stay published in the JWKS until `expiresAt` plus `gracePeriod`; keys without `expiresAt` stay published until removed, so tokens issued before the upgrade keep verifying.
+* Deployments with a custom `adapter.getJwks` keyring are unchanged. When `getJwks` has no live key for `keyPairConfig.alg`, Better Auth still signs with the newest live key it returns, and only mints through `createJwk` (using `adapter.createJwk` when provided) if `getJwks` returns no live key at all.
+
+**What to do:** check that `jwks.keyPairConfig.alg` matches the algorithm you want new tokens signed with before you upgrade. If you changed `keyPairConfig.alg` in the past while an older key kept signing, new tokens switch to the configured algorithm on upgrade. Make sure your verifiers accept both algorithms and refresh the JWKS on an unknown `kid`. See [Switching signing algorithms](/docs/plugins/jwt#switching-signing-algorithms).
+
 ### Passkeys enforce the user verification policy on sign-in
 
 The passkey plugin now applies `authenticatorSelection.userVerification` to authentication as well as registration. When it is `required`, a response without the user verification flag is rejected.
@@ -733,10 +742,10 @@ The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come 
 
 **What to do:**
 
-- Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
-- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
-- To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
-- Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
+* Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+* To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
+* To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
+* Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification
 

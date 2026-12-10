@@ -294,7 +294,10 @@ describe("signJWT — unpinned tokens stay on the primary algorithm", () => {
 		expect(await ctx.adapter.findMany<Jwk>({ model: "jwks" })).toEqual([]);
 	});
 
-	it("keeps signing with an existing key whose algorithm is not configured for pinning", async () => {
+	/**
+	 * @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata
+	 */
+	it("mints a key for keyPairConfig.alg instead of reusing a stored key of another algorithm", async () => {
 		const { auth } = await getTestInstance({
 			plugins: [jwt(options)],
 			logger: { level: "error" },
@@ -302,10 +305,78 @@ describe("signJWT — unpinned tokens stay on the primary algorithm", () => {
 		const ctx = asShim(await auth.$context);
 		const previous = await provisionKey(ctx, "ES256");
 
+		const tokenBefore = await signJWT(makeSignCtx(ctx), {
+			options: {
+				jwks: {
+					disablePrivateKeyEncryption: true,
+					keyPairConfig: { alg: "ES256" },
+				},
+			},
+			payload: { sub: "u-before", iat: Math.floor(Date.now() / 1000) },
+		});
+		expect(decodeProtectedHeader(tokenBefore)).toMatchObject({
+			alg: "ES256",
+			kid: previous.id,
+		});
+
 		const token = await signJWT(makeSignCtx(ctx), {
 			options,
 			payload: { sub: "u1", iat: Math.floor(Date.now() / 1000) },
 		});
-		expect(decodeProtectedHeader(token).kid).toBe(previous.id);
+		const header = decodeProtectedHeader(token);
+		expect(header.alg).toBe("RS256");
+		expect(header.kid).not.toBe(previous.id);
+
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ kid: previous.id, alg: "ES256" }),
+				expect.objectContaining({ kid: header.kid, alg: "RS256" }),
+			]),
+		);
+		await expect(
+			auth.api.verifyJWT({ body: { token: tokenBefore } }),
+		).resolves.toMatchObject({ payload: { sub: "u-before" } });
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "u1" } });
+	});
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata
+	 */
+	it("verifies both tokens when two concurrent first signs run after switching keyPairConfig.alg", async () => {
+		const es256Options = {
+			jwks: {
+				disablePrivateKeyEncryption: true,
+				keyPairConfig: { alg: "ES256" },
+			},
+		} as const;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(es256Options)],
+			logger: { level: "error" },
+		});
+		const ctx = asShim(await auth.$context);
+		const previous = await provisionKey(ctx, "EdDSA");
+		const payload = { sub: "u-concurrent", iat: Math.floor(Date.now() / 1000) };
+
+		const [firstToken, secondToken] = await Promise.all([
+			signJWT(makeSignCtx(ctx), { options: es256Options, payload }),
+			signJWT(makeSignCtx(ctx), { options: es256Options, payload }),
+		]);
+
+		const firstHeader = decodeProtectedHeader(firstToken);
+		const secondHeader = decodeProtectedHeader(secondToken);
+		expect(firstHeader.alg).toBe("ES256");
+		expect(secondHeader.alg).toBe("ES256");
+		expect(firstHeader.kid).not.toBe(previous.id);
+		expect(secondHeader.kid).not.toBe(previous.id);
+
+		await expect(
+			auth.api.verifyJWT({ body: { token: firstToken } }),
+		).resolves.toMatchObject({ payload: { sub: "u-concurrent" } });
+		await expect(
+			auth.api.verifyJWT({ body: { token: secondToken } }),
+		).resolves.toMatchObject({ payload: { sub: "u-concurrent" } });
 	});
 });

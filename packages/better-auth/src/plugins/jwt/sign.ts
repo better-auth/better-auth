@@ -65,7 +65,7 @@ type JWTPayloadWithOptional = {
  * Per-call signing overrides shared by `resolveSigningKey()` and `signJWT()`.
  *
  * Both fields are optional. When set, they shift key selection away from the
- * default "most recently created live key" behavior:
+ * default `keyPairConfig.alg` selection:
  *
  * - `signingKeyId` — load the exact JWKS row whose `id` equals this value
  *   (matches the JWS `kid` header). Throws if not found; never auto-mints
@@ -96,10 +96,12 @@ export interface SigningKeyOverrides {
  *
  * When `overrides.signingKeyId` or `overrides.signingAlgorithm` is set, key
  * selection follows the contract documented on {@link SigningKeyOverrides};
- * without overrides this returns the most recently created live key, falling
- * back to the primary `keyPairConfig.alg` when even that's absent so unpinned
- * tokens stay on the configured default algorithm even after extra algorithms
- * have been lazy-minted for audience pinning.
+ * without overrides this returns the most recently created live key matching
+ * `keyPairConfig.alg`, minting one for the built-in keyring when none exists
+ * so unpinned tokens follow configuration and OIDC discovery. A custom
+ * `adapter.getJwks` keyring falls back to its newest live key when none
+ * matches `keyPairConfig.alg`, and only mints through `createJwk` (using
+ * `adapter.createJwk` when provided) if `getJwks` returns no live key at all.
  */
 export async function resolveSigningKey(
 	ctx: GenericEndpointContext,
@@ -180,33 +182,19 @@ export async function resolveSigningKey(
 		}
 	} else {
 		// Unpinned tokens (ID tokens, session-bound access tokens issued
-		// without a `signingAlgorithm` override) must stay on the configured
-		// primary alg. Using the generic `getLatestKey()` here would let a
-		// lazy-minted `keyPairConfigs` row become the "newest" key once it's
-		// provisioned and silently flip unpinned tokens onto a different alg
-		// — race-dependent because access tokens and ID tokens issue in
-		// parallel in the OAuth provider flow. Pinning to
-		// `keyPairConfig.alg` keeps unpinned token alg stable across the
-		// lifetime of the deployment regardless of how many extra algs are
-		// provisioned for audience pinning. Falls back to `getLatestKey()`
-		// when no key with the primary alg exists yet (fresh deploy).
+		// without a `signingAlgorithm` override) follow the configured
+		// `keyPairConfig.alg`, matching what OIDC discovery advertises in
+		// `id_token_signing_alg_values_supported`. For the built-in keyring,
+		// falling through with `key = undefined` mints a key for `primaryAlg`
+		// while leaving older keys in the JWKS for verification. With a custom
+		// `adapter.getJwks` keyring, if no live key matches `primaryAlg`, fall
+		// back to its newest live key; only when `getJwks` returns no live key
+		// at all does execution fall through to `createJwk` (which calls
+		// `adapter.createJwk` when provided).
 		const primaryAlg = getDefaultKeyAlg(options);
 		key = await adapter.getLatestKeyByAlg(ctx, primaryAlg);
-		if (!key) {
-			const latest = await adapter.getLatestKey(ctx);
-			// A key lazy-minted for a pinned `keyPairConfigs` alg must not
-			// stand in for the primary key, or the first pinned call on an
-			// empty JWKS moves every unpinned token onto that alg. Falling
-			// through mints the primary key below. A custom `getJwks` keyring
-			// is operator-managed and may never return a minted key, so it
-			// keeps reusing its newest key.
-			const latestAlg = latest && getKeyAlg(latest, options);
-			const mintedForPinning =
-				!options?.adapter?.getJwks &&
-				latestAlg !== undefined &&
-				latestAlg !== primaryAlg &&
-				options?.jwks?.keyPairConfigs?.some((c) => c.alg === latestAlg);
-			key = mintedForPinning ? undefined : latest;
+		if (!key && options?.adapter?.getJwks) {
+			key = await adapter.getLatestKey(ctx);
 		}
 	}
 
