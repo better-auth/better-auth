@@ -3536,6 +3536,9 @@ describe("internal adapter test", async () => {
 		});
 	});
 
+	/**
+	 * @see https://better-auth.com/docs/reference/options#advanced
+	 */
 	describe("complete reads past defaultFindManyLimit", () => {
 		it("lists all active sessions from database fallback past defaultFindManyLimit", async () => {
 			const store = new Map<string, string>();

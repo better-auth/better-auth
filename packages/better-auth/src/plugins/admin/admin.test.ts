@@ -3235,6 +3235,9 @@ describe("adminRoles canonicalization and impersonation role trimming", () => {
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/reference/options#advanced
+ */
 describe("admin listUserSessions past defaultFindManyLimit", () => {
 	it("returns all user sessions past defaultFindManyLimit", async () => {
 		const { auth, db, signInWithTestUser } = await getTestInstance(
