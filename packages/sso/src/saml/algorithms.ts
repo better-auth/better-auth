@@ -244,7 +244,7 @@ export function validateSAMLSignatureAlgorithm(
 	}
 }
 
-export function validateSAMLDigestAlgorithm(
+function validateSAMLDigestAlgorithm(
 	algorithm: string | null | undefined,
 	options: AlgorithmValidationOptions = {},
 ): void {
@@ -445,6 +445,11 @@ export function validateSAMLEncryptionAlgorithms(
 	}
 }
 
+/**
+ * Validates signature and encryption algorithms together. Used by tests.
+ *
+ * @internal
+ */
 export function validateSAMLAlgorithms(
 	response: { sigAlg?: string | null; samlContent: string },
 	options?: AlgorithmValidationOptions,

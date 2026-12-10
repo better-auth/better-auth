@@ -7,8 +7,6 @@ export {
 	KeyEncryptionAlgorithm,
 	SignatureAlgorithm,
 	validateConfigAlgorithms,
-	validateSAMLAlgorithms,
-	validateSAMLDigestAlgorithm,
 	validateSAMLEncryptionAlgorithms,
 	validateSAMLSignatureAlgorithm,
 	validateSAMLXmlSignatureAlgorithms,
