@@ -540,6 +540,34 @@ describe("oauth metadata", async () => {
 				introspection_endpoint_auth_signing_alg_values_supported: ["ES256"],
 			});
 		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/11348
+		 */
+		it("should advertise Ed25519 by default for client assertions and DPoP proofs", async () => {
+			const { auth } = await createTestInstance();
+			const metadata = await auth.api.getOAuthServerConfig();
+			expect(metadata.dpop_signing_alg_values_supported).toContain("Ed25519");
+			expect(
+				metadata.token_endpoint_auth_signing_alg_values_supported,
+			).toContain("Ed25519");
+			expect(
+				metadata.introspection_endpoint_auth_signing_alg_values_supported,
+			).toContain("Ed25519");
+			expect(
+				metadata.revocation_endpoint_auth_signing_alg_values_supported,
+			).toContain("Ed25519");
+
+			const { auth: narrowAuth } = await createTestInstance({
+				oauthProviderConfig: {
+					dpop: { signingAlgorithms: ["Ed25519"] },
+				},
+			});
+			const narrowMetadata = await narrowAuth.api.getOAuthServerConfig();
+			expect(narrowMetadata.dpop_signing_alg_values_supported).toEqual([
+				"Ed25519",
+			]);
+		});
 	});
 
 	/**

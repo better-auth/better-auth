@@ -34,9 +34,6 @@ async function expectVerificationFailure(res: Response) {
 	expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
 }
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("verification records vetoed by a database hook", () => {
 	it("does not send a magic link that was not stored", async () => {
 		const { veto, databaseHooks } = vetoingHooks();

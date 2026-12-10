@@ -235,6 +235,17 @@ export type JWKOptions =
 			crv?: "Ed25519" | undefined;
 	  }
 	| {
+			/**
+			 * EdDSA with an Ed25519 key, under its fully specified name. Tokens
+			 * and the published JWK carry `alg: "Ed25519"`, which verifiers do
+			 * not treat as interchangeable with `EdDSA`.
+			 *
+			 * @see https://www.rfc-editor.org/rfc/rfc9864.html
+			 */
+			alg: "Ed25519";
+			crv?: never | undefined; // The curve is implied by the alg
+	  }
+	| {
 			alg: "ES256"; // ECDSA with P-256 curve
 			crv?: never | undefined; // Only one valid option, no need for crv
 	  }

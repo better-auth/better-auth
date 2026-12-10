@@ -18,6 +18,7 @@ import {
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import {
 	encodeDeterministicIdCandidates,
+	findAllPages,
 	isUniqueViolation,
 	isValueTooLong,
 } from "@better-auth/core/db/internal";
@@ -38,6 +39,8 @@ import {
 	assertValidUserInfo,
 	assertValidUserInfoSource,
 } from "../utils/validate-user-info";
+import { cleanupRecordWithoutTransaction } from "./cleanup";
+import { findExactAccountByKey, rowMatchesExactly } from "./exact-match";
 import {
 	getSessionDefaultFields,
 	parseSessionOutput,
@@ -118,6 +121,18 @@ export const createInternalAdapter = (
 		generateId: AuthContext["generateId"];
 	},
 ): InternalAdapter => {
+	const findAccountsByUserId = async (userId: string) =>
+		findAllPages<Account>(
+			await getCurrentAdapter(adapter),
+			{
+				model: "account",
+				where: [{ field: "userId", value: userId }],
+			},
+			{
+				defaultPageSize: ctx.options.advanced?.database?.defaultFindManyLimit,
+			},
+		);
+
 	const logger = ctx.logger;
 	const options = ctx.options;
 	const secondaryStorage = options.secondaryStorage;
@@ -676,6 +691,16 @@ export const createInternalAdapter = (
 					"account",
 					undefined,
 				);
+				if (!createdAccount) {
+					await cleanupRecordWithoutTransaction(
+						adapter,
+						"user",
+						createdUser.id,
+					);
+					throw new APIError("BAD_REQUEST", {
+						message: "Failed to create account",
+					});
+				}
 				return {
 					user: createdUser,
 					account: createdAccount,
@@ -757,15 +782,21 @@ export const createInternalAdapter = (
 				// The database holds every session, including ones whose cached copy
 				// failed to write, so list from it. Expired rows are skipped, as the
 				// cached list does.
-				const sessions = await (
-					await getCurrentAdapter(adapter)
-				).findMany<Session>({
-					model: "session",
-					where: [
-						{ field: "userId", value: userId },
-						{ field: "expiresAt", value: new Date(), operator: "gt" },
-					],
-				});
+				const now = new Date();
+				const sessions = await findAllPages<Session>(
+					await getCurrentAdapter(adapter),
+					{
+						model: "session",
+						where: [
+							{ field: "userId", value: userId },
+							{ field: "expiresAt", value: now, operator: "gt" },
+						],
+					},
+					{
+						defaultPageSize:
+							ctx.options.advanced?.database?.defaultFindManyLimit,
+					},
+				);
 				return sessions.map((session) =>
 					parseSessionOutput(ctx.options, session),
 				);
@@ -813,26 +844,31 @@ export const createInternalAdapter = (
 				return sessions;
 			}
 
-			const sessions = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Session>({
-				model: "session",
-				where: [
-					{
-						field: "userId",
-						value: userId,
-					},
-					...(options?.onlyActiveSessions
-						? [
-								{
-									field: "expiresAt",
-									value: new Date(),
-									operator: "gt",
-								} satisfies Where,
-							]
-						: []),
-				],
-			});
+			const now = new Date();
+			const sessions = await findAllPages<Session>(
+				await getCurrentAdapter(adapter),
+				{
+					model: "session",
+					where: [
+						{
+							field: "userId",
+							value: userId,
+						},
+						...(options?.onlyActiveSessions
+							? [
+									{
+										field: "expiresAt",
+										value: now,
+										operator: "gt",
+									} satisfies Where,
+								]
+							: []),
+					],
+				},
+				{
+					defaultPageSize: ctx.options.advanced?.database?.defaultFindManyLimit,
+				},
+			);
 			return sessions;
 		},
 		listUsers: async (
@@ -933,6 +969,9 @@ export const createInternalAdapter = (
 				id: _,
 				...rest
 			} = override || {};
+			const definedOverride = Object.fromEntries(
+				Object.entries(rest).filter(([, value]) => value !== undefined),
+			) as typeof rest;
 
 			// When secondary storage is the only store, the database adapter
 			// won't run, so we need to generate an id ourselves.
@@ -943,12 +982,16 @@ export const createInternalAdapter = (
 			}
 
 			// we're parsing default values for session additional fields
-			const defaultAdditionalFields = getSessionDefaultFields(options);
+			const defaultAdditionalFields = getSessionDefaultFields(
+				options,
+				definedOverride,
+			);
 			const data = {
+				...defaultAdditionalFields,
 				...(sessionId ? { id: sessionId } : {}),
 				ipAddress: headers ? getIP(headers, options) || "" : "",
 				userAgent: headers?.get("user-agent") || "",
-				...rest,
+				...definedOverride,
 				/**
 				 * If the user doesn't want to be remembered
 				 * set the session to expire in 1 day.
@@ -962,8 +1005,7 @@ export const createInternalAdapter = (
 				// todo: we should remove auto setting createdAt and updatedAt in the next major release, since the db generators already handle that
 				createdAt: rest.createdAt ?? new Date(),
 				updatedAt: new Date(),
-				...defaultAdditionalFields,
-				...(overrideAll ? rest : {}),
+				...(overrideAll ? definedOverride : {}),
 			} satisfies Partial<Session>;
 			if (secondaryStorage && isReservedSessionStorageKey(data.token)) {
 				throw new BetterAuthError(
@@ -1440,34 +1482,14 @@ export const createInternalAdapter = (
 			}
 		},
 		findAccountOwnerByKey: async ({ providerId, accountId }) => {
-			const accountsWithUsers = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Account & { user: User | null }>({
-				model: "account",
-				where: [
-					{
-						field: "providerId",
-						value: providerId,
-					},
-					{
-						field: "accountId",
-						value: accountId,
-					},
-				],
-				limit: 2,
-				join: {
-					user: true,
-				},
-			});
-			if (accountsWithUsers.length > 1) {
-				throw new BetterAuthError(
-					`Multiple accounts match the same accountId for provider ${JSON.stringify(providerId)}. Resolve duplicate account identities before continuing.`,
-				);
-			}
-			const accountWithUser = accountsWithUsers[0];
-			if (!accountWithUser) return null;
-			const { user, ...account } = accountWithUser;
-			return user
+			const account = await findExactAccountByKey(
+				await getCurrentAdapter(adapter),
+				{ providerId, accountId },
+				{ logger },
+			);
+			if (!account) return null;
+			const user = await findUser(account.userId);
+			return user && rowMatchesExactly(user, { id: account.userId })
 				? { kind: "owned" as const, user, account }
 				: { kind: "orphaned" as const, account };
 		},
@@ -1605,20 +1627,7 @@ export const createInternalAdapter = (
 				undefined,
 			);
 		},
-		findAccounts: async (userId: string) => {
-			const accounts = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Account>({
-				model: "account",
-				where: [
-					{
-						field: "userId",
-						value: userId,
-					},
-				],
-			});
-			return accounts;
-		},
+		findAccounts: findAccountsByUserId,
 		findCredentialAccount: async (userId: string) => {
 			return (await getCurrentAdapter(adapter)).findOne<Account>({
 				model: "account",
@@ -1630,43 +1639,13 @@ export const createInternalAdapter = (
 			});
 		},
 		findAccountByKey: async ({ providerId, accountId }) => {
-			const accounts = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Account>({
-				model: "account",
-				limit: 2,
-				where: [
-					{
-						field: "providerId",
-						value: providerId,
-					},
-					{
-						field: "accountId",
-						value: accountId,
-					},
-				],
-			});
-			if (accounts.length > 1) {
-				throw new BetterAuthError(
-					`Multiple accounts match the same accountId for provider ${JSON.stringify(providerId)}. Resolve duplicate account identities before continuing.`,
-				);
-			}
-			return accounts[0] ?? null;
+			return findExactAccountByKey(
+				await getCurrentAdapter(adapter),
+				{ providerId, accountId },
+				{ logger },
+			);
 		},
-		findAccountByUserId: async (userId: string) => {
-			const account = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Account>({
-				model: "account",
-				where: [
-					{
-						field: "userId",
-						value: userId,
-					},
-				],
-			});
-			return account;
-		},
+		findAccountByUserId: findAccountsByUserId,
 		updateAccount: async (id: string, data: Partial<Account>) => {
 			const account = await updateWithHooks<Account>(
 				data,
