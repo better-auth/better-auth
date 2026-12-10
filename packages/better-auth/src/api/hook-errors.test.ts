@@ -77,6 +77,12 @@ describe("hook error boundary on node:http", () => {
 		const endpointHandler = vi.fn(async () => ({ ok: true }));
 		const onError = vi.fn();
 		const responseStatuses: number[] = [];
+		const consoleError = vi
+			.spyOn(console, "error")
+			.mockImplementation(() => {});
+		onTestFinished(() => {
+			consoleError.mockRestore();
+		});
 
 		const plugin: BetterAuthPlugin = {
 			id: "throwing-on-request",
@@ -112,6 +118,8 @@ describe("hook error boundary on node:http", () => {
 		expect(endpointHandler).not.toHaveBeenCalled();
 		// The error response still runs through onResponse.
 		expect(responseStatuses).toEqual([500]);
+		// Only onAPIError reports the error.
+		expect(consoleError).not.toHaveBeenCalled();
 
 		const healthy = await fetch(`${baseURL}/api/auth/ok`, {
 			signal: AbortSignal.timeout(2000),
