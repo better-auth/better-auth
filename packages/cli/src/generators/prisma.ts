@@ -490,6 +490,53 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 								isAlreadyExist.array = fieldTypeParts.isArray || undefined;
 							}
 						}
+						// Earlier versions emitted list and Json fields that SQL Server
+						// rejects, and list literal defaults that text columns reject.
+						// Neither schema validated, so rewriting them loses nothing.
+						const storesListAsText =
+							provider === "sqlite" ||
+							provider === "mysql" ||
+							provider === "sqlserver";
+						if (
+							storesListAsText &&
+							fieldType &&
+							(attr.type === "string[]" ||
+								attr.type === "number[]" ||
+								attr.type === "json")
+						) {
+							if (
+								provider === "sqlserver" &&
+								(isAlreadyExist.array || isAlreadyExist.fieldType === "Json")
+							) {
+								isAlreadyExist.fieldType = "String";
+								isAlreadyExist.array = false;
+								isAlreadyExist.optional =
+									getFieldTypeParts(fieldType).isOptional;
+							}
+							const listLiteralDefault = isAlreadyExist.attributes?.find(
+								(attribute) =>
+									attribute.name === "default" &&
+									attribute.args?.[0]?.value instanceof Object &&
+									"type" in attribute.args[0].value &&
+									attribute.args[0].value.type === "array",
+							);
+							if (
+								listLiteralDefault &&
+								!isAlreadyExist.array &&
+								isAlreadyExist.fieldType === "String" &&
+								Array.isArray(attr.defaultValue)
+							) {
+								isAlreadyExist.attributes = isAlreadyExist.attributes?.filter(
+									(attribute) => attribute !== listLiteralDefault,
+								);
+								builder
+									.model(modelName)
+									.field(fieldName)
+									.attribute(
+										`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+									);
+							}
+						}
 						if (
 							provider === "mysql" &&
 							(attr.type === "string" || Array.isArray(attr.type)) &&

@@ -3305,3 +3305,82 @@ describe("Prisma scalar list fields by provider", () => {
 		expect(schema.code).toMatch(/scores\s+Int\[\]/);
 	});
 });
+
+describe("Prisma list and JSON fields from earlier generated schemas", () => {
+	const fieldsOptions = (
+		provider: "sqlite" | "mysql" | "sqlserver",
+	): BetterAuthOptions => ({
+		database: prismaAdapter({}, { provider }),
+		user: {
+			additionalFields: {
+				tags: { type: "string[]", defaultValue: ["a", "b"] },
+				scores: { type: "number[]", required: false },
+				settings: { type: "json", required: false },
+			},
+		},
+	});
+
+	const regenerateFrom = async (
+		provider: "sqlite" | "mysql" | "sqlserver",
+		toEarlierOutput: (code: string) => string,
+	) => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-lists-"));
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const options = fieldsOptions(provider);
+		const generate = () =>
+			generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+		try {
+			const current = await generate();
+			const earlier = toEarlierOutput(current.code!);
+			expect(earlier).not.toBe(current.code);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), earlier);
+			return await generate();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	};
+
+	it("replaces sqlserver list and Json fields with String", async () => {
+		const updated = await regenerateFrom("sqlserver", (code) =>
+			code
+				.replace(
+					/(\btags\s+)String\s+@default\([^\n]*\)/,
+					'$1String[] @default(["a", "b"])',
+				)
+				.replace(/(\bscores\s+)String\?/, "$1Int[]")
+				.replace(/(\bsettings\s+)String\?/, "$1Json?"),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(
+			/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+		);
+		expect(updated.code).toMatch(/scores\s+String\?/);
+		expect(updated.code).toMatch(/settings\s+String\?/);
+		expect(updated.code).not.toMatch(/String\[\]|Int\[\]|\bJson\b/);
+	});
+
+	it.each(["sqlite", "mysql"] as const)(
+		"replaces list literal defaults with JSON strings for %s",
+		async (provider) => {
+			const updated = await regenerateFrom(provider, (code) =>
+				code.replace(
+					/(\btags\s+String)\s+@default\([^\n]*\)/,
+					'$1 @default(["a", "b"])',
+				),
+			);
+
+			expect(updated.overwrite).toBe(true);
+			expect(updated.code).toMatch(
+				/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+			);
+		},
+	);
+});
