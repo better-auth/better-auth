@@ -10,6 +10,7 @@ import type { JSONWebKeySet } from "jose";
 import {
 	createLocalJWKSet,
 	decodeJwt,
+	decodeProtectedHeader,
 	exportJWK,
 	generateKeyPair,
 	importJWK,
@@ -256,6 +257,17 @@ describe("jwt", async () => {
 		},
 		{
 			keyPairConfig: {
+				alg: "Ed25519",
+			},
+			expectedOutcome: {
+				ec: "OKP",
+				length: 43,
+				crv: "Ed25519",
+				alg: "Ed25519",
+			},
+		},
+		{
+			keyPairConfig: {
 				alg: "ES256",
 			},
 			expectedOutcome: {
@@ -497,6 +509,9 @@ describe.for([
 	{
 		alg: "EdDSA",
 		crv: "Ed25519",
+	},
+	{
+		alg: "Ed25519",
 	},
 	{
 		alg: "ES256",
@@ -1215,6 +1230,70 @@ describe("jwt - JWKS output", async () => {
 			alg: "EdDSA",
 			crv: "Ed25519",
 		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11348
+ * @see https://www.rfc-editor.org/rfc/rfc9864.html
+ */
+describe("jwt - fully specified Ed25519 algorithm", async () => {
+	const { auth } = await getTestInstance({
+		plugins: [
+			jwt({
+				jwks: {
+					keyPairConfig: { alg: "Ed25519" },
+					disablePrivateKeyEncryption: true,
+				},
+			}),
+		],
+	});
+
+	it("signs with alg Ed25519 and publishes an Ed25519 key", async () => {
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+		const jwks = await auth.api.getJwks();
+
+		expect(jwks.keys).toHaveLength(1);
+		expect(jwks.keys[0]).toMatchObject({
+			alg: "Ed25519",
+			kty: "OKP",
+			crv: "Ed25519",
+		});
+		const { protectedHeader } = await jwtVerify(
+			token,
+			createLocalJWKSet(jwks),
+			{ algorithms: ["Ed25519"] },
+		);
+		expect(protectedHeader).toMatchObject({
+			alg: "Ed25519",
+			kid: jwks.keys[0]!.kid,
+		});
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "u1" } });
+	});
+
+	it("verifyJWT rejects an EdDSA-labelled token signed by an Ed25519 key", async () => {
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+		const kid = decodeProtectedHeader(token).kid!;
+		const ctx = await auth.$context;
+		const stored = await ctx.adapter.findOne<Jwk>({
+			model: "jwks",
+			where: [{ field: "id", value: kid }],
+		});
+		const privateKey = await importJWK(JSON.parse(stored!.privateKey), "EdDSA");
+		const relabeled = await new SignJWT(decodeJwt(token))
+			.setProtectedHeader({ alg: "EdDSA", kid })
+			.sign(privateKey);
+
+		expect(stored?.alg).toBe("Ed25519");
+		await expect(
+			auth.api.verifyJWT({ body: { token: relabeled } }),
+		).resolves.toEqual({ payload: null });
 	});
 });
 
