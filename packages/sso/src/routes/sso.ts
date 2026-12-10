@@ -1198,7 +1198,7 @@ export const signInSSO = (options?: SSOOptions) => {
 					} else {
 						// Search all providers for a comma-separated or parent domain
 						// match. An unverified match only reports why sign-in failed, so
-						// it must not hide a verified provider for the same domain.
+						// it must not hide a verified provider on this page.
 						const allProviders = await ctx.context.adapter.findMany<
 							SSOProvider<SSOOptions>
 						>({
