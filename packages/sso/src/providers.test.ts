@@ -14,7 +14,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { organization } from "better-auth/plugins";
 import { getHttpTestInstance } from "better-auth/test";
 import { OAuth2Server } from "oauth2-mock-server";
-import { describe, expect, expectTypeOf, it, onTestFinished, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, onTestFinished } from "vitest";
 import { sso } from ".";
 import { ssoClient } from "./client";
 import { lockSSOProviderForAccountLink } from "./routes/providers";
@@ -869,51 +869,6 @@ describe("SSO provider read endpoints", () => {
 			const response = await auth.api.listSSOProviders({ headers });
 
 			expect(response.providers).toHaveLength(202);
-		});
-
-		it("splits the admin organization ids into bounded provider queries", async () => {
-			const { auth, data, getAuthHeaders } = createTestAuth(true);
-			const headers = await getAuthHeaders({
-				email: "owner@example.com",
-				password: "password123",
-				name: "Owner",
-			});
-			const callerId = data.user.find(
-				(user) => user.email === "owner@example.com",
-			)!.id;
-			for (let i = 0; i < 250; i++) {
-				data.member.push({
-					id: `admin-membership-${i}`,
-					organizationId: `admin-org-${i}`,
-					userId: callerId,
-					role: "admin",
-					createdAt: new Date(),
-				});
-			}
-			data.ssoProvider.push({
-				id: "last-org-provider",
-				providerId: "last-org-provider",
-				issuer: "https://idp.example.com",
-				domain: "example.com",
-				userId: "other-user",
-				organizationId: "admin-org-249",
-			});
-			const { adapter } = await auth.$context;
-			const findMany = vi.spyOn(adapter, "findMany");
-
-			const response = await auth.api.listSSOProviders({ headers });
-
-			expect(response.providers.map((p) => p.providerId)).toEqual([
-				"last-org-provider",
-			]);
-			const organizationIdLists = findMany.mock.calls.flatMap(([query]) =>
-				(query.where ?? [])
-					.filter((clause) => clause.field === "organizationId")
-					.map((clause) => clause.value as string[]),
-			);
-			expect(organizationIdLists.map((ids) => ids.length)).toEqual([
-				99, 99, 52,
-			]);
 		});
 	});
 

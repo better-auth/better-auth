@@ -3,6 +3,7 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBFieldAttribute } from "@better-auth/core/db";
+import { chunkArray, findAllPages } from "@better-auth/core/db/internal";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import type { AuthContext } from "better-auth";
 import {
@@ -12,7 +13,6 @@ import {
 } from "better-auth/api";
 import * as z from "zod";
 import { DEFAULT_MAX_SAML_METADATA_SIZE } from "../constants";
-import { findAllRows } from "../find-all";
 import {
 	DiscoveryError,
 	mapDiscoveryErrorToAPIError,
@@ -447,19 +447,23 @@ async function isOrgAdmin(
 	return member ? hasOrgAdminRole(member) : false;
 }
 
-// 99 ids plus the bound LIMIT fit Cloudflare D1's 100 parameters per statement.
-const ORGANIZATION_ID_BATCH_SIZE = 99;
-
 async function batchCheckOrgAdmin(
 	ctx: {
 		context: AuthContext;
 	},
 	userId: string,
 ): Promise<Set<string>> {
-	const members = await findAllRows<Member>(ctx.context.adapter, {
-		model: "member",
-		where: [{ field: "userId", value: userId }],
-	});
+	const members = await findAllPages<Member>(
+		ctx.context.adapter,
+		{
+			model: "member",
+			where: [{ field: "userId", value: userId }],
+		},
+		{
+			defaultPageSize:
+				ctx.context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
 
 	const adminOrgIds = new Set<string>();
 	for (const member of members) {
@@ -568,12 +572,15 @@ export const listSSOProviders = (options?: SSOOptions) => {
 		async (ctx) => {
 			const userId = ctx.context.session.user.id;
 
-			const userProviders = await findAllRows<SSOProviderRecord>(
+			const defaultPageSize =
+				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const userProviders = await findAllPages<SSOProviderRecord>(
 				ctx.context.adapter,
 				{
 					model: "ssoProvider",
 					where: [{ field: "userId", value: userId }],
 				},
+				{ defaultPageSize },
 			);
 
 			let accessibleProviders = userProviders;
@@ -581,27 +588,23 @@ export const listSSOProviders = (options?: SSOOptions) => {
 			if (ctx.context.hasPlugin("organization")) {
 				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId);
 
-				const adminOrgIdList = [...adminOrgIds];
 				const orgAccessibleProviders: SSOProviderRecord[] = [];
-				for (
-					let start = 0;
-					start < adminOrgIdList.length;
-					start += ORGANIZATION_ID_BATCH_SIZE
-				) {
+				for (const organizationIds of chunkArray([...adminOrgIds])) {
 					orgAccessibleProviders.push(
-						...(await findAllRows<SSOProviderRecord>(ctx.context.adapter, {
-							model: "ssoProvider",
-							where: [
-								{
-									field: "organizationId",
-									value: adminOrgIdList.slice(
-										start,
-										start + ORGANIZATION_ID_BATCH_SIZE,
-									),
-									operator: "in",
-								},
-							],
-						})),
+						...(await findAllPages<SSOProviderRecord>(
+							ctx.context.adapter,
+							{
+								model: "ssoProvider",
+								where: [
+									{
+										field: "organizationId",
+										value: organizationIds,
+										operator: "in",
+									},
+								],
+							},
+							{ defaultPageSize },
+						)),
 					);
 				}
 
