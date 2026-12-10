@@ -12,7 +12,6 @@ import {
 	transactionsTestSuite,
 	uuidTestSuite,
 } from "../adapter-factory";
-import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 import { pushDrizzleSchema } from "../drizzle-adapter/push-drizzle-schema";
 import { generateDrizzleSchema, resetGenerationCount } from "./generate-schema";
 
@@ -80,7 +79,6 @@ const { execute } = await testAdapter({
 				"findOne - eq with mode sensitive (default) should not match different case": true,
 			},
 		}),
-		ssoDomainLookupTestSuite(),
 	],
 	async onFinish() {
 		await mysqlDB.end();

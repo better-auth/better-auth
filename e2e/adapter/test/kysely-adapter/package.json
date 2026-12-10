@@ -9,7 +9,6 @@
     "@better-auth/core": "workspace:*",
     "@better-auth/kysely-adapter": "workspace:*",
     "@better-auth/scim": "workspace:*",
-    "@better-auth/sso": "workspace:*",
     "@better-auth/test-utils": "workspace:*",
     "better-auth": "workspace:*"
   }

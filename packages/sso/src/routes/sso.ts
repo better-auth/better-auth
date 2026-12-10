@@ -80,12 +80,7 @@ import {
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
-import {
-	domainMatches,
-	parseProviderDomains,
-	safeJsonParse,
-	validateEmailDomain,
-} from "../utils";
+import { domainMatches, safeJsonParse, validateEmailDomain } from "../utils";
 import { getVerificationIdentifier } from "./domain-verification";
 import {
 	assertSAMLIdentityProviderAuthority,
@@ -120,9 +115,6 @@ const BUILT_IN_ACCOUNT_PROVIDER_IDS = [
 	"anonymous",
 	"siwe",
 ] as const;
-
-const SSO_PROVIDER_PAGE_SIZE = 100;
-const MAX_DOMAIN_SUFFIXES = 8;
 
 /**
  * Builds the OIDC redirect URI. Uses the shared `redirectURI` option
@@ -1123,105 +1115,31 @@ export const signInSSO = (options?: SSOOptions) => {
 						}),
 					);
 				} else if (domain) {
-					// Scan the default page in JS first: `domainMatches` ignores case on
-					// every adapter, while some Prisma connectors drop `mode:
-					// "insensitive"`. Only past a full page, run bounded suffix queries.
-					// An unusable match is kept only to report why sign-in failed.
-					let fallback: SSOProvider<SSOOptions> | null = null;
+					// For domain lookup, support comma-separated domains
+					// First try exact match (fast path)
 					const exactMatch = await ctx.context.adapter.findOne<
 						SSOProvider<SSOOptions>
 					>({
 						model: "ssoProvider",
 						where: [{ field: "domain", value: domain }],
 					});
-					if (exactMatch) {
-						if (isUsable(exactMatch)) {
-							provider = parseProvider(exactMatch);
-						} else {
-							fallback = exactMatch;
-						}
-					}
-					if (!provider) {
-						const providers = await ctx.context.adapter.findMany<
+					if (exactMatch && isUsable(exactMatch)) {
+						provider = parseProvider(exactMatch);
+					} else {
+						// Search all providers for a comma-separated or parent domain
+						// match. An unverified match only reports why sign-in failed, so
+						// it must not hide a verified provider for the same domain.
+						const allProviders = await ctx.context.adapter.findMany<
 							SSOProvider<SSOOptions>
 						>({
 							model: "ssoProvider",
 						});
-						const pageMatches = providers.filter((p) =>
+						const matches = allProviders.filter((p) =>
 							domainMatches(domain, p.domain),
 						);
-						const usablePageMatch = pageMatches.find(isUsable);
-						if (usablePageMatch) {
-							provider = parseProvider(usablePageMatch);
-						} else {
-							fallback ??= pageMatches[0] ?? null;
-							if (
-								providers.length >=
-								(ctx.context.options.advanced?.database?.defaultFindManyLimit ??
-									SSO_PROVIDER_PAGE_SIZE)
-							) {
-								const search = domain.trim().toLowerCase();
-								const rawLabels = search.split(".");
-								if (
-									search &&
-									!/[%_\\]/.test(search) &&
-									rawLabels.every(Boolean)
-								) {
-									const labels = rawLabels.slice(-MAX_DOMAIN_SUFFIXES);
-									for (let i = 0; i < labels.length; i++) {
-										const suffix = labels.slice(i).join(".");
-										const candidates = await ctx.context.adapter.findMany<
-											SSOProvider<SSOOptions>
-										>({
-											model: "ssoProvider",
-											where: [
-												{
-													field: "domain",
-													operator: "starts_with",
-													value: suffix,
-													mode: "insensitive",
-													connector: "OR",
-												},
-												...[",", " ", "\t", "\n", "\r", "/", "@"].map(
-													(separator) => ({
-														field: "domain",
-														operator: "contains" as const,
-														value: `${separator}${suffix}`,
-														mode: "insensitive" as const,
-														connector: "OR" as const,
-													}),
-												),
-												// Must stay last: the memory adapter folds clauses left
-												// to right, so only this position gives
-												// `(OR group) AND domainVerified` on every adapter.
-												...(options?.domainVerification?.enabled
-													? [
-															{
-																field: "domainVerified",
-																value: true,
-															},
-														]
-													: []),
-											],
-											sortBy: { field: "providerId", direction: "asc" },
-											limit: SSO_PROVIDER_PAGE_SIZE,
-										});
-										const matchingProvider = candidates.find(
-											(p) =>
-												parseProviderDomains(p.domain)?.includes(suffix) &&
-												isUsable(p),
-										);
-										if (matchingProvider) {
-											provider = parseProvider(matchingProvider);
-											break;
-										}
-									}
-								}
-							}
-						}
-					}
-					if (!provider && fallback) {
-						provider = parseProvider(fallback);
+						provider = parseProvider(
+							matches.find(isUsable) ?? exactMatch ?? matches[0] ?? null,
+						);
 					}
 				}
 			}

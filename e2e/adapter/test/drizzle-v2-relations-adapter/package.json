@@ -8,7 +8,6 @@
   "devDependencies": {
     "@better-auth/core": "workspace:*",
     "@better-auth/drizzle-adapter": "workspace:*",
-    "@better-auth/sso": "workspace:*",
     "@better-auth/test-utils": "workspace:*",
     "better-auth": "workspace:*",
     "drizzle-orm": "1.0.0-rc.6",

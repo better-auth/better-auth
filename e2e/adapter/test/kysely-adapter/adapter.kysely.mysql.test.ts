@@ -16,7 +16,6 @@ import {
 } from "../adapter-factory";
 import { compoundIndexTestSuite } from "../adapter-factory/compound-index-test-suite";
 import { emailLookupTestSuite } from "../adapter-factory/email-lookup-test-suite";
-import { ssoDomainLookupTestSuite } from "../adapter-factory/sso-domain-lookup-test-suite";
 
 const mysqlDB = createPool({
 	uri: "mysql://user:password@localhost:3307/better_auth",
@@ -154,7 +153,6 @@ const { execute } = await testAdapter({
 				"findOne - eq with mode sensitive (default) should not match different case": true,
 			},
 		}),
-		ssoDomainLookupTestSuite(),
 		compoundIndexTestSuite({
 			async rerunMigrations(options) {
 				const migrations = await getMigrations({
