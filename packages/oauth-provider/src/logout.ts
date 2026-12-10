@@ -271,17 +271,16 @@ async function prepareBackchannelLogoutPlan(
 		for (const t of refreshTokens) affectedClientIds.add(t.clientId);
 		if (affectedClientIds.size === 0) return null;
 
-		const clients = await adapter.findMany<SchemaClient<Scope[]>>({
-			model: "oauthClient",
-			where: [
-				{
-					field: "clientId",
-					operator: "in",
-					value: Array.from(affectedClientIds),
-				},
-			],
-			limit: affectedClientIds.size,
-		});
+		const clients: SchemaClient<Scope[]>[] = [];
+		for (const clientIds of inBatches(Array.from(affectedClientIds))) {
+			clients.push(
+				...(await adapter.findMany<SchemaClient<Scope[]>>({
+					model: "oauthClient",
+					where: [{ field: "clientId", operator: "in", value: clientIds }],
+					limit: clientIds.length,
+				})),
+			);
+		}
 
 		// Access tokens are always revoked (OP hardening). Refresh tokens follow
 		// §2.7: revoke unless `offline_access` was granted. The non-offline_access
@@ -332,6 +331,18 @@ async function prepareBackchannelLogoutPlan(
 }
 
 /**
+ * Ids sent in one `in` query. Keeps the bound parameters well below database
+ * limits such as SQLite's 999 and SQL Server's 2,100.
+ */
+const ID_BATCH_SIZE = 100;
+
+function* inBatches(ids: string[]): Generator<string[]> {
+	for (let start = 0; start < ids.length; start += ID_BATCH_SIZE) {
+		yield ids.slice(start, start + ID_BATCH_SIZE);
+	}
+}
+
+/**
  * Apply a prepared logout plan after the session deletion succeeds. Core runs
  * `session.delete.after` after the row is consumed and, for transactional
  * callers, only after the transaction commits.
@@ -342,21 +353,21 @@ async function applyBackchannelLogoutPlan(
 ): Promise<void> {
 	const revokedAt = new Date();
 	const adapter = await getCurrentAdapter(ctx.context.adapter);
+	const revoke = async (
+		model: "oauthAccessToken" | "oauthRefreshToken",
+		ids: string[],
+	) => {
+		for (const batch of inBatches(ids)) {
+			await adapter.updateMany({
+				model,
+				where: [{ field: "id", operator: "in", value: batch }],
+				update: { revoked: revokedAt },
+			});
+		}
+	};
 	const revocations = await Promise.allSettled([
-		plan.accessTokenIds.length > 0
-			? adapter.updateMany({
-					model: "oauthAccessToken",
-					where: [{ field: "id", operator: "in", value: plan.accessTokenIds }],
-					update: { revoked: revokedAt },
-				})
-			: Promise.resolve(),
-		plan.refreshTokenIds.length > 0
-			? adapter.updateMany({
-					model: "oauthRefreshToken",
-					where: [{ field: "id", operator: "in", value: plan.refreshTokenIds }],
-					update: { revoked: revokedAt },
-				})
-			: Promise.resolve(),
+		revoke("oauthAccessToken", plan.accessTokenIds),
+		revoke("oauthRefreshToken", plan.refreshTokenIds),
 	]);
 	// The refresh grant and introspection check the session at use, but
 	// operators still need a signal when this revocation fails.

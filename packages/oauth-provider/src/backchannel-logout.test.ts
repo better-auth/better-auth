@@ -1233,6 +1233,80 @@ describe("oauth back-channel logout — complete reads beyond defaultFindManyLim
 		);
 	});
 
+	it("revokes hundreds of tokens on one session in bounded queries", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						scopes: ["openid", "email", "profile", "offline_access"],
+					}),
+					jwt(),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [oauthProviderClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const session = await auth.api.getSession({ headers });
+		const ctx = await auth.$context;
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [`${rp.url}/callback`],
+				application_type: "native",
+				token_endpoint_auth_method: "client_secret_post",
+				skip_consent: true,
+				enable_end_session: true,
+				backchannel_logout_uri: `${rp.publicUrl}/logout/backchannel`,
+			},
+		});
+		const tokenCount = 250;
+		const expiresAt = new Date(Date.now() + 60_000);
+		for (const model of ["oauthAccessToken", "oauthRefreshToken"]) {
+			for (let i = 0; i < tokenCount; i++) {
+				await ctx.adapter.create({
+					model,
+					data: {
+						token: `${model}-${i}`,
+						clientId: oauthClient.client_id,
+						sessionId: session!.session.id,
+						userId: session!.user.id,
+						scopes: ["openid"],
+						expiresAt,
+						createdAt: new Date(),
+						revoked: null,
+					},
+				});
+			}
+		}
+		const findMany = vi.spyOn(ctx.adapter, "findMany");
+		const updateMany = vi.spyOn(ctx.adapter, "updateMany");
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		for (const model of ["oauthAccessToken", "oauthRefreshToken"]) {
+			const rows = await ctx.adapter.findMany<{ revoked?: Date | null }>({
+				model,
+				where: [{ field: "userId", value: session!.user.id }],
+				limit: 1000,
+			});
+			expect(rows).toHaveLength(tokenCount);
+			expect(rows.every((row) => row.revoked instanceof Date)).toBe(true);
+		}
+		expect(rp.received).toHaveLength(1);
+		const inListSizes = [...findMany.mock.calls, ...updateMany.mock.calls]
+			.flatMap(([query]) => query.where ?? [])
+			.filter((clause) => clause.operator === "in")
+			.map((clause) => (clause.value as string[]).length);
+		expect(inListSizes.length).toBeGreaterThan(0);
+		expect(Math.max(...inListSizes)).toBeLessThanOrEqual(100);
+	});
+
 	it("keeps already-revoked token timestamps and revokes every live token beyond defaultFindManyLimit", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(
 			{
