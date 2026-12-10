@@ -174,7 +174,7 @@ npx prisma migrate dev --name add-better-auth
 npx prisma generate
 ```
 
-On SQL Server, `generate` adds `@db.NVarChar(Max)` to new text fields, except IDs, references, and fields that are unique, indexed, or sortable. It does not widen fields already in your schema. A bare `String` field holds at most 1,000 characters, and OAuth tokens can be longer, especially with [`encryptOAuthTokens`](/docs/reference/options#encryptoauthtokens). If your `Account` model has bare `accessToken`, `refreshToken`, or `idToken` fields, add `@db.NVarChar(Max)` to them, then create and apply a migration.
+On SQL Server, `generate` adds `@db.NVarChar(Max)` to new text, list, and JSON fields, except IDs, references, and fields that are unique, indexed, or sortable. It does not widen existing `String` fields in your schema. A bare `String` field holds at most 1,000 characters, and OAuth tokens can be longer, especially with [`encryptOAuthTokens`](/docs/reference/options#encryptoauthtokens). If your `Account` model has bare `accessToken`, `refreshToken`, or `idToken` fields, add `@db.NVarChar(Max)` to them, then create and apply a migration.
 
 ## Joins
 
