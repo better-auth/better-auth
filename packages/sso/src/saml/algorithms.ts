@@ -296,6 +296,11 @@ export function validateSAMLEncryptionAlgorithms(
 	}
 }
 
+/**
+ * Validates signature and encryption algorithms together. Used by tests.
+ *
+ * @internal
+ */
 export function validateSAMLAlgorithms(
 	response: { sigAlg?: string | null; samlContent: string },
 	options?: AlgorithmValidationOptions,
