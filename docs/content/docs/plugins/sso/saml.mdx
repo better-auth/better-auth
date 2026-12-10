@@ -120,6 +120,8 @@ The generated SP metadata has no signing certificate. Give the IdP the certifica
 
 Encrypting assertions stops anyone who sees the response on its way through the browser from reading the user's attributes. To decrypt encrypted assertions, set `idpMetadata.isAssertionEncrypted: true` and pass the decryption key in `spMetadata.encPrivateKey`, with `encPrivateKeyPass` when the key is encrypted. The default is `false`. The generated SP metadata has no encryption certificate. Either give the IdP the certificate that matches `encPrivateKey` directly, or supply your own `spMetadata.metadata` with an encryption `KeyDescriptor`.
 
+Better Auth checks key-encryption and data-encryption algorithms against `saml.algorithms` before decryption uses `encPrivateKey`. With the default `onDeprecated: "warn"`, RSA 1.5 and 3DES log a warning and proceed; set `onDeprecated: "reject"` to block them before the private key is touched. See [Algorithm validation](/docs/plugins/sso/saml-security#algorithm-validation).
+
 Signing and decryption keys in a registered `samlConfig` are stored unencrypted in the `ssoProvider.samlConfig` column. Anyone who can read that column can sign requests as your SP and decrypt its assertions. To keep a key out of the database, define the provider in [`defaultSSO`](/docs/plugins/sso#configure-providers-in-code).
 
 ## Signing certificates and rotation
@@ -178,7 +180,7 @@ The ACS URL, `{baseURL}/sso/saml2/sp/acs/{providerId}`, accepts GET and POST. Be
 
 To keep an ACS URL the IdP already posts to, list it as an HTTP-POST `AssertionConsumerService` in `spMetadata.metadata` and forward its POST requests to the ACS route.
 
-The IdP must send an `AudienceRestriction` that contains the SP entity ID, or `samlConfig.audience` when set ([Core §2.5.1.4](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf)). The bearer `Recipient`, and the response `Destination` when present, must match one of the provider's ACS URLs, and the bearer `SubjectConfirmationData` must carry a `NotOnOrAfter` ([Profiles §4.1.4.2](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)).
+The IdP must send an assertion with a non-empty `ID` attribute ([Core §2.3.3](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf)), at most one `Conditions` element ([Core §2.5](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf)), and an `AudienceRestriction` that contains the SP entity ID, or `samlConfig.audience` when set ([Core §2.5.1.4](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf)). The bearer `Recipient`, and the response `Destination` when present, must match one of the provider's ACS URLs, and the bearer `SubjectConfirmationData` must carry a `NotOnOrAfter` ([Profiles §4.1.4.2](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)). For SP-initiated sign-in, Better Auth validates the `InResponseTo` on the verified assertion's bearer `SubjectConfirmationData`, and uses the response's `InResponseTo` only when the confirmation has none.
 
 After sign-in, Better Auth redirects users to the first of these that is set:
 
@@ -235,7 +237,7 @@ To log users out of the IdP and your app together, set `saml.enableSingleLogout:
 Your IdP must publish a `SingleLogoutService`, in its metadata XML or in `idpMetadata.singleLogoutService`. When you sign users out through `/sign-out`, Better Auth also removes the stored SAML session. These plugin options tune logout:
 
 * `saml.wantLogoutRequestSigned` requires signed LogoutRequests from the IdP, and `saml.wantLogoutResponseSigned` requires signed LogoutResponses. Both default to `false`. Enable each one when your IdP signs that message type.
-* `saml.logoutRequestTTL` (default 5 minutes) limits how long a logout request stays valid.
+* `saml.logoutRequestTTL` (default 5 minutes) limits how long a logout request stays valid. `saml.clockSkew` also applies to `LogoutRequest` `NotOnOrAfter` checks.
 
 The client plugin does not expose SP-initiated logout, and the endpoint accepts only JSON. To start it from the browser, add a server route that a form POSTs to, and forward the request to `auth.handler` as JSON. Better Auth then runs its [origin and CSRF checks](/docs/reference/security#csrf-protection), and the browser follows the redirect to the IdP. Do not call `auth.api.initiateSLO` from that route, because a direct call skips those checks. The example uses the default `/api/auth` base path, so change it if you set `basePath`.
 
