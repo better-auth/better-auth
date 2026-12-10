@@ -583,4 +583,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/vpndetection-io.png",
 		},
 	},
+	{
+		name: "@agentregistrar/better-auth-wag",
+		url: "https://github.com/agentregistrar/better-auth-wag",
+		description:
+			"OAuth Provider companion plugin for Workload Authorization Grant (WAG / RFC 7523 jwt-bearer) and MCP Enterprise-Managed Authorization (ID-JAG).",
+		author: {
+			name: "Agent Registrar",
+			github: "agentregistrar",
+			avatar: "https://github.com/agentregistrar.png",
+		},
+	},
 ];

@@ -2227,4 +2227,70 @@ describe("accept-invitation validates team capacity before adding the member", a
 		});
 		expect(invitationAfter?.status).toBe("rejected");
 	});
+
+	it("omits team memberCount and returned:false additional fields from getFullOrganization", async () => {
+		const {
+			auth: teamAuth,
+			client: teamClient,
+			signInWithTestUser: signIn,
+		} = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						teams: { enabled: true },
+						schema: {
+							team: {
+								additionalFields: {
+									publicLabel: { type: "string", required: false },
+									internalSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+									},
+								},
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+
+		const { headers: ownerHeaders } = await signIn();
+		const createdOrg = await teamClient.organization.create({
+			name: "Team Visibility Org",
+			slug: "team-visibility-org",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const organizationId = createdOrg.data!.id;
+
+		const createdTeam = await teamAuth.api.createTeam({
+			headers: ownerHeaders,
+			body: {
+				name: "Secret Team",
+				organizationId,
+				publicLabel: "visible-team",
+				internalSecret: "hidden-team-secret",
+			} as any,
+		});
+		expect("memberCount" in createdTeam).toBe(false);
+		expect("internalSecret" in createdTeam).toBe(false);
+		expect((createdTeam as any).publicLabel).toBe("visible-team");
+
+		const fullOrg = await teamClient.organization.getFullOrganization({
+			query: { organizationId },
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const teamInFullOrg = fullOrg.data?.teams?.find(
+			(t) => t.id === createdTeam.id,
+		);
+		expect(teamInFullOrg).toBeDefined();
+		expect("memberCount" in (teamInFullOrg ?? {})).toBe(false);
+		expect("internalSecret" in (teamInFullOrg ?? {})).toBe(false);
+		expect((teamInFullOrg as any).publicLabel).toBe("visible-team");
+	});
 });

@@ -378,30 +378,37 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 							TWO_FACTOR_ERROR_CODES.INVALID_BACKUP_CODE,
 						);
 					}
-					const updatedBackupCodes = await encodeBackupCodes(
-						validate.updated,
-						ctx.context.secretConfig,
-						opts,
-					);
+					let updated: TwoFactorTable | null;
+					try {
+						const updatedBackupCodes = await encodeBackupCodes(
+							validate.updated,
+							ctx.context.secretConfig,
+							opts,
+						);
 
-					const updated = await ctx.context.adapter.incrementOne({
-						model: twoFactorTable,
-						where: [
-							{
-								field: "id",
-								value: twoFactor.id,
+						updated = await ctx.context.adapter.incrementOne<TwoFactorTable>({
+							model: twoFactorTable,
+							where: [
+								{
+									field: "id",
+									value: twoFactor.id,
+								},
+								{
+									field: "backupCodes",
+									value: twoFactor.backupCodes,
+								},
+							],
+							increment: {},
+							set: {
+								backupCodes: updatedBackupCodes,
 							},
-							{
-								field: "backupCodes",
-								value: twoFactor.backupCodes,
-							},
-						],
-						increment: {},
-						set: {
-							backupCodes: updatedBackupCodes,
-						},
-					});
+						});
+					} catch (error) {
+						await attempt?.restore();
+						throw error;
+					}
 					if (!updated) {
+						await attempt?.restore();
 						throw APIError.fromStatus("CONFLICT", {
 							message: "Failed to verify backup code. Please try again.",
 						});

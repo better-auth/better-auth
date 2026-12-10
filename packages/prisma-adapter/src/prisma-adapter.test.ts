@@ -1585,4 +1585,124 @@ describe("prisma-adapter", () => {
 		]);
 		expect(verification.delete).not.toHaveBeenCalled();
 	});
+
+	/**
+	 * @see https://www.prisma.io/docs/orm/prisma-client/special-fields-and-types/working-with-scalar-lists-arrays
+	 */
+	describe("scalar list serialization", () => {
+		const createListAdapter = (
+			provider:
+				| "postgresql"
+				| "cockroachdb"
+				| "mongodb"
+				| "sqlite"
+				| "mysql"
+				| "sqlserver",
+			user: Record<string, unknown>,
+		) =>
+			prismaAdapter({ $transaction: vi.fn(), user } as never, { provider })({
+				user: {
+					additionalFields: {
+						tags: { type: "string[]", required: false },
+						scores: { type: "number[]", required: false },
+					},
+				},
+			} as BetterAuthOptions);
+
+		it.each(["cockroachdb", "postgresql", "mongodb"] as const)(
+			"passes native arrays on create and update for %s",
+			async (provider) => {
+				const create = vi.fn(
+					async ({ data }: { data: Record<string, unknown> }) => ({
+						id: "user-1",
+						...data,
+					}),
+				);
+				const update = vi.fn(
+					async ({ data }: { data: Record<string, unknown> }) => ({
+						id: "user-1",
+						...data,
+					}),
+				);
+				const adapter = createListAdapter(provider, { create, update });
+
+				await adapter.create({
+					model: "user",
+					data: {
+						email: "ada@example.com",
+						name: "Ada",
+						emailVerified: false,
+						createdAt: new Date("2026-01-01T00:00:00.000Z"),
+						updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+						tags: ["alpha", "beta"],
+						scores: [1, 2],
+					},
+				});
+
+				expect(create).toHaveBeenCalledWith(
+					expect.objectContaining({
+						data: expect.objectContaining({
+							tags: ["alpha", "beta"],
+							scores: [1, 2],
+						}),
+					}),
+				);
+
+				await adapter.update({
+					model: "user",
+					where: [{ field: "id", value: "user-1" }],
+					update: {
+						tags: ["gamma"],
+						scores: [3, 4],
+					},
+				});
+
+				expect(update).toHaveBeenCalledWith(
+					expect.objectContaining({
+						data: expect.objectContaining({
+							tags: ["gamma"],
+							scores: [3, 4],
+						}),
+					}),
+				);
+			},
+		);
+	});
+
+	/**
+	 * @see https://www.prisma.io/docs/orm/prisma-client/queries/case-sensitivity
+	 */
+	it("forwards mode: 'insensitive' where filters for cockroachdb", async () => {
+		const findFirst = vi.fn().mockResolvedValue({
+			id: "user-id",
+			email: "Test@Example.COM",
+			name: "Updated",
+		});
+		const adapter = prismaAdapter(
+			{
+				$transaction: vi.fn(),
+				user: { findFirst },
+			} as never,
+			{ provider: "cockroachdb" },
+		)({} as BetterAuthOptions);
+
+		await adapter.findOne({
+			model: "user",
+			where: [
+				{
+					field: "email",
+					value: "test@example.com",
+					mode: "insensitive",
+				},
+			],
+		});
+
+		expect(findFirst).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: {
+					email: { equals: "test@example.com", mode: "insensitive" },
+				},
+			}),
+		);
+	});
 });

@@ -2,9 +2,6 @@ import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
 import { passkey } from ".";
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("passkey challenges vetoed by a verification hook", () => {
 	async function setup() {
 		const veto = { active: false };

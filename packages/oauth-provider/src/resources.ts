@@ -23,6 +23,7 @@ import { ResourceUriSchema } from "./types/zod";
  */
 export const JWS_ALGORITHMS = [
 	"EdDSA",
+	"Ed25519",
 	"ES256",
 	"ES384",
 	"ES512",

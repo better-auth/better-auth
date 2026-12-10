@@ -511,6 +511,42 @@ const defaultHasher = async (value: string) => {
 };
 
 /**
+ * The client secret storage in effect, including the default when the option
+ * is unset.
+ *
+ * @internal
+ */
+export function getClientSecretStorage(opts: OAuthOptions<Scope[]>) {
+	return (
+		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed")
+	);
+}
+
+/**
+ * Whether the configured storage can return the original client secret, which
+ * HS256 ID tokens and their logout hints need when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+function isClientSecretRecoverable(opts: OAuthOptions<Scope[]>) {
+	const storageMethod = getClientSecretStorage(opts);
+	return (
+		storageMethod === "encrypted" ||
+		(typeof storageMethod === "object" && "decrypt" in storageMethod)
+	);
+}
+
+/**
+ * Whether the provider can sign ID tokens, either with the JWT plugin or with
+ * a recoverable client secret when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+export function canSignIdTokens(opts: OAuthOptions<Scope[]>) {
+	return !opts.disableJwtPlugin || isClientSecretRecoverable(opts);
+}
+
+/**
  * Decrypts a storedClientSecret for signing
  *
  * @internal
@@ -545,8 +581,7 @@ async function verifyStoredClientSecret(
 	storedClientSecret: string,
 	clientSecret?: string,
 ): Promise<boolean> {
-	const storageMethod =
-		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed");
+	const storageMethod = getClientSecretStorage(opts);
 
 	if (clientSecret && opts.prefix?.clientSecret) {
 		if (!clientSecret.startsWith(opts.prefix.clientSecret)) {
@@ -617,8 +652,7 @@ export async function storeClientSecret(
 	opts: OAuthOptions<Scope[]>,
 	clientSecret: string,
 ) {
-	const storageMethod =
-		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed");
+	const storageMethod = getClientSecretStorage(opts);
 
 	if (storageMethod === "encrypted") {
 		return await symmetricEncrypt({

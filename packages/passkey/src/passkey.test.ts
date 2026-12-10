@@ -2091,3 +2091,115 @@ describe("passkey user handle", async () => {
 		expect(decodeUserHandle(options.user.id)).toBe(handle);
 	});
 });
+
+describe("complete passkey reads", () => {
+	async function setupPasskeys(count = 3) {
+		const instance = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [
+				passkey({
+					stepUp: {
+						enabled: true,
+						authorizeFirstPasskey: async () => true,
+					},
+				}),
+			],
+		});
+		const { auth, client, signInWithTestUser } = instance;
+		const { headers, user } = await signInWithTestUser();
+		const otherSignUp = await client.signUp.email({
+			email: "other-passkey-user@test.com",
+			password: "password123456",
+			name: "Other User",
+		});
+		const otherUserId = otherSignUp.data!.user.id;
+		const context = await auth.$context;
+
+		const seedPasskey = (userId: string, credentialID: string, name: string) =>
+			context.adapter.create<Omit<Passkey, "id">, Passkey>({
+				model: "passkey",
+				data: {
+					userId,
+					publicKey: "mockPublicKey",
+					name,
+					counter: 0,
+					deviceType: "singleDevice",
+					credentialID,
+					createdAt: new Date(),
+					backedUp: false,
+					transports: "internal",
+					aaguid: "mockAAGUID",
+				} satisfies Omit<Passkey, "id">,
+			});
+
+		const userCredentialIDs = Array.from(
+			{ length: count },
+			(_, i) => `user-cred-${i + 1}`,
+		);
+		for (const [i, credentialID] of userCredentialIDs.entries()) {
+			await seedPasskey(user.id, credentialID, `Passkey ${i + 1}`);
+		}
+		await seedPasskey(otherUserId, "other-user-cred-1", "Other Passkey");
+
+		return { ...instance, headers, user, userCredentialIDs };
+	}
+
+	it("lists every passkey of the user beyond defaultFindManyLimit", async () => {
+		const { auth, headers, userCredentialIDs } = await setupPasskeys();
+
+		const passkeys = await auth.api.listPasskeys({ headers });
+
+		expect(passkeys.map((p) => p.credentialID).sort()).toEqual(
+			userCredentialIDs,
+		);
+	});
+
+	it("includes every user passkey in signed-in authentication allowCredentials", async () => {
+		const { auth, headers, userCredentialIDs } = await setupPasskeys();
+
+		const options = await auth.api.generatePasskeyAuthenticationOptions({
+			headers,
+		});
+
+		expect(options.allowCredentials?.map((c) => c.id).sort()).toEqual(
+			userCredentialIDs,
+		);
+	});
+
+	it("includes every user passkey in registration excludeCredentials and stepUp allowCredentials", async () => {
+		const { client, headers, userCredentialIDs } = await setupPasskeys();
+
+		const result = await client.$fetch<{
+			excludeCredentials?: { id: string }[];
+			stepUp?: { allowCredentials?: { id: string }[] };
+		}>("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+		});
+
+		expect(result.error).toBeNull();
+		expect(result.data?.excludeCredentials?.map((c) => c.id).sort()).toEqual(
+			userCredentialIDs,
+		);
+		expect(
+			result.data?.stepUp?.allowCredentials?.map((c) => c.id).sort(),
+		).toEqual(userCredentialIDs);
+	});
+
+	it("includes every user passkey in standalone step-up allowCredentials", async () => {
+		const { client, headers, userCredentialIDs } = await setupPasskeys();
+
+		const result = await client.$fetch<{
+			allowCredentials?: { id: string }[];
+		}>("/passkey/generate-step-up-options", {
+			method: "POST",
+			headers,
+			body: {},
+		});
+
+		expect(result.error).toBeNull();
+		expect(result.data?.allowCredentials?.map((c) => c.id).sort()).toEqual(
+			userCredentialIDs,
+		);
+	});
+});

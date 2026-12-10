@@ -271,7 +271,7 @@ Resolves a `request_uri` at the authorize endpoint for pushed authorization requ
 
 `storeClientSecret` <span className="opacity-70">`"hashed" | "encrypted" | { hash, verify? } | { encrypt, decrypt }`</span>
 
-How client secrets are stored. Hashing requires the JWT plugin; encryption requires `disableJwtPlugin`. Defaults to `"hashed"`, or `"encrypted"` with `disableJwtPlugin`. See [Storage](/docs/plugins/oauth-provider/tokens#storage).
+How client secrets are stored. Hashing requires the JWT plugin, or `scopes` without `openid`; encryption requires `disableJwtPlugin`. Defaults to `"hashed"`, or `"encrypted"` with `disableJwtPlugin`. See [Storage](/docs/plugins/oauth-provider/tokens#storage).
 
 `storeTokens` <span className="opacity-70">`"hashed" | { hash }`</span>
 
