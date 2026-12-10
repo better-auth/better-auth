@@ -1,7 +1,4 @@
-import type {
-	ClientAssertionSigningAlgorithm,
-	DpopSigningAlgorithm,
-} from "@better-auth/core/oauth2";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type { Prompt } from ".";
 
@@ -241,7 +238,7 @@ export interface AuthServerMetadata {
 	 *
 	 * @see https://datatracker.ietf.org/doc/html/rfc9449
 	 */
-	dpop_signing_alg_values_supported?: (DpopSigningAlgorithm | JWSAlgorithms)[];
+	dpop_signing_alg_values_supported?: JWSAlgorithms[];
 }
 
 /**
@@ -464,7 +461,7 @@ export interface ResourceServerMetadata {
 	tls_client_certificate_bound_access_tokens?: boolean;
 	authorization_details_types_supported?: string;
 	/* cspell:disable-next-line */
-	dpop_signing_alg_values_supported?: (DpopSigningAlgorithm | JWSAlgorithms)[];
+	dpop_signing_alg_values_supported?: JWSAlgorithms[];
 	/* cspell:disable-next-line */
 	dpop_bound_access_tokens_required?: boolean;
 }

@@ -1,8 +1,5 @@
 import type { GenericEndpointContext, LiteralString } from "@better-auth/core";
-import type {
-	ClientAssertionSigningAlgorithm,
-	DpopSigningAlgorithm,
-} from "@better-auth/core/oauth2";
+import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type { InferOptionSchema, Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
@@ -1672,7 +1669,7 @@ export interface OAuthOptions<
 		 *
 		 * @default ["EdDSA", "Ed25519", "ES256", "ES512", "PS256", "RS256"]
 		 */
-		signingAlgorithms?: (DpopSigningAlgorithm | JWSAlgorithms)[];
+		signingAlgorithms?: JWSAlgorithms[];
 	};
 }
 
