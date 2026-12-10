@@ -429,7 +429,9 @@ export async function processSAMLResponse(
 	);
 	const serviceProviderPolicy =
 		deriveSAMLServiceProviderPolicy(parsedSamlConfig);
+	const clockSkew = options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
 	let samlBindingContent: string;
+	let bearerNotOnOrAfter: number;
 	try {
 		samlBindingContent = await getSAMLResponseBindingContent(sp, samlContent);
 		if (serviceProviderPolicy.wantAssertionsSigned) {
@@ -438,10 +440,11 @@ export async function processSAMLResponse(
 				signatureAlgorithm: idp.entitySetting.requestSignatureAlgorithm,
 			});
 		}
-		validateSAMLResponseBinding(samlBindingContent, {
+		({ bearerNotOnOrAfter } = validateSAMLResponseBinding(samlBindingContent, {
 			expectedAudiences,
 			expectedRecipients,
-		});
+			clockSkew,
+		}));
 	} catch (error) {
 		if (isAPIError(error)) {
 			ctx.context.logger.error("SAML response binding validation failed", {
@@ -534,7 +537,9 @@ export async function processSAMLResponse(
 	// Reserve the assertion id atomically: the first caller writes the tombstone
 	// and proceeds, every later caller (including a concurrent submission) finds
 	// the row already present and is rejected. The deterministic primary key is
-	// the gate, so no separate find/expiry check is needed.
+	// the gate, so no separate find/expiry check is needed. The tombstone must
+	// outlive the last moment this assertion could be accepted, which the bearer
+	// NotOnOrAfter always bounds (SAML Profiles §4.1.4.5).
 	const issuer = idp.entityMeta.getEntityID();
 	const assertionId = extractAssertionId(samlBindingContent);
 
@@ -542,11 +547,13 @@ export async function processSAMLResponse(
 		const conditions = (extract as SAMLAssertionExtract).conditions as
 			| SAMLConditions
 			| undefined;
-		const clockSkew =
-			options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
-		const expiresAt = conditions?.notOnOrAfter
-			? new Date(conditions.notOnOrAfter).getTime() + clockSkew
-			: Date.now() + constants.DEFAULT_ASSERTION_TTL_MS;
+		const acceptedUntil = conditions?.notOnOrAfter
+			? Math.min(
+					bearerNotOnOrAfter,
+					new Date(conditions.notOnOrAfter).getTime(),
+				)
+			: bearerNotOnOrAfter;
+		const expiresAt = acceptedUntil + clockSkew;
 
 		const reserved = await ctx.context.internalAdapter.reserveVerificationValue(
 			{
