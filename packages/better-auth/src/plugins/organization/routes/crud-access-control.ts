@@ -1,11 +1,11 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import type { DBFieldAttribute } from "@better-auth/core/db";
 import type { Where } from "@better-auth/core/db/adapter";
 import { APIError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
 import type {
-	DBFieldAttribute,
 	FieldAttributeToObject,
 	InferAdditionalFieldsFromPluginOptions,
 	RemoveFieldsWithReturnedFalse,

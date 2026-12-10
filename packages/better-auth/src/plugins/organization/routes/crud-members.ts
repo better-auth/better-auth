@@ -1029,8 +1029,14 @@ export const listMembers = <O extends OrganizationOptions>(options: O) =>
 				ctx.context.tables,
 				"member",
 				ctx.query?.filterField,
+				ctx.context.options,
 			);
-			assertQueryableField(ctx.context.tables, "member", ctx.query?.sortBy);
+			assertQueryableField(
+				ctx.context.tables,
+				"member",
+				ctx.query?.sortBy,
+				ctx.context.options,
+			);
 			const { members, total } = await adapter.listMembers({
 				organizationId,
 				limit: ctx.query?.limit ? Number(ctx.query.limit) : undefined,
