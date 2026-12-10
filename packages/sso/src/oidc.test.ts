@@ -3194,9 +3194,6 @@ describe("SSO domain lookup with domain verification", () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/reference/options#advanced
- */
 describe("SSO domain lookup past the first page of providers", () => {
 	const makeOidcConfig = (id: string) => ({
 		clientId: `client-${id}`,
