@@ -228,7 +228,7 @@ Requires a client to be linked to every `resource` it requests ([RFC 8707 §2](h
 
 `cachedResources` <span className="opacity-70">`Set<string>`</span>
 
-Resource identifiers whose stored `oauthResource` rows are cached per database adapter. Writes through the admin endpoints and placeholder inserts invalidate that adapter's cache entry, and configured fields from `resources` are combined after the cache lookup.
+Resource identifiers whose found `oauthResource` rows are cached per database adapter. Misses are not cached, so a resource created on another instance becomes visible on the next lookup. Writes through the admin endpoints and placeholder inserts invalidate that adapter's cache entry, and configured fields from `resources` are combined after the cache lookup.
 
 `identifierValidator` <span className="opacity-70">`(identifier) => Awaitable<boolean>`</span>
 
@@ -925,6 +925,7 @@ export const oauthResourceTableFields = [
   { name: "customClaims", type: "json", description: "Claims added to access tokens. Reserved names are stripped.", isOptional: true },
   { name: "dpopBoundAccessTokensRequired", type: "boolean", description: "Whether access tokens must be DPoP-bound. Defaults to `false`.", isOptional: true },
   { name: "disabled", type: "boolean", description: "Stops new issuance. Existing tokens verify until they expire. Defaults to `false`.", isOptional: true },
+  { name: "configManaged", type: "boolean", description: "True for placeholder rows created automatically for configured `resources` entries. Removing the entry disables the row until deleted or re-enabled with `disabled: false`. Defaults to `false`.", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time", isOptional: true },
   { name: "updatedAt", type: "Date", description: "Last update time", isOptional: true },
   { name: "policyVersion", type: "number", description: "Storage format of `allowedScopes`. Defaults to `1`; 1.8 records `2` on every write of `allowedScopes`.", isOptional: true },

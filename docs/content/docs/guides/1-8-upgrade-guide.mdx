@@ -34,7 +34,7 @@ Only the OAuth provider plugins add columns in 1.8. Every `oauthProvider()` setu
   * `acr`, `amr`, and `grantId` on `oauthRefreshToken`
   * `act`, `grantId`, and `accessTokenClaims` on `oauthAccessToken`
   * `expiresAt`, `sectorIdentifier`, `frontchannelLogoutUri`, `frontchannelLogoutSessionRequired`, and `requirePushedAuthorizationRequests` on `oauthClient`
-  * `accessTokenFormat` on `oauthResource`
+  * `accessTokenFormat` and `configManaged` on `oauthResource`
 * `oauthDeviceAuthorization()` adds `referenceId`, `authTime`, `acr`, and `amr` on `deviceCode`.
 
 Apply the schema, then deploy the 1.8 packages. With the built-in Kysely adapter, run `npx auth@latest migrate`. With Drizzle, Prisma, or a custom schema workflow, run `npx auth@latest generate`, review the output, and apply it with your migration tooling. MongoDB needs no migration.
@@ -558,10 +558,14 @@ If you read the `oauthResource` table directly, `null` means no restriction. 1.8
 
 * **Config fields win over stored values:** every field set explicitly in `resources` now overrides the stored `oauthResource` row on each request. Any field omitted from `resources` keeps its stored value and stays editable through `adminUpdateOAuthResource`. A string entry, including the one `mcp()` adds automatically, sets no fields, so every stored admin edit keeps applying.
 * **Admin endpoints reject conflicting changes on configured identifiers:** `adminCreateOAuthResource` and `adminDeleteOAuthResource` now return `400 invalid_request` for identifiers listed in `resources`. `adminUpdateOAuthResource` returns `400 invalid_request` naming the fields if the request tries to change any field that `resources` sets explicitly.
-* **Rows are created on demand:** a configured resource appears in `oauthResource` only after a client is linked to it or an admin updates an omitted field on it. That row stores no config-set policy values, so later edits to `resources` take effect without changing the database. `adminListOAuthResources` and `adminGetOAuthResource` still include configured resources that have no stored row yet.
+* **Rows are created on demand:** a configured resource appears in `oauthResource` only after a client is linked to it or an admin updates an omitted field on it. That row is marked with `configManaged: true` and stores no config-set policy values, so later edits to `resources` take effect without changing the database. `adminListOAuthResources` and `adminGetOAuthResource` still include configured resources that have no stored row yet.
+* **Removing a configured entry disables linked placeholders:** removing an entry from `resources` disables a resource that a client was linked to or an admin updated. New token requests fail with `invalid_target`, while already-issued tokens keep verifying until you call `adminDeleteOAuthResource`. To keep the resource as an admin-managed resource instead, send `adminUpdateOAuthResource` with `disabled: false`, which clears `configManaged` and enables it with its stored policy.
+* **Rows created by 1.7 are not marked:** rows that 1.7 seeded in `oauthResource` have `configManaged: false`. If you remove such an entry from `resources`, the row keeps its stored 1.7 policy instead of becoming disabled. Delete it with `adminDeleteOAuthResource`, or disable it through `adminUpdateOAuthResource`.
 
 **What to do:**
 
+* Run your database migrations for the new `configManaged` column on `oauthResource`, listed in [Schema changes](#schema-changes).
+* Before upgrading, compare `adminListOAuthResources` with `resources`. In 1.7, an admin edit could override a field that `resources` also sets (the default `insertOnly` mode). In 1.8 the config value wins, so copy any stored edit you want to keep into `resources`, or remove that field from `resources`.
 * Remove `resourceSeedMode` and `resourceSeedScope` from your `oauthProvider()` configuration.
 * If you want to manage a field through `adminUpdateOAuthResource` (including toggling `disabled: true` at runtime), leave that field out of `resources`.
 * To delete a configured resource through `adminDeleteOAuthResource`, remove it from `resources` first, or set `disabled: true` instead to stop issuing new tokens.

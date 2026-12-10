@@ -100,7 +100,9 @@ In a request for several resources, the granted scopes are narrowed to the inter
 
 Configured `resources` are read from plugin config on each request instead of being seeded at startup. Every field set explicitly in `resources` wins over the stored `oauthResource` row, and any omitted field stays editable through the admin endpoints. A string entry sets no fields, so every stored edit keeps applying.
 
-A row is created in `oauthResource` only when a client is linked to the resource or an admin updates an omitted field on it. That row stores no config-set fields, so later edits to `resources` take effect without modifying the database.
+A row is created in `oauthResource` only when a client is linked to the resource or an admin updates an omitted field on it. That row is marked with `configManaged: true` and stores no config-set fields, so later edits to `resources` take effect without modifying the database.
+
+If you later remove an entry from `resources`, any `configManaged` placeholder row becomes disabled. New token requests fail with `invalid_target`, while already-issued tokens keep verifying until you call `adminDeleteOAuthResource`. To keep the resource as an admin-managed resource instead, call `adminUpdateOAuthResource` with `disabled: false`.
 
 ### Access token format
 
