@@ -3234,3 +3234,189 @@ describe("adminRoles canonicalization and impersonation role trimming", () => {
 		expect(permRes.data?.success).toBe(false);
 	});
 });
+
+describe("admin listUsers returned:false field guards and impersonateUser session output", async () => {
+	it("rejects filtering or sorting by returned:false user fields (canonical and fieldName aliases) while allowing visible fields and internal queries", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				user: {
+					additionalFields: {
+						secretCode: {
+							type: "string",
+							required: false,
+							returned: false,
+							fieldName: "secret_code_col",
+						},
+						publicTag: {
+							type: "string",
+							required: false,
+							fieldName: "public_tag_col",
+						},
+					},
+				},
+				session: {
+					additionalFields: {
+						internalSessionNote: {
+							type: "string",
+							required: false,
+							returned: false,
+							defaultValue: "internal-only-note",
+						},
+					},
+				},
+				plugins: [
+					admin({
+						adminRoles: ["admin"],
+					}),
+					{
+						id: "test-hidden-user-field",
+						schema: {
+							user: {
+								fields: {
+									pluginSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+										fieldName: "plugin_secret_col",
+									},
+								},
+							},
+						},
+					},
+				],
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => {
+								if (user.email === "test@test.com") {
+									return { data: { ...user, role: "admin" } };
+								}
+							},
+						},
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [adminClient()],
+				},
+			},
+		);
+
+		const { headers: adminHeaders } = await signInWithTestUser();
+		const target = await client.signUp.email({
+			email: "hidden-target@test.com",
+			password: "password123",
+			name: "Hidden Target",
+		});
+		const ctx = await auth.$context;
+		await ctx.adapter.update({
+			model: "user",
+			where: [{ field: "id", value: target.data!.user.id }],
+			update: {
+				secretCode: "top-secret-42",
+				publicTag: "visible-tag-42",
+				pluginSecret: "plugin-secret-99",
+			},
+		});
+
+		for (const blockedField of [
+			"secretCode",
+			"secret_code_col",
+			"pluginSecret",
+			"plugin_secret_col",
+		]) {
+			const filterWithVal = await client.admin.listUsers({
+				query: {
+					filterField: blockedField,
+					filterOperator: "eq",
+					filterValue: "top-secret-42",
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(filterWithVal.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+
+			const filterOnly = await client.admin.listUsers({
+				query: {
+					filterField: blockedField,
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(filterOnly.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+
+			const sortRes = await client.admin.listUsers({
+				query: {
+					sortBy: blockedField,
+					sortDirection: "asc",
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(sortRes.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+
+			const searchRes = await client.admin.listUsers({
+				query: {
+					searchField: blockedField as any,
+					searchValue: "top",
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(searchRes.error?.status).toBe(400);
+		}
+
+		// Visible field works via both canonical key and custom fieldName alias
+		for (const visibleField of ["publicTag", "public_tag_col"]) {
+			const okRes = await client.admin.listUsers({
+				query: {
+					filterField: visibleField,
+					filterOperator: "eq",
+					filterValue: "visible-tag-42",
+					sortBy: visibleField,
+				},
+				fetchOptions: { headers: adminHeaders },
+			});
+			expect(okRes.error).toBeNull();
+			expect(okRes.data?.total).toBe(1);
+			expect(okRes.data?.users[0]?.id).toBe(target.data!.user.id);
+			expect("secretCode" in (okRes.data?.users[0] ?? {})).toBe(false);
+			expect("pluginSecret" in (okRes.data?.users[0] ?? {})).toBe(false);
+		}
+
+		// Unknown field keeps existing empty-list compatibility
+		const unknownRes = await client.admin.listUsers({
+			query: {
+				filterField: "nonExistentField",
+				filterValue: "anything",
+			},
+			fetchOptions: { headers: adminHeaders },
+		});
+		expect(unknownRes.error).toBeNull();
+		expect(unknownRes.data).toEqual({ users: [], total: 0 });
+
+		// Internal adapter queries on returned:false fields still work unaffected
+		const internalRows = await ctx.adapter.findMany<{ id: string }>({
+			model: "user",
+			where: [{ field: "secretCode", value: "top-secret-42" }],
+		});
+		expect(internalRows.map((u) => u.id)).toEqual([target.data!.user.id]);
+
+		// impersonateUser omits returned:false fields from the returned session
+		const impersonated = await client.admin.impersonateUser(
+			{ userId: target.data!.user.id },
+			{ headers: adminHeaders },
+		);
+		expect(impersonated.error).toBeNull();
+		expect(impersonated.data?.session).toBeDefined();
+		expect("internalSessionNote" in (impersonated.data?.session ?? {})).toBe(
+			false,
+		);
+	});
+});
