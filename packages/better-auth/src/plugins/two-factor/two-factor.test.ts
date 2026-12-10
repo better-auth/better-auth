@@ -1939,6 +1939,92 @@ describe("OTP storage modes", async () => {
 			expect(verifyRes.status).toBe(200);
 		});
 	});
+
+	describe("custom encrypt/decrypt OTP storage", async () => {
+		let OTP = "";
+		const { auth, signInWithTestUser, testUser } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			plugins: [
+				twoFactor({
+					otpOptions: {
+						sendOTP({ otp }) {
+							OTP = otp;
+						},
+						storeOTP: {
+							async encrypt(token) {
+								return `enc:${btoa(token)}`;
+							},
+							async decrypt(stored) {
+								if (!stored.startsWith("enc:")) {
+									throw new Error("Invalid ciphertext format");
+								}
+								return atob(stored.slice(4));
+							},
+						},
+					},
+				}),
+			],
+		});
+
+		const { headers: initialHeaders } = await signInWithTestUser();
+
+		it("should verify OTP and reject wrong code when encrypted value contains a colon", async () => {
+			await auth.api.enableTwoFactor({
+				body: { password: testUser.password, method: "otp" },
+				headers: initialHeaders,
+			});
+
+			const signInRes = await auth.api.signInEmail({
+				body: {
+					email: testUser.email,
+					password: testUser.password,
+				},
+				asResponse: true,
+			});
+			const challengeHeaders = convertSetCookieToCookie(signInRes.headers);
+
+			await auth.api.sendTwoFactorOTP({
+				headers: challengeHeaders,
+				body: {},
+			});
+			expect(OTP).toHaveLength(6);
+
+			const wrongCode = OTP === "000000" ? "111111" : "000000";
+			const wrongRes = await auth.api.verifyTwoFactorOTP({
+				headers: challengeHeaders,
+				body: { code: wrongCode },
+				asResponse: true,
+			});
+			expect(wrongRes.status).toBe(401);
+			const wrongJson = (await wrongRes.json()) as {
+				code?: string;
+				message: string;
+			};
+			expect(wrongJson.code).toBe("INVALID_CODE");
+			expect(wrongJson.message).toBe(
+				TWO_FACTOR_ERROR_CODES.INVALID_CODE.message,
+			);
+
+			const verifyRes = await auth.api.verifyTwoFactorOTP({
+				headers: challengeHeaders,
+				body: { code: OTP },
+				asResponse: true,
+			});
+			expect(verifyRes.status).toBe(200);
+			const verified = (await verifyRes.json()) as {
+				token: string;
+				user: { email: string; twoFactorEnabled: boolean };
+			};
+			expect(verified.token).toBeTruthy();
+			expect(verified.user.email).toBe(testUser.email);
+			expect(verified.user.twoFactorEnabled).toBe(true);
+
+			const sessionHeaders = convertSetCookieToCookie(verifyRes.headers);
+			const session = await auth.api.getSession({ headers: sessionHeaders });
+			expect(session?.session.token).toBe(verified.token);
+			expect(session?.user.email).toBe(testUser.email);
+		});
+	});
 });
 
 /**
