@@ -144,7 +144,7 @@ export const auth = betterAuth({
 
 ### Custom client assertion
 
-If the IdP needs a header parameter Better Auth does not set, such as an `x5t#S256` certificate thumbprint, or the key cannot leave your KMS, return `clientAssertion` instead of key material. Better Auth calls it with `{ clientId, tokenEndpoint, grantType }` and sends the JWT it returns.
+If the IdP needs a header parameter Better Auth does not set, such as an `x5t#S256` certificate thumbprint, or the key cannot leave your KMS, return `clientAssertion` instead of key material. Better Auth calls it with `{ clientId, tokenEndpoint, grantType }` and sends the JWT it returns as `client_assertion`.
 
 ```ts title="auth.ts"
 import { sso } from "@better-auth/sso";
