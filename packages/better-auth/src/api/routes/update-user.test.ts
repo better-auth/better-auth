@@ -1154,9 +1154,9 @@ describe("delete user when a database statement fails", () => {
 		expect(result.accounts).toHaveLength(1);
 	});
 
-	it("fails and deletes nothing when the account lookup fails", async () => {
+	it("fails and deletes nothing when the account delete fails", async () => {
 		const result = await deleteUserWithFailingStatement(
-			'select "primary".* from (select * from "account" where "account"."userId" = ? limit ?) as "primary"',
+			'delete from "account" where "account"."userId" = ?',
 		);
 
 		expect(result.failed).toBe(true);
