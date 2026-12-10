@@ -59,6 +59,23 @@ describe("toCallbackProvider", () => {
 		}
 	});
 
+	it("drops the private_key_jwt signing key of a defaultSSO provider", () => {
+		const result = toCallbackProvider(
+			provider({
+				samlConfig,
+				privateKey: {
+					privateKeyPem: "oidc-signing-key-pem",
+					privateKeyJwk: { kty: "EC", d: "oidc-signing-key-jwk" },
+				},
+			}),
+		);
+
+		expect(result).not.toHaveProperty("privateKey");
+		const serialized = JSON.stringify(result);
+		expect(serialized).not.toContain("oidc-signing-key-pem");
+		expect(serialized).not.toContain("oidc-signing-key-jwk");
+	});
+
 	it("drops credentials from configs that are already objects", () => {
 		const result = toCallbackProvider(provider({ oidcConfig, samlConfig }));
 

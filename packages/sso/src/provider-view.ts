@@ -19,8 +19,9 @@ function withoutClientSecret(config: OIDCConfig): OIDCConfig {
 /**
  * Returns the provider handed to `provisionUser` and
  * `organizationProvisioning.getRole`, with both configs as objects, as
- * `SSOProvider` declares, and without the OIDC client secret or SAML private
- * keys, so hook code that logs or forwards the provider cannot leak them.
+ * `SSOProvider` declares, and without credentials: the OIDC client secret,
+ * the SAML private keys, and a `defaultSSO` entry's `private_key_jwt` signing
+ * key. Hook code that logs or forwards the provider cannot leak them.
  */
 export function toCallbackProvider(
 	provider: SSOProvider<SSOOptions>,
@@ -39,8 +40,13 @@ export function toCallbackProvider(
 			: samlConfig && typeof samlConfig === "object"
 				? (samlConfig as SAMLConfig)
 				: undefined;
+	// `defaultSSO` lookups spread the whole entry, including `privateKey`.
+	const { privateKey: _privateKey, ...rest } =
+		provider as SSOProvider<SSOOptions> & {
+			privateKey?: unknown;
+		};
 	return {
-		...provider,
+		...rest,
 		oidcConfig: parsedOIDCConfig && withoutClientSecret(parsedOIDCConfig),
 		samlConfig: withoutSAMLPrivateKeys(parsedSAMLConfig),
 	};
