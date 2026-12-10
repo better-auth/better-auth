@@ -3369,10 +3369,10 @@ describe("Prisma list and JSON fields from earlier generated schemas", () => {
 
 		expect(updated.overwrite).toBe(true);
 		expect(updated.code).toMatch(
-			/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+			/tags\s+String\s+@db\.NVarChar\(Max\)\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
 		);
-		expect(updated.code).toMatch(/scores\s+String\?/);
-		expect(updated.code).toMatch(/settings\s+String\?/);
+		expect(updated.code).toMatch(/scores\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(updated.code).toMatch(/settings\s+String\?\s+@db\.NVarChar\(Max\)/);
 		expect(updated.code).not.toMatch(/String\[\]|Int\[\]|\bJson\b/);
 	});
 
@@ -3453,6 +3453,52 @@ describe("Prisma SQL Server string lengths", () => {
 		]) {
 			expect(line(name)).toBeDefined();
 			expect(line(name)).not.toContain("@db.");
+		}
+	});
+
+	it("bounds an existing NVarChar(Max) field when a table index adds it", async () => {
+		const tmpDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "prisma-mssql-index-"),
+		);
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const generate = (indexed: boolean) => {
+			const options: BetterAuthOptions = {
+				database: prismaAdapter({}, { provider: "sqlserver" }),
+				plugins: [
+					{
+						id: "audit",
+						schema: {
+							auditEvent: {
+								fields: {
+									actorId: { type: "string", fieldName: "actor_id" },
+									detail: { type: "string" },
+								},
+								...(indexed ? { indexes: [{ fields: ["actorId"] }] } : {}),
+							},
+						},
+					},
+				],
+			};
+			return generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		};
+		try {
+			const first = await generate(false);
+			expect(first.code).toMatch(/actor_id\s+String\s+@db\.NVarChar\(Max\)/);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), first.code!);
+
+			const updated = await generate(true);
+			expect(updated.code).toMatch(/@@index\(\[actor_id\]/);
+			expect(updated.code).toMatch(/actor_id\s+String\s*\n/);
+			expect(updated.code).toMatch(/detail\s+String\s+@db\.NVarChar\(Max\)/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
 		}
 	});
 });
