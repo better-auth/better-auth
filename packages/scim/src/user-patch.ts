@@ -900,6 +900,26 @@ function getOrCreateMultiValueAccumulator(
 	return acc;
 }
 
+function flushEnterpriseMultiValueAccumulators(
+	document: Record<string, unknown>,
+	accumulators: Map<string, SCIMMultiValueAccumulator>,
+): void {
+	const enterprisePrefix = `${SCIM_ENTERPRISE_USER_SCHEMA}:`;
+	for (const [key, acc] of accumulators) {
+		if (!key.startsWith(enterprisePrefix)) continue;
+		accumulators.delete(key);
+		if (!acc.modified) continue;
+		const attributeName = key.slice(enterprisePrefix.length);
+		const container = getSCIMPatchContainer(document, true, false);
+		if (!container) continue;
+		if (acc.cleared && acc.liveIndices.size === 0) {
+			delete container[attributeName];
+		} else {
+			container[attributeName] = compactMultiValueAccumulator(acc);
+		}
+	}
+}
+
 function flushMultiValueAccumulators(
 	document: Record<string, unknown>,
 	accumulators: Map<string, SCIMMultiValueAccumulator>,
@@ -1118,6 +1138,7 @@ function applyGenericSCIMUserAttributePatch(
 		rejectReadOnlyAttribute(path);
 	}
 	if (resolved.kind === "enterpriseRoot") {
+		flushEnterpriseMultiValueAccumulators(document, accumulators);
 		if (op === "remove") {
 			delete document[SCIM_ENTERPRISE_USER_SCHEMA];
 			setEnterpriseSchemaDeclaration(document, false);

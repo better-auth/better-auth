@@ -389,7 +389,7 @@ scim({
 | `patch.maxTargets`       | `4_000`     | Maximum aggregate targeted attributes, values, or member entries across all operations. Exceeding this limit returns `400` with `scimType: "tooMany"`.                              |
 | `patch.maxPathLength`    | `1_024`     | Maximum character length of an operation `path` or pathless attribute key. Exceeding this limit returns `400` with `scimType: "invalidPath"`.                                       |
 
-Every configured value must be a positive integer. Raising PATCH limits does not raise per-resource limits such as the 1,000-member Group cap or the 20-email User cap. When a directory exceeds a ceiling, split the update into smaller PATCH requests or raise the relevant `patch` option for trusted provisioning traffic.
+Every configured value must be a positive safe integer. Raising PATCH limits does not raise per-resource limits such as the 1,000-member Group cap or the 20-email User cap. When a directory exceeds a ceiling, split the update into smaller PATCH requests or raise the relevant `patch` option for trusted provisioning traffic.
 
 ### User PATCH paths
 
