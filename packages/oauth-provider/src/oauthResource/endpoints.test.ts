@@ -220,6 +220,9 @@ describe("resource admin CRUD", () => {
 		expect(ids).toContain("https://api.example.com/b");
 	});
 
+	/**
+	 * @see https://better-auth.com/docs/reference/options#advanced
+	 */
 	it("list returns every resource beyond defaultFindManyLimit", async () => {
 		const opts = {
 			loginPage: "/login",

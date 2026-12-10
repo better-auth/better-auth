@@ -201,6 +201,9 @@ describe("oauthConsent", async () => {
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/reference/options#advanced
+ */
 describe("oauthConsent - list beyond defaultFindManyLimit", () => {
 	it("returns every consent owned by the user beyond defaultFindManyLimit with owner isolation", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(

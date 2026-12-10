@@ -1062,6 +1062,10 @@ describe("oauth back-channel logout - secondaryStorage + preserveSessionInDataba
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/reference/options#advanced
+ * @see https://openid.net/specs/openid-connect-backchannel-1_0.html#BCRequest
+ */
 describe("oauth back-channel logout — complete reads beyond defaultFindManyLimit", () => {
 	let rp: Awaited<ReturnType<typeof startMockRp>>;
 

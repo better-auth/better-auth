@@ -606,6 +606,9 @@ describe("oauthClient - trusted clients", async () => {
 	});
 });
 
+/**
+ * @see https://better-auth.com/docs/reference/options#advanced
+ */
 describe("oauthClient - list beyond defaultFindManyLimit", () => {
 	const redirectUri = "https://rp.example.com/callback";
 
