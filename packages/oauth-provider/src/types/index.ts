@@ -3266,7 +3266,6 @@ export interface OAuthResource {
 	/**
 	 * Stored policy format. An empty `allowedScopes` represents no restriction
 	 * at version 2 and denies every scope at any other version (or when unset).
-	 * Every write of `allowedScopes` records version 2.
 	 */
 	policyVersion: number;
 	/** Open-ended extension data — not yet promoted to columns. */

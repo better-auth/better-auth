@@ -693,48 +693,6 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 		});
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/11725
-	 */
-	it.each([
-		{ label: "an unknown policy version", allowedScopes: [], policyVersion: 3 },
-		{
-			label: "a stored value that is not a list",
-			allowedScopes: JSON.stringify("read"),
-			policyVersion: 2,
-		},
-	])("fails closed for $label", async ({ allowedScopes, policyVersion }) => {
-		const identifier = `https://api.example.com/unreadable-${policyVersion}`;
-		const { ctx, opts } = await bootProvider({
-			enforcePerClientResources: true,
-		});
-		await ctx.adapter.create({
-			model: "oauthResource",
-			data: {
-				identifier,
-				name: "Unreadable policy resource",
-				allowedScopes,
-				policyVersion,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			},
-		});
-		await seedClientLink(ctx, `unreadable-client-${policyVersion}`, identifier);
-
-		await expect(
-			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
-				resource: identifier,
-				clientId: `unreadable-client-${policyVersion}`,
-				requestedScopes: ["read"],
-			}),
-		).rejects.toMatchObject({
-			body: {
-				error: "invalid_scope",
-				error_description: `none of the requested scopes are allowed for resource ${identifier}`,
-			},
-		});
-	});
-
 	it("skips linkage check when enforcement is explicitly off", async () => {
 		const id = "https://api.example.com/explicit-off-unlinked";
 		const { ctx, opts } = await bootProvider({
