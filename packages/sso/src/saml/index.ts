@@ -8,6 +8,8 @@ export {
 	SignatureAlgorithm,
 	validateConfigAlgorithms,
 	validateSAMLAlgorithms,
+	validateSAMLEncryptionAlgorithms,
+	validateSAMLSignatureAlgorithm,
 } from "./algorithms";
 export {
 	validateSingleAssertion,
@@ -15,6 +17,7 @@ export {
 } from "./assertions";
 export { resolveSigningCerts, validateCertSources } from "./cert";
 export {
+	getSAMLNameIDFormat,
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
 	readSAMLEmail,

@@ -102,41 +102,97 @@ export interface AlgorithmValidationOptions {
 	allowedDataEncryptionAlgorithms?: string[];
 }
 
+function collectNodes(
+	obj: unknown,
+	nodeName: string,
+): Record<string, unknown>[] {
+	const results: Record<string, unknown>[] = [];
+	if (!obj || typeof obj !== "object") return results;
+
+	const record = obj as Record<string, unknown>;
+	if (nodeName in record) {
+		const match = record[nodeName];
+		if (Array.isArray(match)) {
+			for (const item of match) {
+				if (item && typeof item === "object" && !Array.isArray(item)) {
+					results.push(item as Record<string, unknown>);
+				}
+			}
+		} else if (match && typeof match === "object") {
+			results.push(match as Record<string, unknown>);
+		}
+	}
+
+	for (const value of Object.values(record)) {
+		if (Array.isArray(value)) {
+			for (const item of value) {
+				results.push(...collectNodes(item, nodeName));
+			}
+		} else if (typeof value === "object" && value !== null) {
+			results.push(...collectNodes(value, nodeName));
+		}
+	}
+
+	return results;
+}
+
+function getEncryptionMethodAlgorithms(
+	node: Record<string, unknown>,
+): string[] {
+	const encMethod = node.EncryptionMethod;
+	if (!encMethod) return [];
+	const methods = Array.isArray(encMethod) ? encMethod : [encMethod];
+	const algorithms: string[] = [];
+	for (const method of methods) {
+		if (method && typeof method === "object" && !Array.isArray(method)) {
+			const alg = (method as Record<string, unknown>)["@_Algorithm"];
+			if (typeof alg === "string" && alg.length > 0) {
+				algorithms.push(alg);
+			}
+		}
+	}
+	return algorithms;
+}
+
+/**
+ * Extracts all key-encryption (`EncryptedKey/EncryptionMethod/@Algorithm`) and
+ * data-encryption (`EncryptedData/EncryptionMethod/@Algorithm`) algorithm URIs
+ * from raw SAML XML so encryption policy can be enforced before decryption
+ * touches the SP private key (XML Encryption 1.1 §5.4.1).
+ */
 function extractEncryptionAlgorithms(xml: string): {
-	keyEncryption: string | null;
-	dataEncryption: string | null;
+	keyEncryption: string[];
+	dataEncryption: string[];
 } {
 	try {
 		const parsed = xmlParser.parse(xml);
+		const encryptedAssertions = collectNodes(parsed, "EncryptedAssertion");
+		const keyEncryption: string[] = [];
+		const dataEncryption: string[] = [];
 
-		const encryptedKey = findNode(parsed, "EncryptedKey") as Record<
-			string,
-			unknown
-		> | null;
-		const keyEncMethod = encryptedKey?.EncryptionMethod as Record<
-			string,
-			unknown
-		> | null;
-		const keyAlg = keyEncMethod?.["@_Algorithm"] as string | undefined;
-
-		const encryptedData = findNode(parsed, "EncryptedData") as Record<
-			string,
-			unknown
-		> | null;
-		const dataEncMethod = encryptedData?.EncryptionMethod as Record<
-			string,
-			unknown
-		> | null;
-		const dataAlg = dataEncMethod?.["@_Algorithm"] as string | undefined;
+		for (const encryptedAssertion of encryptedAssertions) {
+			for (const encryptedKey of collectNodes(
+				encryptedAssertion,
+				"EncryptedKey",
+			)) {
+				keyEncryption.push(...getEncryptionMethodAlgorithms(encryptedKey));
+			}
+			for (const encryptedData of collectNodes(
+				encryptedAssertion,
+				"EncryptedData",
+			)) {
+				dataEncryption.push(...getEncryptionMethodAlgorithms(encryptedData));
+			}
+		}
 
 		return {
-			keyEncryption: keyAlg || null,
-			dataEncryption: dataAlg || null,
+			keyEncryption,
+			dataEncryption,
 		};
 	} catch {
 		return {
-			keyEncryption: null,
-			dataEncryption: null,
+			keyEncryption: [],
+			dataEncryption: [],
 		};
 	}
 }
@@ -169,7 +225,7 @@ function handleDeprecatedAlgorithm(
 	}
 }
 
-function validateSignatureAlgorithm(
+export function validateSAMLSignatureAlgorithm(
 	algorithm: string | null | undefined,
 	options: AlgorithmValidationOptions = {},
 ): void {
@@ -207,7 +263,7 @@ function validateSignatureAlgorithm(
 }
 
 function validateEncryptionAlgorithms(
-	algorithms: { keyEncryption: string | null; dataEncryption: string | null },
+	algorithms: { keyEncryption: string[]; dataEncryption: string[] },
 	options: AlgorithmValidationOptions = {},
 ): void {
 	const {
@@ -216,9 +272,7 @@ function validateEncryptionAlgorithms(
 		allowedDataEncryptionAlgorithms,
 	} = options;
 
-	const { keyEncryption, dataEncryption } = algorithms;
-
-	if (keyEncryption) {
+	for (const keyEncryption of algorithms.keyEncryption) {
 		if (allowedKeyEncryptionAlgorithms) {
 			if (!allowedKeyEncryptionAlgorithms.includes(keyEncryption)) {
 				throw new APIError("BAD_REQUEST", {
@@ -235,7 +289,7 @@ function validateEncryptionAlgorithms(
 		}
 	}
 
-	if (dataEncryption) {
+	for (const dataEncryption of algorithms.dataEncryption) {
 		if (allowedDataEncryptionAlgorithms) {
 			if (!allowedDataEncryptionAlgorithms.includes(dataEncryption)) {
 				throw new APIError("BAD_REQUEST", {
@@ -253,16 +307,27 @@ function validateEncryptionAlgorithms(
 	}
 }
 
+/**
+ * Validates key- and data-encryption algorithms declared on `<EncryptedAssertion>`
+ * elements in the raw decoded SAML XML. Run before `parseLoginResponse` so
+ * deprecated algorithms are rejected before the SP decryption key is used.
+ */
+export function validateSAMLEncryptionAlgorithms(
+	samlContent: string,
+	options?: AlgorithmValidationOptions,
+): void {
+	if (hasEncryptedAssertion(samlContent)) {
+		const encAlgs = extractEncryptionAlgorithms(samlContent);
+		validateEncryptionAlgorithms(encAlgs, options);
+	}
+}
+
 export function validateSAMLAlgorithms(
 	response: { sigAlg?: string | null; samlContent: string },
 	options?: AlgorithmValidationOptions,
 ): void {
-	validateSignatureAlgorithm(response.sigAlg, options);
-
-	if (hasEncryptedAssertion(response.samlContent)) {
-		const encAlgs = extractEncryptionAlgorithms(response.samlContent);
-		validateEncryptionAlgorithms(encAlgs, options);
-	}
+	validateSAMLSignatureAlgorithm(response.sigAlg, options);
+	validateSAMLEncryptionAlgorithms(response.samlContent, options);
 }
 
 export interface ConfigAlgorithmValidationOptions {

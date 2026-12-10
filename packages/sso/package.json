@@ -68,7 +68,7 @@
     "@xmldom/xmldom": "^0.9.12",
     "fast-xml-parser": "^5.12.1",
     "jose": "^6.2.3",
-    "samlify": "^2.13.1",
+    "samlify": "^2.15.1",
     "tldts": "^7.4.3",
     "zod": "catalog:"
   },
