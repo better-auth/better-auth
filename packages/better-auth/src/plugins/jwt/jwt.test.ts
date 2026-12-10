@@ -92,6 +92,7 @@ describe("jwt", async () => {
 		);
 		expect(jwksRes.status).toBe(200);
 		expect(jwksRes.headers.get("cache-control")).toBeNull();
+		expect(jwksRes.headers.get("pragma")).toBeNull();
 	});
 
 	it("does not issue a token for an expired session", async () => {
