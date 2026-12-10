@@ -227,6 +227,28 @@ describe("validateSAMLResponseBinding", () => {
 		).toThrow(/audience does not match/);
 	});
 
+	it("ignores an Audience outside the SAML assertion namespace", () => {
+		const extract = buildSAMLExtract();
+		extract.audienceRestriction = `
+			<saml:AudienceRestriction xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:x="urn:example:foreign">
+				<x:Audience>${serviceProviderEntityId}</x:Audience>
+			</saml:AudienceRestriction>
+		`;
+		expect(() => validate(extract)).toThrow(/missing an AudienceRestriction/);
+	});
+
+	it("ignores a bearer SubjectConfirmationData outside the SAML assertion namespace", () => {
+		const extract = buildSAMLExtract();
+		extract.subjectConfirmations = `
+			<saml:SubjectConfirmation xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:x="urn:example:foreign" Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+				<x:SubjectConfirmationData Recipient="${serviceProviderAcsUrl}" NotOnOrAfter="2030-01-01T00:00:00.000Z" />
+			</saml:SubjectConfirmation>
+		`;
+		expect(() => validate(extract)).toThrow(
+			/missing bearer SubjectConfirmationData/,
+		);
+	});
+
 	it("rejects a bearer confirmation without Recipient", () => {
 		expect(() => validate(buildSAMLExtract({ recipient: null }))).toThrow(
 			/missing a Recipient/,

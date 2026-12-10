@@ -10440,6 +10440,35 @@ describe("SAML single-reader verified extract validation", () => {
 				decryptSpy.mockRestore();
 			}
 		});
+
+		it("rejects a deprecated algorithm URI spelled with character references before decryption", async () => {
+			const providerId = `enc-alg-charref-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+				encrypted: true,
+			});
+			const encryptedXml = Buffer.from(
+				await buildDeprecatedEncryptedResponse(providerId, effectiveSpMetadata),
+				"base64",
+			).toString("utf8");
+			const respelled = encryptedXml
+				.replaceAll("xmlenc#rsa-1_5", "xmlenc#rsa&#x2D;1_5")
+				.replaceAll("xmlenc#tripledes-cbc", "xmlenc#tripledes&#x2D;cbc");
+			expect(respelled).not.toBe(encryptedXml);
+			const decryptSpy = vi.spyOn(saml.SamlLib, "decryptAssertion");
+			try {
+				const result = await postAcs(Buffer.from(respelled).toString("base64"));
+				expect(result.signedIn).toBe(false);
+				expect(result.error).toBe("saml_deprecated_algorithm");
+				expect(decryptSpy).not.toHaveBeenCalled();
+			} finally {
+				decryptSpy.mockRestore();
+			}
+		});
 	});
 
 	/**
