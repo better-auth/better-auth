@@ -1,11 +1,17 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import type { DBFieldAttribute } from "@better-auth/core/db";
 import type { Where } from "@better-auth/core/db/adapter";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
+import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
-import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
+import type {
+	FieldAttributeToObject,
+	InferAdditionalFieldsFromPluginOptions,
+	RemoveFieldsWithReturnedFalse,
+} from "../../../db";
 import { toZodSchema } from "../../../db";
-import { findAllRows } from "../../../db/find-all";
 import type { User } from "../../../types";
 import type { AccessControl } from "../../access";
 import { orgSessionMiddleware } from "../call";
@@ -58,11 +64,13 @@ const getAdditionalFields = <
 	type AdditionalFields = AllPartial extends true
 		? Partial<InferAdditionalFieldsFromPluginOptions<"organizationRole", O>>
 		: InferAdditionalFieldsFromPluginOptions<"organizationRole", O>;
-	type ReturnAdditionalFields = InferAdditionalFieldsFromPluginOptions<
-		"organizationRole",
-		O,
-		false
-	>;
+	type ReturnAdditionalFields = O["schema"] extends {
+		organizationRole?: {
+			additionalFields: infer Field extends Record<string, DBFieldAttribute>;
+		};
+	}
+		? FieldAttributeToObject<RemoveFieldsWithReturnedFalse<Field>>
+		: {};
 
 	return {
 		additionalFieldsSchema,
@@ -280,10 +288,13 @@ export const createOrgRole = <O extends OrganizationOptions>(options: O) => {
 				},
 			});
 
-			const data = {
-				...newRoleInDB,
-				permission,
-			} as OrganizationRole & ReturnAdditionalFields;
+			const data = filterOutputFields(
+				{
+					...newRoleInDB,
+					permission,
+				},
+				options?.schema?.organizationRole?.additionalFields,
+			) as OrganizationRole & ReturnAdditionalFields;
 			return ctx.json({
 				success: true,
 				roleData: data,
@@ -487,22 +498,29 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			// Check if any members are assigned to this role
 			const roleToDelete = existingRoleInDB.role;
-			const members = await findAllRows<Member>(ctx.context.adapter, {
-				model: "member",
-				where: [
-					{
-						field: "organizationId",
-						value: organizationId,
-						operator: "eq",
-						connector: "AND",
-					},
-					{
-						field: "role",
-						value: roleToDelete,
-						operator: "contains",
-					},
-				],
-			});
+			const members = await findAllPages<Member>(
+				ctx.context.adapter,
+				{
+					model: "member",
+					where: [
+						{
+							field: "organizationId",
+							value: organizationId,
+							operator: "eq",
+							connector: "AND",
+						},
+						{
+							field: "role",
+							value: roleToDelete,
+							operator: "contains",
+						},
+					],
+				},
+				{
+					defaultPageSize:
+						ctx.context.options.advanced?.database?.defaultFindManyLimit,
+				},
+			);
 			const memberWithRole = members.find((member) => {
 				return parseRoleList(member.role).includes(roleToDelete);
 			});
@@ -633,7 +651,7 @@ export const listOrgRoles = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
-			let roles = await findAllRows<OrganizationRole & ReturnAdditionalFields>(
+			let roles = await findAllPages<OrganizationRole & ReturnAdditionalFields>(
 				ctx.context.adapter,
 				{
 					model: "organizationRole",
@@ -646,12 +664,22 @@ export const listOrgRoles = <O extends OrganizationOptions>(options: O) => {
 						},
 					],
 				},
+				{
+					defaultPageSize:
+						ctx.context.options.advanced?.database?.defaultFindManyLimit,
+				},
 			);
 
-			roles = roles.map((x) => ({
-				...x,
-				permission: JSON.parse(x.permission as never as string),
-			}));
+			roles = roles.map(
+				(x) =>
+					filterOutputFields(
+						{
+							...x,
+							permission: JSON.parse(x.permission as never as string),
+						},
+						options?.schema?.organizationRole?.additionalFields,
+					) as OrganizationRole & ReturnAdditionalFields,
+			);
 
 			return ctx.json(roles);
 		},
@@ -829,7 +857,12 @@ export const getOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			role.permission = JSON.parse(role.permission as never as string);
 
-			return ctx.json(role as OrganizationRole & ReturnAdditionalFields);
+			return ctx.json(
+				filterOutputFields(
+					role,
+					options?.schema?.organizationRole?.additionalFields,
+				) as OrganizationRole & ReturnAdditionalFields,
+			);
 		},
 	);
 };
@@ -1104,11 +1137,14 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 			// Return the updated role
 			return ctx.json({
 				success: true,
-				roleData: {
-					...role,
-					...update,
-					permission: updateData.permission || role.permission || null,
-				} as OrganizationRole & ReturnAdditionalFields,
+				roleData: filterOutputFields(
+					{
+						...role,
+						...update,
+						permission: updateData.permission || role.permission || null,
+					},
+					options?.schema?.organizationRole?.additionalFields,
+				) as OrganizationRole & ReturnAdditionalFields,
 			});
 		},
 	);

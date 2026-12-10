@@ -10,6 +10,7 @@ import { generateId } from "@better-auth/core/utils/id";
 import * as z from "zod";
 import { setSessionCookie } from "../../cookies";
 import { parseUserInput } from "../../db";
+import { cleanupRecordWithoutTransaction } from "../../db/cleanup";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
 import { assertCredentialLinkAuthority } from "../../utils/credential-link";
@@ -395,12 +396,23 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
 					);
 				}
-				await ctx.context.internalAdapter.linkAccount({
+				const createdAccount = await ctx.context.internalAdapter.linkAccount({
 					userId: createdUser.id,
 					providerId: "credential",
 					accountId: createdUser.id,
 					password: hash,
 				});
+				if (!createdAccount) {
+					await cleanupRecordWithoutTransaction(
+						ctx.context.adapter,
+						"user",
+						createdUser.id,
+					);
+					throw APIError.from(
+						"BAD_REQUEST",
+						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+					);
+				}
 				if (shouldSendVerificationEmail && sendVerificationEmail) {
 					const callbackURL = body.callbackURL
 						? encodeURIComponent(body.callbackURL)

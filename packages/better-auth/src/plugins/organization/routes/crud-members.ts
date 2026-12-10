@@ -1,11 +1,12 @@
 import type { LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { whereOperators } from "@better-auth/core/db/adapter";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
-import { findAllRows } from "../../../db/find-all";
+import { assertQueryableField } from "../../../db/query-field";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
@@ -676,7 +677,7 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 			);
 			if (unknownRoles.length > 0) {
 				if (ctx.context.orgOptions.dynamicAccessControl?.enabled) {
-					const foundRoles = await findAllRows<{ role: string }>(
+					const foundRoles = await findAllPages<{ role: string }>(
 						ctx.context.adapter,
 						{
 							model: "organizationRole",
@@ -684,6 +685,10 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 								{ field: "organizationId", value: organizationId },
 								{ field: "role", value: unknownRoles, operator: "in" },
 							],
+						},
+						{
+							defaultPageSize:
+								ctx.context.options.advanced?.database?.defaultFindManyLimit,
 						},
 					);
 					const foundRoleNames = foundRoles.map((role) => role.role);
@@ -1026,6 +1031,18 @@ export const listMembers = <O extends OrganizationOptions>(options: O) =>
 					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
 				);
 			}
+			assertQueryableField(
+				ctx.context.tables,
+				"member",
+				ctx.query?.filterField,
+				ctx.context.options,
+			);
+			assertQueryableField(
+				ctx.context.tables,
+				"member",
+				ctx.query?.sortBy,
+				ctx.context.options,
+			);
 			const { members, total } = await adapter.listMembers({
 				organizationId,
 				limit: ctx.query?.limit ? Number(ctx.query.limit) : undefined,

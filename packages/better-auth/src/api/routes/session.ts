@@ -7,6 +7,7 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { mapConcurrent } from "@better-auth/core/utils/async";
 
 import * as z from "zod";
 import { hasServerSessionStore } from "../../context/store-capabilities";
@@ -942,18 +943,57 @@ export const revokeOtherSessions = createAuthEndpoint(
 		}
 		const sessions = await ctx.context.internalAdapter.listSessions(
 			session.user.id,
+			{ onlyActiveSessions: true },
 		);
-		const activeSessions = sessions.filter((session) => {
-			return session.expiresAt > new Date();
+		const now = new Date();
+		const activeSessions = sessions.filter((s) => {
+			return s.expiresAt > now;
 		});
 		const otherSessions = activeSessions.filter(
-			(session) => session.token !== ctx.context.session.session.token,
+			(s) => s.token !== ctx.context.session.session.token,
 		);
-		await Promise.all(
-			otherSessions.map((session) =>
-				ctx.context.internalAdapter.deleteSession(session.token),
-			),
+		const deleteErrors: unknown[] = [];
+		// Serialize when secondary storage is enabled so active-session index
+		// updates do not race; otherwise bound concurrency for large session sets.
+		const concurrency = ctx.context.options.secondaryStorage ? 1 : 8;
+		await mapConcurrent(
+			otherSessions,
+			async (otherSession) => {
+				try {
+					await ctx.context.internalAdapter.deleteSession(otherSession.token);
+				} catch (error) {
+					deleteErrors.push(error);
+				}
+			},
+			{ concurrency },
 		);
+		if (deleteErrors.length === 1) {
+			throw deleteErrors[0];
+		}
+		if (deleteErrors.length > 1) {
+			throw new AggregateError(
+				deleteErrors,
+				`Failed to revoke ${deleteErrors.length} sessions`,
+			);
+		}
+		if (otherSessions.length > 0) {
+			const remainingSessions = await ctx.context.internalAdapter.listSessions(
+				session.user.id,
+				{
+					onlyActiveSessions: true,
+				},
+			);
+			const checkTime = new Date();
+			const targetedTokens = new Set(otherSessions.map((s) => s.token));
+			const stillActive = remainingSessions.some(
+				(s) => s.expiresAt > checkTime && targetedTokens.has(s.token),
+			);
+			if (stillActive) {
+				return ctx.json({
+					status: false,
+				});
+			}
+		}
 		return ctx.json({
 			status: true,
 		});

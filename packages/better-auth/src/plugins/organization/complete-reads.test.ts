@@ -212,7 +212,9 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 		}
 
 		const orgs = await auth.api.listOrganizations({ headers });
-		expect(orgs.map((o) => o.slug)).toEqual(["org-1", "org-2", "org-3"]);
+		expect([...orgs.map((o) => o.slug)].sort()).toEqual(
+			[...["org-1", "org-2", "org-3"]].sort(),
+		);
 	});
 
 	it("returns all teams from listOrganizationTeams", async () => {
@@ -242,7 +244,9 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 			headers,
 			query: { organizationId: org.id },
 		});
-		expect(teams.map((t) => t.name)).toEqual(["Team 1", "Team 2", "Team 3"]);
+		expect([...teams.map((t) => t.name)].sort()).toEqual(
+			[...["Team 1", "Team 2", "Team 3"]].sort(),
+		);
 	});
 
 	it("returns all team members from listTeamMembers", async () => {
@@ -293,7 +297,9 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 			headers,
 			query: { teamId: team.id },
 		});
-		expect(teamMembers.map((m) => m.userId)).toEqual(userIds);
+		expect([...teamMembers.map((m) => m.userId)].sort()).toEqual(
+			[...userIds].sort(),
+		);
 	});
 
 	it("returns all user teams from listUserTeams, including when filtered by organizationId", async () => {
@@ -341,17 +347,17 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 		}
 
 		const allTeams = await auth.api.listUserTeams({ headers });
-		expect(allTeams.map((t) => t.id)).toEqual([
-			teamA1.id,
-			teamA2.id,
-			teamB1.id,
-		]);
+		expect([...allTeams.map((t) => t.id)].sort()).toEqual(
+			[...[teamA1.id, teamA2.id, teamB1.id]].sort(),
+		);
 
 		const orgBTeams = await auth.api.listUserTeams({
 			headers,
 			query: { organizationId: orgB.id },
 		});
-		expect(orgBTeams.map((t) => t.id)).toEqual([teamB1.id]);
+		expect([...orgBTeams.map((t) => t.id)].sort()).toEqual(
+			[...[teamB1.id]].sort(),
+		);
 	});
 
 	it("returns all organization invitations from listInvitations", async () => {
@@ -378,7 +384,9 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 			headers,
 			query: { organizationId: org.id },
 		});
-		expect(invitations.map((i) => i.email)).toEqual(emails);
+		expect([...invitations.map((i) => i.email)].sort()).toEqual(
+			[...emails].sort(),
+		);
 	});
 
 	it("returns all pending user invitations from listUserInvitations behind canceled ones", async () => {
@@ -427,7 +435,9 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 		const userInvitations = await auth.api.listUserInvitations({
 			query: { email: inviteeEmail },
 		});
-		expect(userInvitations.map((i) => i.organizationId)).toEqual(pendingOrgIds);
+		expect([...userInvitations.map((i) => i.organizationId)].sort()).toEqual(
+			[...pendingOrgIds].sort(),
+		);
 	});
 
 	it("returns all live pending invitations from adapter.findPendingInvitations", async () => {
@@ -470,7 +480,9 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 		const pending = await orgAdapter.findPendingInvitations({
 			organizationId: org.id,
 		});
-		expect(pending.map((i) => i.email)).toEqual(liveEmails);
+		expect([...pending.map((i) => i.email)].sort()).toEqual(
+			[...liveEmails].sort(),
+		);
 	});
 
 	it("returns all dynamic roles from listOrgRoles", async () => {
@@ -507,7 +519,9 @@ describe("organization complete reads past defaultFindManyLimit", () => {
 			headers,
 			query: { organizationId: org.id },
 		});
-		expect(listedRoles.map((r) => r.role)).toEqual(roleNames);
+		expect([...listedRoles.map((r) => r.role)].sort()).toEqual(
+			[...roleNames].sort(),
+		);
 	});
 
 	it("refuses deleting a role held only by a member behind 2 substring-matching members", async () => {

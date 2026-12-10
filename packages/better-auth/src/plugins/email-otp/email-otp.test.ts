@@ -3567,9 +3567,6 @@ describe("email-otp verification rows", () => {
 	);
 });
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("email OTP issuance vetoed by a verification hook", () => {
 	async function setup() {
 		const veto = { active: false };

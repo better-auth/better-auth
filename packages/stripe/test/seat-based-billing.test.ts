@@ -896,9 +896,6 @@ describe("seat-based billing", () => {
 	});
 
 	describe("seat sync on member changes", () => {
-		/**
-		 * @see https://www.better-auth.com/docs/plugins/stripe#schema
-		 */
 		test.for(["active", "trialing", "canceled"] as const)(
 			"should select an eligible subscription from history when the replacement is %s",
 			async (status, { stripeMock }) => {

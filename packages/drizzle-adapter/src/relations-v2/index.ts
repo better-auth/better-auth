@@ -41,28 +41,17 @@ import {
 } from "../join-relation-key";
 import {
 	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
 	insensitiveInArray,
 	insensitiveNe,
 	insensitiveNotInArray,
+	normalizeLikeValue,
 } from "../query-builders";
 import { findDrizzleSchemaProblems } from "../schema-check";
 
 export interface DB {
 	[key: string]: any;
-}
-
-function escapeLikePattern(
-	value: string | number | boolean | string[] | number[] | Date | null,
-): string {
-	if (value == null) return "";
-	// Escape the backslash first so the `\` added for `%` and `_` is not
-	// re-escaped, and a literal backslash in the input stays literal under the
-	// `ESCAPE '\'` clause.
-	return String(value)
-		.replace(/\\/g, "\\\\")
-		.replace(/%/g, "\\%")
-		.replace(/_/g, "\\_");
 }
 
 function readDriverRowCount(result: unknown): unknown {
@@ -171,31 +160,25 @@ function applyWhereOperator(
 		}
 		return notInArray(column, w.value);
 	}
-	const likeMode =
-		isInsensitive && typeof w.value === "string" ? "insensitive" : "sensitive";
-	if (w.operator === "contains") {
-		return escapedLike(
-			column,
-			`%${escapeLikePattern(w.value)}%`,
-			provider,
-			likeMode,
+	if (
+		w.operator === "contains" ||
+		w.operator === "starts_with" ||
+		w.operator === "ends_with"
+	) {
+		const likeMode =
+			isInsensitive && typeof w.value === "string"
+				? "insensitive"
+				: "sensitive";
+		const escaped = escapeLikePattern(
+			normalizeLikeValue(w.value, fieldLabel, w.operator),
 		);
-	}
-	if (w.operator === "starts_with") {
-		return escapedLike(
-			column,
-			`${escapeLikePattern(w.value)}%`,
-			provider,
-			likeMode,
-		);
-	}
-	if (w.operator === "ends_with") {
-		return escapedLike(
-			column,
-			`%${escapeLikePattern(w.value)}`,
-			provider,
-			likeMode,
-		);
+		const pattern =
+			w.operator === "contains"
+				? `%${escaped}%`
+				: w.operator === "starts_with"
+					? `${escaped}%`
+					: `%${escaped}`;
+		return escapedLike(column, pattern, provider, likeMode);
 	}
 	if (w.operator === "lt") {
 		return lt(column, w.value);
