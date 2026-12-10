@@ -37,7 +37,6 @@ import { getOAuthCallbackPath } from "../../oauth2/utils";
 import { getTestInstance } from "../../test-utils/test-instance";
 import type { Account } from "../../types";
 import { oauthPopup } from "../oauth-popup";
-import type { IdTokenSigningAlgorithm } from ".";
 import { genericOAuth } from ".";
 import { auth0 } from "./providers/auth0";
 import { hubspot } from "./providers/hubspot";
@@ -6310,7 +6309,7 @@ describe("oauth2", async () => {
 		const hmacSecret = "client-secret-of-thirty-two-bytes";
 
 		// Serves discovery for `${providerId}.test`, a token endpoint, a userinfo
-		// endpoint, and an optional JWKS with RS256 + ES256 keys, counting fetches.
+		// endpoint, and an optional JWKS with an RS256 key, counting fetches.
 		async function setupPinnedProvider(
 			providerId: string,
 			options: {
@@ -6322,17 +6321,6 @@ describe("oauth2", async () => {
 						alg?: string,
 						overrides?: {
 							secret?: string;
-							iss?: string;
-							aud?: string | string[];
-							azp?: unknown;
-							sub?: string;
-							nonce?: string | undefined;
-							email?: string | undefined;
-						},
-					) => Promise<string>;
-					issueAsymmetric: (
-						alg: "RS256" | "ES256",
-						overrides?: {
 							iss?: string;
 							aud?: string | string[];
 							azp?: unknown;
@@ -6363,10 +6351,8 @@ describe("oauth2", async () => {
 				} as Record<string, unknown>,
 			};
 			const rs = await generateKeyPair("RS256");
-			const es = await generateKeyPair("ES256");
 			const jwks = [
 				{ ...(await exportJWK(rs.publicKey)), alg: "RS256", kid: "rs" },
-				{ ...(await exportJWK(es.publicKey)), alg: "ES256", kid: "es" },
 			];
 			const issueToken = (
 				alg: string,
@@ -6424,21 +6410,7 @@ describe("oauth2", async () => {
 					),
 					opts,
 				);
-			const issueAsymmetric = (
-				alg: "RS256" | "ES256",
-				opts: {
-					iss?: string;
-					aud?: string | string[];
-					azp?: unknown;
-					sub?: string;
-					nonce?: string | undefined;
-					email?: string | undefined;
-				} = {},
-			) =>
-				issueToken(alg, alg === "RS256" ? rs.privateKey : es.privateKey, {
-					kid: alg === "RS256" ? "rs" : "es",
-					...opts,
-				});
+			const rs256 = () => issueToken("RS256", rs.privateKey, { kid: "rs" });
 
 			let lastNonce: string | null = null;
 
@@ -6460,7 +6432,6 @@ describe("oauth2", async () => {
 							await options.tokenResponse({
 								nonce: lastNonce,
 								issueHmac,
-								issueAsymmetric,
 							}),
 						);
 					}
@@ -6515,8 +6486,6 @@ describe("oauth2", async () => {
 				(p) => p.id === providerId,
 			);
 			const hs256 = (secret = hmacSecret) => issueHmac("HS256", { secret });
-			const rs256 = () => issueAsymmetric("RS256");
-			const es256 = () => issueAsymmetric("ES256");
 			const verify = (idToken: string, expectedIdTokenNonce?: string) => {
 				assert(provider);
 				return provider.getUserInfo({
@@ -6584,10 +6553,8 @@ describe("oauth2", async () => {
 				client,
 				provider,
 				issueHmac,
-				issueAsymmetric,
 				hs256,
 				rs256,
-				es256,
 				verify,
 				signInWithIdToken,
 				runAuthorizationCodeCallback,
@@ -6695,19 +6662,6 @@ describe("oauth2", async () => {
 			expect(session?.user.email).toBe("hmac@test.com");
 		});
 
-		it("still accepts client-submitted ID tokens on an asymmetric pinned provider", async () => {
-			const { rs256, signInWithIdToken } = await setupPinnedProvider(
-				"rs256-client-submit",
-				{
-					config: { idTokenSignedResponseAlg: "RS256" },
-				},
-			);
-			expect(await signInWithIdToken(await rs256())).toMatchObject({
-				redirect: false,
-				token: expect.any(String),
-			});
-		});
-
 		it("rejects HS256 ID tokens signed with another secret", async () => {
 			const { hs256, verify } = await setupPinnedProvider("wrong-secret-idp", {
 				config: { idTokenSignedResponseAlg: "HS256" },
@@ -6745,7 +6699,7 @@ describe("oauth2", async () => {
 			expect(session).toBeNull();
 		});
 
-		it("enforces exact single client audience and azp in HMAC mode while keeping asymmetric audience behavior", async () => {
+		it("enforces exact single client audience and azp in HMAC mode", async () => {
 			const hmacCase = await setupPinnedProvider("hmac-aud-idp", {
 				config: { idTokenSignedResponseAlg: "HS256" },
 			});
@@ -6792,21 +6746,6 @@ describe("oauth2", async () => {
 					}),
 				),
 			).toBeNull();
-
-			// Asymmetric mode keeps current multi-valued aud + matching azp behavior
-			const asymCase = await setupPinnedProvider("asym-aud-idp", {
-				config: { idTokenSignedResponseAlg: "RS256" },
-			});
-			expect(
-				(
-					await asymCase.verify(
-						await asymCase.issueAsymmetric("RS256", {
-							aud: [clientId, "other-client"],
-							azp: clientId,
-						}),
-					)
-				)?.user.email,
-			).toBe("hmac@test.com");
 		});
 
 		it.each([
@@ -6906,33 +6845,30 @@ describe("oauth2", async () => {
 			expect(discoveryFetches).toBe(0);
 		});
 
-		it.each(["HS256", "RS256"] as const)(
-			"throws at init when idTokenSignedResponseAlg (%s) is set without discoveryUrl",
-			async (alg) => {
-				const { auth: staticAuth } = await getTestInstance(
-					{
-						plugins: [
-							genericOAuth({
-								config: [
-									{
-										providerId: `static-${alg.toLowerCase()}-idp`,
-										clientId,
-										clientSecret: hmacSecret,
-										authorizationUrl: "https://static-idp.test/authorize",
-										tokenUrl: "https://static-idp.test/token",
-										idTokenSignedResponseAlg: alg,
-									},
-								],
-							}),
-						],
-					},
-					{ disableTestUser: true },
-				);
-				await expect(staticAuth.$context).rejects.toThrow(
-					new RegExp(`static-${alg.toLowerCase()}-idp.*discoveryUrl`),
-				);
-			},
-		);
+		it("throws at init when idTokenSignedResponseAlg is set without discoveryUrl", async () => {
+			const { auth: staticAuth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "static-hs256-idp",
+									clientId,
+									clientSecret: hmacSecret,
+									authorizationUrl: "https://static-idp.test/authorize",
+									tokenUrl: "https://static-idp.test/token",
+									idTokenSignedResponseAlg: "HS256",
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			await expect(staticAuth.$context).rejects.toThrow(
+				/static-hs256-idp.*discoveryUrl/,
+			);
+		});
 
 		it("warns and still verifies with the pinned algorithm when discovery omits it from the listed algorithms", async () => {
 			const { idp, log, provider, hs256, rs256, verify } =
@@ -6952,25 +6888,6 @@ describe("oauth2", async () => {
 			expect(await verify(await rs256())).toBeNull();
 			expect(idp.discoveryFetches).toBe(1);
 			expect(idp.jwksFetches).toBe(0);
-		});
-
-		it("pins an asymmetric algorithm without refreshing discovery when another algorithm arrives", async () => {
-			const { idp, log, rs256, es256, verify } = await setupPinnedProvider(
-				"pinned-rs256-idp",
-				{
-					config: { idTokenSignedResponseAlg: "RS256" },
-					discovery: {
-						id_token_signing_alg_values_supported: ["ES256"],
-					},
-				},
-			);
-			expect(log).toHaveBeenCalledWith(
-				"warn",
-				expect.stringMatching(/pinned-rs256-idp.*ES256/),
-			);
-			expect((await verify(await rs256()))?.user.email).toBe("hmac@test.com");
-			expect(await verify(await es256())).toBeNull();
-			expect(idp.discoveryFetches).toBe(1);
 		});
 
 		it("treats a pinned provider as OIDC even when discovery lists no algorithms, adding openid scope and using token sub", async () => {
@@ -7061,88 +6978,70 @@ describe("oauth2", async () => {
 			);
 		});
 
-		it("skips an asymmetric pinned provider when discovery has no jwks_uri, logs jwks_uri, and recovers on retry", async () => {
-			const { idp, origin, provider, log, runAuthorizationCodeCallback } =
-				await setupPinnedProvider("rs-no-jwks-idp", {
-					config: { idTokenSignedResponseAlg: "RS256" },
+		it("rejects a callback with no id_token when idTokenSignedResponseAlg is set even if userinfo is available", async () => {
+			const { idp, log, runAuthorizationCodeCallback } =
+				await setupPinnedProvider("missing-id-token-hs256", {
+					config: { idTokenSignedResponseAlg: "HS256" },
 					discovery: { jwks_uri: undefined },
-					tokenResponse: async ({ nonce, issueAsymmetric }) => ({
-						access_token: "access-token",
+					tokenResponse: async () => ({
+						access_token: "valid-access-token",
 						token_type: "Bearer",
-						id_token: await issueAsymmetric("RS256", {
-							nonce: nonce ?? undefined,
-						}),
 					}),
+					userInfo: {
+						id: "userinfo-id",
+						sub: "userinfo-sub",
+						email: "userinfo-only@test.com",
+						email_verified: true,
+						name: "UserInfo Only",
+					},
 				});
-			expect(provider).toBeUndefined();
+
+			const { location, session } = await runAuthorizationCodeCallback();
+			expect(location).toContain("error=unable_to_get_user_info");
+			expect(session).toBeNull();
+			expect(idp.userInfoFetches).toBe(0);
 			expect(log).toHaveBeenCalledWith(
 				"error",
-				expect.stringMatching(/rs-no-jwks-idp.*usable jwks_uri\./),
+				expect.stringContaining("requires an id_token"),
 			);
-
-			// Once discovery provides jwks_uri, retry recovers the provider.
-			idp.discovery.jwks_uri = `${origin}/jwks`;
-			const { location, session } = await runAuthorizationCodeCallback();
-			expect(location).toBe("http://localhost:3000/dashboard");
-			expect(session?.user.email).toBe("hmac@test.com");
 		});
 
-		it.each(["HS256", "RS256"] as const)(
-			"rejects a callback with no id_token when idTokenSignedResponseAlg is %s even if userinfo is available",
-			async (alg) => {
-				const { idp, log, runAuthorizationCodeCallback } =
-					await setupPinnedProvider(`missing-id-token-${alg.toLowerCase()}`, {
-						config: { idTokenSignedResponseAlg: alg },
-						discovery: alg === "HS256" ? { jwks_uri: undefined } : undefined,
-						tokenResponse: async () => ({
-							access_token: "valid-access-token",
-							token_type: "Bearer",
-						}),
-						userInfo: {
-							id: "userinfo-id",
-							sub: "userinfo-sub",
-							email: "userinfo-only@test.com",
-							email_verified: true,
-							name: "UserInfo Only",
-						},
+		it("rejects non-HMAC idTokenSignedResponseAlg values in types and at init", async () => {
+			let discoveryFetches = 0;
+			const origin = "https://unsupported-alg-idp.test";
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, () => {
+					discoveryFetches++;
+					return HttpResponse.json({
+						issuer: origin,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
 					});
-
-				const { location, session } = await runAuthorizationCodeCallback();
-				expect(location).toContain("error=unable_to_get_user_info");
-				expect(session).toBeNull();
-				expect(idp.userInfoFetches).toBe(0);
-				expect(log).toHaveBeenCalledWith(
-					"error",
-					expect.stringContaining("requires an id_token"),
-				);
-			},
-		);
-
-		it("exports IdTokenSigningAlgorithm with the supported JWS algorithms", () => {
-			const supported = [
-				"HS256",
-				"HS384",
-				"HS512",
-				"RS256",
-				"RS384",
-				"RS512",
-				"PS256",
-				"PS384",
-				"PS512",
-				"ES256",
-				"ES384",
-				"ES512",
-				"EdDSA",
-				"Ed25519",
-				"ML-DSA-44",
-				"ML-DSA-65",
-				"ML-DSA-87",
-			] satisfies IdTokenSigningAlgorithm[];
-			expect(supported).toHaveLength(17);
-
-			// @ts-expect-error arbitrary strings are not allowed
-			const invalid: IdTokenSigningAlgorithm = "none";
-			expect(invalid).toBe("none");
+				}),
+			);
+			const { auth: unsupportedAuth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "unsupported-alg-idp",
+									clientId,
+									clientSecret: hmacSecret,
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+									// @ts-expect-error only HS256, HS384, and HS512 are accepted
+									idTokenSignedResponseAlg: "RS256",
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			await expect(unsupportedAuth.$context).rejects.toThrow(
+				/unsupported-alg-idp.*not supported/,
+			);
+			expect(discoveryFetches).toBe(0);
 		});
 	});
 

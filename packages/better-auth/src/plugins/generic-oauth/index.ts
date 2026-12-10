@@ -31,7 +31,6 @@ export type {
 	GenericOAuthConfig,
 	GenericOAuthOptions,
 	GenericOAuthUserInfo,
-	IdTokenSigningAlgorithm,
 } from "./types";
 
 declare module "@better-auth/core" {
@@ -349,17 +348,21 @@ export const genericOAuth = <const ID extends string>(
 			let issuer: string | undefined;
 			let isOidc = false;
 			let callbackIdTokenConfig: OAuthIdTokenConfig | undefined;
-			let discovered: DiscoveryDocument | null = null;
 
 			const signedResponseAlg = c.idTokenSignedResponseAlg;
-			if (signedResponseAlg && !c.discoveryUrl) {
-				throw new Error(
-					`Provider "${c.providerId}": idTokenSignedResponseAlg requires discoveryUrl.`,
-				);
-			}
-			const hmacMinKeyBytes = HMAC_MIN_KEY_BYTES.get(signedResponseAlg ?? "");
 			let hmacKey: Uint8Array | undefined;
-			if (hmacMinKeyBytes) {
+			if (signedResponseAlg) {
+				const hmacMinKeyBytes = HMAC_MIN_KEY_BYTES.get(signedResponseAlg);
+				if (!hmacMinKeyBytes) {
+					throw new Error(
+						`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" is not supported; expected HS256, HS384, or HS512.`,
+					);
+				}
+				if (!c.discoveryUrl) {
+					throw new Error(
+						`Provider "${c.providerId}": idTokenSignedResponseAlg requires discoveryUrl.`,
+					);
+				}
 				if (!c.clientSecret) {
 					throw new Error(
 						`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" requires clientSecret.`,
@@ -374,7 +377,7 @@ export const genericOAuth = <const ID extends string>(
 			}
 
 			if (c.discoveryUrl) {
-				discovered = await fetchDiscovery(
+				const discovered = await fetchDiscovery(
 					c.discoveryUrl,
 					c.discoveryHeaders,
 					discoveryTimeout,
@@ -444,26 +447,19 @@ export const genericOAuth = <const ID extends string>(
 							jwksUrl,
 							jwksHeaders && { headers: jwksHeaders },
 						);
-						callbackIdTokenConfig = signedResponseAlg
-							? {
-									jwks,
-									issuer: discovered.issuer,
-									audience: c.clientId,
-									algorithms: [signedResponseAlg],
-								}
-							: {
-									// The resolver enforces the discovery algorithms, so jose gets no
-									// `algorithms` option that would refuse a newly listed one first.
-									jwks: createIdTokenKeyResolver({
-										jwks,
-										algorithms: hasSigningAlgs ? signingAlgs : undefined,
-										issuer: discovered.issuer,
-										discoveryUrl: c.discoveryUrl,
-										discoveryHeaders: c.discoveryHeaders,
-									}),
-									issuer: discovered.issuer,
-									audience: c.clientId,
-								};
+						callbackIdTokenConfig = {
+							// The resolver enforces the discovery algorithms, so jose gets no
+							// `algorithms` option that would refuse a newly listed one first.
+							jwks: createIdTokenKeyResolver({
+								jwks,
+								algorithms: hasSigningAlgs ? signingAlgs : undefined,
+								issuer: discovered.issuer,
+								discoveryUrl: c.discoveryUrl,
+								discoveryHeaders: c.discoveryHeaders,
+							}),
+							issuer: discovered.issuer,
+							audience: c.clientId,
+						};
 					}
 				}
 				if (!authorizationUrl || (!tokenUrl && !c.getToken)) {
@@ -480,11 +476,7 @@ export const genericOAuth = <const ID extends string>(
 				if (c.discoveryUrl) {
 					const missing = hmacKey
 						? "a usable issuer"
-						: !discovered?.issuer && !discovered?.jwks_uri
-							? "a usable issuer and jwks_uri"
-							: !discovered?.issuer
-								? "a usable issuer"
-								: "a usable jwks_uri";
+						: "a usable issuer and jwks_uri";
 					ctx.logger.error(
 						`Provider "${c.providerId}": requires verified ID tokens, but discovery did not provide ${missing}. Provider skipped.`,
 					);
@@ -690,15 +682,13 @@ export const genericOAuth = <const ID extends string>(
 					});
 					return applyDefaultAccessTokenExpiry(tokens, c.accessTokenExpiresIn);
 				},
-				getUserInfoFromIdToken: hmacKey
-					? undefined
-					: async (idToken) => {
-							const claims = provider.idToken
-								? readIdTokenClaims(idToken)
-								: undefined;
-							if (claims === null) return null;
-							return resolveUserInfo({ idToken }, claims);
-						},
+				async getUserInfoFromIdToken(idToken) {
+					const claims = provider.idToken
+						? readIdTokenClaims(idToken)
+						: undefined;
+					if (claims === null) return null;
+					return resolveUserInfo({ idToken }, claims);
+				},
 				async getUserInfo(tokens) {
 					const { expectedIdTokenNonce, ...oauthTokens } = tokens;
 					if (!oauthTokens.idToken) {
