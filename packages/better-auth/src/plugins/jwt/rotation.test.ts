@@ -4,14 +4,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseCookies } from "../../cookies/cookie-utils";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { jwt } from ".";
-import {
-	getJwksAdapter,
-	MAX_PUBLISHED_KEYS,
-	resetPublishedKeysCapWarning,
-} from "./adapter";
+import { getJwksAdapter } from "./adapter";
 import { createCookieCacheSigner } from "./cookie-cache";
 import { signJWT } from "./sign";
 import type { Jwk, JwtOptions } from "./types";
+
+/** The documented `/jwks` cap. */
+const MAX_PUBLISHED_KEYS = 1000;
 
 describe("jwt rotation", async () => {
 	afterEach(() => {
@@ -552,7 +551,6 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 	});
 
 	it("keeps a never-expiring pinned key in /jwks when more than MAX_PUBLISHED_KEYS keys are publishable", async () => {
-		resetPublishedKeysCapWarning();
 		const jwtOptions = {
 			jwks: {
 				keyPairConfig: { alg: "RS256" },
@@ -801,7 +799,6 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 	});
 
 	it("caps /jwks at MAX_PUBLISHED_KEYS plus each configured algorithm's live signing key without private material", async () => {
-		resetPublishedKeysCapWarning();
 		const jwtOptions = {
 			jwks: {
 				keyPairConfig: { alg: "RS256" },
@@ -899,12 +896,13 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 			}
 		} finally {
 			findManySpy.mockRestore();
-			resetPublishedKeysCapWarning();
 		}
 	});
 
 	it("warns once per process across repeated /jwks calls over the cap", async () => {
-		resetPublishedKeysCapWarning();
+		// The warning flag is module state; a fresh module graph starts unwarned.
+		vi.resetModules();
+		const { jwt } = await import(".");
 		const warn = vi.fn();
 		const { auth } = await getTestInstance({
 			logger: {
@@ -940,17 +938,13 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 			});
 		}
 
-		try {
-			const first = await auth.api.getJwks();
-			const second = await auth.api.getJwks();
-			expect(warn).toHaveBeenCalledTimes(1);
-			expect(warn).toHaveBeenCalledWith(
-				expect.stringContaining(String(MAX_PUBLISHED_KEYS)),
-			);
-			expect(first.keys.length).toBe(MAX_PUBLISHED_KEYS);
-			expect(second.keys.length).toBe(MAX_PUBLISHED_KEYS);
-		} finally {
-			resetPublishedKeysCapWarning();
-		}
+		const first = await auth.api.getJwks();
+		const second = await auth.api.getJwks();
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining(String(MAX_PUBLISHED_KEYS)),
+		);
+		expect(first.keys.length).toBe(MAX_PUBLISHED_KEYS);
+		expect(second.keys.length).toBe(MAX_PUBLISHED_KEYS);
 	});
 });

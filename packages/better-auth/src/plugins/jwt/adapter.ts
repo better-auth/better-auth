@@ -17,7 +17,7 @@ export const DEFAULT_JWK_ALG = "EdDSA";
  * memory and payload size on the unauthenticated endpoint when historical keys
  * accumulate.
  */
-export const MAX_PUBLISHED_KEYS = 1000;
+const MAX_PUBLISHED_KEYS = 1000;
 
 const LEGACY_NULL_ALG_LIMIT = 100;
 
@@ -35,13 +35,6 @@ const PUBLISHABLE_KEY_FIELDS = [
 type PublishableJwk = Omit<Jwk, "privateKey">;
 
 let warnedPublishedKeysCap = false;
-
-/**
- * Reset the once-per-process JWKS cap warning flag. For tests only.
- */
-export function resetPublishedKeysCapWarning() {
-	warnedPublishedKeysCap = false;
-}
 
 /**
  * Algorithm for new keys.
