@@ -2953,9 +2953,6 @@ describe("internal adapter test", async () => {
 		});
 	});
 
-	/**
-	 * @see https://better-auth.com/docs/concepts/database#database-hooks
-	 */
 	describe("verifyVerificationValue", () => {
 		async function makeAdapter(overrides?: Partial<BetterAuthOptions>) {
 			const opts = {

@@ -232,9 +232,6 @@ describe("email OTP preflight attempt accounting", () => {
 		).toBeNull();
 	});
 
-	/**
-	 * @see https://better-auth.com/docs/concepts/database#database-hooks
-	 */
 	it("does not compare a guess when a verification hook blocks counting it", async () => {
 		let allowUpdate = false;
 		const hashed: string[] = [];
