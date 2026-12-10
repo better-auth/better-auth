@@ -2096,7 +2096,7 @@ describe("passkey user handle", async () => {
  * @see https://better-auth.com/docs/reference/options#advanced
  */
 describe("complete passkey reads", () => {
-	async function setupThreePasskeys() {
+	async function setupPasskeys(count = 3) {
 		const instance = await getTestInstance({
 			advanced: { database: { defaultFindManyLimit: 2 } },
 			plugins: [
@@ -2135,7 +2135,10 @@ describe("complete passkey reads", () => {
 				} satisfies Omit<Passkey, "id">,
 			});
 
-		const userCredentialIDs = ["user-cred-1", "user-cred-2", "user-cred-3"];
+		const userCredentialIDs = Array.from(
+			{ length: count },
+			(_, i) => `user-cred-${i + 1}`,
+		);
 		for (const [i, credentialID] of userCredentialIDs.entries()) {
 			await seedPasskey(user.id, credentialID, `Passkey ${i + 1}`);
 		}
@@ -2145,7 +2148,7 @@ describe("complete passkey reads", () => {
 	}
 
 	it("lists every passkey of the user beyond defaultFindManyLimit", async () => {
-		const { auth, headers, userCredentialIDs } = await setupThreePasskeys();
+		const { auth, headers, userCredentialIDs } = await setupPasskeys();
 
 		const passkeys = await auth.api.listPasskeys({ headers });
 
@@ -2154,8 +2157,18 @@ describe("complete passkey reads", () => {
 		);
 	});
 
+	it("lists every passkey of a user with more than 100 passkeys", async () => {
+		const { auth, headers, userCredentialIDs } = await setupPasskeys(101);
+
+		const passkeys = await auth.api.listPasskeys({ headers });
+
+		expect(passkeys.map((p) => p.credentialID).sort()).toEqual(
+			[...userCredentialIDs].sort(),
+		);
+	});
+
 	it("includes every user passkey in signed-in authentication allowCredentials", async () => {
-		const { auth, headers, userCredentialIDs } = await setupThreePasskeys();
+		const { auth, headers, userCredentialIDs } = await setupPasskeys();
 
 		const options = await auth.api.generatePasskeyAuthenticationOptions({
 			headers,
@@ -2167,7 +2180,7 @@ describe("complete passkey reads", () => {
 	});
 
 	it("preserves the signed-out discoverable authentication flow", async () => {
-		const { auth } = await setupThreePasskeys();
+		const { auth } = await setupPasskeys();
 
 		const options = await auth.api.generatePasskeyAuthenticationOptions({});
 
@@ -2175,7 +2188,7 @@ describe("complete passkey reads", () => {
 	});
 
 	it("includes every user passkey in registration excludeCredentials and stepUp allowCredentials", async () => {
-		const { client, headers, userCredentialIDs } = await setupThreePasskeys();
+		const { client, headers, userCredentialIDs } = await setupPasskeys();
 
 		const result = await client.$fetch<{
 			excludeCredentials?: { id: string }[];
@@ -2195,7 +2208,7 @@ describe("complete passkey reads", () => {
 	});
 
 	it("includes every user passkey in standalone step-up allowCredentials", async () => {
-		const { client, headers, userCredentialIDs } = await setupThreePasskeys();
+		const { client, headers, userCredentialIDs } = await setupPasskeys();
 
 		const result = await client.$fetch<{
 			allowCredentials?: { id: string }[];
