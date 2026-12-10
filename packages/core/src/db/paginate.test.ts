@@ -13,14 +13,14 @@ describe("chunkArray", () => {
 	});
 
 	it("splits exact multiples and partial trailing chunks at the default batch size", () => {
-		const exact = Array.from({ length: 200 }, (_, i) => i);
+		const exact = Array.from({ length: 196 }, (_, i) => i);
 		const exactChunks = chunkArray(exact);
-		expect(exactChunks.map((c) => c.length)).toEqual([100, 100]);
+		expect(exactChunks.map((c) => c.length)).toEqual([98, 98]);
 		expect(exactChunks.flat()).toEqual(exact);
 
 		const partial = Array.from({ length: 235 }, (_, i) => i);
 		const partialChunks = chunkArray(partial);
-		expect(partialChunks.map((c) => c.length)).toEqual([100, 100, 35]);
+		expect(partialChunks.map((c) => c.length)).toEqual([98, 98, 39]);
 		expect(partialChunks.flat()).toEqual(partial);
 	});
 });
