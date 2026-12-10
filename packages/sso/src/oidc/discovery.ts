@@ -423,17 +423,24 @@ export function assertOIDCAuthorizedParty(
 }
 
 const MAX_CACHED_JWKS_ENDPOINTS = 100;
+const JWKS_CACHE_MAX_AGE_MS = 600_000;
+const JWKS_FAILURE_COOLDOWN_MS = 30_000;
+
+interface OIDCJWKSCacheEntry {
+	jwks: JWKSCacheInput;
+	failedAt?: number;
+}
 
 /**
  * JWKS key sets fetched by one auth instance, keyed by JWKS URL.
  *
  * jose keeps fetched keys on the resolver that `createRemoteJWKSet` returns, so
  * the resolver built for each sign-in reads and refreshes this shared entry
- * instead of fetching the keys again. jose's defaults decide freshness: keys
- * are reused for 10 minutes, and a token with an unknown `kid` refetches them
- * at most once every 30 seconds.
+ * instead of fetching the keys again. Keys are reused for 10 minutes, and a
+ * reload waits 30 seconds after either a successful fetch or a failed fetch
+ * while usable cached keys remain.
  */
-export type OIDCJWKSCache = Map<string, JWKSCacheInput>;
+export type OIDCJWKSCache = Map<string, OIDCJWKSCacheEntry>;
 
 export function createOIDCJWKSCache(): OIDCJWKSCache {
 	return new Map();
@@ -454,13 +461,13 @@ export function getOIDCJWKSCache(ctx: object): OIDCJWKSCache {
 function getCachedJWKS(
 	cache: OIDCJWKSCache,
 	jwksEndpoint: string,
-): JWKSCacheInput {
+): OIDCJWKSCacheEntry {
 	let entry = cache.get(jwksEndpoint);
 	if (entry) {
 		// Reinsert so the endpoint evicted at the limit is the least recently used.
 		cache.delete(jwksEndpoint);
 	} else {
-		entry = {};
+		entry = { jwks: {} };
 		if (cache.size >= MAX_CACHED_JWKS_ENDPOINTS) {
 			const oldest = cache.keys().next().value;
 			if (oldest !== undefined) cache.delete(oldest);
@@ -468,6 +475,86 @@ function getCachedJWKS(
 	}
 	cache.set(jwksEndpoint, entry);
 	return entry;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidJWKSBody(value: unknown): boolean {
+	return (
+		isPlainObject(value) &&
+		Array.isArray(value.keys) &&
+		value.keys.every(isPlainObject)
+	);
+}
+
+function hasCachedKeys(entry: OIDCJWKSCacheEntry, now: number): boolean {
+	return (
+		entry.jwks.jwks !== undefined &&
+		typeof entry.jwks.uat === "number" &&
+		now - entry.jwks.uat < JWKS_CACHE_MAX_AGE_MS
+	);
+}
+
+async function fetchCachedJWKS(
+	entry: OIDCJWKSCacheEntry,
+	url: string,
+	init: RequestInit,
+	isTrustedOrigin: (url: string) => boolean,
+): Promise<Response> {
+	// jose stamps freshness only after a successful fetch, so enforce a
+	// failure cooldown here while usable cached keys remain.
+	const now = Date.now();
+	if (
+		hasCachedKeys(entry, now) &&
+		entry.failedAt !== undefined &&
+		now >= entry.failedAt &&
+		now - entry.failedAt < JWKS_FAILURE_COOLDOWN_MS
+	) {
+		throw new errors.JOSEError("JWKS fetch is cooling down after a failure");
+	}
+	let response: Response;
+	let bodyText: string;
+	try {
+		response = await fetchOIDCEndpointResponse(
+			"jwksEndpoint",
+			url,
+			init,
+			isTrustedOrigin,
+		);
+		if (response.status !== 200) {
+			entry.failedAt = Date.now();
+			await response.body?.cancel().catch(() => {});
+			return response;
+		}
+		bodyText = await response.text();
+	} catch (error) {
+		entry.failedAt = Date.now();
+		throw error;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(bodyText);
+	} catch {
+		entry.failedAt = Date.now();
+		return new Response(bodyText, {
+			status: response.status,
+			statusText: response.statusText,
+		});
+	}
+	if (!isValidJWKSBody(parsed)) {
+		entry.failedAt = Date.now();
+		return new Response(bodyText, {
+			status: response.status,
+			statusText: response.statusText,
+		});
+	}
+	entry.failedAt = undefined;
+	return new Response(bodyText, {
+		status: response.status,
+		statusText: response.statusText,
+	});
 }
 
 /**
@@ -488,10 +575,13 @@ export async function validateOIDCIdToken(
 	// against the current policy before reusing them.
 	validateOIDCEndpointUrl("jwksEndpoint", jwksEndpoint, isTrustedOrigin);
 	const jwksURL = new URL(jwksEndpoint);
+	const entry = getCachedJWKS(cache, jwksURL.href);
 	const jwks = createRemoteJWKSet(jwksURL, {
-		[jwksCache]: getCachedJWKS(cache, jwksURL.href),
+		cacheMaxAge: JWKS_CACHE_MAX_AGE_MS,
+		cooldownDuration: JWKS_FAILURE_COOLDOWN_MS,
+		[jwksCache]: entry.jwks,
 		[customFetch]: (url, init) =>
-			fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin),
+			fetchCachedJWKS(entry, url, init, isTrustedOrigin),
 	});
 	const verify = () =>
 		verifyIdToken(token, {
