@@ -485,9 +485,9 @@ jwt({
 * EdDSA with the Ed25519 curve, under its fully-specified name
 * No additional properties
 
-`Ed25519` is the [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) name for EdDSA over the Ed25519 curve, which RFC 9864 recommends over the deprecated `EdDSA`. Tokens carry `"alg": "Ed25519"` in their header, and the JWKS publishes the key with the same `alg`. Verifiers compare the two names exactly, so a verifier that accepts only `EdDSA` rejects these tokens. Check that the services verifying your tokens accept `Ed25519` before you switch.
+`Ed25519` is the [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html) name for EdDSA over the Ed25519 curve, which RFC 9864 recommends over the deprecated `EdDSA`. Tokens carry `"alg": "Ed25519"` in their header, and the JWKS publishes the key with the same `alg`. Verifiers compare the two names exactly. A verifier that accepts only `EdDSA` rejects these tokens. Check that your verifiers accept `Ed25519` before you switch.
 
-On an existing deployment, switching from `EdDSA` to `Ed25519` takes effect with a new key. The plugin keeps signing with its current `EdDSA` key until that key expires, then creates an `Ed25519` key. A key gets an expiry only when it is created while [`rotationInterval`](#key-rotation) is set, so setting `rotationInterval` later does not expire a key that already exists. For a key without an expiry, set its `expiresAt` in the `jwks` table to the time you want to switch. The JWKS keeps publishing the old key for `gracePeriod` after it expires, so tokens it signed keep verifying until then. An Ed25519 key stored without an `alg` stays on `EdDSA`, unless its public JWK has `"alg": "Ed25519"`.
+An Ed25519 key stored without an `alg` stays on `EdDSA`, unless its public JWK has `"alg": "Ed25519"`. To move an existing `EdDSA` deployment to `Ed25519`, follow [Switching signing algorithms](#switching-signing-algorithms).
 
 #### ES256
 
@@ -556,6 +556,33 @@ When the [OAuth provider](/docs/plugins/oauth-provider) signs ID tokens with an 
 <Callout>
   Some JWKS libraries reject the whole key set when it contains a key type they don't recognize, which also stops them from verifying tokens signed by your other keys. Before you add an ML-DSA key, check that the services verifying your tokens accept `AKP` keys.
 </Callout>
+
+#### Switching signing algorithms
+
+To switch an existing deployment to a new signing algorithm, set `jwks.keyPairConfig` to the new algorithm and keep the outgoing algorithm in `jwks.keyPairConfigs`. For example, to switch from `EdDSA` to `Ed25519`:
+
+```ts title="auth.ts"
+jwt({
+  jwks: {
+    keyPairConfig: {
+      alg: "Ed25519",
+    },
+    keyPairConfigs: [
+      { alg: "EdDSA" },
+    ],
+  },
+})
+```
+
+On the next unpinned sign, including OAuth provider ID tokens, the plugin generates a key for `keyPairConfig.alg` instead of reusing the outgoing key. The `/jwks` endpoint keeps publishing the outgoing key. Tokens signed before the switch still verify. If the old key was created with [`rotationInterval`](#key-rotation), it stays in `/jwks` for `gracePeriod` after its `expiresAt`. OpenID Connect discovery lists both algorithms in `id_token_signing_alg_values_supported`.
+
+<Callout type="warn">
+  Do not change `keyPairConfig.alg` alone on a deployment that already has a live key. Without the outgoing algorithm in `keyPairConfigs`, the plugin keeps signing unpinned tokens with the newest live key of the old algorithm until that key expires. A key created without [`rotationInterval`](#key-rotation) has no expiry. Signing then stays on the old algorithm indefinitely. Meanwhile, OAuth provider discovery stops listing the old algorithm in `id_token_signing_alg_values_supported`. Relying parties that enforce that list reject the ID tokens.
+</Callout>
+
+Remove the outgoing algorithm from `keyPairConfigs` after every token signed with the old key has expired and relying parties have refreshed discovery. If the old key has no `expiresAt`, delete its row from the `jwks` table or set its `expiresAt` to a past timestamp at the same time. Otherwise, `/jwks` keeps publishing it, and a later key rotation can fall back to it.
+
+With a custom [`adapter.getJwks`](#custom-adapter), keeping the outgoing algorithm in `keyPairConfigs` does not generate a new key while your keyring still returns a live key of the old algorithm. With either `adapter.getJwks` or [`jwt.sign`](#custom-signing), OAuth provider discovery still builds `id_token_signing_alg_values_supported` from `jwks.keyPairConfig` and `jwks.keyPairConfigs`. List every algorithm your keyring or signing function can sign with across those two options.
 
 ### Disable private key encryption
 
