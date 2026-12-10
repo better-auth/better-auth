@@ -2050,6 +2050,26 @@ describe("custom storeOTP", async () => {
 			expect(res.data?.user.email).toBe(userEmail1);
 			expect(res.data?.token).toBeDefined();
 		});
+
+		it("rejects a code stored before switching to encrypted storage as invalid", async () => {
+			const { get } = getTheSentOTP();
+			const email = `${crypto.randomUUID()}@email.com`;
+			const identifier = `sign-in-otp-${email}`;
+			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
+			const otp = await get();
+			// A code written while `storeOTP` was still "plain".
+			await authCtx.internalAdapter.updateVerificationByIdentifier(identifier, {
+				value: `${otp}:0`,
+			});
+
+			const res = await client.signIn.emailOtp({ email, otp });
+
+			expect(res.error?.status).toBe(400);
+			expect(res.error?.code).toBe("INVALID_OTP");
+			const row =
+				await authCtx.internalAdapter.findVerificationValue(identifier);
+			expect(row?.value).toBe(`${otp}:1`);
+		});
 	});
 
 	describe("custom encryptor", async () => {

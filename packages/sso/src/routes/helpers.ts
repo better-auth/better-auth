@@ -108,6 +108,13 @@ export function createSP(
 	const provider = saml.ServiceProvider({
 		metadata,
 		allowCreate: true,
+		// Better Auth enforces AudienceRestriction (supporting samlConfig.audience
+		// aliases), bearer Recipient, and Response Destination itself.
+		wantAudienceCheck: false,
+		// Better Auth enforces its own encryption-algorithm policy before
+		// decryption (validateSAMLEncryptionAlgorithms) so saml.algorithms
+		// stays the single source of policy.
+		allowInsecureDecryptionAlgorithms: true,
 		wantLogoutRequestSigned: opts?.sloOptions?.wantLogoutRequestSigned ?? false,
 		wantLogoutResponseSigned:
 			opts?.sloOptions?.wantLogoutResponseSigned ?? false,

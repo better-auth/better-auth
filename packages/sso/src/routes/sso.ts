@@ -2305,6 +2305,7 @@ export const sloEndpoint = (options?: SSOOptions) => {
 
 			const config = provider.samlConfig as SAMLConfig;
 			const sp = createSP(config, ctx.context.baseURL, providerId, {
+				clockSkew: options?.saml?.clockSkew,
 				sloOptions: {
 					wantLogoutRequestSigned: options?.saml?.wantLogoutRequestSigned,
 					wantLogoutResponseSigned: options?.saml?.wantLogoutResponseSigned,
@@ -2553,6 +2554,7 @@ export const initiateSLO = (options?: SSOOptions) => {
 			}
 
 			const sp = createSP(config, ctx.context.baseURL, providerId, {
+				clockSkew: options?.saml?.clockSkew,
 				sloOptions: {
 					wantLogoutRequestSigned: options?.saml?.wantLogoutRequestSigned,
 					wantLogoutResponseSigned: options?.saml?.wantLogoutResponseSigned,
