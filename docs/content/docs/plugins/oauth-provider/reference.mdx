@@ -228,7 +228,7 @@ Requires a client to be linked to every `resource` it requests ([RFC 8707 §2](h
 
 `cachedResources` <span className="opacity-70">`Set<string>`</span>
 
-Resource identifiers whose found `oauthResource` rows are cached per database adapter. Misses are not cached, so a resource created on another instance becomes visible on the next lookup. Writes through the admin endpoints and placeholder inserts invalidate that adapter's cache entry, and configured fields from `resources` are combined after the cache lookup.
+Resource identifiers whose found `oauthResource` rows are cached per database adapter. Misses are not cached, so a resource created on another instance becomes visible on the next lookup. Writes through the admin endpoints and placeholder inserts invalidate the cache only in the process that made the write; other instances keep serving their cached row until they restart, and configured fields from `resources` are combined after the cache lookup.
 
 `identifierValidator` <span className="opacity-70">`(identifier) => Awaitable<boolean>`</span>
 

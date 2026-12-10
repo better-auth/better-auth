@@ -3261,8 +3261,9 @@ export interface OAuthResource {
 
 /**
  * Plugin-config input for {@link OAuthOptions.resources}. A subset of the
- * persisted {@link OAuthResource} — only `identifier` is required; the rest
- * fall back to plugin defaults when omitted.
+ * persisted {@link OAuthResource}. Only `identifier` is required. A field set
+ * here overrides the stored row; an omitted field comes from the stored row,
+ * or from plugin defaults when no row exists.
  */
 export interface OAuthResourceInput {
 	identifier: string;
@@ -3282,10 +3283,10 @@ export interface OAuthResourceInput {
 	signingAlgorithm?: JWSAlgorithms;
 	signingKeyId?: string;
 	/**
-	 * Omit for no scope restriction; non-empty array is an allowlist.
-	 * In admin endpoints, `null` removes scope restrictions. An empty
-	 * array (`[]`) is rejected — omit the field or pass `null` to allow
-	 * every requested scope, or set `disabled: true` to stop issuing
+	 * A non-empty array is an allowlist, and `null` removes any restriction,
+	 * including one stored on the row. Omitting it keeps the stored
+	 * restriction, if any. An empty array (`[]`) is rejected; pass `null` to
+	 * allow every requested scope, or set `disabled: true` to stop issuing
 	 * tokens for this resource.
 	 */
 	allowedScopes?: string[] | null;

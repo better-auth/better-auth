@@ -52,7 +52,7 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 	"oauth-resource-scope",
 	{},
 	({ adapter, getAuth }) => ({
-		"leaves oauthResource empty at boot, resolves without restriction, and stores [] at version 2 when linked":
+		"leaves oauthResource empty at boot, resolves without restriction, and stores a placeholder with [] at version 2":
 			{
 				migrateBetterAuth: scopeBetterAuthOptions,
 				async test() {

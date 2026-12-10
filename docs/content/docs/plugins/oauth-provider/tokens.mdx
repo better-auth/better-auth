@@ -102,7 +102,7 @@ Configured `resources` are read from plugin config on each request instead of be
 
 A row is created in `oauthResource` only when a client is linked to the resource or an admin updates an omitted field on it. That row is marked with `configManaged: true` and stores no config-set fields, so later edits to `resources` take effect without modifying the database.
 
-If you later remove an entry from `resources`, any `configManaged` placeholder row becomes disabled. New token requests fail with `invalid_target`, while already-issued tokens keep verifying until you call `adminDeleteOAuthResource`. To keep the resource as an admin-managed resource instead, call `adminUpdateOAuthResource` with `disabled: false`. The row stores no values from `resources`, so set `allowedScopes` and any other policy you still need in the same request. A row handed over this way stays admin-managed even if you add its identifier back to `resources` later.
+If you later remove an entry from `resources`, any `configManaged` placeholder row becomes disabled. New token requests fail with `invalid_target`. Introspection keeps reporting already-issued tokens as active until you call `adminDeleteOAuthResource`, and APIs that verify JWTs locally accept them until they expire. To keep the resource as an admin-managed resource instead, call `adminUpdateOAuthResource` with `disabled: false`. The row stores no values from `resources`, so set `allowedScopes` and any other policy you still need in the same request. A row handed over this way stays admin-managed even if you add its identifier back to `resources` later.
 
 ### Access token format
 
@@ -147,7 +147,7 @@ await auth.api.adminLinkClientResource({
 });
 ```
 
-`adminListOAuthResources` and `adminGetOAuthResource` return stored rows combined with configured `resources` entries, including configured resources that have no stored row yet. For a configured identifier:
+`adminListOAuthResources` and `adminGetOAuthResource` return stored rows combined with configured `resources` entries, including configured resources that have no stored row yet. An entry in `resources` that fails validation, such as an unsupported `accessTokenFormat` or an identifier your `identifierValidator` rejects, resolves as not found: list and get omit it, update returns `404`, and token requests fail with `invalid_target` until you fix the entry. For a valid configured identifier:
 
 * `adminCreateOAuthResource` returns `400 invalid_request`.
 * `adminUpdateOAuthResource` returns `400 invalid_request` and names the fields if the request tries to change any field that `resources` sets explicitly. Updating omitted fields creates a row if one does not exist yet and returns the combined resource.
