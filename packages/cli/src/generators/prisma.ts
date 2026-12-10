@@ -176,8 +176,13 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	options,
 	file,
 }) => {
-	const provider: "sqlite" | "postgresql" | "mysql" | "mongodb" =
-		adapter.options?.provider || "postgresql";
+	const provider:
+		| "sqlite"
+		| "cockroachdb"
+		| "mysql"
+		| "postgresql"
+		| "sqlserver"
+		| "mongodb" = adapter.options?.provider || "postgresql";
 	const tables = getAuthTables(options);
 	const filePath = file || "./prisma/schema.prisma";
 	// `generate` may pass an absolute path resolved against `--cwd`. Do not
@@ -365,18 +370,26 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					return isOptional ? "Json?" : "Json";
 				}
 				if (type === "string[]") {
-					// SQLite and MySQL don't support array of strings, so we use string instead
+					// SQLite, MySQL, and SQL Server don't support array of strings, so we use string instead
 					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (provider === "sqlite" || provider === "mysql") {
+					if (
+						provider === "sqlite" ||
+						provider === "mysql" ||
+						provider === "sqlserver"
+					) {
 						return isOptional ? "String?" : "String";
 					}
 					return "String[]";
 				}
 				if (type === "number[]") {
-					// SQLite and MySQL don't support array of numbers, so we use int instead
+					// SQLite, MySQL, and SQL Server don't support array of numbers, so we use string instead
 					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (provider === "sqlite" || provider === "mysql") {
-						return "String";
+					if (
+						provider === "sqlite" ||
+						provider === "mysql" ||
+						provider === "sqlserver"
+					) {
+						return isOptional ? "String?" : "String";
 					}
 					return "Int[]";
 				}

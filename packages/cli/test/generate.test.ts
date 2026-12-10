@@ -3197,3 +3197,65 @@ describe("generate: declined confirmation", () => {
 		expect(fs.readdirSync(cwd)).toEqual([]);
 	});
 });
+
+/**
+ * @see https://www.prisma.io/docs/orm/prisma-client/special-fields-and-types/working-with-scalar-lists-arrays
+ */
+describe("Prisma scalar list fields by provider", () => {
+	const listFieldsOptions = (
+		provider: "sqlite" | "mysql" | "sqlserver" | "cockroachdb",
+	): BetterAuthOptions => ({
+		database: prismaAdapter({}, { provider }),
+		user: {
+			additionalFields: {
+				tags: { type: "string[]", required: true },
+				optionalTags: { type: "string[]", required: false },
+				scores: { type: "number[]", required: true },
+				optionalScores: { type: "number[]", required: false },
+			},
+		},
+	});
+
+	it("emits String/String? instead of scalar lists for sqlserver", async () => {
+		const options = listFieldsOptions("sqlserver");
+		const schema = await generatePrismaSchema({
+			file: "sqlserver-lists.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/tags\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalTags\s+String\?/);
+		expect(schema.code).toMatch(/scores\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalScores\s+String\?/);
+		expect(schema.code).not.toContain("String[]");
+		expect(schema.code).not.toContain("Int[]");
+	});
+
+	it.each(["sqlite", "mysql"] as const)(
+		"keeps optional number lists nullable for %s",
+		async (provider) => {
+			const options = listFieldsOptions(provider);
+			const schema = await generatePrismaSchema({
+				file: `${provider}-lists.prisma`,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+
+			expect(schema.code).toMatch(/scores\s+String(?![?[])/);
+			expect(schema.code).toMatch(/optionalScores\s+String\?/);
+		},
+	);
+
+	it("emits native scalar lists for cockroachdb", async () => {
+		const options = listFieldsOptions("cockroachdb");
+		const schema = await generatePrismaSchema({
+			file: "cockroachdb-lists.prisma",
+			adapter: prismaAdapter({}, { provider: "cockroachdb" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/tags\s+String\[\]/);
+		expect(schema.code).toMatch(/scores\s+Int\[\]/);
+	});
+});
