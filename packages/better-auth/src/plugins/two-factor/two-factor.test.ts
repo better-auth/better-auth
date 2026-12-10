@@ -1877,6 +1877,34 @@ describe("OTP storage modes", async () => {
 			});
 			expect(verifyRes.status).toBe(200);
 		});
+
+		it("rejects a code stored before switching to encrypted storage as invalid", async () => {
+			const signInRes = await auth.api.signInEmail({
+				body: { email: testUser.email, password: testUser.password },
+				asResponse: true,
+			});
+			const twoFactorHeaders = convertSetCookieToCookie(signInRes.headers);
+			await auth.api.sendTwoFactorOTP({ headers: twoFactorHeaders, body: {} });
+
+			const ctx = await auth.$context;
+			const rows = await ctx.adapter.findMany<{ identifier: string }>({
+				model: "verification",
+			});
+			const identifier = rows.find((row) =>
+				row.identifier.startsWith("2fa-otp-"),
+			)!.identifier;
+			await ctx.internalAdapter.updateVerificationByIdentifier(identifier, {
+				value: `${OTP}:0`,
+			});
+
+			const res = await auth.api.verifyTwoFactorOTP({
+				headers: twoFactorHeaders,
+				body: { code: OTP },
+				asResponse: true,
+			});
+			expect(res.status).toBe(401);
+			expect((await res.json()).code).toBe("INVALID_CODE");
+		});
 	});
 
 	describe("custom hash function OTP storage", async () => {
