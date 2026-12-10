@@ -1443,7 +1443,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a user is created.
 						 * if the hook returns false, the user will not be created.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							user: User & Record<string, unknown>,
@@ -1467,7 +1467,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a user is updated.
 						 * if the hook returns false, the user will not be updated.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							user: Partial<User> & Record<string, unknown>,
@@ -1513,7 +1513,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a session is created.
 						 * if the hook returns false, the session will not be created.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							session: Session & Record<string, unknown>,
@@ -1540,7 +1540,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a user is updated.
 						 * if the hook returns false, the session will not be updated.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							session: Partial<Session> & Record<string, unknown>,
@@ -1586,7 +1586,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a account is created.
 						 * If the hook returns false, the account will not be created.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							account: Account,
@@ -1613,7 +1613,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a account is update.
 						 * If the hook returns false, the user will not be updated.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							account: Partial<Account> & Record<string, unknown>,
@@ -1659,7 +1659,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a verification is created.
 						 * if the hook returns false, the verification will not be created.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							verification: Verification & Record<string, unknown>,
@@ -1683,7 +1683,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a verification is updated.
 						 * if the hook returns false, the verification will not be updated.
-						 * If the hook returns an object, it'll be used instead of the original data
+						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
 						 */
 						before?: (
 							verification: Partial<Verification> & Record<string, unknown>,

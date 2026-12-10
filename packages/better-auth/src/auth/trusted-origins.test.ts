@@ -374,9 +374,6 @@ describe("trusted origins", () => {
 	});
 
 	describe("custom-scheme origin matching", () => {
-		/**
-		 * @see https://www.better-auth.com/docs/reference/options#trustedorigins
-		 */
 		it.for([
 			["myapp://h?st/cb", "myapp://h/other", false],
 			["myapp://h?st/cb", "myapp://h/cb", false],
@@ -398,9 +395,6 @@ describe("trusted origins", () => {
 			},
 		);
 
-		/**
-		 * @see https://www.better-auth.com/docs/reference/options#trustedorigins
-		 */
 		it.for([
 			["exp://192.168.*.*:*/**", "exp://192.168.attacker.com:80/--/", false],
 			["exp://192.168.*.*:*/**", "exp://192.168.1.attacker.com:80/--/", false],
@@ -746,9 +740,6 @@ describe("trusted origins", () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/reference/options#trustedorigins
- */
 describe("matchesOriginPattern", () => {
 	it.for([
 		["https://example.com/**", "https://example.com", true],
@@ -862,9 +853,6 @@ describe("matchesOriginPattern", () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/reference/options#trustedorigins
- */
 describe("origin patterns in requests", () => {
 	async function createSignIn(trustedOrigins: string[]) {
 		const { auth, testUser } = await getTestInstance({

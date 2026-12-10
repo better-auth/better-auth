@@ -1539,6 +1539,147 @@ export const getNormalTestSuiteTests = (
 			expect(result[0]!.id).toBe(literalRegexUser.id);
 			expect(result[0]!.name.includes(".*")).toBe(true);
 		},
+		"findMany - starts_with should treat SQL LIKE wildcards as literals":
+			async ({ skip }: { readonly skip: (note?: string) => void }) => {
+				if (adapter.options?.adapterConfig.adapterId === "prisma") {
+					skip(
+						"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+					);
+					return;
+				}
+				const names = [
+					"a_b",
+					"axb",
+					"a%c",
+					"abc",
+					"a!b",
+					"a\\b",
+					"[x]y",
+					"xy",
+				] as const;
+				const created: Record<(typeof names)[number], User> = {} as never;
+				for (const name of names) {
+					created[name] = await adapter.create<User>({
+						model: "user",
+						data: {
+							...(await generate("user")),
+							name,
+						},
+						forceAllowId: true,
+					});
+				}
+
+				for (const [prefix, expectedName] of [
+					["a_", "a_b"],
+					["a%", "a%c"],
+					["a!", "a!b"],
+					["a\\", "a\\b"],
+					["[x]", "[x]y"],
+				] as const) {
+					const result = await adapter.findMany<User>({
+						model: "user",
+						where: [{ field: "name", value: prefix, operator: "starts_with" }],
+					});
+					expect(result.map((u) => u.id)).toEqual([created[expectedName].id]);
+				}
+			},
+		"findMany - ends_with should treat SQL LIKE wildcards as literals": async ({
+			skip,
+		}: {
+			readonly skip: (note?: string) => void;
+		}) => {
+			if (adapter.options?.adapterConfig.adapterId === "prisma") {
+				skip(
+					"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+				);
+				return;
+			}
+			const names = [
+				"a_b",
+				"axb",
+				"a%c",
+				"abc",
+				"a!b",
+				"a\\b",
+				"y[x]",
+				"yx",
+			] as const;
+			const created: Record<(typeof names)[number], User> = {} as never;
+			for (const name of names) {
+				created[name] = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name,
+					},
+					forceAllowId: true,
+				});
+			}
+
+			for (const [suffix, expectedName] of [
+				["_b", "a_b"],
+				["%c", "a%c"],
+				["!b", "a!b"],
+				["\\b", "a\\b"],
+				["[x]", "y[x]"],
+			] as const) {
+				const result = await adapter.findMany<User>({
+					model: "user",
+					where: [{ field: "name", value: suffix, operator: "ends_with" }],
+				});
+				expect(result.map((u) => u.id)).toEqual([created[expectedName].id]);
+			}
+		},
+		"findMany - contains should treat SQL LIKE wildcards as literals": async ({
+			skip,
+		}: {
+			readonly skip: (note?: string) => void;
+		}) => {
+			if (adapter.options?.adapterConfig.adapterId === "prisma") {
+				skip(
+					"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+				);
+				return;
+			}
+			const names = [
+				"a_b",
+				"axb",
+				"a%c",
+				"abc",
+				"a!b",
+				"a\\b",
+				"pre-[x]-post",
+				"pre-x-post",
+				"combo!%_-end",
+				"combo!xy-end",
+			] as const;
+			const created: Record<(typeof names)[number], User> = {} as never;
+			for (const name of names) {
+				created[name] = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name,
+					},
+					forceAllowId: true,
+				});
+			}
+
+			for (const [needle, expectedName] of [
+				["a_b", "a_b"],
+				["a%c", "a%c"],
+				["a!b", "a!b"],
+				["a\\b", "a\\b"],
+				["[x]", "pre-[x]-post"],
+				["!%_", "combo!%_-end"],
+			] as const) {
+				const result = await adapter.findMany<User>({
+					model: "user",
+					where: [{ field: "name", value: needle, operator: "contains" }],
+				});
+				expect(result.map((u) => u.id)).toEqual([created[expectedName].id]);
+			}
+		},
 		"findMany - should find many models with ends_with operator": async () => {
 			const users = (await insertRandom("user", 3)).map((x) => x[0]);
 			for (const user of users) {
@@ -2396,6 +2537,53 @@ export const getNormalTestSuiteTests = (
 				expect(stillThere).not.toBeNull();
 			}
 		},
+		"deleteMany - contains should treat SQL LIKE wildcards as literals":
+			async ({ skip }: { readonly skip: (note?: string) => void }) => {
+				if (adapter.options?.adapterConfig.adapterId === "prisma") {
+					skip(
+						"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+					);
+					return;
+				}
+				const literalUser = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "100%_done",
+					},
+					forceAllowId: true,
+				});
+				const decoyUser = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "100abdone",
+					},
+					forceAllowId: true,
+				});
+				const normalUsers = (await insertRandom("user", 2)).map((x) => x[0]);
+
+				await adapter.deleteMany({
+					model: "user",
+					where: [{ field: "name", value: "%_", operator: "contains" }],
+				});
+
+				expect(
+					await adapter.findOne<User>({
+						model: "user",
+						where: [{ field: "id", value: literalUser.id }],
+					}),
+				).toBeNull();
+
+				for (const user of [decoyUser, ...normalUsers]) {
+					expect(
+						await adapter.findOne<User>({
+							model: "user",
+							where: [{ field: "id", value: user.id }],
+						}),
+					).not.toBeNull();
+				}
+			},
 		"deleteMany - should delete many models with numeric values": async () => {
 			let i = 0;
 			await modifyBetterAuthOptions(

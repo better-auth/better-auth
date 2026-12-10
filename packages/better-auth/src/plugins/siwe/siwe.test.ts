@@ -1550,4 +1550,122 @@ describe("siwe", async () => {
 			expect(sessionsAfter.length).toBe(sessionsBefore.length);
 		});
 	});
+
+	describe("account.create.before veto handling", () => {
+		it("rolls back new SIWE user and walletAddress when account.create.before returns false", async () => {
+			const { auth, client } = await getTestInstance(
+				{
+					plugins: [
+						siwe({
+							domain,
+							async getNonce() {
+								return NONCE;
+							},
+							async verifyMessage({ signature }) {
+								return signature === "valid_signature";
+							},
+						}),
+					],
+					databaseHooks: {
+						account: {
+							create: {
+								async before(account) {
+									if (account.providerId === "siwe") {
+										return false;
+									}
+								},
+							},
+						},
+					},
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [siweClient()],
+					},
+				},
+			);
+
+			await client.siwe.nonce();
+			const res = await client.siwe.verify({
+				message: siweMessage(),
+				signature: "valid_signature",
+			});
+
+			expect(res.data).toBeNull();
+			expect(res.error?.status).toBe(400);
+
+			const ctx = await auth.$context;
+			expect(await ctx.adapter.findMany({ model: "user" })).toHaveLength(0);
+			expect(
+				await ctx.adapter.findMany({ model: "walletAddress" }),
+			).toHaveLength(0);
+			expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+			expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+		});
+
+		it("rolls back a new chain walletAddress for an existing user when account.create.before returns false", async () => {
+			let vetoNewChain = false;
+			const { auth, client } = await getTestInstance(
+				{
+					plugins: [
+						siwe({
+							domain,
+							async getNonce() {
+								return NONCE;
+							},
+							async verifyMessage({ signature }) {
+								return signature === "valid_signature";
+							},
+						}),
+					],
+					databaseHooks: {
+						account: {
+							create: {
+								async before(account) {
+									if (vetoNewChain && account.providerId === "siwe") {
+										return false;
+									}
+								},
+							},
+						},
+					},
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [siweClient()],
+					},
+				},
+			);
+
+			// Initial sign-in on chain 1 succeeds
+			await client.siwe.nonce();
+			const first = await client.siwe.verify({
+				message: siweMessage({ chainId: 1 }),
+				signature: "valid_signature",
+			});
+			expect(first.data?.success).toBe(true);
+
+			// Adding chain 137 is vetoed
+			vetoNewChain = true;
+			await client.siwe.nonce();
+			const second = await client.siwe.verify({
+				message: siweMessage({ chainId: 137 }),
+				signature: "valid_signature",
+			});
+			expect(second.data).toBeNull();
+			expect(second.error?.status).toBe(400);
+
+			const ctx = await auth.$context;
+			const wallets = await ctx.adapter.findMany<{ chainId: number }>({
+				model: "walletAddress",
+			});
+			expect(wallets.map((w) => w.chainId)).toEqual([1]);
+			const accounts = await ctx.adapter.findMany<{ accountId: string }>({
+				model: "account",
+			});
+			expect(accounts).toHaveLength(1);
+		});
+	});
 });

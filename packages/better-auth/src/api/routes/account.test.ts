@@ -4469,6 +4469,69 @@ describe("ID token encryption", async () => {
 	});
 });
 
+describe("linkSocialAccount ID-token flow honors account.create.before veto", () => {
+	it("fails with LINKING_FAILED and skips profile sync when account.create.before returns false", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			socialProviders: {
+				google: {
+					clientId: "test",
+					clientSecret: "test",
+					verifyIdToken: async () => true,
+				},
+			},
+			account: {
+				accountLinking: {
+					enabled: true,
+					trustedProviders: ["google"],
+					updateUserInfoOnLink: true,
+				},
+			},
+			databaseHooks: {
+				account: {
+					create: {
+						async before(account) {
+							if (account.providerId === "google") {
+								return false;
+							}
+						},
+					},
+				},
+			},
+		});
+
+		const { headers, user } = await signInWithTestUser();
+		const idToken = await signJWT(
+			{
+				sub: "vetoed-google-id-token",
+				email: user.email,
+				email_verified: true,
+				name: "Should Not Sync",
+				iss: "https://accounts.google.com",
+				aud: "test",
+			},
+			"test-secret",
+		);
+
+		const res = await client.linkSocial({
+			provider: "google",
+			idToken: { token: idToken },
+			fetchOptions: { headers },
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 417,
+			code: "LINKING_FAILED",
+		});
+
+		const ctx = await auth.$context;
+		const accounts = await ctx.internalAdapter.findAccounts(user.id);
+		expect(accounts.some((a) => a.providerId === "google")).toBe(false);
+		const storedUser = await ctx.internalAdapter.findUserById(user.id);
+		expect(storedUser?.name).toBe(user.name);
+	});
+});
+
 describe("complete account reads past defaultFindManyLimit", () => {
 	it("returns all linked accounts from /list-accounts and findAccountByUserId past defaultFindManyLimit", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance({

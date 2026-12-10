@@ -3262,124 +3262,199 @@ describe("get-session cache headers", async () => {
 	});
 });
 
-describe("complete session reads past defaultFindManyLimit", () => {
-	it("returns all active sessions from /list-sessions past defaultFindManyLimit", async () => {
-		const { auth, client, db, cookieSetter } = await getTestInstance(
-			{
-				advanced: {
-					database: {
-						defaultFindManyLimit: 2,
-					},
-				},
-			},
-			{ disableTestUser: true },
-		);
-
-		const headers = new Headers();
-		const first = await client.signUp.email(
-			{
-				email: "list-sessions-cap@test.com",
-				password: "password123",
-				name: "List Sessions User",
-			},
-			{
-				onSuccess: cookieSetter(headers),
-			},
-		);
-		expect(first.error).toBeNull();
-		const userId = first.data!.user.id;
-		const firstToken = first.data!.token!;
+describe("revoke-other-sessions pagination and veto handling", () => {
+	it("revokes active other sessions even when more than 100 expired rows exist", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance();
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
 
 		const past = new Date(Date.now() - 60_000);
-		for (const token of ["expired-session-1", "expired-session-2"]) {
-			await db.create({
+		const future = new Date(Date.now() + 3_600_000);
+		for (let i = 0; i < 110; i++) {
+			await adapter.create({
 				model: "session",
 				data: {
-					userId,
-					token,
+					userId: user.id,
+					token: `expired-other-${String(i).padStart(3, "0")}`,
 					expiresAt: past,
 					createdAt: past,
 					updatedAt: past,
 				},
 			});
 		}
+		const activeOtherTokens: string[] = [];
+		for (let i = 0; i < 15; i++) {
+			const token = `active-other-${String(i).padStart(3, "0")}`;
+			activeOtherTokens.push(token);
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
 
-		const second = await auth.api.signInEmail({
-			body: {
-				email: "list-sessions-cap@test.com",
-				password: "password123",
-			},
-		});
-		const third = await auth.api.signInEmail({
-			body: {
-				email: "list-sessions-cap@test.com",
-				password: "password123",
-			},
-		});
-
-		const listed = await client.listSessions({
+		const response = await client.revokeOtherSessions({
 			fetchOptions: { headers },
 		});
-		expect(listed.error).toBeNull();
-		const listedTokens = (listed.data ?? []).map((s) => s.token).sort();
-		expect(listedTokens).toEqual(
-			[firstToken, second.token, third.token].sort(),
-		);
+		expect(response.error).toBeNull();
+		expect(response.data?.status).toBe(true);
+
+		for (const token of activeOtherTokens) {
+			expect(await internalAdapter.findSession(token)).toBeNull();
+		}
+		const currentSession = await auth.api.getSession({ headers });
+		expect(currentSession?.user.id).toBe(user.id);
 	});
 
-	it("revokes every other active session past defaultFindManyLimit in /revoke-other-sessions", async () => {
-		const { auth, client, db, cookieSetter } = await getTestInstance(
-			{
-				advanced: {
-					database: {
-						defaultFindManyLimit: 2,
+	it("revokes more than 100 active other sessions while preserving the current session", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance();
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		const otherTokens: string[] = [];
+		for (let i = 0; i < 120; i++) {
+			const token = `active-many-other-${String(i).padStart(3, "0")}`;
+			otherTokens.push(token);
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
+
+		const response = await client.revokeOtherSessions({
+			fetchOptions: { headers },
+		});
+		expect(response.error).toBeNull();
+		expect(response.data?.status).toBe(true);
+
+		const remaining = await internalAdapter.listSessions(user.id, {
+			onlyActiveSessions: true,
+		});
+		expect(remaining).toHaveLength(1);
+		expect(
+			await internalAdapter.findSession(otherTokens[otherTokens.length - 1]!),
+		).toBeNull();
+		const currentSession = await auth.api.getSession({ headers });
+		expect(currentSession?.user.id).toBe(user.id);
+	});
+
+	it("returns status false when a delete.before hook vetoes revoking another session", async () => {
+		const vetoToken = "vetoed-other-session-token";
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async (session) => {
+							if (session.token === vetoToken) {
+								return false;
+							}
+						},
 					},
 				},
 			},
-			{ disableTestUser: true },
-		);
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
 
-		const headers = new Headers();
-		const first = await client.signUp.email(
-			{
-				email: "revoke-other-cap@test.com",
-				password: "password123",
-				name: "Revoke Other User",
-			},
-			{
-				onSuccess: cookieSetter(headers),
-			},
-		);
-		expect(first.error).toBeNull();
-		const userId = first.data!.user.id;
-		const firstToken = first.data!.token!;
-
-		const second = await auth.api.signInEmail({
-			body: {
-				email: "revoke-other-cap@test.com",
-				password: "password123",
+		const future = new Date(Date.now() + 3_600_000);
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: vetoToken,
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
 			},
 		});
-		const third = await auth.api.signInEmail({
-			body: {
-				email: "revoke-other-cap@test.com",
-				password: "password123",
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "allowed-other-session-token",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
 			},
 		});
 
-		const revoked = await client.revokeOtherSessions({
+		const response = await client.revokeOtherSessions({
 			fetchOptions: { headers },
 		});
-		expect(revoked.error).toBeNull();
-		expect(revoked.data?.status).toBe(true);
+		expect(response.error).toBeNull();
+		expect(response.data?.status).toBe(false);
 
-		const remaining = await db.findMany<{ token: string }>({
-			model: "session",
-			where: [{ field: "userId", value: userId }],
-			limit: 100,
+		expect(await internalAdapter.findSession(vetoToken)).not.toBeNull();
+		expect(
+			await internalAdapter.findSession("allowed-other-session-token"),
+		).toBeNull();
+		expect(await auth.api.getSession({ headers })).not.toBeNull();
+	});
+
+	it("continues revoking remaining sessions when one deleteSession call fails", async () => {
+		const failingToken = "failing-other-session-token";
+		const survivingToken = "second-other-session-token";
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async (session) => {
+							if (session.token === failingToken) {
+								throw new Error("delete hook failure");
+							}
+						},
+					},
+				},
+			},
 		});
-		expect(remaining.map((s) => s.token)).toEqual([firstToken]);
-		expect(remaining.map((s) => s.token)).not.toContain(second.token);
-		expect(remaining.map((s) => s.token)).not.toContain(third.token);
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		await adapter.create({
+			model: "session",
+			forceAllowId: true,
+			data: {
+				id: "000-failing-session",
+				userId: user.id,
+				token: failingToken,
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await adapter.create({
+			model: "session",
+			forceAllowId: true,
+			data: {
+				id: "001-second-session",
+				userId: user.id,
+				token: survivingToken,
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const response = await client.revokeOtherSessions({
+			fetchOptions: { headers },
+		});
+		expect(response.error).not.toBeNull();
+		// Even though the first session threw, the subsequent other session was still revoked.
+		expect(await internalAdapter.findSession(survivingToken)).toBeNull();
+		expect(await internalAdapter.findSession(failingToken)).not.toBeNull();
+		expect(await auth.api.getSession({ headers })).not.toBeNull();
 	});
 });

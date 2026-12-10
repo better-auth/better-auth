@@ -774,3 +774,68 @@ describe("verify password length", async () => {
 		expect(verify).not.toHaveBeenCalled();
 	});
 });
+
+describe("resetPassword when account.create.before vetoes credential creation", () => {
+	it("rejects and rolls back reset token consumption so the user can retry", async () => {
+		let resetToken = "";
+		let vetoAccountCreate = false;
+		const { auth, client } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					async sendResetPassword({ token }) {
+						resetToken = token;
+					},
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							async before(account) {
+								if (vetoAccountCreate && account.providerId === "credential") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				email: "reset-veto-no-cred@example.com",
+				name: "OAuth Only User",
+				emailVerified: true,
+			},
+			{ method: "test" },
+		);
+
+		await client.requestPasswordReset({
+			email: user.email,
+			redirectTo: "http://localhost:3000/reset",
+		});
+		expect(resetToken).toBeTruthy();
+
+		vetoAccountCreate = true;
+		const vetoed = await client.resetPassword({
+			token: resetToken,
+			newPassword: "new-password-123",
+		});
+		expect(vetoed.data).toBeNull();
+		expect(vetoed.error?.status).toBe(400);
+		expect(await ctx.internalAdapter.findCredentialAccount(user.id)).toBeNull();
+
+		// Lifting the veto allows the unspent reset token to succeed.
+		vetoAccountCreate = false;
+		const retried = await client.resetPassword({
+			token: resetToken,
+			newPassword: "new-password-123",
+		});
+		expect(retried.data?.status).toBe(true);
+		expect(
+			await ctx.internalAdapter.findCredentialAccount(user.id),
+		).not.toBeNull();
+	});
+});

@@ -263,6 +263,51 @@ describe("internal adapter test", async () => {
 		}
 	});
 
+	it("should roll back user creation when account.create.before vetoes in createOAuthUser", async () => {
+		const database = new DatabaseSync(":memory:");
+		const abortingOptions = {
+			...opts,
+			database,
+			databaseHooks: {
+				account: {
+					create: {
+						async before() {
+							return false;
+						},
+					},
+				},
+			},
+			plugins: [],
+		} satisfies BetterAuthOptions;
+		try {
+			await (await getMigrations(abortingOptions)).runMigrations();
+			const abortingContext = await init(abortingOptions);
+
+			await expect(
+				abortingContext.internalAdapter.createOAuthUser(
+					{
+						email: "account-vetoed@email.com",
+						name: "Blocked Account",
+						emailVerified: false,
+					},
+					{
+						providerId: "provider",
+						accountId: "account",
+						accessTokenExpiresAt: new Date(),
+						refreshTokenExpiresAt: new Date(),
+					},
+				),
+			).rejects.toThrow("Failed to create account");
+
+			const storedUser = await abortingContext.internalAdapter.findUserByEmail(
+				"account-vetoed@email.com",
+			);
+			expect(storedUser).toBeNull();
+		} finally {
+			database.close();
+		}
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/pull/9864
 	 */
@@ -2103,9 +2148,6 @@ describe("internal adapter test", async () => {
 			expect(ttl).toBeLessThanOrEqual(300);
 		});
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([
 			{ mode: "database", secondary: false, storeInDatabase: false },
 			{ mode: "secondary storage", secondary: true, storeInDatabase: false },
@@ -2149,9 +2191,6 @@ describe("internal adapter test", async () => {
 			},
 		);
 
-		/**
-		 * @see https://better-auth.com/docs/concepts/database#database-hooks
-		 */
 		it.for([{ transaction: false }, { transaction: true }])(
 			"shows an update.after hook the updated value in both stores (transaction: $transaction)",
 			async ({ transaction }) => {
@@ -3536,195 +3575,644 @@ describe("internal adapter test", async () => {
 		});
 	});
 
-	describe("complete reads past defaultFindManyLimit", () => {
-		it("lists all active sessions from database fallback past defaultFindManyLimit", async () => {
-			const store = new Map<string, string>();
-			const { auth, db } = await getTestInstance(
-				{
-					secondaryStorage: createStringSecondaryStorage(store),
-					session: {
-						storeSessionInDatabase: true,
+	describe("paginated session listing and bulk delete hooks", () => {
+		it("lists more than 100 sessions and filters expired rows when onlyActiveSessions is set", async () => {
+			const { auth, testUser } = await getTestInstance();
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			// Clear the sign-up session created by getTestInstance so counts are exact.
+			await internalAdapter.deleteUserSessions(user.id);
+
+			const past = new Date(Date.now() - 60_000);
+			const future = new Date(Date.now() + 3_600_000);
+			for (let i = 0; i < 110; i++) {
+				await adapter.create({
+					model: "session",
+					data: {
+						userId: user.id,
+						token: `expired-list-token-${String(i).padStart(3, "0")}`,
+						expiresAt: past,
+						createdAt: past,
+						updatedAt: past,
 					},
-					advanced: {
-						database: {
-							defaultFindManyLimit: 2,
+				});
+			}
+			const activeTokens: string[] = [];
+			for (let i = 0; i < 15; i++) {
+				const token = `active-list-token-${String(i).padStart(3, "0")}`;
+				activeTokens.push(token);
+				await adapter.create({
+					model: "session",
+					data: {
+						userId: user.id,
+						token,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+			}
+
+			const allSessions = await internalAdapter.listSessions(user.id);
+			expect(allSessions).toHaveLength(125);
+
+			const activeSessions = await internalAdapter.listSessions(user.id, {
+				onlyActiveSessions: true,
+			});
+			expect(activeSessions).toHaveLength(15);
+			expect(activeSessions.map((s) => s.token).sort()).toEqual(activeTokens);
+		});
+
+		it("runs delete.before and delete.after hooks for every row past the 100-row default page", async () => {
+			const beforeIds: string[] = [];
+			const afterIds: string[] = [];
+			const { auth, testUser } = await getTestInstance({
+				databaseHooks: {
+					session: {
+						delete: {
+							before: async (session) => {
+								beforeIds.push(session.id);
+							},
+							after: async (session) => {
+								afterIds.push(session.id);
+							},
 						},
 					},
 				},
+			});
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			await internalAdapter.deleteUserSessions(user.id);
+			beforeIds.length = 0;
+			afterIds.length = 0;
+
+			const future = new Date(Date.now() + 3_600_000);
+			const createdIds: string[] = [];
+			for (let i = 0; i < 125; i++) {
+				const row = await adapter.create<{ id: string }>({
+					model: "session",
+					data: {
+						userId: user.id,
+						token: `hook-bulk-token-${String(i).padStart(3, "0")}`,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+				createdIds.push(row.id);
+			}
+
+			await internalAdapter.deleteUserSessions(user.id);
+
+			expect(new Set(beforeIds).size).toBe(125);
+			expect(new Set(afterIds).size).toBe(125);
+			expect(beforeIds.sort()).toEqual([...createdIds].sort());
+			expect(afterIds.sort()).toEqual([...createdIds].sort());
+			expect(await internalAdapter.listSessions(user.id)).toHaveLength(0);
+		});
+
+		it("aborts bulk deletion when a delete.before hook vetoes a row past the first 100 rows", async () => {
+			let vetoToken = "";
+			const afterIds: string[] = [];
+			const { auth, testUser } = await getTestInstance({
+				databaseHooks: {
+					session: {
+						delete: {
+							before: async (session) => {
+								if (session.token === vetoToken) {
+									return false;
+								}
+							},
+							after: async (session) => {
+								afterIds.push(session.id);
+							},
+						},
+					},
+				},
+			});
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+			await internalAdapter.deleteUserSessions(user.id);
+			afterIds.length = 0;
+
+			const future = new Date(Date.now() + 3_600_000);
+			for (let i = 0; i < 120; i++) {
+				const token = `veto-bulk-token-${String(i).padStart(3, "0")}`;
+				if (i === 115) {
+					vetoToken = token;
+				}
+				await adapter.create({
+					model: "session",
+					forceAllowId: true,
+					data: {
+						id: `veto-sess-${String(i).padStart(3, "0")}`,
+						userId: user.id,
+						token,
+						expiresAt: future,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+			}
+
+			await internalAdapter.deleteUserSessions(user.id);
+
+			expect(afterIds).toHaveLength(0);
+			expect(await internalAdapter.listSessions(user.id)).toHaveLength(120);
+		});
+
+		it("skips the pre-delete snapshot query in deleteManyWithHooks when no delete hooks are registered", async () => {
+			const { auth, testUser } = await getTestInstance();
+			const { internalAdapter, adapter } = await auth.$context;
+			const user = (await internalAdapter.findUserByEmail(testUser.email))!
+				.user;
+
+			const findManySpy = vi.spyOn(adapter, "findMany");
+			await internalAdapter.deleteUserSessions(user.id);
+			expect(findManySpy).not.toHaveBeenCalled();
+			findManySpy.mockRestore();
+		});
+	});
+
+	describe("account key lookups on a collation-insensitive database", () => {
+		const foldCollation = (value: string) =>
+			value
+				.replace(/ +$/g, "")
+				.normalize("NFD")
+				.replace(/\p{M}/gu, "")
+				.toLowerCase();
+
+		function createCollatingDatabase(
+			db: Record<string, Record<string, unknown>[]>,
+		) {
+			return (options: BetterAuthOptions) => {
+				const base = memoryAdapter(db)(options);
+				const matchesWhere = (
+					row: Record<string, unknown>,
+					where?: Parameters<typeof base.findMany>[0]["where"],
+				) => {
+					if (!where || where.length === 0) return true;
+					return where.every((clause) => {
+						const rowValue = row[clause.field];
+						const operator = clause.operator ?? "eq";
+						if (
+							operator === "eq" &&
+							typeof rowValue === "string" &&
+							typeof clause.value === "string"
+						) {
+							return foldCollation(rowValue) === foldCollation(clause.value);
+						}
+						return rowValue === clause.value;
+					});
+				};
+				const queryRows = (
+					model: string,
+					query: {
+						where?: Parameters<typeof base.findMany>[0]["where"];
+						sortBy?: { field: string; direction: "asc" | "desc" };
+						offset?: number;
+						limit?: number;
+					},
+				) => {
+					const rows = [...(db[model] ?? [])].filter((row) =>
+						matchesWhere(row, query.where),
+					);
+					if (query.sortBy) {
+						const { field, direction } = query.sortBy;
+						rows.sort((a, b) => {
+							const left = String(a[field] ?? "");
+							const right = String(b[field] ?? "");
+							const cmp = left.localeCompare(right);
+							return direction === "desc" ? -cmp : cmp;
+						});
+					}
+					const offset = query.offset ?? 0;
+					const limit = query.limit ?? rows.length;
+					return rows.slice(offset, offset + limit);
+				};
+				const findOne: typeof base.findOne = async <T>(
+					query: Parameters<typeof base.findOne>[0],
+				): Promise<T | null> => {
+					if (query.model !== "account" && query.model !== "user") {
+						return base.findOne<T>(query);
+					}
+					const [row] = queryRows(query.model, {
+						where: query.where,
+						limit: 1,
+					});
+					return (row ?? null) as T | null;
+				};
+				const findMany: typeof base.findMany = async <T>(
+					query: Parameters<typeof base.findMany>[0],
+				): Promise<T[]> => {
+					if (query.model !== "account") {
+						return base.findMany<T>(query);
+					}
+					const rows = queryRows(query.model, query);
+					if (query.join && "user" in query.join && query.join.user) {
+						return rows.map((row) => {
+							const matchedUser =
+								(db.user ?? []).find(
+									(candidate) =>
+										typeof candidate.id === "string" &&
+										typeof row.userId === "string" &&
+										foldCollation(candidate.id) === foldCollation(row.userId),
+								) ?? null;
+							return { ...row, user: matchedUser };
+						}) as T[];
+					}
+					return rows as T[];
+				};
+				return { ...base, findOne, findMany };
+			};
+		}
+
+		it("rejects case, accent, trailing-space, and providerId collation-only matches", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
 				{ disableTestUser: true },
 			);
 			const ctx = await auth.$context;
-			const first = await auth.api.signUpEmail({
-				body: {
-					email: "fallback-cap@test.com",
-					password: "password123",
-					name: "Fallback User",
-				},
-			});
-			const second = await auth.api.signInEmail({
-				body: {
-					email: "fallback-cap@test.com",
-					password: "password123",
-				},
-			});
-			const third = await auth.api.signInEmail({
-				body: {
-					email: "fallback-cap@test.com",
-					password: "password123",
-				},
-			});
-			const past = new Date(Date.now() - 60_000);
-			await db.create({
-				model: "session",
-				data: {
-					userId: first.user.id,
-					token: "expired-fallback-session",
-					expiresAt: past,
-					createdAt: past,
-					updatedAt: past,
-				},
+			const user = await ctx.internalAdapter.createUser(
+				{ name: "Owner", email: "owner@collation.test" },
+				{ method: "test" },
+			);
+			await ctx.internalAdapter.createAccount({
+				userId: user.id,
+				providerId: "github",
+				accountId: "café-sub",
 			});
 
-			const listed = await ctx.internalAdapter.listSessions(first.user.id);
-			expect(listed.map((s) => s.token).sort()).toEqual(
-				[first.token!, second.token, third.token].sort(),
-			);
+			// Confirm the simulated collation adapter returns the near-match row.
+			const collated = await ctx.adapter.findMany({
+				model: "account",
+				where: [
+					{ field: "providerId", value: "GitHub" },
+					{ field: "accountId", value: "cafe-sub   " },
+				],
+			});
+			expect(collated).toHaveLength(1);
+
+			for (const key of [
+				{ providerId: "github", accountId: "CAFÉ-SUB" },
+				{ providerId: "github", accountId: "cafe-sub" },
+				{ providerId: "github", accountId: "cafe\u0301-sub" },
+				{ providerId: "github", accountId: "café-sub   " },
+				{ providerId: "GitHub", accountId: "café-sub" },
+			]) {
+				await expect(
+					ctx.internalAdapter.findAccountByKey(key),
+				).resolves.toBeNull();
+				await expect(
+					ctx.internalAdapter.findAccountOwnerByKey(key),
+				).resolves.toBeNull();
+			}
+
+			await expect(
+				ctx.internalAdapter.findAccountByKey({
+					providerId: "github",
+					accountId: "café-sub",
+				}),
+			).resolves.toMatchObject({
+				userId: user.id,
+				providerId: "github",
+				accountId: "café-sub",
+			});
 		});
 
-		it("runs delete.after hooks for every deleted session past defaultFindManyLimit", async () => {
-			const deletedTokens: string[] = [];
-			const deleteAfterSpy = vi.fn(async (session: Session) => {
-				deletedTokens.push(session.token);
-			});
-			const { auth, client, db, cookieSetter } = await getTestInstance(
-				{
-					advanced: {
-						database: {
-							defaultFindManyLimit: 2,
-						},
-					},
-					databaseHooks: {
-						session: {
-							delete: {
-								after: deleteAfterSpy,
-							},
-						},
-					},
-				},
+		it("resolves an exact account behind near-matches across page boundaries without false conflicts", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
 				{ disableTestUser: true },
 			);
-
-			const headers = new Headers();
-			const first = await client.signUp.email(
-				{
-					email: "delete-after-cap@test.com",
-					password: "password123",
-					name: "Delete After User",
-				},
-				{
-					onSuccess: cookieSetter(headers),
-				},
+			const ctx = await auth.$context;
+			const exactUser = await ctx.internalAdapter.createUser(
+				{ name: "Exact User", email: "exact@collation.test" },
+				{ method: "test" },
 			);
-			expect(first.error).toBeNull();
-			const userId = first.data!.user.id;
-			const firstToken = first.data!.token!;
-			const second = await auth.api.signInEmail({
-				body: {
-					email: "delete-after-cap@test.com",
-					password: "password123",
-				},
-			});
-			const third = await auth.api.signInEmail({
-				body: {
-					email: "delete-after-cap@test.com",
-					password: "password123",
-				},
+
+			const now = new Date();
+			// Seed 105 near-match rows with lexicographically earlier IDs than the exact row.
+			for (let i = 0; i < 105; i++) {
+				db.account!.push({
+					id: `acc-${String(i).padStart(4, "0")}`,
+					userId: exactUser.id,
+					providerId: "oidc",
+					accountId: i % 2 === 0 ? "SUB-EXACT" : "sub-exact ",
+					createdAt: now,
+					updatedAt: now,
+				});
+			}
+			db.account!.push({
+				id: "acc-0200",
+				userId: exactUser.id,
+				providerId: "oidc",
+				accountId: "sub-exact",
+				createdAt: now,
+				updatedAt: now,
 			});
 
-			const res = await client.revokeSessions({
-				fetchOptions: { headers },
+			await expect(
+				ctx.internalAdapter.findAccountByKey({
+					providerId: "oidc",
+					accountId: "sub-exact",
+				}),
+			).resolves.toMatchObject({
+				id: "acc-0200",
+				accountId: "sub-exact",
 			});
-			expect(res.error).toBeNull();
-
-			expect(deleteAfterSpy).toHaveBeenCalledTimes(3);
-			expect(deletedTokens.sort()).toEqual(
-				[firstToken, second.token, third.token].sort(),
-			);
-			const remaining = await db.findMany({
-				model: "session",
-				where: [{ field: "userId", value: userId }],
-				limit: 100,
+			await expect(
+				ctx.internalAdapter.findAccountOwnerByKey({
+					providerId: "oidc",
+					accountId: "sub-exact",
+				}),
+			).resolves.toMatchObject({
+				kind: "owned",
+				user: { id: exactUser.id },
+				account: { id: "acc-0200", accountId: "sub-exact" },
 			});
-			expect(remaining).toHaveLength(0);
 		});
 
-		it("vetoes the whole deletion when delete.before returns false on a row past defaultFindManyLimit", async () => {
-			let vetoToken = "";
-			const deleteAfterSpy = vi.fn();
-			const { auth, client, db, cookieSetter } = await getTestInstance(
-				{
-					advanced: {
-						database: {
-							defaultFindManyLimit: 2,
-						},
-					},
-					databaseHooks: {
-						session: {
-							delete: {
-								before: async (session) => {
-									if (session.token === vetoToken) {
-										return false;
-									}
-								},
-								after: deleteAfterSpy,
-							},
-						},
-					},
-				},
+		it("reports orphaned when the joined user id only collation-matches account.userId", async () => {
+			const db: Record<string, Record<string, unknown>[]> = {
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+			};
+			const { auth } = await getTestInstance(
+				{ database: createCollatingDatabase(db) },
 				{ disableTestUser: true },
 			);
-
-			const headers = new Headers();
-			const first = await client.signUp.email(
-				{
-					email: "delete-before-veto-cap@test.com",
-					password: "password123",
-					name: "Delete Before Veto User",
-				},
-				{
-					onSuccess: cookieSetter(headers),
-				},
-			);
-			expect(first.error).toBeNull();
-			const userId = first.data!.user.id;
-			const firstToken = first.data!.token!;
-			const second = await auth.api.signInEmail({
-				body: {
-					email: "delete-before-veto-cap@test.com",
-					password: "password123",
-				},
+			const ctx = await auth.$context;
+			const now = new Date();
+			db.user!.push({
+				id: "user-lower",
+				name: "Lower User",
+				email: "lower@collation.test",
+				emailVerified: true,
+				createdAt: now,
+				updatedAt: now,
 			});
-			const third = await auth.api.signInEmail({
-				body: {
-					email: "delete-before-veto-cap@test.com",
-					password: "password123",
-				},
-			});
-			vetoToken = third.token;
-
-			await client.revokeSessions({
-				fetchOptions: { headers },
+			db.account!.push({
+				id: "acc-orphan",
+				userId: "USER-LOWER",
+				providerId: "github",
+				accountId: "exact-sub",
+				createdAt: now,
+				updatedAt: now,
 			});
 
-			const remaining = await db.findMany<{ token: string }>({
-				model: "session",
-				where: [{ field: "userId", value: userId }],
-				limit: 100,
+			await expect(
+				ctx.internalAdapter.findAccountOwnerByKey({
+					providerId: "github",
+					accountId: "exact-sub",
+				}),
+			).resolves.toMatchObject({
+				kind: "orphaned",
+				account: { id: "acc-orphan", userId: "USER-LOWER" },
 			});
-			expect(remaining.map((s) => s.token).sort()).toEqual(
-				[firstToken, second.token, third.token].sort(),
-			);
-			expect(deleteAfterSpy).not.toHaveBeenCalled();
 		});
+	});
+});
+
+describe("createSession additionalFields precedence", () => {
+	it("preserves explicit additional field values over defaults and keeps identity fields authoritative in DB mode", async () => {
+		let factoryCalls = 0;
+		const { auth } = await getTestInstance({
+			session: {
+				additionalFields: {
+					label: {
+						type: "string",
+						required: false,
+						defaultValue: "default-label",
+					},
+					flag: {
+						type: "boolean",
+						required: false,
+						defaultValue: true,
+					},
+					count: {
+						type: "number",
+						required: false,
+						defaultValue: 7,
+					},
+					nullableNote: {
+						type: "string",
+						required: false,
+						defaultValue: "default-note",
+					},
+					generatedKey: {
+						type: "string",
+						required: false,
+						defaultValue: () => {
+							factoryCalls += 1;
+							return `gen-${factoryCalls}`;
+						},
+					},
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		factoryCalls = 0;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Session Precedence User",
+				email: "session-precedence@example.com",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+
+		type PrecedenceSession = {
+			label?: string;
+			flag?: boolean;
+			count?: number;
+			nullableNote?: string | null;
+			generatedKey?: string;
+		};
+
+		// Without override, defaults apply
+		const defaultSession = (await ctx.internalAdapter.createSession(
+			user.id,
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(defaultSession.label).toBe("default-label");
+		expect(defaultSession.flag).toBe(true);
+		expect(defaultSession.count).toBe(7);
+		expect(defaultSession.nullableNote).toBe("default-note");
+		expect(defaultSession.generatedKey).toBe("gen-1");
+		expect(factoryCalls).toBe(1);
+
+		// Explicit override values (including falsy and null) beat defaults,
+		// while forged identity fields are ignored when overrideAll is false
+		const pastDate = new Date("2020-01-01T00:00:00.000Z");
+		const carriedCreatedAt = new Date("2024-06-01T00:00:00.000Z");
+		const explicitSession = (await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				id: "forged-id",
+				userId: "forged-user",
+				token: "forged-token",
+				expiresAt: pastDate,
+				createdAt: carriedCreatedAt,
+				updatedAt: pastDate,
+				label: "",
+				flag: false,
+				count: 0,
+				nullableNote: null,
+				generatedKey: "explicit-key",
+			},
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(explicitSession.id).not.toBe("forged-id");
+		expect(explicitSession.userId).toBe(user.id);
+		expect(explicitSession.token).not.toBe("forged-token");
+		expect(explicitSession.expiresAt.getTime()).toBeGreaterThan(Date.now());
+		expect(explicitSession.createdAt).toEqual(carriedCreatedAt);
+		expect(explicitSession.updatedAt.getTime()).toBeGreaterThan(
+			pastDate.getTime(),
+		);
+		expect(explicitSession.label).toBe("");
+		expect(explicitSession.flag).toBe(false);
+		expect(explicitSession.count).toBe(0);
+		expect(explicitSession.nullableNote).toBeNull();
+		expect(explicitSession.generatedKey).toBe("explicit-key");
+		expect(factoryCalls).toBe(1);
+
+		const stored = await ctx.internalAdapter.findSession(explicitSession.token);
+		const storedSession = stored?.session as PrecedenceSession | undefined;
+		expect(storedSession?.label).toBe("");
+		expect(storedSession?.flag).toBe(false);
+		expect(storedSession?.count).toBe(0);
+		expect(storedSession?.nullableNote).toBeNull();
+		expect(storedSession?.generatedKey).toBe("explicit-key");
+
+		// Explicit undefined falls back to defaults
+		const undefinedOverride = (await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				label: undefined,
+				generatedKey: undefined,
+			},
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(undefinedOverride.label).toBe("default-label");
+		expect(undefinedOverride.generatedKey).toBe("gen-2");
+		expect(factoryCalls).toBe(2);
+
+		// overrideAll still honors explicit expiresAt, ignores id, and does not
+		// clobber generated token with undefined
+		const customExpiry = new Date(Date.now() + 120_000);
+		const overrideAllSession = (await ctx.internalAdapter.createSession(
+			user.id,
+			false,
+			{
+				id: "forged-override-all-id",
+				expiresAt: customExpiry,
+				token: undefined,
+				label: "override-all-label",
+			},
+			true,
+		)) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			PrecedenceSession;
+		expect(overrideAllSession.id).not.toBe("forged-override-all-id");
+		expect(overrideAllSession.token).toEqual(expect.any(String));
+		expect(overrideAllSession.token.length).toBeGreaterThan(0);
+		expect(overrideAllSession.expiresAt).toEqual(customExpiry);
+		expect(overrideAllSession.label).toBe("override-all-label");
+	});
+
+	it("preserves explicit additional fields and falls back on undefined in secondary-storage-only mode", async () => {
+		const store = new Map<string, string>();
+		const { auth } = await getTestInstance({
+			secondaryStorage: {
+				get: async (key) => store.get(key) ?? null,
+				set: async (key, value) => {
+					store.set(key, value);
+				},
+				delete: async (key) => {
+					store.delete(key);
+				},
+				getAndDelete: async (key) => {
+					const val = store.get(key) ?? null;
+					store.delete(key);
+					return val;
+				},
+				increment: async (key) => {
+					const next = Number(store.get(key) ?? 0) + 1;
+					store.set(key, String(next));
+					return next;
+				},
+			},
+			session: {
+				additionalFields: {
+					tier: {
+						type: "string",
+						required: false,
+						defaultValue: "free",
+					},
+					enabled: {
+						type: "boolean",
+						required: false,
+						defaultValue: true,
+					},
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Secondary Session User",
+				email: "secondary-session-precedence@example.com",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+
+		type SecondaryPrecedenceSession = {
+			tier?: string;
+			enabled?: boolean;
+		};
+
+		const explicit = (await ctx.internalAdapter.createSession(user.id, false, {
+			tier: "enterprise",
+			enabled: false,
+		})) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			SecondaryPrecedenceSession;
+		expect(explicit.tier).toBe("enterprise");
+		expect(explicit.enabled).toBe(false);
+
+		const cached = await ctx.internalAdapter.findSession(explicit.token);
+		const cachedSession = cached?.session as
+			| SecondaryPrecedenceSession
+			| undefined;
+		expect(cachedSession?.tier).toBe("enterprise");
+		expect(cachedSession?.enabled).toBe(false);
+
+		const fallback = (await ctx.internalAdapter.createSession(user.id, false, {
+			tier: undefined,
+			enabled: undefined,
+		})) as Awaited<ReturnType<typeof ctx.internalAdapter.createSession>> &
+			SecondaryPrecedenceSession;
+		expect(fallback.tier).toBe("free");
+		expect(fallback.enabled).toBe(true);
 	});
 });
