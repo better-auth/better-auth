@@ -576,7 +576,7 @@ jwt({
 
 On the next unpinned sign, including OAuth provider ID tokens, the plugin generates a key for `keyPairConfig.alg` instead of reusing the outgoing key. The `/jwks` endpoint keeps publishing the outgoing key. Tokens signed before the switch still verify. If the old key was created with [`rotationInterval`](#key-rotation), it stays in `/jwks` for `gracePeriod` after its `expiresAt`. OpenID Connect discovery lists both algorithms in `id_token_signing_alg_values_supported`.
 
-With a custom [`adapter.getJwks`](#custom-adapter), the plugin does not generate the new key. It keeps signing with the newest live key your keyring returns until the keyring has a key for `keyPairConfig.alg`, so add that key yourself.
+With a custom [`adapter.getJwks`](#custom-adapter), unpinned signing keeps using the newest live key your keyring returns until the keyring has a key for `keyPairConfig.alg`, so add that key yourself. The plugin creates a key only when the keyring returns no live key at all.
 
 <Callout type="warn">
   Do not change `keyPairConfig.alg` alone on a deployment that already has a live key. Without the outgoing algorithm in `keyPairConfigs`, the plugin keeps signing unpinned tokens with the newest live key of the old algorithm until that key expires. A key created without [`rotationInterval`](#key-rotation) has no expiry. Signing then stays on the old algorithm indefinitely. Meanwhile, OAuth provider discovery stops listing the old algorithm in `id_token_signing_alg_values_supported`. Relying parties that enforce that list reject the ID tokens.
