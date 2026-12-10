@@ -1064,7 +1064,58 @@ describe("mcp startup without database access", () => {
 			identifier: resource,
 			name: resource,
 			disabled: false,
+			configManaged: true,
 			policyVersion: 2,
 		});
+	});
+
+	it("advertises a stored admin-set dpopBoundAccessTokensRequired in protected resource metadata", async () => {
+		const resourceBaseUrl = "http://localhost:3045";
+		const resource = `${resourceBaseUrl}/mcp`;
+		const { auth: dpopAuth, signInWithTestUser: signInDpop } =
+			await getTestInstance({
+				baseURL: resourceBaseUrl,
+				plugins: [
+					jwt(),
+					mcp({
+						loginPage: "/login",
+						consentPage: "/consent",
+						resource,
+					}),
+				],
+			});
+		const { headers: adminHeaders } = await signInDpop();
+
+		const fetchMetadata = async () => {
+			const res = await dpopAuth.handler(
+				new Request(`${resourceBaseUrl}/.well-known/oauth-protected-resource`),
+			);
+			expect(res.status).toBe(200);
+			return (await res.json()) as Record<string, unknown>;
+		};
+
+		// Initially neither config nor DB requires DPoP.
+		const before = await fetchMetadata();
+		expect(before.dpop_bound_access_tokens_required).toBeUndefined();
+
+		// Admin enables DPoP on the string-configured MCP resource.
+		await dpopAuth.api.adminUpdateOAuthResource({
+			params: { identifier: resource },
+			body: { dpopBoundAccessTokensRequired: true },
+			headers: adminHeaders,
+		});
+
+		const afterEnable = await fetchMetadata();
+		expect(afterEnable.dpop_bound_access_tokens_required).toBe(true);
+
+		// Admin disables DPoP again.
+		await dpopAuth.api.adminUpdateOAuthResource({
+			params: { identifier: resource },
+			body: { dpopBoundAccessTokensRequired: false },
+			headers: adminHeaders,
+		});
+
+		const afterDisable = await fetchMetadata();
+		expect(afterDisable.dpop_bound_access_tokens_required).toBeUndefined();
 	});
 });
