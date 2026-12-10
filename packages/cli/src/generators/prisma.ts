@@ -559,6 +559,24 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					}
 				}
 
+				// A bare String is NVARCHAR(1000), too short for encrypted tokens
+				// and JSON. SQL Server cannot index NVARCHAR(MAX), so key, indexed,
+				// and sortable columns stay bounded.
+				if (
+					provider === "sqlserver" &&
+					getFieldTypeParts(fieldType).fieldType === "String" &&
+					field !== "id" &&
+					!attr.unique &&
+					!attr.index &&
+					!attr.sortable &&
+					!attr.references &&
+					!resolvedTableIndexes.some((index) =>
+						index.columns.includes(fieldName),
+					)
+				) {
+					fieldBuilder.attribute("db.NVarChar(Max)");
+				}
+
 				if (attr.unique) {
 					builder.model(modelName).blockAttribute(`unique([${fieldName}])`);
 				}
