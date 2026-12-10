@@ -620,7 +620,7 @@ describe("migrateSSOClientSecrets", () => {
 			scanned: 1,
 			migrated: 0,
 			failed: [
-				{ providerId: "a-custom-provider", reason: "unreadable_secret" },
+				{ providerId: "a-custom-provider", reason: "client_secret_unreadable" },
 			],
 			nextCursor: "a-custom-provider",
 		});

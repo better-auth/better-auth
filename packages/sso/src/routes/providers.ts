@@ -1197,7 +1197,7 @@ const migrateSSOClientSecretsBodySchema = z.object({
 
 type ClientSecretMigrationFailure = {
 	providerId: string;
-	reason: "unreadable_secret" | "invalid_config" | "error";
+	reason: "client_secret_unreadable" | "invalid_config" | "error";
 };
 
 /**
@@ -1227,6 +1227,8 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 			});
 			const providers = await ctx.context.adapter.findMany<SSOProviderRecord>({
 				model: "ssoProvider",
+				// A providerId cursor, unlike an offset, neither skips nor repeats
+				// providers added or deleted between calls.
 				where: ctx.body.cursor
 					? [{ field: "providerId", operator: "gt", value: ctx.body.cursor }]
 					: [],
@@ -1251,7 +1253,7 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 				} catch (error) {
 					outcome =
 						isAPIError(error) && error.body?.code === UNREADABLE_CLIENT_SECRET
-							? "unreadable_secret"
+							? "client_secret_unreadable"
 							: "error";
 					if (outcome === "error") {
 						// The error may carry the secret, from a custom `encrypt` or a
