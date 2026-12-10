@@ -44,12 +44,18 @@ function isStoredClientSecret(value: unknown): value is StoredClientSecret {
  */
 function unreadableSecret(
 	context: SecretContext,
+	providerId: string | undefined,
 	reason: string,
 	error?: unknown,
 ): never {
+	// A custom decryptor's error can echo the ciphertext or key material, so
+	// only the error's name is logged.
+	const cause =
+		error === undefined
+			? ""
+			: ` (${error instanceof Error ? error.name : typeof error})`;
 	context.logger.error(
-		`Failed to read the OIDC client secret of an SSO provider: ${reason}`,
-		...(error === undefined ? [] : [error]),
+		`Failed to read the OIDC client secret of SSO provider ${providerId === undefined ? "(unknown)" : `"${providerId}"`}: ${reason}${cause}`,
 	);
 	throw new APIError("INTERNAL_SERVER_ERROR", {
 		code: UNREADABLE_CLIENT_SECRET,
@@ -84,11 +90,12 @@ async function revealClientSecret(
 	context: SecretContext,
 	options: SSOOptions | undefined,
 	stored: unknown,
+	providerId?: string,
 ): Promise<string | undefined> {
 	if (stored === undefined || stored === null) return undefined;
 	if (typeof stored === "string") return stored;
 	if (!isStoredClientSecret(stored)) {
-		return unreadableSecret(context, "unsupported storage format");
+		return unreadableSecret(context, providerId, "unsupported storage format");
 	}
 	if (stored.codec === "better-auth") {
 		try {
@@ -99,6 +106,7 @@ async function revealClientSecret(
 		} catch (error) {
 			return unreadableSecret(
 				context,
+				providerId,
 				"decryption failed. Keep the Better Auth secret version it was encrypted with configured.",
 				error,
 			);
@@ -108,6 +116,7 @@ async function revealClientSecret(
 	if (typeof method !== "object") {
 		return unreadableSecret(
 			context,
+			providerId,
 			"it was stored with a custom encryptor. Configure `storeClientSecret.decrypt` to read it.",
 		);
 	}
@@ -116,6 +125,7 @@ async function revealClientSecret(
 	} catch (error) {
 		return unreadableSecret(
 			context,
+			providerId,
 			"`storeClientSecret.decrypt` threw",
 			error,
 		);
@@ -132,13 +142,21 @@ export async function readOIDCConfig(
 	context: SecretContext,
 	options: SSOOptions | undefined,
 	stored: string | StoredOIDCConfig | OIDCConfig | null | undefined,
-	{ decryptSecret }: { decryptSecret: boolean },
+	{
+		decryptSecret,
+		providerId,
+	}: { decryptSecret: boolean; providerId?: string | undefined },
 ): Promise<OIDCConfig | null> {
 	const config = safeJsonParse<StoredOIDCConfig>(stored);
 	if (!config) return null;
 	const { clientSecret, ...rest } = config;
 	if (!decryptSecret) return rest;
-	const revealed = await revealClientSecret(context, options, clientSecret);
+	const revealed = await revealClientSecret(
+		context,
+		options,
+		clientSecret,
+		providerId,
+	);
 	return revealed === undefined ? rest : { ...rest, clientSecret: revealed };
 }
 

@@ -983,7 +983,10 @@ export const updateSSOProvider = (options: SSOOptions) => {
 							existingProvider.oidcConfig,
 							// A replaced secret is not decrypted, so a provider whose old
 							// secret is unreadable can still be given a new one.
-							{ decryptSecret: body.oidcConfig.clientSecret === undefined },
+							{
+								decryptSecret: body.oidcConfig.clientSecret === undefined,
+								providerId,
+							},
 						).catch((error: unknown) => {
 							if (isAPIError(error)) throw error;
 							return null;

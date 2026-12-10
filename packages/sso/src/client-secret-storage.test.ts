@@ -76,15 +76,22 @@ function createDatabase() {
 async function createInstance(
 	db: Record<string, Record<string, unknown>[]>,
 	options: SSOOptions,
-	config: { disableTestUser?: boolean } = {},
+	config: {
+		disableTestUser?: boolean;
+		log?: (level: string, message: string, ...args: unknown[]) => void;
+	} = {},
 ) {
 	return getTestInstance(
 		{
 			database: memoryAdapter(db),
 			trustedOrigins: [issuer],
 			plugins: [sso(options)],
+			...(config.log && { logger: { log: config.log } }),
 		},
-		{ ...config, clientOptions: { plugins: [ssoClient()] } },
+		{
+			disableTestUser: config.disableTestUser,
+			clientOptions: { plugins: [ssoClient()] },
+		},
 	);
 }
 
@@ -293,6 +300,60 @@ describe("storeClientSecret", () => {
 			"custom-client-secret",
 			"rotated-client-secret",
 		]);
+	});
+
+	it("logs only the name of an error thrown by a custom decryptor", async () => {
+		const db = createDatabase();
+		const encrypt = (secret: string) => `kms:${secret}`;
+		const instance = await createInstance(db, {
+			storeClientSecret: { encrypt, decrypt: (stored) => stored },
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "failing-decrypt-provider",
+				oidcConfig: oidcConfig("failing-decrypt-secret"),
+			},
+			headers,
+		});
+
+		const logged: unknown[][] = [];
+		const failing = await createInstance(
+			db,
+			{
+				storeClientSecret: {
+					encrypt,
+					decrypt: (stored) => {
+						throw new TypeError(`KMS rejected ${stored}`);
+					},
+				},
+			},
+			{
+				disableTestUser: true,
+				log: (_level, message, ...args) => logged.push([message, ...args]),
+			},
+		);
+		expect(
+			await signInThroughProvider(failing, "failing-decrypt-provider"),
+		).toContain("error_description=client_secret_unavailable");
+
+		const unreadable = logged.find(([message]) =>
+			String(message).includes("Failed to read the OIDC client secret"),
+		);
+		expect(unreadable?.[0]).toContain('"failing-decrypt-provider"');
+		expect(unreadable?.[0]).toContain("(TypeError)");
+		const loggedText = logged
+			.flat()
+			.map((value) =>
+				value instanceof Error
+					? `${value.message} ${value.stack}`
+					: String(value),
+			)
+			.join("\n");
+		expect(loggedText).not.toContain("KMS rejected");
+		expect(loggedText).not.toContain("failing-decrypt-secret");
 	});
 
 	it("keeps encrypted secrets readable after encryption is turned off", async () => {
