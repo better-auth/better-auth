@@ -244,7 +244,7 @@ export function validateSAMLSignatureAlgorithm(
 	}
 }
 
-export function validateSAMLDigestAlgorithm(
+function validateSAMLDigestAlgorithm(
 	algorithm: string | null | undefined,
 	options: AlgorithmValidationOptions = {},
 ): void {
