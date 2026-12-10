@@ -94,18 +94,16 @@ export async function revealStoredOTP(
 	if (option === undefined || option === "plain") {
 		return storedOtp;
 	}
-	// A value that does not decrypt, such as a code stored before the switch to
-	// encryption or under a retired key, is not a valid code.
 	if (option === "encrypted") {
+		// A value that does not decrypt, such as one stored before switching to
+		// encryption or under a retired key, is not a valid code.
 		return await symmetricDecrypt({
 			key: ctx.context.secretConfig,
 			data: storedOtp,
 		}).catch(() => null);
 	}
 	if (typeof option === "object" && "decrypt" in option) {
-		return await Promise.resolve()
-			.then(() => option.decrypt(storedOtp))
-			.catch(() => null);
+		return await option.decrypt(storedOtp);
 	}
 	return null;
 }

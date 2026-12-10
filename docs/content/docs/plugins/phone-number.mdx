@@ -315,41 +315,21 @@ The time in seconds after which the OTP code expires. Default is `300` seconds.
 
 ### `storeOTP`
 
-How the OTP code is stored in the verification table. The code sent to the user is the same in every mode. Default is `"plain"`.
+How the OTP code is transformed before it is stored in the verification table. The code sent to the user is unchanged. Default is `"plain"`.
 
 * `"plain"`: stores the code as is.
-* `"encrypted"`: encrypts the code with your auth secret. Someone who can read the database but not the secret can't read the code.
-* `"hashed"`: stores an unsalted SHA-256 hash of the code. A 6-digit code has only a million possible values, so someone who can read the hash can find the code by trying each one. Prefer `"encrypted"` to keep codes unreadable at rest.
+* `"hashed"`: stores an unsalted SHA-256 hash of the code. A 6-digit code has only a million values, so anyone who can read the hash can recover the code. Prefer `"encrypted"`.
+* `"encrypted"`: encrypts the code with your auth secret, so a database reader without the secret can't read it.
+* `{ hash }`: hashes the code with a custom deterministic `(otp) => Promise<string>` function.
+* `{ encrypt, decrypt }`: encrypts and decrypts the code with custom `(otp) => Promise<string>` functions.
+
+Changing `storeOTP` invalidates codes already sent, so users with a pending code need to request a new one.
 
 ```ts title="auth.ts"
 phoneNumber({
-    sendOTP: ({ phoneNumber, code }, ctx) => {
-        // Send the code via SMS
-    },
     storeOTP: "encrypted", // [!code highlight]
 })
 ```
-
-You can also pass your own functions. A custom hasher must return the same output for the same code, because Better Auth hashes the submitted code and compares the results.
-
-```ts title="auth.ts"
-phoneNumber({
-    sendOTP: ({ phoneNumber, code }, ctx) => {
-        // Send the code via SMS
-    },
-    storeOTP: { // [!code highlight]
-        encrypt: async (otp) => myEncrypt(otp), // [!code highlight]
-        decrypt: async (stored) => myDecrypt(stored), // [!code highlight]
-    }, // [!code highlight]
-    // or: storeOTP: { hash: async (otp) => myHash(otp) }
-})
-```
-
-When two requests send a code to the same number at the same time, both send the same code if it can be decrypted. With a hashed code, the later request replaces the earlier one, so only the code from the later message is valid.
-
-<Callout>
-  Codes stored before you change `storeOTP` are rejected as invalid under the new mode. Users with a pending code need to request a new one.
-</Callout>
 
 ### `callbackOnVerification`
 

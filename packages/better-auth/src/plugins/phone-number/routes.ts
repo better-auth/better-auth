@@ -954,22 +954,18 @@ async function verifyPhoneNumberOTP(
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_EXPIRED);
 	}
 
-	// Compare before consuming. A slow hash or decrypt after the consume would
-	// let a code sent and used meanwhile be followed by a write-back that
-	// revives this one. A spent code is not compared; the check after the
-	// consume rejects it.
+	// Compare before consuming so a slow comparison cannot write back a replaced code.
+	const [readCode] = splitAtLastColon(existing.value);
+	const readCodeMatches = await matchesStoredOTP(
+		ctx,
+		opts.storeOTP,
+		readCode,
+		providedCode,
+	);
 	const allowedAttempts = opts?.allowedAttempts ?? 3;
-	const [readCode, readAttempts] = splitAtLastColon(existing.value);
-	const readCodeMatches =
-		parseVerificationAttempts(readAttempts) < allowedAttempts &&
-		(await matchesStoredOTP(ctx, opts.storeOTP, readCode, providedCode));
 	const consumed =
 		await ctx.context.internalAdapter.consumeVerificationValue(identifier);
 	if (!consumed) {
-		// The consume refuses an expired row, which a slow comparison can outlast.
-		if (existing.expiresAt < new Date()) {
-			throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.OTP_EXPIRED);
-		}
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);
 	}
 
@@ -990,8 +986,6 @@ async function verifyPhoneNumberOTP(
 			expiresAt: consumed.expiresAt,
 			createdAt: consumed.createdAt,
 		});
-	// A code reissued during the comparison was not compared. Return it
-	// unchanged rather than comparing now, which would reopen the window above.
 	if (otpValue !== readCode) {
 		await writeBack(consumed.value);
 		throw APIError.from("BAD_REQUEST", PHONE_NUMBER_ERROR_CODES.INVALID_OTP);

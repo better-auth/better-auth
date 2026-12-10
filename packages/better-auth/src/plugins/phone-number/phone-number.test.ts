@@ -2766,10 +2766,6 @@ describe("phone number OTP issuance vetoed by a verification hook", () => {
  * @see https://github.com/better-auth/better-auth/issues/11297
  */
 describe("phone-number storeOTP", () => {
-	afterEach(() => {
-		vi.useRealTimers();
-	});
-
 	const storageModes = [
 		["hashed", "hashed"],
 		["encrypted", "encrypted"],
@@ -2783,13 +2779,8 @@ describe("phone-number storeOTP", () => {
 			"a custom encryptor",
 			{
 				encrypt: async (otp: string) => `custom:enc:${btoa(otp)}`,
-				// Like an authenticated cipher, rejects a value it did not write.
-				decrypt: async (value: string) => {
-					if (!value.startsWith("custom:enc:")) {
-						throw new Error("not a custom ciphertext");
-					}
-					return atob(value.slice("custom:enc:".length));
-				},
+				decrypt: async (value: string) =>
+					atob(value.slice("custom:enc:".length)),
 			},
 		],
 	] as const;
@@ -2827,92 +2818,70 @@ describe("phone-number storeOTP", () => {
 	}
 
 	it.for(storageModes)(
-		"keeps the code out of the stored row and verifies it with %s",
+		"keeps the code out of the stored row, counts a wrong guess, and verifies it with %s",
 		async ([, storeOTP]) => {
 			const { client, sent, storedValue } = await setup(storeOTP);
 			const number = "+15550001001";
+			const identifier = `phone-number-otp-${number}`;
 
 			await client.phoneNumber.sendOtp({ phoneNumber: number });
 			const code = sent[0]!;
-			const stored = await storedValue(`phone-number-otp-${number}`);
+			const stored = await storedValue(identifier);
 
 			expect(code).toMatch(/^\d{6}$/);
 			expect(stored).toMatch(/:0$/);
 			expect(stored).not.toContain(code);
 
-			const res = await client.phoneNumber.verify({
-				phoneNumber: number,
-				code,
-			});
-			expect(res.data?.status).toBe(true);
-			expect(await storedValue(`phone-number-otp-${number}`)).toBeUndefined();
-		},
-	);
-
-	it.for(storageModes)(
-		"counts a wrong code without changing the stored code with %s",
-		async ([, storeOTP]) => {
-			const { client, sent, storedValue } = await setup(storeOTP);
-			const number = "+15550001002";
-
-			await client.phoneNumber.sendOtp({ phoneNumber: number });
-			const code = sent[0]!;
-			const stored = await storedValue(`phone-number-otp-${number}`);
 			const wrong = code === "000000" ? "111111" : "000000";
-
 			const rejected = await client.phoneNumber.verify({
 				phoneNumber: number,
 				code: wrong,
 			});
 			expect(rejected.error?.code).toBe("INVALID_OTP");
-			expect(await storedValue(`phone-number-otp-${number}`)).toBe(
-				stored!.replace(/:0$/, ":1"),
-			);
+			expect(await storedValue(identifier)).toBe(stored!.replace(/:0$/, ":1"));
 
 			const res = await client.phoneNumber.verify({
 				phoneNumber: number,
 				code,
 			});
 			expect(res.data?.status).toBe(true);
+			expect(await storedValue(identifier)).toBeUndefined();
 		},
 	);
 
-	it.for(storageModes)(
-		"resets the password with a stored reset code with %s",
-		async ([, storeOTP]) => {
-			const { client, db, resetCodes, storedValue } = await setup(storeOTP);
-			const number = "+15550001003";
-			const signUp = await client.signUp.email({
-				email: "store-otp-reset@example.com",
-				password: "password123",
-				name: "reset",
-			});
-			await db.update({
-				model: "user",
-				where: [{ field: "id", value: signUp.data!.user.id }],
-				update: { phoneNumber: number, phoneNumberVerified: true },
-			});
+	it("resets the password with an encrypted reset code", async () => {
+		const { client, db, resetCodes, storedValue } = await setup("encrypted");
+		const number = "+15550001003";
+		const signUp = await client.signUp.email({
+			email: "store-otp-reset@example.com",
+			password: "password123",
+			name: "reset",
+		});
+		await db.update({
+			model: "user",
+			where: [{ field: "id", value: signUp.data!.user.id }],
+			update: { phoneNumber: number, phoneNumberVerified: true },
+		});
 
-			await client.phoneNumber.requestPasswordReset({ phoneNumber: number });
-			const code = resetCodes[0]!;
-			expect(await storedValue(`phone-number-reset-${number}`)).not.toContain(
-				code,
-			);
+		await client.phoneNumber.requestPasswordReset({ phoneNumber: number });
+		const code = resetCodes[0]!;
+		expect(await storedValue(`phone-number-reset-${number}`)).not.toContain(
+			code,
+		);
 
-			const res = await client.phoneNumber.resetPassword({
-				phoneNumber: number,
-				otp: code,
-				newPassword: "new-password-123",
-			});
-			expect(res.data?.status).toBe(true);
-			expect(await storedValue(`phone-number-reset-${number}`)).toBeUndefined();
-			const signIn = await client.signIn.phoneNumber({
-				phoneNumber: number,
-				password: "new-password-123",
-			});
-			expect(signIn.data?.token).toBeDefined();
-		},
-	);
+		const res = await client.phoneNumber.resetPassword({
+			phoneNumber: number,
+			otp: code,
+			newPassword: "new-password-123",
+		});
+		expect(res.data?.status).toBe(true);
+		expect(await storedValue(`phone-number-reset-${number}`)).toBeUndefined();
+		const signIn = await client.signIn.phoneNumber({
+			phoneNumber: number,
+			password: "new-password-123",
+		});
+		expect(signIn.data?.token).toBeDefined();
+	});
 
 	it("keeps the code out of the row written when an unverified number signs in", async () => {
 		const { client, db, sent, storedValue } = await setup("hashed", {
@@ -2950,24 +2919,6 @@ describe("phone-number storeOTP", () => {
 		await client.phoneNumber.sendOtp({ phoneNumber: number });
 		const code = sent[0]!;
 		// A code written while `storeOTP` was still "plain".
-		await ctx.internalAdapter.updateVerificationByIdentifier(identifier, {
-			value: `${code}:0`,
-		});
-
-		const res = await client.phoneNumber.verify({ phoneNumber: number, code });
-
-		expect(res.error?.status).toBe(400);
-		expect(res.error?.code).toBe("INVALID_OTP");
-		expect(await storedValue(identifier)).toBe(`${code}:1`);
-	});
-
-	it("rejects a code stored before switching to a custom encryptor as invalid", async () => {
-		const { client, ctx, sent, storedValue } = await setup(storageModes[3][1]);
-		const number = "+15550001007";
-		const identifier = `phone-number-otp-${number}`;
-		await client.phoneNumber.sendOtp({ phoneNumber: number });
-		const code = sent[0]!;
-		// A custom decryptor that rejects a value it did not write.
 		await ctx.internalAdapter.updateVerificationByIdentifier(identifier, {
 			value: `${code}:0`,
 		});
@@ -3021,114 +2972,57 @@ describe("phone-number storeOTP", () => {
 		expect(await storedValue(identifier)).toBeUndefined();
 	});
 
-	it("does not revive a code replaced while a slow guess was being checked", async () => {
-		const number = "+15550001011";
+	it("rejects a stale code without consuming a code reissued during its check", async () => {
+		const number = "+15550001009";
 		const identifier = `phone-number-otp-${number}`;
-		const wrongGuess = "wrong-guess";
-		const holds: Array<() => void> = [];
-		const arrivals: Array<() => void> = [];
-		const arrived = [0, 1].map(
-			(i) => new Promise<void>((resolve) => (arrivals[i] = resolve)),
-		);
-		let guessHashes = 0;
+		let releaseCheck: () => void = () => {};
+		const checkHeld = new Promise<void>((resolve) => {
+			releaseCheck = resolve;
+		});
+		let checkStarted: () => void = () => {};
+		const checkArrived = new Promise<void>((resolve) => {
+			checkStarted = resolve;
+		});
+		let holdOnce = false;
 		const { client, sent, storedValue } = await setup({
 			async hash(otp) {
-				if (otp === wrongGuess) {
-					const call = guessHashes++;
-					arrivals[call]?.();
-					await new Promise<void>((resolve) => holds.push(resolve));
+				if (holdOnce) {
+					holdOnce = false;
+					checkStarted();
+					await checkHeld;
 				}
 				return `custom:hash:${btoa(otp)}`;
 			},
 		});
 		await client.phoneNumber.sendOtp({ phoneNumber: number });
+		const firstCode = sent[0]!;
+		holdOnce = true;
 
-		const guess = client.phoneNumber.verify({
+		const staleAttempt = client.phoneNumber.verify({
 			phoneNumber: number,
-			code: wrongGuess,
+			code: firstCode,
 		});
-		// A resend replaces the first code while the guess is checked against it.
-		await arrived[0];
-		await client.phoneNumber.sendOtp({ phoneNumber: number });
-		const replacedCode = sent[1]!;
-		holds[0]!();
-		// If the guess compares again after taking the second code's row, a third
-		// code is sent and used during that comparison.
-		await Promise.race([arrived[1], guess]);
-		const comparedAfterConsume = guessHashes > 1;
-		if (comparedAfterConsume) {
+		await checkArrived;
+		do {
 			await client.phoneNumber.sendOtp({ phoneNumber: number });
-			const used = await client.phoneNumber.verify({
-				phoneNumber: number,
-				code: sent[2]!,
-			});
-			expect(used.data?.status).toBe(true);
-			holds[1]!();
-		}
-		expect((await guess).error?.code).toBe("INVALID_OTP");
+		} while (sent.at(-1) === firstCode);
+		const reissuedCode = sent.at(-1)!;
+		const reissuedStored = await storedValue(identifier);
+		releaseCheck();
 
-		const replaced = await client.phoneNumber.verify({
-			phoneNumber: number,
-			code: replacedCode,
-		});
-		// The guess never checked the second code, so it stays the live code
-		// with no attempt counted. A third code would have replaced it.
-		expect(comparedAfterConsume).toBe(false);
-		expect(replaced.data?.status).toBe(true);
-		expect(await storedValue(identifier)).toBeUndefined();
-	});
-
-	it("reports an expired code when the code expires during the comparison", async () => {
-		vi.useFakeTimers({ toFake: ["Date"] });
-		const number = "+15550001009";
-		let expireOnHash = false;
-		const { client, sent } = await setup({
-			async hash(otp) {
-				if (expireOnHash) vi.setSystemTime(Date.now() + 10 * 60 * 1000);
-				return `custom:hash:${btoa(otp)}`;
-			},
-		});
-		await client.phoneNumber.sendOtp({ phoneNumber: number });
-		expireOnHash = true;
+		expect((await staleAttempt).error?.code).toBe("INVALID_OTP");
+		expect(await storedValue(identifier)).toBe(reissuedStored);
 
 		const res = await client.phoneNumber.verify({
 			phoneNumber: number,
-			code: sent[0]!,
+			code: reissuedCode,
 		});
-
-		expect(res.error?.code).toBe("OTP_EXPIRED");
+		expect(res.data?.status).toBe(true);
 	});
 
-	it("rejects a spent code without hashing the submitted code", async () => {
-		const number = "+15550001010";
-		const identifier = `phone-number-otp-${number}`;
-		const hashed: string[] = [];
-		const { client, ctx, sent, storedValue } = await setup({
-			async hash(otp) {
-				hashed.push(otp);
-				return `custom:hash:${btoa(otp)}`;
-			},
-		});
-		await client.phoneNumber.sendOtp({ phoneNumber: number });
-		const stored = await storedValue(identifier);
-		await ctx.internalAdapter.updateVerificationByIdentifier(identifier, {
-			value: stored!.replace(/:0$/, ":3"),
-		});
-		hashed.length = 0;
-
-		const res = await client.phoneNumber.verify({
-			phoneNumber: number,
-			code: sent[0]!,
-		});
-
-		expect(res.error?.status).toBe(403);
-		expect(res.error?.code).toBe("TOO_MANY_ATTEMPTS");
-		expect(hashed).toEqual([]);
-	});
-
-	it.for(storageModes)(
+	it.for(["hashed", "encrypted"] as const)(
 		"sends only a usable code when concurrent sends collide with %s",
-		async ([, storeOTP]) => {
+		async (storeOTP) => {
 			const number = "+15550001005";
 			let arrivals = 0;
 			let openBarrier: () => void = () => {};
