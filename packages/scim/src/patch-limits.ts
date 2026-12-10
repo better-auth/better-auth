@@ -332,6 +332,12 @@ export function createSCIMPatchBudget(
 			}
 		},
 		inspectValue(value: unknown, maxDepth = SCIM_MAX_VALUE_DEPTH): void {
+			const throwTooManyValueEntries = (): never => {
+				throw createSCIMError("BAD_REQUEST", {
+					detail: `SCIM PATCH exceeds the maximum of ${maxVisitedNodes} value entries`,
+					scimType: "tooMany",
+				});
+			};
 			const stack: Array<{ value: unknown; depth: number }> = [
 				{ value, depth: 0 },
 			];
@@ -340,10 +346,7 @@ export function createSCIMPatchBudget(
 				if (!frame) break;
 				visitedNodes++;
 				if (visitedNodes > maxVisitedNodes) {
-					throw createSCIMError("BAD_REQUEST", {
-						detail: `SCIM PATCH exceeds the maximum of ${limits.maxTargets} targets`,
-						scimType: "tooMany",
-					});
+					throwTooManyValueEntries();
 				}
 				const current = frame.value;
 				if (typeof current !== "object" || current === null) continue;
@@ -355,12 +358,19 @@ export function createSCIMPatchBudget(
 				}
 				const nextDepth = frame.depth + 1;
 				if (Array.isArray(current)) {
+					if (visitedNodes + stack.length + current.length > maxVisitedNodes) {
+						throwTooManyValueEntries();
+					}
 					for (let index = current.length - 1; index >= 0; index--) {
 						stack.push({ value: current[index], depth: nextDepth });
 					}
 				} else {
-					for (const entryValue of Object.values(current)) {
-						stack.push({ value: entryValue, depth: nextDepth });
+					const values = Object.values(current);
+					if (visitedNodes + stack.length + values.length > maxVisitedNodes) {
+						throwTooManyValueEntries();
+					}
+					for (let index = values.length - 1; index >= 0; index--) {
+						stack.push({ value: values[index], depth: nextDepth });
 					}
 				}
 			}

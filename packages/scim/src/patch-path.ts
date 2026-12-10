@@ -101,6 +101,13 @@ function isWhitespaceCode(code: number): boolean {
 		code === 0x0c ||
 		code === 0x0b ||
 		code === 0xa0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200a) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x3000 ||
 		code === 0xfeff
 	);
 }
@@ -615,9 +622,9 @@ export function matchSCIMMultiValuedPrimaryPath(
 	if (cursor === len) return { targetsPrimary: false };
 
 	if (stripped.charCodeAt(cursor) === 0x5b) {
-		const closeIndex = stripped.indexOf("]", cursor + 1);
-		if (closeIndex === -1) return null;
-		cursor = skipWhitespace(stripped, closeIndex + 1, len);
+		const filter = scanSimpleEqFilter(stripped, cursor, len);
+		if (!filter) return null;
+		cursor = skipWhitespace(stripped, filter.nextIndex, len);
 		if (cursor === len) return { targetsPrimary: false };
 	}
 

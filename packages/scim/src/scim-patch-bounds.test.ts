@@ -565,6 +565,29 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 			Operations: [{ op: "replace", path: paddedPath, value: "True" }],
 		});
 
+		// Quoted closing brackets inside filter values normalize cleanly.
+		expect(
+			normalizeSCIMUserEntraCompatibilityRequestBody("PATCH", {
+				schemas: [SCIM_PATCH_SCHEMA],
+				Operations: [
+					{
+						op: "replace",
+						path: 'emails[type eq "a]b"].primary',
+						value: "True",
+					},
+				],
+			}),
+		).toEqual({
+			schemas: [SCIM_PATCH_SCHEMA],
+			Operations: [
+				{
+					op: "replace",
+					path: 'emails[type eq "a]b"].primary',
+					value: true,
+				},
+			],
+		});
+
 		const { auth } = createAuth();
 		const headers = {
 			authorization: "Bearer rw-token",
@@ -806,11 +829,15 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 			},
 			headers: headersA,
 		});
-		const subjectB = data.scimSubject.find(
-			(s) => s.userId === data.scimUser.find((u) => u.id === userB.id)?.userId,
-		);
-		if (!subjectB) throw new Error("Expected subject for Connection B user");
-		const subjectBRevisionBefore = subjectB.revision;
+		const userBInternalId = data.scimUser.find(
+			(u) => u.id === userB.id,
+		)?.userId;
+		const readSubjectBRevision = () => {
+			const row = data.scimSubject.find((s) => s.userId === userBInternalId);
+			if (!row) throw new Error("Expected subject for Connection B user");
+			return row.revision;
+		};
+		const subjectBRevisionBefore = readSubjectBRevision();
 
 		// 1. Invalid User PATCH path opens 0 transactions and takes 0 subject locks.
 		counters.reset();
@@ -896,9 +923,9 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 		expect(counters.transactions).toBe(0);
 		expect(counters.groupIncrements).toBe(0);
 		expect(counters.subjectIncrements).toBe(0);
-		expect(subjectB.revision).toBe(subjectBRevisionBefore);
+		expect(readSubjectBRevision()).toBe(subjectBRevisionBefore);
 
-		// 5. Group PATCH removing Connection B's user (same provisioningDomainId) never bumps Connection B's subject or Group revision.
+		// 5. Group PATCH removing an unowned Connection B user (same provisioningDomainId) never bumps Connection B's subject or Group revision.
 		counters.reset();
 		await auth.api.patchSCIMGroup({
 			params: { groupId: groupA.id },
@@ -910,7 +937,7 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 		});
 		expect(counters.groupIncrements).toBe(0);
 		expect(counters.subjectIncrements).toBe(0);
-		expect(subjectB.revision).toBe(subjectBRevisionBefore);
+		expect(readSubjectBRevision()).toBe(subjectBRevisionBefore);
 
 		// 6. Group POST and PUT with an unowned user fail with 0 transactions and 0 subject locks.
 		counters.reset();
@@ -945,7 +972,7 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 		});
 		expect(counters.transactions).toBe(0);
 		expect(counters.subjectIncrements).toBe(0);
-		expect(subjectB.revision).toBe(subjectBRevisionBefore);
+		expect(readSubjectBRevision()).toBe(subjectBRevisionBefore);
 	});
 
 	it("returns invalidValue when a target Group member is deleted before subject locks are acquired", async () => {

@@ -403,7 +403,8 @@ export interface SCIMCompatibilityOptions {
 /** Aggregate ingress limits for SCIM PATCH requests. */
 export interface SCIMPatchOptions {
 	/**
-	 * Maximum UTF-8 byte size of a PATCH request body.
+	 * Maximum UTF-8 byte size of a PATCH request body. HTTP POST and PUT
+	 * resource bodies use the larger of this value and 1 MiB.
 	 * Must be a positive safe integer. Defaults to `1_048_576` (1 MiB).
 	 */
 	maxDocumentBytes?: number;
@@ -419,7 +420,7 @@ export interface SCIMPatchOptions {
 	 */
 	maxTargets?: number;
 	/**
-	 * Maximum character length of a PATCH operation `path` or pathless
+	 * Maximum UTF-16 code unit length of a PATCH operation `path` or pathless
 	 * attribute key.
 	 * Must be a positive safe integer. Defaults to `1_024`.
 	 */

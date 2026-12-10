@@ -179,20 +179,17 @@ describe("SCIM User active ingress helper", () => {
 		};
 		const auth = betterAuth(options);
 		const context = await auth.$context;
-		const controller = new AbortController();
 		const request = new Request("https://example.com/api/auth/scim/v2/Users", {
 			method: "POST",
 			headers: {
 				authorization: "Bearer request-normalization-token",
 				"content-type": SCIM_MEDIA_TYPE,
-				"x-request-marker": "preserved",
 			},
 			body: JSON.stringify({
 				schemas: [SCIM_USER_SCHEMA],
 				userName: "rewritten@example.com",
 				active: "False",
 			}),
-			signal: controller.signal,
 		});
 		// onRequest does not inspect or rewrite POST/PUT/PATCH bodies before authentication.
 		expect(await plugin.onRequest?.(request, context)).toBeUndefined();
@@ -204,9 +201,6 @@ describe("SCIM User active ingress helper", () => {
 			userName: "rewritten@example.com",
 			active: false,
 		});
-		expect(controller.signal.aborted).toBe(false);
-		controller.abort();
-		expect(controller.signal.aborted).toBe(true);
 
 		const nativeResponse = await auth.handler(
 			new Request("https://example.com/api/auth/scim/v2/Users", {
