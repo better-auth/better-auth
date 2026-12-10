@@ -4496,7 +4496,7 @@ describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
  * @see https://github.com/better-auth/better-auth/issues/11348
  * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
  */
-describe("ID tokens signed with the fully-specified Ed25519 algorithm", async () => {
+describe("ID tokens signed with the fully specified Ed25519 algorithm", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
 	const { auth, client, signInWithTestUser } = await getTestInstance(
