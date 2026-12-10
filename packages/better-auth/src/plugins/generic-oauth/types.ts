@@ -9,23 +9,28 @@ import type {
 } from "@better-auth/core/oauth2";
 
 /**
- * JWS algorithms a provider can sign ID tokens with: those in RFC 7518 §3.1,
- * plus EdDSA (RFC 8037 §3.1).
+ * JWS algorithms a provider can sign ID tokens with: HMAC, RSA, RSA-PSS,
+ * and ECDSA (RFC 7518 §3.1), EdDSA (RFC 8037 §3.1), Ed25519 (RFC 9864),
+ * and ML-DSA (FIPS 204).
  */
-type IdTokenSigningAlgorithm =
+export type IdTokenSigningAlgorithm =
 	| "HS256"
 	| "HS384"
 	| "HS512"
 	| "RS256"
 	| "RS384"
 	| "RS512"
-	| "ES256"
-	| "ES384"
-	| "ES512"
 	| "PS256"
 	| "PS384"
 	| "PS512"
-	| "EdDSA";
+	| "ES256"
+	| "ES384"
+	| "ES512"
+	| "EdDSA"
+	| "Ed25519"
+	| "ML-DSA-44"
+	| "ML-DSA-65"
+	| "ML-DSA-87";
 
 /** Raw profile returned by a Generic OAuth provider. */
 export type GenericOAuthUserInfo = Omit<OAuth2UserInfo, "id"> & {
@@ -86,17 +91,19 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	/**
 	 * The algorithm the provider signs this client's ID tokens with, as in the
 	 * client's `id_token_signed_response_alg` registration (OpenID Connect
-	 * Dynamic Client Registration 1.0 §2). When set, ID tokens signed with any
-	 * other algorithm are rejected. The provider is registered only if discovery
-	 * provides a usable issuer and `jwks_uri` and, when it lists ID token signing
-	 * algorithms, includes this one.
+	 * Dynamic Client Registration 1.0 §2). Requires `discoveryUrl`. When set,
+	 * the provider is treated as OIDC (`openid` scope added, account subject
+	 * derived from the verified ID token `sub`), the callback requires an
+	 * `id_token`, and tokens signed with any other algorithm are rejected.
 	 *
 	 * `HS256`, `HS384`, and `HS512` verify ID tokens with the UTF-8 bytes of
 	 * `clientSecret` (OIDC Core 1.0 §10.1), which must be at least 32, 48, or 64
-	 * bytes long. Anyone who knows the client secret can then create ID tokens
-	 * that sign-in accepts, so set an HMAC algorithm only for a confidential
-	 * client registered with it. Symmetric ID tokens are rejected when this
-	 * option is not set, even if discovery lists them.
+	 * bytes long (RFC 7518 §3.2), and require only a valid discovery `issuer`
+	 * (no `jwks_uri` is required or fetched). HMAC providers require an exact
+	 * single-client `aud` and refuse client-submitted ID tokens on
+	 * `signIn.social` and `linkSocial`. Asymmetric pins require both a usable
+	 * discovery `issuer` and `jwks_uri`. Symmetric ID tokens are rejected when
+	 * this option is not set, even if discovery lists them.
 	 */
 	idTokenSignedResponseAlg?: IdTokenSigningAlgorithm | undefined;
 	/**

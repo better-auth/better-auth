@@ -31,6 +31,7 @@ export type {
 	GenericOAuthConfig,
 	GenericOAuthOptions,
 	GenericOAuthUserInfo,
+	IdTokenSigningAlgorithm,
 } from "./types";
 
 declare module "@better-auth/core" {
@@ -187,25 +188,21 @@ async function fetchDiscovery(
 }
 
 /**
- * Resolves ID token keys. Asymmetric algorithms use the provider's JWKS. HMAC
- * algorithms use the client secret, so they are accepted only when
- * `idTokenSignedResponseAlg` names one; discovery listing them is not enough.
- * When `idTokenSignedResponseAlg` is set, no other algorithm is accepted.
+ * Resolves ID token keys from the provider's JWKS for the algorithms its discovery
+ * document lists. Symmetric (HMAC) tokens are rejected before any JWKS request or
+ * discovery refresh because HMAC verification requires an explicit
+ * `idTokenSignedResponseAlg` opt-in.
  *
- * The algorithm must also be on the discovery list. jose checks its `algorithms`
- * option before it resolves a key, so a list fixed at init would refuse an algorithm
- * the provider lists later until restart. This resolver checks the list itself and
- * re-reads discovery for an unlisted `alg`, at most once per cooldown. Requests never
- * wait on each other's refresh: on Workers, a fetch started by a request that has
- * ended never settles.
+ * jose checks its `algorithms` option before it resolves a key, so a list fixed at
+ * init would refuse an algorithm the provider lists later until restart. This
+ * resolver checks the list itself and re-reads discovery for an unlisted `alg`, at
+ * most once per cooldown. Requests never wait on each other's refresh: on Workers,
+ * a fetch started by a request that has ended never settles.
  */
 function createIdTokenKeyResolver(options: {
 	jwks: JWTVerifyGetKey;
 	/** The discovery list, or `undefined` when discovery lists none. */
 	algorithms: string[] | undefined;
-	signedResponseAlg: string | undefined;
-	/** The client secret's UTF-8 bytes, when `signedResponseAlg` is an HMAC algorithm. */
-	hmacKey: Uint8Array | undefined;
 	issuer: string;
 	discoveryUrl: string;
 	discoveryHeaders?: Record<string, string> | undefined;
@@ -230,12 +227,12 @@ function createIdTokenKeyResolver(options: {
 	const isListed = (alg: string) => !algorithms || algorithms.includes(alg);
 	return async (header, token) => {
 		const alg = header.alg ?? "";
-		const isHmac = HMAC_MIN_KEY_BYTES.has(alg);
-		const permitted = options.signedResponseAlg
-			? alg === options.signedResponseAlg
-			: !isHmac;
+		if (!alg || HMAC_MIN_KEY_BYTES.has(alg)) {
+			throw new errors.JOSEAlgNotAllowed(
+				'"alg" (Algorithm) Header Parameter value not allowed',
+			);
+		}
 		if (
-			permitted &&
 			!isListed(alg) &&
 			(refreshedAt === undefined ||
 				Date.now() - refreshedAt >= ID_TOKEN_ALGORITHMS_REFRESH_COOLDOWN_MS)
@@ -243,13 +240,12 @@ function createIdTokenKeyResolver(options: {
 			refreshedAt = Date.now();
 			await refreshAlgorithms();
 		}
-		if (alg && permitted && isListed(alg)) {
-			if (!isHmac) return options.jwks(header, token);
-			if (options.hmacKey) return options.hmacKey;
+		if (!isListed(alg)) {
+			throw new errors.JOSEAlgNotAllowed(
+				'"alg" (Algorithm) Header Parameter value not allowed',
+			);
 		}
-		throw new errors.JOSEAlgNotAllowed(
-			'"alg" (Algorithm) Header Parameter value not allowed',
-		);
+		return options.jwks(header, token);
 	};
 }
 
@@ -352,23 +348,33 @@ export const genericOAuth = <const ID extends string>(
 
 			let issuer: string | undefined;
 			let isOidc = false;
-			let idTokenConfig: OAuthIdTokenConfig | undefined;
+			let callbackIdTokenConfig: OAuthIdTokenConfig | undefined;
+			let discovered: DiscoveryDocument | null = null;
 
 			const signedResponseAlg = c.idTokenSignedResponseAlg;
+			if (signedResponseAlg && !c.discoveryUrl) {
+				throw new Error(
+					`Provider "${c.providerId}": idTokenSignedResponseAlg requires discoveryUrl.`,
+				);
+			}
 			const hmacMinKeyBytes = HMAC_MIN_KEY_BYTES.get(signedResponseAlg ?? "");
 			let hmacKey: Uint8Array | undefined;
 			if (hmacMinKeyBytes) {
-				hmacKey = new TextEncoder().encode(c.clientSecret ?? "");
-				if (hmacKey.length < hmacMinKeyBytes) {
-					ctx.logger.error(
-						`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" verifies ID tokens with clientSecret, which must be at least ${hmacMinKeyBytes} bytes long. Provider skipped.`,
+				if (!c.clientSecret) {
+					throw new Error(
+						`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" requires clientSecret.`,
 					);
-					continue;
+				}
+				hmacKey = new TextEncoder().encode(c.clientSecret);
+				if (hmacKey.length < hmacMinKeyBytes) {
+					throw new Error(
+						`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" verifies ID tokens with clientSecret, which must be at least ${hmacMinKeyBytes} bytes long.`,
+					);
 				}
 			}
 
 			if (c.discoveryUrl) {
-				const discovered = await fetchDiscovery(
+				discovered = await fetchDiscovery(
 					c.discoveryUrl,
 					c.discoveryHeaders,
 					discoveryTimeout,
@@ -385,18 +391,41 @@ export const genericOAuth = <const ID extends string>(
 					endSessionEndpoint ??= discovered.end_session_endpoint;
 					issuer = discovered.issuer;
 					const signingAlgs = discovered.id_token_signing_alg_values_supported;
-					isOidc = Array.isArray(signingAlgs) && signingAlgs.length > 0;
+					const hasSigningAlgs =
+						Array.isArray(signingAlgs) && signingAlgs.length > 0;
+					isOidc = hasSigningAlgs || Boolean(signedResponseAlg);
 					if (
 						signedResponseAlg &&
-						isOidc &&
-						!signingAlgs?.includes(signedResponseAlg)
+						hasSigningAlgs &&
+						!signingAlgs.includes(signedResponseAlg)
 					) {
-						ctx.logger.error(
-							`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" is not in the discovery document's id_token_signing_alg_values_supported. Provider skipped.`,
+						ctx.logger.warn(
+							`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" is not in the discovery document's id_token_signing_alg_values_supported (${signingAlgs.join(", ")}). Continuing with the configured algorithm.`,
 						);
-						continue;
 					}
-					if (discovered.jwks_uri && discovered.issuer) {
+					if (hmacKey) {
+						const resolvedHmacKey = hmacKey;
+						if (discovered.issuer && signedResponseAlg) {
+							callbackIdTokenConfig = {
+								jwks: () => resolvedHmacKey,
+								issuer: discovered.issuer,
+								audience: c.clientId,
+								algorithms: [signedResponseAlg],
+								// OIDC Core §3.1.3.7 step 8 ties the MAC key to the client in `aud`.
+								verifyClaims: (claims) => {
+									const audMatches =
+										claims.aud === c.clientId ||
+										(Array.isArray(claims.aud) &&
+											claims.aud.length === 1 &&
+											claims.aud[0] === c.clientId);
+									if (!audMatches) {
+										return false;
+									}
+									return claims.azp === undefined || claims.azp === c.clientId;
+								},
+							};
+						}
+					} else if (discovered.jwks_uri && discovered.issuer) {
 						let jwksUrl: URL;
 						try {
 							jwksUrl = new URL(discovered.jwks_uri, c.discoveryUrl);
@@ -415,21 +444,26 @@ export const genericOAuth = <const ID extends string>(
 							jwksUrl,
 							jwksHeaders && { headers: jwksHeaders },
 						);
-						idTokenConfig = {
-							// The resolver enforces the discovery algorithms, so jose gets no
-							// `algorithms` option that would refuse a newly listed one first.
-							jwks: createIdTokenKeyResolver({
-								jwks,
-								algorithms: isOidc ? signingAlgs : undefined,
-								signedResponseAlg,
-								hmacKey,
-								issuer: discovered.issuer,
-								discoveryUrl: c.discoveryUrl,
-								discoveryHeaders: c.discoveryHeaders,
-							}),
-							issuer: discovered.issuer,
-							audience: c.clientId,
-						};
+						callbackIdTokenConfig = signedResponseAlg
+							? {
+									jwks,
+									issuer: discovered.issuer,
+									audience: c.clientId,
+									algorithms: [signedResponseAlg],
+								}
+							: {
+									// The resolver enforces the discovery algorithms, so jose gets no
+									// `algorithms` option that would refuse a newly listed one first.
+									jwks: createIdTokenKeyResolver({
+										jwks,
+										algorithms: hasSigningAlgs ? signingAlgs : undefined,
+										issuer: discovered.issuer,
+										discoveryUrl: c.discoveryUrl,
+										discoveryHeaders: c.discoveryHeaders,
+									}),
+									issuer: discovered.issuer,
+									audience: c.clientId,
+								};
 					}
 				}
 				if (!authorizationUrl || (!tokenUrl && !c.getToken)) {
@@ -441,11 +475,18 @@ export const genericOAuth = <const ID extends string>(
 			}
 			if (
 				(c.requireIdTokenVerification || signedResponseAlg) &&
-				!idTokenConfig
+				!callbackIdTokenConfig
 			) {
 				if (c.discoveryUrl) {
+					const missing = hmacKey
+						? "a usable issuer"
+						: !discovered?.issuer && !discovered?.jwks_uri
+							? "a usable issuer and jwks_uri"
+							: !discovered?.issuer
+								? "a usable issuer"
+								: "a usable jwks_uri";
 					ctx.logger.error(
-						`Provider "${c.providerId}": requires verified ID tokens, but discovery did not provide a usable issuer and jwks_uri. Provider skipped.`,
+						`Provider "${c.providerId}": requires verified ID tokens, but discovery did not provide ${missing}. Provider skipped.`,
 					);
 					continue;
 				}
@@ -530,14 +571,18 @@ export const genericOAuth = <const ID extends string>(
 					}
 					// getUserInfo or the id_token sign-in route verified this token,
 					// so it names the subject; the profile only describes it.
-					if (idTokenConfig && tokens.idToken) {
+					if (callbackIdTokenConfig && tokens.idToken) {
 						return readIdTokenClaims(tokens.idToken)?.sub ?? "";
 					}
 					return genericProfile.sub ?? "";
 				},
-				idToken: idTokenConfig,
+				// HMAC-pinned providers omit `provider.idToken` so client-submitted ID
+				// token paths (`signIn.social` and `linkSocial`) refuse them; the
+				// redirect callback still verifies against `callbackIdTokenConfig`.
+				idToken: hmacKey ? undefined : callbackIdTokenConfig,
 				requiresIdTokenNonce:
-					idTokenConfig !== undefined && c.disableIdTokenNonceBinding !== true,
+					callbackIdTokenConfig !== undefined &&
+					c.disableIdTokenNonceBinding !== true,
 				allowIdpInitiated: c.allowIdpInitiated,
 				async createEndSessionURL(data: {
 					idToken?: string | null | undefined;
@@ -645,28 +690,45 @@ export const genericOAuth = <const ID extends string>(
 					});
 					return applyDefaultAccessTokenExpiry(tokens, c.accessTokenExpiresIn);
 				},
-				async getUserInfoFromIdToken(idToken) {
-					const claims = provider.idToken
-						? readIdTokenClaims(idToken)
-						: undefined;
-					if (claims === null) return null;
-					return resolveUserInfo({ idToken }, claims);
-				},
+				getUserInfoFromIdToken: hmacKey
+					? undefined
+					: async (idToken) => {
+							const claims = provider.idToken
+								? readIdTokenClaims(idToken)
+								: undefined;
+							if (claims === null) return null;
+							return resolveUserInfo({ idToken }, claims);
+						},
 				async getUserInfo(tokens) {
 					const { expectedIdTokenNonce, ...oauthTokens } = tokens;
-					if (!oauthTokens.idToken || !provider.idToken) {
+					if (!oauthTokens.idToken) {
+						if (signedResponseAlg) {
+							ctx.logger.error(
+								`Provider "${c.providerId}": idTokenSignedResponseAlg "${signedResponseAlg}" requires an id_token in the token response`,
+							);
+							return null;
+						}
+						return resolveUserInfo(oauthTokens);
+					}
+					if (!callbackIdTokenConfig) {
 						return resolveUserInfo(oauthTokens);
 					}
 
 					const valid = await verifyProviderIdToken(
-						provider,
+						{
+							id: provider.id,
+							idToken: callbackIdTokenConfig,
+							options: provider.options,
+						},
 						oauthTokens.idToken,
 						expectedIdTokenNonce,
 					);
 					const claims = valid ? readIdTokenClaims(oauthTokens.idToken) : null;
 					if (!claims) {
 						ctx.logger.error(
-							`Provider "${c.providerId}": id_token failed verification against the discovery JWKS or expected nonce`,
+							hmacKey
+								? `Provider "${c.providerId}": id_token failed HMAC verification or expected nonce check`
+								: `Provider "${c.providerId}": id_token failed verification against the discovery JWKS or expected nonce`,
 						);
 						return null;
 					}

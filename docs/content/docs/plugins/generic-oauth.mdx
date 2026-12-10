@@ -80,7 +80,7 @@ You can also pass `additionalData` (a `Record<string, any>`) to round-trip clien
 
 ### Sign In with an ID Token
 
-Providers configured with a `discoveryUrl` whose discovery document publishes a `jwks_uri` also accept a client-obtained `id_token` directly, skipping the redirect flow. The token is verified against the provider's JWKS, or against the client secret for a provider configured with an HMAC [`idTokenSignedResponseAlg`](#other-provider-configurations), before any claims are trusted:
+Providers configured with a `discoveryUrl` whose discovery document publishes a `jwks_uri` also accept a client-obtained `id_token` directly, skipping the redirect flow. The token is verified against the provider's JWKS before any claims are trusted:
 
 ```ts
 await authClient.signIn.social({
@@ -93,7 +93,7 @@ await authClient.signIn.social({
 
 The ID token must include `email` unless a custom `getUserInfo` provides it. An `accessToken` or `refreshToken` sent with it is ignored.
 
-Providers configured with explicit endpoints instead of `discoveryUrl` do not support this path and return `ID_TOKEN_NOT_SUPPORTED`.
+Providers configured with explicit endpoints instead of `discoveryUrl`, or configured with an HMAC [`idTokenSignedResponseAlg`](#other-provider-configurations), do not support this path and return `ID_TOKEN_NOT_SUPPORTED`.
 
 ### Link Account
 
@@ -212,7 +212,10 @@ import type {
   OAuth2Tokens,
   TokenEndpointAuth,
 } from "better-auth/oauth2";
-import type { GenericOAuthUserInfo } from "better-auth/plugins/generic-oauth";
+import type {
+  GenericOAuthUserInfo,
+  IdTokenSigningAlgorithm,
+} from "better-auth/plugins/generic-oauth";
 
 interface GenericOAuthConfig {
   providerId: string;
@@ -221,7 +224,7 @@ interface GenericOAuthConfig {
   ) => string | number | Promise<string | number>;
   discoveryUrl?: string;
   requireIdTokenVerification?: boolean;
-  idTokenSignedResponseAlg?: string; // a JWS algorithm, such as "RS256" or "HS256"
+  idTokenSignedResponseAlg?: IdTokenSigningAlgorithm;
   authorizationUrl?: string;
   tokenUrl?: string;
   userInfoUrl?: string;
@@ -254,9 +257,9 @@ interface GenericOAuthConfig {
 
 **requireIdTokenVerification**: (Optional) Require discovery to provide a usable issuer and `jwks_uri` before registering the provider. Enable this when `accountSubject` or `getUserInfo` derives identity from ID-token claims. If configured discovery is unavailable or incomplete, Better Auth skips the provider instead of falling back to unverified token decoding. Without `discoveryUrl`, missing verification metadata remains an invalid static configuration and initialization fails. The `microsoftEntraId` helper enables this automatically.
 
-**idTokenSignedResponseAlg**: (Optional) The algorithm the provider signs this client's ID tokens with, matching the client's `id_token_signed_response_alg` registration (OpenID Connect Dynamic Client Registration 1.0 §2). When set, Better Auth accepts only ID tokens signed with this algorithm. It registers the provider only if discovery provides a usable issuer and `jwks_uri`, and, when discovery publishes `id_token_signing_alg_values_supported`, the list includes this algorithm; otherwise it skips the provider and logs an error. Without `discoveryUrl`, initialization fails. Without this option, ID tokens can use any asymmetric algorithm that discovery lists.
+**idTokenSignedResponseAlg**: (Optional) Pins the JWS algorithm (`IdTokenSigningAlgorithm`) the provider signs this client's ID tokens with, matching the client's `id_token_signed_response_alg` registration (OpenID Connect Dynamic Client Registration 1.0 §2). Requires `discoveryUrl`; omitting `discoveryUrl` throws at initialization. When set, Better Auth accepts only ID tokens signed with this algorithm and rejects any other algorithm. If discovery publishes `id_token_signing_alg_values_supported` without this algorithm, Better Auth logs a warning at initialization and still enforces the configured algorithm; discovery documents without that list are accepted. A pinned provider is treated as OIDC: Better Auth adds the `openid` scope on redirect sign-in, uses the verified ID token `sub` as the default account subject (unless `accountSubject` is set), and requires an `id_token` in the token response instead of falling back to the userinfo endpoint. For asymmetric algorithms, discovery must provide a usable `issuer` and `jwks_uri`; otherwise Better Auth skips the provider, logs what is missing, and retries discovery on the next request. Without this option, ID tokens can use any asymmetric algorithm that discovery lists.
 
-Set it to `HS256`, `HS384`, or `HS512` for a provider that signs ID tokens with the client secret (OIDC Core 1.0 §10.1). Better Auth verifies those tokens with the UTF-8 bytes of `clientSecret`, which must be at least 32, 48, or 64 bytes long, matching the algorithm's hash size. A provider with a shorter or missing secret is skipped and the error is logged. HMAC-signed ID tokens are rejected when this option is not set, even if discovery lists the algorithm.
+Set it to `HS256`, `HS384`, or `HS512` for a provider that signs ID tokens with the client secret (OIDC Core 1.0 §10.1), including Better Auth's `oauthProvider({ disableJwtPlugin: true })`. Better Auth verifies those tokens with the UTF-8 bytes of `clientSecret`, which must be at least 32, 48, or 64 bytes long (RFC 7518 §3.2). A missing or shorter secret throws at initialization before any discovery request. HMAC providers require a valid discovery `issuer` only (no `jwks_uri` is required or fetched), require `aud` to match only `clientId` (a string or single-element array) with no mismatched `azp`, and refuse client-submitted ID tokens on `signIn.social` and `linkSocial` with `ID_TOKEN_NOT_SUPPORTED`. HMAC-signed ID tokens are rejected when this option is not set, even if discovery lists the algorithm.
 
 ```ts
 genericOAuth({
@@ -273,7 +276,7 @@ genericOAuth({
 ```
 
 <Callout type="warn">
-  With an HMAC algorithm, anyone who knows the client secret can create ID tokens that Better Auth accepts for this provider, including through [sign-in with an ID token](#sign-in-with-an-id-token). Use it only for a confidential client registered with that algorithm, and keep the secret on the server.
+  With an HMAC algorithm, anyone who holds `clientSecret` can mint valid ID tokens for this provider. Use it only for a confidential client registered with that algorithm, and keep `clientSecret` on the server. Better Auth refuses client-submitted ID tokens for HMAC providers and verifies them only on the authorization-code callback.
 </Callout>
 
 **disableIdTokenNonceBinding**: (Optional) Turn off OIDC `nonce` binding for a discovery provider's `id_token`. Binding is on by default and rejects an `id_token` that does not echo the server-generated `nonce` (OIDC Core 1.0 §3.1.3.7). Set this to `true` only for providers that do not return the `nonce` claim in the authorization-code flow; it removes `id_token` replay protection for the provider.
