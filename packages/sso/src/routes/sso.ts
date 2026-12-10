@@ -522,8 +522,9 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 
 			if (body.oidcConfig) {
 				try {
-					validateOIDCEndpointUrls(body.oidcConfig, (url) =>
-						ctx.context.isTrustedOrigin(url),
+					validateOIDCEndpointUrls(
+						body.oidcConfig,
+						(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					);
 				} catch (error) {
 					if (error instanceof DiscoveryError) {
@@ -548,6 +549,8 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 								body.oidcConfig.tokenEndpointAuthentication,
 						},
 						isTrustedOrigin: (url: string) => ctx.context.isTrustedOrigin(url),
+						isConfiguredTrustedOrigin: (url: string) =>
+							ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					});
 				} catch (error) {
 					if (error instanceof DiscoveryError) {
@@ -1167,6 +1170,7 @@ export const signInSSO = (options?: SSOOptions) => {
 						provider.oidcConfig,
 						provider.issuer,
 						(url) => ctx.context.isTrustedOrigin(url),
+						(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 					);
 				} catch (error) {
 					if (error instanceof DiscoveryError) {
@@ -1422,8 +1426,11 @@ async function handleOIDCCallback(
 	}
 
 	try {
-		config = await ensureRuntimeDiscovery(config, provider.issuer, (url) =>
-			ctx.context.isTrustedOrigin(url),
+		config = await ensureRuntimeDiscovery(
+			config,
+			provider.issuer,
+			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 	} catch (error) {
 		if (error instanceof DiscoveryError) {
@@ -1530,7 +1537,7 @@ async function handleOIDCCallback(
 				body,
 				headers,
 			},
-			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 		if (error) {
 			return redirectOIDCError(
@@ -1597,7 +1604,7 @@ async function handleOIDCCallback(
 			tokenResponse.idToken,
 			jwksEndpoint,
 			{ audience: config.clientId, issuer: provider.issuer },
-			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		).catch((error) => {
 			if (error instanceof DiscoveryError) {
 				return redirectOIDCError("invalid_provider", error.message);
@@ -1629,7 +1636,7 @@ async function handleOIDCCallback(
 					Authorization: `Bearer ${tokenResponse.accessToken}`,
 				},
 			},
-			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		).catch((e) => {
 			if (e instanceof DiscoveryError) {
 				return redirectOIDCError("invalid_provider", e.message);
@@ -1968,8 +1975,11 @@ async function bounceIfIdpInitiated(
 
 	let config = provider.oidcConfig;
 	try {
-		config = await ensureRuntimeDiscovery(config, provider.issuer, (url) =>
-			ctx.context.isTrustedOrigin(url),
+		config = await ensureRuntimeDiscovery(
+			config,
+			provider.issuer,
+			(url) => ctx.context.isTrustedOrigin(url),
+			(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
 		);
 	} catch (error) {
 		ctx.context.logger.error(

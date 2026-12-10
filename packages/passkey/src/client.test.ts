@@ -104,6 +104,150 @@ describe("passkey client", () => {
 		);
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/8071
+	 */
+	describe("passkey.stepUp", () => {
+		const stepUpActions = () => {
+			const fetchMock = vi.fn(async (path: string) =>
+				path === "/passkey/generate-step-up-options"
+					? {
+							data: {
+								challenge: "challenge",
+								rpId: "example.com",
+								allowCredentials: [{ id: "credential", type: "public-key" }],
+							},
+						}
+					: { data: null },
+			);
+			return { fetchMock, actions: createActions(fetchMock) };
+		};
+
+		it("requests options for the action and returns the response without verifying it", async () => {
+			const response = { id: "credential", clientExtensionResults: {} };
+			mocks.startAuthentication.mockResolvedValueOnce(response);
+			const { fetchMock, actions } = stepUpActions();
+
+			const result = await actions.passkey.stepUp({ action: "close-account" });
+
+			expect(result).toEqual({ data: { response }, error: null });
+			expect(fetchMock).toHaveBeenCalledOnce();
+			expect(fetchMock).toHaveBeenCalledWith(
+				"/passkey/generate-step-up-options",
+				expect.objectContaining({
+					method: "POST",
+					body: { action: "close-account" },
+				}),
+			);
+			expect(
+				mocks.startAuthentication.mock.calls.at(-1)?.[0].optionsJSON
+					.allowCredentials,
+			).toEqual([{ id: "credential", type: "public-key" }]);
+		});
+
+		it("maps a cancelled prompt to AUTH_CANCELLED", async () => {
+			mocks.startAuthentication.mockRejectedValueOnce(
+				webAuthnError(
+					"ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY",
+					domException("NotAllowedError"),
+				),
+			);
+
+			const result = await stepUpActions().actions.passkey.stepUp();
+
+			expect(result).toMatchObject({
+				data: null,
+				error: { code: "AUTH_CANCELLED", status: 400 },
+			});
+		});
+
+		it("returns the options error without a prompt", async () => {
+			const error = { code: "NO_PASSKEYS_REGISTERED", status: 400 };
+			const calls = mocks.startAuthentication.mock.calls.length;
+			const actions = createActions(vi.fn(async () => ({ data: null, error })));
+
+			const result = await actions.passkey.stepUp();
+
+			expect(result).toEqual({ data: null, error });
+			expect(mocks.startAuthentication.mock.calls.length).toBe(calls);
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/8071
+	 */
+	describe("addPasskey with a step-up confirmation", () => {
+		const stepUpOptions = {
+			challenge: "step-up-challenge",
+			rpId: "example.com",
+			allowCredentials: [{ id: "existing", type: "public-key" }],
+		};
+		const registrationActions = () => {
+			const fetchMock = vi.fn(async (path: string) => {
+				if (path === "/passkey/generate-register-options") {
+					return {
+						data: {
+							challenge: "challenge",
+							rp: { name: "Test", id: "example.com" },
+							user: { id: "user", name: "user" },
+							pubKeyCredParams: [],
+							stepUp: stepUpOptions,
+						},
+					};
+				}
+				return { data: { id: "passkey-id", userId: "user" } };
+			});
+			return { fetchMock, actions: createActions(fetchMock) };
+		};
+
+		it("confirms with an existing passkey and sends the confirmation", async () => {
+			const assertion = { id: "existing", clientExtensionResults: {} };
+			mocks.startAuthentication.mockResolvedValueOnce(assertion);
+			mocks.startRegistration.mockResolvedValueOnce({
+				id: "new",
+				clientExtensionResults: {},
+				response: {},
+			});
+			const { fetchMock, actions } = registrationActions();
+
+			const result = await actions.passkey.addPasskey();
+
+			expect(result.data).toMatchObject({ id: "passkey-id" });
+			expect(
+				mocks.startAuthentication.mock.calls.at(-1)?.[0].optionsJSON,
+			).toEqual(stepUpOptions);
+			expect(
+				mocks.startRegistration.mock.calls.at(-1)?.[0].optionsJSON,
+			).not.toHaveProperty("stepUp");
+			expect(fetchMock).toHaveBeenCalledWith(
+				"/passkey/verify-registration",
+				expect.objectContaining({
+					body: expect.objectContaining({ stepUp: assertion }),
+				}),
+			);
+		});
+
+		it("stops before creating a passkey when the confirmation is cancelled", async () => {
+			mocks.startAuthentication.mockRejectedValueOnce(
+				webAuthnError(
+					"ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY",
+					domException("NotAllowedError"),
+				),
+			);
+			const registrations = mocks.startRegistration.mock.calls.length;
+			const { fetchMock, actions } = registrationActions();
+
+			const result = await actions.passkey.addPasskey();
+
+			expect(result).toMatchObject({
+				data: null,
+				error: { code: "AUTH_CANCELLED", status: 400 },
+			});
+			expect(mocks.startRegistration.mock.calls.length).toBe(registrations);
+			expect(fetchMock).toHaveBeenCalledOnce();
+		});
+	});
+
 	it("merges registration extensions and returns WebAuthn response", async () => {
 		const fetchMock = vi.fn(async (path: string, options?: any) => {
 			if (path === "/passkey/generate-register-options") {

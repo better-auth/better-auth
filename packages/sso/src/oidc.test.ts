@@ -2732,3 +2732,115 @@ describe("SSO OIDC IDP-initiated bounce", async () => {
 		expect(res.headers.get("location")).toContain("state_not_found");
 	});
 });
+
+describe("OIDC discovery trustedOrigins policy", () => {
+	it.each([
+		{
+			label: "wildcard trustedOrigins",
+			trustedOrigins: ["https://*.idp.example.com"],
+		},
+		{
+			label: "dynamic trustedOrigins callback",
+			trustedOrigins: () => ["https://tenant.idp.example.com"],
+		},
+	])(
+		"allows public-network OIDC discovery with $label",
+		async ({ trustedOrigins }) => {
+			const originalFetch = globalThis.fetch;
+			const issuer = "https://tenant.idp.example.com";
+			const discoveryUrl = `${issuer}/.well-known/openid-configuration`;
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url =
+						typeof input === "string"
+							? input
+							: input instanceof URL
+								? input.toString()
+								: input.url;
+					if (url === discoveryUrl) {
+						return new Response(
+							JSON.stringify({
+								issuer,
+								authorization_endpoint: `${issuer}/authorize`,
+								token_endpoint: `${issuer}/token`,
+								jwks_uri: `${issuer}/jwks`,
+								userinfo_endpoint: `${issuer}/userinfo`,
+							}),
+							{
+								status: 200,
+								headers: { "content-type": "application/json" },
+							},
+						);
+					}
+					return originalFetch(input, init);
+				});
+
+			try {
+				const { auth, signInWithTestUser } = await getTestInstance({
+					trustedOrigins,
+					plugins: [sso()],
+				});
+				const { headers } = await signInWithTestUser();
+
+				const provider = await auth.api.registerSSOProvider({
+					body: {
+						issuer,
+						domain: "tenant-public-idp.example.com",
+						providerId: "tenant-public-idp",
+						oidcConfig: {
+							clientId: "test-client",
+							clientSecret: "test-secret",
+						},
+					},
+					headers,
+				});
+
+				expect(provider.providerId).toBe("tenant-public-idp");
+				expect(provider.oidcConfig?.tokenEndpoint).toBe(`${issuer}/token`);
+			} finally {
+				fetchSpy.mockRestore();
+			}
+		},
+	);
+
+	it.each([
+		{
+			label: "wildcard trustedOrigins",
+			trustedOrigins: ["http://localhost:*"],
+		},
+		{
+			label: "dynamic trustedOrigins callback",
+			trustedOrigins: () => ["http://localhost:8080"],
+		},
+	])(
+		"rejects private-network OIDC discovery with $label",
+		async ({ trustedOrigins }) => {
+			const { auth, signInWithTestUser } = await getTestInstance({
+				trustedOrigins,
+				plugins: [sso()],
+			});
+			const { headers } = await signInWithTestUser();
+
+			await expect(
+				auth.api.registerSSOProvider({
+					body: {
+						issuer: "http://localhost:8080",
+						domain: "private-wildcard-idp.example.com",
+						providerId: "private-wildcard-idp",
+						oidcConfig: {
+							clientId: "test-client",
+							clientSecret: "test-secret",
+						},
+					},
+					headers,
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: "discovery_private_host",
+				},
+			});
+		},
+	);
+});

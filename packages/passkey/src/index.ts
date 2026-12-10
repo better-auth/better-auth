@@ -9,10 +9,12 @@ import {
 	deletePasskey,
 	generatePasskeyAuthenticationOptions,
 	generatePasskeyRegistrationOptions,
+	generatePasskeyStepUpOptions,
 	listPasskeys,
 	updatePasskey,
 	verifyPasskeyAuthentication,
 	verifyPasskeyRegistration,
+	verifyPasskeyStepUp,
 } from "./routes";
 import { schema } from "./schema";
 import type { Passkey, PasskeyOptions } from "./types";
@@ -95,6 +97,14 @@ function assertRPIDOptions(options: PasskeyOptions | undefined) {
 export const passkey = (options?: PasskeyOptions | undefined) => {
 	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
 	assertRPIDOptions(options);
+	if (
+		options?.stepUp?.enabled &&
+		typeof options.stepUp.authorizeFirstPasskey !== "function"
+	) {
+		throw new BetterAuthError(
+			"passkey: stepUp.authorizeFirstPasskey is required when stepUp.enabled is true. It decides whether a signed-in user may add their first passkey.",
+		);
+	}
 	const opts = {
 		origin: null,
 		...options,
@@ -112,6 +122,10 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 			return {
 				context: {
 					passkeyBaseURLFromRequest: !ctx.options.baseURL,
+					passkeyDynamicBaseURL:
+						ctx.options.baseURL && typeof ctx.options.baseURL === "object"
+							? ctx.options.baseURL
+							: undefined,
 					passkeyWildcardCoversRpID: wildcardHostCoversRpID(
 						opts,
 						ctx.options.baseURL,
@@ -130,8 +144,12 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 				}),
 			verifyPasskeyRegistration: verifyPasskeyRegistration(opts),
 			verifyPasskeyAuthentication: verifyPasskeyAuthentication(opts),
+			generatePasskeyStepUpOptions: generatePasskeyStepUpOptions(opts, {
+				maxAgeInSeconds: MAX_AGE_IN_SECONDS,
+			}),
+			verifyPasskeyStepUp: verifyPasskeyStepUp(opts),
 			listPasskeys,
-			deletePasskey,
+			deletePasskey: deletePasskey(opts),
 			updatePasskey,
 		},
 		schema: mergeSchema(schema, options?.schema),

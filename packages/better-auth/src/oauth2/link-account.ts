@@ -17,6 +17,7 @@ import { derivePurposeKey } from "../crypto/purpose";
 import { parseAdditionalUserInputFromProviderProfile } from "../db";
 import type { StateData } from "../state";
 import type { Account, User } from "../types";
+import { assertCredentialLinkAuthority } from "../utils/credential-link";
 import { isAPIError } from "../utils/is-api-error";
 import { assertValidUserInfo } from "../utils/validate-user-info";
 import { OAUTH_CALLBACK_ERROR_CODES, redirectOnError } from "./errors";
@@ -167,7 +168,7 @@ export async function linkOAuthAccount(
 				providerId: account.providerId,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
-				idToken: account.idToken,
+				idToken: await setTokenUtil(account.idToken, c.context),
 				accessTokenExpiresAt: account.accessTokenExpiresAt,
 				refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 				scope: mergedScope || undefined,
@@ -184,6 +185,7 @@ export async function linkOAuthAccount(
 			...account,
 			accessToken: await setTokenUtil(account.accessToken, c.context),
 			refreshToken: await setTokenUtil(account.refreshToken, c.context),
+			idToken: await setTokenUtil(account.idToken, c.context),
 			scope: scopes?.join(",") ?? account.scope,
 		});
 		if (!newAccount) {
@@ -378,7 +380,7 @@ export async function handleOAuthUserInfo(
 					userId: dbUser.user.id,
 					accessToken: await setTokenUtil(account.accessToken, c.context),
 					refreshToken: await setTokenUtil(account.refreshToken, c.context),
-					idToken: account.idToken,
+					idToken: await setTokenUtil(account.idToken, c.context),
 					accessTokenExpiresAt: account.accessTokenExpiresAt,
 					refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 					scope: account.scope,
@@ -458,7 +460,7 @@ export async function handleOAuthUserInfo(
 				? Object.fromEntries(
 						Object.entries({
 							providerId: account.providerId,
-							idToken: account.idToken,
+							idToken: await setTokenUtil(account.idToken, c.context),
 							accessToken: await setTokenUtil(account.accessToken, c.context),
 							refreshToken: await setTokenUtil(account.refreshToken, c.context),
 							accessTokenExpiresAt: account.accessTokenExpiresAt,
@@ -592,7 +594,7 @@ export async function handleOAuthUserInfo(
 				...accountFields,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
-				idToken: account.idToken,
+				idToken: await setTokenUtil(account.idToken, c.context),
 				accessTokenExpiresAt: account.accessTokenExpiresAt,
 				refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 				scope: account.scope,
@@ -744,6 +746,7 @@ async function dispatchVerificationEmail(
 	}
 	const send = async () => {
 		try {
+			assertCredentialLinkAuthority(c.context);
 			const token = await createEmailVerificationToken(
 				c.context.secret,
 				user.email,

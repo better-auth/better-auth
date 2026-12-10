@@ -1,3 +1,4 @@
+import { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import { describe, expect, it } from "vitest";
 import { validatePublicClientJwks } from "./client-jwks";
 
@@ -267,6 +268,34 @@ describe("validatePublicClientJwks", () => {
 		).toEqual({
 			valid: false,
 			error: "jwks must contain only public asymmetric keys",
+		});
+	});
+
+	describe("with the provider's assertion signing algorithms", () => {
+		const rsaKey = { kty: "RSA", n: "public-modulus", e: "AQAB" };
+		const ecKey = { kty: "EC", crv: "P-256", x: "public-x", y: "public-y" };
+		const mlDsaKey = { kty: "AKP", pub: "public", alg: "ML-DSA-65" };
+
+		it("rejects a set with no key for an enabled algorithm", () => {
+			expect(validatePublicClientJwks({ keys: [rsaKey] }, ["ES256"])).toEqual({
+				valid: false,
+				error:
+					"jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve",
+			});
+			expect(
+				validatePublicClientJwks(
+					{ keys: [mlDsaKey] },
+					PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+				),
+			).toMatchObject({ valid: false });
+		});
+
+		it("keeps only the keys an enabled algorithm can use", () => {
+			expect(
+				validatePublicClientJwks({ keys: [rsaKey, ecKey, mlDsaKey] }, [
+					"ES256",
+				]),
+			).toEqual({ valid: true, jwks: { keys: [ecKey] } });
 		});
 	});
 });

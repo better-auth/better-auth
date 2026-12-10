@@ -4,6 +4,7 @@ import type {
 	GenericEndpointContext,
 	InternalAdapter,
 	UserProvisioningSource,
+	UserWriteOptions,
 	ValidateUserInfoSource,
 } from "@better-auth/core";
 import {
@@ -15,7 +16,11 @@ import {
 	tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { encodeDeterministicId } from "@better-auth/core/db/internal";
+import {
+	encodeDeterministicIdCandidates,
+	isUniqueViolation,
+	isValueTooLong,
+} from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
 import {
@@ -85,6 +90,24 @@ type PendingRevocation = {
 
 const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
 const REVOCATION_GENERATION_MAX_ATTEMPTS = 10;
+
+const RESERVED_SESSION_STORAGE_PREFIXES = [
+	"active-sessions-",
+	"revoked-sessions-before-",
+	"revoked-sessions-gen-",
+	"revoked-session-",
+	"pending-session-",
+	"verification:",
+	"dpop-proof:",
+	"api-key:",
+] as const;
+
+function isReservedSessionStorageKey(token: string): boolean {
+	if (!token || token.includes("|")) return true;
+	return RESERVED_SESSION_STORAGE_PREFIXES.some((prefix) =>
+		token.startsWith(prefix),
+	);
+}
 
 export const createInternalAdapter = (
 	adapter: DBAdapter<BetterAuthOptions>,
@@ -195,16 +218,22 @@ export const createInternalAdapter = (
 		);
 	}
 
-	async function getCachedSession(token: string) {
+	async function readCachedSession(key: string) {
 		const cached = safeJSONParse<CachedSession>(
-			await secondaryStorage?.get(token),
+			await secondaryStorage?.get(key),
 		);
 		return cached?.session ? cached : null;
+	}
+
+	async function getCachedSession(token: string) {
+		if (isReservedSessionStorageKey(token)) return null;
+		return readCachedSession(token);
 	}
 
 	async function writeCachedSession(cached: CachedSession, index = false) {
 		if (!secondaryStorage) return false;
 		const { session } = cached;
+		if (isReservedSessionStorageKey(session.token)) return false;
 		if (await isRevokedSession(cached)) return false;
 		const now = Date.now();
 		const expiresAt = new Date(session.expiresAt).getTime();
@@ -422,6 +451,7 @@ export const createInternalAdapter = (
 
 	async function isRevokedSession({ session, revocation }: CachedSession) {
 		if (!secondaryStorage) return false;
+		if (isReservedSessionStorageKey(session.token)) return true;
 		if (await secondaryStorage.get(tombstoneKey(session.token))) return true;
 		if (revocation === undefined) {
 			const cutoff = Number(
@@ -440,6 +470,7 @@ export const createInternalAdapter = (
 		if (!secondaryStorage) return;
 		const byUser = new Map<string, Set<string>>();
 		for (const token of new Set(tokens)) {
+			if (isReservedSessionStorageKey(token)) continue;
 			const cached = await getCachedSession(token);
 			const ttl = cached
 				? getSessionTTLSeconds(new Date(cached.session.expiresAt))
@@ -493,7 +524,11 @@ export const createInternalAdapter = (
 		);
 		pending.generation = await advanceRevocationGeneration(userId, ttl + 300);
 
-		const deletedTokens = new Set(references.map((session) => session.token));
+		const deletedTokens = new Set(
+			references
+				.map((session) => session.token)
+				.filter((token) => !isReservedSessionStorageKey(token)),
+		);
 		for (const token of deletedTokens) {
 			await secondaryStorage.delete(token);
 		}
@@ -652,6 +687,7 @@ export const createInternalAdapter = (
 				Partial<User> &
 				Record<string, any>,
 			source: UserProvisioningSource,
+			writeOptions?: UserWriteOptions | undefined,
 		) => {
 			const data = {
 				// todo: we should remove auto setting createdAt and updatedAt in the next major release, since the db generators already handle that
@@ -687,7 +723,12 @@ export const createInternalAdapter = (
 				});
 			}
 
-			const createdUser = await createWithHooks(data, "user", undefined);
+			const createdUser = await createWithHooks(
+				data,
+				"user",
+				undefined,
+				writeOptions?.validateWrite,
+			);
 
 			return createdUser as T & User;
 		},
@@ -743,7 +784,12 @@ export const createInternalAdapter = (
 				const sessions: Session[] = [];
 
 				for (const { token, expiresAt } of list) {
-					if (expiresAt <= now || seenTokens.has(token)) continue;
+					if (
+						expiresAt <= now ||
+						seenTokens.has(token) ||
+						isReservedSessionStorageKey(token)
+					)
+						continue;
 					seenTokens.add(token);
 
 					const data = await secondaryStorage.get(token);
@@ -919,6 +965,11 @@ export const createInternalAdapter = (
 				...defaultAdditionalFields,
 				...(overrideAll ? rest : {}),
 			} satisfies Partial<Session>;
+			if (secondaryStorage && isReservedSessionStorageKey(data.token)) {
+				throw new BetterAuthError(
+					"Session token uses a reserved secondary-storage key format.",
+				);
+			}
 			const generation = secondaryStorage
 				? await getRevocationGeneration(data.userId)
 				: null;
@@ -936,6 +987,11 @@ export const createInternalAdapter = (
 					? {
 							async fn(sessionRecord) {
 								const sessionData = sessionRecord as Session;
+								if (isReservedSessionStorageKey(sessionData.token)) {
+									throw new BetterAuthError(
+										"Session token uses a reserved secondary-storage key format.",
+									);
+								}
 								const session = { ...sessionData, createdAt: data.createdAt };
 								const user = await findUser(session.userId);
 								if (!inTransaction && !deferMirror) {
@@ -963,7 +1019,7 @@ export const createInternalAdapter = (
 											)
 												return;
 											const cached = stage
-												? await getCachedSession(stageKey)
+												? await readCachedSession(stageKey)
 												: { session, user };
 											if (!cached) return;
 											await writeCachedSession(
@@ -1010,6 +1066,7 @@ export const createInternalAdapter = (
 			user: User & Record<string, any>;
 		} | null> => {
 			if (secondaryStorage) {
+				if (isReservedSessionStorageKey(token)) return null;
 				const sessionStringified = await secondaryStorage.get(token);
 				// When preserveSessionInDatabase is enabled, revoked sessions
 				// remain in the database for audit purposes. Skip the database
@@ -1108,6 +1165,7 @@ export const createInternalAdapter = (
 			}[] = [];
 			if (secondaryStorage) {
 				for (const token of uniqueTokens) {
+					if (isReservedSessionStorageKey(token)) continue;
 					const raw = await secondaryStorage.get(token);
 					if (!raw) {
 						if (
@@ -1205,6 +1263,7 @@ export const createInternalAdapter = (
 			const where: Where[] = [{ field: "token", value: sessionToken }];
 			if (!secondaryStorage)
 				return updateWithHooks<Session>(session, where, "session");
+			if (isReservedSessionStorageKey(sessionToken)) return null;
 
 			const cached = await getCachedSession(sessionToken);
 			if (
@@ -1279,6 +1338,7 @@ export const createInternalAdapter = (
 			return mirrored ? updated : null;
 		},
 		deleteSession: async (token: string) => {
+			if (secondaryStorage && isReservedSessionStorageKey(token)) return;
 			const where: Where[] = [{ field: "token", value: token }];
 			if (!secondaryStorage) {
 				await deleteWithHooks(where, "session");
@@ -1356,16 +1416,19 @@ export const createInternalAdapter = (
 			await deleteSessionRows(userId, revokeCachedSessions);
 		},
 		deleteSessions: async (sessionTokens: string[]) => {
-			if (!sessionTokens.length) return;
+			const tokens = secondaryStorage
+				? sessionTokens.filter((token) => !isReservedSessionStorageKey(token))
+				: sessionTokens;
+			if (!tokens.length) return;
 			const where: Where[] = [
-				{ field: "token", value: sessionTokens, operator: "in" },
+				{ field: "token", value: tokens, operator: "in" },
 			];
 			if (!secondaryStorage) {
 				await deleteManyWithHooks(where, "session");
 			} else if (!options.session?.storeSessionInDatabase) {
-				await deleteCachedSessions(sessionTokens);
+				await deleteCachedSessions(tokens);
 			} else {
-				const onDeleted = () => queueCachedSessionDeletion(sessionTokens);
+				const onDeleted = () => queueCachedSessionDeletion(tokens);
 				if (options.session?.preserveSessionInDatabase) {
 					await endPreservedSessions(where, onDeleted);
 				} else {
@@ -1464,6 +1527,7 @@ export const createInternalAdapter = (
 		updateUser: async (
 			userId: string,
 			data: Partial<User> & Record<string, any>,
+			writeOptions?: UserWriteOptions | undefined,
 		) => {
 			const user = await updateWithHooks<User>(
 				{
@@ -1478,6 +1542,7 @@ export const createInternalAdapter = (
 				],
 				"user",
 				undefined,
+				writeOptions?.validateWrite,
 			);
 			await queueAfterTransactionHook(() => refreshUserSessions(user), {
 				onError(error) {
@@ -1920,8 +1985,13 @@ export const createInternalAdapter = (
 		 * encoded by `encodeDeterministicId` so the configured id strategy keeps
 		 * it; see its note on `generateId: "serial"`).
 		 * The database path is atomic: the primary key turns the INSERT into the
-		 * first-writer-wins gate, and a duplicate is detected portably by
-		 * re-reading the row rather than matching adapter-specific errors.
+		 * first-writer-wins gate. A failed insert reports a duplicate only when
+		 * re-reading finds the row. When a key conflict leaves no row, because
+		 * its holder already released it, the insert is retried up to three times.
+		 * The full id is tried first so markers keep colliding with releases that
+		 * store it. The 36-character id is checked before and inserted only when
+		 * the id column rejects the full id as too long, as a CLI-generated
+		 * `varchar(36)` column does on MySQL and SQL Server.
 		 * Secondary-storage-only verification cannot enforce the deterministic
 		 * primary-key gate, so this operation fails closed unless verification is
 		 * backed by the database.
@@ -1930,6 +2000,12 @@ export const createInternalAdapter = (
 		 * duplicate primary key on insert, which every real database enforces. The
 		 * in-memory adapter does not enforce primary-key uniqueness, so reservation
 		 * is best-effort there (it is intended for development and tests).
+		 *
+		 * The marker is written through the base adapter, outside any transaction
+		 * opened with `runWithTransaction`, so it commits on its own and survives
+		 * a rollback of the caller's work. Reserve before opening a transaction:
+		 * on a store with a single connection, a reservation inside a transaction
+		 * waits for the connection that transaction holds.
 		 */
 		reserveVerificationValue: async (data: {
 			identifier: string;
@@ -1942,7 +2018,7 @@ export const createInternalAdapter = (
 				);
 			}
 
-			const reservationId = encodeDeterministicId(
+			const [fullId, shortId] = encodeDeterministicIdCandidates(
 				new Uint8Array(
 					await createHash("SHA-256").digest(
 						new TextEncoder().encode("reserve:" + data.identifier),
@@ -1959,12 +2035,17 @@ export const createInternalAdapter = (
 				data.identifier,
 				storageOption,
 			);
+			const findMarker = (id: string) =>
+				adapter.findOne<Verification>({
+					model: "verification",
+					where: [{ field: "id", value: id }],
+				});
 
-			try {
-				await adapter.create({
+			const createMarker = (id: string) =>
+				adapter.create({
 					model: "verification",
 					data: {
-						id: reservationId,
+						id,
 						identifier: storedIdentifier,
 						value: data.value,
 						expiresAt: data.expiresAt,
@@ -1973,16 +2054,79 @@ export const createInternalAdapter = (
 					},
 					forceAllowId: true,
 				});
-			} catch (error) {
-				// A create error is ambiguous across adapters: confirm it was a
-				// duplicate (the row exists) rather than a real failure before
-				// reporting "lost".
-				const existing = await adapter.findOne<Verification>({
-					model: "verification",
-					where: [{ field: "id", value: reservationId }],
-				});
-				if (existing) return false;
+
+			// A column widened while short-id markers are still valid would
+			// otherwise accept the full id beside them.
+			if (shortId && (await findMarker(shortId))) return false;
+
+			let reservationId = fullId;
+			const recordCreated = (
+				created: Awaited<ReturnType<typeof createMarker>> | null,
+			) => {
+				if (created) {
+					reservationId = created.id;
+				} else if (shortId) {
+					// MySQL without strict mode stores the full id truncated to the
+					// short id, so its read-back by the full id finds no row.
+					reservationId = shortId;
+				}
+			};
+			// A create error is ambiguous across adapters: report "lost" only when
+			// one of `markerIds` exists. Holders may delete their markers between
+			// a key conflict and the lookup, so a unique violation with no marker
+			// left inserts again. The bound keeps a conflict on another unique
+			// index, which no lookup can explain, surfacing the original error.
+			const createAfterFailure = async (
+				id: string,
+				error: unknown,
+				markerIds: string[],
+			) => {
+				const isTaken = async () => {
+					for (const markerId of markerIds) {
+						if (await findMarker(markerId).catch(() => null)) return true;
+					}
+					return false;
+				};
+				let lastError = error;
+				for (let attempt = 0; attempt < 3; attempt++) {
+					if (await isTaken()) return false;
+					if (!isUniqueViolation(lastError)) throw error;
+					try {
+						recordCreated(await createMarker(id));
+						return true;
+					} catch (retryError) {
+						lastError = retryError;
+					}
+				}
+				if (await isTaken()) return false;
 				throw error;
+			};
+			try {
+				recordCreated(await createMarker(fullId));
+			} catch (error) {
+				// Only a column too narrow for the full id moves to the short id.
+				// No copy can have stored the full id there. After any other
+				// failure, such as a busy database, a concurrent copy may hold the
+				// full id, so reserving the short id could let both copies win.
+				if (shortId && isValueTooLong(error)) {
+					reservationId = shortId;
+					try {
+						await createMarker(shortId);
+					} catch (shortError) {
+						if (!(await createAfterFailure(shortId, shortError, [shortId]))) {
+							return false;
+						}
+					}
+				} else if (
+					// MySQL without strict mode collides on the truncated short id.
+					!(await createAfterFailure(
+						fullId,
+						error,
+						shortId ? [fullId, shortId] : [fullId],
+					))
+				) {
+					return false;
+				}
 			}
 
 			if (secondaryStorage) {

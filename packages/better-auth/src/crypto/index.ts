@@ -9,6 +9,8 @@ import {
 	utf8ToBytes,
 } from "@noble/ciphers/utils.js";
 
+import { getHmacKey } from "./hmac-key";
+
 export type { SecretConfig };
 
 const algorithm = { name: "HMAC", hash: "SHA-256" };
@@ -98,15 +100,7 @@ export const symmetricDecrypt = async ({
 };
 
 export const getCryptoKey = async (secret: string | BufferSource) => {
-	const secretBuf =
-		typeof secret === "string" ? new TextEncoder().encode(secret) : secret;
-	return await getWebcryptoSubtle().importKey(
-		"raw",
-		secretBuf,
-		algorithm,
-		false,
-		["sign", "verify"],
-	);
+	return await getHmacKey(secret);
 };
 
 export const makeSignature = async (
@@ -127,3 +121,4 @@ export * from "./buffer";
 export * from "./jwt";
 export * from "./password";
 export * from "./random";
+export { verifyWithSecrets } from "./secrets";

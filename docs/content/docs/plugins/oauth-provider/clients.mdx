@@ -306,7 +306,7 @@ oauthProvider({
 })
 ```
 
-Clients whose keys only use algorithms you leave out can no longer authenticate.
+Clients whose keys only use algorithms you leave out can no longer authenticate. Registering or rotating a `private_key_jwt` key set fails when no key uses an accepted algorithm.
 
 ### Rotating client keys
 

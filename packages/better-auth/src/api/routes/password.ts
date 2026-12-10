@@ -3,6 +3,7 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import * as z from "zod";
+import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { getDate } from "../../utils/date";
 import {
 	assertPasswordNotTooLong,
@@ -101,6 +102,7 @@ export const requestPasswordReset = createAuthEndpoint(
 				code: "RESET_PASSWORD_DISABLED",
 			});
 		}
+		assertCredentialLinkAuthority(ctx.context);
 		const { email, redirectTo } = ctx.body;
 
 		const user = await ctx.context.internalAdapter.findUserByEmail(email, {
