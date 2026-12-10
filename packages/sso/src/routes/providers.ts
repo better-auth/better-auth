@@ -447,11 +447,8 @@ async function isOrgAdmin(
 	return member ? hasOrgAdminRole(member) : false;
 }
 
-/**
- * Organization ids sent in one `in` query. Keeps the bound parameters well
- * below database limits such as SQLite's 999 and SQL Server's 2,100.
- */
-const ORGANIZATION_ID_BATCH_SIZE = 100;
+// 99 ids plus the bound LIMIT fit Cloudflare D1's 100 parameters per statement.
+const ORGANIZATION_ID_BATCH_SIZE = 99;
 
 async function batchCheckOrgAdmin(
 	ctx: {

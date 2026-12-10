@@ -912,7 +912,7 @@ describe("SSO provider read endpoints", () => {
 					.map((clause) => clause.value as string[]),
 			);
 			expect(organizationIdLists.map((ids) => ids.length)).toEqual([
-				100, 100, 50,
+				99, 99, 52,
 			]);
 		});
 	});
