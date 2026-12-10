@@ -1,7 +1,16 @@
+import type { GenericEndpointContext } from "@better-auth/core";
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseCookies } from "../../cookies/cookie-utils";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { jwt } from ".";
-import type { Jwk } from "./types";
+import { getJwksAdapter } from "./adapter";
+import { createCookieCacheSigner } from "./cookie-cache";
+import { signJWT } from "./sign";
+import type { Jwk, JwtOptions } from "./types";
+
+/** The documented `/jwks` cap. */
+const MAX_PUBLISHED_KEYS = 1000;
 
 describe("jwt rotation", async () => {
 	afterEach(() => {
@@ -103,5 +112,861 @@ describe("jwt rotation", async () => {
 		expect(jwksAfterGrace.keys[0]?.kid).toBe(storage[1]!.id);
 
 		vi.useRealTimers();
+	});
+});
+
+describe("jwt rotation - keyring past the default findMany limit", async () => {
+	const DAY = 24 * 60 * 60 * 1000;
+	const { auth } = await getTestInstance({
+		plugins: [
+			jwt({
+				jwks: {
+					keyPairConfig: { alg: "RS256" },
+					rotationInterval: 24 * 60 * 60,
+					gracePeriod: 60 * 60,
+				},
+			}),
+		],
+	});
+	const ctx = await auth.$context;
+
+	/**
+	 * Daily rotation that never prunes leaves 100 expired keys, which fill the
+	 * default `findMany` page before the live key.
+	 */
+	async function seedKeyring() {
+		await auth.api.getJwks();
+		const [minted] = await ctx.adapter.findMany<Jwk>({ model: "jwks" });
+		await ctx.adapter.delete({
+			model: "jwks",
+			where: [{ field: "id", value: minted!.id }],
+		});
+		const now = Date.now();
+		for (let day = 101; day >= 2; day--) {
+			const createdAt = new Date(now - day * DAY);
+			await ctx.adapter.create({
+				model: "jwks",
+				data: {
+					publicKey: minted!.publicKey,
+					privateKey: minted!.privateKey,
+					alg: minted!.alg,
+					createdAt,
+					expiresAt: new Date(createdAt.getTime() + DAY),
+				},
+			});
+		}
+		return ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: minted!.publicKey,
+				privateKey: minted!.privateKey,
+				alg: minted!.alg,
+				createdAt: new Date(now),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+	}
+
+	it("signs with the live key, publishes it, and verifies its tokens", async () => {
+		const live = await seedKeyring();
+
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "user1" } },
+		});
+		expect(decodeProtectedHeader(token).kid).toBe(live.id);
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(101);
+
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys.map((k) => k.kid)).toEqual([live.id]);
+
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "user1" } });
+	});
+});
+
+describe("jwt rotation - findMany limit and key lookup edge cases", () => {
+	const HOUR = 60 * 60 * 1000;
+	const DAY = 24 * HOUR;
+
+	async function mintTemplateKey(
+		getJwks: () => Promise<unknown>,
+		adapter: {
+			findMany: <T>(data: { model: string }) => Promise<T[]>;
+			delete: (data: {
+				model: string;
+				where: { field: string; value: string }[];
+			}) => Promise<void>;
+		},
+	) {
+		await getJwks();
+		const [minted] = await adapter.findMany<Jwk>({ model: "jwks" });
+		await adapter.delete({
+			model: "jwks",
+			where: [{ field: "id", value: minted!.id }],
+		});
+		return minted!;
+	}
+
+	it("publishes all keys in grace and signs with newest live key when defaultFindManyLimit is small", async () => {
+		const { auth } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [
+				jwt({
+					jwks: {
+						rotationInterval: 24 * 60 * 60,
+						gracePeriod: 24 * 60 * 60,
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const template = await mintTemplateKey(
+			() => auth.api.getJwks(),
+			ctx.adapter,
+		);
+		const now = Date.now();
+
+		const createdIds: string[] = [];
+		for (let i = 4; i >= 2; i--) {
+			const row = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+				model: "jwks",
+				data: {
+					publicKey: template.publicKey,
+					privateKey: template.privateKey,
+					alg: template.alg,
+					createdAt: new Date(now - i * HOUR),
+					expiresAt: new Date(now - (i - 1) * HOUR),
+				},
+			});
+			createdIds.push(row.id);
+		}
+		const newestLive = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: template.publicKey,
+				privateKey: template.privateKey,
+				alg: template.alg,
+				createdAt: new Date(now),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+		createdIds.push(newestLive.id);
+
+		const jwks = await auth.api.getJwks();
+		expect(new Set(jwks.keys.map((k) => k.kid))).toEqual(new Set(createdIds));
+
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "user1" } },
+		});
+		expect(decodeProtectedHeader(token).kid).toBe(newestLive.id);
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(4);
+	});
+
+	it("reuses a never-expiring key created before 100+ newer expired keys", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [
+				jwt({
+					jwks: {
+						gracePeriod: 60 * 60,
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const template = await mintTemplateKey(
+			() => auth.api.getJwks(),
+			ctx.adapter,
+		);
+		const now = Date.now();
+
+		for (let i = 1; i <= 101; i++) {
+			const createdAt = new Date(now - i * HOUR);
+			await ctx.adapter.create({
+				model: "jwks",
+				data: {
+					publicKey: template.publicKey,
+					privateKey: template.privateKey,
+					alg: template.alg,
+					createdAt,
+					expiresAt: new Date(createdAt.getTime() + 10 * 60 * 1000),
+				},
+			});
+		}
+
+		const neverExpiring = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: template.publicKey,
+				privateKey: template.privateKey,
+				alg: template.alg,
+				createdAt: new Date(now - 200 * DAY),
+			},
+		});
+
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "user1" } },
+		});
+		expect(decodeProtectedHeader(token).kid).toBe(neverExpiring.id);
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(102);
+	});
+
+	it("reuses an older live key of a secondary alg behind 100+ newer primary keys", async () => {
+		const jwtOptions = {
+			jwks: {
+				keyPairConfig: { alg: "EdDSA" },
+				keyPairConfigs: [{ alg: "ES256" }],
+				rotationInterval: 24 * 60 * 60,
+				gracePeriod: 60 * 60,
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+		});
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+			signingAlgorithm: "ES256",
+		});
+		const seeded = await ctx.adapter.findMany<Jwk>({ model: "jwks" });
+		const primaryTemplate = seeded.find((k) => k.alg === "EdDSA")!;
+		const secondaryTemplate = seeded.find((k) => k.alg === "ES256")!;
+		for (const row of seeded) {
+			await ctx.adapter.delete({
+				model: "jwks",
+				where: [{ field: "id", value: row.id }],
+			});
+		}
+
+		const now = Date.now();
+		for (let i = 1; i <= 101; i++) {
+			await ctx.adapter.create({
+				model: "jwks",
+				data: {
+					publicKey: primaryTemplate.publicKey,
+					privateKey: primaryTemplate.privateKey,
+					alg: primaryTemplate.alg,
+					createdAt: new Date(now - i * HOUR),
+					expiresAt: new Date(now + DAY),
+				},
+			});
+		}
+		const olderSecondary = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: secondaryTemplate.publicKey,
+				privateKey: secondaryTemplate.privateKey,
+				alg: secondaryTemplate.alg,
+				createdAt: new Date(now - 200 * DAY),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+
+		const token = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "user1" },
+			signingAlgorithm: "ES256",
+		});
+		expect(decodeProtectedHeader(token).kid).toBe(olderSecondary.id);
+		expect(decodeProtectedHeader(token).alg).toBe("ES256");
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(102);
+	});
+
+	it("publishes all keys when more than 100 keys are inside the grace window", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [
+				jwt({
+					jwks: {
+						rotationInterval: 24 * 60 * 60,
+						gracePeriod: 30 * 24 * 60 * 60,
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const template = await mintTemplateKey(
+			() => auth.api.getJwks(),
+			ctx.adapter,
+		);
+		const now = Date.now();
+
+		const expectedIds: string[] = [];
+		for (let i = 1; i <= 105; i++) {
+			const row = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+				model: "jwks",
+				data: {
+					publicKey: template.publicKey,
+					privateKey: template.privateKey,
+					alg: template.alg,
+					createdAt: new Date(now - i * HOUR),
+					expiresAt: new Date(now - i * 1000),
+				},
+			});
+			expectedIds.push(row.id);
+		}
+
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys.length).toBe(105);
+		expect(new Set(jwks.keys.map((k) => k.kid))).toEqual(new Set(expectedIds));
+	});
+
+	it("verifies JWTs and session cookie-cache tokens signed by a key outside the newest 100 rows", async () => {
+		const jwtOptions = {
+			sessionCookieCache: true,
+			jwks: {
+				rotationInterval: 24 * 60 * 60,
+				gracePeriod: 60 * 60,
+			},
+		} satisfies JwtOptions;
+		const { auth, client, testUser, cookieSetter } = await getTestInstance({
+			session: { cookieCache: { enabled: true, strategy: "jwt" } },
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+		const template = await mintTemplateKey(
+			() => auth.api.getJwks(),
+			ctx.adapter,
+		);
+		const now = Date.now();
+
+		for (let i = 1; i <= 105; i++) {
+			const createdAt = new Date(now - i * HOUR);
+			await ctx.adapter.create({
+				model: "jwks",
+				data: {
+					publicKey: template.publicKey,
+					privateKey: template.privateKey,
+					alg: template.alg,
+					createdAt,
+					expiresAt: new Date(createdAt.getTime() + 10 * 60 * 1000),
+				},
+			});
+		}
+		const target = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: template.publicKey,
+				privateKey: template.privateKey,
+				alg: template.alg,
+				createdAt: new Date(now - 200 * DAY),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+
+		const token = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "user1" },
+			signingKeyId: target.id,
+		});
+		expect(decodeProtectedHeader(token).kid).toBe(target.id);
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{ email: testUser.email, password: testUser.password },
+			{ onSuccess: cookieSetter(headers) },
+		);
+		const cookieToken = parseCookies(headers.get("cookie") || "").get(
+			"better-auth.session_data",
+		);
+		expect(cookieToken).toBeDefined();
+
+		// Move target into grace (expired) and add a newer live key so target is
+		// neither live nor among the newest 100 rows.
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [{ field: "id", value: target.id }],
+			update: { expiresAt: new Date(now - 1000) },
+		});
+		await ctx.adapter.create({
+			model: "jwks",
+			data: {
+				publicKey: template.publicKey,
+				privateKey: template.privateKey,
+				alg: template.alg,
+				createdAt: new Date(now),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "user1" } });
+
+		const signer = createCookieCacheSigner(jwtOptions);
+		const verifiedCookie = await signer.verify(endpointCtx, cookieToken!);
+		expect(verifiedCookie).not.toBeNull();
+		expect(verifiedCookie!.payload.user.email).toBe(testUser.email);
+		expect(decodeProtectedHeader(cookieToken!).kid).toBe(target.id);
+
+		// Delete DB sessions so getSession must succeed via the verified cookie cache.
+		await ctx.adapter.deleteMany({
+			model: "session",
+			where: [{ field: "userId", value: verifiedCookie!.payload.user.id }],
+		});
+		const sessionRes = await auth.api.getSession({ headers });
+		expect(sessionRes?.user.email).toBe(testUser.email);
+	});
+
+	it("bootstraps on an empty table and returns empty without minting when all keys are past grace", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [
+				jwt({
+					jwks: {
+						rotationInterval: 24 * 60 * 60,
+						gracePeriod: 60 * 60,
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(0);
+		const bootstrapped = await auth.api.getJwks();
+		expect(bootstrapped.keys.length).toBe(1);
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(1);
+
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [{ field: "id", value: bootstrapped.keys[0]!.kid! }],
+			update: { expiresAt: new Date(Date.now() - 2 * DAY) },
+		});
+
+		const pastGrace = await auth.api.getJwks();
+		expect(pastGrace.keys).toEqual([]);
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(1);
+	});
+
+	it("keeps a never-expiring pinned key in /jwks when more than MAX_PUBLISHED_KEYS keys are publishable", async () => {
+		const jwtOptions = {
+			jwks: {
+				keyPairConfig: { alg: "RS256" },
+				rotationInterval: 24 * 60 * 60,
+				gracePeriod: 30 * 24 * 60 * 60,
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+		});
+		const [template] = await ctx.adapter.findMany<Jwk>({ model: "jwks" });
+		await ctx.adapter.delete({
+			model: "jwks",
+			where: [{ field: "id", value: template!.id }],
+		});
+
+		const now = Date.now();
+		// A provisioned key, as pinned through `oauthResource.signingKeyId`.
+		const pinned = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: template!.publicKey,
+				privateKey: template!.privateKey,
+				alg: "RS256",
+				createdAt: new Date(now - 10 * DAY),
+			},
+		});
+		for (let i = MAX_PUBLISHED_KEYS + 5; i >= 1; i--) {
+			await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+				model: "jwks",
+				data: {
+					publicKey: template!.publicKey,
+					privateKey: template!.privateKey,
+					alg: "RS256",
+					createdAt: new Date(now - i * 1000),
+					expiresAt: new Date(now + DAY),
+				},
+			});
+		}
+
+		const token = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "resource-user" },
+			signingKeyId: pinned.id,
+		});
+		// oauth-provider verifies its own tokens against this key set.
+		const jwks = await auth.api.getJwks();
+		const { payload, protectedHeader } = await jwtVerify(
+			token,
+			createLocalJWKSet(jwks),
+		);
+
+		expect(protectedHeader.kid).toBe(pinned.id);
+		expect(payload.sub).toBe("resource-user");
+	});
+
+	it("returns null without querying or throwing for non-numeric kid with serial ids", async () => {
+		const { auth } = await getTestInstance({
+			advanced: { database: { generateId: "serial" } },
+			plugins: [jwt()],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "user1" } },
+		});
+		expect(decodeProtectedHeader(token).kid).toMatch(/^\d+$/);
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "user1" } });
+
+		const [, payloadPart, sigPart] = token.split(".");
+		const encodeHeader = (kid: string) =>
+			Buffer.from(JSON.stringify({ alg: "EdDSA", kid })).toString("base64url");
+
+		const findOneSpy = vi.spyOn(ctx.adapter, "findOne");
+		try {
+			const nonNumericToken = `${encodeHeader("not-a-number")}.${payloadPart}.${sigPart}`;
+			await expect(
+				auth.api.verifyJWT({ body: { token: nonNumericToken } }),
+			).resolves.toEqual({ payload: null });
+
+			const unsafeIntToken = `${encodeHeader("9007199254740992")}.${payloadPart}.${sigPart}`;
+			await expect(
+				auth.api.verifyJWT({ body: { token: unsafeIntToken } }),
+			).resolves.toEqual({ payload: null });
+
+			const adapter = getJwksAdapter(endpointCtx.context.adapter);
+			await expect(
+				adapter.getKeyById(endpointCtx, "not-a-number"),
+			).resolves.toBeUndefined();
+			expect(findOneSpy).not.toHaveBeenCalled();
+
+			// A leading-zero kid matches row 1 numerically after coercion, so the
+			// strict `key.id === kid` check must still reject it.
+			const leadingZeroToken = `${encodeHeader(`0${decodeProtectedHeader(token).kid}`)}.${payloadPart}.${sigPart}`;
+			await expect(
+				auth.api.verifyJWT({ body: { token: leadingZeroToken } }),
+			).resolves.toEqual({ payload: null });
+		} finally {
+			findOneSpy.mockRestore();
+		}
+	});
+
+	it("reads at most one jwks row per query when signing with more than 100 live primary keys", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [
+				jwt({
+					jwks: {
+						keyPairConfig: { alg: "RS256" },
+						rotationInterval: 24 * 60 * 60,
+						gracePeriod: 60 * 60,
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const template = await mintTemplateKey(
+			() => auth.api.getJwks(),
+			ctx.adapter,
+		);
+		const now = Date.now();
+
+		let newestLive: Jwk | undefined;
+		for (let i = 105; i >= 1; i--) {
+			const row = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+				model: "jwks",
+				data: {
+					publicKey: template.publicKey,
+					privateKey: template.privateKey,
+					alg: template.alg,
+					createdAt: new Date(now - i * 1000),
+					expiresAt: new Date(now + DAY),
+				},
+			});
+			if (i === 1) newestLive = row;
+		}
+
+		const findManySpy = vi.spyOn(ctx.adapter, "findMany");
+		try {
+			const { token } = await auth.api.signJWT({
+				body: { payload: { sub: "user1" } },
+			});
+			expect(decodeProtectedHeader(token).kid).toBe(newestLive!.id);
+
+			const jwksCalls = findManySpy.mock.calls
+				.map(([query]) => query)
+				.filter((query) => query.model === "jwks");
+			expect(jwksCalls.length).toBeGreaterThan(0);
+			for (const query of jwksCalls) {
+				expect(query.limit).toBeDefined();
+				expect(query.limit).toBeLessThanOrEqual(1);
+			}
+		} finally {
+			findManySpy.mockRestore();
+		}
+	});
+
+	it("signs with a buried secondary-algorithm key without an unbounded scan", async () => {
+		const jwtOptions = {
+			jwks: {
+				keyPairConfig: { alg: "RS256" },
+				keyPairConfigs: [{ alg: "ES256" }],
+				rotationInterval: 24 * 60 * 60,
+				gracePeriod: 60 * 60,
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+		});
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+			signingAlgorithm: "ES256",
+		});
+		const seeded = await ctx.adapter.findMany<Jwk>({ model: "jwks" });
+		const primaryTemplate = seeded.find((k) => k.alg === "RS256")!;
+		const secondaryTemplate = seeded.find((k) => k.alg === "ES256")!;
+		for (const row of seeded) {
+			await ctx.adapter.delete({
+				model: "jwks",
+				where: [{ field: "id", value: row.id }],
+			});
+		}
+
+		const now = Date.now();
+		const olderSecondary = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: secondaryTemplate.publicKey,
+				privateKey: secondaryTemplate.privateKey,
+				alg: secondaryTemplate.alg,
+				createdAt: new Date(now - 200 * DAY),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+		for (let i = 105; i >= 1; i--) {
+			await ctx.adapter.create({
+				model: "jwks",
+				data: {
+					publicKey: primaryTemplate.publicKey,
+					privateKey: primaryTemplate.privateKey,
+					alg: primaryTemplate.alg,
+					createdAt: new Date(now - i * 1000),
+					expiresAt: new Date(now + DAY),
+				},
+			});
+		}
+
+		const findManySpy = vi.spyOn(ctx.adapter, "findMany");
+		try {
+			const token = await signJWT(endpointCtx, {
+				options: jwtOptions,
+				payload: { sub: "user1" },
+				signingAlgorithm: "ES256",
+			});
+			expect(decodeProtectedHeader(token).kid).toBe(olderSecondary.id);
+			expect(decodeProtectedHeader(token).alg).toBe("ES256");
+			expect(await ctx.adapter.count({ model: "jwks" })).toBe(106);
+
+			const jwksCalls = findManySpy.mock.calls
+				.map(([query]) => query)
+				.filter((query) => query.model === "jwks");
+			expect(jwksCalls.length).toBeGreaterThan(0);
+			for (const query of jwksCalls) {
+				expect(query.limit).toBeDefined();
+				expect(query.limit).toBeLessThanOrEqual(100);
+			}
+		} finally {
+			findManySpy.mockRestore();
+		}
+	});
+
+	it("caps /jwks at MAX_PUBLISHED_KEYS plus each configured algorithm's live signing key, including a legacy key, without private material", async () => {
+		const jwtOptions = {
+			jwks: {
+				keyPairConfig: { alg: "RS256" },
+				keyPairConfigs: [{ alg: "ES256" }, { alg: "EdDSA" }],
+				rotationInterval: 24 * 60 * 60,
+				gracePeriod: 30 * 24 * 60 * 60,
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+		});
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+			signingAlgorithm: "ES256",
+		});
+		await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "seed" },
+			signingAlgorithm: "EdDSA",
+		});
+		const seeded = await ctx.adapter.findMany<Jwk>({ model: "jwks" });
+		const primaryTemplate = seeded.find((k) => k.alg === "RS256")!;
+		const secondaryTemplate = seeded.find((k) => k.alg === "ES256")!;
+		const legacyTemplate = seeded.find((k) => k.alg === "EdDSA")!;
+		for (const row of seeded) {
+			await ctx.adapter.delete({
+				model: "jwks",
+				where: [{ field: "id", value: row.id }],
+			});
+		}
+
+		const now = Date.now();
+		const olderSecondary = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: secondaryTemplate.publicKey,
+				privateKey: secondaryTemplate.privateKey,
+				alg: secondaryTemplate.alg,
+				createdAt: new Date(now - (MAX_PUBLISHED_KEYS + 10) * 1000),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+		// Written before the `alg` column existed; its algorithm comes from the
+		// public key.
+		const legacySigner = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: legacyTemplate.publicKey,
+				privateKey: legacyTemplate.privateKey,
+				createdAt: new Date(now - (MAX_PUBLISHED_KEYS + 20) * 1000),
+				expiresAt: new Date(now + DAY),
+			},
+		});
+		const newestPrimaryIds: string[] = [];
+		const droppedPrimaryIds: string[] = [];
+		for (let i = MAX_PUBLISHED_KEYS + 5; i >= 1; i--) {
+			const row = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+				model: "jwks",
+				data: {
+					publicKey: primaryTemplate.publicKey,
+					privateKey: primaryTemplate.privateKey,
+					alg: primaryTemplate.alg,
+					createdAt: new Date(now - i * 1000),
+					expiresAt: new Date(now + DAY),
+				},
+			});
+			if (i <= MAX_PUBLISHED_KEYS) {
+				newestPrimaryIds.push(row.id);
+			} else {
+				droppedPrimaryIds.push(row.id);
+			}
+		}
+		newestPrimaryIds.reverse();
+		const legacyToken = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "legacy-user" },
+			signingAlgorithm: "EdDSA",
+		});
+
+		const findManySpy = vi.spyOn(ctx.adapter, "findMany");
+		try {
+			const jwks = await auth.api.getJwks();
+			expect(jwks.keys.length).toBe(MAX_PUBLISHED_KEYS + 2);
+			expect(jwks.keys.map((k) => k.kid)).toEqual([
+				...newestPrimaryIds,
+				olderSecondary.id,
+				legacySigner.id,
+			]);
+			const { protectedHeader } = await jwtVerify(
+				legacyToken,
+				createLocalJWKSet(jwks),
+			);
+			expect(protectedHeader.kid).toBe(legacySigner.id);
+			const publishedIds = new Set(jwks.keys.map((k) => k.kid));
+			for (const droppedId of droppedPrimaryIds) {
+				expect(publishedIds.has(droppedId)).toBe(false);
+			}
+			for (const key of jwks.keys) {
+				expect(key).not.toHaveProperty("d");
+				expect(key).not.toHaveProperty("p");
+				expect(key).not.toHaveProperty("q");
+				expect(key).not.toHaveProperty("dp");
+				expect(key).not.toHaveProperty("dq");
+				expect(key).not.toHaveProperty("qi");
+				expect(key).not.toHaveProperty("privateKey");
+			}
+
+			const jwksCalls = findManySpy.mock.calls
+				.map(([query]) => query)
+				.filter((query) => query.model === "jwks");
+			expect(jwksCalls.length).toBeGreaterThan(0);
+			for (const query of jwksCalls) {
+				expect(query.select).toBeDefined();
+				expect(query.select).not.toContain("privateKey");
+			}
+		} finally {
+			findManySpy.mockRestore();
+		}
+	});
+
+	it("warns once per process across repeated /jwks calls over the cap", async () => {
+		// The warning flag is module state; a fresh module graph starts unwarned.
+		vi.resetModules();
+		const { jwt } = await import(".");
+		const warn = vi.fn();
+		const { auth } = await getTestInstance({
+			logger: {
+				log: (level, message) => {
+					if (level === "warn") warn(message);
+				},
+			},
+			plugins: [
+				jwt({
+					jwks: {
+						rotationInterval: 24 * 60 * 60,
+						gracePeriod: 30 * 24 * 60 * 60,
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const template = await mintTemplateKey(
+			() => auth.api.getJwks(),
+			ctx.adapter,
+		);
+		const now = Date.now();
+		for (let i = MAX_PUBLISHED_KEYS + 2; i >= 1; i--) {
+			await ctx.adapter.create({
+				model: "jwks",
+				data: {
+					publicKey: template.publicKey,
+					privateKey: template.privateKey,
+					alg: template.alg,
+					createdAt: new Date(now - i * 1000),
+					expiresAt: new Date(now + DAY),
+				},
+			});
+		}
+
+		const first = await auth.api.getJwks();
+		const second = await auth.api.getJwks();
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining(String(MAX_PUBLISHED_KEYS)),
+		);
+		expect(first.keys.length).toBe(MAX_PUBLISHED_KEYS);
+		expect(second.keys.length).toBe(MAX_PUBLISHED_KEYS);
 	});
 });
