@@ -2,7 +2,7 @@ import { betterFetch } from "@better-fetch/fetch";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { getTestInstance } from "better-auth/test";
 import { OAuth2Server } from "oauth2-mock-server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { sso } from ".";
 import { ssoClient } from "./client";
 import type { SSOOptions } from "./types";
@@ -131,8 +131,12 @@ describe("storeClientSecret", () => {
 	it("stores an encrypted secret and sends the original one to the token endpoint", async () => {
 		tokenRequestSecrets = [];
 		const db = createDatabase();
+		const provisionUser = vi.fn(
+			async (_input: { provider: { oidcConfig?: unknown } }) => {},
+		);
 		const instance = await createInstance(db, {
 			storeClientSecret: "encrypted",
+			provisionUser,
 		});
 		const { headers } = await instance.signInWithTestUser();
 		const registered = await instance.auth.api.registerSSOProvider({
@@ -160,6 +164,10 @@ describe("storeClientSecret", () => {
 		);
 		expect(callbackURL).toContain("/dashboard");
 		expect(tokenRequestSecrets).toEqual(["plaintext-client-secret"]);
+		expect(provisionUser).toHaveBeenCalledTimes(1);
+		const { provider } = provisionUser.mock.calls[0]![0];
+		expect(provider.oidcConfig).toMatchObject({ clientId: "storage-client" });
+		expect(provider.oidcConfig).not.toHaveProperty("clientSecret");
 	});
 
 	it("reads a plaintext secret stored before encryption was enabled and encrypts it on the next update", async () => {
