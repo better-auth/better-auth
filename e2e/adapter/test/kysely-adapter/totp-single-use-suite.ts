@@ -60,10 +60,13 @@ export async function verifyOneCodeConcurrently(
 		where: [{ field: "userId", value: user!.user.id }],
 	});
 	const secret = await symmetricDecrypt({ key: SECRET, data: row!.secret });
-	// Start early in a time step so the codes below stay in the window.
-	const elapsed = Date.now() % 30_000;
-	if (elapsed > 20_000) {
-		await new Promise((resolve) => setTimeout(resolve, 30_000 - elapsed));
+	// Start early in a time step so the codes below stay in the window. A timer
+	// can wake a few milliseconds before the wall clock reaches its target, so
+	// read the clock again after each wait.
+	while (Date.now() % 30_000 > 20_000) {
+		await new Promise((resolve) =>
+			setTimeout(resolve, 30_000 - (Date.now() % 30_000)),
+		);
 	}
 	const step = Math.floor(Date.now() / 30_000);
 
