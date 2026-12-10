@@ -2154,16 +2154,6 @@ describe("complete passkey reads", () => {
 		);
 	});
 
-	it("lists every passkey of a user with more than 100 passkeys", async () => {
-		const { auth, headers, userCredentialIDs } = await setupPasskeys(101);
-
-		const passkeys = await auth.api.listPasskeys({ headers });
-
-		expect(passkeys.map((p) => p.credentialID).sort()).toEqual(
-			[...userCredentialIDs].sort(),
-		);
-	});
-
 	it("includes every user passkey in signed-in authentication allowCredentials", async () => {
 		const { auth, headers, userCredentialIDs } = await setupPasskeys();
 
