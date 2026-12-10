@@ -47,8 +47,8 @@ describe("findAllRows", () => {
 		const { adapter } = fakeAdapter(rows, () => {
 			if (rows.length === 150) rows.push(150, 151);
 		});
-		await expect(findAllRows(adapter, { model: "m" })).resolves.toHaveLength(
-			152,
+		await expect(findAllRows(adapter, { model: "m" })).resolves.toEqual(
+			Array.from({ length: 152 }, (_, i) => i),
 		);
 	});
 
