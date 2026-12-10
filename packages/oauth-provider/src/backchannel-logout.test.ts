@@ -1304,6 +1304,6 @@ describe("oauth back-channel logout — complete reads beyond defaultFindManyLim
 			.filter((clause) => clause.operator === "in")
 			.map((clause) => (clause.value as string[]).length);
 		expect(inListSizes.length).toBeGreaterThan(0);
-		expect(Math.max(...inListSizes)).toBeLessThanOrEqual(100);
+		expect(Math.max(...inListSizes)).toBeLessThanOrEqual(99);
 	});
 });

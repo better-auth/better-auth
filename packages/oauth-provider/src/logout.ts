@@ -330,11 +330,8 @@ async function prepareBackchannelLogoutPlan(
 	}
 }
 
-/**
- * Ids sent in one `in` query. Keeps the bound parameters well below database
- * limits such as SQLite's 999 and SQL Server's 2,100.
- */
-const ID_BATCH_SIZE = 100;
+// 99 ids plus one other bound value fit Cloudflare D1's 100 parameters per statement.
+const ID_BATCH_SIZE = 99;
 
 function* inBatches(ids: string[]): Generator<string[]> {
 	for (let start = 0; start < ids.length; start += ID_BATCH_SIZE) {
