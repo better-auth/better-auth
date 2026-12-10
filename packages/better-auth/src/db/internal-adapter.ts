@@ -38,6 +38,7 @@ import {
 	assertValidUserInfo,
 	assertValidUserInfoSource,
 } from "../utils/validate-user-info";
+import { findAllRows } from "./find-all";
 import {
 	getSessionDefaultFields,
 	parseSessionOutput,
@@ -143,6 +144,18 @@ export const createInternalAdapter = (
 		deleteManyWithHooks,
 		consumeOneWithHooks,
 	} = getWithHooks(adapter, ctx);
+
+	const findAccountsByUserId = async (userId: string) => {
+		return findAllRows<Account>(await getCurrentAdapter(adapter), {
+			model: "account",
+			where: [
+				{
+					field: "userId",
+					value: userId,
+				},
+			],
+		});
+	};
 
 	/**
 	 * Ends the live session rows matched by `where` without physically deleting
@@ -757,15 +770,16 @@ export const createInternalAdapter = (
 				// The database holds every session, including ones whose cached copy
 				// failed to write, so list from it. Expired rows are skipped, as the
 				// cached list does.
-				const sessions = await (
-					await getCurrentAdapter(adapter)
-				).findMany<Session>({
-					model: "session",
-					where: [
-						{ field: "userId", value: userId },
-						{ field: "expiresAt", value: new Date(), operator: "gt" },
-					],
-				});
+				const sessions = await findAllRows<Session>(
+					await getCurrentAdapter(adapter),
+					{
+						model: "session",
+						where: [
+							{ field: "userId", value: userId },
+							{ field: "expiresAt", value: new Date(), operator: "gt" },
+						],
+					},
+				);
 				return sessions.map((session) =>
 					parseSessionOutput(ctx.options, session),
 				);
@@ -813,26 +827,27 @@ export const createInternalAdapter = (
 				return sessions;
 			}
 
-			const sessions = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Session>({
-				model: "session",
-				where: [
-					{
-						field: "userId",
-						value: userId,
-					},
-					...(options?.onlyActiveSessions
-						? [
-								{
-									field: "expiresAt",
-									value: new Date(),
-									operator: "gt",
-								} satisfies Where,
-							]
-						: []),
-				],
-			});
+			const sessions = await findAllRows<Session>(
+				await getCurrentAdapter(adapter),
+				{
+					model: "session",
+					where: [
+						{
+							field: "userId",
+							value: userId,
+						},
+						...(options?.onlyActiveSessions
+							? [
+									{
+										field: "expiresAt",
+										value: new Date(),
+										operator: "gt",
+									} satisfies Where,
+								]
+							: []),
+					],
+				},
+			);
 			return sessions;
 		},
 		listUsers: async (
@@ -1605,20 +1620,7 @@ export const createInternalAdapter = (
 				undefined,
 			);
 		},
-		findAccounts: async (userId: string) => {
-			const accounts = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Account>({
-				model: "account",
-				where: [
-					{
-						field: "userId",
-						value: userId,
-					},
-				],
-			});
-			return accounts;
-		},
+		findAccounts: findAccountsByUserId,
 		findCredentialAccount: async (userId: string) => {
 			return (await getCurrentAdapter(adapter)).findOne<Account>({
 				model: "account",
@@ -1653,20 +1655,7 @@ export const createInternalAdapter = (
 			}
 			return accounts[0] ?? null;
 		},
-		findAccountByUserId: async (userId: string) => {
-			const account = await (
-				await getCurrentAdapter(adapter)
-			).findMany<Account>({
-				model: "account",
-				where: [
-					{
-						field: "userId",
-						value: userId,
-					},
-				],
-			});
-			return account;
-		},
+		findAccountByUserId: findAccountsByUserId,
 		updateAccount: async (id: string, data: Partial<Account>) => {
 			const account = await updateWithHooks<Account>(
 				data,

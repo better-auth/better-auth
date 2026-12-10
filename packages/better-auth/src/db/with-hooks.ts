@@ -12,6 +12,7 @@ import {
 	ATTR_HOOK_TYPE,
 	createWithSpan,
 } from "@better-auth/core/instrumentation";
+import { findAllRows } from "./find-all";
 
 export type DatabaseHooksEntry = {
 	source: string;
@@ -375,7 +376,7 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		const currentAdapter = await getCurrentAdapter(adapter);
-		const entitiesToDelete = await currentAdapter.findMany<T>({
+		const entitiesToDelete = await findAllRows<T>(currentAdapter, {
 			model,
 			where,
 		});

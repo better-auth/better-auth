@@ -4468,3 +4468,47 @@ describe("ID token encryption", async () => {
 		expect(await readIdToken(headers, account.id)).toBe(idToken);
 	});
 });
+
+describe("complete account reads past defaultFindManyLimit", () => {
+	it("returns all linked accounts from /list-accounts and findAccountByUserId past defaultFindManyLimit", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			advanced: {
+				database: {
+					defaultFindManyLimit: 2,
+				},
+			},
+		});
+		const ctx = await auth.$context;
+		const { headers, user } = await signInWithTestUser();
+
+		await ctx.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "github",
+			accountId: "gh-account-1",
+		});
+		await ctx.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "google",
+			accountId: "google-account-1",
+		});
+
+		const listed = await client.listAccounts({
+			fetchOptions: { headers },
+		});
+		expect(listed.error).toBeNull();
+		expect(listed.data).toHaveLength(3);
+		expect(listed.data?.map((a) => a.providerId).sort()).toEqual([
+			"credential",
+			"github",
+			"google",
+		]);
+
+		const byUserId = await ctx.internalAdapter.findAccountByUserId(user.id);
+		expect(byUserId).toHaveLength(3);
+		expect(byUserId.map((a) => a.providerId).sort()).toEqual([
+			"credential",
+			"github",
+			"google",
+		]);
+	});
+});

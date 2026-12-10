@@ -3261,3 +3261,125 @@ describe("get-session cache headers", async () => {
 		expect(res.headers.get("cache-control")).toBeNull();
 	});
 });
+
+describe("complete session reads past defaultFindManyLimit", () => {
+	it("returns all active sessions from /list-sessions past defaultFindManyLimit", async () => {
+		const { auth, client, db, cookieSetter } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		const first = await client.signUp.email(
+			{
+				email: "list-sessions-cap@test.com",
+				password: "password123",
+				name: "List Sessions User",
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+		expect(first.error).toBeNull();
+		const userId = first.data!.user.id;
+		const firstToken = first.data!.token!;
+
+		const past = new Date(Date.now() - 60_000);
+		for (const token of ["expired-session-1", "expired-session-2"]) {
+			await db.create({
+				model: "session",
+				data: {
+					userId,
+					token,
+					expiresAt: past,
+					createdAt: past,
+					updatedAt: past,
+				},
+			});
+		}
+
+		const second = await auth.api.signInEmail({
+			body: {
+				email: "list-sessions-cap@test.com",
+				password: "password123",
+			},
+		});
+		const third = await auth.api.signInEmail({
+			body: {
+				email: "list-sessions-cap@test.com",
+				password: "password123",
+			},
+		});
+
+		const listed = await client.listSessions({
+			fetchOptions: { headers },
+		});
+		expect(listed.error).toBeNull();
+		const listedTokens = (listed.data ?? []).map((s) => s.token).sort();
+		expect(listedTokens).toEqual(
+			[firstToken, second.token, third.token].sort(),
+		);
+	});
+
+	it("revokes every other active session past defaultFindManyLimit in /revoke-other-sessions", async () => {
+		const { auth, client, db, cookieSetter } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		const first = await client.signUp.email(
+			{
+				email: "revoke-other-cap@test.com",
+				password: "password123",
+				name: "Revoke Other User",
+			},
+			{
+				onSuccess: cookieSetter(headers),
+			},
+		);
+		expect(first.error).toBeNull();
+		const userId = first.data!.user.id;
+		const firstToken = first.data!.token!;
+
+		const second = await auth.api.signInEmail({
+			body: {
+				email: "revoke-other-cap@test.com",
+				password: "password123",
+			},
+		});
+		const third = await auth.api.signInEmail({
+			body: {
+				email: "revoke-other-cap@test.com",
+				password: "password123",
+			},
+		});
+
+		const revoked = await client.revokeOtherSessions({
+			fetchOptions: { headers },
+		});
+		expect(revoked.error).toBeNull();
+		expect(revoked.data?.status).toBe(true);
+
+		const remaining = await db.findMany<{ token: string }>({
+			model: "session",
+			where: [{ field: "userId", value: userId }],
+			limit: 100,
+		});
+		expect(remaining.map((s) => s.token)).toEqual([firstToken]);
+		expect(remaining.map((s) => s.token)).not.toContain(second.token);
+		expect(remaining.map((s) => s.token)).not.toContain(third.token);
+	});
+});

@@ -3535,4 +3535,196 @@ describe("internal adapter test", async () => {
 			expect(second).toBe(true);
 		});
 	});
+
+	describe("complete reads past defaultFindManyLimit", () => {
+		it("lists all active sessions from database fallback past defaultFindManyLimit", async () => {
+			const store = new Map<string, string>();
+			const { auth, db } = await getTestInstance(
+				{
+					secondaryStorage: createStringSecondaryStorage(store),
+					session: {
+						storeSessionInDatabase: true,
+					},
+					advanced: {
+						database: {
+							defaultFindManyLimit: 2,
+						},
+					},
+				},
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const first = await auth.api.signUpEmail({
+				body: {
+					email: "fallback-cap@test.com",
+					password: "password123",
+					name: "Fallback User",
+				},
+			});
+			const second = await auth.api.signInEmail({
+				body: {
+					email: "fallback-cap@test.com",
+					password: "password123",
+				},
+			});
+			const third = await auth.api.signInEmail({
+				body: {
+					email: "fallback-cap@test.com",
+					password: "password123",
+				},
+			});
+			const past = new Date(Date.now() - 60_000);
+			await db.create({
+				model: "session",
+				data: {
+					userId: first.user.id,
+					token: "expired-fallback-session",
+					expiresAt: past,
+					createdAt: past,
+					updatedAt: past,
+				},
+			});
+
+			const listed = await ctx.internalAdapter.listSessions(first.user.id);
+			expect(listed.map((s) => s.token).sort()).toEqual(
+				[first.token!, second.token, third.token].sort(),
+			);
+		});
+
+		it("runs delete.after hooks for every deleted session past defaultFindManyLimit", async () => {
+			const deletedTokens: string[] = [];
+			const deleteAfterSpy = vi.fn(async (session: Session) => {
+				deletedTokens.push(session.token);
+			});
+			const { auth, client, db, cookieSetter } = await getTestInstance(
+				{
+					advanced: {
+						database: {
+							defaultFindManyLimit: 2,
+						},
+					},
+					databaseHooks: {
+						session: {
+							delete: {
+								after: deleteAfterSpy,
+							},
+						},
+					},
+				},
+				{ disableTestUser: true },
+			);
+
+			const headers = new Headers();
+			const first = await client.signUp.email(
+				{
+					email: "delete-after-cap@test.com",
+					password: "password123",
+					name: "Delete After User",
+				},
+				{
+					onSuccess: cookieSetter(headers),
+				},
+			);
+			expect(first.error).toBeNull();
+			const userId = first.data!.user.id;
+			const firstToken = first.data!.token!;
+			const second = await auth.api.signInEmail({
+				body: {
+					email: "delete-after-cap@test.com",
+					password: "password123",
+				},
+			});
+			const third = await auth.api.signInEmail({
+				body: {
+					email: "delete-after-cap@test.com",
+					password: "password123",
+				},
+			});
+
+			const res = await client.revokeSessions({
+				fetchOptions: { headers },
+			});
+			expect(res.error).toBeNull();
+
+			expect(deleteAfterSpy).toHaveBeenCalledTimes(3);
+			expect(deletedTokens.sort()).toEqual(
+				[firstToken, second.token, third.token].sort(),
+			);
+			const remaining = await db.findMany({
+				model: "session",
+				where: [{ field: "userId", value: userId }],
+				limit: 100,
+			});
+			expect(remaining).toHaveLength(0);
+		});
+
+		it("vetoes the whole deletion when delete.before returns false on a row past defaultFindManyLimit", async () => {
+			let vetoToken = "";
+			const deleteAfterSpy = vi.fn();
+			const { auth, client, db, cookieSetter } = await getTestInstance(
+				{
+					advanced: {
+						database: {
+							defaultFindManyLimit: 2,
+						},
+					},
+					databaseHooks: {
+						session: {
+							delete: {
+								before: async (session) => {
+									if (session.token === vetoToken) {
+										return false;
+									}
+								},
+								after: deleteAfterSpy,
+							},
+						},
+					},
+				},
+				{ disableTestUser: true },
+			);
+
+			const headers = new Headers();
+			const first = await client.signUp.email(
+				{
+					email: "delete-before-veto-cap@test.com",
+					password: "password123",
+					name: "Delete Before Veto User",
+				},
+				{
+					onSuccess: cookieSetter(headers),
+				},
+			);
+			expect(first.error).toBeNull();
+			const userId = first.data!.user.id;
+			const firstToken = first.data!.token!;
+			const second = await auth.api.signInEmail({
+				body: {
+					email: "delete-before-veto-cap@test.com",
+					password: "password123",
+				},
+			});
+			const third = await auth.api.signInEmail({
+				body: {
+					email: "delete-before-veto-cap@test.com",
+					password: "password123",
+				},
+			});
+			vetoToken = third.token;
+
+			await client.revokeSessions({
+				fetchOptions: { headers },
+			});
+
+			const remaining = await db.findMany<{ token: string }>({
+				model: "session",
+				where: [{ field: "userId", value: userId }],
+				limit: 100,
+			});
+			expect(remaining.map((s) => s.token).sort()).toEqual(
+				[firstToken, second.token, third.token].sort(),
+			);
+			expect(deleteAfterSpy).not.toHaveBeenCalled();
+		});
+	});
 });
