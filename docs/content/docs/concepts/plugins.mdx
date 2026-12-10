@@ -357,8 +357,6 @@ const myPlugin = () => {
 
 Additional to middlewares, you can also hook into right before a request is made and right after a response is returned. This is mostly useful if you want to do something that affects all requests or responses.
 
-`onRequest` and `onResponse` run only for HTTP requests handled by `auth.handler`. They do not run for direct `auth.api.*` calls.
-
 #### On Request
 
 The `onRequest` function is called right before the request is made. It takes two parameters: the `request` and the `context` object.
