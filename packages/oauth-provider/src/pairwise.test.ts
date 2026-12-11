@@ -11,6 +11,7 @@ import { decodeJwt } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
+import type { SchemaClient, Scope } from "./types";
 import type { OAuthClient } from "./types/oauth";
 
 describe("pairwise subject identifiers", async () => {
@@ -881,16 +882,23 @@ describe("pairwise sector host validation", async () => {
 		});
 		expect(fullUpdated.client_name).toBe("Renamed Legacy Client Again");
 
+		const stored = await adapter.findOne<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: legacyClientId }],
+		});
+		expect(stored).not.toBeNull();
+		if (!stored) {
+			throw new Error("expected stored oauthClient row");
+		}
+		expect(stored.redirectUris).toEqual(["http://localhost:5000/callback"]);
+		expect(stored.subjectType).toBe("pairwise");
+
 		const { resolveSubjectIdentifier } = await import("./utils");
-		const sub = await resolveSubjectIdentifier(
-			user.id,
-			{
-				clientId: legacyClientId,
-				redirectUris: ["http://localhost:5000/callback"],
-				subjectType: "pairwise",
-			},
-			{ loginPage: "/login", consentPage: "/consent", pairwiseSecret },
-		);
+		const sub = await resolveSubjectIdentifier(user.id, stored, {
+			loginPage: "/login",
+			consentPage: "/consent",
+			pairwiseSecret,
+		});
 		expect(sub).toBe(
 			await makeSignature(`localhost:5000.${user.id}`, pairwiseSecret),
 		);
