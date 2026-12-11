@@ -1752,7 +1752,7 @@ describe("opaque sign-up database hook vetoes", () => {
 		).toBeNull();
 	});
 
-	it("propagates account-veto errors when called inside an outer runWithTransaction so the outer transaction rolls back", async () => {
+	it("cleans up the provisional user and drops after-hooks when account.create.before vetoes inside an outer runWithTransaction (including asResponse: true)", async () => {
 		const { runWithTransaction } = await import("@better-auth/core/context");
 		const userCreateAfter = vi.fn();
 		const { auth } = await getTestInstance(
@@ -1773,11 +1773,15 @@ describe("opaque sign-up database hook vetoes", () => {
 		);
 
 		const ctx = await auth.$context;
-		const email = "nested-tx-veto@test.com";
+		const throwingEmail = "nested-tx-veto@test.com";
 		await expect(
 			runWithTransaction(ctx.adapter, () =>
 				auth.api.signUpEmail({
-					body: { email, password: "password123", name: "Nested Veto" },
+					body: {
+						email: throwingEmail,
+						password: "password123",
+						name: "Nested Veto",
+					},
 				}),
 			),
 		).rejects.toMatchObject({
@@ -1785,7 +1789,21 @@ describe("opaque sign-up database hook vetoes", () => {
 			body: { code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code },
 		});
 
+		const responseEmail = "nested-tx-response-veto@test.com";
+		const res = await runWithTransaction(ctx.adapter, () =>
+			auth.api.signUpEmail({
+				body: {
+					email: responseEmail,
+					password: "password123",
+					name: "Nested Response Veto",
+				},
+				asResponse: true,
+			}),
+		);
+		expect(res.status).toBe(400);
+
 		expect(userCreateAfter).not.toHaveBeenCalled();
-		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.internalAdapter.findUserByEmail(throwingEmail)).toBeNull();
+		expect(await ctx.internalAdapter.findUserByEmail(responseEmail)).toBeNull();
 	});
 });
