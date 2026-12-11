@@ -85,6 +85,39 @@ describe("hasMismatchedRefreshedIdTokenSubject", () => {
 		).toBe(true);
 	});
 
+	it("rejects refresh when the stored ID token has a present but unusable sub or iss claim", async () => {
+		const validNext = await makeJwt({
+			sub: "user-1",
+			iss: "https://issuer.example",
+		});
+
+		for (const invalidSub of [
+			"",
+			"   ",
+			Number.MAX_SAFE_INTEGER + 1,
+			true,
+			{ id: "user-1" },
+		]) {
+			const stored = await makeJwt({
+				sub: invalidSub,
+				iss: "https://issuer.example",
+			});
+			expect(hasMismatchedRefreshedIdTokenSubject(stored, validNext)).toBe(
+				true,
+			);
+		}
+
+		for (const invalidIss of ["", "   ", 123, true]) {
+			const stored = await makeJwt({
+				sub: "user-1",
+				iss: invalidIss,
+			});
+			expect(hasMismatchedRefreshedIdTokenSubject(stored, validNext)).toBe(
+				true,
+			);
+		}
+	});
+
 	it("rejects an undecodable refreshed ID token when the stored ID token decoded as a JWT", async () => {
 		const stored = await makeJwt({
 			sub: "user-1",

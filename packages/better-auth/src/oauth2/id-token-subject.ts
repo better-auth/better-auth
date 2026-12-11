@@ -68,15 +68,17 @@ export function hasMismatchedRefreshedIdTokenSubject(
 	if (!next) {
 		return true;
 	}
-	const previousSub = normalizeJwtSubject(previous.sub);
-	if (previousSub !== null) {
+	if (previous.sub !== undefined && previous.sub !== null) {
+		const previousSub = normalizeJwtSubject(previous.sub);
 		const nextSub = normalizeJwtSubject(next.sub);
-		if (nextSub === null || nextSub !== previousSub) {
+		if (previousSub === null || nextSub === null || nextSub !== previousSub) {
 			return true;
 		}
 	}
-	if (typeof previous.iss === "string" && previous.iss.trim().length > 0) {
+	if (previous.iss !== undefined && previous.iss !== null) {
 		if (
+			typeof previous.iss !== "string" ||
+			previous.iss.trim().length === 0 ||
 			typeof next.iss !== "string" ||
 			next.iss.trim().length === 0 ||
 			next.iss !== previous.iss
