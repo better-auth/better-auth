@@ -394,7 +394,7 @@ describe("storeClientSecret", () => {
 		expect(unreadable?.[0]).toMatch(/\(\S+ .+\)$/);
 	});
 
-	it("signs in with private_key_jwt without reading a secret left from client_secret_basic", async () => {
+	it("keeps a secret left from client_secret_basic stored but unread at private_key_jwt sign-in", async () => {
 		tokenRequestSecrets = [];
 		const db = createDatabase();
 		const { privateKey } = await generateKeyPair("RS256", {
@@ -410,7 +410,10 @@ describe("storeClientSecret", () => {
 		};
 		const encrypt = (secret: string) => `kms:${secret}`;
 		const instance = await createInstance(db, {
-			storeClientSecret: { encrypt, decrypt: (stored) => stored },
+			storeClientSecret: {
+				encrypt,
+				decrypt: (stored) => stored.slice("kms:".length),
+			},
 			resolvePrivateKey,
 		});
 		const { headers } = await instance.signInWithTestUser();
@@ -456,6 +459,17 @@ describe("storeClientSecret", () => {
 		);
 		expect(resolvedKeys).toBe(1);
 		expect(tokenRequestSecrets).toEqual([]);
+
+		await instance.auth.api.updateSSOProvider({
+			body: {
+				providerId: "switched-provider",
+				oidcConfig: { scopes: ["openid", "email"] },
+			},
+			headers,
+		});
+		expect(
+			JSON.parse(storedOIDCConfig(db, "switched-provider")).clientSecret,
+		).toEqual({ v: 1, codec: "custom", value: "kms:unused-client-secret" });
 	});
 
 	it("keeps encrypted secrets readable after encryption is turned off", async () => {

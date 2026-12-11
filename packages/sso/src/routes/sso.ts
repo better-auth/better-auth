@@ -2004,6 +2004,9 @@ const callbackSSOEndpointConfig = {
  * Resolves an SSO provider by `providerId`, first checking `options.defaultSSO`
  * and falling back to the `ssoProvider` table. Returns `null` when no match is
  * found so the caller can decide how to react (redirect, silently skip, etc.).
+ * With `decryptSecret`, the client secret is decrypted only for the token
+ * request: a `private_key_jwt` request never sends it, so a secret kept from an
+ * earlier method cannot block sign-in.
  */
 async function resolveOIDCProvider(
 	ctx: any,
@@ -2033,11 +2036,14 @@ async function resolveOIDCProvider(
 		where: [{ field: "providerId", value: providerId }],
 	});
 	if (!res) return null;
+	const stored = safeJsonParse<OIDCConfig>(res.oidcConfig);
 	return {
 		...res,
 		oidcConfig:
-			(await readOIDCConfig(ctx.context, options, res.oidcConfig, {
-				decryptSecret,
+			(await readOIDCConfig(ctx.context, options, stored, {
+				decryptSecret:
+					decryptSecret &&
+					stored?.tokenEndpointAuthentication !== "private_key_jwt",
 				providerId,
 			})) || undefined,
 	} as unknown as SSOProvider<SSOOptions>;
