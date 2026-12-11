@@ -594,4 +594,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/agentregistrar.png",
 		},
 	},
+	{
+		name: "better-auth-claude-billing",
+		url: "https://github.com/uziiuzair/better-auth-claude-billing",
+		description:
+			"Claude Platform linked billing: users link their own Claude organization, and the Claude API calls you make for them are billed to it, not you. No API key changes hands.",
+		author: {
+			name: "Uzair Hayat",
+			github: "uziiuzair",
+			avatar: "https://github.com/uziiuzair.png",
+		},
+	},
 ];
