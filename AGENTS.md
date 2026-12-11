@@ -72,7 +72,7 @@ When a flow must synthesize an email, use `createPlaceholderEmail` with a stable
 - Most tests use Vitest; some under `e2e/` use Playwright
 - Use `getTestInstance()` from `better-auth/test`. It returns `{ client, auth, sessionSetter, ... }`
 - Pass client plugins via `clientOptions.plugins`
-- NEVER create separate clients with `createAuthClient()` in tests
+- NEVER create separate clients with `createAuthClient()` in server or integration tests (isolated client unit tests may construct a client directly)
 - Default test DB is SQLite in-memory; use `testWith` for other databases
 - Adapter tests need Docker: `docker compose up -d`
 - In every regression test, assert an outcome that shows the test exercised the behavior it names. In a multi-stage flow, satisfy earlier checks and use a response detail or stored value specific to the stage under test.
