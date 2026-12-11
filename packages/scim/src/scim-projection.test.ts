@@ -1,3 +1,4 @@
+import { runWithTransaction } from "@better-auth/core/context";
 import type {
 	BetterAuthOptions,
 	DBAdapter,
@@ -1657,5 +1658,97 @@ describe("SCIM role projection", () => {
 				},
 			],
 		]);
+	});
+
+	it("does not retry inside an ambient transaction so the outer transaction rolls back cleanly", async () => {
+		const createdAt = new Date("2026-01-01T00:00:00.000Z");
+		const data = {
+			user: [] as User[],
+			session: [] as Session[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as SCIMConnectionBindingRow[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [
+				{
+					id: "subject-1",
+					userId: "user-1",
+					revision: 0,
+					createdAt,
+					updatedAt: createdAt,
+				},
+			],
+			scimUser: [
+				{
+					id: "scim-user-1",
+					connectionId: "workforce",
+					provisioningDomainId: "workspace-acme",
+					userId: "user-1",
+					active: true,
+				},
+			],
+			scimGroup: [] as SCIMGroupRow[],
+			scimGroupMember: [] as SCIMGroupMemberRow[],
+			scimProjectionGrant: [] as ProjectionGrantRow[],
+		};
+		let subjectIncrementAttempts = 0;
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) =>
+					adapter.transaction(async (transaction) => {
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							request: IncrementOneRequest,
+						) => {
+							if (request.model === "scimSubject") {
+								subjectIncrementAttempts += 1;
+								return null;
+							}
+							return transaction.incrementOne<Row>(request);
+						};
+						return callback({ ...transaction, incrementOne });
+					}),
+			};
+		};
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			database,
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+							provisioningDomainId: "workspace-acme",
+						},
+					],
+					projection: {
+						reconcileUser: () => {},
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+
+		await expect(
+			runWithTransaction(ctx.adapter, () =>
+				auth.api.reconcileSCIMProjection({
+					body: { provisioningDomainId: "workspace-acme" },
+				}),
+			),
+		).rejects.toMatchObject({ statusCode: 409 });
+
+		expect(subjectIncrementAttempts).toBe(1);
 	});
 });

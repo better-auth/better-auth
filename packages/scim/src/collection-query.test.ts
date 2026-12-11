@@ -88,10 +88,10 @@ describe("collection pagination", () => {
 		["startIndex", "next", "invalid-start-index"],
 		["startIndex", MAX_START_INDEX + 1, "invalid-start-index"],
 		["startIndex", Number.MAX_SAFE_INTEGER, "invalid-start-index"],
-		["startIndex", "1".repeat(65), "invalid-start-index"],
+		["startIndex", `${"0".repeat(64)}1`, "invalid-start-index"],
 		["count", Number.POSITIVE_INFINITY, "invalid-count"],
 		["count", "2e2", "invalid-count"],
-		["count", "1".repeat(65), "invalid-count"],
+		["count", `${"0".repeat(64)}1`, "invalid-count"],
 	] as const)(
 		"returns a typed failure for invalid %s values",
 		(parameter, value, code) => {
@@ -472,9 +472,16 @@ describe("parseSCIMAttributeProjection", () => {
 			},
 		});
 
+		const overCumulativeLength = Array.from(
+			{ length: 33 },
+			(_, index) => `p${index.toString().padStart(2, "0")}${"a".repeat(247)}`,
+		).join(",");
+		expect(overCumulativeLength.length).toBeGreaterThan(
+			MAX_ATTRIBUTE_LIST_LENGTH,
+		);
 		expect(
 			parseSCIMAttributeProjection("User", {
-				excludedAttributes: "a".repeat(MAX_ATTRIBUTE_LIST_LENGTH + 1),
+				excludedAttributes: overCumulativeLength,
 			}),
 		).toMatchObject({
 			ok: false,
@@ -482,6 +489,7 @@ describe("parseSCIMAttributeProjection", () => {
 				code: "invalid-attribute-list",
 				parameter: "excludedAttributes",
 				scimType: "invalidValue",
+				detail: expect.stringContaining(String(MAX_ATTRIBUTE_LIST_LENGTH)),
 			},
 		});
 

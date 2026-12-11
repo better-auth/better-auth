@@ -1,5 +1,6 @@
 import {
 	getCurrentAdapter,
+	getCurrentDBAdapterAsyncLocalStorage,
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { BetterAuthError } from "@better-auth/core/error";
@@ -759,12 +760,26 @@ export async function reconcileSCIMProjectionDomainBatch(input: {
 	}
 }
 
+async function isInAmbientTransaction(): Promise<boolean> {
+	try {
+		const storage = await getCurrentDBAdapterAsyncLocalStorage();
+		return storage.getStore()?.isTransactionActive === true;
+	} catch {
+		return false;
+	}
+}
+
 /** Runs one projection replay batch transaction with optimistic conflict retry. */
 export async function runProjectionBatchTransaction<Result>(
 	adapter: DBAdapter,
 	callback: (transaction: DBTransactionAdapter) => Promise<Result>,
 ): Promise<Result> {
-	for (let attempt = 1; attempt <= SCIM_PROJECTION_BATCH_ATTEMPTS; attempt++) {
+	// Do not retry inside a caller-owned ambient transaction, because runWithTransaction
+	// joins it without rolling back partial writes from an aborted attempt.
+	const maxAttempts = (await isInAmbientTransaction())
+		? 1
+		: SCIM_PROJECTION_BATCH_ATTEMPTS;
+	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 		try {
 			return await runWithTransaction(adapter, async () =>
 				callback(await getCurrentAdapter(adapter)),
