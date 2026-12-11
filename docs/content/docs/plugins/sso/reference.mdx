@@ -77,6 +77,10 @@ One OIDC callback for every provider, as a path or a full URL. See [Shared redir
 
 Returns either the signing key or a `clientAssertion` signing function for `private_key_jwt`, so keys stay out of the database. Registering a `private_key_jwt` provider fails without it. See [Token endpoint authentication](/docs/plugins/sso/oidc#token-endpoint-authentication) and [Custom client assertion](/docs/plugins/sso/oidc#custom-client-assertion).
 
+`storeClientSecret` <span className="opacity-70">`"plain" | "encrypted" | { encrypt, decrypt }`</span>
+
+How OIDC client secrets are stored. `"encrypted"` uses a key derived from your Better Auth secret, and `{ encrypt, decrypt }` uses your own functions. Defaults to `"plain"`. See [Encrypt client secrets](/docs/plugins/sso/oidc#encrypt-client-secrets).
+
 `guardProviderMutation` <span className="opacity-70">`(input, context) => Awaitable<void>`</span>
 
 Runs before a stored provider is updated or deleted. Throw to reject the change, which returns a conflict. Needs native transaction support. See [Manage providers](/docs/plugins/sso#manage-providers).
@@ -506,6 +510,8 @@ Paths are relative to your auth base path, `/api/auth` by default.
 | `POST`       | `/sso/request-domain-verification`   | Session              | Get a DNS verification token, with domain verification.      |
 | `POST`       | `/sso/verify-domain`                 | Session              | Check the DNS record, with domain verification.              |
 
+`auth.api.migrateSSOClientSecrets` has no HTTP route. Call it from the server to store existing OIDC client secrets as `storeClientSecret` is set. See [Migrate stored secrets](/docs/plugins/sso/oidc#migrate-stored-secrets).
+
 For error codes, see [Discovery errors](/docs/plugins/sso/oidc#discovery-errors) and [SAML security](/docs/plugins/sso/saml-security).
 
 ## Additional provider fields
@@ -538,7 +544,7 @@ export const ssoProviderTableFields = [
   { name: "id", type: "string", description: "Database ID of the provider", isPrimaryKey: true },
   { name: "issuer", type: "string", description: "OIDC issuer or SAML SP entity ID" },
   { name: "domain", type: "string", description: "Email domain, or several separated by commas" },
-  { name: "oidcConfig", type: "string", description: "OIDC configuration as a JSON string, including the client secret, unencrypted", isOptional: true },
+  { name: "oidcConfig", type: "string", description: "OIDC configuration as a JSON string, including the client secret, which is unencrypted unless `storeClientSecret` is `\"encrypted\"` or custom functions", isOptional: true },
   { name: "samlConfig", type: "string", description: "SAML configuration as a JSON string, including private keys, unencrypted", isOptional: true },
   { name: "userId", type: "string", description: "User who registered the provider", isForeignKey: true, references: { model: "user", field: "id" } },
   { name: "providerId", type: "string", description: "Provider ID used at sign-in and in callback URLs", isUnique: true },

@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
-import type { BetterAuthOptions } from "better-auth";
+import type { BetterAuthOptions, User } from "better-auth";
 import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
 import { getMigrations } from "better-auth/db/migration";
 import { getHttpTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
@@ -143,7 +144,7 @@ describe("SCIM User active ingress helper", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/pull/10475
 	 */
-	it("rewrites only changed User bodies while preserving request transport", async () => {
+	it("defers User body normalization past onRequest until authentication succeeds", async () => {
 		const plugin = scim({
 			connections: [
 				{
@@ -158,46 +159,51 @@ describe("SCIM User active ingress helper", () => {
 				},
 			],
 		});
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as { id: string; userId: string }[],
+			scimUser: [] as { id: string }[],
+			scimGroup: [] as { id: string }[],
+			scimGroupMember: [] as { id: string }[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
 		const options: BetterAuthOptions = {
 			baseURL: "https://example.com",
+			database: memoryAdapter(data),
 			plugins: [plugin],
 		};
-		const context = await betterAuth(options).$context;
-		const controller = new AbortController();
+		const auth = betterAuth(options);
+		const context = await auth.$context;
 		const request = new Request("https://example.com/api/auth/scim/v2/Users", {
 			method: "POST",
 			headers: {
 				authorization: "Bearer request-normalization-token",
-				"content-length": "999",
 				"content-type": SCIM_MEDIA_TYPE,
-				"x-request-marker": "preserved",
 			},
 			body: JSON.stringify({
 				schemas: [SCIM_USER_SCHEMA],
 				userName: "rewritten@example.com",
 				active: "False",
 			}),
-			signal: controller.signal,
 		});
-		const result = await plugin.onRequest?.(request, context);
-		if (!result || !("request" in result) || !result.request) {
-			throw new Error("Expected a normalized SCIM User request");
-		}
+		// onRequest does not inspect or rewrite POST/PUT/PATCH bodies before authentication.
+		expect(await plugin.onRequest?.(request, context)).toBeUndefined();
+		expect(request.bodyUsed).toBe(false);
 
-		expect(result.request.method).toBe("POST");
-		expect(result.request.headers.get("authorization")).toBe(
-			"Bearer request-normalization-token",
-		);
-		expect(result.request.headers.get("x-request-marker")).toBe("preserved");
-		expect(result.request.headers.has("content-length")).toBe(false);
-		expect(await result.request.json()).toMatchObject({ active: false });
-		expect(result.request.signal.aborted).toBe(false);
-		controller.abort();
-		expect(result.request.signal.aborted).toBe(true);
+		const response = await auth.handler(request);
+		expect(response.status).toBe(201);
+		expect(await response.json()).toMatchObject({
+			userName: "rewritten@example.com",
+			active: false,
+		});
 
-		const requestAcrossRuntimeBoundary = new Request(
-			"https://example.com/api/auth/scim/v2/Users",
-			{
+		const nativeResponse = await auth.handler(
+			new Request("https://example.com/api/auth/scim/v2/Users", {
 				method: "POST",
 				headers: {
 					authorization: "Bearer request-normalization-token",
@@ -205,52 +211,30 @@ describe("SCIM User active ingress helper", () => {
 				},
 				body: JSON.stringify({
 					schemas: [SCIM_USER_SCHEMA],
-					userName: "runtime-boundary@example.com",
-					active: "True",
-				}),
-			},
-		);
-		const requestLike = {
-			url: requestAcrossRuntimeBoundary.url,
-			method: requestAcrossRuntimeBoundary.method,
-			headers: requestAcrossRuntimeBoundary.headers,
-			signal: requestAcrossRuntimeBoundary.signal,
-			clone: () => requestAcrossRuntimeBoundary.clone(),
-		} as Request;
-		const boundaryResult = await plugin.onRequest?.(requestLike, context);
-		if (
-			!boundaryResult ||
-			!("request" in boundaryResult) ||
-			!boundaryResult.request
-		) {
-			throw new Error("Expected a runtime-boundary request to be normalized");
-		}
-		expect(await boundaryResult.request.json()).toMatchObject({ active: true });
-
-		const unchangedUser = new Request(
-			"https://example.com/api/auth/scim/v2/Users",
-			{
-				method: "POST",
-				headers: { "content-type": SCIM_MEDIA_TYPE },
-				body: JSON.stringify({
-					schemas: [SCIM_USER_SCHEMA],
 					userName: "native@example.com",
 					active: false,
 				}),
-			},
-		);
-		expect(await plugin.onRequest?.(unchangedUser, context)).toBeUndefined();
-
-		const group = new Request("https://example.com/api/auth/scim/v2/Groups", {
-			method: "POST",
-			headers: { "content-type": SCIM_MEDIA_TYPE },
-			body: JSON.stringify({
-				schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
-				displayName: "False",
-				active: "False",
 			}),
-		});
-		expect(await plugin.onRequest?.(group, context)).toBeUndefined();
+		);
+		expect(nativeResponse.status).toBe(201);
+		expect(await nativeResponse.json()).toMatchObject({ active: false });
+
+		const groupResponse = await auth.handler(
+			new Request("https://example.com/api/auth/scim/v2/Groups", {
+				method: "POST",
+				headers: {
+					authorization: "Bearer request-normalization-token",
+					"content-type": SCIM_MEDIA_TYPE,
+				},
+				body: JSON.stringify({
+					schemas: ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+					displayName: "False",
+					active: "False",
+				}),
+			}),
+		);
+		expect(groupResponse.status).toBe(201);
+		expect(await groupResponse.json()).toMatchObject({ displayName: "False" });
 	});
 });
 

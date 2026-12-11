@@ -6,6 +6,7 @@ import type {
 } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { base64Url } from "@better-auth/utils/base64";
 import type { BetterAuthPlugin } from "better-auth";
@@ -35,8 +36,8 @@ export const electron = (options?: ElectronOptions | undefined) => {
 		codeExpiresIn: 300, // 5 minutes
 		redirectCookieExpiresIn: 120, // 2 minutes
 		cookiePrefix: "better-auth",
-		clientID: "electron",
 		...(options || {}),
+		clientID: options?.clientID || "electron",
 	};
 
 	const hookMatcher = (ctx: HookEndpointContext) => {
@@ -53,6 +54,16 @@ export const electron = (options?: ElectronOptions | undefined) => {
 		);
 	};
 
+	const querySchema = z.object({
+		client_id: z.string(),
+		code_challenge: z.string().nonempty(),
+		state: z.string().nonempty(),
+	});
+	const transferSchema = querySchema.extend({
+		userId: z.string().optional(),
+		expiresAt: z.number(),
+	});
+
 	const handleTransfer = async (
 		ctx: GenericEndpointContext,
 		payload: {
@@ -60,10 +71,10 @@ export const electron = (options?: ElectronOptions | undefined) => {
 			state: string;
 			code_challenge: string;
 		},
+		sourceSession: NonNullable<GenericEndpointContext["context"]["session"]>,
 	) => {
 		const { client_id, state, code_challenge } = payload;
-		const source = ctx.context.session || ctx.context.newSession;
-		if (!source || client_id !== opts.clientID) {
+		if (client_id !== opts.clientID) {
 			return null;
 		}
 		if (!state) {
@@ -71,6 +82,16 @@ export const electron = (options?: ElectronOptions | undefined) => {
 		}
 		if (!code_challenge) {
 			throw APIError.from("BAD_REQUEST", ELECTRON_ERROR_CODES.MISSING_PKCE);
+		}
+		const source = await ctx.context.internalAdapter.findSession(
+			sourceSession.session.token,
+		);
+		if (
+			!source ||
+			source.user.id !== sourceSession.user.id ||
+			new Date(source.session.expiresAt).getTime() <= Date.now()
+		) {
+			return null;
 		}
 
 		const redirectCookieName = `${opts.cookiePrefix}.${opts.clientID}`;
@@ -118,20 +139,37 @@ export const electron = (options?: ElectronOptions | undefined) => {
 				{
 					matcher: (ctx) => !hookMatcher(ctx),
 					handler: createAuthMiddleware(async (ctx) => {
-						const transferCookie = await getSignedCookie(
-							ctx,
-							`${opts.cookiePrefix}.transfer_token`,
-						);
+						const baseCookie = ctx.context.createAuthCookie("transfer_token");
+						const transferCookie = await getSignedCookie(ctx, baseCookie.name);
 						if (!ctx.context.newSession?.session || !transferCookie) {
 							return;
 						}
 
+						const parsed = transferSchema.safeParse(
+							safeJSONParse(transferCookie),
+						);
+						if (!parsed.success || parsed.data.expiresAt <= Date.now()) {
+							ctx.setCookie(baseCookie.name, "", {
+								...baseCookie.attributes,
+								maxAge: 0,
+							});
+							return;
+						}
+						const remainingSeconds = Math.ceil(
+							(parsed.data.expiresAt - Date.now()) / 1000,
+						);
+						if (remainingSeconds <= 0) {
+							ctx.setCookie(baseCookie.name, "", {
+								...baseCookie.attributes,
+								maxAge: 0,
+							});
+							return;
+						}
 						const cookie = ctx.context.createAuthCookie("transfer_token", {
-							maxAge: opts.codeExpiresIn,
+							maxAge: remainingSeconds,
 						});
-						// Refresh the transfer cookie to extend its validity
-						// Avoids expiration during multi-step auth flows on active usage
-						// Can still expire when no endpoint is hit within the valid period
+						// Preserve the signed deadline across intermediate session responses
+						// without extending it (also re-signing under the current secret).
 						await ctx.setSignedCookie(
 							cookie.name,
 							transferCookie,
@@ -143,64 +181,100 @@ export const electron = (options?: ElectronOptions | undefined) => {
 				{
 					matcher: hookMatcher,
 					handler: createAuthMiddleware(async (ctx) => {
-						const querySchema = z.object({
-							client_id: z.string(),
-							code_challenge: z.string().nonempty(),
-							state: z.string().nonempty(),
-						});
+						const returned = ctx.context.returned;
+						if (returned instanceof Response) {
+							return;
+						}
+						// Better Call represents endpoint redirects as APIError. Only
+						// a 302 with a completed session can continue the transfer.
+						if (
+							isAPIError(returned) &&
+							(returned.statusCode !== 302 || !ctx.context.newSession?.session)
+						) {
+							return;
+						}
+
 						const cookie = ctx.context.createAuthCookie("transfer_token", {
 							maxAge: opts.codeExpiresIn,
 						});
-						if (
-							ctx.query?.client_id === opts.clientID &&
-							(ctx.path.startsWith("/sign-in") ||
-								ctx.path.startsWith("/sign-up"))
-						) {
-							const query = querySchema.safeParse(ctx.query);
-							if (query.success) {
+						const query = querySchema.safeParse(ctx.query);
+						const directQuery =
+							query.success && query.data.client_id === opts.clientID
+								? query.data
+								: null;
+						const isAuthEntryPath =
+							ctx.path.startsWith("/sign-in") ||
+							ctx.path.startsWith("/sign-up");
+
+						const sourceSession = ctx.context.newSession;
+						if (!sourceSession?.session) {
+							if (directQuery && isAuthEntryPath) {
 								await ctx.setSignedCookie(
 									cookie.name,
-									JSON.stringify(query.data),
+									JSON.stringify({
+										...directQuery,
+										expiresAt: Date.now() + opts.codeExpiresIn * 1000,
+									}),
 									ctx.context.secret,
 									cookie.attributes,
 								);
 							}
-						}
-
-						if (!ctx.context.newSession?.session) {
 							return;
 						}
 
-						const transferCookie = await getSignedCookie(ctx, cookie.name);
+						const transferCookie =
+							directQuery && isAuthEntryPath
+								? null
+								: await getSignedCookie(ctx, cookie.name);
+						const parsedCookie = transferSchema.safeParse(
+							transferCookie ? safeJSONParse(transferCookie) : null,
+						);
+						const transferPayload =
+							parsedCookie.success && parsedCookie.data.expiresAt > Date.now()
+								? parsedCookie.data
+								: directQuery;
+						if (
+							!transferPayload ||
+							transferPayload.client_id !== opts.clientID
+						) {
+							if (transferCookie !== null) {
+								ctx.setCookie(cookie.name, "", {
+									...cookie.attributes,
+									maxAge: 0,
+								});
+							}
+							return;
+						}
+						if (
+							"userId" in transferPayload &&
+							transferPayload.userId &&
+							transferPayload.userId !== sourceSession.user.id
+						) {
+							ctx.setCookie(cookie.name, "", {
+								...cookie.attributes,
+								maxAge: 0,
+							});
+							return;
+						}
+
+						const identifier = await handleTransfer(
+							ctx,
+							transferPayload,
+							sourceSession,
+						);
+						if (identifier === null) {
+							return;
+						}
 						ctx.setCookie(cookie.name, "", {
 							...cookie.attributes,
 							maxAge: 0,
 						});
-						let transferPayload: z.infer<typeof querySchema> | null = null;
-						if (!!transferCookie) {
-							const stored = querySchema.safeParse(
-								safeJSONParse(transferCookie),
-							);
-							if (stored.success) {
-								transferPayload = stored.data;
-							}
-						} else {
-							const query = querySchema.safeParse(ctx.query);
-							if (query.success && query.data.client_id === opts.clientID) {
-								transferPayload = query.data;
-							}
-						}
-						if (!transferPayload) {
-							return;
-						}
-
-						const identifier = await handleTransfer(ctx, transferPayload);
-						if (identifier === null) {
+						if (isAPIError(returned)) {
 							return;
 						}
 
 						return ctx.json({
-							...(ctx.context.returned ?? {}),
+							...(returned && typeof returned === "object" ? returned : {}),
 							electron_authorization_code: identifier,
 						});
 					}),
@@ -214,6 +288,15 @@ export const electron = (options?: ElectronOptions | undefined) => {
 				handleTransfer,
 			}),
 		},
+		rateLimit: [
+			{
+				pathMatcher(path) {
+					return path === "/electron/init-oauth-proxy";
+				},
+				window: 10,
+				max: 3,
+			},
+		],
 		options: opts,
 		$ERROR_CODES: ELECTRON_ERROR_CODES,
 	} satisfies BetterAuthPlugin;

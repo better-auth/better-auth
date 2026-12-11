@@ -137,5 +137,36 @@ describe("toZodSchema", () => {
 
 			expect(schema.safeParse({ name: null }).success).toBe(false);
 		});
+
+		it("should allow omitting a required client field that has a defaultValue", () => {
+			const schema = toZodSchema({
+				fields: {
+					department: {
+						type: "string",
+						required: true,
+						defaultValue: "engineering",
+					},
+				},
+				isClientSide: true,
+			});
+
+			expect(schema.parse({})).toEqual({});
+			expect(schema.parse({ department: "sales" })).toEqual({
+				department: "sales",
+			});
+			expect(schema.safeParse({ department: null }).success).toBe(false);
+			expectTypeOf<
+				FieldAttributeToSchema<
+					{ type: "string"; required: true; defaultValue: "engineering" },
+					true
+				>
+			>().toEqualTypeOf<z.ZodOptional<z.ZodString>>();
+			expectTypeOf<
+				FieldAttributeToSchema<
+					{ type: "string"; required: true; defaultValue: undefined },
+					true
+				>
+			>().toEqualTypeOf<z.ZodString>();
+		});
 	});
 });

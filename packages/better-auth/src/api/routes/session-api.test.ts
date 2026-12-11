@@ -1,10 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { GenericEndpointContext } from "@better-auth/core";
-import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	createAuthEndpoint,
+	createAuthMiddleware,
+} from "@better-auth/core/api";
 import {
 	runWithEndpointContext,
 	runWithRequestState,
 } from "@better-auth/core/context";
+import { APIError } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { base64Url } from "@better-auth/utils/base64";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
@@ -3264,6 +3268,107 @@ describe("get-session cache headers", async () => {
 		expect(res.status).toBe(200);
 		expect(res.headers.get("cache-control")).toBeNull();
 	});
+
+	it("sets no-store headers on /get-session handler errors and before-hook short-circuits", async () => {
+		const shortCircuitPlugin = {
+			id: "short-circuit-get-session",
+			hooks: {
+				before: [
+					{
+						matcher: (ctx: { path?: string }) => ctx.path === "/get-session",
+						handler: createAuthMiddleware(async (ctx) => {
+							if (ctx.headers?.get("x-short-circuit") === "1") {
+								return {
+									session: { token: "synthetic-token" },
+									user: { id: "u1" },
+								};
+							}
+							if (ctx.headers?.get("x-short-circuit") === "error") {
+								return ctx.error(
+									"TOO_MANY_REQUESTS",
+									{ message: "slow down" },
+									{ "Retry-After": "60" },
+								);
+							}
+							if (ctx.headers?.get("x-short-circuit") === "redirect") {
+								ctx.setCookie("short_cookie", "1");
+								return ctx.redirect("/after-hook");
+							}
+						}),
+					},
+				],
+			},
+		};
+		const { auth } = await getTestInstance({
+			plugins: [shortCircuitPlugin],
+		});
+
+		const errRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				method: "POST",
+			}),
+		);
+		expect(errRes.status).toBe(405);
+		expect(errRes.headers.get("cache-control")).toBe("no-store");
+		expect(errRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "1" },
+			}),
+		);
+		expect(shortRes.status).toBe(200);
+		expect(await shortRes.json()).toEqual({
+			session: { token: "synthetic-token" },
+			user: { id: "u1" },
+		});
+		expect(shortRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortErrRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "error" },
+			}),
+		);
+		expect(shortErrRes.status).toBe(429);
+		expect(shortErrRes.headers.get("retry-after")).toBe("60");
+		expect(shortErrRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortErrRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortRedirectRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "redirect" },
+			}),
+		);
+		expect(shortRedirectRes.status).toBe(302);
+		expect(shortRedirectRes.headers.get("location")).toBe("/after-hook");
+		expect(shortRedirectRes.headers.getSetCookie()).toEqual(["short_cookie=1"]);
+		expect(shortRedirectRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortRedirectRes.headers.get("pragma")).toBe("no-cache");
+	});
+});
+
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+ */
+describe("list-sessions cache headers", () => {
+	it("sets no-store headers on GET /list-sessions", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance();
+		const { headers } = await signInWithTestUser();
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/list-sessions", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+
+		expect(res.status).toBe(200);
+		const sessions = (await res.json()) as { token?: string }[];
+		expect(sessions.length).toBeGreaterThan(0);
+		expect(sessions[0]?.token).toBeTruthy();
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("pragma")).toBe("no-cache");
+	});
 });
 
 describe("revoke-other-sessions pagination and veto handling", () => {
@@ -3456,9 +3561,291 @@ describe("revoke-other-sessions pagination and veto handling", () => {
 			fetchOptions: { headers },
 		});
 		expect(response.error).not.toBeNull();
+		expect(response.error?.status).toBe(500);
+		expect(response.error?.code).toBe("INTERNAL_SERVER_ERROR");
+		expect(response.error?.message).toBe("Internal Server Error");
+		expect(JSON.stringify(response.error)).not.toContain("delete hook failure");
 		// Even though the first session threw, the subsequent other session was still revoked.
 		expect(await internalAdapter.findSession(survivingToken)).toBeNull();
 		expect(await internalAdapter.findSession(failingToken)).not.toBeNull();
 		expect(await auth.api.getSession({ headers })).not.toBeNull();
+	});
+
+	it("redacts single and multiple adapter errors in revoke-other-sessions while logging them internally", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: {
+				level: "error",
+				log(level, message, ...args) {
+					if (level === "error") {
+						loggedErrors.push({ message, args });
+					}
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		for (const token of ["fail-other-1", "fail-other-2"]) {
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
+
+		const originalDelete = adapter.delete.bind(adapter);
+		let failTokens = new Set(["fail-other-1"]);
+		vi.spyOn(adapter, "delete").mockImplementation(async (input) => {
+			if (
+				input.model === "session" &&
+				input.where.some(
+					(clause) =>
+						clause.field === "token" &&
+						typeof clause.value === "string" &&
+						failTokens.has(clause.value),
+				)
+			) {
+				throw new Error("FATAL: relation session_secret_idx corrupted");
+			}
+			return originalDelete(input);
+		});
+
+		// Single adapter failure logs the Error and returns redacted 500
+		const singleRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(singleRes.status).toBe(500);
+		const singleBody = await singleRes.text();
+		expect(JSON.parse(singleBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(singleBody).not.toContain("session_secret_idx");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect(loggedErrors[0]?.args[0]).not.toBeInstanceOf(AggregateError);
+
+		await expect(
+			auth.api.revokeOtherSessions({ headers }),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: expect.any(Error),
+		});
+
+		// Multiple adapter failures log AggregateError and return redacted 500
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "fail-other-2",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		failTokens = new Set(["fail-other-1", "fail-other-2"]);
+		loggedErrors.length = 0;
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(res.status).toBe(500);
+		const bodyText = await res.text();
+		expect(JSON.parse(bodyText)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(bodyText).not.toContain("session_secret_idx");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(AggregateError);
+
+		loggedErrors.length = 0;
+		await expect(
+			auth.api.revokeOtherSessions({ headers }),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: expect.any(AggregateError),
+		});
+
+		const asResponse = await auth.api.revokeOtherSessions({
+			headers,
+			asResponse: true,
+		});
+		expect(asResponse.status).toBe(500);
+		expect(await asResponse.json()).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+	});
+
+	it("redacts adapter failures during revoke-session lookup and list-sessions while preserving server cause", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: {
+				level: "error",
+				log(level, message, ...args) {
+					if (level === "error") {
+						loggedErrors.push({ message, args });
+					}
+				},
+			},
+		});
+		const { headers } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+
+		const originalFindOne = adapter.findOne.bind(adapter);
+		vi.spyOn(adapter, "findOne").mockImplementation(async (input) => {
+			if (
+				input.model === "session" &&
+				input.where.some(
+					(clause) =>
+						clause.field === "token" && clause.value === "lookup-fail",
+				)
+			) {
+				throw new Error("FATAL: relation session_lookup_idx corrupted");
+			}
+			return originalFindOne(input);
+		});
+
+		const revokeRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-session", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ token: "lookup-fail" }),
+			}),
+		);
+		expect(revokeRes.status).toBe(500);
+		const revokeBody = await revokeRes.text();
+		expect(JSON.parse(revokeBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(revokeBody).not.toContain("session_lookup_idx");
+		expect(loggedErrors).toHaveLength(1);
+
+		const originalFindMany = adapter.findMany.bind(adapter);
+		const listErr = new Error("FATAL: relation session_list_idx corrupted");
+		vi.spyOn(adapter, "findMany").mockImplementation(async (input) => {
+			if (input.model === "session") {
+				throw listErr;
+			}
+			return originalFindMany(input);
+		});
+
+		loggedErrors.length = 0;
+		const listRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/list-sessions", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(listRes.status).toBe(500);
+		const listBody = await listRes.text();
+		expect(JSON.parse(listBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(listBody).not.toContain("session_list_idx");
+		expect(loggedErrors).toHaveLength(1);
+
+		await expect(auth.api.listSessions({ headers })).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: listErr,
+		});
+	});
+
+	it("preserves APIError status and body thrown by session delete hooks across revoke endpoints", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async () => {
+							throw new APIError("FORBIDDEN", {
+								code: "REVOCATION_BLOCKED",
+								message: "Revocation blocked",
+							});
+						},
+					},
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+		const future = new Date(Date.now() + 3_600_000);
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "hook-blocked-other-session",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const cookie = headers.get("cookie") || "";
+		const revokeOne = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-session", {
+				method: "POST",
+				headers: { "content-type": "application/json", cookie },
+				body: JSON.stringify({ token: "hook-blocked-other-session" }),
+			}),
+		);
+		expect(revokeOne.status).toBe(403);
+		expect(await revokeOne.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
+
+		const revokeAll = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-sessions", {
+				method: "POST",
+				headers: { cookie },
+			}),
+		);
+		expect(revokeAll.status).toBe(403);
+		expect(await revokeAll.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
+
+		const revokeOther = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie },
+			}),
+		);
+		expect(revokeOther.status).toBe(403);
+		expect(await revokeOther.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
 	});
 });

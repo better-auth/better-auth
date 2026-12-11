@@ -47,6 +47,10 @@ import {
 	parseUserOutput,
 } from "./schema";
 import {
+	hydrateVerification,
+	verifyVerificationAttempt,
+} from "./verification-attempt";
+import {
 	getStorageOption,
 	processIdentifier,
 } from "./verification-token-storage";
@@ -1843,27 +1847,11 @@ export const createInternalAdapter = (
 
 			// After a JSON round-trip `expiresAt` arrives as a string, so coerce
 			// it back to a valid `Date` to match what the DB adapter returns.
-			const hydrateCachedVerification = (raw: unknown): Verification | null => {
-				if (!raw) return null;
-				const candidate =
-					typeof raw === "string"
-						? safeJSONParse<Verification>(raw)
-						: typeof raw === "object"
-							? (raw as Verification)
-							: null;
-				if (!candidate) return null;
-				const expiresAt = new Date(candidate.expiresAt);
-				if (!Number.isFinite(expiresAt.getTime())) return null;
-				return { ...candidate, expiresAt };
-			};
-
 			let consumed: Verification | null = null;
 
 			if (secondaryStorage && !options.verification?.storeInDatabase) {
 				const consumeCacheKey = async (key: string) => {
-					return hydrateCachedVerification(
-						await secondaryStorage.getAndDelete(key),
-					);
+					return hydrateVerification(await secondaryStorage.getAndDelete(key));
 				};
 
 				for (const stored of identifiersToTry) {
@@ -1947,6 +1935,28 @@ export const createInternalAdapter = (
 			// invalid, so callers can rely on a non-null return meaning "valid".
 			if (!consumed || consumed.expiresAt < new Date()) return null;
 			return consumed;
+		},
+		verifyVerificationValue: async (identifier, verifyOptions) => {
+			const storageOption = getStorageOption(
+				identifier,
+				options.verification?.storeIdentifier,
+			);
+			const storedIdentifier = await processIdentifier(
+				identifier,
+				storageOption,
+			);
+			return verifyVerificationAttempt(
+				{
+					adapter,
+					hooks: { consumeOneWithHooks, updateWithHooks },
+					secondaryStorage,
+					storeInDatabase: options.verification?.storeInDatabase,
+				},
+				storageOption && storageOption !== "plain"
+					? [storedIdentifier, identifier]
+					: [storedIdentifier],
+				verifyOptions,
+			);
 		},
 		/**
 		 * First-writer-wins create keyed by a deterministic primary key derived

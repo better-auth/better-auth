@@ -4,6 +4,7 @@ import {
 	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { isDevelopment } from "@better-auth/core/env";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
@@ -14,11 +15,16 @@ import { cleanupRecordWithoutTransaction } from "../../db/cleanup";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
 import { assertCredentialLinkAuthority } from "../../utils/credential-link";
+import {
+	applyGenericResponseFloor,
+	encodeCallbackURL,
+} from "../../utils/generic-response";
 import { isAPIError } from "../../utils/is-api-error";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
 } from "../../utils/password";
+import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { safeCloneRequest } from "../../utils/request";
 import { formCsrfMiddleware } from "../middlewares/origin-check";
 import { createEmailVerificationToken } from "./email-verification";
@@ -189,300 +195,368 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			},
 		},
 		async (ctx) => {
-			return runWithTransaction(ctx.context.adapter, async () => {
-				if (
-					!ctx.context.options.emailAndPassword?.enabled ||
-					ctx.context.options.emailAndPassword?.disableSignUp
-				) {
-					throw APIError.from("BAD_REQUEST", {
-						message: "Email and password sign up is not enabled",
-						code: "EMAIL_PASSWORD_SIGN_UP_DISABLED",
-					});
-				}
-				const body = ctx.body as any as User & {
-					password: string;
-					callbackURL?: string | undefined;
-					rememberMe?: boolean | undefined;
-				} & {
-					[key: string]: any;
-				};
-				const {
+			if (
+				!ctx.context.options.emailAndPassword?.enabled ||
+				ctx.context.options.emailAndPassword?.disableSignUp
+			) {
+				throw APIError.from("BAD_REQUEST", {
+					message: "Email and password sign up is not enabled",
+					code: "EMAIL_PASSWORD_SIGN_UP_DISABLED",
+				});
+			}
+			const body = ctx.body as any as User & {
+				password: string;
+				callbackURL?: string | undefined;
+				rememberMe?: boolean | undefined;
+			} & {
+				[key: string]: any;
+			};
+			const {
+				name,
+				email,
+				password,
+				image,
+				callbackURL: rawCallbackURL,
+				rememberMe,
+				...rest
+			} = body;
+			const isValidEmail = z.email().safeParse(email);
+
+			if (!isValidEmail.success || isPlaceholderEmail(email)) {
+				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
+			}
+
+			if (!password || typeof password !== "string") {
+				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_PASSWORD);
+			}
+
+			assertPasswordNotTooShort(ctx, password);
+			assertPasswordNotTooLong(ctx, password);
+			const shouldSendVerificationEmail =
+				ctx.context.options.emailVerification?.sendOnSignUp ??
+				ctx.context.options.emailAndPassword.requireEmailVerification;
+			const sendVerificationEmail =
+				ctx.context.options.emailVerification?.sendVerificationEmail;
+			if (shouldSendVerificationEmail && sendVerificationEmail) {
+				assertCredentialLinkAuthority(ctx.context);
+			}
+			const encodedCallbackURL = encodeCallbackURL(
+				rawCallbackURL,
+				"/",
+				BASE_ERROR_CODES.INVALID_CALLBACK_URL,
+			);
+			const shouldReturnGenericDuplicateResponse =
+				ctx.context.options.emailAndPassword.requireEmailVerification ||
+				ctx.context.options.emailAndPassword.autoSignIn === false;
+			const shouldSkipAutoSignIn =
+				ctx.context.options.emailAndPassword.autoSignIn === false ||
+				shouldReturnGenericDuplicateResponse;
+			const additionalUserFields = parseUserInput(
+				ctx.context.options,
+				rest,
+				"create",
+			);
+			const normalizedEmail = email.toLowerCase();
+
+			// The opaque success returned when an email already exists. Reused
+			// for gate rejections under the same mode so that an existing email
+			// and a policy-rejected one are indistinguishable from a fresh
+			// sign-up, closing an account-enumeration channel.
+			const buildGenericDuplicateResponse = () => {
+				const now = new Date();
+				const generatedId =
+					ctx.context.generateId({ model: "user" }) || generateId();
+				const coreFields = {
 					name,
-					email,
-					password,
-					image,
-					callbackURL: _callbackURL,
-					rememberMe,
-					...rest
-				} = body;
-				const isValidEmail = z.email().safeParse(email);
-
-				if (!isValidEmail.success) {
-					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
-				}
-
-				if (!password || typeof password !== "string") {
-					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_PASSWORD);
-				}
-
-				assertPasswordNotTooShort(ctx, password);
-				assertPasswordNotTooLong(ctx, password);
-				const shouldSendVerificationEmail =
-					ctx.context.options.emailVerification?.sendOnSignUp ??
-					ctx.context.options.emailAndPassword.requireEmailVerification;
-				const sendVerificationEmail =
-					ctx.context.options.emailVerification?.sendVerificationEmail;
-				if (shouldSendVerificationEmail && sendVerificationEmail) {
-					assertCredentialLinkAuthority(ctx.context);
-				}
-				const shouldReturnGenericDuplicateResponse =
-					ctx.context.options.emailAndPassword.requireEmailVerification ||
-					ctx.context.options.emailAndPassword.autoSignIn === false;
-				const shouldSkipAutoSignIn =
-					ctx.context.options.emailAndPassword.autoSignIn === false ||
-					shouldReturnGenericDuplicateResponse;
-				const additionalUserFields = parseUserInput(
-					ctx.context.options,
-					rest,
-					"create",
-				);
-				const normalizedEmail = email.toLowerCase();
-
-				// The opaque success returned when an email already exists. Reused
-				// for gate rejections under the same mode so that an existing email
-				// and a policy-rejected one are indistinguishable from a fresh
-				// sign-up, closing an account-enumeration channel.
-				const buildGenericDuplicateResponse = () => {
-					const now = new Date();
-					const generatedId =
-						ctx.context.generateId({ model: "user" }) || generateId();
-					const coreFields = {
-						name,
-						email: normalizedEmail,
-						emailVerified: false,
-						image: image ?? null,
-						createdAt: now,
-						updatedAt: now,
-					};
-
-					const customSyntheticUser =
-						ctx.context.options.emailAndPassword?.customSyntheticUser;
-
-					let syntheticUser: Record<string, unknown>;
-					if (customSyntheticUser) {
-						// Extract only user-defined additionalFields (not plugin fields)
-						const additionalFieldKeys = Object.keys(
-							ctx.context.options.user?.additionalFields ?? {},
-						);
-						const additionalFields: Record<string, unknown> = {};
-						for (const key of additionalFieldKeys) {
-							if (key in additionalUserFields) {
-								additionalFields[key] = additionalUserFields[key];
-							}
-						}
-						const customResult = customSyntheticUser({
-							coreFields,
-							additionalFields,
-							id: generatedId,
-						});
-						syntheticUser = buildSyntheticUserOutput(
-							ctx.context.options,
-							customResult,
-						);
-					} else {
-						syntheticUser = buildSyntheticUserOutput(ctx.context.options, {
-							...coreFields,
-							...additionalUserFields,
-							id: generatedId,
-						});
-					}
-
-					return ctx.json({
-						token: null,
-						user: parseUserOutput(
-							ctx.context.options,
-							syntheticUser as User,
-						) as User<O["user"], O["plugins"]>,
-					});
+					email: normalizedEmail,
+					emailVerified: false,
+					image: image ?? null,
+					createdAt: now,
+					updatedAt: now,
 				};
 
-				const dbUser =
-					await ctx.context.internalAdapter.findUserByEmail(normalizedEmail);
-				if (dbUser?.user) {
-					ctx.context.logger.info(
-						`Sign-up attempt for existing email: ${email}`,
+				const customSyntheticUser =
+					ctx.context.options.emailAndPassword?.customSyntheticUser;
+
+				let syntheticUser: Record<string, unknown>;
+				if (customSyntheticUser) {
+					// Extract only user-defined additionalFields (not plugin fields)
+					const additionalFieldKeys = Object.keys(
+						ctx.context.options.user?.additionalFields ?? {},
 					);
-					if (shouldReturnGenericDuplicateResponse) {
+					const additionalFields: Record<string, unknown> = {};
+					for (const key of additionalFieldKeys) {
+						if (key in additionalUserFields) {
+							additionalFields[key] = additionalUserFields[key];
+						}
+					}
+					const customResult = customSyntheticUser({
+						coreFields,
+						additionalFields,
+						id: generatedId,
+					});
+					syntheticUser = buildSyntheticUserOutput(
+						ctx.context.options,
+						customResult,
+					);
+				} else {
+					syntheticUser = buildSyntheticUserOutput(ctx.context.options, {
+						...coreFields,
+						...additionalUserFields,
+						id: generatedId,
+					});
+				}
+
+				return ctx.json({
+					token: null,
+					user: parseUserOutput(
+						ctx.context.options,
+						syntheticUser as User,
+					) as User<O["user"], O["plugins"]>,
+				});
+			};
+
+			const createUserUniqueViolation = Symbol("createUserUniqueViolation");
+			const isCreateUserUniqueViolation = (
+				error: unknown,
+			): error is Error & { cause: unknown } =>
+				error instanceof Error && createUserUniqueViolation in error;
+			const runOnExistingUserSignUp = async (
+				existingUser: User,
+				deferToAfterTransaction: boolean,
+			) => {
+				const onExistingUserSignUp =
+					ctx.context.options.emailAndPassword?.onExistingUserSignUp;
+				if (!onExistingUserSignUp) {
+					return;
+				}
+				const request = safeCloneRequest(ctx.request);
+				const dispatch = async () => {
+					await ctx.context.runInBackgroundOrAwait(
+						onExistingUserSignUp({ user: existingUser }, request),
+					);
+				};
+				const onError = (error: unknown) =>
+					ctx.context.logger.error(
+						"Failed to run onExistingUserSignUp after sign-up",
+						error,
+					);
+				if (deferToAfterTransaction) {
+					await queueAfterTransactionHook(dispatch, { onError });
+					return;
+				}
+				try {
+					await dispatch();
+				} catch (error) {
+					onError(error);
+				}
+			};
+			const executeSignUp = async () => {
+				try {
+					return await runWithTransaction(ctx.context.adapter, async () => {
+						const dbUser =
+							await ctx.context.internalAdapter.findUserByEmail(
+								normalizedEmail,
+							);
+						if (dbUser?.user) {
+							ctx.context.logger.info(
+								`Sign-up attempt for existing email: ${email}`,
+							);
+							if (shouldReturnGenericDuplicateResponse) {
+								/**
+								 * Hash the password to reduce timing differences
+								 * between existing and non-existing emails.
+								 */
+								await ctx.context.password.hash(password);
+								await runOnExistingUserSignUp(dbUser.user, true);
+								return buildGenericDuplicateResponse();
+							}
+							throw APIError.from(
+								"UNPROCESSABLE_ENTITY",
+								BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL,
+							);
+						}
 						/**
-						 * Hash the password to reduce timing differences
-						 * between existing and non-existing emails.
+						 * Hash the password
+						 *
+						 * This is done prior to creating the user
+						 * to ensure that any plugin that
+						 * may break the hashing should break
+						 * before the user is created.
 						 */
-						await ctx.context.password.hash(password);
-						const onExistingUserSignUp =
-							ctx.context.options.emailAndPassword?.onExistingUserSignUp;
-						if (onExistingUserSignUp) {
+						const hash = await ctx.context.password.hash(password);
+						let createdUser: User;
+						try {
+							createdUser = await ctx.context.internalAdapter.createUser(
+								{
+									email: normalizedEmail,
+									name,
+									image,
+									...additionalUserFields,
+									emailVerified: false,
+								},
+								{ method: "email-password" },
+							);
+							if (!createdUser) {
+								if (shouldReturnGenericDuplicateResponse) {
+									return buildGenericDuplicateResponse();
+								}
+								throw APIError.from(
+									"BAD_REQUEST",
+									BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+								);
+							}
+						} catch (e) {
+							if (isAPIError(e)) {
+								// Under generic-duplicate mode, a gate rejection (403) returns the
+								// same opaque success as an existing email to prevent account
+								// enumeration.
+								if (
+									e.statusCode === 403 &&
+									shouldReturnGenericDuplicateResponse
+								) {
+									return buildGenericDuplicateResponse();
+								}
+								throw e;
+							}
+							if (isUniqueViolation(e)) {
+								throw Object.assign(new Error("unique violation"), {
+									[createUserUniqueViolation]: true as const,
+									cause: e,
+								});
+							}
+							if (isDevelopment()) {
+								ctx.context.logger.error("Failed to create user", e);
+							}
+							ctx.context.logger?.error("Failed to create user", e);
+							throw APIError.from(
+								"UNPROCESSABLE_ENTITY",
+								BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+							);
+						}
+						const createdAccount =
+							await ctx.context.internalAdapter.linkAccount({
+								userId: createdUser.id,
+								providerId: "credential",
+								accountId: createdUser.id,
+								password: hash,
+							});
+						if (!createdAccount) {
+							await cleanupRecordWithoutTransaction(
+								ctx.context.adapter,
+								"user",
+								createdUser.id,
+							);
+							throw APIError.from(
+								"BAD_REQUEST",
+								BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+							);
+						}
+						if (shouldSendVerificationEmail && sendVerificationEmail) {
 							const request = safeCloneRequest(ctx.request);
 							await queueAfterTransactionHook(
 								async () => {
+									const token = await createEmailVerificationToken(
+										ctx.context.secret,
+										createdUser.email,
+										undefined,
+										ctx.context.options.emailVerification?.expiresIn,
+										{ userId: createdUser.id },
+									);
+									const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${encodedCallbackURL}`;
 									await ctx.context.runInBackgroundOrAwait(
-										onExistingUserSignUp({ user: dbUser.user }, request),
+										sendVerificationEmail(
+											{ user: createdUser, url, token },
+											request,
+										),
 									);
 								},
 								{
 									onError: (error) =>
 										ctx.context.logger.error(
-											"Failed to run onExistingUserSignUp after sign-up",
+											"Failed to send the sign-up verification email",
 											error,
 										),
 								},
 							);
 						}
-						return buildGenericDuplicateResponse();
-					}
-					throw APIError.from(
-						"UNPROCESSABLE_ENTITY",
-						BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL,
-					);
-				}
-				/**
-				 * Hash the password
-				 *
-				 * This is done prior to creating the user
-				 * to ensure that any plugin that
-				 * may break the hashing should break
-				 * before the user is created.
-				 */
-				const hash = await ctx.context.password.hash(password);
-				let createdUser: User;
-				try {
-					createdUser = await ctx.context.internalAdapter.createUser(
-						{
-							email: normalizedEmail,
-							name,
-							image,
-							...additionalUserFields,
-							emailVerified: false,
-						},
-						{ method: "email-password" },
-					);
-					if (!createdUser) {
+
+						if (shouldSkipAutoSignIn) {
+							const normalizedUser = buildSyntheticUserOutput(
+								ctx.context.options,
+								createdUser as unknown as Record<string, unknown>,
+							) as User;
+							return ctx.json({
+								token: null,
+								user: parseUserOutput(
+									ctx.context.options,
+									normalizedUser,
+								) as User<O["user"], O["plugins"]>,
+							});
+						}
+
+						const session = await ctx.context.internalAdapter.createSession(
+							createdUser.id,
+							rememberMe === false,
+							undefined,
+							undefined,
+							{ deferSecondaryStorageWrites: true },
+						);
+						if (!session) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								BASE_ERROR_CODES.FAILED_TO_CREATE_SESSION,
+							);
+						}
+						await setSessionCookie(
+							ctx,
+							{
+								session,
+								user: createdUser,
+							},
+							rememberMe === false,
+						);
+						return ctx.json({
+							token: session.token,
+							user: parseUserOutput(ctx.context.options, createdUser) as User<
+								O["user"],
+								O["plugins"]
+							>,
+						});
+					});
+				} catch (e) {
+					if (isCreateUserUniqueViolation(e)) {
+						const racedUser =
+							await ctx.context.internalAdapter.findUserByEmail(
+								normalizedEmail,
+							);
+						if (racedUser?.user) {
+							if (shouldReturnGenericDuplicateResponse) {
+								await runOnExistingUserSignUp(racedUser.user, false);
+								return buildGenericDuplicateResponse();
+							}
+							throw APIError.from(
+								"UNPROCESSABLE_ENTITY",
+								BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL,
+							);
+						}
+						if (isDevelopment()) {
+							ctx.context.logger.error("Failed to create user", e.cause);
+						}
+						ctx.context.logger?.error("Failed to create user", e.cause);
 						throw APIError.from(
-							"BAD_REQUEST",
+							"UNPROCESSABLE_ENTITY",
 							BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
 						);
 					}
-				} catch (e) {
-					if (isAPIError(e)) {
-						// Under generic-duplicate mode, a gate rejection (403) returns the
-						// same opaque success as an existing email to prevent account
-						// enumeration.
-						if (e.statusCode === 403 && shouldReturnGenericDuplicateResponse) {
-							return buildGenericDuplicateResponse();
-						}
-						throw e;
-					}
-					if (isDevelopment()) {
-						ctx.context.logger.error("Failed to create user", e);
-					}
-					ctx.context.logger?.error("Failed to create user", e);
-					throw APIError.from(
-						"UNPROCESSABLE_ENTITY",
-						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-					);
+					throw e;
 				}
-				if (!createdUser) {
-					throw APIError.from(
-						"UNPROCESSABLE_ENTITY",
-						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-					);
-				}
-				const createdAccount = await ctx.context.internalAdapter.linkAccount({
-					userId: createdUser.id,
-					providerId: "credential",
-					accountId: createdUser.id,
-					password: hash,
-				});
-				if (!createdAccount) {
-					await cleanupRecordWithoutTransaction(
-						ctx.context.adapter,
-						"user",
-						createdUser.id,
-					);
-					throw APIError.from(
-						"BAD_REQUEST",
-						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-					);
-				}
-				if (shouldSendVerificationEmail && sendVerificationEmail) {
-					const callbackURL = body.callbackURL
-						? encodeURIComponent(body.callbackURL)
-						: encodeURIComponent("/");
-					const request = safeCloneRequest(ctx.request);
-					await queueAfterTransactionHook(
-						async () => {
-							const token = await createEmailVerificationToken(
-								ctx.context.secret,
-								createdUser.email,
-								undefined,
-								ctx.context.options.emailVerification?.expiresIn,
-								{ userId: createdUser.id },
-							);
-							const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
-							await ctx.context.runInBackgroundOrAwait(
-								sendVerificationEmail(
-									{ user: createdUser, url, token },
-									request,
-								),
-							);
-						},
-						{
-							onError: (error) =>
-								ctx.context.logger.error(
-									"Failed to send the sign-up verification email",
-									error,
-								),
-						},
-					);
-				}
+			};
 
-				if (shouldSkipAutoSignIn) {
-					return ctx.json({
-						token: null,
-						user: parseUserOutput(ctx.context.options, createdUser) as User<
-							O["user"],
-							O["plugins"]
-						>,
-					});
-				}
-
-				const session = await ctx.context.internalAdapter.createSession(
-					createdUser.id,
-					rememberMe === false,
-					undefined,
-					undefined,
-					{ deferSecondaryStorageWrites: true },
-				);
-				if (!session) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						BASE_ERROR_CODES.FAILED_TO_CREATE_SESSION,
-					);
-				}
-				await setSessionCookie(
-					ctx,
-					{
-						session,
-						user: createdUser,
-					},
-					rememberMe === false,
-				);
-				return ctx.json({
-					token: session.token,
-					user: parseUserOutput(ctx.context.options, createdUser) as User<
-						O["user"],
-						O["plugins"]
-					>,
-				});
-			});
+			// Wrap outside the transaction so the timing floor covers persistence
+			// and queued post-commit delivery without holding a DB transaction open.
+			return shouldReturnGenericDuplicateResponse
+				? applyGenericResponseFloor(executeSignUp)
+				: executeSignUp();
 		},
 	);

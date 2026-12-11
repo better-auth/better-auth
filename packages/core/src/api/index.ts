@@ -19,8 +19,9 @@ import { isAPIError } from "../utils/is-api-error";
  * ID tokens, client secrets, device codes) must carry them.
  *
  * Set `metadata: { noStore: true }` on an endpoint and {@link createAuthEndpoint}
- * applies these to the responses its handler produces: the success body and any
- * error the handler throws. A request rejected by schema or media-type
+ * applies these to the responses its handler produces: the success body, any
+ * error the handler throws, and any response returned early by a `before` hook.
+ * A request rejected by schema or media-type
  * validation before the handler runs is not covered, and carries no credentials
  * to protect. Spread them into a hand-built `Response` or `APIError`'s headers
  * for the rare endpoint that constructs its own response.

@@ -1,7 +1,16 @@
 import { Kysely, MssqlDialect, sql } from "kysely";
 import * as Tarn from "tarn";
 import * as Tedious from "tedious";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import { verifyOneCodeConcurrently } from "./totp-single-use-suite";
 
 // Its own database, so suites that recreate `better_auth` cannot drop it mid-run.
@@ -58,6 +67,16 @@ afterAll(async () => {
  * @see https://github.com/better-auth/better-auth/issues/10387
  */
 describe("TOTP single use on SQL Server", () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		// Start of a TOTP step, so both codes the suite sends stay in the window.
+		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	it("accepts a code from only one of several concurrent sign-ins", {
 		timeout: 60_000,
 	}, async () => {

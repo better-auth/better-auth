@@ -3518,4 +3518,70 @@ describe("admin listUsers returned:false field guards and impersonateUser sessio
 			false,
 		);
 	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+	 */
+	it("sets no-store cache headers on POST /admin/list-user-sessions", async () => {
+		const { auth, signInWithTestUser, signInWithUser } = await getTestInstance(
+			{
+				plugins: [admin()],
+			},
+			{
+				clientOptions: {
+					plugins: [adminClient()],
+				},
+			},
+		);
+
+		const ctx = await auth.$context;
+		const { headers: adminHeaders, user: adminUser } =
+			await signInWithTestUser();
+		await ctx.internalAdapter.updateUser(adminUser.id, { role: "admin" });
+
+		const targetUser = await auth.api.signUpEmail({
+			body: {
+				email: "admin-nostore-target@example.com",
+				password: "password123",
+				name: "Target User",
+			},
+		});
+		const { headers: memberHeaders } = await signInWithUser(
+			"admin-nostore-target@example.com",
+			"password123",
+		);
+
+		const okRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/admin/list-user-sessions", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: adminHeaders.get("cookie") || "",
+				},
+				body: JSON.stringify({ userId: targetUser.user.id }),
+			}),
+		);
+		expect(okRes.status).toBe(200);
+		expect(okRes.headers.get("cache-control")).toBe("no-store");
+		expect(okRes.headers.get("pragma")).toBe("no-cache");
+		const okBody = (await okRes.json()) as {
+			sessions: Array<{ token: string }>;
+		};
+		expect(okBody.sessions.length).toBeGreaterThan(0);
+		expect(okBody.sessions[0]?.token).toBeTruthy();
+
+		const forbiddenRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/admin/list-user-sessions", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: memberHeaders.get("cookie") || "",
+				},
+				body: JSON.stringify({ userId: targetUser.user.id }),
+			}),
+		);
+		expect(forbiddenRes.status).toBe(403);
+		expect(forbiddenRes.headers.get("cache-control")).toBe("no-store");
+		expect(forbiddenRes.headers.get("pragma")).toBe("no-cache");
+	});
 });

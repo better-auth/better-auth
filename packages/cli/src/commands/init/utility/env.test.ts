@@ -231,15 +231,45 @@ describe("Init CLI - env utility functions", () => {
 			},
 		);
 
-		testWithTmpDir("should overwrite existing .env file", async ({ tmp }) => {
-			const envFile = path.join(tmp, ".env");
-			await fs.writeFile(envFile, "OLD_VAR=old_value");
+		testWithTmpDir(
+			"should create .env file with restrictive permissions on POSIX",
+			async ({ tmp }) => {
+				await createEnvFile(tmp, ["BETTER_AUTH_SECRET=supersecret"]);
 
-			await createEnvFile(tmp, ["NEW_VAR=new_value"]);
+				const envFile = path.join(tmp, ".env");
+				const content = await fs.readFile(envFile, "utf-8");
+				expect(content).toBe("BETTER_AUTH_SECRET=supersecret");
+				if (process.platform !== "win32") {
+					const stat = await fs.stat(envFile);
+					expect(Number(stat.mode) & 0o777).toBe(0o600);
+				}
 
-			const content = await fs.readFile(envFile, "utf-8");
-			expect(content).toBe("NEW_VAR=new_value");
-		});
+				await updateEnvFiles([envFile], ["GITHUB_CLIENT_SECRET=ghsecret"]);
+				const updated = await fs.readFile(envFile, "utf-8");
+				expect(updated).toBe(
+					"BETTER_AUTH_SECRET=supersecret\nGITHUB_CLIENT_SECRET=ghsecret",
+				);
+				if (process.platform !== "win32") {
+					const stat = await fs.stat(envFile);
+					expect(Number(stat.mode) & 0o777).toBe(0o600);
+				}
+			},
+		);
+
+		testWithTmpDir(
+			"should fail with EEXIST instead of overwriting an existing .env file",
+			async ({ tmp }) => {
+				const envFile = path.join(tmp, ".env");
+				await fs.writeFile(envFile, "OLD_VAR=old_value");
+
+				await expect(
+					createEnvFile(tmp, ["NEW_VAR=new_value"]),
+				).rejects.toMatchObject({ code: "EEXIST" });
+
+				const content = await fs.readFile(envFile, "utf-8");
+				expect(content).toBe("OLD_VAR=old_value");
+			},
+		);
 
 		testWithTmpDir("should handle empty array", async ({ tmp }) => {
 			await createEnvFile(tmp, []);

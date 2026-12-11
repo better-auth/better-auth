@@ -19,6 +19,7 @@ import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
 } from "../../utils/password";
+import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { originCheck } from "../middlewares";
 import { createEmailVerificationToken } from "./email-verification";
 import {
@@ -829,6 +830,10 @@ export const changeEmail = createAuthEndpoint(
 		}
 
 		const newEmail = ctx.body.newEmail.toLowerCase();
+
+		if (isPlaceholderEmail(newEmail)) {
+			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
+		}
 
 		if (newEmail === ctx.context.session.user.email) {
 			ctx.context.logger.warn("Email is the same");

@@ -224,4 +224,23 @@ describe("access", () => {
 			error: 'unauthorized to access resource "project"',
 		});
 	});
+
+	it("should reject prototype property names as unknown resources without throwing", () => {
+		expect(
+			role1.authorize({
+				toString: ["read"],
+			} as never),
+		).toEqual({
+			success: false,
+			error: "You are not allowed to access resource: toString",
+		});
+		expect(
+			role1.authorize({
+				constructor: ["read"],
+			} as never),
+		).toEqual({
+			success: false,
+			error: "You are not allowed to access resource: constructor",
+		});
+	});
 });

@@ -59,6 +59,12 @@ export interface McpProtectedRequestHandlerOptions {
 		 * `createDpopReplayStore(await auth.$context)` from `better-auth/oauth2`.
 		 */
 		replayStore?: DpopReplayStore;
+		/**
+		 * Require DPoP-bound access tokens and reject unbound bearer tokens.
+		 *
+		 * @default false
+		 */
+		required?: boolean;
 	};
 }
 

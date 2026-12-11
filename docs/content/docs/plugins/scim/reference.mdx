@@ -17,6 +17,7 @@ This reference describes the SCIM operations and configuration supported by `@be
 | `identity`           | `SCIMIdentity`                     | Optional. Links existing users and applies global lifecycle state.                                                                                  |
 | `projection`         | `SCIMProjection`                   | Optional. Maps Groups to roles and applies application access state.                                                                                |
 | `compatibility`      | `SCIMCompatibilityOptions`         | Optional. Enables narrow, provider-specific HTTP ingress shapes.                                                                                    |
+| `patch`              | `SCIMPatchOptions`                 | Optional. Configures aggregate PATCH limits for body size, operation count, target count, and path length.                                          |
 
 ### Connection options
 
@@ -185,7 +186,7 @@ An authenticated token without the required scope receives `403 Forbidden`. An i
 
 The SCIM base path is `/scim/v2` under your Better Auth base URL. User and Group endpoints require `Authorization: Bearer <token>`. Discovery endpoints are public.
 
-Requests with a body may use `application/scim+json` or `application/json`. Responses use `application/scim+json`. Authentication, validation, uniqueness, missing-resource, and media-type failures use the SCIM Error schema.
+Requests with a body may use `application/scim+json` or `application/json`. Responses use `application/scim+json`. User and Group endpoints authenticate the bearer token and verify its required scope before checking the media type or reading the request body. Authentication, validation, uniqueness, missing-resource, payload-size (`413 Payload Too Large`), and media-type failures use the SCIM Error schema.
 
 `POST` and `PUT` bodies must contain exactly one matching core schema URN:
 
@@ -319,7 +320,7 @@ Each `members[].value` must contain a SCIM User ID from the same connection. Mem
 
 ## Filters and pagination
 
-Collection filters accept from one to 10 equality expressions joined by `and`. Each expression uses `attribute eq "value"`. Attribute names and operators are case-insensitive, and attributes may include the core schema prefix.
+Collection filters accept up to 4,096 characters and from one to 10 equality expressions joined by `and`. Each expression uses `attribute eq "value"`. Attribute names and operators are case-insensitive, and attributes may include the core schema prefix.
 
 | Resource | Supported equality filters                                                     |
 | -------- | ------------------------------------------------------------------------------ |
@@ -335,11 +336,11 @@ Authorization: Bearer <token>
 
 Logical `or` and `not`, presence filters, comparison operators, and parentheses are not supported. Unsupported syntax returns `invalidFilter`.
 
-Pagination uses a one-based `startIndex` and a nonnegative `count`. Both collections default to `startIndex=1` and `count=100`. The server caps `count` at 100.
+Pagination uses a one-based `startIndex` and a nonnegative `count`. Both collections default to `startIndex=1` and `count=100`. The server caps `count` at 100 and rejects `startIndex` values above 100,000 with `400 Bad Request` (`scimType: "invalidValue"`). Connections with more than 100,000 resources should use filtered queries.
 
 ## Response attributes
 
-Use `attributes` or `excludedAttributes` to select response fields. Each parameter accepts a comma-separated list of case-insensitive paths, including `name.givenName`, `emails.value`, and `members.value`. The parameters cannot be combined, and `schemas` and `id` always remain in a projected resource.
+Use `attributes` or `excludedAttributes` to select response fields. Each parameter accepts a comma-separated list of up to 128 case-insensitive attribute paths (up to 256 characters per path and 8,192 characters total), including `name.givenName`, `emails.value`, and `members.value`. The parameters cannot be combined, and `schemas` and `id` always remain in a projected resource.
 
 ```http
 GET /api/auth/scim/v2/Groups?startIndex=1&count=25&excludedAttributes=members
@@ -364,6 +365,31 @@ Operations run in array order and accept case-insensitive `add`, `replace`, and 
   ]
 }
 ```
+
+### PATCH limits
+
+Better Auth enforces aggregate limits on User and Group PATCH requests. Configure `patch` when a directory sends larger single-request batches.
+
+```ts title="auth.ts"
+scim({
+  connections,
+  patch: {
+    maxDocumentBytes: 1_048_576,
+    maxOperations: 2_000,
+    maxTargets: 4_000,
+    maxPathLength: 1_024,
+  },
+});
+```
+
+| Option                   | Default     | Description                                                                                                                                                                         |
+| ------------------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `patch.maxDocumentBytes` | `1_048_576` | Maximum UTF-8 byte size of a PATCH request body (1 MiB). HTTP `POST` and `PUT` bodies use the larger of this value and 1 MiB. Exceeding this limit returns `413 Payload Too Large`. |
+| `patch.maxOperations`    | `2_000`     | Maximum number of entries in `Operations`. Exceeding this limit returns `400 Bad Request` with `scimType: "tooMany"`.                                                               |
+| `patch.maxTargets`       | `4_000`     | Maximum aggregate targeted attributes, values, or member entries across all operations. Exceeding this limit returns `400` with `scimType: "tooMany"`.                              |
+| `patch.maxPathLength`    | `1_024`     | Maximum UTF-16 code unit length of an operation `path` or pathless attribute key. Exceeding this limit returns `400` with `scimType: "invalidPath"`.                                |
+
+Every configured value must be a positive safe integer. Raising PATCH limits does not raise per-resource limits such as the 1,000-member Group cap or the 20-email User cap. When a directory exceeds a ceiling, split the update into smaller PATCH requests or raise the relevant `patch` option for trusted provisioning traffic.
 
 ### User PATCH paths
 

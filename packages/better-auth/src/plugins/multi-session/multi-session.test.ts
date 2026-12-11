@@ -486,4 +486,52 @@ describe("multi-session", async () => {
 		});
 		expect(otherAfter.data?.session.token).toBe(otherToken);
 	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+	 */
+	it("sets no-store cache headers on GET /multi-session/list-device-sessions", async () => {
+		const { auth, client, cookieSetter, testUser } = await getTestInstance(
+			{
+				plugins: [multiSession()],
+			},
+			{
+				clientOptions: {
+					plugins: [multiSessionClient()],
+				},
+			},
+		);
+
+		const headers = new Headers();
+		await client.signIn.email(testUser, {
+			onSuccess: cookieSetter(headers),
+		});
+
+		const authedRes = await auth.handler(
+			new Request(
+				"http://localhost:3000/api/auth/multi-session/list-device-sessions",
+				{
+					headers: { cookie: headers.get("cookie") || "" },
+				},
+			),
+		);
+		expect(authedRes.status).toBe(200);
+		expect(authedRes.headers.get("cache-control")).toBe("no-store");
+		expect(authedRes.headers.get("pragma")).toBe("no-cache");
+		const authedBody = (await authedRes.json()) as Array<{
+			session: { token: string };
+		}>;
+		expect(authedBody.length).toBeGreaterThan(0);
+		expect(authedBody[0]?.session.token).toBeTruthy();
+
+		const unauthedRes = await auth.handler(
+			new Request(
+				"http://localhost:3000/api/auth/multi-session/list-device-sessions",
+			),
+		);
+		expect(unauthedRes.status).toBe(200);
+		expect(unauthedRes.headers.get("cache-control")).toBe("no-store");
+		expect(unauthedRes.headers.get("pragma")).toBe("no-cache");
+		expect(await unauthedRes.json()).toEqual([]);
+	});
 });

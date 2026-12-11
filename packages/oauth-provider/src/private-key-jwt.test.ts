@@ -30,6 +30,7 @@ import {
 	isPrivateHostname,
 	verifyClientAssertion,
 } from "./utils/client-assertion";
+import { getClient } from "./utils/index";
 
 const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
 	() => true,
@@ -47,6 +48,7 @@ describe("private_key_jwt authentication", async () => {
 	const discoveryMetadataFetch = vi.fn(async () => {
 		throw new Error("managed client must not use a discovery transport");
 	});
+	const discoveryMatches = vi.fn(() => false);
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: authServerBaseUrl,
@@ -61,7 +63,7 @@ describe("private_key_jwt authentication", async () => {
 					{
 						clientDiscovery: {
 							id: "test-discovery",
-							matches: () => false,
+							matches: discoveryMatches,
 							resolve: () => null,
 							fetchClientMetadataResource: discoveryMetadataFetch,
 						},
@@ -512,7 +514,6 @@ describe("private_key_jwt authentication", async () => {
 				assertionSigningAlgorithms,
 			});
 			return {
-				logger: provider.ctx.context.logger,
 				verify: (assertion: string) =>
 					verifyClientAssertion(
 						provider.ctx,
@@ -566,56 +567,6 @@ describe("private_key_jwt authentication", async () => {
 							"unsupported assertion signing algorithm: ML-DSA-65",
 					},
 				});
-			},
-		);
-
-		/**
-		 * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
-		 */
-		it.runIf(!mlDsaSupported)(
-			"logs when the runtime's WebCrypto cannot import ML-DSA keys",
-			async () => {
-				const verifier = await createVerifier(
-					{
-						kty: "AKP",
-						alg: "ML-DSA-65",
-						pub: "public",
-					},
-					["ML-DSA-65"],
-				);
-				const logError = vi
-					.spyOn(verifier.logger, "error")
-					.mockImplementation(() => {});
-				const now = Math.floor(Date.now() / 1000);
-				// Importing the key fails before the signature is checked.
-				const assertion = [
-					{
-						alg: "ML-DSA-65",
-						kid: "pq",
-					},
-					{
-						iss: clientId,
-						sub: clientId,
-						aud: audience,
-						iat: now,
-						exp: now + 120,
-						jti: crypto.randomUUID(),
-					},
-				]
-					.map((part) =>
-						Buffer.from(JSON.stringify(part)).toString("base64url"),
-					)
-					.concat("signature")
-					.join(".");
-
-				await expect(verifier.verify(assertion)).rejects.toMatchObject({
-					body: {
-						error_description: "client assertion signature verification failed",
-					},
-				});
-				expect(logError).toHaveBeenCalledWith(
-					"oauth-provider cannot verify ML-DSA-65 client assertions because this runtime's WebCrypto does not implement it",
-				);
 			},
 		);
 	});
@@ -2413,6 +2364,225 @@ describe("private_key_jwt authentication", async () => {
 
 		expect(result.error?.status).toBeGreaterThanOrEqual(400);
 		expect(result.error?.status).toBeLessThan(500);
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc7523#section-3
+	 */
+	describe("strict sub/iss validation before client lookup", () => {
+		const signRawClaims = async (claims: Record<string, unknown>) => {
+			const now = Math.floor(Date.now() / 1000);
+			return new SignJWT({
+				aud: tokenEndpoint,
+				exp: now + 120,
+				jti: crypto.randomUUID(),
+				...claims,
+			})
+				.setProtectedHeader({ alg: "RS256", kid: "test-key-1" })
+				.sign(rsaPrivateKey);
+		};
+
+		it.each([
+			{ name: "missing sub", claims: { iss: "client-a" } },
+			{ name: "missing iss", claims: { sub: "client-a" } },
+			{ name: "empty sub and iss", claims: { sub: "", iss: "" } },
+			{ name: "numeric sub and iss", claims: { sub: 123, iss: 123 } },
+			{
+				name: "array sub and iss",
+				claims: { sub: ["client-a"], iss: ["client-a"] },
+			},
+			{
+				name: "object sub and iss",
+				claims: { sub: { $ne: null }, iss: { $ne: null } },
+			},
+			{
+				name: "sub and iss longer than 255 characters",
+				claims: { sub: "a".repeat(256), iss: "a".repeat(256) },
+			},
+			{
+				name: "mismatched sub and iss",
+				claims: { sub: "client-a", iss: "client-b" },
+			},
+		])("rejects $name before querying the database", async ({ claims }) => {
+			const authCtx = await auth.$context;
+			const findOneSpy = vi.spyOn(authCtx.adapter, "findOne");
+			discoveryMatches.mockClear();
+			const assertion = await signRawClaims(claims);
+			let responseHeaders: Headers | undefined;
+
+			const result = await client.$fetch("/oauth2/token", {
+				method: "POST",
+				body: new URLSearchParams({
+					grant_type: "client_credentials",
+					client_assertion_type: CLIENT_ASSERTION_TYPE,
+					client_assertion: assertion,
+				}),
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				onError(context) {
+					responseHeaders = context.response.headers;
+				},
+			});
+
+			expect(result.error?.status).toBe(400);
+			expect(result.error).toMatchObject({ error: "invalid_client" });
+			expect(responseHeaders?.get("WWW-Authenticate")).toBeNull();
+			expect(findOneSpy).not.toHaveBeenCalled();
+			expect(discoveryMatches).not.toHaveBeenCalled();
+		});
+
+		it("rejects body client_id mismatch before querying the database", async () => {
+			const authCtx = await auth.$context;
+			const findOneSpy = vi.spyOn(authCtx.adapter, "findOne");
+			discoveryMatches.mockClear();
+			const assertion = await signRawClaims({
+				sub: assertionClient.client_id,
+				iss: assertionClient.client_id,
+			});
+
+			const result = await client.$fetch("/oauth2/token", {
+				method: "POST",
+				body: new URLSearchParams({
+					grant_type: "client_credentials",
+					client_id: "different-client-id",
+					client_assertion_type: CLIENT_ASSERTION_TYPE,
+					client_assertion: assertion,
+				}),
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+			});
+
+			expect(result.error?.status).toBe(400);
+			expect(result.error).toMatchObject({ error: "invalid_client" });
+			expect(findOneSpy).not.toHaveBeenCalled();
+			expect(discoveryMatches).not.toHaveBeenCalled();
+		});
+
+		it("ignores non-string ids in getClient before DB lookup", async () => {
+			const authCtx = await auth.$context;
+			const findOneSpy = vi.spyOn(authCtx.adapter, "findOne");
+			const ctx = { context: authCtx } as GenericEndpointContext;
+			const opts = {
+				loginPage: "/login",
+				consentPage: "/consent",
+			} satisfies OAuthOptions<Scope[]>;
+
+			expect(
+				await getClient(ctx, opts, { $ne: null } as unknown as string),
+			).toBeNull();
+			expect(findOneSpy).not.toHaveBeenCalled();
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc7517#section-5
+	 */
+	describe("inline client JWKS bounds at registration and lookup", () => {
+		it("rejects creating a client with more than 100 keys or over 64 KiB inline jwks", async () => {
+			await expect(
+				auth.api.adminCreateOAuthClient({
+					headers,
+					body: {
+						redirect_uris: [redirectUri],
+						application_type: "native",
+						token_endpoint_auth_method: "private_key_jwt",
+						jwks: {
+							keys: Array.from({ length: 101 }, (_, i) => ({
+								...rsaPublicJwk,
+								kid: `k-${i}`,
+							})),
+						},
+					},
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				body: {
+					message: expect.stringContaining(
+						"jwks must contain at most 100 keys",
+					),
+				},
+			});
+
+			await expect(
+				auth.api.adminCreateOAuthClient({
+					headers,
+					body: {
+						redirect_uris: [redirectUri],
+						application_type: "native",
+						token_endpoint_auth_method: "private_key_jwt",
+						jwks: {
+							keys: [{ ...rsaPublicJwk, kid: "x".repeat(65 * 1024) }],
+						},
+					},
+				}),
+			).rejects.toMatchObject({
+				status: 400,
+				body: {
+					message: expect.stringContaining("jwks must not exceed 64 KiB"),
+				},
+			});
+		});
+
+		it.each([
+			{
+				name: "malformed stored JSON",
+				rawJwks: "{not-json",
+				expectedDescription:
+					"jwks must be an RFC 7517 JWK Set object with a non-empty keys array",
+			},
+			{
+				name: "stored jwks over 64 KiB",
+				rawJwks: JSON.stringify({
+					keys: [{ ...rsaPublicJwk, kid: "x".repeat(65 * 1024) }],
+				}),
+				expectedDescription: "jwks must not exceed 64 KiB",
+			},
+			{
+				name: "stored jwks with more than 100 keys",
+				rawJwks: JSON.stringify({
+					keys: Array.from({ length: 101 }, (_, i) => ({
+						kty: "OKP",
+						crv: "Ed25519",
+						x: "public-x",
+						kid: `k-${i}`,
+					})),
+				}),
+				expectedDescription: "jwks must contain at most 100 keys",
+			},
+		])(
+			"returns 400 invalid_client on $name during assertion lookup",
+			async ({ rawJwks, expectedDescription }) => {
+				const authCtx = await auth.$context;
+				const badClientId = `bad-jwks-${crypto.randomUUID()}`;
+				await authCtx.adapter.create({
+					model: "oauthClient",
+					data: {
+						clientId: badClientId,
+						redirectUris: [redirectUri],
+						tokenEndpointAuthMethod: "private_key_jwt",
+						grantTypes: ["client_credentials"],
+						jwks: rawJwks,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+				const assertion = await signAssertion({ clientId: badClientId });
+
+				const result = await client.$fetch("/oauth2/token", {
+					method: "POST",
+					body: new URLSearchParams({
+						grant_type: "client_credentials",
+						client_assertion_type: CLIENT_ASSERTION_TYPE,
+						client_assertion: assertion,
+					}),
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+				});
+
+				expect(result.error?.status).toBe(400);
+				expect(result.error).toMatchObject({
+					error: "invalid_client",
+					error_description: expectedDescription,
+				});
+			},
+		);
 	});
 
 	it("should reject assertion signed with HS256 (symmetric algorithm)", async () => {

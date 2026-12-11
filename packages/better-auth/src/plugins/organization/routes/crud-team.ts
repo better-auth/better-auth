@@ -803,6 +803,18 @@ export const setActiveTeam = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
+			const isOrgMember = await adapter.checkMembership({
+				userId: session.user.id,
+				organizationId: activeOrganizationId,
+			});
+
+			if (!isOrgMember) {
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION,
+				);
+			}
+
 			const team = await adapter.findTeamById({
 				teamId,
 				organizationId: activeOrganizationId,
