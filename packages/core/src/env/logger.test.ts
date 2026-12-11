@@ -1,3 +1,4 @@
+import { format } from "node:util";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AuthEndpointContext } from "../context";
 import { runWithEndpointContext } from "../context";
@@ -201,5 +202,56 @@ describe("logger", () => {
 		expect(log).toHaveBeenCalledWith("error", "raw\nmsg\x1b[0m", err, payload);
 		expect(log.mock.calls[0]?.[2]).toBe(err);
 		expect(log.mock.calls[0]?.[3]).toBe(payload);
+	});
+
+	/**
+	 * @see https://console.spec.whatwg.org/#formatter
+	 */
+	it("prevents printf format specifiers in messages and string args from consuming trailing arguments", () => {
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		onTestFinished(() => {
+			errorSpy.mockRestore();
+			warnSpy.mockRestore();
+		});
+
+		const consoleLogger = createLogger({ level: "debug", disableColors: true });
+		const err = new Error("failure");
+
+		// Message contains printf specifiers alongside trailing arguments
+		consoleLogger.error(
+			"user %s %d %i %f %o %O %j %c %% 100% %",
+			"trailing-value",
+			err,
+		);
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		const errorCall = errorSpy.mock.calls[0]!;
+		expect(errorCall[0]).toBe("%s");
+		expect(errorCall[1]).toContain("user %s %d %i %f %o %O %j %c %% 100% %");
+		expect(errorCall[2]).toBe("trailing-value");
+		expect(errorCall[3]).toBeInstanceOf(Error);
+		const renderedError = format(...errorCall);
+		expect(renderedError).toContain("user %s %d %i %f %o %O %j %c %% 100% %");
+		expect(renderedError).toContain("trailing-value");
+		expect(renderedError).toContain("Error: failure");
+
+		// Intermediate string argument contains printf specifiers before another argument
+		consoleLogger.warn("request failed", "path %s %d", { ok: true });
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		const warnCall = warnSpy.mock.calls[0]!;
+		expect(warnCall[0]).toBe("%s %s");
+		expect(warnCall[1]).toContain("request failed");
+		expect(warnCall[2]).toBe("path %s %d");
+		expect(warnCall[3]).toEqual({ ok: true });
+		const renderedWarn = format(...warnCall);
+		expect(renderedWarn).toContain("request failed path %s %d");
+		expect(renderedWarn).toContain("ok: true");
+
+		// Single-argument call with % keeps single-argument shape (never formatted by console)
+		warnSpy.mockClear();
+		consoleLogger.warn("progress 100% %s %c %%");
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		expect(warnSpy.mock.calls[0]).toHaveLength(1);
+		expect(warnSpy.mock.calls[0]?.[0]).toContain("progress 100% %s %c %%");
 	});
 });

@@ -5715,4 +5715,138 @@ describe("api-key storage failure redaction", async () => {
 			"internal-host:6379",
 		);
 	});
+
+	it("redacts adapter errors in deleteAllExpiredApiKeys while keeping background cleanup non-throwing", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				logger: {
+					level: "error",
+					log(level, message, ...args) {
+						if (level === "error") {
+							loggedErrors.push({ message, args });
+						}
+					},
+				},
+				plugins: [apiKey()],
+			},
+			{ clientOptions: { plugins: [apiKeyClient()] } },
+		);
+		const { headers } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+		const originalDeleteMany = adapter.deleteMany.bind(adapter);
+
+		let mode: "pass" | "reject" | "sync-throw" = "reject";
+		vi.spyOn(adapter, "deleteMany").mockImplementation((input) => {
+			if (input.model === "apikey") {
+				if (mode === "reject") {
+					return Promise.reject(
+						new Error("FATAL: postgres://db-internal:5432/prod timeout"),
+					);
+				}
+				if (mode === "sync-throw") {
+					throw new Error("FATAL: sync driver crash on internal-replica");
+				}
+			}
+			return originalDeleteMany(input);
+		});
+
+		const asyncRes = await auth.api.deleteAllExpiredApiKeys();
+		expect(asyncRes).toEqual({
+			success: false,
+			error: {
+				code: "FAILED_TO_DELETE_EXPIRED_API_KEYS",
+				message: "Failed to delete expired API keys",
+			},
+		});
+		expect(JSON.stringify(asyncRes)).not.toContain("db-internal");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"db-internal",
+		);
+
+		loggedErrors.length = 0;
+		mode = "sync-throw";
+		const syncRes = await auth.api.deleteAllExpiredApiKeys({
+			asResponse: true,
+		});
+		expect(syncRes.status).toBe(200);
+		const syncBody = await syncRes.json();
+		expect(syncBody).toEqual({
+			success: false,
+			error: {
+				code: "FAILED_TO_DELETE_EXPIRED_API_KEYS",
+				message: "Failed to delete expired API keys",
+			},
+		});
+		expect(JSON.stringify(syncBody)).not.toContain("internal-replica");
+		expect(loggedErrors).toHaveLength(1);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"internal-replica",
+		);
+
+		// Advance past the 10-second cleanup cooldown so background cleanup runs
+		// and verifies a synchronous adapter throw is caught and logged cleanly.
+		loggedErrors.length = 0;
+		const now = Date.now();
+		vi.useFakeTimers({ toFake: ["Date"], now: now + 11_000 });
+		try {
+			const listRes = await client.apiKey.list({
+				fetchOptions: { headers },
+			});
+			expect(listRes.error).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(loggedErrors).toHaveLength(1);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"internal-replica",
+		);
+	});
+});
+
+describe("api-key create response caching", () => {
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+	 */
+	it("sets no-store cache headers on POST /api-key/create responses", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [apiKey()],
+			},
+			{ clientOptions: { plugins: [apiKeyClient()] } },
+		);
+		const { headers } = await signInWithTestUser();
+
+		const okRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/create", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ name: "no-store-key" }),
+			}),
+		);
+		expect(okRes.status).toBe(200);
+		expect(okRes.headers.get("cache-control")).toBe("no-store");
+		expect(okRes.headers.get("pragma")).toBe("no-cache");
+		const okBody = (await okRes.json()) as { key?: string };
+		expect(okBody.key).toBeTruthy();
+
+		const errRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/create", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ name: "bad-key", remaining: 5 }),
+			}),
+		);
+		expect(errRes.status).toBe(400);
+		expect(errRes.headers.get("cache-control")).toBe("no-store");
+		expect(errRes.headers.get("pragma")).toBe("no-cache");
+	});
 });

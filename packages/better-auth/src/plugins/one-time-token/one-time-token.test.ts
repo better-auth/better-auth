@@ -390,4 +390,34 @@ describe("One-time token", async () => {
 			expect(ottHeader).toHaveLength(32);
 		});
 	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+	 */
+	it("sets no-store cache headers on GET /one-time-token/generate responses", async () => {
+		const { headers } = await signInWithTestUser();
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/one-time-token/generate", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(res.status).toBe(200);
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("pragma")).toBe("no-cache");
+		const body = (await res.json()) as { token?: string };
+		expect(body.token).toBeTruthy();
+
+		const restricted = await getTestInstance({
+			plugins: [oneTimeToken({ disableClientRequest: true })],
+		});
+		const restrictedSession = await restricted.signInWithTestUser();
+		const errorRes = await restricted.auth.handler(
+			new Request("http://localhost:3000/api/auth/one-time-token/generate", {
+				headers: { cookie: restrictedSession.headers.get("cookie") || "" },
+			}),
+		);
+		expect(errorRes.status).toBe(400);
+		expect(errorRes.headers.get("cache-control")).toBe("no-store");
+		expect(errorRes.headers.get("pragma")).toBe("no-cache");
+	});
 });
