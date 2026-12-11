@@ -14,7 +14,7 @@ describe("isAuthPath", () => {
 			mount: "/custom/auth",
 		},
 		{ baseURL: origin + "/", basePath: undefined, mount: "/api/auth" },
-		{ baseURL: origin, basePath: "", mount: "" },
+		{ baseURL: origin, basePath: "", mount: "/api/auth" },
 		{ baseURL: origin, basePath: "/", mount: "" },
 	])(
 		"matches endpoints on the configured mount ($baseURL, $basePath)",
@@ -28,6 +28,22 @@ describe("isAuthPath", () => {
 				expect(isAuthPath(origin + mount + "-other/page", options)).toBe(false);
 		},
 	);
+
+	it("leaves application routes to SvelteKit when basePath is empty", async () => {
+		const { auth } = await getTestInstance(
+			{ baseURL: origin, basePath: "" },
+			{ disableTestUser: true },
+		);
+		const url = new URL("/dashboard", origin);
+		const response = await svelteKitHandler({
+			auth,
+			event: { request: new Request(url), url } as RequestEvent,
+			resolve: () => new Response("dashboard"),
+			building: false,
+		});
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe("dashboard");
+	});
 
 	it("uses the environment mount behind a proxy", () => {
 		vi.stubEnv("BETTER_AUTH_URL", origin + "/custom");

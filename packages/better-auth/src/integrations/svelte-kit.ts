@@ -51,13 +51,14 @@ function matchesAuthPath(
 	options: BetterAuthOptions,
 	request?: Request,
 ) {
-	const { baseURL, basePath } = options;
+	const { baseURL } = options;
+	const basePath = options.basePath || "/api/auth";
 	const configured = isDynamicBaseURLConfig(baseURL)
 		? baseURL.fallback &&
 			resolveDynamicBaseURL(
 				baseURL,
 				request ?? new Request(requestURL.origin),
-				basePath || "/api/auth",
+				basePath,
 				options.advanced?.trustedProxyHeaders,
 			)
 		: getConfiguredBaseURL(baseURL, basePath);
@@ -68,7 +69,7 @@ function matchesAuthPath(
 		requestURL.origin !== base.origin
 	)
 		return false;
-	if (!configured) base.pathname = basePath || "/api/auth";
+	if (!configured) base.pathname = basePath;
 	return requestURL.pathname.startsWith(
 		`${trimTrailingSlashes(base.pathname)}/`,
 	);

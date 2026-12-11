@@ -399,6 +399,8 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 							ctx.context.baseURL =
 								production.origin +
 								(appPath ? appPath + configuredPath : mountPath);
+						} else {
+							ctx.context.baseURL = stripTrailingSlash(ctx.context.baseURL);
 						}
 
 						ctx.body.callbackURL = appendQueryParams(
@@ -518,6 +520,7 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 							throw redirectOnError(ctx, errorURL, "oauth_provider_not_found");
 						}
 
+						ctx.context.baseURL = stripTrailingSlash(ctx.context.baseURL);
 						const exchanged = await exchangeOAuthCallback(ctx, provider, {
 							code,
 							codeVerifier: stateData.codeVerifier,

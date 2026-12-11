@@ -210,9 +210,10 @@ describe("oauth-proxy", async () => {
 			},
 		};
 
-		async function createAccountLinkingFlow() {
+		async function createAccountLinkingFlow(basePath = "/api/auth") {
 			const preview = await getTestInstance({
 				baseURL: "http://preview.example.com",
+				basePath,
 				secret: "preview-main-secret",
 				plugins: [
 					oAuthProxy({
@@ -228,6 +229,7 @@ describe("oauth-proxy", async () => {
 			const production = await getTestInstance(
 				{
 					baseURL: "http://localhost:3000",
+					basePath,
 					secret: "production-main-secret",
 					plugins: [oAuthProxy({ secret: proxySecret })],
 					socialProviders,
@@ -283,18 +285,10 @@ describe("oauth-proxy", async () => {
 				);
 				if (!proxyCallbackURL) throw new Error("Proxy callback URL is missing");
 
-				const proxyCallback = new URL(proxyCallbackURL);
-				const callbackPath = `${proxyCallback.pathname.replace(
-					"/api/auth",
-					"",
-				)}${proxyCallback.search}`;
-				let finalRedirect: string | null = null;
-				await preview.client.$fetch(callbackPath, {
-					headers,
-					onError(context) {
-						finalRedirect = context.response.headers.get("location");
-					},
-				});
+				const completion = await preview.auth.handler(
+					new Request(proxyCallbackURL, { headers }),
+				);
+				const finalRedirect = completion.headers.get("location");
 
 				return {
 					authorizationRedirectURI,
@@ -305,6 +299,16 @@ describe("oauth-proxy", async () => {
 
 			return { completeLink, preview, user };
 		}
+
+		it("uses the same redirect URI at authorization and token exchange for a trailing-slash mount", async () => {
+			const { completeLink } = await createAccountLinkingFlow("/auth/");
+			const result = await completeLink("access-token", "openid profile");
+			expect(result.authorizationRedirectURI).toBe(
+				"http://localhost:3000/auth/callback/google",
+			);
+			expect(result.tokenRedirectURI).toBe(result.authorizationRedirectURI);
+			expect(result.finalRedirect).toBe("/settings");
+		});
 
 		it("creates and updates the provider account for the initiating user", async () => {
 			const { completeLink, preview, user } = await createAccountLinkingFlow();
