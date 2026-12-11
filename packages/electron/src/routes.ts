@@ -7,6 +7,7 @@ import { createHash } from "@better-auth/utils/hash";
 import {
 	createAuthEndpoint,
 	dispatchAuthEndpoint,
+	onRequestRateLimit,
 	sensitiveSessionMiddleware,
 	signInSocial,
 } from "better-auth/api";
@@ -254,6 +255,38 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) => {
 				throw new APIError("NOT_FOUND");
 			}
 
+			const query = {
+				client_id: opts.clientID || "electron",
+				code_challenge: ctx.query.code_challenge,
+				state: ctx.query.state,
+			};
+			const searchParams = new URLSearchParams(query);
+			const baseURL = ctx.context.baseURL.replace(/\/+$/, "");
+			const innerURL = `${baseURL}/sign-in/social?${searchParams.toString()}`;
+
+			if (ctx.request && ctx.context.rateLimit.enabled) {
+				// Enforce the canonical /sign-in/social rate-limit rule and shared
+				// bucket using the inbound request's trusted client identity before
+				// plugin onRequest hooks or endpoint dispatch run, without exposing
+				// those headers downstream.
+				const rateLimitHeaders = new Headers(ctx.request.headers);
+				rateLimitHeaders.delete("content-length");
+				rateLimitHeaders.delete("content-encoding");
+				rateLimitHeaders.delete("transfer-encoding");
+				rateLimitHeaders.set("content-type", "application/json");
+				const rateLimitResponse = await onRequestRateLimit(
+					new Request(innerURL, {
+						method: "POST",
+						headers: rateLimitHeaders,
+						body: JSON.stringify({ provider: ctx.query.provider }),
+					}),
+					ctx.context,
+				);
+				if (rateLimitResponse) {
+					return rateLimitResponse;
+				}
+			}
+
 			const sourceHeaders = ctx.headers ?? ctx.request?.headers;
 			const headers = new Headers();
 			for (const name of ALLOWED_OAUTH_INIT_HEADERS) {
@@ -263,18 +296,11 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) => {
 				}
 			}
 
-			const query = {
-				client_id: opts.clientID || "electron",
-				code_challenge: ctx.query.code_challenge,
-				state: ctx.query.state,
-			};
-			const searchParams = new URLSearchParams(query);
 			const onRequestHeaders = new Headers(headers);
 			const captchaResponse = sourceHeaders?.get("x-captcha-response");
 			if (captchaResponse) {
 				onRequestHeaders.set("x-captcha-response", captchaResponse);
 			}
-			const innerURL = `${ctx.context.baseURL}/sign-in/social?${searchParams.toString()}`;
 			let innerRequest = new Request(innerURL, {
 				method: "POST",
 				headers: onRequestHeaders,
