@@ -36,7 +36,6 @@ declare module "@better-auth/core" {
 
 export const stripe = <O extends StripeOptions>(options: O) => {
 	const client = options.stripeClient;
-	const internalCustomerLinkWrites = new Set<string>();
 
 	const subscriptionEndpoints = {
 		upgradeSubscription: upgradeSubscription(options),
@@ -355,22 +354,17 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 												};
 
 												const linkCustomerId = async (customerId: string) => {
-													if (await hasLinkedCustomer()) {
-														return false;
-													}
-													const linkKey = `${user.id}:${customerId}`;
-													internalCustomerLinkWrites.add(linkKey);
-													try {
-														await ctx.context.internalAdapter.updateUser(
-															user.id,
-															{
-																stripeCustomerId: customerId,
-															},
-														);
-														return true;
-													} finally {
-														internalCustomerLinkWrites.delete(linkKey);
-													}
+													const updated = await ctx.context.adapter.updateMany({
+														model: "user",
+														where: [
+															{ field: "id", value: user.id },
+															{ field: "stripeCustomerId", value: null },
+														],
+														update: {
+															stripeCustomerId: customerId,
+														},
+													});
+													return updated > 0;
 												};
 
 												// If user customer exists, link it to prevent duplicate creation
@@ -455,54 +449,39 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 									)
 										return;
 
-									if (
-										internalCustomerLinkWrites.has(
-											`${user.id}:${user.stripeCustomerId}`,
-										)
-									) {
-										return;
+									try {
+										// Get the user from the database to check if email actually changed
+										// The 'user' parameter here is the freshly updated user
+										// We need to check if the Stripe customer's email matches
+										const stripeCustomer = await client.customers.retrieve(
+											user.stripeCustomerId,
+										);
+
+										// Check if customer was deleted
+										if (stripeCustomer.deleted) {
+											ctx.context.logger.warn(
+												`Stripe customer ${user.stripeCustomerId} was deleted, cannot update email`,
+											);
+											return;
+										}
+
+										// If Stripe customer email doesn't match the user's current email, update it
+										if (stripeCustomer.email !== user.email) {
+											await client.customers.update(user.stripeCustomerId, {
+												email: user.email,
+											});
+											ctx.context.logger.info(
+												`Updated Stripe customer email from ${stripeCustomer.email} to ${user.email}`,
+											);
+										}
+									} catch (e: any) {
+										// Ignore errors - this is a best-effort sync
+										// Email might have been deleted or Stripe customer might not exist
+										ctx.context.logger.error(
+											`Failed to sync email to Stripe customer: ${e.message}`,
+											e,
+										);
 									}
-
-									await ctx.context.runInBackgroundOrAwait(
-										runWithEndpointContext(ctx, async () => {
-											try {
-												// Get the user from the database to check if email actually changed
-												// The 'user' parameter here is the freshly updated user
-												// We need to check if the Stripe customer's email matches
-												const stripeCustomer = await client.customers.retrieve(
-													user.stripeCustomerId!,
-												);
-
-												// Check if customer was deleted
-												if (stripeCustomer.deleted) {
-													ctx.context.logger.warn(
-														`Stripe customer ${user.stripeCustomerId} was deleted, cannot update email`,
-													);
-													return;
-												}
-
-												// If Stripe customer email doesn't match the user's current email, update it
-												if (stripeCustomer.email !== user.email) {
-													await client.customers.update(
-														user.stripeCustomerId!,
-														{
-															email: user.email,
-														},
-													);
-													ctx.context.logger.info(
-														`Updated Stripe customer email from ${stripeCustomer.email} to ${user.email}`,
-													);
-												}
-											} catch (e: any) {
-												// Ignore errors - this is a best-effort sync
-												// Email might have been deleted or Stripe customer might not exist
-												ctx.context.logger.error(
-													`Failed to sync email to Stripe customer: ${e.message}`,
-													e,
-												);
-											}
-										}),
-									);
 								},
 							},
 						},

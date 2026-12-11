@@ -422,12 +422,6 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 								BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
 							);
 						}
-						if (!createdUser) {
-							throw APIError.from(
-								"UNPROCESSABLE_ENTITY",
-								BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-							);
-						}
 						const createdAccount =
 							await ctx.context.internalAdapter.linkAccount({
 								userId: createdUser.id,

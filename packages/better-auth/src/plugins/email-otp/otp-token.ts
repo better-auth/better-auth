@@ -11,12 +11,10 @@ import {
 } from "../../utils/otp-storage";
 import type { EmailOTPOptions, RequiredEmailOTPOptions } from "./types";
 
-export const DUMMY_OTP_PREFIX = "$dummy$:";
+const DUMMY_OTP_PREFIX = "$dummy$:";
 const ESCAPED_REAL_OTP_PREFIX = "$real$:";
 
-export function canRevealStoredOTP(
-	storeOTP: EmailOTPOptions["storeOTP"],
-): boolean {
+function canRevealStoredOTP(storeOTP: EmailOTPOptions["storeOTP"]): boolean {
 	if (!storeOTP || storeOTP === "plain" || storeOTP === "encrypted") {
 		return true;
 	}

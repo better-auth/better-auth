@@ -2,4 +2,4 @@
 "@better-auth/stripe": patch
 ---
 
-Run Stripe `user.create.after` and `user.update.after` network hooks through `runInBackgroundOrAwait`, skip overwriting an already-linked `stripeCustomerId`, and avoid redundant `customers.retrieve` calls during initial customer linking on sign-up.
+Run Stripe `user.create.after` customer creation through `runInBackgroundOrAwait`, link `stripeCustomerId` conditionally so background creation and subscription upgrades do not overwrite each other, and avoid redundant `customers.retrieve` calls during initial customer linking on sign-up.

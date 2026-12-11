@@ -9,7 +9,7 @@ const realSetTimeout = globalThis.setTimeout;
 const realPerformance = globalThis.performance;
 const realDateNow = Date.now;
 
-export const GENERIC_RESPONSE_FLOOR_MS = 500;
+const GENERIC_RESPONSE_FLOOR_MS = 500;
 
 export type GenericResponseFloorClock = {
 	now: () => number;
@@ -75,20 +75,6 @@ export async function applyGenericResponseFloor<T>(
 		throw caught.error;
 	}
 	return result;
-}
-
-/**
- * Returns `false` for strings containing unpaired UTF-16 surrogates, which
- * WHATWG `new URL()` silently replaces with U+FFFD while `encodeURIComponent`
- * throws a `URIError`.
- */
-export function isWellFormedURIString(value: string): boolean {
-	try {
-		encodeURIComponent(value);
-		return true;
-	} catch {
-		return false;
-	}
 }
 
 /**

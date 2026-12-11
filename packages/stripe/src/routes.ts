@@ -516,21 +516,33 @@ export const upgradeSubscription = (options: StripeOptions) => {
 							});
 						}
 
-						// Update local DB with Stripe customer ID
-						await ctx.context.adapter.update({
+						// Conditionally link so a concurrent background sign-up customer
+						// creation and upgrade do not overwrite each other's customer ID.
+						const linked = await ctx.context.adapter.updateMany({
 							model: "user",
-							update: {
-								stripeCustomerId: stripeCustomer.id,
-							},
 							where: [
 								{
 									field: "id",
 									value: user.id,
 								},
+								{
+									field: "stripeCustomerId",
+									value: null,
+								},
 							],
+							update: {
+								stripeCustomerId: stripeCustomer.id,
+							},
 						});
-
-						customerId = stripeCustomer.id;
+						if (linked === 0) {
+							const latestUser =
+								(await ctx.context.internalAdapter.findUserById(user.id)) as
+									| (User & WithStripeCustomerId)
+									| null;
+							customerId = latestUser?.stripeCustomerId || stripeCustomer.id;
+						} else {
+							customerId = stripeCustomer.id;
+						}
 					} catch (e: any) {
 						ctx.context.logger.error(e);
 						throw APIError.from(
