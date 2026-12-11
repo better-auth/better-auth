@@ -78,7 +78,7 @@ export type ValidateRequestContext = {
 export interface VercelBotIdOptions {
 	provider: typeof Providers.VERCEL_BOTID;
 	/**
-	 * Auth paths to verify, without the Better Auth base path.
+	 * Auth paths to verify. Entries can include or omit the Better Auth base path.
 	 *
 	 * @default ["/sign-up/email", "/sign-in/email", "/request-password-reset"]
 	 */

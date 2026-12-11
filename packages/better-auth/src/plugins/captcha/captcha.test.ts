@@ -1437,33 +1437,32 @@ describe("captcha", async () => {
 			});
 		});
 
-		it("enforces wildcard endpoints under an embedded baseURL path", async () => {
-			const { auth, testUser } = await getTestInstance({
-				baseURL: "http://localhost:3000/custom/auth",
-				plugins: [
-					captcha({
-						provider: "cloudflare-turnstile",
-						secretKey: "xx-secret-key",
-						endpoints: ["/sign-in/*"],
-					}),
-				],
-			});
+		it.each(["/custom/auth/ok", "/custom/auth/*", "/o*"])(
+			"verifies the configured endpoint %s under a custom mount",
+			async (endpoint) => {
+				const baseURL = "http://localhost:3000/custom/auth";
+				const { auth } = await getTestInstance({
+					baseURL,
+					plugins: [
+						captcha({
+							provider: "cloudflare-turnstile",
+							secretKey: "xx-secret-key",
+							endpoints: [endpoint],
+						}),
+					],
+				});
 
-			const res = await auth.handler(
-				new Request("http://localhost:3000/custom/auth/sign-in/email", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify({
-						email: testUser.email,
-						password: testUser.password,
+				mockBetterFetch.mockReset();
+				mockBetterFetch.mockResolvedValueOnce({ data: { success: true } });
+				const res = await auth.handler(
+					new Request(`${baseURL}/ok`, {
+						headers: { "x-captcha-response": "valid-token" },
 					}),
-				}),
-			);
-			expect(res.status).toBe(400);
-			expect(await res.json()).toMatchObject({
-				code: "MISSING_RESPONSE",
-			});
-		});
+				);
+				expect(res.status).toBe(200);
+				expect(mockBetterFetch).toHaveBeenCalledTimes(1);
+			},
+		);
 
 		it("ignores requests outside the mounted basePath boundary", async () => {
 			const { auth, testUser } = await getTestInstance({

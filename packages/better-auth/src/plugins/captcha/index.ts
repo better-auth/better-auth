@@ -1,6 +1,7 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { getIP } from "@better-auth/core/utils/ip";
 import { middlewareResponse } from "../../utils/middleware-response";
+import { trimTrailingSlashes } from "../../utils/url";
 import { wildcardMatch } from "../../utils/wildcard";
 import { PACKAGE_VERSION } from "../../version";
 import { defaultEndpoints, Providers, siteVerifyMap } from "./constants";
@@ -19,30 +20,8 @@ import * as verifyHandlers from "./verify-handlers";
 
 export type * from "./types";
 
-const normalizeEndpointPath = (
-	pathname: string,
-	basePath: string,
-): string | null => {
-	let pathWithoutBase: string;
-	if (!basePath) {
-		pathWithoutBase = pathname;
-	} else if (pathname === basePath) {
-		pathWithoutBase = "/";
-	} else if (pathname.startsWith(`${basePath}/`)) {
-		pathWithoutBase = pathname.slice(basePath.length);
-	} else {
-		return null;
-	}
-
-	let normalizedPathname = pathWithoutBase.replace(/\/{2,}/g, "/");
-	if (!normalizedPathname.startsWith("/")) {
-		normalizedPathname = `/${normalizedPathname}`;
-	}
-	if (normalizedPathname.length > 1 && normalizedPathname.endsWith("/")) {
-		normalizedPathname = normalizedPathname.slice(0, -1);
-	}
-	return normalizedPathname;
-};
+const normalizeEndpointPath = (pathname: string) =>
+	trimTrailingSlashes(pathname.replace(/\/{2,}/g, "/")) || "/";
 
 export const captcha = (options: CaptchaOptions) =>
 	({
@@ -51,21 +30,24 @@ export const captcha = (options: CaptchaOptions) =>
 		$ERROR_CODES: EXTERNAL_ERROR_CODES,
 		onRequest: async (request, ctx) => {
 			try {
+				const { pathname } = new URL(request.url);
+				const basePath = trimTrailingSlashes(new URL(ctx.baseURL).pathname);
+				if (pathname !== basePath && !pathname.startsWith(`${basePath}/`)) {
+					return undefined;
+				}
+
+				const paths = [normalizeEndpointPath(pathname.slice(basePath.length))];
 				const endpoints = options.endpoints?.length
 					? options.endpoints
 					: defaultEndpoints;
-
-				const url = new URL(request.url);
-				const basePath = new URL(ctx.baseURL).pathname.replace(/\/+$/, "");
-				const pathname = normalizeEndpointPath(url.pathname, basePath);
-				if (pathname === null) {
-					return undefined;
+				if (options.endpoints?.length && basePath) {
+					paths.push(normalizeEndpointPath(pathname));
 				}
 
 				const match = endpoints.some((endpoint) =>
 					endpoint.includes("*")
-						? wildcardMatch(endpoint)(pathname)
-						: endpoint === pathname,
+						? paths.some(wildcardMatch(endpoint))
+						: paths.includes(endpoint),
 				);
 
 				if (!match) {
