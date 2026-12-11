@@ -19,7 +19,9 @@ import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
+import { getSessionSource } from "../../api/state/session-source";
 import { parseJSON } from "../../client/parser";
+import { hasServerSessionStore } from "../../context/store-capabilities";
 import { getSignedCookie, setCookieCache } from "../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../db";
 import type { Session, User } from "../../types";
@@ -989,6 +991,10 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				if (!ctx || !currentUser) {
 					return;
 				}
+				const expiresAt = new Date(updatedSession.expiresAt).getTime();
+				if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+					return;
+				}
 				const dontRememberMe = Boolean(
 					await getSignedCookie(
 						ctx,
@@ -1092,26 +1098,34 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 						uniqueUserIds.includes(activeCurrentSession.user.id)) &&
 					currentOrgSession.activeOrganizationId === organizationId
 				) {
-					try {
-						const updated = await context.internalAdapter.updateSession(
-							currentOrgSession.token,
-							patch,
-						);
-						await refreshCurrentCookieCache(
-							updated ?? {
-								...currentOrgSession,
-								...patch,
-							},
-						);
-					} catch (error) {
-						context.logger.error(
-							"Failed to clear activeOrganizationId on current session",
-							{
-								userId: activeCurrentSession.user.id,
-								organizationId,
-								error,
-							},
-						);
+					const source = await getSessionSource(currentOrgSession.token);
+					if (source !== "plugin-synthetic") {
+						try {
+							const updated = await context.internalAdapter.updateSession(
+								currentOrgSession.token,
+								patch,
+							);
+							if (updated) {
+								await refreshCurrentCookieCache(updated);
+							} else if (
+								!hasServerSessionStore(context.options) &&
+								source === "stateless-cookie"
+							) {
+								await refreshCurrentCookieCache({
+									...currentOrgSession,
+									...patch,
+								});
+							}
+						} catch (error) {
+							context.logger.error(
+								"Failed to clear activeOrganizationId on current session",
+								{
+									userId: activeCurrentSession.user.id,
+									organizationId,
+									error,
+								},
+							);
+						}
 					}
 				}
 			}
