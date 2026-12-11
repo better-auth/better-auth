@@ -289,7 +289,9 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			);
 			expect(fetchSpy).toHaveBeenCalledTimes(1);
 		});
+	});
 
+	describe("/electron/init-oauth-proxy social sign-in rate limits", () => {
 		let rateLimitIpOctet = 20;
 		const nextRateLimitIp = () => `198.51.100.${++rateLimitIpOctet}`;
 
