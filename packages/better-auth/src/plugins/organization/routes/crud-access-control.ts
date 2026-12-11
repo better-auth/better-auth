@@ -1236,36 +1236,36 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					(candidate) => String(candidate.id) !== String(role.id),
 				);
 				siblingIds = [...new Set(siblings.map((candidate) => candidate.id))];
-				if (siblingIds.length > 0 && !ctx.body.data.permission) {
-					const canonicalSignature = canonicalizePermissions(
-						(role.permission as Record<string, string[]> | undefined) ?? {},
+				if (siblingIds.length > 0) {
+					const canonicalParsed = rolePermissionsSchema.safeParse(
+						role.permission ?? {},
 					);
-					const hasConflictingSibling = siblings.some((candidate) => {
-						try {
-							const parsed: unknown = candidate.permission
-								? JSON.parse(candidate.permission as never as string)
-								: {};
-							const result = rolePermissionsSchema.safeParse(parsed);
-							if (!result.success) {
+					const canonicalSignature = canonicalParsed.success
+						? canonicalizePermissions(canonicalParsed.data)
+						: null;
+					const hasConflictingSibling =
+						canonicalSignature === null ||
+						siblings.some((candidate) => {
+							try {
+								const parsed: unknown = candidate.permission
+									? JSON.parse(candidate.permission as never as string)
+									: {};
+								const result = rolePermissionsSchema.safeParse(parsed);
+								if (!result.success) {
+									return true;
+								}
+								return (
+									canonicalizePermissions(result.data) !== canonicalSignature
+								);
+							} catch {
 								return true;
 							}
-							return (
-								canonicalizePermissions(result.data) !== canonicalSignature
-							);
-						} catch {
-							return true;
-						}
-					});
-					if (hasConflictingSibling && role.permission) {
-						await checkIfMemberHasPermission({
-							ctx,
-							member,
-							options,
-							organizationId,
-							permissionRequired: role.permission as Record<string, string[]>,
-							user,
-							action: "update",
 						});
+					if (hasConflictingSibling) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.CONFLICTING_DUPLICATE_ROLE_DEFINITIONS,
+						);
 					}
 				}
 
@@ -1404,13 +1404,19 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 						}
 					}
 				}
-				const deleteSiblingRoles = async (
-					targetAdapter: Pick<DBAdapter, "deleteMany">,
-				) => {
-					if (siblingIds.length === 0) return;
+				const postCommitRevert: Record<string, unknown> = {
+					...renameRevert,
+				};
+				if ("permission" in nonRenameUpdate) {
+					postCommitRevert.permission = previousRawPermission ?? null;
+				}
+				for (const key of Object.keys(additionalFields)) {
+					postCommitRevert[key] = rawOriginalRole[key] ?? null;
+				}
+				if (siblingIds.length > 0) {
 					try {
 						for (const chunk of chunkArray(siblingIds)) {
-							await targetAdapter.deleteMany({
+							await adapter.deleteMany({
 								model: "organizationRole",
 								where: [
 									{ field: "organizationId", value: organizationId },
@@ -1420,35 +1426,26 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 							});
 						}
 					} catch (deleteError) {
-						ctx.context.logger.error(
-							"[Dynamic Access Control] Failed to remove leftover duplicate role definitions after rename.",
-							{
-								organizationId,
-								role: previousRoleName,
-								error: deleteError,
-							},
-						);
+						if (adapter === baseAdapter) {
+							try {
+								await adapter.updateMany({
+									model: "organizationRole",
+									where: [
+										{ field: "id", value: role.id },
+										{ field: "organizationId", value: organizationId },
+										{ field: "role", value: newRoleName },
+									],
+									update: postCommitRevert,
+								});
+							} catch {}
+						}
+						throw deleteError;
 					}
-				};
+				}
 				if (adapter !== baseAdapter) {
-					const postCommitRevert: Record<string, unknown> = {
-						...renameRevert,
-					};
-					if ("permission" in nonRenameUpdate) {
-						postCommitRevert.permission = previousRawPermission ?? null;
-					}
-					for (const key of Object.keys(additionalFields)) {
-						postCommitRevert[key] = rawOriginalRole[key] ?? null;
-					}
 					await queueAfterTransactionHook(
 						async () => {
 							await reconcileRename(baseAdapter, postCommitRevert);
-							await deleteSiblingRoles(baseAdapter);
-							await invalidateOrganizationRoleCache(
-								ctx,
-								options,
-								organizationId,
-							);
 						},
 						{
 							onError: (error) => {
@@ -1456,8 +1453,6 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 							},
 						},
 					);
-				} else {
-					await deleteSiblingRoles(adapter);
 				}
 			} else {
 				// Scoped by organization + role: updateMany applies the multi-clause
