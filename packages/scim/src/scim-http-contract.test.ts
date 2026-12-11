@@ -3,13 +3,12 @@ import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { describe, expect, it } from "vitest";
 import { scim } from ".";
-import {
-	SCIM_MAX_ATTRIBUTE_LIST_LENGTH,
-	SCIM_MAX_ATTRIBUTE_PATHS,
-	SCIM_MAX_FILTER_LENGTH,
-	SCIM_MAX_START_INDEX,
-} from "./collection-query";
 import type { SCIMBearerCredentialOptions, SCIMOptions } from "./configuration";
+
+const MAX_ATTRIBUTE_LIST_LENGTH = 8_192;
+const MAX_ATTRIBUTE_PATHS = 128;
+const MAX_FILTER_LENGTH = 4_096;
+const MAX_START_INDEX = 100_000;
 
 const BASE_URL = "http://localhost:3000";
 const SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
@@ -710,15 +709,15 @@ describe("SCIM HTTP contract", () => {
 			accept: SCIM_MEDIA_TYPE,
 			authorization: "Bearer active-scim-token",
 		};
-		const oversizedFilter = `userName eq "${"a".repeat(SCIM_MAX_FILTER_LENGTH)}"`;
+		const oversizedFilter = `userName eq "${"a".repeat(MAX_FILTER_LENGTH)}"`;
 		const oversizedAttributes = Array.from(
-			{ length: SCIM_MAX_ATTRIBUTE_PATHS + 1 },
+			{ length: MAX_ATTRIBUTE_PATHS + 1 },
 			() => "id",
 		).join(",");
 
 		const unauthenticated = await auth.handler(
 			new Request(
-				`${SCIM_USERS_URL}?filter=${encodeURIComponent(oversizedFilter)}&startIndex=${SCIM_MAX_START_INDEX + 1}`,
+				`${SCIM_USERS_URL}?filter=${encodeURIComponent(oversizedFilter)}&startIndex=${MAX_START_INDEX + 1}`,
 				{ headers: { accept: SCIM_MEDIA_TYPE } },
 			),
 		);
@@ -738,7 +737,7 @@ describe("SCIM HTTP contract", () => {
 		expect(resourceQueries).toBe(0);
 
 		const badStartIndex = await auth.handler(
-			new Request(`${SCIM_USERS_URL}?startIndex=${SCIM_MAX_START_INDEX + 1}`, {
+			new Request(`${SCIM_USERS_URL}?startIndex=${MAX_START_INDEX + 1}`, {
 				headers,
 			}),
 		);
@@ -756,7 +755,7 @@ describe("SCIM HTTP contract", () => {
 
 		const badExcludedOnGet = await auth.handler(
 			new Request(
-				`${SCIM_GROUPS_URL}/missing-id?excludedAttributes=${"a".repeat(SCIM_MAX_ATTRIBUTE_LIST_LENGTH + 1)}`,
+				`${SCIM_GROUPS_URL}/missing-id?excludedAttributes=${"a".repeat(MAX_ATTRIBUTE_LIST_LENGTH + 1)}`,
 				{ headers },
 			),
 		);
@@ -767,7 +766,7 @@ describe("SCIM HTTP contract", () => {
 			auth.api.listSCIMUsers({
 				query: {
 					attributes: Array.from(
-						{ length: SCIM_MAX_ATTRIBUTE_PATHS + 1 },
+						{ length: MAX_ATTRIBUTE_PATHS + 1 },
 						() => "id",
 					),
 				},

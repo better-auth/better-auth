@@ -6,16 +6,16 @@ import type {
 import {
 	parseSCIMAttributeProjection,
 	parseSCIMCollectionQuery,
-	SCIM_MAX_ATTRIBUTE_LIST_LENGTH,
-	SCIM_MAX_ATTRIBUTE_PATH_LENGTH,
-	SCIM_MAX_ATTRIBUTE_PATHS,
-	SCIM_MAX_FILTER_EXPRESSIONS,
-	SCIM_MAX_FILTER_LENGTH,
-	SCIM_MAX_START_INDEX,
 } from "./collection-query";
 
 const SCIM_ENTERPRISE_USER_SCHEMA =
 	"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+const MAX_START_INDEX = 100_000;
+const MAX_FILTER_LENGTH = 4_096;
+const MAX_FILTER_EXPRESSIONS = 10;
+const MAX_ATTRIBUTE_LIST_LENGTH = 8_192;
+const MAX_ATTRIBUTE_PATHS = 128;
+const MAX_ATTRIBUTE_PATH_LENGTH = 256;
 
 describe("parseSCIMCollectionQuery", () => {
 	it("defaults classic pagination to the first page capped at 100 resources", () => {
@@ -86,7 +86,7 @@ describe("collection pagination", () => {
 	it.each([
 		["startIndex", "1.5", "invalid-start-index"],
 		["startIndex", "next", "invalid-start-index"],
-		["startIndex", SCIM_MAX_START_INDEX + 1, "invalid-start-index"],
+		["startIndex", MAX_START_INDEX + 1, "invalid-start-index"],
 		["startIndex", Number.MAX_SAFE_INTEGER, "invalid-start-index"],
 		["startIndex", "1".repeat(65), "invalid-start-index"],
 		["count", Number.POSITIVE_INFINITY, "invalid-count"],
@@ -106,20 +106,20 @@ describe("collection pagination", () => {
 
 	it("accepts startIndex at the configured maximum and rejects values above it", () => {
 		expect(
-			parseSCIMCollectionQuery("User", { startIndex: SCIM_MAX_START_INDEX }),
+			parseSCIMCollectionQuery("User", { startIndex: MAX_START_INDEX }),
 		).toMatchObject({
 			ok: true,
 			value: {
 				pagination: {
-					startIndex: SCIM_MAX_START_INDEX,
-					offset: SCIM_MAX_START_INDEX - 1,
+					startIndex: MAX_START_INDEX,
+					offset: MAX_START_INDEX - 1,
 					count: 100,
 				},
 			},
 		});
 		expect(
 			parseSCIMCollectionQuery("User", {
-				startIndex: SCIM_MAX_START_INDEX + 1,
+				startIndex: MAX_START_INDEX + 1,
 			}),
 		).toMatchObject({
 			ok: false,
@@ -313,8 +313,8 @@ describe("collection filters", () => {
 	 */
 	it("bounds filter length and equality expression counts", () => {
 		const prefix = 'userName eq "';
-		const maxLengthFilter = `${prefix}${"a".repeat(SCIM_MAX_FILTER_LENGTH - prefix.length - 1)}"`;
-		expect(maxLengthFilter).toHaveLength(SCIM_MAX_FILTER_LENGTH);
+		const maxLengthFilter = `${prefix}${"a".repeat(MAX_FILTER_LENGTH - prefix.length - 1)}"`;
+		expect(maxLengthFilter).toHaveLength(MAX_FILTER_LENGTH);
 		expect(
 			parseSCIMCollectionQuery("User", { filter: maxLengthFilter }),
 		).toMatchObject({ ok: true });
@@ -331,7 +331,7 @@ describe("collection filters", () => {
 		});
 
 		const maxExpressions = Array.from(
-			{ length: SCIM_MAX_FILTER_EXPRESSIONS },
+			{ length: MAX_FILTER_EXPRESSIONS },
 			(_, index) => `userName eq "u${index}"`,
 		).join(" and ");
 		expect(
@@ -438,7 +438,7 @@ describe("parseSCIMAttributeProjection", () => {
 	 */
 	it("bounds attribute list length, item count, and single path length", () => {
 		const maxItems = Array.from(
-			{ length: SCIM_MAX_ATTRIBUTE_PATHS },
+			{ length: MAX_ATTRIBUTE_PATHS },
 			() => "id",
 		).join(",");
 		expect(
@@ -459,7 +459,7 @@ describe("parseSCIMAttributeProjection", () => {
 		expect(
 			parseSCIMAttributeProjection("User", {
 				excludedAttributes: Array.from(
-					{ length: SCIM_MAX_ATTRIBUTE_PATHS + 1 },
+					{ length: MAX_ATTRIBUTE_PATHS + 1 },
 					() => "",
 				),
 			}),
@@ -474,7 +474,7 @@ describe("parseSCIMAttributeProjection", () => {
 
 		expect(
 			parseSCIMAttributeProjection("User", {
-				excludedAttributes: "a".repeat(SCIM_MAX_ATTRIBUTE_LIST_LENGTH + 1),
+				excludedAttributes: "a".repeat(MAX_ATTRIBUTE_LIST_LENGTH + 1),
 			}),
 		).toMatchObject({
 			ok: false,
@@ -487,7 +487,7 @@ describe("parseSCIMAttributeProjection", () => {
 
 		expect(
 			parseSCIMAttributeProjection("User", {
-				attributes: "a".repeat(SCIM_MAX_ATTRIBUTE_PATH_LENGTH + 1),
+				attributes: "a".repeat(MAX_ATTRIBUTE_PATH_LENGTH + 1),
 			}),
 		).toMatchObject({
 			ok: false,

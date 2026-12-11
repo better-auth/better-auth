@@ -14,25 +14,25 @@ export type { SCIMResourceType } from "./resource-schema-registry";
 export const SCIM_MAX_PAGE_SIZE = 100;
 
 /** Maximum one-based `startIndex` accepted for classic SCIM pagination. */
-export const SCIM_MAX_START_INDEX = 100_000;
+const SCIM_MAX_START_INDEX = 100_000;
 
 /** Maximum raw string length accepted for numeric pagination parameters. */
 const SCIM_MAX_INTEGER_PARAM_LENGTH = 64;
 
 /** Maximum raw UTF-16 length of a SCIM `filter` query parameter. */
-export const SCIM_MAX_FILTER_LENGTH = 4_096;
+const SCIM_MAX_FILTER_LENGTH = 4_096;
 
 /** Maximum number of `and`-joined equality expressions in one SCIM filter. */
-export const SCIM_MAX_FILTER_EXPRESSIONS = 10;
+const SCIM_MAX_FILTER_EXPRESSIONS = 10;
 
 /** Maximum cumulative UTF-16 length of `attributes` or `excludedAttributes`. */
-export const SCIM_MAX_ATTRIBUTE_LIST_LENGTH = 8_192;
+const SCIM_MAX_ATTRIBUTE_LIST_LENGTH = 8_192;
 
 /** Maximum number of attribute path items in `attributes` or `excludedAttributes`. */
-export const SCIM_MAX_ATTRIBUTE_PATHS = 128;
+const SCIM_MAX_ATTRIBUTE_PATHS = 128;
 
 /** Maximum trimmed UTF-16 length of a single response attribute path. */
-export const SCIM_MAX_ATTRIBUTE_PATH_LENGTH = 256;
+const SCIM_MAX_ATTRIBUTE_PATH_LENGTH = 256;
 
 export type SCIMUserFilterAttribute =
 	(typeof SCIM_RESOURCE_SCHEMA_REGISTRY.User.filterAttributes)[number];
