@@ -29,7 +29,7 @@ describe("isPlaceholderEmail", () => {
 		["user@example.invalid", false],
 		["user@example.com", false],
 		["placeholder.invalid", false],
-	] as const)("returns %s for %s", (email, expected) => {
+	] as const)("classifies %s as %s", (email, expected) => {
 		expect(isPlaceholderEmail(email)).toBe(expected);
 	});
 });

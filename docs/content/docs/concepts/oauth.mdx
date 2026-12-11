@@ -460,7 +460,7 @@ export const auth = betterAuth({
 ```
 
 <Callout type="warn">
-  Placeholder emails are not contact addresses. Plugins that send mail (password reset, magic link, email verification, organization invites) cannot deliver to them. Better Auth reserves `placeholder.invalid` and its subdomains for internally synthesized addresses and rejects them on the email sign-up and change-email endpoints, including server-side `auth.api` calls. Use a domain you control or the reserved `.invalid` domain so no real inbox is ever addressed by mistake.
+  Placeholder emails are not contact addresses. Plugins that send mail (password reset, magic link, email verification, organization invites) cannot deliver to them. Better Auth reserves `placeholder.invalid` and its subdomains for internally synthesized addresses and rejects them on email sign-up, change-email, and change-email verification-token redemption, including server-side `auth.api` calls. Use a domain you control or the reserved `.invalid` domain so no real inbox is ever addressed by mistake.
 </Callout>
 
 ### Provider-specific notes

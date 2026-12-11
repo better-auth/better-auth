@@ -1723,6 +1723,14 @@ describe("siwe", async () => {
 			`${walletAddress.toLowerCase()}@siwe.placeholder.invalid`,
 		);
 		expect(ownUser).not.toBeNull();
+		const ownWallet = await ctx.adapter.findOne<{
+			userId: string;
+			address: string;
+		}>({
+			model: "walletAddress",
+			where: [{ field: "address", operator: "eq", value: walletAddress }],
+		});
+		expect(ownWallet?.userId).toBe(ownUser?.user.id);
 
 		// The second wallet can still enroll with its own wallet-derived placeholder.
 		const secondNonce = await client.siwe.nonce();
@@ -1740,5 +1748,13 @@ describe("siwe", async () => {
 			await ctx.internalAdapter.findUserByEmail(targetPlaceholder);
 		expect(otherUser).not.toBeNull();
 		expect(otherUser?.user.id).not.toBe(ownUser?.user.id);
+		const enrolledOtherWallet = await ctx.adapter.findOne<{
+			userId: string;
+			address: string;
+		}>({
+			model: "walletAddress",
+			where: [{ field: "address", operator: "eq", value: otherWallet }],
+		});
+		expect(enrolledOtherWallet?.userId).toBe(otherUser?.user.id);
 	});
 });
