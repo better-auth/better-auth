@@ -19,7 +19,9 @@ import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
+import { getSessionSource } from "../../api/state/session-source";
 import { parseJSON } from "../../client/parser";
+import { hasServerSessionStore } from "../../context/store-capabilities";
 import { getSignedCookie, setCookieCache } from "../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../db";
 import type { Session, User } from "../../types";
@@ -282,6 +284,111 @@ export async function deleteMemberById(
 			{ field: "userId", value: data.userId },
 		],
 	});
+}
+
+export async function admitTeamMember(
+	baseAdapter: DBAdapter,
+	data: {
+		teamId: string;
+		userId: string;
+		maximumMembersPerTeam?: number | undefined;
+	},
+): Promise<
+	| { status: "added"; member: TeamMember; created: boolean }
+	| { status: "limitReached" }
+> {
+	return runWithTransaction(baseAdapter, async () => {
+		const adapter = await getCurrentAdapter(baseAdapter);
+		const membershipKey = await computeTeamMembershipKey(data);
+		const existing = await findTeamMemberByKeyOrPair(adapter, {
+			teamId: data.teamId,
+			userId: data.userId,
+			membershipKey,
+		});
+		if (existing) {
+			return {
+				status: "added",
+				member: stripTeamMembershipKey(existing),
+				created: false,
+			};
+		}
+		await syncTeamMemberCount(adapter, data.teamId);
+		if (typeof data.maximumMembersPerTeam !== "undefined") {
+			const reserved = await reserveTeamSeat(adapter, {
+				teamId: data.teamId,
+				maximumMembersPerTeam: data.maximumMembersPerTeam,
+			});
+			if (!reserved) {
+				return { status: "limitReached" };
+			}
+			let result: Awaited<ReturnType<typeof createTeamMemberWithKey>>;
+			try {
+				result = await createTeamMemberWithKey(adapter, {
+					teamId: data.teamId,
+					userId: data.userId,
+					membershipKey,
+				});
+			} catch (error) {
+				await releaseTeamSeats(adapter, data.teamId, 1);
+				throw error;
+			}
+			if (result.status === "existing") {
+				await releaseTeamSeats(adapter, data.teamId, 1);
+			}
+			return {
+				status: "added",
+				member: stripTeamMembershipKey(result.member),
+				created: result.status === "created",
+			};
+		}
+		const result = await createTeamMemberWithKey(adapter, {
+			teamId: data.teamId,
+			userId: data.userId,
+			membershipKey,
+		});
+		if (result.status === "created") {
+			try {
+				await incrementTeamMemberCount(adapter, data.teamId);
+			} catch (error) {
+				try {
+					await adapter.deleteMany({
+						model: "teamMember",
+						where: [
+							{ field: "id", value: result.member.id },
+							{ field: "teamId", value: data.teamId },
+							{ field: "userId", value: data.userId },
+						],
+					});
+				} catch {}
+				throw error;
+			}
+		}
+		return {
+			status: "added",
+			member: stripTeamMembershipKey(result.member),
+			created: result.status === "created",
+		};
+	});
+}
+
+export async function removeTeamMemberById(
+	adapter: DBTransactionAdapter,
+	data: {
+		teamMemberId: string;
+		teamId: string;
+		userId: string;
+	},
+): Promise<number> {
+	const deleted = await adapter.deleteMany({
+		model: "teamMember",
+		where: [
+			{ field: "id", value: data.teamMemberId },
+			{ field: "teamId", value: data.teamId },
+			{ field: "userId", value: data.userId },
+		],
+	});
+	await releaseTeamSeats(adapter, data.teamId, deleted);
+	return deleted;
 }
 
 async function deleteCapturedMembersAndTeams(
@@ -989,6 +1096,10 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				if (!ctx || !currentUser) {
 					return;
 				}
+				const expiresAt = new Date(updatedSession.expiresAt).getTime();
+				if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+					return;
+				}
 				const dontRememberMe = Boolean(
 					await getSignedCookie(
 						ctx,
@@ -1097,12 +1208,18 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 							currentOrgSession.token,
 							patch,
 						);
-						await refreshCurrentCookieCache(
-							updated ?? {
+						if (updated) {
+							await refreshCurrentCookieCache(updated);
+						} else if (
+							!hasServerSessionStore(context.options) &&
+							(await getSessionSource(currentOrgSession.token)) ===
+								"stateless-cookie"
+						) {
+							await refreshCurrentCookieCache({
 								...currentOrgSession,
 								...patch,
-							},
-						);
+							});
+						}
 					} catch (error) {
 						context.logger.error(
 							"Failed to clear activeOrganizationId on current session",
@@ -1554,25 +1671,11 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			teamId: string;
 			userId: string;
 		}) => {
-			return runWithTransaction(baseAdapter, async () => {
-				const adapter = await getCurrentAdapter(baseAdapter);
-				const membershipKey = await computeTeamMembershipKey(data);
-				const existing = await findTeamMemberByKeyOrPair(adapter, {
-					...data,
-					membershipKey,
-				});
-				if (existing) return stripTeamMembershipKey(existing);
-
-				await syncTeamMemberCount(adapter, data.teamId);
-				const result = await createTeamMemberWithKey(adapter, {
-					...data,
-					membershipKey,
-				});
-				if (result.status === "created") {
-					await incrementTeamMemberCount(adapter, data.teamId);
-				}
-				return stripTeamMembershipKey(result.member);
-			});
+			const result = await admitTeamMember(baseAdapter, data);
+			if (result.status === "limitReached") {
+				throw new BetterAuthError("Team member limit reached");
+			}
+			return result.member;
 		},
 		/**
 		 * Adds a user to a team by reserving capacity on the team row before
@@ -1587,44 +1690,14 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		}): Promise<
 			{ status: "added"; member: TeamMember } | { status: "limitReached" }
 		> => {
-			return runWithTransaction(baseAdapter, async () => {
-				const adapter = await getCurrentAdapter(baseAdapter);
-				const membershipKey = await computeTeamMembershipKey(data);
-				const existing = await findTeamMemberByKeyOrPair(adapter, {
-					teamId: data.teamId,
-					userId: data.userId,
-					membershipKey,
-				});
-				if (existing) {
-					return { status: "added", member: stripTeamMembershipKey(existing) };
-				}
-				await syncTeamMemberCount(adapter, data.teamId);
-				const reserved = await reserveTeamSeat(adapter, {
-					teamId: data.teamId,
-					maximumMembersPerTeam: data.maximumMembersPerTeam,
-				});
-				if (!reserved) {
-					return { status: "limitReached" };
-				}
-				let result: Awaited<ReturnType<typeof createTeamMemberWithKey>>;
-				try {
-					result = await createTeamMemberWithKey(adapter, {
-						teamId: data.teamId,
-						userId: data.userId,
-						membershipKey,
-					});
-				} catch (error) {
-					await releaseTeamSeats(adapter, data.teamId, 1);
-					throw error;
-				}
-				if (result.status === "existing") {
-					await releaseTeamSeats(adapter, data.teamId, 1);
-				}
-				return {
-					status: "added",
-					member: stripTeamMembershipKey(result.member),
-				};
-			});
+			const result = await admitTeamMember(baseAdapter, data);
+			if (result.status === "limitReached") {
+				return result;
+			}
+			return {
+				status: "added",
+				member: result.member,
+			};
 		},
 		removeTeamMember: async (data: { teamId: string; userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);

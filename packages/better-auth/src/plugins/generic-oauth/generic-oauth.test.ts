@@ -713,6 +713,7 @@ describe("oauth2", async () => {
 			expect(refreshCount).toBe(0);
 
 			// Past the synthesized expiry: the refresh that never used to fire now does.
+			issueIdTokenFor("exp-fallback");
 			vi.useFakeTimers({ toFake: ["Date"] });
 			try {
 				vi.setSystemTime(new Date(Date.now() + 2 * 60 * 60 * 1000));
@@ -1063,18 +1064,21 @@ describe("oauth2", async () => {
 
 				const ctxHeadersWithOrg = new Headers(ctxAccount.headers);
 				ctxHeadersWithOrg.set("x-active-org", "org-from-header");
+				issueIdTokenFor("refresh-params-ctx");
 				const ctxRefresh = await client.getAccessToken(
 					{ accountId: ctxAccount.accountId },
 					{ headers: ctxHeadersWithOrg },
 				);
 				expect(ctxRefresh.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-static");
 				const staticRefresh = await client.getAccessToken(
 					{ accountId: staticAccount.accountId },
 					{ headers: staticAccount.headers },
 				);
 				expect(staticRefresh.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-dynamic");
 				const firstDynamic = await client.getAccessToken(
 					{ accountId: dynamicAccount.accountId },
 					{ headers: dynamicAccount.headers },
@@ -1083,18 +1087,21 @@ describe("oauth2", async () => {
 
 				dynamicScope = "urn:zitadel:iam:org:id:org-B";
 				vi.setSystemTime(new Date(Date.now() + 4 * 60 * 60 * 1000));
+				issueIdTokenFor("refresh-params-dynamic");
 				const secondDynamic = await client.getAccessToken(
 					{ accountId: dynamicAccount.accountId },
 					{ headers: dynamicAccount.headers },
 				);
 				expect(secondDynamic.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-noop");
 				const noopRefresh = await client.getAccessToken(
 					{ accountId: noopAccount.accountId },
 					{ headers: noopAccount.headers },
 				);
 				expect(noopRefresh.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-protected");
 				const protectedRefresh = await client.getAccessToken(
 					{ accountId: protectedAccount.accountId },
 					{ headers: protectedAccount.headers },
@@ -1609,6 +1616,7 @@ describe("oauth2", async () => {
 			});
 			const accountId = accounts.data?.[0]?.id;
 			expect(accountId).toBeDefined();
+			issueIdTokenFor("refresh-headers");
 			const refreshed = await client.refreshToken({
 				accountId: accountId!,
 				fetchOptions: { headers: postCallbackHeaders },
@@ -2082,6 +2090,7 @@ describe("oauth2", async () => {
 				accessTokenExpiresAt: new Date(Date.now() - 60_000),
 				refreshToken: "stored-refresh-token",
 			});
+			issueIdTokenFor("id-token-subject");
 			const info = await auth.api.accountInfo({
 				query: {
 					accountId: account!.id,
@@ -4936,15 +4945,15 @@ describe("oauth2", async () => {
 		// The forged token carries valid iss/aud/exp claims; only its signing
 		// key is unknown to the provider JWKS, so a rejection isolates
 		// signature verification.
-		async function forgeIdToken() {
+		async function forgeIdToken(overrides?: { sub?: string; email?: string }) {
 			const { privateKey } = await generateKeyPair("RS256");
 			return new SignJWT({
-				email: "forged@test.com",
+				email: overrides?.email ?? "forged@test.com",
 				email_verified: true,
 				name: "Forged User",
 			})
 				.setProtectedHeader({ alg: "RS256" })
-				.setSubject("forged-user")
+				.setSubject(overrides?.sub ?? "forged-user")
 				.setIssuer(`http://localhost:${port}`)
 				.setAudience(clientId)
 				.setIssuedAt()
@@ -5434,7 +5443,7 @@ describe("oauth2", async () => {
 				expect(userInfo.count).toBe(0);
 			});
 
-			it("signs in from the verified ID token claims alone", async () => {
+			it("signs in from the verified ID token claims alone without persisting unproven access or refresh tokens", async () => {
 				const userInfo = countUserInfoRequests();
 				const res = await authClient.signIn.social({
 					provider: providerId,
@@ -5444,11 +5453,22 @@ describe("oauth2", async () => {
 							email_verified: true,
 						}),
 						accessToken: "access-token-for-oauth2",
+						refreshToken: "refresh-token-for-oauth2",
 					},
 				});
 				expect(res.error).toBeNull();
 				expect(res.data).toMatchObject({ token: expect.any(String) });
 				expect(userInfo.count).toBe(0);
+				const ctx = await auth.$context;
+				const account = await ctx.adapter.findOne<Account>({
+					model: "account",
+					where: [
+						{ field: "providerId", value: providerId },
+						{ field: "accountId", value: "id-token-claims-user" },
+					],
+				});
+				expect(account?.accessToken).toBeNull();
+				expect(account?.refreshToken).toBeNull();
 			});
 
 			/**
@@ -5672,6 +5692,207 @@ describe("oauth2", async () => {
 				fetchOptions: { headers: sessionHeaders },
 			});
 			expect(session.data?.user.email).toBe("forged@test.com");
+		});
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse
+		 */
+		it("rejects ID token and userinfo sub mismatch even without discovery jwks_uri", async () => {
+			const { privateKey } = await generateKeyPair("RS256");
+			const idTokenWithoutEmail = await new SignJWT({
+				name: "ID Token Only Sub",
+			})
+				.setProtectedHeader({ alg: "RS256" })
+				.setSubject("id-token-sub")
+				.setIssuer(`http://localhost:${port}`)
+				.setAudience(clientId)
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			mockUserInfo({
+				sub: "different-userinfo-sub",
+				id: "plain-oauth-id",
+				email: "mismatch-no-disc@test.com",
+				name: "Mismatch No Discovery",
+				email_verified: true,
+			});
+			const { customFetchImpl, cookieSetter, auth, client } =
+				await getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "no-disc-sub-mismatch",
+									authorizationUrl: `http://localhost:${port}/authorize`,
+									tokenUrl: `http://localhost:${port}/token`,
+									userInfoUrl: `http://localhost:${port}/userinfo`,
+									clientId,
+									clientSecret,
+									pkce: true,
+									getToken: async () => ({
+										accessToken: "opaque-access-token",
+										idToken: idTokenWithoutEmail,
+										tokenType: "bearer",
+									}),
+								},
+							],
+						}),
+					],
+				});
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "no-disc-sub-mismatch",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+			expect(callbackURL).toContain("error=unable_to_get_user_info");
+			const ctx = await auth.$context;
+			expect(
+				await ctx.adapter.count({
+					model: "account",
+					where: [{ field: "providerId", value: "no-disc-sub-mismatch" }],
+				}),
+			).toBe(0);
+		});
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation
+		 */
+		it("keeps manual-endpoint setups signing in under the ID token sub when the ID token carries email", async () => {
+			const idToken = await forgeIdToken({
+				sub: "manual-oidc-sub",
+				email: "manual-oidc@test.com",
+			});
+			mockUserInfo({
+				sub: "manual-oidc-sub",
+				email: "manual-oidc@test.com",
+				name: "Manual OIDC",
+				email_verified: true,
+			});
+			const { customFetchImpl, cookieSetter, auth, client } =
+				await getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "manual-with-userinfo-sub-only",
+									authorizationUrl: `http://localhost:${port}/authorize`,
+									tokenUrl: `http://localhost:${port}/token`,
+									userInfoUrl: `http://localhost:${port}/userinfo`,
+									clientId,
+									clientSecret,
+									pkce: true,
+									getToken: async () => ({
+										accessToken: "opaque-access-token",
+										idToken,
+										tokenType: "bearer",
+									}),
+								},
+							],
+						}),
+					],
+				});
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "manual-with-userinfo-sub-only",
+				callbackURL: "http://localhost:3000/dashboard",
+				newUserCallbackURL: "http://localhost:3000/new_user",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+			expect(callbackURL).toBe("http://localhost:3000/new_user");
+			const ctx = await auth.$context;
+			const account = await ctx.adapter.findOne<Account>({
+				model: "account",
+				where: [
+					{ field: "providerId", value: "manual-with-userinfo-sub-only" },
+				],
+			});
+			expect(account?.accountId).toBe("manual-oidc-sub");
+		});
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse
+		 */
+		it("rejects a refreshed ID token that fails JWKS verification on a discovery provider", async () => {
+			const forgedRefreshIdToken = await forgeIdToken({
+				sub: "refresh-jwks-check",
+			});
+			const tamperRefreshIdToken = (
+				tokenEndpointResponse: { body: Record<string, unknown> },
+				req: { body?: { grant_type?: string } },
+			) => {
+				if (req.body?.grant_type === "refresh_token") {
+					tokenEndpointResponse.body.id_token = forgedRefreshIdToken;
+				}
+			};
+			server.service.on("beforeResponse", tamperRefreshIdToken);
+			mockUserInfo({
+				sub: "refresh-jwks-check",
+				email: "refresh-jwks-check@test.com",
+				name: "Refresh JWKS Check",
+				email_verified: true,
+			});
+			try {
+				const { customFetchImpl, cookieSetter, auth, client } =
+					await getTestInstance({
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "refresh-jwks-check",
+										discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+										clientId,
+										clientSecret,
+										pkce: true,
+									},
+								],
+							}),
+						],
+					});
+				const headers = new Headers();
+				const signInRes = await client.signIn.social({
+					provider: "refresh-jwks-check",
+					callbackURL: "http://localhost:3000/dashboard",
+					fetchOptions: { onSuccess: cookieSetter(headers) },
+				});
+				const { headers: sessionHeaders } = await simulateOAuthFlow(
+					signInRes.data?.url || "",
+					headers,
+					customFetchImpl,
+				);
+				const ctx = await auth.$context;
+				const before = await ctx.adapter.findOne<Account>({
+					model: "account",
+					where: [{ field: "providerId", value: "refresh-jwks-check" }],
+				});
+				assert(before, "expected linked account");
+
+				const refreshed = await client.refreshToken({
+					accountId: before.id,
+					fetchOptions: { headers: sessionHeaders },
+				});
+				expect(refreshed.data).toBeNull();
+				expect(refreshed.error?.code).toBe("FAILED_TO_REFRESH_ACCESS_TOKEN");
+
+				const after = await ctx.adapter.findOne<Account>({
+					model: "account",
+					where: [{ field: "providerId", value: "refresh-jwks-check" }],
+				});
+				expect(after?.idToken).toBe(before.idToken);
+				expect(after?.accessToken).toBe(before.accessToken);
+			} finally {
+				server.service.off("beforeResponse", tamperRefreshIdToken);
+			}
 		});
 
 		it("skips a provider when required ID token verification metadata is unavailable", async () => {

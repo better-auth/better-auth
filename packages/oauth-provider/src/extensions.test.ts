@@ -1326,6 +1326,67 @@ describe("oauth-provider extensions", async () => {
 		expect(observedAudience).toBe(`${authServerBaseUrl}/oauth2/bc-authorize`);
 	});
 
+	it("authenticateClient rejects empty or non-string extension clientIds and body client_id mismatches", async () => {
+		const runWithResult = async (
+			returnedClientId: unknown,
+			bodyClientId?: string,
+		) => {
+			const opts = {
+				extensions: [
+					{
+						clientAuthentication: {
+							custom_assertion_method: {
+								assertionTypes: ["urn:better-auth:test:custom-assertion"],
+								authenticate: async () => ({
+									clientId: returnedClientId as string,
+								}),
+							},
+						},
+					},
+				],
+			} as unknown as Parameters<typeof getOAuthProviderApi>[1];
+			const ctx = {
+				path: "/oauth2/token",
+				context: { baseURL: authServerBaseUrl },
+				body: {
+					...(bodyClientId !== undefined ? { client_id: bodyClientId } : {}),
+					client_assertion: "test-assertion",
+					client_assertion_type: "urn:better-auth:test:custom-assertion",
+				},
+				request: { headers: new Headers() },
+			} as unknown as Parameters<typeof getOAuthProviderApi>[0];
+			return getOAuthProviderApi(
+				ctx,
+				opts,
+				"urn:better-auth:test:grant",
+			).authenticateClient();
+		};
+
+		await expect(runWithResult("")).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				error: "invalid_client",
+				error_description: "client assertion must identify a valid client_id",
+			},
+		});
+		await expect(runWithResult(123)).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				error: "invalid_client",
+				error_description: "client assertion must identify a valid client_id",
+			},
+		});
+		await expect(
+			runWithResult("actual-client", "different-client"),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				error: "invalid_client",
+				error_description: "client_id in body does not match assertion",
+			},
+		});
+	});
+
 	it("getOAuthProviderApi.issueTokens requires a bound grant type", () => {
 		const api = getOAuthProviderApi(
 			{

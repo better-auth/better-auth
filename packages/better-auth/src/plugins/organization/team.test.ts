@@ -528,7 +528,7 @@ describe("team", async () => {
  * @see https://github.com/better-auth/better-auth/issues/9237
  */
 describe("setActiveTeam org scoping", async () => {
-	const { auth, db, signInWithTestUser } = await getTestInstance({
+	const { auth, db, signInWithTestUser, cookieSetter } = await getTestInstance({
 		plugins: [
 			organization({
 				async sendInvitationEmail() {},
@@ -784,6 +784,60 @@ describe("setActiveTeam org scoping", async () => {
 			(sessionAfterMissingOrganization.data?.session as any)
 				.activeOrganizationId,
 		).toBeNull();
+	});
+
+	it("should reject setting an active team when the user has a teamMember row but is not an organization member", async () => {
+		const { user: nonOrgUser } = await auth.api.signUpEmail({
+			body: {
+				email: "stray-team-member@example.com",
+				password: "password123",
+				name: "Stray Team Member",
+			},
+		});
+		const nonOrgHeaders = new Headers();
+		await client.signIn.email({
+			email: "stray-team-member@example.com",
+			password: "password123",
+			fetchOptions: {
+				onSuccess: cookieSetter(nonOrgHeaders),
+			},
+		});
+		const nonOrgSession = await client.getSession({
+			fetchOptions: { headers: nonOrgHeaders },
+		});
+		const nonOrgSessionToken = nonOrgSession.data?.session.token as string;
+
+		// Point the session at the organization and seed a stray teamMember row without a member row.
+		await db.update({
+			model: "session",
+			where: [{ field: "token", value: nonOrgSessionToken }],
+			update: { activeOrganizationId },
+		});
+		await db.create({
+			model: "teamMember",
+			data: {
+				teamId: scopedTeamId,
+				userId: nonOrgUser.id,
+				createdAt: new Date(),
+			},
+		});
+
+		const result = await client.organization.setActiveTeam(
+			{ teamId: scopedTeamId },
+			{ headers: nonOrgHeaders },
+		);
+		expect(result.error?.status).toBe(403);
+		expect(result.error?.code).toBe(
+			ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION.code,
+		);
+		expect(result.data).toBeNull();
+
+		// Unsetting the active team with teamId: null continues to work.
+		const unsetResult = await client.organization.setActiveTeam(
+			{ teamId: null },
+			{ headers: nonOrgHeaders },
+		);
+		expect(unsetResult.error).toBeNull();
 	});
 });
 

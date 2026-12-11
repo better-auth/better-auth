@@ -3549,6 +3549,112 @@ describe("internal adapter test", async () => {
 				"123456:1",
 			);
 		});
+
+		it("fails uniformly without comparing when an expired database claim misses", async () => {
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			const adapter = ctx.internalAdapter;
+
+			// Case 1: claim misses and the row stays at an equal value (e.g. concurrent
+			// keep-check refund) until retries are exhausted.
+			await adapter.createVerificationValue({
+				identifier: "attempt:expired-miss-equal",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() - 10_000),
+			});
+			const incrementSpy = vi
+				.spyOn(ctx.adapter, "incrementOne")
+				.mockResolvedValue(null);
+			const matchesCorrect = vi.fn((code: string) => code === "123456");
+			const matchesWrong = vi.fn((code: string) => code === "000000");
+
+			const equalCorrect = await adapter.verifyVerificationValue(
+				"attempt:expired-miss-equal",
+				{ allowedAttempts: 3, matches: matchesCorrect },
+			);
+			const equalWrong = await adapter.verifyVerificationValue(
+				"attempt:expired-miss-equal",
+				{ allowedAttempts: 3, matches: matchesWrong },
+			);
+
+			expect(equalCorrect.status).toBe("superseded");
+			expect(equalWrong.status).toBe("superseded");
+			expect(matchesCorrect).not.toHaveBeenCalled();
+			expect(matchesWrong).not.toHaveBeenCalled();
+			expect(
+				(await adapter.findVerificationValue("attempt:expired-miss-equal"))
+					?.value,
+			).toBe("123456:0");
+
+			// Case 2: claim misses because the expired row was replaced before reread.
+			await adapter.createVerificationValue({
+				identifier: "attempt:expired-miss-replaced",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() - 10_000),
+			});
+			incrementSpy.mockImplementationOnce(async () => {
+				await adapter.updateVerificationByIdentifier(
+					"attempt:expired-miss-replaced",
+					{ value: "999999:0", expiresAt: new Date(Date.now() + 60_000) },
+				);
+				return null;
+			});
+			const matchesReplaced = vi.fn((code: string) => code === "123456");
+			const replacedResult = await adapter.verifyVerificationValue(
+				"attempt:expired-miss-replaced",
+				{ allowedAttempts: 3, matches: matchesReplaced },
+			);
+
+			expect(replacedResult.status).toBe("superseded");
+			expect(matchesReplaced).not.toHaveBeenCalled();
+			incrementSpy.mockRestore();
+		});
+
+		it("retries fresh state on equal-value reread after a missed claim and counts the attempt before comparing", async () => {
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			const adapter = ctx.internalAdapter;
+
+			await adapter.createVerificationValue({
+				identifier: "attempt:expired-equal-retry",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() - 10_000),
+			});
+			const realIncrementOne = ctx.adapter.incrementOne.bind(ctx.adapter);
+			let missedOnce = false;
+			vi.spyOn(ctx.adapter, "incrementOne").mockImplementation(async (args) => {
+				if (!missedOnce) {
+					missedOnce = true;
+					// Simulate a concurrent check-only refund plus resend extending expiry
+					// while leaving the stored value unchanged.
+					await adapter.updateVerificationByIdentifier(
+						"attempt:expired-equal-retry",
+						{ expiresAt: new Date(Date.now() + 60_000) },
+					);
+					return null;
+				}
+				return realIncrementOne(args);
+			});
+
+			const matchesWrong = vi.fn((code: string) => code === "000000");
+			const wrongResult = await adapter.verifyVerificationValue(
+				"attempt:expired-equal-retry",
+				{ allowedAttempts: 3, matches: matchesWrong },
+			);
+
+			expect(wrongResult.status).toBe("invalid");
+			expect(matchesWrong).toHaveBeenCalledTimes(1);
+			expect(
+				(await adapter.findVerificationValue("attempt:expired-equal-retry"))
+					?.value,
+			).toBe("123456:1");
+		});
 	});
 
 	describe("reserveVerificationValue", () => {
