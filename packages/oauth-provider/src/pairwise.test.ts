@@ -860,17 +860,26 @@ describe("pairwise sector host validation", async () => {
 			},
 		});
 
-		const updated = await auth.api.updateOAuthClient({
+		const partialUpdated = await auth.api.updateOAuthClient({
+			headers,
+			body: {
+				client_id: legacyClientId,
+				update: { client_name: "Renamed Legacy Client" },
+			},
+		});
+		expect(partialUpdated.client_name).toBe("Renamed Legacy Client");
+
+		const fullUpdated = await auth.api.updateOAuthClient({
 			headers,
 			body: {
 				client_id: legacyClientId,
 				update: {
-					client_name: "Renamed Legacy Client",
+					client_name: "Renamed Legacy Client Again",
 					redirect_uris: ["http://localhost:5000/callback"],
 				},
 			},
 		});
-		expect(updated.client_name).toBe("Renamed Legacy Client");
+		expect(fullUpdated.client_name).toBe("Renamed Legacy Client Again");
 
 		const { resolveSubjectIdentifier } = await import("./utils");
 		const sub = await resolveSubjectIdentifier(
