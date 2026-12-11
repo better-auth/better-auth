@@ -545,8 +545,9 @@ export const genericOAuth = <const ID extends string>(
 						return resolveUserInfo(oauthTokens);
 					}
 
+					// Omit `options` so `disableIdTokenSignIn` only gates client-submitted tokens.
 					const valid = await verifyProviderIdToken(
-						provider,
+						{ id: provider.id, idToken: provider.idToken },
 						oauthTokens.idToken,
 						expectedIdTokenNonce,
 					);
@@ -591,6 +592,7 @@ export const genericOAuth = <const ID extends string>(
 				disableSignUp: c.disableSignUp,
 				options: {
 					disableSignUp: c.disableSignUp,
+					disableIdTokenSignIn: c.disableIdTokenSignIn,
 					overrideUserInfoOnSignIn: c.overrideUserInfo,
 					requireEmailVerification: c.requireEmailVerification,
 				},
