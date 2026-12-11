@@ -1515,6 +1515,9 @@ describe("sign-up reserved placeholder email guard", async () => {
 	});
 });
 
+/**
+ * @see https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#authentication-and-error-messages
+ */
 describe("opaque sign-up database hook vetoes", () => {
 	it("returns the same 200 synthetic response for existing email and account.create.before veto without orphan user, session, after-hook, or email", async () => {
 		let vetoAccountCreate = false;
