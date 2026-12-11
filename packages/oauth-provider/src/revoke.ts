@@ -38,28 +38,28 @@ import {
  */
 
 /**
- * Revokes a JWT access token against the configured JWKs.
+ * Checks whether the presented token is a JWT access token for this server.
  *
  * A JWT access token is self-contained and never stored, so there is nothing to
  * delete. Once the token is confirmed to be a valid JWT for this server, the
  * endpoint reports `unsupported_token_type` (RFC 7009 §2.2.1) instead of a
  * silent success, so callers can tell that no server-side revocation happened.
  * An expired JWT or a JWT with an audience rejected by the OAuth resource model
- * is already inactive and still resolves as a successful no-op. Session-bound
- * tokens (carrying `sid`) are cut off early by the session-liveness check in
+ * is already inactive and resolves as a handled no-op. Session-bound tokens
+ * (carrying `sid`) are cut off early by the session-liveness check in
  * introspection and userinfo.
+ *
+ * Returns `true` when the token was handled as a JWT, or `false` when it is not
+ * a JWT for this server and lookup should continue.
  */
-async function revokeJwtAccessToken(
+async function tryRevokeJwtAccessToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	token: string,
-) {
+): Promise<boolean> {
 	// Without the JWT plugin, this server issues only opaque access tokens.
 	if (opts.disableJwtPlugin) {
-		throw new APIError("BAD_REQUEST", {
-			error_description: "JWT access tokens are disabled",
-			error: "invalid_request",
-		});
+		return false;
 	}
 	const jwtPluginOptions = getJwtPlugin(ctx.context).options;
 
@@ -86,16 +86,13 @@ async function revokeJwtAccessToken(
 			error instanceof joseErrors.JWTExpired ||
 			error instanceof joseErrors.JWTInvalid
 		) {
-			return null;
+			return true;
 		}
 		// likely an opaque token, or a JWT this server cannot verify (bad
 		// signature, unknown key, failed claim checks such as `iss`), which
 		// may still be a stored opaque token (`generateOpaqueAccessToken`)
 		if (error instanceof TypeError || isInvalidJwtError(error)) {
-			throw new APIError("BAD_REQUEST", {
-				error_description: "invalid JWT signature",
-				error: "invalid_request",
-			});
+			return false;
 		}
 		throw error;
 	}
@@ -109,7 +106,7 @@ async function revokeJwtAccessToken(
 			userInfoAudience,
 		]))
 	) {
-		return null;
+		return true;
 	}
 
 	// Verified: a valid JWT access token for this server. It is self-contained
@@ -123,23 +120,21 @@ async function revokeJwtAccessToken(
 }
 
 /**
- * Searches for an opaque access token in the database and validates it
+ * Searches for an opaque access token in the database and revokes it if owned
+ * by `clientId`. Returns `false` when no matching opaque access token exists.
  */
-async function revokeOpaqueAccessToken(
+async function tryRevokeOpaqueAccessToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	token: string,
 	clientId: string,
-) {
+): Promise<boolean> {
 	let tokenValue = token;
 	if (opts.prefix?.opaqueAccessToken) {
 		if (tokenValue.startsWith(opts.prefix.opaqueAccessToken)) {
 			tokenValue = tokenValue.replace(opts.prefix.opaqueAccessToken, "");
 		} else {
-			throw new APIError("BAD_REQUEST", {
-				error_description: "opaque access token not found",
-				error: "invalid_request",
-			});
+			return false;
 		}
 	}
 	const accessToken:
@@ -160,13 +155,10 @@ async function revokeOpaqueAccessToken(
 		},
 	);
 	if (!accessToken) {
-		throw new APIError("BAD_REQUEST", {
-			error_description: "opaque access token not found",
-			error: "invalid_request",
-		});
+		return false;
 	}
 	if (!accessToken.clientId || accessToken.clientId !== clientId) {
-		return null;
+		return true;
 	}
 
 	accessToken.id
@@ -178,17 +170,33 @@ async function revokeOpaqueAccessToken(
 				model: "oauthAccessToken",
 				where: [{ field: "token", value: accessToken.token }],
 			});
+	return true;
 }
 
 /**
- * Validates a refresh token in the session store.
+ * Decodes and revokes a refresh token in storage. Returns `false` when the
+ * token is not a stored refresh token so the caller can fall through to other
+ * token types per RFC 7009 §2.1.
  */
-async function revokeRefreshToken(
+async function tryRevokeRefreshToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	token: string,
 	clientId: string,
-) {
+): Promise<boolean> {
+	let decodedToken: string;
+	try {
+		decodedToken = (await decodeRefreshTokenForLookup(opts, token)).token;
+	} catch (error) {
+		if (
+			isAPIError(error) &&
+			error.status === "BAD_REQUEST" &&
+			error.body?.error === "invalid_token"
+		) {
+			return false;
+		}
+		throw error;
+	}
 	const refreshToken = await ctx.context.adapter.findOne<
 		OAuthRefreshToken<Scope[]> & { id: string }
 	>({
@@ -196,15 +204,16 @@ async function revokeRefreshToken(
 		where: [
 			{
 				field: "token",
-				value: await getStoredToken(opts.storeTokens, token, "refresh_token"),
+				value: await getStoredToken(
+					opts.storeTokens,
+					decodedToken,
+					"refresh_token",
+				),
 			},
 		],
 	});
 	if (!refreshToken) {
-		throw new APIError("BAD_REQUEST", {
-			error_description: "token not found",
-			error: "invalid_request",
-		});
+		return false;
 	}
 	if (refreshToken.revoked) {
 		// Only the owner can replay a token. A token from another client must not
@@ -218,7 +227,7 @@ async function revokeRefreshToken(
 		});
 	}
 	if (!refreshToken.clientId || refreshToken.clientId !== clientId) {
-		return null;
+		return true;
 	}
 
 	const iat = Math.floor(Date.now() / 1000);
@@ -254,49 +263,23 @@ async function revokeRefreshToken(
 		model: "oauthAccessToken",
 		where: [{ field: "refreshId", value: refreshToken.id }],
 	});
+	return true;
 }
 
 /**
  * We don't know the access token format so we try to validate it
  * as a JWT first, then as an opaque token.
  */
-async function revokeAccessToken(
+async function tryRevokeAccessToken(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	clientId: string,
 	token: string,
-) {
-	try {
-		return await revokeJwtAccessToken(ctx, opts, token);
-	} catch (err) {
-		if (isAPIError(err)) {
-			// A confirmed JWT access token cannot be revoked: surface that rather
-			// than falling through to the opaque-token lookup.
-			if (err.body?.error === "unsupported_token_type") {
-				throw err;
-			}
-			// otherwise not a JWT, continue to opaque
-		} else if (err instanceof Error) {
-			throw err;
-		} else {
-			throw new Error(err as unknown as string);
-		}
+): Promise<boolean> {
+	if (await tryRevokeJwtAccessToken(ctx, opts, token)) {
+		return true;
 	}
-	try {
-		return await revokeOpaqueAccessToken(ctx, opts, token, clientId);
-	} catch (err) {
-		if (isAPIError(err)) {
-			// nothing
-		} else if (err instanceof Error) {
-			throw err;
-		} else {
-			throw new Error("Unknown error validating access token");
-		}
-	}
-	throw new APIError("BAD_REQUEST", {
-		error_description: "Invalid access token",
-		error: "invalid_request",
-	});
+	return tryRevokeOpaqueAccessToken(ctx, opts, token, clientId);
 }
 
 export async function revokeEndpoint(
@@ -364,44 +347,20 @@ export async function revokeEndpoint(
 	);
 
 	try {
-		if (token_type_hint === undefined || token_type_hint === "access_token") {
-			try {
-				return await revokeAccessToken(ctx, opts, client.clientId, token);
-			} catch (error) {
-				if (isAPIError(error)) {
-					if (
-						token_type_hint === "access_token" ||
-						error.body?.error === "unsupported_token_type"
-					) {
-						throw error;
-					} // else continue
-				} else if (error instanceof Error) {
-					throw error;
-				} else {
-					throw new Error(error as unknown as string);
-				}
-			}
-		}
-
-		if (token_type_hint === undefined || token_type_hint === "refresh_token") {
-			try {
-				const refreshToken = await decodeRefreshTokenForLookup(opts, token);
-				return await revokeRefreshToken(
-					ctx,
-					opts,
-					refreshToken.token,
-					client.clientId,
-				);
-			} catch (error) {
-				if (isAPIError(error)) {
-					if (token_type_hint === "refresh_token") {
-						throw error;
-					} // else continue
-				} else if (error instanceof Error) {
-					throw error;
-				} else {
-					throw new Error(error as unknown as string);
-				}
+		// RFC 7009 §2.1: `token_type_hint` is an optimization hint for lookup
+		// order; if not found under the hinted type, extend the search to the
+		// remaining supported token types.
+		const searchOrder =
+			token_type_hint === "refresh_token"
+				? (["refresh_token", "access_token"] as const)
+				: (["access_token", "refresh_token"] as const);
+		for (const type of searchOrder) {
+			const handled =
+				type === "access_token"
+					? await tryRevokeAccessToken(ctx, opts, client.clientId, token)
+					: await tryRevokeRefreshToken(ctx, opts, token, client.clientId);
+			if (handled) {
+				return null;
 			}
 		}
 

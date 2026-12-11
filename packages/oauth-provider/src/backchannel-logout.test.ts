@@ -292,7 +292,7 @@ describe("oauth back-channel logout", async () => {
 		const response = await auth.api.adminCreateOAuthClient({
 			headers,
 			body: {
-				redirect_uris: [`${rp.url}/callback`],
+				redirect_uris: [`${rp.publicUrl}/callback`],
 				application_type: "native",
 				token_endpoint_auth_method: "client_secret_post",
 				skip_consent: true,
@@ -312,7 +312,8 @@ describe("oauth back-channel logout", async () => {
 		requestScopes?: string[];
 	}) {
 		const { client: oauthClient, requestScopes = scopes } = params;
-		const redirectUri = `${rp.url}/callback`;
+		const redirectUri =
+			oauthClient.redirect_uris?.[0] ?? `${rp.publicUrl}/callback`;
 		const codeVerifier = generateRandomString(32);
 		const authUrl = await createAuthorizationURL({
 			id: "test",

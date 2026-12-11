@@ -141,6 +141,8 @@ const replayStore = createDpopReplayStore(await auth.$context);
 // verifyAccessTokenRequest(input, { jwksUrl, verifyOptions, dpop: { replayStore } })
 ```
 
+To reject unbound bearer tokens and accept only DPoP-bound access tokens with a valid proof, set `dpop.required: true` in `verifyAccessTokenRequest`.
+
 ## JWT or opaque tokens
 
 Your provider issues a JWT access token when the request names a `resource` and the JWT plugin is enabled. If either is missing, it issues an opaque token.
