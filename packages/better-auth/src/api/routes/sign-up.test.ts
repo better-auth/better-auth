@@ -1890,4 +1890,57 @@ describe("opaque sign-up database hook vetoes", () => {
 			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
 		});
 	});
+
+	it("removes the provisional user and suppresses user.create.after when called inside an outer runWithTransaction", async () => {
+		const { runWithTransaction } = await import("@better-auth/core/context");
+		const sendVerificationEmail = vi.fn();
+		const userCreateAfter = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							after: userCreateAfter,
+						},
+					},
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const email = "nested-tx-vetoed-opaque@test.com";
+		const res = await runWithTransaction(ctx.adapter, async () => {
+			return auth.api.signUpEmail({
+				body: {
+					email,
+					password: "password123",
+					name: "Nested Tx Veto",
+				},
+			});
+		});
+
+		expect(res.token).toBeNull();
+		expect(res.user.email).toBe(email);
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		expect(userCreateAfter).not.toHaveBeenCalled();
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+	});
 });

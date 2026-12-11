@@ -1,6 +1,8 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
+	getCurrentAdapter,
+	getCurrentDBAdapterAsyncLocalStorage,
 	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
@@ -207,6 +209,12 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			},
 		},
 		async (ctx) => {
+			const outerTransaction = await getCurrentDBAdapterAsyncLocalStorage()
+				.then((storage) => {
+					const store = storage.getStore();
+					return store?.isTransactionActive ? store : undefined;
+				})
+				.catch(() => undefined);
 			let opaqueVetoResponse:
 				| (() => Promise<{
 						token: null;
@@ -369,6 +377,12 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL,
 					);
 				}
+				const throwOpaqueVeto = (): never => {
+					opaqueVetoResponse = buildGenericDuplicateResponse;
+					throw Object.assign(new Error("Sign-up vetoed"), {
+						[OPAQUE_SIGN_UP_VETOED]: true as const,
+					});
+				};
 				/**
 				 * Hash the password
 				 *
@@ -377,13 +391,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				 * may break the hashing should break
 				 * before the user is created.
 				 */
-				const throwOpaqueVeto = (): never => {
-					opaqueVetoResponse = buildGenericDuplicateResponse;
-					throw Object.assign(new Error("Sign-up vetoed"), {
-						[OPAQUE_SIGN_UP_VETOED]: true as const,
-					});
-				};
 				const hash = await ctx.context.password.hash(password);
+				const outerPendingHooksStart =
+					outerTransaction?.pendingHooks.length ?? 0;
 				let userHookPassed = false;
 				let createdUser: User;
 				try {
@@ -445,14 +455,30 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					},
 				);
 				if (!createdAccount) {
+					if (!accountHookPassed && shouldReturnGenericDuplicateResponse) {
+						if (outerTransaction) {
+							// Inside an outer transaction, throwing and catching here does
+							// not roll back the shared transaction; remove the provisional
+							// user and discard its queued after-hooks before returning.
+							await (await getCurrentAdapter(ctx.context.adapter)).delete({
+								model: "user",
+								where: [{ field: "id", value: createdUser.id }],
+							});
+							outerTransaction.pendingHooks.splice(outerPendingHooksStart);
+							return buildGenericDuplicateResponse();
+						}
+						await cleanupRecordWithoutTransaction(
+							ctx.context.adapter,
+							"user",
+							createdUser.id,
+						);
+						throwOpaqueVeto();
+					}
 					await cleanupRecordWithoutTransaction(
 						ctx.context.adapter,
 						"user",
 						createdUser.id,
 					);
-					if (!accountHookPassed && shouldReturnGenericDuplicateResponse) {
-						throwOpaqueVeto();
-					}
 					throw APIError.from(
 						"BAD_REQUEST",
 						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,

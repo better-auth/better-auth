@@ -956,6 +956,7 @@ export const changeEmail = createAuthEndpoint(
 					ctx.context.options.emailVerification?.expiresIn,
 					{ userId: ctx.context.session.user.id },
 				);
+				ctx.context.logger.info("Change email suppressed by database hook");
 				return ctx.json({
 					status: true,
 				});
