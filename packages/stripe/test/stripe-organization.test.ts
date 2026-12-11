@@ -1102,6 +1102,10 @@ describe("stripe - organization customer", () => {
 
 		const stripeForOrgUpdateWebhook = {
 			...stripeMock,
+			subscriptions: {
+				...stripeMock.subscriptions,
+				retrieve: vi.fn().mockResolvedValue(mockUpdateEvent.data.object),
+			},
 			webhooks: {
 				constructEventAsync: vi.fn().mockResolvedValue(mockUpdateEvent),
 			},
@@ -1250,6 +1254,10 @@ describe("stripe - organization customer", () => {
 
 		const stripeForOrgCancelWebhook = {
 			...stripeMock,
+			subscriptions: {
+				...stripeMock.subscriptions,
+				retrieve: vi.fn().mockResolvedValue(mockCancelEvent.data.object),
+			},
 			webhooks: {
 				constructEventAsync: vi.fn().mockResolvedValue(mockCancelEvent),
 			},

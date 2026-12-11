@@ -2094,6 +2094,10 @@ describe("stripe subscription", () => {
 
 			const stripeForTest = {
 				...stripeOptions.stripeClient,
+				subscriptions: {
+					...stripeOptions.stripeClient.subscriptions,
+					retrieve: vi.fn().mockResolvedValue(webhookEvent.data.object),
+				},
 				webhooks: {
 					constructEventAsync: vi.fn().mockResolvedValue(webhookEvent),
 				},
@@ -3524,6 +3528,90 @@ describe("stripe subscription", () => {
 			});
 			expect(after?.status).toBe("active");
 			expect(after?.stripeSubscriptionId).toBe("sub_from_session");
+		});
+
+		test("success does not activate when checkout session customer mismatches or Stripe subscription is still incomplete", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{ database: memory, plugins: [stripe(stripeOptions)] },
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+			const ctx = await auth.$context;
+			const { userId, headers } = await signUpAndIn(client, sessionSetter);
+
+			const local = await ctx.adapter.create<Subscription>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					status: "incomplete",
+					seats: 1,
+				} as any,
+			});
+
+			stripeMock.checkout.sessions.retrieve.mockResolvedValueOnce({
+				id: "cs_wrong_cus",
+				status: "complete",
+				payment_status: "paid",
+				customer: "cus_other",
+				subscription: "sub_other",
+				metadata: { subscriptionId: (local as any).id, referenceId: userId },
+			});
+			await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/subscription/success?callbackURL=%2F&checkoutSessionId=cs_wrong_cus",
+					{ method: "GET", headers },
+				),
+			);
+
+			stripeMock.checkout.sessions.retrieve.mockResolvedValueOnce({
+				id: "cs_incomplete_sub",
+				status: "complete",
+				payment_status: "paid",
+				customer: "cus_mock123",
+				subscription: "sub_still_incomplete",
+				metadata: { subscriptionId: (local as any).id, referenceId: userId },
+			});
+			stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
+				id: "sub_still_incomplete",
+				customer: "cus_mock123",
+				status: "incomplete",
+				cancel_at_period_end: false,
+				items: {
+					data: [
+						{
+							id: "si_inc",
+							price: {
+								id: TEST_PRICES.starter,
+								recurring: { interval: "month" },
+							},
+							quantity: 1,
+							current_period_start: 1_700_000_000,
+							current_period_end: 1_702_000_000,
+						},
+					],
+				},
+			});
+			await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/subscription/success?callbackURL=%2F&checkoutSessionId=cs_incomplete_sub",
+					{ method: "GET", headers },
+				),
+			);
+
+			const after = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: (local as any).id }],
+			});
+			expect(after?.status).toBe("incomplete");
+			expect(after?.stripeSubscriptionId).toBeUndefined();
 		});
 
 		test("upgrade rejects a returnUrl that is not a trusted origin", async ({

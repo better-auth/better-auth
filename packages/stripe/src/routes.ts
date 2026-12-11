@@ -9,6 +9,7 @@ import type { Stripe as StripeType } from "stripe";
 import * as z from "zod";
 import { STRIPE_ERROR_CODES } from "./error-codes";
 import {
+	onCheckoutSessionAsyncPaymentFailed,
 	onCheckoutSessionCompleted,
 	onSubscriptionCreated,
 	onSubscriptionDeleted,
@@ -29,9 +30,11 @@ import {
 	findActiveOrTrialingSubscription,
 	getPlanByName,
 	getPlans,
+	getStripeId,
 	hasReferenceEverTrialed,
 	isActiveOrTrialing,
 	isPendingCancel,
+	isTerminalSubscriptionStatus,
 	resolvePlanItem,
 	resolveQuantity,
 } from "./utils";
@@ -1747,9 +1750,10 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
-			const { subscriptionId } = subscriptionMetadata.get(
-				checkoutSession.metadata,
-			);
+			const checkoutMeta = subscriptionMetadata.get(checkoutSession.metadata);
+			const { subscriptionId } = checkoutMeta;
+			const referenceId =
+				checkoutSession.client_reference_id || checkoutMeta.referenceId;
 			if (!subscriptionId) {
 				ctx.context.logger.warn(
 					`No subscriptionId in checkout session metadata: ${checkoutSession.id}`,
@@ -1773,18 +1777,31 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
-			// Already active or trialing, no need to update
-			if (isActiveOrTrialing(subscription)) {
+			if (referenceId && subscription.referenceId !== referenceId) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			// Already active, trialing, or terminal — do not overwrite
+			if (
+				isActiveOrTrialing(subscription) ||
+				isTerminalSubscriptionStatus(subscription.status)
+			) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			const sessionCustomerId = getStripeId(checkoutSession.customer);
+			if (
+				sessionCustomerId &&
+				subscription.stripeCustomerId &&
+				subscription.stripeCustomerId !== sessionCustomerId
+			) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
 			// Activate from the subscription this checkout session created, not from
 			// whichever active subscription the customer happens to have.
 			// `subscription` is an expandable field, so it can be an id or an object.
-			const stripeSubscriptionId =
-				typeof checkoutSession.subscription === "string"
-					? checkoutSession.subscription
-					: checkoutSession.subscription?.id;
+			const stripeSubscriptionId = getStripeId(checkoutSession.subscription);
 			if (
 				!stripeSubscriptionId ||
 				checkoutSession.payment_status === "unpaid"
@@ -1802,6 +1819,30 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 					throw ctx.redirect(getUrl(ctx, callbackURL));
 				});
 			if (!stripeSubscription) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			const subCustomerId = getStripeId(stripeSubscription.customer);
+			if (
+				sessionCustomerId &&
+				subCustomerId &&
+				sessionCustomerId !== subCustomerId
+			) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+			const effectiveCustomerId = sessionCustomerId ?? subCustomerId;
+			if (
+				effectiveCustomerId &&
+				subscription.stripeCustomerId &&
+				subscription.stripeCustomerId !== effectiveCustomerId
+			) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			if (
+				stripeSubscription.status === "incomplete" ||
+				isTerminalSubscriptionStatus(stripeSubscription.status)
+			) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
@@ -1847,12 +1888,16 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 					periodEnd: new Date(subscriptionItem.current_period_end * 1000),
 					periodStart: new Date(subscriptionItem.current_period_start * 1000),
 					stripeSubscriptionId: stripeSubscription.id,
+					updatedAt: new Date(),
 					cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end,
 					cancelAt: stripeSubscription.cancel_at
 						? new Date(stripeSubscription.cancel_at * 1000)
 						: null,
 					canceledAt: stripeSubscription.canceled_at
 						? new Date(stripeSubscription.canceled_at * 1000)
+						: null,
+					endedAt: stripeSubscription.ended_at
+						? new Date(stripeSubscription.ended_at * 1000)
 						: null,
 				},
 				where: [
@@ -2063,7 +2108,12 @@ export const stripeWebhook = (options: StripeOptions) => {
 			try {
 				switch (event.type) {
 					case "checkout.session.completed":
+					case "checkout.session.async_payment_succeeded":
 						await onCheckoutSessionCompleted(ctx, options, event);
+						await options.onEvent?.(event);
+						break;
+					case "checkout.session.async_payment_failed":
+						await onCheckoutSessionAsyncPaymentFailed(ctx, options, event);
 						await options.onEvent?.(event);
 						break;
 					case "customer.subscription.created":
