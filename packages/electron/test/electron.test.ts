@@ -627,8 +627,6 @@ describe("Electron", () => {
 
 	/**
 	 * Session caches can outlive a user removed from the database.
-	 *
-	 * @see https://www.better-auth.com/docs/concepts/session-management#sessions-in-secondary-storage
 	 */
 	it("rejects a source session whose user no longer exists", async () => {
 		const storage = new Map<string, string>();

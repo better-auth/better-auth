@@ -80,6 +80,12 @@ describe("validatePublicClientJwks", () => {
 			alg: "EdDSA",
 		},
 		{
+			kty: "OKP",
+			crv: "Ed25519",
+			x: "public-x",
+			alg: "Ed25519",
+		},
+		{
 			kty: "AKP",
 			pub: "public",
 			alg: "ML-DSA-65",
@@ -296,6 +302,44 @@ describe("validatePublicClientJwks", () => {
 					"ES256",
 				]),
 			).toEqual({ valid: true, jwks: { keys: [ecKey] } });
+		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/11348
+		 */
+		it("enforces exact EdDSA vs Ed25519 matching on OKP keys", () => {
+			const okpNoAlg = { kty: "OKP", crv: "Ed25519", x: "public-x" };
+			const okpEdDsa = { ...okpNoAlg, alg: "EdDSA" };
+			const okpEd25519 = { ...okpNoAlg, alg: "Ed25519" };
+
+			expect(
+				validatePublicClientJwks(
+					{ keys: [okpEd25519] },
+					PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+				),
+			).toEqual({ valid: true, jwks: { keys: [okpEd25519] } });
+
+			// Allowlist with only EdDSA accepts untagged and EdDSA keys, rejects Ed25519
+			expect(validatePublicClientJwks({ keys: [okpNoAlg] }, ["EdDSA"])).toEqual(
+				{ valid: true, jwks: { keys: [okpNoAlg] } },
+			);
+			expect(validatePublicClientJwks({ keys: [okpEdDsa] }, ["EdDSA"])).toEqual(
+				{ valid: true, jwks: { keys: [okpEdDsa] } },
+			);
+			expect(
+				validatePublicClientJwks({ keys: [okpEd25519] }, ["EdDSA"]),
+			).toMatchObject({ valid: false });
+
+			// Allowlist with only Ed25519 accepts untagged and Ed25519 keys, rejects EdDSA
+			expect(
+				validatePublicClientJwks({ keys: [okpNoAlg] }, ["Ed25519"]),
+			).toEqual({ valid: true, jwks: { keys: [okpNoAlg] } });
+			expect(
+				validatePublicClientJwks({ keys: [okpEd25519] }, ["Ed25519"]),
+			).toEqual({ valid: true, jwks: { keys: [okpEd25519] } });
+			expect(
+				validatePublicClientJwks({ keys: [okpEdDsa] }, ["Ed25519"]),
+			).toMatchObject({ valid: false });
 		});
 	});
 });

@@ -5518,6 +5518,116 @@ describe("oauth2", async () => {
 			);
 		});
 
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12152
+		 */
+		it("should reject a client-submitted id_token when disableIdTokenSignIn is set", async () => {
+			const discoveryUrl = `http://localhost:${port}/.well-known/openid-configuration`;
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "id-token-enabled",
+								discoveryUrl,
+								clientId,
+								clientSecret,
+								pkce: true,
+							},
+							{
+								providerId: "id-token-disabled",
+								discoveryUrl,
+								clientId,
+								clientSecret,
+								pkce: true,
+								disableIdTokenSignIn: true,
+							},
+						],
+					}),
+				],
+			});
+			const token = await server.issuer.buildToken({
+				scopesOrTransform: (_header, payload) => {
+					Object.assign(payload, {
+						aud: clientId,
+						sub: "disabled-id-token-user",
+						email: "disabled-id-token@test.com",
+						email_verified: true,
+						name: "Disabled Id Token",
+					});
+				},
+			});
+
+			const sessionHeaders = new Headers();
+			const enabled = await client.signIn.social({
+				provider: "id-token-enabled",
+				idToken: { token },
+				fetchOptions: { onSuccess: cookieSetter(sessionHeaders) },
+			});
+			expect(enabled.error).toBeNull();
+
+			const signIn = await client.signIn.social({
+				provider: "id-token-disabled",
+				idToken: { token },
+			});
+			expect(signIn.error?.status).toBe(404);
+			expect(signIn.error?.code).toBe("ID_TOKEN_NOT_SUPPORTED");
+
+			const link = await client.linkSocial(
+				{
+					provider: "id-token-disabled",
+					idToken: { token },
+				},
+				{ headers: sessionHeaders },
+			);
+			expect(link.error?.status).toBe(404);
+			expect(link.error?.code).toBe("ID_TOKEN_NOT_SUPPORTED");
+
+			// The redirect flow still verifies the token endpoint's id_token.
+			let wrongNonce = false;
+			const addClaims = (token: { payload: Record<string, unknown> }) => {
+				Object.assign(token.payload, {
+					email: "disabled-id-token-redirect@test.com",
+					email_verified: true,
+					name: "Disabled Id Token Redirect",
+					...(wrongNonce ? { nonce: "wrong-nonce" } : {}),
+				});
+			};
+			server.service.on("beforeTokenSigning", addClaims);
+			try {
+				const runRedirect = async () => {
+					const stateHeaders = new Headers();
+					const redirect = await client.signIn.social({
+						provider: "id-token-disabled",
+						callbackURL: "http://localhost:3000/dashboard",
+						newUserCallbackURL: "http://localhost:3000/new_user",
+						fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
+					});
+					expect(redirect.error).toBeNull();
+					return simulateOAuthFlow(
+						redirect.data?.url || "",
+						stateHeaders,
+						customFetchImpl,
+					);
+				};
+
+				const callback = await runRedirect();
+				expect(callback.callbackURL).toBe("http://localhost:3000/new_user");
+				const session = await client.getSession({
+					fetchOptions: { headers: callback.headers },
+				});
+				expect(session.data?.user.email).toBe(
+					"disabled-id-token-redirect@test.com",
+				);
+
+				wrongNonce = true;
+				const rejected = await runRedirect();
+				expect(rejected.callbackURL).toContain("error=unable_to_get_user_info");
+			} finally {
+				server.service.off("beforeTokenSigning", addClaims);
+			}
+		});
+
 		it("should keep the decode posture for providers without discovery", async () => {
 			const forged = await forgeIdToken();
 			const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -6129,6 +6239,176 @@ describe("oauth2", async () => {
 			for (const instance of [first, second]) {
 				expect((await signIn(instance)).url).toContain(authorizeUrl);
 			}
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12277
+	 */
+	describe("ID token algorithms that change after startup", () => {
+		// Serves discovery for `${providerId}.test` listing `idp.algorithms`, and a JWKS
+		// that already holds every key, as a provider does ahead of a move. Set `gate`
+		// to hold the next discovery fetch until it resolves.
+		async function rotatingProvider(providerId: string) {
+			const origin = `https://${providerId}.test`;
+			const idp = {
+				algorithms: ["ES256"],
+				issuer: origin,
+				fetches: 0,
+				gate: undefined as Promise<void> | undefined,
+			};
+			const keys = await Promise.all(
+				["ES256", "RS256"].map(async (alg) => {
+					const { publicKey, privateKey } = await generateKeyPair(alg);
+					return {
+						alg,
+						privateKey,
+						jwk: { ...(await exportJWK(publicKey)), alg, kid: alg },
+					};
+				}),
+			);
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, async () => {
+					idp.fetches++;
+					const gate = idp.gate;
+					idp.gate = undefined;
+					await gate;
+					return HttpResponse.json({
+						issuer: idp.issuer,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+						jwks_uri: `${origin}/jwks`,
+						id_token_signing_alg_values_supported: idp.algorithms,
+					});
+				}),
+				http.get(`${origin}/jwks`, () =>
+					HttpResponse.json({ keys: keys.map((key) => key.jwk) }),
+				),
+			);
+			const { auth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId,
+									clientId,
+									clientSecret,
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const provider = (await auth.$context).socialProviders.find(
+				(p) => p.id === providerId,
+			);
+			assert(provider);
+			const issueIdToken = (alg: string) => {
+				const key = keys.find((k) => k.alg === alg)!;
+				return new SignJWT({
+					email: "rotating@test.com",
+					email_verified: true,
+					name: "Rotating",
+				})
+					.setProtectedHeader({ alg, kid: alg })
+					.setSubject("rotating-user")
+					.setIssuer(origin)
+					.setAudience(clientId)
+					.setIssuedAt()
+					.setExpirationTime("5m")
+					.sign(key.privateKey);
+			};
+			// The OAuth callback verifies the token response's ID token here.
+			const verify = (idToken: string) =>
+				provider.getUserInfo({ accessToken: "access-token", idToken });
+			const signInWith = async (alg: string) => verify(await issueIdToken(alg));
+			return { auth, idp, issueIdToken, verify, signInWith };
+		}
+
+		it("follows a provider that moves to a newly listed ID token algorithm", async () => {
+			const { idp, signInWith } = await rotatingProvider("rotating-idp");
+			expect((await signInWith("ES256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(1);
+
+			idp.algorithms = ["RS256"];
+			expect((await signInWith("RS256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(2);
+
+			// The provider no longer lists ES256, and discovery is not read again
+			// within the cooldown.
+			expect(await signInWith("ES256")).toBeNull();
+			expect(idp.fetches).toBe(2);
+
+			// After the cooldown, an unlisted algorithm reads discovery again.
+			idp.algorithms = ["ES256", "RS256"];
+			const now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now + 31_000);
+			onTestFinished(() => clock.mockRestore());
+			expect((await signInWith("ES256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(3);
+		});
+
+		it("accepts a client-submitted ID token signed with a newly listed algorithm", async () => {
+			const { auth, idp, issueIdToken } =
+				await rotatingProvider("submitted-idp");
+			idp.algorithms = ["RS256"];
+			const res = await auth.api.signInSocial({
+				body: {
+					provider: "submitted-idp",
+					idToken: { token: await issueIdToken("RS256") },
+				},
+			});
+			expect(res).toMatchObject({ redirect: false, token: expect.any(String) });
+			expect(idp.fetches).toBe(2);
+		});
+
+		it.each([
+			["names another issuer", "issuer-idp", { issuer: "https://other.test" }],
+			["lists no algorithms", "empty-idp", { algorithms: [] }],
+		])(
+			"keeps the algorithm list when refreshed discovery %s",
+			async (_, providerId, change) => {
+				const { idp, signInWith } = await rotatingProvider(providerId);
+				Object.assign(idp, { algorithms: ["RS256"] }, change);
+				expect(await signInWith("RS256")).toBeNull();
+				expect(idp.fetches).toBe(2);
+				expect((await signInWith("ES256"))?.user.email).toBe(
+					"rotating@test.com",
+				);
+			},
+		);
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/10315
+		 */
+		it("does not wait on another request's refresh", async () => {
+			const { idp, issueIdToken, verify } =
+				await rotatingProvider("concurrent-idp");
+			const [first, second, later] = await Promise.all([
+				issueIdToken("RS256"),
+				issueIdToken("RS256"),
+				issueIdToken("RS256"),
+			]);
+			idp.algorithms = ["RS256"];
+			const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+			idp.gate = gate;
+			let firstSettled = false;
+			const firstResult = verify(first).finally(() => {
+				firstSettled = true;
+			});
+			await vi.waitFor(() => expect(idp.fetches).toBe(2));
+
+			// The first request's refresh is still running; this one fails at once.
+			expect(await verify(second)).toBeNull();
+			expect(firstSettled).toBe(false);
+
+			release();
+			expect((await firstResult)?.user.email).toBe("rotating@test.com");
+			expect((await verify(later))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(2);
 		});
 	});
 

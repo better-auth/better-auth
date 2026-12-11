@@ -875,7 +875,7 @@ export interface OAuthOptions<
 	 * Clients whose keys only use algorithms left out of this list cannot
 	 * authenticate.
 	 *
-	 * @default ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]
+	 * @default ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519"]
 	 */
 	assertionSigningAlgorithms?: ClientAssertionSigningAlgorithm[];
 	/**
@@ -1305,6 +1305,10 @@ export interface OAuthOptions<
 	 * 	encrypt: (clientSecret: string) => Awaitable<string>,
 	 * 	decrypt: (storedSecret: string) => Awaitable<string>
 	 * } - A function that encrypts and decrypts the client secret.
+	 * - "hashed" or `{ hash, verify? }` only when `scopes` is set explicitly
+	 * without "openid". The default scopes include "openid".
+	 * ID tokens are then never issued, because they would be signed with the
+	 * client secret.
 	 *
 	 * @default
 	 * options.disableJwtPlugin ? "encrypted" : "hashed"
@@ -1663,7 +1667,7 @@ export interface OAuthOptions<
 		/**
 		 * Supported JWS algorithms for DPoP proof JWTs.
 		 *
-		 * @default ["EdDSA", "ES256", "ES512", "PS256", "RS256"]
+		 * @default ["EdDSA", "Ed25519", "ES256", "ES512", "PS256", "RS256"]
 		 */
 		signingAlgorithms?: JWSAlgorithms[];
 	};

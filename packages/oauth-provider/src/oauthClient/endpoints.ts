@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
@@ -109,34 +110,42 @@ export async function getClientsEndpoint(
 
 	const referenceId = await opts.clientReference?.(session);
 	if (referenceId) {
-		const dbClients = await ctx.context.adapter
-			.findMany<SchemaClient<Scope[]>>({
+		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
+			ctx.context.adapter,
+			{
 				model: "oauthClient",
 				where: [{ field: "referenceId", value: referenceId }],
-			})
-			.then((res) => {
-				if (!res) return null;
-				return res.map((v) => {
-					const res = schemaToOAuth(v);
-					res.client_secret = undefined;
-					return res;
-				});
+			},
+			{
+				defaultPageSize:
+					ctx.context.options.advanced?.database?.defaultFindManyLimit,
+			},
+		).then((res) => {
+			return res.map((v) => {
+				const res = schemaToOAuth(v);
+				res.client_secret = undefined;
+				return res;
 			});
+		});
 		return dbClients;
 	} else if (session.user.id) {
-		const dbClients = await ctx.context.adapter
-			.findMany<SchemaClient<Scope[]>>({
+		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
+			ctx.context.adapter,
+			{
 				model: "oauthClient",
 				where: [{ field: "userId", value: session.user.id }],
-			})
-			.then((res) => {
-				if (!res) return null;
-				return res.map((v) => {
-					const res = schemaToOAuth(v);
-					res.client_secret = undefined;
-					return res;
-				});
+			},
+			{
+				defaultPageSize:
+					ctx.context.options.advanced?.database?.defaultFindManyLimit,
+			},
+		).then((res) => {
+			return res.map((v) => {
+				const res = schemaToOAuth(v);
+				res.client_secret = undefined;
+				return res;
 			});
+		});
 		return dbClients;
 	} else {
 		throw new APIError("BAD_REQUEST", {

@@ -2227,4 +2227,112 @@ describe("accept-invitation validates team capacity before adding the member", a
 		});
 		expect(invitationAfter?.status).toBe("rejected");
 	});
+
+	it("omits team memberCount and returned:false additional fields from getFullOrganization", async () => {
+		const {
+			auth: teamAuth,
+			client: teamClient,
+			signInWithTestUser: signIn,
+		} = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						teams: { enabled: true },
+						schema: {
+							team: {
+								additionalFields: {
+									publicLabel: { type: "string", required: false },
+									internalSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+									},
+								},
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+
+		const { headers: ownerHeaders } = await signIn();
+		const createdOrg = await teamClient.organization.create({
+			name: "Team Visibility Org",
+			slug: "team-visibility-org",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const organizationId = createdOrg.data!.id;
+
+		const createdTeam = await teamAuth.api.createTeam({
+			headers: ownerHeaders,
+			body: {
+				name: "Secret Team",
+				organizationId,
+				publicLabel: "visible-team",
+				internalSecret: "hidden-team-secret",
+			} as any,
+		});
+		expect("memberCount" in createdTeam).toBe(false);
+		expect("internalSecret" in createdTeam).toBe(false);
+		expect((createdTeam as any).publicLabel).toBe("visible-team");
+
+		const fullOrg = await teamClient.organization.getFullOrganization({
+			query: { organizationId },
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const teamInFullOrg = fullOrg.data?.teams?.find(
+			(t) => t.id === createdTeam.id,
+		);
+		expect(teamInFullOrg).toBeDefined();
+		expect("memberCount" in (teamInFullOrg ?? {})).toBe(false);
+		expect("internalSecret" in (teamInFullOrg ?? {})).toBe(false);
+		expect((teamInFullOrg as any).publicLabel).toBe("visible-team");
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12698
+ */
+describe("team checks past the default findMany limit", () => {
+	const teamOptions = {
+		advanced: { database: { defaultFindManyLimit: 2 } },
+	};
+
+	it("refuses a team past maximumTeams", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			...teamOptions,
+			plugins: [
+				organization({
+					teams: {
+						enabled: true,
+						defaultTeam: { enabled: false },
+						maximumTeams: 3,
+					},
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Org", slug: "org" },
+		});
+		const createTeam = (name: string) =>
+			auth.api.createTeam({
+				headers,
+				body: { name, organizationId: org!.id },
+			});
+		await createTeam("first");
+		await createTeam("second");
+		await createTeam("third");
+
+		await expect(createTeam("fourth")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_TEAMS
+				.message,
+		);
+	});
 });

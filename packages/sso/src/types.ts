@@ -1,5 +1,6 @@
 import type {
 	Awaitable,
+	ClientAssertionGetter,
 	DBTransactionAdapter,
 	OAuth2Tokens,
 	User,
@@ -205,20 +206,37 @@ export interface SAMLSessionRecord {
  * Single-value elements remain as strings: `nameID`, `audience`.
  */
 export interface SAMLAssertionExtract {
+	/** Verified `<Assertion ID="...">` extracted from the authenticated assertion. */
+	assertionID?: string;
 	nameID?: string;
 	/**
-	 * From `<AuthnStatement>` — samlify extracts all 3 attributes as an object.
-	 * To get the SessionIndex string, read `sessionIndex.sessionIndex`.
+	 * From `<AuthnStatement>` — samlify extracts all 3 attributes as an object
+	 * when one statement is present, or an array when zero or multiple are present.
 	 */
-	sessionIndex?: {
-		authnInstant?: string;
-		sessionNotOnOrAfter?: string;
-		sessionIndex?: string;
-	};
-	conditions?: {
-		notBefore?: string;
-		notOnOrAfter?: string;
-	};
+	sessionIndex?:
+		| {
+				authnInstant?: string;
+				sessionNotOnOrAfter?: string;
+				sessionIndex?: string;
+		  }
+		| Array<{
+				authnInstant?: string;
+				sessionNotOnOrAfter?: string;
+				sessionIndex?: string;
+		  }>;
+	/**
+	 * From `<Conditions>` — object when one element is present, or array when
+	 * zero or multiple elements are present.
+	 */
+	conditions?:
+		| {
+				notBefore?: string;
+				notOnOrAfter?: string;
+		  }
+		| Array<{
+				notBefore?: string;
+				notOnOrAfter?: string;
+		  }>;
 	response?: {
 		id?: string;
 		issueInstant?: string;
@@ -227,6 +245,22 @@ export interface SAMLAssertionExtract {
 	};
 	/** Single string or array when multiple `<Audience>` elements are present. */
 	audience?: string | string[];
+	/** Raw XML fragment(s) of `<AudienceRestriction>` from the verified assertion. */
+	audienceRestriction?: string | string[] | null;
+	/** Raw XML fragment(s) of `<SubjectConfirmation>` from the verified assertion. */
+	subjectConfirmations?: string | string[] | null;
+	/** Extracted attributes of `<SubjectConfirmationData>` from the verified assertion. */
+	subjectConfirmation?:
+		| {
+				recipient?: string;
+				inResponseTo?: string;
+				notOnOrAfter?: string;
+		  }
+		| Array<{
+				recipient?: string;
+				inResponseTo?: string;
+				notOnOrAfter?: string;
+		  }>;
 }
 
 type BaseSSOProvider = {
@@ -394,6 +428,37 @@ export type SSOProviderMutationGuardInput =
 export interface SSOProviderMutationGuardContext {
 	database: DBTransactionAdapter;
 }
+
+/** Key material Better Auth signs the `private_key_jwt` client assertion with. */
+interface PrivateKeyJwtKeyResult {
+	privateKeyJwk?: JWK;
+	privateKeyPem?: string;
+	kid?: string;
+	algorithm?: string;
+	clientAssertion?: never;
+}
+
+/**
+ * A client assertion built by the caller. Better Auth sends it unchanged and
+ * ignores the provider's `privateKeyId` and `privateKeyAlgorithm`.
+ */
+interface PrivateKeyJwtAssertionResult {
+	/**
+	 * Returns the signed client assertion JWT. Use it when the provider needs
+	 * header parameters Better Auth does not set, such as an `x5t#S256`
+	 * certificate thumbprint, or when the key never leaves an HSM or KMS.
+	 * Better Auth does not check its `aud`, `exp`, `jti`, or `alg`.
+	 */
+	clientAssertion: ClientAssertionGetter;
+	privateKeyJwk?: never;
+	privateKeyPem?: never;
+	kid?: never;
+	algorithm?: never;
+}
+
+export type ResolvePrivateKeyResult =
+	| PrivateKeyJwtKeyResult
+	| PrivateKeyJwtAssertionResult;
 
 export interface SSOOptions {
 	/**
@@ -639,17 +704,13 @@ export interface SSOOptions {
 	 * Callback to resolve private key material for private_key_jwt authentication.
 	 * Called during token exchange when a provider uses tokenEndpointAuthentication: "private_key_jwt".
 	 * Keeps private keys out of the database — supports HSM/KMS/Vault integration.
+	 * Return either key material or `clientAssertion`, not both.
 	 */
 	resolvePrivateKey?: (params: {
 		providerId: string;
 		keyId?: string;
 		issuer: string;
-	}) => Promise<{
-		privateKeyJwk?: JWK;
-		privateKeyPem?: string;
-		kid?: string;
-		algorithm?: string;
-	}>;
+	}) => Promise<ResolvePrivateKeyResult>;
 	/**
 	 * SAML security options for AuthnRequest/InResponseTo validation.
 	 * This prevents unsolicited responses, replay attacks, and cross-provider injection.
