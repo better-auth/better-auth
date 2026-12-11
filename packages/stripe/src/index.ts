@@ -463,8 +463,7 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 															user.id,
 														)) as (User & WithStripeCustomerId) | null;
 													if (
-														latestUser?.stripeCustomerId &&
-														latestUser.stripeCustomerId !== stripeCustomer.id
+														latestUser?.stripeCustomerId !== stripeCustomer.id
 													) {
 														await client.customers
 															.del?.(stripeCustomer.id)

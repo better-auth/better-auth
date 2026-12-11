@@ -1261,6 +1261,52 @@ describe("stripe customer", () => {
 			expect(stripeMock.customers.create).toHaveBeenCalledTimes(3);
 			expect(stripeMock.customers.del).not.toHaveBeenCalled();
 			expect(afterSameId?.stripeCustomerId).toBe("cus_same_winner");
+
+			// If the user is deleted while background creation is in flight, clean
+			// up the orphaned Stripe customer.
+			backgroundTasks.length = 0;
+			stripeMock.customers.del.mockClear();
+			let markDeletedEntered!: () => void;
+			const deletedEntered = new Promise<void>((resolve) => {
+				markDeletedEntered = resolve;
+			});
+			let releaseDeletedRace!: () => void;
+			const deletedGate = new Promise<void>((resolve) => {
+				releaseDeletedRace = resolve;
+			});
+			stripeMock.customers.create.mockImplementationOnce(async () => {
+				markDeletedEntered();
+				await deletedGate;
+				return {
+					id: "cus_deleted_user_orphan",
+					email: "bg-deleted@example.com",
+				};
+			});
+
+			let deletedRes!: Awaited<ReturnType<typeof client.signUp.email>>;
+			try {
+				deletedRes = await client.signUp.email(
+					{
+						email: "bg-deleted@example.com",
+						password: "password",
+						name: "Deleted User",
+					},
+					{ throw: true },
+				);
+				await deletedEntered;
+				await ctx.adapter.delete({
+					model: "user",
+					where: [{ field: "id", value: deletedRes.user.id }],
+				});
+			} finally {
+				releaseDeletedRace();
+			}
+			await Promise.all(backgroundTasks);
+
+			expect(stripeMock.customers.create).toHaveBeenCalledTimes(4);
+			expect(stripeMock.customers.del).toHaveBeenCalledWith(
+				"cus_deleted_user_orphan",
+			);
 		});
 
 		test("upgradeSubscription keeps an already-linked customer and deletes its orphan when conditional linking loses a race", async ({
