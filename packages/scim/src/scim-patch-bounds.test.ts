@@ -419,6 +419,43 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 				},
 			}),
 		).rejects.toMatchObject({ statusCode: 413 });
+
+		// Direct auth.api calls supplying both explicit body and request preserve body and enforce limits.
+		const forwardedRequest = new Request(patchUrl, {
+			method: "PATCH",
+			headers: {
+				authorization: "Bearer rw-token",
+				"content-type": "text/plain",
+			},
+			body: "already-consumed",
+		});
+		await forwardedRequest.text();
+		const directWithRequest = await auth.api.patchSCIMUser({
+			params: { userId: user.id },
+			headers: { authorization: "Bearer rw-token" },
+			request: forwardedRequest,
+			asResponse: false,
+			body: {
+				schemas: [SCIM_PATCH_SCHEMA],
+				Operations: [{ op: "replace", path: "title", value: "Eng" }],
+			},
+		});
+		expect(directWithRequest.title).toBe("Eng");
+
+		await expect(
+			auth.api.patchSCIMUser({
+				params: { userId: user.id },
+				headers: { authorization: "Bearer rw-token" },
+				request: forwardedRequest,
+				asResponse: false,
+				body: {
+					schemas: [SCIM_PATCH_SCHEMA],
+					Operations: [
+						{ op: "replace", path: "title", value: "Engineer Overflow" },
+					],
+				},
+			}),
+		).rejects.toMatchObject({ statusCode: 413 });
 	});
 
 	it("enforces configurable maxOperations, maxTargets, maxPathLength, and nesting depth with RFC 7644 errors", async () => {

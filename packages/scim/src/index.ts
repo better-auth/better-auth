@@ -442,9 +442,10 @@ function createSCIMPlugin(options: SCIMOptions) {
 						if (!isUserRoute && !isGroupRoute) return;
 
 						const httpRequest = ctx.request;
-						const isHttp = httpRequest !== undefined;
+						const readFromHttpRequest =
+							httpRequest !== undefined && ctx.body === undefined;
 						let rawBody: unknown = ctx.body;
-						if (httpRequest) {
+						if (readFromHttpRequest) {
 							const mediaType = httpRequest.headers
 								.get("content-type")
 								?.split(";", 1)[0]
@@ -491,18 +492,18 @@ function createSCIMPlugin(options: SCIMOptions) {
 							}
 							normalizedBody = isUserRoute
 								? prepareSCIMUserPatchBody(normalizedBody, patchLimits, {
-										canonicalize: isHttp,
+										canonicalize: readFromHttpRequest,
 									})
 								: prepareSCIMGroupPatchBody(normalizedBody, patchLimits, {
-										canonicalize: isHttp,
+										canonicalize: readFromHttpRequest,
 									});
-							if (isHttp && isUserRoute) {
+							if (readFromHttpRequest && isUserRoute) {
 								normalizedBody = normalizeSCIMUserEntraCompatibilityRequestBody(
 									method,
 									normalizedBody,
 								);
 							}
-						} else if (isHttp) {
+						} else if (readFromHttpRequest) {
 							normalizedBody = stripSCIMResourceNullAttributes(
 								canonicalizeSCIMResourceAttributeNames(
 									isUserRoute ? "User" : "Group",
@@ -531,7 +532,7 @@ function createSCIMPlugin(options: SCIMOptions) {
 							}
 						}
 
-						if (isHttp || normalizedBody !== rawBody) {
+						if (readFromHttpRequest || normalizedBody !== rawBody) {
 							return {
 								context: {
 									body: normalizedBody,
