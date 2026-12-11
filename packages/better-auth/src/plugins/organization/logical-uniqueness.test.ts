@@ -1897,9 +1897,14 @@ describe("organization dynamic role logical uniqueness", () => {
 				{ field: "role", value: "conflicted-role" },
 			],
 		});
-		expect(untouched.map((row) => row.id).sort()).toEqual(
-			[row1.id, row2.id].sort(),
-		);
+		expect(
+			Object.fromEntries(
+				untouched.map((row) => [row.id, JSON.parse(row.permission)]),
+			),
+		).toEqual({
+			[row1.id]: { project: ["delete"] },
+			[row2.id]: { project: ["read"] },
+		});
 		expect(
 			await db.findMany({
 				model: "organizationRole",
