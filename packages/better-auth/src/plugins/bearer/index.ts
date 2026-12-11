@@ -7,6 +7,7 @@ import { setRequestCookie } from "../../cookies/cookie-utils";
 import { verifyWithSecrets } from "../../crypto";
 import { getHmacKey } from "../../crypto/hmac-key";
 import { PACKAGE_VERSION } from "../../version";
+import { setBearerAuthenticated } from "./state";
 
 declare module "@better-auth/core" {
 	interface BetterAuthPluginRegistry<AuthOptions, Options> {
@@ -105,6 +106,7 @@ export const bearer = (options?: BearerOptions | undefined) => {
 						if (!isValid) {
 							return;
 						}
+						await setBearerAuthenticated(true);
 						const existingHeaders = (c.request?.headers ||
 							c.headers) as Headers;
 						const headers = new Headers({
