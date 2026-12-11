@@ -364,7 +364,7 @@ The `onRequest` function is called right before the request is made. It takes tw
 Here’s how it works:
 
 * **Continue as Normal**: If you don't return anything, the request will proceed as usual.
-* **Interrupt the Request**: To stop the request and send a response, return an object with a `response` property that contains a `Response` object.
+* **Interrupt the Request**: To stop the request and send a response, return an object with a `response` property that contains a `Response` object. Returning an early response skips routing and skips `onResponse`.
 * **Modify the Request**: You can also return a modified `request` object to change the request before it's sent.
 
 ```ts title="plugin.ts"

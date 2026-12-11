@@ -25,6 +25,7 @@ import type { Confirmation } from "./types/oauth";
 import { ResourceUriSchema } from "./types/zod";
 import {
 	BASIC_CHALLENGE,
+	canSignIdTokens,
 	getAuthEndpointUrl,
 	getClient,
 	getOAuthProviderPlugin,
@@ -330,6 +331,13 @@ function buildOAuthDeviceGrant() {
 			});
 			if (request.client_id && authenticated.clientId !== request.client_id) {
 				tokenError("BAD_REQUEST", "invalid_client", "Client ID mismatch");
+			}
+			if (!canSignIdTokens(provider.options) && scopes.includes("openid")) {
+				tokenError(
+					"BAD_REQUEST",
+					"invalid_scope",
+					"openid scope is not supported when ID tokens cannot be signed",
+				);
 			}
 			await resolveResourcePolicy(ctx, provider.options, {
 				resource,

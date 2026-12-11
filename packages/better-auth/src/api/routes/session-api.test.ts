@@ -1326,6 +1326,10 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 	});
 
 	const fn = vi.spyOn(ctx.adapter, "findOne");
+	// Verifying the cookie reads its signing key; only session and user reads
+	// show whether the session came from the cookie.
+	const sessionReads = () =>
+		fn.mock.calls.filter(([query]) => query.model !== "jwks").length;
 
 	it("should cache cookies with JWKS-backed JWT strategy", async () => {
 		const headers = new Headers();
@@ -1339,7 +1343,7 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 				onSuccess: cookieSetter(headers),
 			},
 		);
-		expect(fn).toHaveBeenCalledTimes(1);
+		expect(sessionReads()).toBe(1);
 
 		const session = await client.getSession({
 			fetchOptions: {
@@ -1371,7 +1375,7 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 		expect(verified.payload.sid).toBe(session.data?.session.token);
 		expect(session.data?.session).not.toHaveProperty("sensitiveData");
 		expect(session.data).not.toBeNull();
-		expect(fn).toHaveBeenCalledTimes(1);
+		expect(sessionReads()).toBe(1);
 	});
 
 	it("should ignore a JWKS cookie cache from a different session token", async () => {
