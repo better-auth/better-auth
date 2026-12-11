@@ -2,4 +2,4 @@
 "@better-auth/sso": patch
 ---
 
-SSO sign-in prefers a usable exact match for the supplied domain, including surrounding whitespace, before trying normalized spellings. Domain verification still gives priority to verified providers found during lookup, and OIDC `login_hint` preserves the original email casing.
+SSO sign-in ignores case and surrounding whitespace when matching a stored domain. If multiple eligible providers claim the same domain, sign in with an explicit `providerId`. With domain verification enabled, only verified providers are eligible. OIDC `login_hint` preserves the supplied email casing.

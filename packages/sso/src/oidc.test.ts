@@ -1548,8 +1548,7 @@ describe("SSO sign-in domain lookup normalization", () => {
 			fetchOptions: { headers, throw: true },
 		});
 
-		// Confirm the fallback scan page contains only the first provider so the
-		// target providers are reachable only through the exact findOne lookup.
+		// Both target providers are outside the default lookup page.
 		const context = await auth.$context;
 		const firstPage = await context.adapter.findMany<{ providerId: string }>({
 			model: "ssoProvider",
@@ -1593,7 +1592,7 @@ describe("SSO sign-in domain lookup normalization", () => {
 		);
 	});
 
-	it("preserves a usable raw exact domain match before falling back to trimmed lookup", async () => {
+	async function setupPaddedDomain() {
 		const { client, signInWithTestUser } = await getTestInstance(
 			{
 				advanced: {
@@ -1620,27 +1619,21 @@ describe("SSO sign-in domain lookup normalization", () => {
 			skipDiscovery: true,
 		});
 
-		await client.sso.register({
-			providerId: "filler-idp",
-			issuer: "https://idp.example.com/filler-idp",
-			domain: "filler.example.com",
-			oidcConfig: makeOidcConfig("filler-idp"),
-			fetchOptions: { headers, throw: true },
-		});
-		await client.sso.register({
-			providerId: "legacy-padded-idp",
-			issuer: "https://idp.example.com/legacy-padded-idp",
-			domain: "  acme.example.com  ",
-			oidcConfig: makeOidcConfig("legacy-padded-idp"),
-			fetchOptions: { headers, throw: true },
-		});
-		await client.sso.register({
-			providerId: "unpadded-idp",
-			issuer: "https://idp.example.com/unpadded-idp",
-			domain: "acme.example.com",
-			oidcConfig: makeOidcConfig("unpadded-idp"),
-			fetchOptions: { headers, throw: true },
-		});
+		const register = (id: string, domain: string) =>
+			client.sso.register({
+				providerId: id,
+				issuer: `https://idp.example.com/${id}`,
+				domain,
+				oidcConfig: makeOidcConfig(id),
+				fetchOptions: { headers, throw: true },
+			});
+		await register("filler-idp", "filler.example.com");
+		await register("legacy-padded-idp", "  acme.example.com  ");
+		return { client, register };
+	}
+
+	it("selects a sole padded provider for padded, mixed-case, and trimmed domain lookups", async () => {
+		const { client } = await setupPaddedDomain();
 
 		const paddedRes = await client.signIn.sso({
 			domain: "  acme.example.com  ",
@@ -1669,8 +1662,34 @@ describe("SSO sign-in domain lookup normalization", () => {
 		});
 		const unpaddedAuthUrl = new URL(unpaddedRes.url);
 		expect(`${unpaddedAuthUrl.origin}${unpaddedAuthUrl.pathname}`).toBe(
-			"https://idp.example.com/unpadded-idp/authorize",
+			"https://idp.example.com/legacy-padded-idp/authorize",
 		);
+	});
+
+	it("requires an explicit provider ID when distinct providers claim the same normalized domain", async () => {
+		const { client, register } = await setupPaddedDomain();
+		await register("unpadded-idp", "acme.example.com");
+		for (const input of [
+			{ email: "Alice@acme.example.com" },
+			{ domain: "  Acme.Example.com  " },
+		]) {
+			const result = await client.signIn.sso({
+				...input,
+				callbackURL: "/dashboard",
+			});
+			expect(result.error?.status).toBe(404);
+			expect(result.error?.message).toBe("No provider found for the issuer");
+			expect(result.data).toBeNull();
+		}
+		for (const providerId of ["legacy-padded-idp", "unpadded-idp"]) {
+			const { url } = await client.signIn.sso({
+				providerId,
+				email: "Alice@Acme.Example.com",
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe(`/${providerId}/authorize`);
+		}
 	});
 
 	it("prefers a verified trimmed match over an unverified raw padded match when domainVerification is enabled", async () => {
@@ -1743,15 +1762,12 @@ describe("SSO sign-in domain lookup normalization", () => {
 			update: { domainVerified: true },
 		});
 
-		const verifiedRawRes = await client.signIn.sso({
+		const ambiguous = await client.signIn.sso({
 			domain: "  verified.example.com  ",
 			callbackURL: "/dashboard",
-			fetchOptions: { throw: true },
 		});
-		const verifiedRawUrl = new URL(verifiedRawRes.url);
-		expect(`${verifiedRawUrl.origin}${verifiedRawUrl.pathname}`).toBe(
-			"https://idp.example.com/unverified-padded-idp/authorize",
-		);
+		expect(ambiguous.error?.status).toBe(404);
+		expect(ambiguous.error?.message).toBe("No provider found for the issuer");
 	});
 });
 

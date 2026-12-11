@@ -3,6 +3,7 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import {
@@ -90,7 +91,12 @@ import {
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
-import { domainMatches, safeJsonParse, validateEmailDomain } from "../utils";
+import {
+	domainMatches,
+	parseProviderDomains,
+	safeJsonParse,
+	validateEmailDomain,
+} from "../utils";
 import { getVerificationIdentifier } from "./domain-verification";
 import {
 	assertSAMLIdentityProviderAuthority,
@@ -834,6 +840,75 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 	);
 };
 
+type ProviderDomain = {
+	providerId: string;
+	domain: string;
+	domainVerified?: boolean;
+};
+
+async function findProviderByDomain(
+	adapter: DBAdapter,
+	domain: string,
+	requireVerified: boolean,
+	pageSize?: number,
+): Promise<SSOProvider<SSOOptions> | null> {
+	const select = ["providerId", "domain"];
+	if (requireVerified) select.push("domainVerified");
+	const query = { model: "ssoProvider", select };
+	const limit = pageSize ?? 100;
+	const firstPage = await adapter.findMany<ProviderDomain>({ ...query, limit });
+	// Adapters cannot portably trim stored domains. Read only routing fields
+	// when more pages could contain another spelling of the same domain.
+	const rows =
+		firstPage.length < limit
+			? firstPage
+			: await findAllPages<ProviderDomain>(
+					adapter,
+					{ ...query, sortBy: { field: "providerId", direction: "asc" } },
+					{ defaultPageSize: limit },
+				);
+	const normalized = domain.toLowerCase();
+	const isUsable = (row: ProviderDomain) =>
+		!requireVerified || row.domainVerified === true;
+	const exact = rows.filter(
+		(row) => row.domain.trim().toLowerCase() === normalized,
+	);
+	const matchesDomain = (row: ProviderDomain) =>
+		domainMatches(normalized, row.domain);
+	const broader = firstPage.filter(matchesDomain);
+	const match =
+		exact.find(isUsable) ??
+		broader.find(isUsable) ??
+		rows.find((row) => isUsable(row) && matchesDomain(row)) ??
+		exact[0] ??
+		broader[0];
+	if (!match) return null;
+
+	const storedDomain = match.domain.trim().toLowerCase();
+	const matchedDomains = (parseProviderDomains(match.domain) ?? []).filter(
+		(claim) => normalized === claim || normalized.endsWith(`.${claim}`),
+	);
+	const ambiguous =
+		isUsable(match) &&
+		rows.some(
+			(row) =>
+				row.providerId !== match.providerId &&
+				isUsable(row) &&
+				(row.domain.trim().toLowerCase() === storedDomain ||
+					parseProviderDomains(row.domain)?.some((claim) =>
+						matchedDomains.includes(claim),
+					)),
+		);
+	if (ambiguous) return null;
+	return adapter.findOne<SSOProvider<SSOOptions>>({
+		model: "ssoProvider",
+		where: [
+			{ field: "providerId", value: match.providerId },
+			{ field: "domain", value: match.domain },
+		],
+	});
+}
+
 const signInSSOBodySchema = z.object({
 	email: z
 		.string({})
@@ -1037,13 +1112,7 @@ export const signInSSO = (options?: SSOOptions) => {
 					message: "email, organizationSlug, domain or providerId is required",
 				});
 			}
-			const rawEmailDomain = email?.split("@")[1];
-			const rawDomain = body.domain?.trim()
-				? body.domain
-				: rawEmailDomain?.trim()
-					? rawEmailDomain
-					: undefined;
-			domain = rawDomain?.trim();
+			domain = domain?.trim() || email?.split("@")[1]?.trim();
 			let orgId = "";
 			if (organizationSlug) {
 				orgId = await ctx.context.adapter
@@ -1133,56 +1202,14 @@ export const signInSSO = (options?: SSOOptions) => {
 						}),
 					);
 				} else if (domain) {
-					// For domain lookup, support comma-separated domains.
-					// Check exact candidates in precedence order (raw first to preserve
-					// legacy padded rows, then lowercase raw, then trimmed and lowercase
-					// trimmed), stopping on the first usable match while remembering the
-					// earliest unusable match for unverified-domain reporting.
-					const exactDomainCandidates = [
-						...new Set(
-							[
-								rawDomain,
-								rawDomain?.toLowerCase(),
-								domain,
-								domain.toLowerCase(),
-							].filter((value): value is string => Boolean(value)),
+					provider = await parseProvider(
+						await findProviderByDomain(
+							ctx.context.adapter,
+							domain,
+							!!options?.domainVerification?.enabled,
+							ctx.context.options.advanced?.database?.defaultFindManyLimit,
 						),
-					];
-					let exactMatch: SSOProvider<SSOOptions> | null = null;
-					for (const candidateDomain of exactDomainCandidates) {
-						const candidateMatch = await ctx.context.adapter.findOne<
-							SSOProvider<SSOOptions>
-						>({
-							model: "ssoProvider",
-							where: [{ field: "domain", value: candidateDomain }],
-						});
-						if (!candidateMatch) {
-							continue;
-						}
-						if (isUsable(candidateMatch)) {
-							exactMatch = candidateMatch;
-							break;
-						}
-						exactMatch ??= candidateMatch;
-					}
-					if (exactMatch && isUsable(exactMatch)) {
-						provider = await parseProvider(exactMatch);
-					} else {
-						// Search all providers for a comma-separated or parent domain
-						// match. An unverified match only reports why sign-in failed, so
-						// it must not hide a verified provider on this page.
-						const allProviders = await ctx.context.adapter.findMany<
-							SSOProvider<SSOOptions>
-						>({
-							model: "ssoProvider",
-						});
-						const matches = allProviders.filter((p) =>
-							domainMatches(domain, p.domain),
-						);
-						provider = await parseProvider(
-							matches.find(isUsable) ?? exactMatch ?? matches[0] ?? null,
-						);
-					}
+					);
 				}
 			}
 
