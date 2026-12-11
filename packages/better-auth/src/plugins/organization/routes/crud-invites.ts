@@ -985,7 +985,17 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 								organizationId: acceptedI.organizationId,
 								userId: session.user.id,
 							});
-						} catch {}
+						} catch (cleanupError) {
+							ctx.context.logger.error(
+								"Failed to clean up created member after acceptInvitation failure",
+								{
+									memberId: createdMemberId,
+									organizationId: acceptedI.organizationId,
+									userId: session.user.id,
+									error: cleanupError,
+								},
+							);
+						}
 					}
 					throw error;
 				}
