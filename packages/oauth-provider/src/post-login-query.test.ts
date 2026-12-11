@@ -13,7 +13,13 @@ describe("post-login authorization query", () => {
 		"keeps the interaction pending for an existing session with %s",
 		(search) => {
 			expect(
-				getPostLoginQuery(new URLSearchParams(search), false, earlier, now),
+				getPostLoginQuery(
+					new URLSearchParams(search),
+					false,
+					earlier,
+					now,
+					now,
+				),
 			).toBeNull();
 		},
 	);
@@ -25,15 +31,34 @@ describe("post-login authorization query", () => {
 				false,
 				now,
 				now,
+				now,
 			),
 		).toBeNull();
+	});
+
+	it.each(["prompt=login", "max_age=0"])(
+		"keeps %s pending when a new row carries an earlier authentication time",
+		(search) => {
+			expect(
+				getPostLoginQuery(new URLSearchParams(search), true, earlier, now, now),
+			).toBeNull();
+		},
+	);
+
+	it("preserves the age constraint on a legacy signed query without an issue time", () => {
+		const login = new URLSearchParams("prompt=login+consent");
+		expect(
+			getPostLoginQuery(login, true, now, now, undefined)?.get("prompt"),
+		).toBe("consent");
+		login.set("max_age", "0");
+		expect(getPostLoginQuery(login, true, now, now, undefined)).toBeNull();
 	});
 
 	it("preserves consent and repeated resources after a successful sign-in", () => {
 		const query = new URLSearchParams(
 			"prompt=login+consent&max_age=0&resource=a&resource=b",
 		);
-		const result = getPostLoginQuery(query, true, now, now);
+		const result = getPostLoginQuery(query, true, now, now, now);
 		expect(result?.get("prompt")).toBe("consent");
 		expect(result?.has("max_age")).toBe(false);
 		expect(result?.getAll("resource")).toEqual(["a", "b"]);
@@ -42,7 +67,7 @@ describe("post-login authorization query", () => {
 
 	it("allows an existing session to continue within the requested age", () => {
 		const query = new URLSearchParams("prompt=consent&max_age=60");
-		expect(getPostLoginQuery(query, false, earlier, now)?.toString()).toBe(
+		expect(getPostLoginQuery(query, false, earlier, now, now)?.toString()).toBe(
 			query.toString(),
 		);
 	});

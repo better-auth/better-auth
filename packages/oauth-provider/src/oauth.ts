@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
+import { getNewAuthenticationSessions } from "@better-auth/core/db/internal";
 import { BetterAuthError } from "@better-auth/core/error";
 import { registerSigningKeyPinCheck } from "@better-auth/core/oauth2/internal";
 import type { DispatchContext } from "better-auth/api";
@@ -120,12 +121,26 @@ export const oAuthState = defineRequestState<{
 	signedQueryIssuedAt?: Date;
 	postLoginClearedForSession?: string;
 } | null>(() => null);
-const createdSessionIdsState = defineRequestState<Set<string>>(() => new Set());
 export const getOAuthProviderState = oAuthState.get;
 const backchannelLogoutPlansByContext = new WeakMap<
 	GenericEndpointContext,
 	Map<string, BackchannelLogoutPlan>
 >();
+
+const signedQueryIssuedAtMsKey = "signedQueryIssuedAtMs";
+
+function getServerContextSignedQueryIssuedAt(value: unknown) {
+	const issuedAtMs =
+		typeof value === "number"
+			? value
+			: typeof value === "string"
+				? Number(value)
+				: undefined;
+	if (!issuedAtMs || !Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
+		return undefined;
+	}
+	return new Date(issuedAtMs);
+}
 
 /**
  * oAuth 2.1 provider plugin for Better Auth.
@@ -586,14 +601,6 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				options: {
 					databaseHooks: {
 						session: {
-							create: {
-								async after(session) {
-									const ids = await createdSessionIdsState
-										.get()
-										.catch(() => null);
-									ids?.add(session.id);
-								},
-							},
 							delete: {
 								async before(session, hookCtx) {
 									if (!hookCtx) return;
@@ -683,6 +690,11 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						if (ctx.path === "/sign-in/social" || ctx.path === "/sign-in/sso") {
 							await addOAuthServerContext({
 								query: queryParams.toString(),
+								...(signedQueryIssuedAt
+									? {
+											[signedQueryIssuedAtMsKey]: signedQueryIssuedAt.getTime(),
+										}
+									: {}),
 							});
 						}
 					}),
@@ -741,9 +753,14 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 
 						const authorizationQuery = getPostLoginQuery(
 							query,
-							(await createdSessionIdsState.get()).has(session.session.id),
+							(await getNewAuthenticationSessions())?.has(sessionToken) ??
+								false,
 							new Date(session.session.createdAt),
 							new Date(),
+							oauthRequest?.signedQueryIssuedAt ??
+								getServerContextSignedQueryIssuedAt(
+									serverContext?.[signedQueryIssuedAtMsKey],
+								),
 						);
 						if (!authorizationQuery) return;
 						ctx.context.session = session;

@@ -2,10 +2,14 @@ import { DatabaseSync } from "node:sqlite";
 import type { GenericEndpointContext } from "@better-auth/core";
 import {
 	runWithEndpointContext,
+	runWithRequestState,
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { SecondaryStorage, Verification } from "@better-auth/core/db";
-import { encodeDeterministicIdCandidates } from "@better-auth/core/db/internal";
+import {
+	encodeDeterministicIdCandidates,
+	getNewAuthenticationSessions,
+} from "@better-auth/core/db/internal";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
@@ -32,6 +36,28 @@ import type {
 	User,
 } from "../types";
 import { getMigrations } from "./get-migration";
+
+it("tracks a newly assigned authentication time separately from copied session timestamps", async () => {
+	const { auth, testUser } = await getTestInstance();
+	const { internalAdapter } = await auth.$context;
+	const user = await internalAdapter.findUserByEmail(testUser.email);
+	expect(user).not.toBeNull();
+	await runWithRequestState(new WeakMap(), async () => {
+		const initial = await internalAdapter.createSession(user!.user.id);
+		const replacement = await internalAdapter.createSession(
+			user!.user.id,
+			false,
+			{
+				createdAt: initial.createdAt,
+			},
+		);
+		expect(replacement.createdAt).toEqual(initial.createdAt);
+		expect(replacement.token).not.toBe(initial.token);
+		expect(await getNewAuthenticationSessions()).toEqual(
+			new Set([initial.token]),
+		);
+	});
+});
 
 function createStringSecondaryStorage(
 	store: Map<string, string>,
