@@ -344,6 +344,10 @@ export async function onCheckoutSessionCompleted(
 			return;
 		}
 
+		if (isTerminalSubscriptionStatus(row.status)) {
+			return;
+		}
+
 		const isDifferentBoundSubscription =
 			!!row.stripeSubscriptionId &&
 			row.stripeSubscriptionId !== subscription.id;
@@ -395,12 +399,6 @@ export async function onCheckoutSessionCompleted(
 			return;
 		}
 
-		if (
-			row.stripeSubscriptionId === subscription.id &&
-			isTerminalSubscriptionStatus(row.status)
-		) {
-			return;
-		}
 		if (subscription.status === "incomplete") {
 			return;
 		}
