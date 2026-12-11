@@ -1321,6 +1321,10 @@ export type BetterAuthOptions = {
 				 * - Database breaches and unauthorized access to raw token data
 				 * - Internal threats from database administrators or compromised credentials
 				 * - Token exposure in database backups and logs
+				 *
+				 * Existing plain-text tokens stored before enabling this option (including JWTs, provider-prefixed tokens,
+				 * and hex tokens shorter than 82 lowercase hex characters) remain readable and are encrypted when next written.
+				 * Keep this option enabled once encrypted tokens are stored.
 				 * @default false
 				 */
 				encryptOAuthTokens?: boolean;

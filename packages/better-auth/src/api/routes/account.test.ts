@@ -3872,13 +3872,16 @@ describe("provider getAccountFields", async () => {
 		});
 
 		it("cannot be replaced when an ID token is linked", async () => {
+			const observedGetAccountFields = vi.fn<GetAccountFields>(
+				async (...args) => hookWithReservedKeys(...args),
+			);
 			const {
 				client,
 				signInWithTestUser,
 				googleAccounts,
 				ctx,
 				mockGoogleIdTokenProfile,
-			} = await createInstance({ getAccountFields: hookWithReservedKeys });
+			} = await createInstance({ getAccountFields: observedGetAccountFields });
 			mockGoogleIdTokenProfile({ sub: "1234567890", email: "link@test.com" });
 
 			const { runWithUser } = await signInWithTestUser();
@@ -3894,6 +3897,13 @@ describe("provider getAccountFields", async () => {
 				});
 			});
 
+			expect(observedGetAccountFields).toHaveBeenCalledWith(
+				{ idToken: "id-token", accessToken: "test" },
+				expect.objectContaining({ email: "link@test.com" }),
+			);
+			expect(observedGetAccountFields.mock.calls[0]?.[0]).not.toHaveProperty(
+				"refreshToken",
+			);
 			const accounts = await googleAccounts();
 			const user = await ctx.internalAdapter.findUserByEmail("test@test.com");
 			expect(accounts).toMatchObject([
@@ -3901,6 +3911,7 @@ describe("provider getAccountFields", async () => {
 					providerId: "google",
 					accountId: "1234567890",
 					accessToken: "test",
+					refreshToken: null,
 					userId: user!.user.id,
 					someAccountField: "kept",
 				},
@@ -4391,6 +4402,111 @@ describe("ID token encryption", async () => {
 			expect((await findGoogleAccount(subject)).idToken).toBe(storedIdToken);
 		},
 	);
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse
+	 */
+	it.for(["getAccessToken", "refreshToken"] as const)(
+		"rejects %s when a refreshed ID token changes subject and leaves stored tokens untouched",
+		async (method) => {
+			const subject = `refresh-mismatch-${method}`;
+			const initialIdToken = await createIdToken(
+				subject,
+				`${subject}@test.com`,
+			);
+			const otherIdToken = await createIdToken(
+				`other-${subject}`,
+				`other-${subject}@test.com`,
+			);
+			useGoogleTokens({
+				idToken: initialIdToken,
+				refreshedIdToken: otherIdToken,
+				expiresIn: 1,
+			});
+			const headers = await signInWithGoogle();
+			const before = await findGoogleAccount(subject);
+
+			await expect(
+				auth.api[method]({
+					headers,
+					body: { accountId: before.id },
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code:
+						method === "getAccessToken"
+							? "FAILED_TO_GET_ACCESS_TOKEN"
+							: "FAILED_TO_REFRESH_ACCESS_TOKEN",
+				},
+			});
+
+			const after = await findGoogleAccount(subject);
+			expect(after.accessToken).toBe(before.accessToken);
+			expect(after.refreshToken).toBe(before.refreshToken);
+			expect(after.idToken).toBe(before.idToken);
+		},
+	);
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDToken
+	 */
+	it("does not persist a client-submitted refreshToken on ID-token link and preserves an existing redirect refreshToken on re-link", async () => {
+		const { headers, user } = await signInWithTestUser();
+		const newLinkIdToken = await createIdToken(
+			"id-token-no-rt-new",
+			user.email,
+		);
+		verifyIdToken.mockResolvedValueOnce(true);
+		const firstLink = await client.linkSocial(
+			{
+				provider: "google",
+				idToken: {
+					token: newLinkIdToken,
+					refreshToken: "unverified-client-refresh-token",
+				},
+			},
+			{ headers },
+		);
+		expect(firstLink.error).toBeNull();
+		const newlyLinked = await findGoogleAccount("id-token-no-rt-new");
+		expect(newlyLinked.refreshToken).toBeNull();
+
+		// Now link an account through the redirect flow, then re-link with an ID
+		// token carrying an unproven refreshToken: the redirect refreshToken stays.
+		const redirectIdToken = await createIdToken(
+			"id-token-preserve-rt",
+			user.email,
+		);
+		useGoogleTokens({ idToken: redirectIdToken });
+		await completeGoogleCallback(headers, () =>
+			client.linkSocial(
+				{ provider: "google", callbackURL: "/callback" },
+				{ headers, onSuccess: cookieSetter(headers) },
+			),
+		);
+		const beforeRelink = await findGoogleAccount("id-token-preserve-rt");
+		expect(beforeRelink.refreshToken).toBeTruthy();
+
+		const relinkIdToken = await createIdToken(
+			"id-token-preserve-rt",
+			user.email,
+		);
+		verifyIdToken.mockResolvedValueOnce(true);
+		const relink = await client.linkSocial(
+			{
+				provider: "google",
+				idToken: {
+					token: relinkIdToken,
+					refreshToken: "client-submitted-refresh-token",
+				},
+			},
+			{ headers },
+		);
+		expect(relink.error).toBeNull();
+		const afterRelink = await findGoogleAccount("id-token-preserve-rt");
+		expect(afterRelink.refreshToken).toBe(beforeRelink.refreshToken);
+	});
 
 	it("returns the plain-text ID token from the account cookie", async () => {
 		const cookieInstance = await getTestInstance(

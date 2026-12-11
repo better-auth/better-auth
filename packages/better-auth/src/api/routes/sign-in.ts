@@ -302,6 +302,19 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					refreshToken: c.body.idToken.refreshToken,
 					user: c.body.idToken.user,
 				};
+				if (c.body.idToken.refreshToken) {
+					c.context.logger.warn(
+						"Ignoring client-submitted refreshToken during ID-token sign-in because its subject cannot be verified; use the OAuth redirect flow to store refresh tokens.",
+						{ provider: provider.id },
+					);
+				}
+				const persistedAccessToken = provider.getUserInfoFromIdToken
+					? undefined
+					: c.body.idToken.accessToken;
+				const persistedTokens = {
+					idToken: token,
+					accessToken: persistedAccessToken,
+				};
 				const userInfo = provider.getUserInfoFromIdToken
 					? await provider.getUserInfoFromIdToken(token)
 					: await provider.getUserInfo(oauthTokens);
@@ -339,7 +352,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 				const accountFields = await resolveOAuthAccountFields(
 					c,
 					provider,
-					oauthTokens,
+					persistedTokens,
 					userInfo.user,
 				);
 				const data = await handleOAuthUserInfo(c, {
@@ -353,7 +366,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					},
 					account: {
 						...accountKey,
-						accessToken: c.body.idToken.accessToken,
+						accessToken: persistedAccessToken,
 						idToken: token,
 					},
 					accountFields,

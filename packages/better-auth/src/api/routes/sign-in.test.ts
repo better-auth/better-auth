@@ -1,4 +1,5 @@
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import type { OAuth2Tokens, OAuth2UserInfo } from "@better-auth/core/oauth2";
 import { SignJWT } from "jose";
 import { assert, describe, expect, it, vi } from "vitest";
 import { parseSetCookieHeader } from "../../cookies";
@@ -803,3 +804,68 @@ it.each([
 		);
 	},
 );
+
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#IDToken
+ */
+it("drops unproven access and refresh tokens on ID-token-only sign-in, logs a warning, and sanitizes getAccountFields tokens", async () => {
+	const token = await new SignJWT({
+		sub: "12345",
+		email: "kakao-id-only@example.com",
+		nickname: "Kakao User",
+	})
+		.setProtectedHeader({ alg: "HS256" })
+		.sign(new Uint8Array(32));
+	const logSpy = vi.fn();
+	const getAccountFields = vi.fn(
+		async (_tokens: OAuth2Tokens, _userInfo: OAuth2UserInfo) => ({}),
+	);
+	const { auth } = await getTestInstance({
+		logger: {
+			level: "warn",
+			log: logSpy,
+		},
+		socialProviders: {
+			kakao: {
+				clientId: "test",
+				clientSecret: "test",
+				verifyIdToken: async (value) => value === token,
+				getAccountFields,
+			},
+		},
+	});
+
+	const signedIn = await auth.api.signInSocial({
+		body: {
+			provider: "kakao",
+			idToken: {
+				token,
+				accessToken: "unproven-client-access-token",
+				refreshToken: "unproven-client-refresh-token",
+			},
+		},
+	});
+	assert("user" in signedIn);
+	const context = await auth.$context;
+	expect(await context.internalAdapter.findAccounts(signedIn.user.id)).toEqual([
+		expect.objectContaining({
+			providerId: "kakao",
+			accountId: "12345",
+			accessToken: null,
+			refreshToken: null,
+			idToken: token,
+		}),
+	]);
+	expect(getAccountFields).toHaveBeenCalledWith(
+		{ idToken: token, accessToken: undefined },
+		expect.objectContaining({ email: "kakao-id-only@example.com" }),
+	);
+	expect(getAccountFields.mock.calls[0]?.[0]).not.toHaveProperty(
+		"refreshToken",
+	);
+	expect(logSpy).toHaveBeenCalledWith(
+		"warn",
+		expect.stringContaining("Ignoring client-submitted refreshToken"),
+		{ provider: "kakao" },
+	);
+});
