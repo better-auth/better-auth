@@ -614,9 +614,11 @@ jwt({
 * `rotationInterval`: The interval in seconds to rotate the key pair.
 * `gracePeriod`: The period in seconds to keep the old key pair valid after rotation. This is useful to allow clients to verify tokens signed by the old key pair. The default value is 30 days.
 
-When you enable `rotationInterval` on an existing deployment, the next signature rotates a key older than the interval. The old public key stays in the JWKS for the grace period. A custom `adapter` controls rotation for keys without an expiry.
+With `rotationInterval` enabled, the JWT plugin assigns each new signing key an `expiresAt`. An existing key without an expiry rotates on its next signature once it reaches the interval and the plugin can create a replacement. A custom `adapter` manages its own keys without an expiry.
 
-If an OAuth resource pins a key without an expiry through `signingKeyId`, the resource can keep signing with that key while other signers rotate. A pin on an expiring key stops working at expiry. A direct `signJWT` call that pins a retired key also fails during the grace period. Use `signingAlgorithm` for resources that should follow rotation.
+An expiring public key is eligible for publication in `/jwks` until `expiresAt + gracePeriod`. A key without an expiry stays eligible until it is retired or removed. When many keys are eligible, the built-in endpoint publishes a bounded selection.
+
+To keep an OAuth resource on a key without an expiry, set `signingKeyId` before rotation starts. Other signers can then move to the replacement. An expiring key stops signing at expiry, including for direct `signJWT` callers that pin it. For automatic rotation, set the resource's `signingAlgorithm` to the primary algorithm or one listed in `jwks.keyPairConfigs`.
 
 ### Modify JWT payload
 

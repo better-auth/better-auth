@@ -1,4 +1,5 @@
 ---
+"@better-auth/core": patch
 "better-auth": patch
 ---
 

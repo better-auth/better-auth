@@ -127,20 +127,27 @@ function isUsableSigningKey(
 	return !isDueLegacyKey(options, key, nowMs);
 }
 
-/**
- * Returns `true` when `key` is safe to retire (not explicitly pinned by a
- * plugin such as `oauth-provider` via `oauthResource.signingKeyId`). Evaluated
- * before minting a replacement so a storage error during the pin check aborts
- * before any write.
- */
-async function shouldRetireDueLegacyKey(
+async function mintSigningKey(
 	ctx: GenericEndpointContext,
-	key: Jwk | undefined,
-): Promise<boolean> {
-	if (!key) {
-		return false;
+	adapter: ReturnType<typeof getJwksAdapter>,
+	options: JwtOptions | undefined,
+	alg: JWSAlgorithms,
+	dueLegacyKey: Jwk | undefined,
+) {
+	// A failed pin lookup must stop rotation before it writes a replacement.
+	const shouldRetire =
+		dueLegacyKey && !(await isSigningKeyPinned(ctx, dueLegacyKey.id));
+	const key = await mintOrReuseJwk(ctx, options, alg, async () => {
+		const candidate = await adapter.getLatestKeyByAlg(ctx, alg);
+		return isUsableSigningKey(candidate, options, Date.now())
+			? candidate
+			: undefined;
+	});
+	// Key generation can take long enough for a resource's pin to change.
+	if (shouldRetire && !(await isSigningKeyPinned(ctx, dueLegacyKey.id))) {
+		await adapter.retireKey(dueLegacyKey.id, new Date());
 	}
-	return !(await isSigningKeyPinned(ctx, key.id));
+	return key;
 }
 
 /**
@@ -236,7 +243,6 @@ export async function resolveSigningKey(
 		if (!key) {
 			if (preconfig || isPrimary) {
 				const requestedAlg = overrides.signingAlgorithm;
-				const shouldRetire = await shouldRetireDueLegacyKey(ctx, dueLegacyKey);
 				const mintOptions: JwtOptions = {
 					...options,
 					jwks: {
@@ -246,15 +252,13 @@ export async function resolveSigningKey(
 						keyPairConfig: preconfig ?? options?.jwks?.keyPairConfig,
 					},
 				};
-				key = await mintOrReuseJwk(ctx, mintOptions, requestedAlg, async () => {
-					const candidate = await adapter.getLatestKeyByAlg(ctx, requestedAlg);
-					return isUsableSigningKey(candidate, options, Date.now())
-						? candidate
-						: undefined;
-				});
-				if (shouldRetire && dueLegacyKey) {
-					await adapter.retireKey(dueLegacyKey.id, new Date());
-				}
+				key = await mintSigningKey(
+					ctx,
+					adapter,
+					mintOptions,
+					requestedAlg,
+					dueLegacyKey,
+				);
 			} else {
 				const advertisedExtra =
 					options?.jwks?.keyPairConfigs?.map((c) => c.alg).join(", ") || "none";
@@ -315,16 +319,7 @@ export async function resolveSigningKey(
 			);
 		}
 		const primaryAlg = getDefaultKeyAlg(options);
-		const shouldRetire = await shouldRetireDueLegacyKey(ctx, dueLegacyKey);
-		key = await mintOrReuseJwk(ctx, options, primaryAlg, async () => {
-			const candidate = await adapter.getLatestKeyByAlg(ctx, primaryAlg);
-			return isUsableSigningKey(candidate, options, Date.now())
-				? candidate
-				: undefined;
-		});
-		if (shouldRetire && dueLegacyKey) {
-			await adapter.retireKey(dueLegacyKey.id, new Date());
-		}
+		key = await mintSigningKey(ctx, adapter, options, primaryAlg, dueLegacyKey);
 	}
 	const privateKeyEncryptionEnabled =
 		!options?.jwks?.disablePrivateKeyEncryption;

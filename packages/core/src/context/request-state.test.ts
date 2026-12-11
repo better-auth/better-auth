@@ -62,6 +62,51 @@ describe("request-state", () => {
 		});
 	});
 
+	it("initializes a shared value once for parallel reads in one request", async () => {
+		const init = vi.fn(() => new Map<string, number>());
+		const state = defineRequestState(init);
+		await runWithRequestState(new WeakMap(), async () => {
+			const [first, second] = await Promise.all([state.get(), state.get()]);
+			expect(first).toBe(second);
+			expect(init).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it("keeps an explicit value set while initialization is pending", async () => {
+		let finish!: (value: string) => void;
+		let started!: () => void;
+		const initializing = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		const state = defineRequestState(
+			() =>
+				new Promise<string>((resolve) => {
+					finish = resolve;
+					started();
+				}),
+		);
+		await runWithRequestState(new WeakMap(), async () => {
+			const first = state.get();
+			await initializing;
+			await state.set("explicit");
+			finish("initial");
+			expect(await first).toBe("initial");
+			expect(await state.get()).toBe("explicit");
+		});
+	});
+
+	it("retries a rejected initialization", async () => {
+		const init = vi
+			.fn<() => Promise<string>>()
+			.mockRejectedValueOnce(new Error("unavailable"))
+			.mockResolvedValue("ready");
+		const state = defineRequestState(init);
+		await runWithRequestState(new WeakMap(), async () => {
+			await expect(state.get()).rejects.toThrow("unavailable");
+			await expect(state.get()).resolves.toBe("ready");
+		});
+	});
+
 	describe("hasRequestState", () => {
 		it("should return false when not in request state context", async () => {
 			const hasStore = await hasRequestState();

@@ -110,6 +110,56 @@ describe("jwt rotation preserves oauthResource.signingKeyId pinned legacy keys",
 		});
 	});
 
+	it("preserves a resource pin committed during key replacement", async () => {
+		const resource = "https://api.example.com/pinned";
+		const { auth } = await getTestInstance({
+			plugins: [
+				jwt({ jwks: { rotationInterval: 3600 } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					resources: [resource],
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const key = await createLegacyKey(
+			{ context: ctx } as GenericEndpointContext,
+			"EdDSA",
+		);
+		const findOne = ctx.adapter.findOne.bind(ctx.adapter);
+		let pinned = false;
+		const spy = vi
+			.spyOn(ctx.adapter, "findOne")
+			.mockImplementation(async (params) => {
+				const row = await findOne(params);
+				if (params.model === "oauthResource" && !pinned) {
+					pinned = true;
+					await ctx.adapter.update({
+						model: "oauthResource",
+						where: [{ field: "identifier", value: resource }],
+						update: { signingKeyId: key.id },
+					});
+				}
+				return row;
+			});
+		try {
+			const { token } = await auth.api.signJWT({
+				body: { payload: { sub: "unpinned" } },
+			});
+			expect(decodeProtectedHeader(token).kid).not.toBe(key.id);
+			expect(pinned).toBe(true);
+			const stored = await ctx.adapter.findOne<{ expiresAt?: Date | null }>({
+				model: "jwks",
+				where: [{ field: "id", value: key.id }],
+			});
+			expect(stored).not.toBeNull();
+			expect(stored!.expiresAt ?? null).toBeNull();
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("preserves a pinned legacy key while the resource is disabled, then retires it once unpinned", async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-06-01T00:00:00Z"));
