@@ -274,7 +274,7 @@ await auth.api.adminCreateOAuthClient({
 
 Prefer inline `jwks` for clients whose host you do not control.
 
-* `jwks` must be a JWK Set object with a non-empty `keys` array of public signing keys. EC keys use P-256, P-384, or P-521, OKP keys use Ed25519, and AKP keys must include `alg`.
+* `jwks` must be a JWK Set object with a non-empty `keys` array of public signing keys. EC keys use P-256, P-384, or P-521, OKP keys use Ed25519, and AKP keys must include `alg` and `pub`.
 * `jwks_uri` must be an HTTPS URL on a public host. Its origin must be in [`trustedOrigins`](/docs/reference/options#trustedorigins), unless it matches the origin of a URL `client_id` registered through a client discovery, or the discovery explicitly allows the key origin as described below. `trustedOrigins` applies to the whole app. That origin is then also trusted for redirects and requests.
 * A CIMD client whose keys are on another origin can be allowed with the CIMD plugin's [`isCrossOriginJwksUriAllowed`](/docs/plugins/cimd#key-set-origin) instead. Better Auth calls it only for a `jwks_uri` that the rule above rejects, and only a resolved `true` allows it. Keep it narrow: match the client origin and the key origin together. A CIMD document is written by the client, and Better Auth fetches its `jwks_uri` without the metadata document's fetch limits. Custom client discoveries can implement the same hook. Clients registered without a discovery, including those created through Dynamic Client Registration, still need `trustedOrigins`.
 

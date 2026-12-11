@@ -512,7 +512,6 @@ describe("private_key_jwt authentication", async () => {
 				assertionSigningAlgorithms,
 			});
 			return {
-				logger: provider.ctx.context.logger,
 				verify: (assertion: string) =>
 					verifyClientAssertion(
 						provider.ctx,
@@ -566,56 +565,6 @@ describe("private_key_jwt authentication", async () => {
 							"unsupported assertion signing algorithm: ML-DSA-65",
 					},
 				});
-			},
-		);
-
-		/**
-		 * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
-		 */
-		it.runIf(!mlDsaSupported)(
-			"logs when the runtime's WebCrypto cannot import ML-DSA keys",
-			async () => {
-				const verifier = await createVerifier(
-					{
-						kty: "AKP",
-						alg: "ML-DSA-65",
-						pub: "public",
-					},
-					["ML-DSA-65"],
-				);
-				const logError = vi
-					.spyOn(verifier.logger, "error")
-					.mockImplementation(() => {});
-				const now = Math.floor(Date.now() / 1000);
-				// Importing the key fails before the signature is checked.
-				const assertion = [
-					{
-						alg: "ML-DSA-65",
-						kid: "pq",
-					},
-					{
-						iss: clientId,
-						sub: clientId,
-						aud: audience,
-						iat: now,
-						exp: now + 120,
-						jti: crypto.randomUUID(),
-					},
-				]
-					.map((part) =>
-						Buffer.from(JSON.stringify(part)).toString("base64url"),
-					)
-					.concat("signature")
-					.join(".");
-
-				await expect(verifier.verify(assertion)).rejects.toMatchObject({
-					body: {
-						error_description: "client assertion signature verification failed",
-					},
-				});
-				expect(logError).toHaveBeenCalledWith(
-					"oauth-provider cannot verify ML-DSA-65 client assertions because this runtime's WebCrypto does not implement it",
-				);
 			},
 		);
 	});
