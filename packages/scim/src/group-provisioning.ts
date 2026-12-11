@@ -33,7 +33,7 @@ import {
 import type { SCIMPatchValueTarget } from "./null-attributes";
 import { expandSCIMPatchNullValues } from "./null-attributes";
 import type { SCIMGroup, SCIMGroupMember, SCIMUser } from "./persistence";
-import { chunkSCIMIds, SCIM_UNBOUNDED_ROW_LIMIT } from "./persistence";
+import { chunkSCIMIds } from "./persistence";
 import type { SCIMProjectionCoordinator } from "./projection";
 import { projectSCIMResourceAttributes } from "./resource-attribute-projection";
 import { createSCIMOrderKey, createScopedKey } from "./resource-key";
@@ -519,7 +519,7 @@ async function assertConnectionOwnsUsers(
 
 type GroupMembershipAdapter = Pick<
 	DBAdapter,
-	"count" | "create" | "deleteMany" | "findMany"
+	"count" | "create" | "deleteMany" | "findAll" | "findMany"
 >;
 
 async function deleteGroupMemberships(
@@ -653,13 +653,12 @@ async function replaceGroupMemberships(
 	);
 	const existingMemberships =
 		input.existingMemberships ??
-		(await adapter.findMany<SCIMGroupMember>({
+		(await adapter.findAll<SCIMGroupMember>({
 			model: "scimGroupMember",
 			where: [
 				{ field: "connectionId", value: input.connectionId },
 				{ field: "groupId", value: input.groupId },
 			],
-			limit: SCIM_UNBOUNDED_ROW_LIMIT,
 		}));
 	const existingMemberIds = new Set(
 		existingMemberships.map((membership) => membership.scimUserId),
@@ -1278,13 +1277,12 @@ export function replaceSCIMGroup(
 							externalIdKey,
 							currentGroup.id,
 						);
-						const currentMemberships = await trx.findMany<SCIMGroupMember>({
+						const currentMemberships = await trx.findAll<SCIMGroupMember>({
 							model: "scimGroupMember",
 							where: [
 								{ field: "connectionId", value: connection.id },
 								{ field: "groupId", value: currentGroup.id },
 							],
-							limit: SCIM_UNBOUNDED_ROW_LIMIT,
 						});
 						await projection.acquireUserLocks({
 							database: trx,
@@ -1471,13 +1469,12 @@ export function patchSCIMGroup(
 							]);
 							resourceChanged = affectedSCIMUserIds.size > 0;
 						} else {
-							const currentMemberships = await trx.findMany<SCIMGroupMember>({
+							const currentMemberships = await trx.findAll<SCIMGroupMember>({
 								model: "scimGroupMember",
 								where: [
 									{ field: "connectionId", value: connection.id },
 									{ field: "groupId", value: currentGroup.id },
 								],
-								limit: SCIM_UNBOUNDED_ROW_LIMIT,
 							});
 							const patch = applyGroupPatch(
 								currentGroup,
@@ -1649,13 +1646,12 @@ export function deleteSCIMGroup(
 					connection,
 					group.id,
 				);
-				const memberships = await trx.findMany<SCIMGroupMember>({
+				const memberships = await trx.findAll<SCIMGroupMember>({
 					model: "scimGroupMember",
 					where: [
 						{ field: "connectionId", value: connection.id },
 						{ field: "groupId", value: currentGroup.id },
 					],
-					limit: SCIM_UNBOUNDED_ROW_LIMIT,
 				});
 				await projection.acquireUserLocks({
 					database: trx,
