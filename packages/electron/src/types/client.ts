@@ -130,9 +130,8 @@ export interface ElectronClientOptions extends ElectronSharedClientOptions {
 	 */
 	channelPrefix?: string | undefined;
 	/**
-	 * Whether to disable caching the session data locally.
-	 *
-	 * @default false
+	 * @deprecated Session data is now kept strictly in process memory via the client store
+	 * and is no longer persisted to local storage. This option has no effect.
 	 */
 	disableCache?: boolean | undefined;
 }
