@@ -12,7 +12,8 @@ import { defaultRoles } from "./access";
 import { getOrgAdapter } from "./adapter";
 import { orgSessionMiddleware } from "./call";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
-import { hasPermission } from "./has-permission";
+import { hasPermission, throwPermissionCheckError } from "./has-permission";
+import { canonicalizeRequestedPermissions } from "./permission";
 import {
 	createOrgRole,
 	deleteOrgRole,
@@ -262,6 +263,22 @@ const createHasPermission = <O extends OrganizationOptions>(options: O) => {
 					ORGANIZATION_ERROR_CODES.NO_ACTIVE_ORGANIZATION,
 				);
 			}
+			const body = ctx.body as {
+				permissions?: unknown;
+				permission?: unknown;
+			};
+			const requestedPermissions = body.permissions ?? body.permission;
+			const canonicalPermissions =
+				canonicalizeRequestedPermissions(requestedPermissions);
+			if (!canonicalPermissions.ok) {
+				if (canonicalPermissions.reason === "missing_permissions") {
+					return ctx.json({
+						error: null,
+						success: false,
+					});
+				}
+				throwPermissionCheckError(canonicalPermissions.reason);
+			}
 			const adapter = getOrgAdapter<O>(ctx.context, options);
 			const member = await adapter.findMemberByOrgId({
 				userId: ctx.context.session.user.id,
@@ -277,7 +294,10 @@ const createHasPermission = <O extends OrganizationOptions>(options: O) => {
 				{
 					role: member.role,
 					options: options,
-					permissions: ctx.body.permissions as any,
+					permissions: canonicalPermissions.permissions as Record<
+						string,
+						string[]
+					>,
 					organizationId: activeOrganizationId,
 				},
 				ctx,
