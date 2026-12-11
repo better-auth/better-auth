@@ -19,7 +19,7 @@ import {
 	setAccountCookie,
 } from "../../cookies/session-store";
 import { symmetricEncrypt } from "../../crypto";
-import { derivePurposeKey } from "../../crypto/purpose";
+import { deriveEncryptionKey } from "../../crypto/purpose";
 import { parseAccountOutput } from "../../db/schema";
 import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
@@ -464,7 +464,7 @@ export const linkSocialAccount = createAuthEndpoint(
 				userId: session.user.id,
 				email: session.user.email,
 				encryptedSessionToken: await symmetricEncrypt({
-					key: derivePurposeKey(
+					key: deriveEncryptionKey(
 						c.context.secretConfig,
 						"oauth-link-session-token",
 					),

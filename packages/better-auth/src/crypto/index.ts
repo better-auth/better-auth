@@ -11,6 +11,7 @@ import {
 
 import { getHmacKey } from "./hmac-key";
 
+export { deriveEncryptionKey } from "./purpose";
 export type { SecretConfig };
 
 const algorithm = { name: "HMAC", hash: "SHA-256" };
