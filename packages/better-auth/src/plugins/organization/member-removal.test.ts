@@ -2,11 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { BetterAuthOptions } from "@better-auth/core";
 import { getTestInstance } from "better-auth/test";
 import { expect, it } from "vitest";
-import {
-	captureOrgTeamMembers,
-	deleteMemberById,
-	deleteMemberSnapshot,
-} from "./adapter";
+import { captureOrgTeamMembers, deleteMemberSnapshot } from "./adapter";
 import { organization } from "./organization";
 import type { Member } from "./schema";
 
@@ -112,25 +108,26 @@ it.each(["canonical", "legacy"])(
 				)
 				.run(org!.id);
 		}
-		const stored = await db.findOne<Member>({
-			model: "member",
-			where: [
-				{ field: "organizationId", value: org!.id },
-				{ field: "userId", value: user.id },
-			],
+		const where = [
+			{ field: "organizationId", value: org!.id },
+			{ field: "userId", value: user.id },
+		];
+		const stored = await db.findOne<Member>({ model: "member", where });
+		expect.assert(stored);
+		const context = await auth.$context;
+		const remove = (createdAt: Date) =>
+			deleteMemberSnapshot(context, undefined, {
+				targetMembers: [{ id: stored.id, createdAt }],
+				organizationId: org!.id,
+				userId: user.id,
+			});
+
+		await remove(new Date(stored.createdAt.getTime() - 1000));
+		expect(await db.findOne({ model: "member", where })).toMatchObject({
+			id: stored.id,
+			createdAt: stored.createdAt,
 		});
-		expect(stored).toBeTruthy();
-		const snapshot = {
-			memberId: stored!.id,
-			userId: user.id,
-			organizationId: org!.id,
-			createdAt: stored!.createdAt,
-		};
-		const previous = {
-			...snapshot,
-			createdAt: new Date(snapshot.createdAt.getTime() - 1000),
-		};
-		expect(await deleteMemberById(db, previous)).toBe(0);
-		expect(await deleteMemberById(db, snapshot)).toBe(1);
+		await remove(stored.createdAt);
+		expect(await db.findOne({ model: "member", where })).toBeNull();
 	},
 );

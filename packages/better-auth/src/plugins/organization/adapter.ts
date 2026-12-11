@@ -285,7 +285,7 @@ export async function deleteRowsByIds(
 	return totalDeleted;
 }
 
-export async function deleteMemberById(
+async function deleteMemberById(
 	adapter: Pick<DBAdapter, "deleteMany" | "findOne">,
 	data: {
 		memberId: string;
