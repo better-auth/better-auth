@@ -33,6 +33,7 @@ import { generateId } from "@better-auth/core/utils/id";
 import { getIP } from "@better-auth/core/utils/ip";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { createHash } from "@better-auth/utils/hash";
+import { createHMAC } from "@better-auth/utils/hmac";
 import type { Account, Session, User, Verification } from "../types";
 import { getDate } from "../utils/date";
 import {
@@ -123,6 +124,7 @@ export const createInternalAdapter = (
 		logger: InternalLogger;
 		hooks: DatabaseHooksEntry[];
 		generateId: AuthContext["generateId"];
+		secret?: string | undefined;
 	},
 ): InternalAdapter => {
 	const findAccountsByUserId = async (userId: string) =>
@@ -2007,12 +2009,22 @@ export const createInternalAdapter = (
 				);
 			}
 
+			const reservationInput = "reserve:" + data.identifier;
+			const reservationSecret = ctx.secret || options.secret;
+			// Under "serial", the deterministic primary key is truncated to 31 bits.
+			// Keying it with HMAC-SHA256 under the server secret prevents offline
+			// collision grinding across shared verification reservation purposes.
+			const reservationDigest =
+				options.advanced?.database?.generateId === "serial" && reservationSecret
+					? await createHMAC("SHA-256").sign(
+							reservationSecret,
+							reservationInput,
+						)
+					: await createHash("SHA-256").digest(
+							new TextEncoder().encode(reservationInput),
+						);
 			const [fullId, shortId] = encodeDeterministicIdCandidates(
-				new Uint8Array(
-					await createHash("SHA-256").digest(
-						new TextEncoder().encode("reserve:" + data.identifier),
-					),
-				),
+				new Uint8Array(reservationDigest),
 				options,
 				{ adapter, model: "verification" },
 			);

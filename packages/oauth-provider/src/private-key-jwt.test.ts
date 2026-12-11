@@ -2397,6 +2397,49 @@ describe("private_key_jwt authentication", async () => {
 			});
 		});
 
+		it("keys serial jti tombstone ids with the server secret", async () => {
+			const consumeForSecret = async (secret: string, jti: string) => {
+				const instance = await getTestInstance({
+					baseURL: authServerBaseUrl,
+					secret,
+					advanced: { database: { generateId: "serial" } },
+					plugins: [jwt(), oauthProvider(idStrategyOptions)],
+				});
+				const authCtx = await instance.auth.$context;
+				await consumeClientAssertion(
+					{ context: authCtx } as GenericEndpointContext,
+					idStrategyOptions,
+					{
+						namespace: "private_key_jwt:id-strategy-client",
+						payload: {
+							aud: tokenEndpoint,
+							exp: Math.floor(Date.now() / 1000) + 120,
+							jti,
+						},
+						expectedAudience: tokenEndpoint,
+					},
+				);
+				const rows = await authCtx.adapter.findMany<{ id: string }>({
+					model: "oauthClientAssertion",
+				});
+				expect(rows).toHaveLength(1);
+				return rows[0]!.id;
+			};
+
+			const jti = "shared-jti-for-secret-keying-test";
+			const idA = await consumeForSecret(
+				"secret-a-01234567890123456789012345678901",
+				jti,
+			);
+			const idB = await consumeForSecret(
+				"secret-b-01234567890123456789012345678901",
+				jti,
+			);
+			expect(Number(idA)).toBeLessThanOrEqual(-1);
+			expect(Number(idB)).toBeLessThanOrEqual(-1);
+			expect(idA).not.toBe(idB);
+		});
+
 		/**
 		 * @see https://github.com/better-auth/better-auth/issues/12071
 		 */

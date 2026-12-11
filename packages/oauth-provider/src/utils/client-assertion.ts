@@ -6,6 +6,7 @@ import {
 import { CLIENT_ASSERTION_TYPE } from "@better-auth/core/oauth2";
 import { isPublicRoutableHost } from "@better-auth/core/utils/host";
 import { createHash } from "@better-auth/utils/hash";
+import { createHMAC } from "@better-auth/utils/hmac";
 import { APIError } from "better-call";
 import type { JSONWebKeySet } from "jose";
 import {
@@ -850,9 +851,15 @@ export async function consumeClientAssertion(
 	// primary key, MongoDB `_id`), so concurrent requests across workers cannot
 	// both pass. A duplicate-key failure means the jti was already used (replay);
 	// any other failure is surfaced unchanged.
-	const jtiDigest = await createHash("SHA-256").digest(
-		new TextEncoder().encode(`${namespace}:${payload.jti}`),
-	);
+	const jtiInput = `${namespace}:${payload.jti}`;
+	// Under "serial", the deterministic primary key is truncated to 31 bits.
+	// Keying it with HMAC-SHA256 under the server secret prevents offline
+	// collision grinding across clients.
+	const jtiDigest =
+		ctx.context.options.advanced?.database?.generateId === "serial" &&
+		ctx.context.secret
+			? await createHMAC("SHA-256").sign(ctx.context.secret, jtiInput)
+			: await createHash("SHA-256").digest(new TextEncoder().encode(jtiInput));
 	const jtiId = encodeDeterministicId(
 		new Uint8Array(jtiDigest).slice(0, 24),
 		ctx.context.options,

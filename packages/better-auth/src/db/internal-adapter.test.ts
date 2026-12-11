@@ -4159,6 +4159,46 @@ describe("internal adapter test", async () => {
 					}),
 				).rejects.toThrow();
 			});
+
+			it("keys serial reservation ids with the server secret so ids cannot be derived offline", async () => {
+				const makeSerialCtx = async (secret: string) => {
+					const opts = {
+						secret,
+						database: new DatabaseSync(":memory:"),
+						advanced: { database: { generateId: "serial" as const } },
+					} satisfies BetterAuthOptions;
+					await (await getMigrations(opts)).runMigrations();
+					return init(opts);
+				};
+
+				const ctxA = await makeSerialCtx(
+					"secret-a-01234567890123456789012345678901",
+				);
+				const ctxB = await makeSerialCtx(
+					"secret-b-01234567890123456789012345678901",
+				);
+				const data = {
+					identifier: "revoke-unproven-account-access:1",
+					value: "lock",
+					expiresAt: new Date(Date.now() + 60_000),
+				};
+
+				expect(await ctxA.internalAdapter.reserveVerificationValue(data)).toBe(
+					true,
+				);
+				expect(await ctxB.internalAdapter.reserveVerificationValue(data)).toBe(
+					true,
+				);
+				const markerA = await ctxA.internalAdapter.findVerificationValue(
+					data.identifier,
+				);
+				const markerB = await ctxB.internalAdapter.findVerificationValue(
+					data.identifier,
+				);
+				expect(markerA).not.toBeNull();
+				expect(markerB).not.toBeNull();
+				expect(markerA!.id).not.toBe(markerB!.id);
+			});
 		});
 	});
 
