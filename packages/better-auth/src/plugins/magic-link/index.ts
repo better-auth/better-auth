@@ -286,12 +286,8 @@ export const magicLink = (options: MagicLinkOptions) => {
 					}
 					const realBaseURL = new URL(ctx.context.baseURL);
 					const pathname = trimTrailingSlashes(realBaseURL.pathname);
-					const basePath = pathname
-						? ""
-						: trimTrailingSlashes(ctx.context.options.basePath || "");
 					const url = new URL(
-						`${pathname}${basePath}/magic-link/verify`,
-						realBaseURL.origin,
+						`${realBaseURL.origin}${pathname}/magic-link/verify`,
 					);
 					url.searchParams.set("token", verificationToken);
 					url.searchParams.set("callbackURL", ctx.body.callbackURL || "/");

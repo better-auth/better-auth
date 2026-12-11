@@ -474,46 +474,83 @@ describe("oauth-proxy", async () => {
 		});
 	});
 
-	it("should proxy to the original request url", async () => {
-		const { client } = await getTestInstance({
+	it.each([
+		{
 			baseURL: "https://myapp.com",
-			plugins: [
-				oAuthProxy({
-					productionURL: "https://login.myapp.com",
-				}),
-			],
-			socialProviders: {
-				google: {
-					clientId: "test",
-					clientSecret: "test",
+			basePath: undefined,
+			mount: "/api/auth",
+			productionPath: "/app/",
+			redirectMount: "/app/api/auth",
+		},
+		{
+			baseURL: "https://myapp.com/app/api/auth",
+			basePath: undefined,
+			mount: "/app/api/auth",
+			productionPath: "/app/",
+			redirectMount: "/app/api/auth",
+		},
+		{
+			baseURL: "https://myapp.com/custom/auth",
+			basePath: "/unused",
+			mount: "/custom/auth",
+			productionPath: "",
+			redirectMount: "/custom/auth",
+		},
+		{
+			baseURL: "https://myapp.com",
+			basePath: "/",
+			mount: "",
+			productionPath: "/app/",
+			redirectMount: "/app",
+		},
+	])(
+		"uses the mounted path for both proxy callbacks ($baseURL, $basePath)",
+		async ({ baseURL, basePath, mount, productionPath, redirectMount }) => {
+			const { auth } = await getTestInstance({
+				baseURL,
+				basePath,
+				plugins: [
+					oAuthProxy({
+						productionURL: `https://login.myapp.com${productionPath}`,
+					}),
+				],
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
 				},
-			},
-		});
-		const res = await client.signIn.social(
-			{
-				provider: "google",
-				callbackURL: "/dashboard",
-			},
-			{
-				throw: true,
-			},
-		);
-		const state = new URL(res.url!).searchParams.get("state");
-		await client.$fetch(`/callback/google?code=test&state=${state}`, {
-			onError(context) {
-				const location = context.response.headers.get("location");
-				if (!location) {
-					throw new Error("Location header not found");
-				}
-				expect(location).toContain(
-					"https://myapp.com/api/auth/callback/google/oauth-proxy?callbackURL=%2Fdashboard",
-				);
-				// Should have profile parameter (passthrough mode)
-				const profile = new URL(location).searchParams.get("profile");
-				expect(profile).toBeTruthy();
-			},
-		});
-	});
+			});
+			const response = await auth.handler(
+				new Request(`https://myapp.com${mount}/sign-in/social`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						provider: "google",
+						callbackURL: "/dashboard",
+					}),
+				}),
+			);
+			expect(response.status).toBe(200);
+			const authorization = new URL((await response.json()).url);
+			expect(authorization.searchParams.get("redirect_uri")).toBe(
+				`https://login.myapp.com${redirectMount}/callback/google`,
+			);
+			const state = authorization.searchParams.get("state");
+			const callback = await auth.handler(
+				new Request(
+					`https://myapp.com${mount}/callback/google?code=test&state=${state}`,
+				),
+			);
+			expect(callback.status).toBe(302);
+			const location = new URL(callback.headers.get("location")!);
+			expect(location.origin + location.pathname).toBe(
+				`https://myapp.com${mount}/callback/google/oauth-proxy`,
+			);
+			expect(location.searchParams.get("callbackURL")).toBe("/dashboard");
+			expect(location.searchParams.get("profile")).toBeTruthy();
+		},
+	);
 
 	it("should require state cookie if it's not in proxy url", async () => {
 		const { client } = await getTestInstance({

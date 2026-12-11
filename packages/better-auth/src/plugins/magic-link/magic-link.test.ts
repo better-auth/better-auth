@@ -1073,44 +1073,47 @@ describe("magic link with ObjectId primary keys", () => {
 });
 
 describe("magic link verify URL with basePath", () => {
-	it('builds and verifies the magic link URL when basePath is "/"', async () => {
-		let sent: VerificationEmail = { email: "", token: "", url: "" };
-		const { auth, testUser } = await getTestInstance({
-			baseURL: "https://example.com",
-			basePath: "/",
-			plugins: [
-				magicLink({
-					async sendMagicLink(data) {
-						sent = data;
-					},
+	it.each(["/", ""])(
+		'builds and verifies the magic link URL when basePath is "%s"',
+		async (basePath) => {
+			let sent: VerificationEmail = { email: "", token: "", url: "" };
+			const { auth, testUser } = await getTestInstance({
+				baseURL: "https://example.com",
+				basePath,
+				plugins: [
+					magicLink({
+						async sendMagicLink(data) {
+							sent = data;
+						},
+					}),
+				],
+			});
+
+			const signInResponse = await auth.handler(
+				new Request("https://example.com/sign-in/magic-link", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						email: testUser.email,
+						callbackURL: "/dashboard",
+					}),
 				}),
-			],
-		});
+			);
+			expect(signInResponse.status).toBe(200);
 
-		const signInResponse = await auth.handler(
-			new Request("https://example.com/sign-in/magic-link", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email: testUser.email,
-					callbackURL: "/dashboard",
-				}),
-			}),
-		);
-		expect(signInResponse.status).toBe(200);
+			const verifyURL = new URL(sent.url);
+			expect(verifyURL.origin).toBe("https://example.com");
+			expect(verifyURL.pathname).toBe("/magic-link/verify");
+			expect(verifyURL.searchParams.get("token")).toBe(sent.token);
 
-		const verifyURL = new URL(sent.url);
-		expect(verifyURL.origin).toBe("https://example.com");
-		expect(verifyURL.pathname).toBe("/magic-link/verify");
-		expect(verifyURL.searchParams.get("token")).toBe(sent.token);
-
-		const verifyResponse = await auth.handler(new Request(sent.url));
-		expect(verifyResponse.status).toBe(302);
-		expect(verifyResponse.headers.get("location")).toBe(
-			"https://example.com/dashboard",
-		);
-		expect(verifyResponse.headers.get("set-cookie")).toBeTruthy();
-	});
+			const verifyResponse = await auth.handler(new Request(sent.url));
+			expect(verifyResponse.status).toBe(302);
+			expect(verifyResponse.headers.get("location")).toBe(
+				"https://example.com/dashboard",
+			);
+			expect(verifyResponse.headers.get("set-cookie")).toBeTruthy();
+		},
+	);
 
 	it("normalizes trailing slashes in custom basePath", async () => {
 		let sent: VerificationEmail = { email: "", token: "", url: "" };

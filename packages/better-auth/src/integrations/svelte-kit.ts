@@ -2,6 +2,11 @@ import { createAuthMiddleware } from "@better-auth/core/api";
 import type { RequestEvent } from "@sveltejs/kit";
 import { parseSetCookieHeader, toCookieOptions } from "../cookies";
 import type { BetterAuthOptions, BetterAuthPlugin } from "../types";
+import {
+	getConfiguredBaseURL,
+	isDynamicBaseURLConfig,
+	trimTrailingSlashes,
+} from "../utils/url";
 import { PACKAGE_VERSION } from "../version";
 import { warnIfCookiePluginNotLast } from "./cookie-plugin-guard";
 
@@ -37,22 +42,20 @@ export const svelteKitHandler = async ({
 };
 
 export function isAuthPath(url: string, options: BetterAuthOptions) {
-	const _url = new URL(url);
-	const baseURLStr =
+	const requestURL = new URL(url);
+	const staticBaseURL =
 		typeof options.baseURL === "string" ? options.baseURL : undefined;
-	const baseURL = new URL(
-		`${baseURLStr || _url.origin}${options.basePath || "/api/auth"}`,
+	const configured = getConfiguredBaseURL(
+		staticBaseURL,
+		options.basePath,
+		!isDynamicBaseURLConfig(options.baseURL),
 	);
-	if (_url.origin !== baseURL.origin) return false;
-	if (
-		!_url.pathname.startsWith(
-			baseURL.pathname.endsWith("/")
-				? baseURL.pathname
-				: `${baseURL.pathname}/`,
-		)
-	)
-		return false;
-	return true;
+	const base = new URL(configured || requestURL.origin);
+	if (staticBaseURL && requestURL.origin !== base.origin) return false;
+	if (!configured) base.pathname = options.basePath || "/api/auth";
+	return requestURL.pathname.startsWith(
+		`${trimTrailingSlashes(base.pathname)}/`,
+	);
 }
 
 export const sveltekitCookies = (

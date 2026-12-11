@@ -120,7 +120,7 @@ The encrypted profile data is passed via URL query parameters and can only be de
 
 ## Options
 
-**productionURL**: The URL of the production server that handles provider callbacks for development and preview sign-ins. Sign-in requests are not proxied when the current origin matches this URL's origin. Defaults to the `BETTER_AUTH_URL` environment variable, then the auth `baseURL`.
+**productionURL**: The URL of the production server that handles provider callbacks for development and preview sign-ins. If you specify only an origin, the proxy uses the same auth mount as the preview. If you include an application path, the proxy appends `basePath` to it. An omitted or empty `basePath` uses `/api/auth` in that case. Sign-in requests are not proxied when the current origin matches this URL's origin. Defaults to the `BETTER_AUTH_URL` environment variable, then the auth `baseURL`.
 
 **currentURL**: The application's current URL is automatically determined by the plugin. It first checks the request URL, then vendor-specific environment variables from popular hosting providers, and finally falls back to the `baseURL` in your auth config. You only need to set this if the URL isn't being inferred correctly in your environment.
 
