@@ -15,6 +15,7 @@ import {
 	setSessionCookie,
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
+import { prepareLogoutRevocation } from "../../db/session-logout";
 import { PACKAGE_VERSION } from "../../version";
 
 declare module "@better-auth/core" {
@@ -271,7 +272,14 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					// Revoke the session proven by the signed cookie value, not the
 					// request-named token, so possession of one valid multi-session
 					// cookie cannot revoke a different session.
-					await ctx.context.internalAdapter.deleteSession(sessionCookie);
+					if (
+						await prepareLogoutRevocation(
+							ctx.context.internalAdapter,
+							sessionCookie,
+						)
+					) {
+						await ctx.context.internalAdapter.deleteSession(sessionCookie);
+					}
 					expireCookie(ctx, {
 						name: multiSessionCookieName,
 						attributes: ctx.context.authCookies.sessionToken.attributes,
@@ -402,8 +410,19 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 								}),
 							)
 						).filter((v) => typeof v === "string");
-						if (verifiedTokens.length > 0) {
-							await ctx.context.internalAdapter.deleteSessions(verifiedTokens);
+						const tokensToDelete: string[] = [];
+						for (const token of verifiedTokens) {
+							if (
+								await prepareLogoutRevocation(
+									ctx.context.internalAdapter,
+									token,
+								)
+							) {
+								tokensToDelete.push(token);
+							}
+						}
+						if (tokensToDelete.length > 0) {
+							await ctx.context.internalAdapter.deleteSessions(tokensToDelete);
 						}
 					}),
 				},

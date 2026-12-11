@@ -1,6 +1,7 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
 import * as z from "zod";
 import { deleteSessionCookie, getSignedCookie } from "../../cookies";
+import { prepareLogoutRevocation } from "../../db/session-logout";
 import { decryptOAuthToken } from "../../oauth2/utils";
 
 const signOutBodySchema = z
@@ -93,7 +94,15 @@ export const signOut = createAuthEndpoint(
 		}
 		if (sessionCookieToken) {
 			try {
-				await ctx.context.internalAdapter.deleteSession(sessionCookieToken);
+				if (
+					currentSession ||
+					(await prepareLogoutRevocation(
+						ctx.context.internalAdapter,
+						sessionCookieToken,
+					))
+				) {
+					await ctx.context.internalAdapter.deleteSession(sessionCookieToken);
+				}
 			} catch (e) {
 				ctx.context.logger.error("Failed to delete session from database", e);
 			}

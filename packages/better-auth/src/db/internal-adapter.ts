@@ -46,6 +46,7 @@ import {
 	parseSessionOutput,
 	parseUserOutput,
 } from "./schema";
+import { registerLogoutRevocationHandler } from "./session-logout";
 import {
 	hydrateVerification,
 	verifyVerificationAttempt,
@@ -95,8 +96,16 @@ type PendingRevocation = {
 	generation?: RevocationGeneration;
 };
 
+type TrackedSessionToken = {
+	userId: string;
+	expiresAt: number;
+	createdAt: number;
+	revocation: RevocationGeneration | null | undefined;
+};
+
 const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
 const REVOCATION_GENERATION_MAX_ATTEMPTS = 10;
+const MAX_TRACKED_SESSION_TOKENS = 10_000;
 
 const RESERVED_SESSION_STORAGE_PREFIXES = [
 	"active-sessions-",
@@ -105,6 +114,9 @@ const RESERVED_SESSION_STORAGE_PREFIXES = [
 	"revoked-session-",
 	"pending-session-",
 	"verification:",
+	"verification-attempts:",
+	"verification-attempts-returned:",
+	"totp-used:",
 	"dpop-proof:",
 	"api-key:",
 ] as const;
@@ -113,6 +125,24 @@ function isReservedSessionStorageKey(token: string): boolean {
 	if (!token || token.includes("|")) return true;
 	return RESERVED_SESSION_STORAGE_PREFIXES.some((prefix) =>
 		token.startsWith(prefix),
+	);
+}
+
+function isCachedSessionForToken(
+	value: unknown,
+	expectedToken: string,
+): value is CachedSession {
+	if (!value || typeof value !== "object") return false;
+	const { session } = value as Partial<CachedSession>;
+	return (
+		session !== null &&
+		typeof session === "object" &&
+		session.token === expectedToken &&
+		typeof session.userId === "string" &&
+		(typeof session.expiresAt === "string" ||
+			typeof session.expiresAt === "number" ||
+			session.expiresAt instanceof Date) &&
+		Number.isFinite(new Date(session.expiresAt).getTime())
 	);
 }
 
@@ -146,6 +176,7 @@ export const createInternalAdapter = (
 		object,
 		Map<string, PendingRevocation>
 	>();
+	const trackedSessionTokens = new Map<string, TrackedSessionToken>();
 	let nextVerificationCleanupAt = 0;
 	const sessionExpiration = options.session?.expiresIn || 60 * 60 * 24 * 7; // 7 days
 	// With secondary storage, the database is the authoritative session store
@@ -232,16 +263,65 @@ export const createInternalAdapter = (
 			references.map(async ({ token, expiresAt }) => {
 				if (expiresAt <= now) return;
 				const cached = await getCachedSession(token);
-				if (cached) await writeCachedSession({ ...cached, user });
+				if (cached) {
+					trackSessionToken(
+						cached.session.token,
+						cached.session.userId,
+						cached.session.expiresAt,
+						cached.session.createdAt,
+						cached.revocation,
+					);
+					await writeCachedSession({ ...cached, user });
+				}
 			}),
 		);
 	}
 
-	async function readCachedSession(key: string) {
-		const cached = safeJSONParse<CachedSession>(
-			await secondaryStorage?.get(key),
-		);
-		return cached?.session ? cached : null;
+	function trackSessionToken(
+		token: string,
+		userId: string,
+		expiresAt: Date | number | string,
+		createdAt: Date | number | string,
+		revocation: RevocationGeneration | null | undefined,
+	) {
+		if (!secondaryStorage || isReservedSessionStorageKey(token)) return;
+		const expiresAtMs =
+			typeof expiresAt === "number" ? expiresAt : new Date(expiresAt).getTime();
+		const createdAtMs =
+			typeof createdAt === "number" ? createdAt : new Date(createdAt).getTime();
+		const now = Date.now();
+		if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
+			trackedSessionTokens.delete(token);
+			return;
+		}
+		trackedSessionTokens.delete(token);
+		trackedSessionTokens.set(token, {
+			userId,
+			expiresAt: expiresAtMs,
+			createdAt: Number.isFinite(createdAtMs) ? createdAtMs : now,
+			revocation,
+		});
+		if (trackedSessionTokens.size > MAX_TRACKED_SESSION_TOKENS) {
+			const oldestKey = trackedSessionTokens.keys().next().value;
+			if (oldestKey !== undefined) {
+				trackedSessionTokens.delete(oldestKey);
+			}
+		}
+	}
+
+	function getTrackedSessionToken(token: string) {
+		const entry = trackedSessionTokens.get(token);
+		if (!entry) return null;
+		if (entry.expiresAt <= Date.now()) {
+			trackedSessionTokens.delete(token);
+			return null;
+		}
+		return entry;
+	}
+
+	async function readCachedSession(key: string, expectedToken = key) {
+		const cached = safeJSONParse<unknown>(await secondaryStorage?.get(key));
+		return isCachedSessionForToken(cached, expectedToken) ? cached : null;
 	}
 
 	async function getCachedSession(token: string) {
@@ -253,11 +333,17 @@ export const createInternalAdapter = (
 		if (!secondaryStorage) return false;
 		const { session } = cached;
 		if (isReservedSessionStorageKey(session.token)) return false;
-		if (await isRevokedSession(cached)) return false;
+		if (await isRevokedSession(cached)) {
+			trackedSessionTokens.delete(session.token);
+			return false;
+		}
 		const now = Date.now();
 		const expiresAt = new Date(session.expiresAt).getTime();
 		const ttl = getSessionTTLSeconds(expiresAt, now);
-		if (!ttl) return false;
+		if (!ttl) {
+			trackedSessionTokens.delete(session.token);
+			return false;
+		}
 
 		await secondaryStorage.set(session.token, JSON.stringify(cached), ttl);
 		if (index) {
@@ -275,6 +361,7 @@ export const createInternalAdapter = (
 			);
 		}
 		if (await isRevokedSession(cached)) {
+			trackedSessionTokens.delete(session.token);
 			await secondaryStorage.delete(session.token);
 			if (index) {
 				await removeActiveSessionReferences(
@@ -284,6 +371,13 @@ export const createInternalAdapter = (
 			}
 			return false;
 		}
+		trackSessionToken(
+			session.token,
+			session.userId,
+			expiresAt,
+			session.createdAt,
+			cached.revocation,
+		);
 		return true;
 	}
 
@@ -468,20 +562,34 @@ export const createInternalAdapter = (
 		});
 	}
 
-	async function isRevokedSession({ session, revocation }: CachedSession) {
+	async function isRevokedSessionState(
+		token: string,
+		userId: string,
+		createdAt: Date | number | string,
+		revocation: RevocationGeneration | null | undefined,
+	) {
 		if (!secondaryStorage) return false;
-		if (isReservedSessionStorageKey(session.token)) return true;
-		if (await secondaryStorage.get(tombstoneKey(session.token))) return true;
+		if (isReservedSessionStorageKey(token)) return true;
+		if (await secondaryStorage.get(tombstoneKey(token))) return true;
 		if (revocation === undefined) {
 			const cutoff = Number(
-				await secondaryStorage.get(revokedBeforeKey(session.userId)),
+				await secondaryStorage.get(revokedBeforeKey(userId)),
 			);
-			return new Date(session.createdAt).getTime() < cutoff;
+			return new Date(createdAt).getTime() < cutoff;
 		}
-		const current = await getRevocationGeneration(session.userId);
+		const current = await getRevocationGeneration(userId);
 		return (
 			current !== null &&
 			(revocation?.epoch !== current.epoch || revocation.seq < current.seq)
+		);
+	}
+
+	async function isRevokedSession({ session, revocation }: CachedSession) {
+		return isRevokedSessionState(
+			session.token,
+			session.userId,
+			session.createdAt,
+			revocation,
 		);
 	}
 
@@ -490,26 +598,102 @@ export const createInternalAdapter = (
 		const byUser = new Map<string, Set<string>>();
 		for (const token of new Set(tokens)) {
 			if (isReservedSessionStorageKey(token)) continue;
+			trackedSessionTokens.delete(token);
 			const cached = await getCachedSession(token);
-			const ttl = cached
-				? getSessionTTLSeconds(new Date(cached.session.expiresAt))
+			const staged =
+				cached || databaseSessionFallbackEnabled
+					? null
+					: await readCachedSession(`pending-session-${token}`, token);
+			const known = cached ?? staged;
+			const ttl = known
+				? getSessionTTLSeconds(new Date(known.session.expiresAt))
 				: 0;
 			await secondaryStorage.set(
 				tombstoneKey(token),
 				"1",
 				Math.max(revokedBeforeTTL, ttl),
 			);
-			await secondaryStorage.delete(token);
 			if (cached) {
+				await secondaryStorage.delete(token);
 				const { userId } = cached.session;
 				const removed = byUser.get(userId) ?? new Set<string>();
 				removed.add(token);
 				byUser.set(userId, removed);
+			} else if (staged) {
+				await secondaryStorage.delete(`pending-session-${token}`);
 			}
 		}
 		for (const [userId, removed] of byUser) {
 			await removeActiveSessionReferences(userId, removed);
 		}
+	}
+
+	async function prepareLogoutRevocationHandler(
+		token: string,
+	): Promise<boolean> {
+		if (!secondaryStorage) return true;
+		if (isReservedSessionStorageKey(token)) return false;
+
+		const cached = await getCachedSession(token);
+		if (cached) {
+			const active =
+				getSessionTTLSeconds(new Date(cached.session.expiresAt)) > 0;
+			if (active && !(await isRevokedSession(cached))) {
+				return true;
+			}
+		} else {
+			const tracked = getTrackedSessionToken(token);
+			if (tracked) {
+				if (
+					await isRevokedSessionState(
+						token,
+						tracked.userId,
+						tracked.createdAt,
+						tracked.revocation,
+					)
+				) {
+					trackedSessionTokens.delete(token);
+				} else {
+					return true;
+				}
+			}
+			if (!databaseSessionFallbackEnabled) {
+				const staged = await readCachedSession(
+					`pending-session-${token}`,
+					token,
+				);
+				if (
+					staged &&
+					getSessionTTLSeconds(new Date(staged.session.expiresAt)) > 0
+				) {
+					return true;
+				}
+			}
+		}
+
+		if (options.session?.storeSessionInDatabase) {
+			// A revoked cache entry can still mask a live row after a rollback.
+			// Keep it in place until the database can confirm the row has ended.
+			const liveRow = await (await getCurrentAdapter(adapter)).findOne<Session>(
+				{
+					model: "session",
+					where: [
+						{ field: "token", value: token },
+						{ field: "expiresAt", value: new Date(), operator: "gt" },
+					],
+				},
+			);
+			if (liveRow) return true;
+		}
+		if (cached) {
+			trackedSessionTokens.delete(token);
+			await secondaryStorage.delete(token);
+			await removeActiveSessionReferences(
+				cached.session.userId,
+				new Set([token]),
+			);
+		}
+		return false;
 	}
 
 	async function queueCachedSessionDeletion(tokens: string[]) {
@@ -549,7 +733,18 @@ export const createInternalAdapter = (
 				.filter((token) => !isReservedSessionStorageKey(token)),
 		);
 		for (const token of deletedTokens) {
+			trackedSessionTokens.delete(token);
 			await secondaryStorage.delete(token);
+		}
+		for (const [token, entry] of trackedSessionTokens) {
+			if (
+				entry.userId === userId &&
+				(!pending.generation ||
+					entry.revocation?.epoch !== pending.generation.epoch ||
+					entry.revocation.seq < pending.generation.seq)
+			) {
+				trackedSessionTokens.delete(token);
+			}
 		}
 
 		await removeActiveSessionReferences(userId, deletedTokens);
@@ -661,7 +856,7 @@ export const createInternalAdapter = (
 		}
 	}
 
-	return {
+	const internalAdapter: InternalAdapter = {
 		createOAuthUser: async (
 			user: Omit<User, "id" | "createdAt" | "updatedAt">,
 			account: Omit<Account, "userId" | "id" | "createdAt" | "updatedAt"> &
@@ -830,9 +1025,9 @@ export const createInternalAdapter = (
 					const data = await secondaryStorage.get(token);
 					if (!data) continue;
 
-					const cached = safeJSONParse<CachedSession>(data);
+					const cached = safeJSONParse<unknown>(data);
 					if (
-						!cached?.session ||
+						!isCachedSessionForToken(cached, token) ||
 						!getSessionTTLSeconds(new Date(cached.session.expiresAt), now) ||
 						(await isRevokedSession(cached))
 					) {
@@ -1026,83 +1221,122 @@ export const createInternalAdapter = (
 				? (await getPendingRevocations())?.get(data.userId)
 				: undefined;
 			const pendingRevision = pending?.revision;
-			const res = await createWithHooks(
-				data,
-				"session",
-				secondaryStorage
-					? {
-							async fn(sessionRecord) {
-								const sessionData = sessionRecord as Session;
-								if (isReservedSessionStorageKey(sessionData.token)) {
-									throw new BetterAuthError(
-										"Session token uses a reserved secondary-storage key format.",
+			let trackedToken: string | undefined;
+			if (secondaryStorage) {
+				trackSessionToken(
+					data.token,
+					data.userId,
+					data.expiresAt,
+					data.createdAt,
+					revocation,
+				);
+				trackedToken = data.token;
+			}
+			let res: unknown;
+			try {
+				res = await createWithHooks(
+					data,
+					"session",
+					secondaryStorage
+						? {
+								async fn(sessionRecord) {
+									const sessionData = sessionRecord as Session;
+									if (isReservedSessionStorageKey(sessionData.token)) {
+										throw new BetterAuthError(
+											"Session token uses a reserved secondary-storage key format.",
+										);
+									}
+									const session = { ...sessionData, createdAt: data.createdAt };
+									if (trackedToken && trackedToken !== session.token) {
+										trackedSessionTokens.delete(trackedToken);
+									}
+									trackSessionToken(
+										session.token,
+										session.userId,
+										session.expiresAt,
+										session.createdAt,
+										revocation,
 									);
-								}
-								const session = { ...sessionData, createdAt: data.createdAt };
-								const user = await findUser(session.userId);
-								if (!inTransaction && !deferMirror) {
-									await writeCachedSession({ session, user, revocation }, true);
-									return sessionData;
-								}
+									trackedToken = session.token;
+									const user = await findUser(session.userId);
+									if (!inTransaction && !deferMirror) {
+										await writeCachedSession(
+											{ session, user, revocation },
+											true,
+										);
+										return sessionData;
+									}
 
-								// A rollback must not leave a readable session, so it is
-								// published only after commit. When secondary storage is the
-								// session store, stage it now so a storage failure still rolls
-								// back the transaction.
-								const stageKey = `pending-session-${session.token}`;
-								const ttl = getSessionTTLSeconds(new Date(session.expiresAt));
-								const stage = !databaseSessionFallbackEnabled && ttl > 0;
-								const cleanup = async () => {
-									if (stage) await secondaryStorage.delete(stageKey);
-								};
-								await queueAfterTransactionHook(
-									async () => {
-										try {
-											if (
-												pending &&
-												(!pending.generation ||
-													pending.revision !== pendingRevision)
-											)
-												return;
-											const cached = stage
-												? await readCachedSession(stageKey)
-												: { session, user };
-											if (!cached) return;
-											await writeCachedSession(
-												{
-													...cached,
-													revocation: pending?.generation ?? revocation,
-												},
-												true,
-											);
-										} finally {
-											await cleanup();
-										}
-									},
-									{
-										onError(error) {
-											if (!databaseSessionFallbackEnabled) throw error;
-											logger.error(
-												"Failed to mirror committed session to secondary storage",
-												error,
-											);
+									// A rollback must not leave a readable session, so it is
+									// published only after commit. When secondary storage is the
+									// session store, stage it now so a storage failure still rolls
+									// back the transaction.
+									const stageKey = `pending-session-${session.token}`;
+									const ttl = getSessionTTLSeconds(new Date(session.expiresAt));
+									const stage = !databaseSessionFallbackEnabled && ttl > 0;
+									const cleanup = async () => {
+										if (stage) await secondaryStorage.delete(stageKey);
+									};
+									await queueAfterTransactionHook(
+										async () => {
+											try {
+												if (
+													pending &&
+													(!pending.generation ||
+														pending.revision !== pendingRevision)
+												)
+													return;
+												const cached = stage
+													? await readCachedSession(stageKey, session.token)
+													: { session, user };
+												if (!cached) return;
+												await writeCachedSession(
+													{
+														...cached,
+														revocation: pending?.generation ?? revocation,
+													},
+													true,
+												);
+											} finally {
+												await cleanup();
+											}
 										},
-										onRollback: cleanup,
-									},
-								);
-								if (stage) {
-									await secondaryStorage.set(
-										stageKey,
-										JSON.stringify({ session, user }),
-										ttl,
+										{
+											onError(error) {
+												if (!databaseSessionFallbackEnabled) throw error;
+												logger.error(
+													"Failed to mirror committed session to secondary storage",
+													error,
+												);
+											},
+											async onRollback() {
+												trackedSessionTokens.delete(session.token);
+												await cleanup();
+											},
+										},
 									);
-								}
-								return sessionData;
-							},
-							executeMainFn: storeInDb,
-						}
-					: undefined,
-			);
+									if (stage) {
+										await secondaryStorage.set(
+											stageKey,
+											JSON.stringify({ session, user }),
+											ttl,
+										);
+									}
+									return sessionData;
+								},
+								executeMainFn: storeInDb,
+							}
+						: undefined,
+				);
+			} catch (error) {
+				if (trackedToken) {
+					trackedSessionTokens.delete(trackedToken);
+				}
+				throw error;
+			}
+			if (!res && trackedToken) {
+				trackedSessionTokens.delete(trackedToken);
+			}
 			return res as Session;
 		},
 		findSession: async (
@@ -1125,12 +1359,11 @@ export const createInternalAdapter = (
 					return null;
 				}
 				if (sessionStringified) {
-					const s = safeJSONParse<CachedSession>(sessionStringified);
-					if (s?.session?.token !== token) return null;
+					const s = safeJSONParse<unknown>(sessionStringified);
+					if (!isCachedSessionForToken(s, token)) return null;
 					const expiresAt = new Date(s.session.expiresAt);
 					const active = getSessionTTLSeconds(expiresAt) > 0;
 					if (
-						!Number.isFinite(expiresAt.getTime()) ||
 						(!active && !databaseSessionFallbackEnabled) ||
 						(await isRevokedSession(s))
 					) {
@@ -1222,12 +1455,11 @@ export const createInternalAdapter = (
 						}
 						continue;
 					}
-					const cached = safeJSONParse<CachedSession>(raw);
-					if (cached?.session?.token !== token) continue;
+					const cached = safeJSONParse<unknown>(raw);
+					if (!isCachedSessionForToken(cached, token)) continue;
 					const expiresAt = new Date(cached.session.expiresAt);
 					const active = getSessionTTLSeconds(expiresAt) > 0;
 					if (
-						!Number.isFinite(expiresAt.getTime()) ||
 						(!active && !databaseSessionFallbackEnabled) ||
 						(await isRevokedSession(cached))
 					) {
@@ -1317,6 +1549,15 @@ export const createInternalAdapter = (
 				(cached && (await isRevokedSession(cached)))
 			)
 				return null;
+			if (cached) {
+				trackSessionToken(
+					cached.session.token,
+					cached.session.userId,
+					cached.session.expiresAt,
+					cached.session.createdAt,
+					cached.revocation,
+				);
+			}
 
 			if (!options.session?.storeSessionInDatabase) {
 				if (
@@ -2193,4 +2434,8 @@ export const createInternalAdapter = (
 		},
 		refreshUserSessions,
 	};
+	return registerLogoutRevocationHandler(
+		internalAdapter,
+		prepareLogoutRevocationHandler,
+	);
 };
