@@ -2367,6 +2367,34 @@ it("lists members and loads full organization in statements of at most 100 bound
 	}
 	expect(maxParameters).toBeGreaterThan(0);
 	expect(maxParameters).toBeLessThanOrEqual(100);
+
+	// A low defaultFindManyLimit must not truncate chunked user lookups.
+	const lowLimitAuth = betterAuth({
+		...options,
+		advanced: { database: { defaultFindManyLimit: 2 } },
+	});
+	const lowLimitListed = await lowLimitAuth.api.listMembers({
+		headers,
+		query: { organizationId: org.id, limit: 10 },
+	});
+	expect(lowLimitListed.members).toHaveLength(10);
+	for (const member of lowLimitListed.members) {
+		expect(member.user).toMatchObject({
+			id: member.userId,
+			...expectedUsers.get(member.userId),
+		});
+	}
+	const lowLimitFullOrg = await lowLimitAuth.api.getFullOrganization({
+		headers,
+		query: { organizationId: org.id, membersLimit: 10 },
+	});
+	expect(lowLimitFullOrg?.members).toHaveLength(10);
+	for (const member of lowLimitFullOrg?.members ?? []) {
+		expect(member.user).toMatchObject({
+			id: member.userId,
+			...expectedUsers.get(member.userId),
+		});
+	}
 });
 
 describe("cancel pending invitations on re-invite", async () => {
