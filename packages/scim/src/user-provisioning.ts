@@ -248,18 +248,20 @@ async function assertSCIMUserReplacementPreconditions(
 	input: {
 		connectionId: string;
 		source: SCIMUser;
-		email: string;
-		userNameKey: string;
-		externalIdKey: string | undefined;
+		email?: string;
+		userNameKey?: string;
+		externalIdKey?: string;
 		subject?: SCIMSubject | null;
 	},
 ): Promise<SCIMSubject | null> {
-	await assertSCIMUserKeysAvailable(adapter, {
-		connectionId: input.connectionId,
-		userNameKey: input.userNameKey,
-		externalIdKey: input.externalIdKey,
-		excludeSCIMUserId: input.source.id,
-	});
+	if (input.userNameKey !== undefined || input.externalIdKey !== undefined) {
+		await assertSCIMUserKeysAvailable(adapter, {
+			connectionId: input.connectionId,
+			userNameKey: input.userNameKey,
+			externalIdKey: input.externalIdKey,
+			excludeSCIMUserId: input.source.id,
+		});
+	}
 	const subject =
 		input.subject !== undefined
 			? input.subject
@@ -277,13 +279,53 @@ async function assertSCIMUserReplacementPreconditions(
 				detail: "The linked Better Auth User no longer exists",
 			});
 		}
-		await assertBetterAuthEmailAvailable(
-			adapter,
-			input.email,
-			input.source.userId,
-		);
+		if (input.email !== undefined) {
+			await assertBetterAuthEmailAvailable(
+				adapter,
+				input.email,
+				input.source.userId,
+			);
+		}
 	}
 	return subject;
+}
+
+async function assertSCIMUserPatchPreconditions(
+	adapter: Pick<DBAdapter, "findOne">,
+	input: {
+		connectionId: string;
+		source: SCIMUser;
+		patch: Pick<SCIMUser, "userName" | "primaryEmail"> & {
+			externalId?: string;
+		};
+		subject?: SCIMSubject | null;
+	},
+): Promise<SCIMSubject | null> {
+	const nextUserNameKey = createUserNameKey(
+		input.connectionId,
+		input.patch.userName.toLowerCase(),
+	);
+	const nextExternalIdKey = createExternalIdKey(
+		input.connectionId,
+		input.patch.externalId,
+	);
+	return assertSCIMUserReplacementPreconditions(adapter, {
+		connectionId: input.connectionId,
+		source: input.source,
+		userNameKey:
+			nextUserNameKey !== input.source.userNameKey
+				? nextUserNameKey
+				: undefined,
+		externalIdKey:
+			nextExternalIdKey !== (input.source.externalIdKey ?? undefined)
+				? nextExternalIdKey
+				: undefined,
+		email:
+			input.patch.primaryEmail !== input.source.primaryEmail
+				? input.patch.primaryEmail
+				: undefined,
+		subject: input.subject,
+	});
 }
 
 async function assertLinkedSCIMUserAvailable(
@@ -612,23 +654,25 @@ async function assertSCIMUserKeysAvailable(
 	adapter: Pick<DBAdapter, "findOne">,
 	input: {
 		connectionId: string;
-		userNameKey: string;
+		userNameKey?: string;
 		externalIdKey?: string;
 		excludeSCIMUserId?: string;
 	},
 ): Promise<void> {
-	const existingUserName = await adapter.findOne<SCIMUser>({
-		model: "scimUser",
-		where: [
-			{ field: "connectionId", value: input.connectionId },
-			{ field: "userNameKey", value: input.userNameKey },
-		],
-	});
-	if (existingUserName && existingUserName.id !== input.excludeSCIMUserId) {
-		throw createSCIMError("CONFLICT", {
-			detail: "SCIM User userName already exists",
-			scimType: "uniqueness",
+	if (input.userNameKey !== undefined) {
+		const existingUserName = await adapter.findOne<SCIMUser>({
+			model: "scimUser",
+			where: [
+				{ field: "connectionId", value: input.connectionId },
+				{ field: "userNameKey", value: input.userNameKey },
+			],
 		});
+		if (existingUserName && existingUserName.id !== input.excludeSCIMUserId) {
+			throw createSCIMError("CONFLICT", {
+				detail: "SCIM User userName already exists",
+				scimType: "uniqueness",
+			});
+		}
 	}
 
 	if (!input.externalIdKey) return;
@@ -1309,20 +1353,10 @@ export function patchSCIMUser(
 				initialAttributes,
 			);
 			if (initialChangesState) {
-				const initialUserNameKey = createUserNameKey(
-					connection.id,
-					initialPatch.userName.toLowerCase(),
-				);
-				const initialExternalIdKey = createExternalIdKey(
-					connection.id,
-					initialPatch.externalId,
-				);
-				await assertSCIMUserReplacementPreconditions(adapter, {
+				await assertSCIMUserPatchPreconditions(adapter, {
 					connectionId: connection.id,
 					source: scimUser,
-					email: initialPatch.primaryEmail,
-					userNameKey: initialUserNameKey,
-					externalIdKey: initialExternalIdKey,
+					patch: initialPatch,
 				});
 			}
 
@@ -1372,18 +1406,10 @@ export function patchSCIMUser(
 							trx,
 							sourceBeforeLock.userId,
 						);
-						await assertSCIMUserReplacementPreconditions(trx, {
+						await assertSCIMUserPatchPreconditions(trx, {
 							connectionId: connection.id,
 							source: sourceBeforeLock,
-							email: preLockPatch.primaryEmail,
-							userNameKey: createUserNameKey(
-								connection.id,
-								preLockPatch.userName.toLowerCase(),
-							),
-							externalIdKey: createExternalIdKey(
-								connection.id,
-								preLockPatch.externalId,
-							),
+							patch: preLockPatch,
 							subject: subjectBeforeLock,
 						});
 						const updatedAt = new Date();

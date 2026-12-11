@@ -1137,4 +1137,108 @@ describe("SCIM User concurrency", () => {
 		expect(data.user[0]?.email).toBe(originalEmail);
 		expect(data.user[0]?.name).toBe(originalName);
 	});
+
+	it("does not reject a displayName-only PATCH when a concurrent rename frees and reassigns the old userName", async () => {
+		const data = createData();
+		let simulateConcurrentRenameAndClaim = false;
+		let renameTriggered = false;
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) =>
+					adapter.transaction(async (transaction) => {
+						const findOne: DBTransactionAdapter["findOne"] = async <Row>(
+							input: FindOneInput,
+						) => {
+							if (
+								renameTriggered &&
+								input.model === "scimUser" &&
+								findWhereValue(input.where, "userNameKey") !== undefined
+							) {
+								const key = findWhereValue(input.where, "userNameKey");
+								const liveMatch = data.scimUser.find(
+									(candidate) => candidate.userNameKey === key,
+								);
+								return (liveMatch ?? null) as Row | null;
+							}
+							const row = await transaction.findOne<Row>(input);
+							if (
+								simulateConcurrentRenameAndClaim &&
+								!renameTriggered &&
+								input.model === "scimSubject"
+							) {
+								renameTriggered = true;
+								const target = data.scimUser[0];
+								const subject = data.scimSubject[0];
+								if (!target || !subject) {
+									throw new Error("Expected initial SCIM User and subject");
+								}
+								// Simulate another transaction renaming user A and a new user B claiming the old userName.
+								const oldKey = target.userNameKey;
+								target.userName = "renamed@example.com";
+								target.userNameKey = `${oldKey}-renamed`;
+								target.updatedAt = new Date(target.updatedAt.getTime() + 1000);
+								subject.revision += 1;
+								data.scimUser.push({
+									...target,
+									id: "claiming-scim-user",
+									userId: "claiming-user",
+									connectionUserKey: "claiming-connection-user",
+									userName: "original@example.com",
+									userNameKey: oldKey,
+									orderKey: `${target.orderKey}-z`,
+								});
+							}
+							return row;
+						};
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							input: IncrementOneInput,
+						) => {
+							if (input.model === "scimSubject") {
+								const expectedRevision = findWhereValue(
+									input.where,
+									"revision",
+								);
+								const liveSubject = data.scimSubject[0];
+								if (liveSubject && liveSubject.revision !== expectedRevision) {
+									return null;
+								}
+							}
+							return transaction.incrementOne<Row>(input);
+						};
+						return callback({ ...transaction, findOne, incrementOne });
+					}),
+			};
+		};
+		const auth = createAuth(database);
+		const created = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "original@example.com",
+				displayName: "Before",
+			},
+			headers,
+		});
+		simulateConcurrentRenameAndClaim = true;
+
+		const updated = await auth.api.patchSCIMUser({
+			params: { userId: created.id },
+			body: {
+				schemas: [PATCH_SCHEMA],
+				Operations: [{ op: "replace", path: "displayName", value: "After" }],
+			},
+			headers,
+		});
+
+		expect(renameTriggered).toBe(true);
+		expect(updated).toMatchObject({
+			userName: "renamed@example.com",
+			displayName: "After",
+		});
+	});
 });
