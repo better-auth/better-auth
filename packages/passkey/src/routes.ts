@@ -227,7 +227,8 @@ async function findUniquePasskeyByCredentialId(
 	credentialID: string,
 	expectedUserId?: string,
 ): Promise<Passkey | null> {
-	const passkeys = await ctx.context.adapter.findMany<Passkey>({
+	const adapter = await getCurrentAdapter(ctx.context.adapter);
+	const passkeys = await adapter.findMany<Passkey>({
 		model: "passkey",
 		where: [{ field: "credentialID", value: credentialID }],
 		limit: 2,
@@ -1321,7 +1322,8 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					registrationInfo;
 				// Check global credentialID uniqueness before running afterVerification
 				// callbacks (which may create a new user in passkey-first flows).
-				const existingCredential = await ctx.context.adapter.findMany<Passkey>({
+				const preCheckAdapter = await getCurrentAdapter(ctx.context.adapter);
+				const existingCredential = await preCheckAdapter.findMany<Passkey>({
 					model: "passkey",
 					where: [{ field: "credentialID", value: credential.id }],
 					limit: 1,

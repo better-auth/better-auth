@@ -388,6 +388,69 @@ describe("passkey credentialID logical uniqueness", () => {
 		}
 	});
 
+	it("maps a unique violation from passkey insert to PREVIOUSLY_REGISTERED when a conflicting row exists", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance({
+				plugins: [
+					passkey({
+						origin: ORIGIN,
+						rpID: RP_ID,
+					}),
+				],
+			});
+
+		const authenticator = await createAuthenticator(RP_ID);
+		const { headers, user } = await signInWithTestUser();
+		headers.set("origin", ORIGIN);
+
+		const challenge = await registerChallenge(client, cookieSetter, headers);
+		const ctx = await auth.$context;
+
+		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
+		let insertedWinner = false;
+		const createSpy = vi
+			.spyOn(ctx.adapter, "create")
+			.mockImplementation((async (
+				args: Parameters<typeof originalCreate>[0],
+			) => {
+				if (args.model === "passkey" && !insertedWinner) {
+					insertedWinner = true;
+					await originalCreate({
+						model: "passkey",
+						data: {
+							...(args.data as Record<string, unknown>),
+							userId: user.id,
+						},
+					});
+					throw Object.assign(
+						new Error("duplicate key value violates unique constraint"),
+						{ code: "23505" },
+					);
+				}
+				return originalCreate(args);
+			}) as typeof originalCreate);
+
+		try {
+			const res = await client.$fetch<Passkey, FetchErrorBody>(
+				"/passkey/verify-registration",
+				{
+					method: "POST",
+					headers,
+					body: {
+						response: authenticator.register(challenge, {
+							origin: ORIGIN,
+							userVerified: true,
+						}),
+					},
+				},
+			);
+			expect(res.error?.status).toBe(400);
+			expect(res.error?.code).toBe("PREVIOUSLY_REGISTERED");
+		} finally {
+			createSpy.mockRestore();
+		}
+	});
+
 	it("rejects authentication and step-up when duplicate credentialID rows exist and recovers after deleting one", async () => {
 		const { auth, client, signInWithTestUser, cookieSetter } =
 			await getTestInstance({
