@@ -87,19 +87,67 @@ function getSCIMCoreAttributePrefix(resourceType: SCIMResourceType) {
 	return `${SCIM_RESOURCE_SCHEMA_REGISTRY[resourceType].schemaId}:`;
 }
 
+type SCIMSchemaDescriptorEntry =
+	(typeof SCIM_RESOURCE_SCHEMA_REGISTRY)[SCIMResourceType]["schemas"][number];
+
+interface PrecomputedSchemaDescriptor {
+	readonly descriptor: SCIMSchemaDescriptorEntry;
+	readonly idLength: number;
+	readonly idLower: string;
+	readonly prefixLower: string;
+	readonly aliases: readonly {
+		readonly pathLower: string;
+		readonly pathLength: number;
+		readonly relativePath: string;
+	}[];
+}
+
+function compileSchemaDescriptors(
+	resourceType: SCIMResourceType,
+): readonly PrecomputedSchemaDescriptor[] {
+	return [...SCIM_RESOURCE_SCHEMA_REGISTRY[resourceType].schemas]
+		.sort((left, right) => right.id.length - left.id.length)
+		.map((descriptor) => ({
+			descriptor,
+			idLength: descriptor.id.length,
+			idLower: descriptor.id.toLowerCase(),
+			prefixLower: `${descriptor.id.toLowerCase()}:`,
+			aliases:
+				"inputPathAliases" in descriptor
+					? descriptor.inputPathAliases.map((alias) => ({
+							pathLower: alias.path.toLowerCase(),
+							pathLength: alias.path.length,
+							relativePath: alias.relativePath,
+						}))
+					: [],
+		}));
+}
+
+const PRECOMPUTED_SCHEMA_DESCRIPTORS: Record<
+	SCIMResourceType,
+	readonly PrecomputedSchemaDescriptor[]
+> = {
+	User: compileSchemaDescriptors("User"),
+	Group: compileSchemaDescriptors("Group"),
+};
+
+const CORE_ATTRIBUTE_PREFIX_LOWER: Record<SCIMResourceType, string> = {
+	User: getSCIMCoreAttributePrefix("User").toLowerCase(),
+	Group: getSCIMCoreAttributePrefix("Group").toLowerCase(),
+};
+
 /** Remove a core schema prefix from an attribute path, case-insensitively. */
 export function stripSCIMCoreAttributePrefix(
 	resourceType: SCIMResourceType,
 	attributePath: string,
 ): string {
-	const prefix = getSCIMCoreAttributePrefix(resourceType);
-	return attributePath.toLowerCase().startsWith(prefix.toLowerCase())
-		? attributePath.slice(prefix.length)
+	const prefixLower = CORE_ATTRIBUTE_PREFIX_LOWER[resourceType];
+	if (attributePath.length < prefixLower.length) return attributePath;
+	return attributePath.slice(0, prefixLower.length).toLowerCase() ===
+		prefixLower
+		? attributePath.slice(prefixLower.length)
 		: attributePath;
 }
-
-type SCIMSchemaDescriptorEntry =
-	(typeof SCIM_RESOURCE_SCHEMA_REGISTRY)[SCIMResourceType]["schemas"][number];
 
 /**
  * Resolve a schema-qualified or explicitly supported input-alias path to the
@@ -117,38 +165,31 @@ function resolveSCIMAttributePath(
 	attributePath: string,
 	mapAttribute: (descriptor: SCIMSchemaDescriptorEntry) => string | undefined,
 ): string {
-	const descriptors = [
-		...SCIM_RESOURCE_SCHEMA_REGISTRY[resourceType].schemas,
-	].sort((left, right) => right.id.length - left.id.length);
+	const descriptors = PRECOMPUTED_SCHEMA_DESCRIPTORS[resourceType];
 	const normalizedPath = attributePath.toLowerCase();
 
-	for (const descriptor of descriptors) {
-		const mappedAttribute = mapAttribute(descriptor);
+	for (const entry of descriptors) {
+		const mappedAttribute = mapAttribute(entry.descriptor);
 
-		if ("inputPathAliases" in descriptor) {
-			for (const alias of descriptor.inputPathAliases) {
-				const normalizedAlias = alias.path.toLowerCase();
-				if (
-					normalizedPath !== normalizedAlias &&
-					!normalizedPath.startsWith(`${normalizedAlias}.`)
-				) {
-					continue;
-				}
-				const suffix = attributePath.slice(alias.path.length);
-				return mappedAttribute
-					? `${mappedAttribute}.${alias.relativePath}${suffix}`
-					: `${alias.relativePath}${suffix}`;
+		for (const alias of entry.aliases) {
+			if (
+				normalizedPath !== alias.pathLower &&
+				!normalizedPath.startsWith(`${alias.pathLower}.`)
+			) {
+				continue;
 			}
+			const suffix = attributePath.slice(alias.pathLength);
+			return mappedAttribute
+				? `${mappedAttribute}.${alias.relativePath}${suffix}`
+				: `${alias.relativePath}${suffix}`;
 		}
 
-		const normalizedSchemaId = descriptor.id.toLowerCase();
-		if (normalizedPath === normalizedSchemaId) {
+		if (normalizedPath === entry.idLower) {
 			return mappedAttribute ?? attributePath;
 		}
-		const prefix = `${normalizedSchemaId}:`;
-		if (!normalizedPath.startsWith(prefix)) continue;
+		if (!normalizedPath.startsWith(entry.prefixLower)) continue;
 
-		const relativePath = attributePath.slice(descriptor.id.length + 1);
+		const relativePath = attributePath.slice(entry.idLength + 1);
 		return mappedAttribute
 			? `${mappedAttribute}.${relativePath}`
 			: relativePath;
