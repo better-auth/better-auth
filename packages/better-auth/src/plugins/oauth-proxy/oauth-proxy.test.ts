@@ -9,6 +9,7 @@ import {
 	describe,
 	expect,
 	it,
+	onTestFinished,
 	vi,
 } from "vitest";
 import {
@@ -483,6 +484,13 @@ describe("oauth-proxy", async () => {
 			redirectMount: "/app/api/auth",
 		},
 		{
+			baseURL: undefined,
+			basePath: undefined,
+			mount: "/app/api/auth",
+			productionPath: "",
+			redirectMount: "/app/api/auth",
+		},
+		{
 			baseURL: "https://myapp.com/app/api/auth",
 			basePath: undefined,
 			mount: "/app/api/auth",
@@ -506,6 +514,12 @@ describe("oauth-proxy", async () => {
 	])(
 		"uses the mounted path for both proxy callbacks ($baseURL, $basePath)",
 		async ({ baseURL, basePath, mount, productionPath, redirectMount }) => {
+			if (baseURL === undefined) {
+				vi.stubEnv("BETTER_AUTH_URL", "https://myapp.com/app/api/auth");
+				onTestFinished(() => {
+					vi.unstubAllEnvs();
+				});
+			}
 			const { auth } = await getTestInstance({
 				baseURL,
 				basePath,

@@ -5,6 +5,7 @@ import type { BetterAuthOptions, BetterAuthPlugin } from "../types";
 import {
 	getConfiguredBaseURL,
 	isDynamicBaseURLConfig,
+	resolveDynamicBaseURL,
 	trimTrailingSlashes,
 } from "../utils/url";
 import { PACKAGE_VERSION } from "../version";
@@ -35,24 +36,39 @@ export const svelteKitHandler = async ({
 		return resolve(event);
 	}
 	const { request, url } = event;
-	if (isAuthPath(url.toString(), auth.options)) {
+	if (matchesAuthPath(url, auth.options, request)) {
 		return auth.handler(request);
 	}
 	return resolve(event);
 };
 
 export function isAuthPath(url: string, options: BetterAuthOptions) {
-	const requestURL = new URL(url);
-	const staticBaseURL =
-		typeof options.baseURL === "string" ? options.baseURL : undefined;
-	const configured = getConfiguredBaseURL(
-		staticBaseURL,
-		options.basePath,
-		!isDynamicBaseURLConfig(options.baseURL),
-	);
+	return matchesAuthPath(new URL(url), options);
+}
+
+function matchesAuthPath(
+	requestURL: URL,
+	options: BetterAuthOptions,
+	request?: Request,
+) {
+	const { baseURL, basePath } = options;
+	const configured = isDynamicBaseURLConfig(baseURL)
+		? baseURL.fallback &&
+			resolveDynamicBaseURL(
+				baseURL,
+				request ?? new Request(requestURL.origin),
+				basePath || "/api/auth",
+				options.advanced?.trustedProxyHeaders,
+			)
+		: getConfiguredBaseURL(baseURL, basePath);
 	const base = new URL(configured || requestURL.origin);
-	if (staticBaseURL && requestURL.origin !== base.origin) return false;
-	if (!configured) base.pathname = options.basePath || "/api/auth";
+	if (
+		typeof baseURL === "string" &&
+		baseURL &&
+		requestURL.origin !== base.origin
+	)
+		return false;
+	if (!configured) base.pathname = basePath || "/api/auth";
 	return requestURL.pathname.startsWith(
 		`${trimTrailingSlashes(base.pathname)}/`,
 	);
