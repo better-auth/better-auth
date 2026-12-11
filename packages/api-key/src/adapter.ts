@@ -69,7 +69,7 @@ export async function batchMigrateLegacyMetadata(
 		try {
 			await ctx.context.adapter.update({
 				model: "apikey",
-				where: [{ field: "id", value: apiKey.id }],
+				where: credentialGuard(apiKey),
 				update: { metadata: parsed },
 			});
 		} catch (error) {
@@ -107,7 +107,7 @@ export async function migrateDoubleStringifiedMetadata(
 		try {
 			await ctx.context.adapter.update({
 				model: "apikey",
-				where: [{ field: "id", value: apiKey.id }],
+				where: credentialGuard(apiKey),
 				update: { metadata: parsed },
 			});
 		} catch (error) {
@@ -415,25 +415,21 @@ async function deleteApiKeyFromStorage(
 	storage: SecondaryStorage,
 	opts: PredefinedApiKeyOptions,
 ): Promise<void> {
-	const refKey = getStorageKeyByReferenceId(apiKey.referenceId);
-
-	// Mirror setApiKeyInStorage:
-	// invalidate in fallback mode, RMW otherwise.
-	if (opts.fallbackToDatabase) {
-		await Promise.all([
-			storage.delete(getStorageKeyByHashedKey(apiKey.key)),
-			storage.delete(getStorageKeyById(apiKey.id)),
-			storage.delete(refKey),
-		]);
-		return;
-	}
-
-	await Promise.all([
+	const [current] = await Promise.all([
+		getApiKeyByIdFromStorage(ctx, apiKey.id, storage),
 		storage.delete(getStorageKeyByHashedKey(apiKey.key)),
+	]);
+	// The ID may already point to a different credential.
+	if (current?.key !== apiKey.key) return;
+
+	const refKey = getStorageKeyByReferenceId(apiKey.referenceId);
+	await Promise.all([
 		storage.delete(getStorageKeyById(apiKey.id)),
-		modifyRefList(storage, refKey, (ids) =>
-			ids.filter((keyId) => keyId !== apiKey.id),
-		),
+		opts.fallbackToDatabase
+			? storage.delete(refKey)
+			: modifyRefList(storage, refKey, (ids) =>
+					ids.filter((keyId) => keyId !== apiKey.id),
+				),
 	]);
 }
 
@@ -605,30 +601,36 @@ export async function setApiKey(
 	}
 }
 
-/**
- * Unified deleter for API keys with support for all storage modes
- */
+// A database-generated ID can be reused after a key is deleted.
+export function credentialGuard(apiKey: ApiKey) {
+	return [
+		{ field: "id", value: apiKey.id },
+		{ field: "key", value: apiKey.key },
+	];
+}
+
 export async function deleteApiKey(
 	ctx: GenericEndpointContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<void> {
-	const storage = getStorageInstance(ctx, opts);
-
-	// Database mode only - handled by adapter in route handlers
-	if (opts.storage === "database") {
-		return;
+	const storage =
+		opts.storage === "secondary-storage" ? getStorageInstance(ctx, opts) : null;
+	if (opts.storage === "secondary-storage" && !storage) {
+		throw new Error(
+			"Secondary storage is required when storage mode is 'secondary-storage'",
+		);
 	}
 
-	// Secondary storage mode (with or without fallback)
-	if (opts.storage === "secondary-storage") {
-		if (!storage) {
-			throw new Error(
-				"Secondary storage is required when storage mode is 'secondary-storage'",
-			);
-		}
+	if (opts.storage === "database" || opts.fallbackToDatabase) {
+		await ctx.context.adapter.deleteMany({
+			model: "apikey",
+			where: credentialGuard(apiKey),
+		});
+	}
+
+	if (storage) {
 		await deleteApiKeyFromStorage(ctx, apiKey, storage, opts);
-		return;
 	}
 }
 
