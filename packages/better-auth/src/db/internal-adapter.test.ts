@@ -4,7 +4,7 @@ import {
 	runWithEndpointContext,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import type { SecondaryStorage } from "@better-auth/core/db";
+import type { SecondaryStorage, Verification } from "@better-auth/core/db";
 import { encodeDeterministicIdCandidates } from "@better-auth/core/db/internal";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
@@ -2950,6 +2950,604 @@ describe("internal adapter test", async () => {
 				"consume:secondary-invalid-date",
 			);
 			expect(result).toBeNull();
+		});
+	});
+
+	describe("verifyVerificationValue", () => {
+		async function makeAdapter(overrides?: Partial<BetterAuthOptions>) {
+			const opts = {
+				database: new DatabaseSync(":memory:"),
+				...overrides,
+			} satisfies BetterAuthOptions;
+			await (await getMigrations(opts)).runMigrations();
+			const ctx = await init(opts);
+			return ctx.internalAdapter;
+		}
+
+		it("runs the update hooks to count an attempt and the delete hooks to consume", async () => {
+			const events: string[] = [];
+			const adapter = await makeAdapter({
+				databaseHooks: {
+					verification: {
+						update: {
+							async before(data) {
+								events.push(`update.before ${String(data.value)}`);
+							},
+							async after(verification) {
+								events.push(`update.after ${verification.value}`);
+							},
+						},
+						delete: {
+							async before(verification) {
+								events.push(`delete.before ${verification.value}`);
+							},
+							async after(verification) {
+								events.push(`delete.after ${verification.value}`);
+							},
+						},
+					},
+				},
+			});
+			await adapter.createVerificationValue({
+				identifier: "attempt:hooks",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			const verify = (guess: string) =>
+				adapter.verifyVerificationValue("attempt:hooks", {
+					allowedAttempts: 3,
+					matches: (code) => code === guess,
+				});
+
+			expect((await verify("000000")).status).toBe("invalid");
+			const verified = await verify("123456");
+
+			expect(verified.status).toBe("verified");
+			expect(events).toEqual([
+				"update.before 123456:1",
+				"update.after 123456:1",
+				"update.before 123456:2",
+				"update.after 123456:2",
+				"delete.before 123456:2",
+				"delete.after 123456:2",
+			]);
+			expect(await adapter.findVerificationValue("attempt:hooks")).toBeNull();
+		});
+
+		it("does not compare a guess when an update hook vetoes counting it", async () => {
+			const adapter = await makeAdapter({
+				databaseHooks: {
+					verification: {
+						update: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			});
+			await adapter.createVerificationValue({
+				identifier: "attempt:veto",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			const matches = vi.fn(() => true);
+
+			const result = await adapter.verifyVerificationValue("attempt:veto", {
+				allowedAttempts: 3,
+				matches,
+			});
+
+			expect(result.status).toBe("vetoed");
+			expect(matches).not.toHaveBeenCalled();
+			expect((await adapter.findVerificationValue("attempt:veto"))?.value).toBe(
+				"123456:0",
+			);
+		});
+
+		/**
+		 * Some adapters read a guarded write back by id alone, outside the write.
+		 * A code sent in between under the same id must not stand in for the
+		 * code a guess matched, and the cached copy of the written row must go.
+		 */
+		it.for([
+			{ keep: false, write: 1, cache: false },
+			{ keep: false, write: 1, cache: true },
+			{ keep: true, write: 2, cache: false },
+		])(
+			"does not verify a code that replaced the written one before it was read back (keep: $keep, cache: $cache)",
+			async ({ keep, write, cache }) => {
+				const values = new Map<string, string>();
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					...(cache && {
+						secondaryStorage: {
+							get: (key) => values.get(key) ?? null,
+							getAndDelete: (key) => {
+								const value = values.get(key) ?? null;
+								values.delete(key);
+								return value;
+							},
+							increment: (key) => {
+								const value = Number(values.get(key) ?? 0) + 1;
+								values.set(key, String(value));
+								return value;
+							},
+							set: (key, value) => {
+								values.set(key, value);
+							},
+							delete: (key) => {
+								values.delete(key);
+							},
+						} satisfies SecondaryStorage,
+						verification: { storeInDatabase: true },
+					}),
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+				const adapter = ctx.internalAdapter;
+				await adapter.createVerificationValue({
+					identifier: "attempt:read-back",
+					value: "111111:0",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				const incrementOne = ctx.adapter.incrementOne.bind(ctx.adapter);
+				let writes = 0;
+				vi.spyOn(ctx.adapter, "incrementOne").mockImplementation(
+					async (args) => {
+						const written = await incrementOne<Verification>(args);
+						if (!written || ++writes !== write) return written;
+						await ctx.adapter.update({
+							model: "verification",
+							where: [{ field: "id", value: written.id }],
+							update: { value: "222222:0" },
+						});
+						return ctx.adapter.findOne({
+							model: "verification",
+							where: [{ field: "id", value: written.id }],
+						});
+					},
+				);
+
+				const result = await adapter.verifyVerificationValue(
+					"attempt:read-back",
+					{ allowedAttempts: 3, keep, matches: (code) => code === "111111" },
+				);
+
+				expect(result.status).toBe("superseded");
+				expect(
+					(await adapter.findVerificationValue("attempt:read-back"))?.value,
+				).toBe("222222:0");
+			},
+		);
+
+		it("keeps the attempt count of secondary storage until the code expires", async () => {
+			const values = new Map<string, string>();
+			const ttls = new Map<string, number>();
+			const adapter = await makeAdapter({
+				secondaryStorage: {
+					get: (key) => values.get(key) ?? null,
+					getAndDelete: (key) => {
+						const value = values.get(key) ?? null;
+						values.delete(key);
+						return value;
+					},
+					increment: (key, ttl) => {
+						if (!values.has(key)) ttls.set(key, ttl);
+						const value = Number(values.get(key) ?? 0) + 1;
+						values.set(key, String(value));
+						return value;
+					},
+					set: (key, value) => {
+						values.set(key, value);
+					},
+					delete: (key) => {
+						values.delete(key);
+					},
+				},
+			});
+			const expiresAt = new Date(Date.now() + 10_500);
+			await adapter.createVerificationValue({
+				identifier: "attempt:ttl",
+				value: "123456:0",
+				expiresAt,
+			});
+
+			await adapter.verifyVerificationValue("attempt:ttl", {
+				allowedAttempts: 3,
+				matches: () => false,
+			});
+
+			const [ttl] = [...ttls.values()];
+			expect(Date.now() + ttl! * 1000).toBeGreaterThanOrEqual(
+				expiresAt.getTime(),
+			);
+		});
+
+		it("reports a kept code that expired during the comparison as expired", async () => {
+			const adapter = await makeAdapter();
+			await adapter.createVerificationValue({
+				identifier: "attempt:expiring",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				const result = await adapter.verifyVerificationValue(
+					"attempt:expiring",
+					{
+						allowedAttempts: 3,
+						matches: () => {
+							vi.setSystemTime(new Date(Date.now() + 120_000));
+							return true;
+						},
+						keep: true,
+					},
+				);
+
+				expect(result.status).toBe("expired");
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		function memoryStorage(): SecondaryStorage {
+			const values = new Map<string, string>();
+			return {
+				get: (key) => values.get(key) ?? null,
+				getAndDelete: (key) => {
+					const value = values.get(key) ?? null;
+					values.delete(key);
+					return value;
+				},
+				increment: (key) => {
+					const value = Number(values.get(key) ?? 0) + 1;
+					values.set(key, String(value));
+					return value;
+				},
+				set: (key, value) => {
+					values.set(key, value);
+				},
+				delete: (key) => {
+					values.delete(key);
+				},
+			};
+		}
+
+		it("reports a kept secondary storage code that expired during the comparison as expired", async () => {
+			const adapter = await makeAdapter({ secondaryStorage: memoryStorage() });
+			await adapter.createVerificationValue({
+				identifier: "attempt:expiring-kv",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				const result = await adapter.verifyVerificationValue(
+					"attempt:expiring-kv",
+					{
+						allowedAttempts: 3,
+						matches: () => {
+							vi.setSystemTime(new Date(Date.now() + 120_000));
+							return true;
+						},
+						keep: true,
+					},
+				);
+
+				expect(result.status).toBe("expired");
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("does not count a refused attempt against a code a check keeps in secondary storage", async () => {
+			const adapter = await makeAdapter({ secondaryStorage: memoryStorage() });
+			await adapter.createVerificationValue({
+				identifier: "attempt:refused",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			const verify = (
+				guess: string,
+				options: {
+					keep?: boolean;
+					hold?: Promise<void>;
+					onCompare?: () => void;
+				} = {},
+			) =>
+				adapter.verifyVerificationValue("attempt:refused", {
+					allowedAttempts: 2,
+					keep: options.keep,
+					matches: async (code) => {
+						options.onCompare?.();
+						await options.hold;
+						return code === guess;
+					},
+				});
+			expect((await verify("000000")).status).toBe("invalid");
+
+			let release: () => void = () => {};
+			const hold = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let compareStarted: () => void = () => {};
+			const comparing = new Promise<void>((resolve) => {
+				compareStarted = resolve;
+			});
+			const check = verify("123456", {
+				keep: true,
+				hold,
+				onCompare: compareStarted,
+			});
+			// The check has claimed the last attempt and is comparing.
+			await comparing;
+			expect((await verify("111111")).status).toBe("exhausted");
+			release();
+
+			expect((await check).status).toBe("verified");
+			expect((await verify("123456")).status).toBe("verified");
+		});
+
+		it("does not count an attempt refused after both requests passed the count check", async () => {
+			const storage = memoryStorage();
+			const increment = storage.increment;
+			const arrivals: Array<() => void> = [];
+			let gateIncrements = false;
+			let bothArrived: () => void = () => {};
+			const gateOpen = new Promise<void>((resolve) => {
+				bothArrived = resolve;
+			});
+			// Hold the first two attempt claims until both have read the count,
+			// then let them increment in arrival order.
+			storage.increment = async (key, ttl) => {
+				if (!gateIncrements || !key.startsWith("verification-attempts:")) {
+					return increment(key, ttl);
+				}
+				const turn = arrivals.length;
+				let proceed: () => void = () => {};
+				const allowed = new Promise<void>((resolve) => {
+					proceed = resolve;
+				});
+				arrivals.push(proceed);
+				if (arrivals.length === 2) {
+					gateIncrements = false;
+					bothArrived();
+				}
+				await gateOpen;
+				if (turn === 0) arrivals[0]!();
+				await allowed;
+				const value = await increment(key, ttl);
+				arrivals[turn + 1]?.();
+				return value;
+			};
+			const adapter = await makeAdapter({ secondaryStorage: storage });
+			await adapter.createVerificationValue({
+				identifier: "attempt:both-passed",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			const verify = (guess: string, keep?: boolean) =>
+				adapter.verifyVerificationValue("attempt:both-passed", {
+					allowedAttempts: 2,
+					keep,
+					matches: (code) => code === guess,
+				});
+			expect((await verify("000000")).status).toBe("invalid");
+
+			gateIncrements = true;
+			const [check, refused] = await Promise.all([
+				verify("123456", true),
+				verify("111111"),
+			]);
+
+			expect(check.status).toBe("verified");
+			expect(refused.status).toBe("exhausted");
+			expect((await verify("123456")).status).toBe("verified");
+		});
+
+		it("compares at most allowedAttempts when a refused claim refunds before earlier claims check the bound", async () => {
+			const storage = memoryStorage();
+			const increment = storage.increment;
+			const arrivals: Array<() => void> = [];
+			let gateIncrements = true;
+			let signalAllArrived: () => void = () => {};
+			const allArrived = new Promise<void>((resolve) => {
+				signalAllArrived = resolve;
+			});
+			let signalRefunded: () => void = () => {};
+			const refunded = new Promise<void>((resolve) => {
+				signalRefunded = resolve;
+			});
+			storage.increment = async (key, ttl) => {
+				if (key.startsWith("verification-attempts-returned:")) {
+					const value = await increment(key, ttl);
+					signalRefunded();
+					return value;
+				}
+				if (!gateIncrements || !key.startsWith("verification-attempts:")) {
+					return increment(key, ttl);
+				}
+				const turn = arrivals.length;
+				let proceed: () => void = () => {};
+				const allowed = new Promise<void>((resolve) => {
+					proceed = resolve;
+				});
+				arrivals.push(proceed);
+				if (arrivals.length === 3) {
+					gateIncrements = false;
+					signalAllArrived();
+				}
+				await allArrived;
+				if (turn === 0) arrivals[0]!();
+				await allowed;
+				const value = await increment(key, ttl);
+				arrivals[turn + 1]?.();
+				if (turn < 2) await refunded;
+				return value;
+			};
+			const adapter = await makeAdapter({ secondaryStorage: storage });
+			await adapter.createVerificationValue({
+				identifier: "attempt:refund-race",
+				value: "123456:0",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+			let compared = 0;
+			const verify = (guess: string) =>
+				adapter.verifyVerificationValue("attempt:refund-race", {
+					allowedAttempts: 1,
+					matches: (code) => {
+						compared++;
+						return code === guess;
+					},
+				});
+
+			const results = await Promise.all([
+				verify("000001"),
+				verify("000002"),
+				verify("000003"),
+			]);
+
+			expect(compared).toBe(1);
+			expect(results.map((r) => r.status).sort()).toEqual([
+				"exhausted",
+				"exhausted",
+				"invalid",
+			]);
+			expect((await verify("123456")).status).toBe("exhausted");
+			expect(compared).toBe(1);
+		});
+
+		it.for(["database", "secondary"] as const)(
+			"rejects a code that expired while a slow comparison ran in %s storage",
+			async (storage) => {
+				const adapter = await makeAdapter(
+					storage === "secondary" ? { secondaryStorage: memoryStorage() } : {},
+				);
+				await adapter.createVerificationValue({
+					identifier: "attempt:slow",
+					value: "123456:0",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				vi.useFakeTimers({ toFake: ["Date"] });
+				try {
+					const result = await adapter.verifyVerificationValue("attempt:slow", {
+						allowedAttempts: 3,
+						matches: () => {
+							vi.setSystemTime(new Date(Date.now() + 120_000));
+							return true;
+						},
+					});
+
+					expect(result.status).toBe("expired");
+				} finally {
+					vi.useRealTimers();
+				}
+			},
+		);
+
+		it.for([false, true] as const)(
+			"verifies a database code whose expiry is extended during a slow comparison (keep=%s)",
+			async (keep) => {
+				const adapter = await makeAdapter();
+				vi.useFakeTimers({ toFake: ["Date"] });
+				try {
+					vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+					await adapter.createVerificationValue({
+						identifier: "attempt:extended-during-compare",
+						value: "123456:0",
+						expiresAt: new Date("2026-01-01T00:01:00.000Z"),
+					});
+
+					const result = await adapter.verifyVerificationValue(
+						"attempt:extended-during-compare",
+						{
+							allowedAttempts: 3,
+							keep,
+							matches: async (code) => {
+								await adapter.updateVerificationByIdentifier(
+									"attempt:extended-during-compare",
+									{ expiresAt: new Date("2026-01-01T00:05:00.000Z") },
+								);
+								vi.setSystemTime(new Date("2026-01-01T00:02:00.000Z"));
+								return code === "123456";
+							},
+						},
+					);
+
+					expect(result.status).toBe("verified");
+					if (keep) {
+						expect(
+							(
+								await adapter.findVerificationValue(
+									"attempt:extended-during-compare",
+								)
+							)?.value,
+						).toBe("123456:0");
+					} else {
+						expect(
+							await adapter.findVerificationValue(
+								"attempt:extended-during-compare",
+							),
+						).toBeNull();
+					}
+				} finally {
+					vi.useRealTimers();
+				}
+			},
+		);
+
+		it("reports a kept database code whose attempts reset to zero and expired during comparison as expired", async () => {
+			const adapter = await makeAdapter();
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+				await adapter.createVerificationValue({
+					identifier: "attempt:keep-zero-expired",
+					value: "123456:0",
+					expiresAt: new Date("2026-01-01T00:01:00.000Z"),
+				});
+
+				const result = await adapter.verifyVerificationValue(
+					"attempt:keep-zero-expired",
+					{
+						allowedAttempts: 3,
+						keep: true,
+						matches: async (code) => {
+							await adapter.updateVerificationByIdentifier(
+								"attempt:keep-zero-expired",
+								{ value: "123456:0" },
+							);
+							vi.setSystemTime(new Date("2026-01-01T00:02:00.000Z"));
+							return code === "123456";
+						},
+					},
+				);
+
+				expect(result.status).toBe("expired");
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("returns the attempt of a matching guess it keeps", async () => {
+			const adapter = await makeAdapter();
+			await adapter.createVerificationValue({
+				identifier: "attempt:keep",
+				value: "123456:1",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+
+			const result = await adapter.verifyVerificationValue("attempt:keep", {
+				allowedAttempts: 3,
+				matches: (code) => code === "123456",
+				keep: true,
+			});
+
+			expect(result.status).toBe("verified");
+			expect((await adapter.findVerificationValue("attempt:keep"))?.value).toBe(
+				"123456:1",
+			);
 		});
 	});
 
