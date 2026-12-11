@@ -1370,7 +1370,7 @@ describe("organization dynamic role logical uniqueness", () => {
 		});
 	});
 
-	it("fails updateOrgRole when the renamed row moves before permission updates apply", async () => {
+	it("fails updateOrgRole when the target row moves before the atomic rename and permission update applies", async () => {
 		const { auth, signInWithTestUser, db } = await getTestInstance({
 			plugins: [
 				organization({
@@ -1951,5 +1951,1037 @@ describe("organization dynamic role logical uniqueness", () => {
 				],
 			}),
 		).toHaveLength(1);
+	});
+
+	it("publishes renamed role name and reduced permissions atomically in one write", async () => {
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				plugins: [
+					organization({
+						ac,
+						roles: acRoles,
+						dynamicAccessControl: { enabled: true },
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Atomic Rename Org", slug: "atomic-rename-org" },
+		});
+
+		const legacyRole = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "legacy-admin",
+				permission: JSON.stringify({ project: ["read", "delete"] }),
+				createdAt: new Date("2025-01-01T00:00:00.000Z"),
+			},
+		});
+
+		const { user: viewerUser } = await auth.api.signUpEmail({
+			body: {
+				email: "atomic-viewer@example.com",
+				password: "password123",
+				name: "Atomic Viewer",
+			},
+		});
+		const viewerMember = await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: viewerUser.id,
+				role: "member",
+			},
+		});
+		await db.update({
+			model: "member",
+			where: [{ field: "id", value: viewerMember!.id }],
+			update: { role: "viewer" },
+		});
+		const { headers: viewerHeaders } = await signInWithUser(
+			"atomic-viewer@example.com",
+			"password123",
+		);
+		await auth.api.setActiveOrganization({
+			headers: viewerHeaders,
+			body: { organizationId: org!.id },
+		});
+
+		const ctx = await auth.$context;
+		const originalUpdateMany = ctx.adapter.updateMany.bind(ctx.adapter);
+		const observedWrites: Record<string, unknown>[] = [];
+		const observedViewerCanDelete: boolean[] = [];
+
+		const spy = vi
+			.spyOn(ctx.adapter, "updateMany")
+			.mockImplementation(async (query) => {
+				const count = await originalUpdateMany(query);
+				if (query.model === "organizationRole") {
+					observedWrites.push({ ...(query.update as Record<string, unknown>) });
+					const check = await auth.api.hasPermission({
+						headers: viewerHeaders,
+						body: { permissions: { project: ["delete"] } },
+					});
+					observedViewerCanDelete.push(check.success);
+				}
+				return count;
+			});
+
+		try {
+			await auth.api.updateOrgRole({
+				headers: ownerHeaders,
+				body: {
+					organizationId: org!.id,
+					roleId: legacyRole.id,
+					data: {
+						roleName: "viewer",
+						permission: { project: ["read"] },
+					},
+				},
+			});
+		} finally {
+			spy.mockRestore();
+		}
+
+		expect(observedWrites).toHaveLength(1);
+		expect(observedWrites[0]).toMatchObject({
+			role: "viewer",
+			permission: JSON.stringify({ project: ["read"] }),
+		});
+		expect(observedViewerCanDelete).toEqual([false]);
+
+		expect(
+			(
+				await auth.api.hasPermission({
+					headers: viewerHeaders,
+					body: { permissions: { project: ["read"] } },
+				})
+			).success,
+		).toBe(true);
+	});
+
+	it("deletes multi-chunk identical duplicates before publishing the renamed role", async () => {
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				advanced: { database: { defaultFindManyLimit: 50 } },
+				plugins: [
+					organization({
+						ac,
+						roles: acRoles,
+						dynamicAccessControl: { enabled: true },
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Bulk Duplicate Org", slug: "bulk-duplicate-org" },
+		});
+
+		for (let i = 0; i < 95; i++) {
+			await db.create({
+				model: "organizationRole",
+				data: {
+					organizationId: org!.id,
+					role: "bulk-legacy",
+					permission: JSON.stringify({ project: ["read", "delete"] }),
+					createdAt: new Date(Date.now() + i),
+				},
+			});
+		}
+
+		const { user: oldUser } = await auth.api.signUpEmail({
+			body: {
+				email: "bulk-old@example.com",
+				password: "password123",
+				name: "Bulk Old",
+			},
+		});
+		const oldMember = await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: oldUser.id,
+				role: "member",
+			},
+		});
+		await db.update({
+			model: "member",
+			where: [{ field: "id", value: oldMember!.id }],
+			update: { role: "bulk-legacy" },
+		});
+		const { headers: oldHeaders } = await signInWithUser(
+			"bulk-old@example.com",
+			"password123",
+		);
+		await auth.api.setActiveOrganization({
+			headers: oldHeaders,
+			body: { organizationId: org!.id },
+		});
+
+		const ctx = await auth.$context;
+		const originalTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+		const operationOrder: string[] = [];
+		const targetCountDuringDeletes: number[] = [];
+
+		const txSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (callback) =>
+				originalTransaction(async (trx) => {
+					const originalDeleteMany = trx.deleteMany.bind(trx);
+					const originalUpdateMany = trx.updateMany.bind(trx);
+					const wrappedTrx = {
+						...trx,
+						deleteMany: async (
+							args: Parameters<typeof originalDeleteMany>[0],
+						) => {
+							const deleted = await originalDeleteMany(args);
+							if (args.model === "organizationRole") {
+								operationOrder.push("deleteMany");
+								const targetRows = await trx.findMany({
+									model: "organizationRole",
+									where: [
+										{ field: "organizationId", value: org!.id },
+										{ field: "role", value: "bulk-viewer" },
+									],
+									limit: 10,
+								});
+								targetCountDuringDeletes.push(targetRows.length);
+							}
+							return deleted;
+						},
+						updateMany: async (
+							args: Parameters<typeof originalUpdateMany>[0],
+						) => {
+							if (args.model === "organizationRole") {
+								operationOrder.push("updateMany");
+							}
+							return originalUpdateMany(args);
+						},
+					};
+					return callback(wrappedTrx);
+				}),
+			);
+
+		try {
+			await auth.api.updateOrgRole({
+				headers: ownerHeaders,
+				body: {
+					organizationId: org!.id,
+					roleName: "bulk-legacy",
+					data: {
+						roleName: "bulk-viewer",
+						permission: { project: ["read"] },
+					},
+				},
+			});
+		} finally {
+			txSpy.mockRestore();
+		}
+
+		expect(operationOrder).toEqual(["deleteMany", "deleteMany", "updateMany"]);
+		expect(targetCountDuringDeletes).toEqual([0, 0]);
+
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "bulk-legacy" },
+				],
+				limit: 200,
+			}),
+		).toHaveLength(0);
+		const renamed = await db.findMany<{ permission: string }>({
+			model: "organizationRole",
+			where: [
+				{ field: "organizationId", value: org!.id },
+				{ field: "role", value: "bulk-viewer" },
+			],
+			limit: 10,
+		});
+		expect(renamed).toHaveLength(1);
+		expect(JSON.parse(renamed[0]!.permission)).toEqual({ project: ["read"] });
+		expect(
+			(
+				await auth.api.hasPermission({
+					headers: oldHeaders,
+					body: { permissions: { project: ["read"] } },
+				})
+			).success,
+		).toBe(false);
+	});
+
+	it("aborts rename when a sibling becomes conflicting between snapshot and deletion", async () => {
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				plugins: [
+					organization({
+						ac,
+						roles: acRoles,
+						dynamicAccessControl: { enabled: true },
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Sibling Conflict Race Org", slug: "sibling-conflict-org" },
+		});
+
+		const row1 = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "race-dup",
+				permission: JSON.stringify({ project: ["read", "delete"] }),
+				createdAt: new Date("2025-01-01T00:00:00.000Z"),
+			},
+		});
+		const row2 = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "race-dup",
+				permission: JSON.stringify({ project: ["read", "delete"] }),
+				createdAt: new Date("2025-01-02T00:00:00.000Z"),
+			},
+		});
+
+		const { user: dupUser } = await auth.api.signUpEmail({
+			body: {
+				email: "race-dup@example.com",
+				password: "password123",
+				name: "Race Dup",
+			},
+		});
+		const dupMember = await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: dupUser.id,
+				role: "member",
+			},
+		});
+		await db.update({
+			model: "member",
+			where: [{ field: "id", value: dupMember!.id }],
+			update: { role: "race-dup" },
+		});
+		const { headers: dupHeaders } = await signInWithUser(
+			"race-dup@example.com",
+			"password123",
+		);
+		await auth.api.setActiveOrganization({
+			headers: dupHeaders,
+			body: { organizationId: org!.id },
+		});
+
+		const ctx = await auth.$context;
+		// Simulate a non-transactional adapter (e.g. D1 / transaction: false) so a
+		// concurrent mutation commits between snapshot and sibling deletion.
+		const txSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (callback) => callback(ctx.adapter));
+		const originalDeleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
+		let mutatedSibling = false;
+		const spy = vi
+			.spyOn(ctx.adapter, "deleteMany")
+			.mockImplementation(async (args) => {
+				if (args.model === "organizationRole" && !mutatedSibling) {
+					mutatedSibling = true;
+					await db.update({
+						model: "organizationRole",
+						where: [{ field: "id", value: row2.id }],
+						update: { permission: JSON.stringify({ project: ["read"] }) },
+					});
+				}
+				return originalDeleteMany(args);
+			});
+
+		try {
+			await expect(
+				auth.api.updateOrgRole({
+					headers: ownerHeaders,
+					body: {
+						organizationId: org!.id,
+						roleId: row1.id,
+						data: {
+							roleName: "race-viewer",
+							permission: { project: ["read"] },
+						},
+					},
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: ORGANIZATION_ERROR_CODES.CONFLICTING_DUPLICATE_ROLE_DEFINITIONS
+						.code,
+				},
+			});
+		} finally {
+			spy.mockRestore();
+			txSpy.mockRestore();
+		}
+
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "race-viewer" },
+				],
+			}),
+		).toHaveLength(0);
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "race-dup" },
+				],
+			}),
+		).toHaveLength(2);
+		expect(
+			(
+				await auth.api.hasPermission({
+					headers: dupHeaders,
+					body: { permissions: { project: ["delete"] } },
+				})
+			).success,
+		).toBe(false);
+		expect(
+			(
+				await auth.api.hasPermission({
+					headers: dupHeaders,
+					body: { permissions: { project: ["read"] } },
+				})
+			).success,
+		).toBe(false);
+	});
+
+	it("leaves the canonical role untouched and never publishes the target name when a duplicate delete chunk fails", async () => {
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				plugins: [
+					organization({
+						ac,
+						roles: acRoles,
+						dynamicAccessControl: { enabled: true },
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Partial Delete Failure Org", slug: "partial-delete-org" },
+		});
+
+		for (let i = 0; i < 95; i++) {
+			await db.create({
+				model: "organizationRole",
+				data: {
+					organizationId: org!.id,
+					role: "partial-legacy",
+					permission: JSON.stringify({ project: ["read", "delete"] }),
+					createdAt: new Date(Date.now() + i),
+				},
+			});
+		}
+
+		const { user: oldUser } = await auth.api.signUpEmail({
+			body: {
+				email: "partial-old@example.com",
+				password: "password123",
+				name: "Partial Old",
+			},
+		});
+		const oldMember = await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: oldUser.id,
+				role: "member",
+			},
+		});
+		await db.update({
+			model: "member",
+			where: [{ field: "id", value: oldMember!.id }],
+			update: { role: "partial-legacy" },
+		});
+		const { headers: oldHeaders } = await signInWithUser(
+			"partial-old@example.com",
+			"password123",
+		);
+		await auth.api.setActiveOrganization({
+			headers: oldHeaders,
+			body: { organizationId: org!.id },
+		});
+
+		const ctx = await auth.$context;
+		// First verify rollback on a real transactional adapter: all 95 rows stay intact.
+		const originalTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+		let txDeleteCalls = 0;
+		const rollbackTxSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (callback) =>
+				originalTransaction(async (trx) => {
+					const originalTrxDeleteMany = trx.deleteMany.bind(trx);
+					const wrappedTrx = {
+						...trx,
+						deleteMany: async (
+							args: Parameters<typeof originalTrxDeleteMany>[0],
+						) => {
+							if (args.model === "organizationRole") {
+								txDeleteCalls++;
+								if (txDeleteCalls === 2) {
+									throw new Error("simulated transactional delete failure");
+								}
+							}
+							return originalTrxDeleteMany(args);
+						},
+					};
+					return callback(wrappedTrx);
+				}),
+			);
+		try {
+			await expect(
+				auth.api.updateOrgRole({
+					headers: ownerHeaders,
+					body: {
+						organizationId: org!.id,
+						roleName: "partial-legacy",
+						data: {
+							roleName: "partial-viewer",
+							permission: { project: ["read"] },
+						},
+					},
+				}),
+			).rejects.toThrow("simulated transactional delete failure");
+		} finally {
+			rollbackTxSpy.mockRestore();
+		}
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "partial-legacy" },
+				],
+				limit: 200,
+			}),
+		).toHaveLength(95);
+
+		// Next verify a non-transactional adapter (transaction: false): even when
+		// chunk 1 commits before chunk 2 fails, the canonical role is untouched and
+		// the target name is never published.
+		const nonTxSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (callback) => callback(ctx.adapter));
+		const originalDeleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
+		let deleteCalls = 0;
+		const deleteSpy = vi
+			.spyOn(ctx.adapter, "deleteMany")
+			.mockImplementation(async (args) => {
+				if (args.model === "organizationRole") {
+					deleteCalls++;
+					if (deleteCalls === 2) {
+						throw new Error("simulated second chunk delete failure");
+					}
+				}
+				return originalDeleteMany(args);
+			});
+		const updateSpy = vi.spyOn(ctx.adapter, "updateMany");
+
+		try {
+			await expect(
+				auth.api.updateOrgRole({
+					headers: ownerHeaders,
+					body: {
+						organizationId: org!.id,
+						roleName: "partial-legacy",
+						data: {
+							roleName: "partial-viewer",
+							permission: { project: ["read"] },
+						},
+					},
+				}),
+			).rejects.toThrow("simulated second chunk delete failure");
+		} finally {
+			deleteSpy.mockRestore();
+			nonTxSpy.mockRestore();
+			expect(
+				updateSpy.mock.calls.filter(
+					([arg]) => arg.model === "organizationRole",
+				),
+			).toHaveLength(0);
+			updateSpy.mockRestore();
+		}
+
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "partial-viewer" },
+				],
+				limit: 10,
+			}),
+		).toHaveLength(0);
+		expect(
+			(
+				await auth.api.hasPermission({
+					headers: oldHeaders,
+					body: { permissions: { project: ["delete"] } },
+				})
+			).success,
+		).toBe(true);
+
+		// Retrying after the transient delete failure completes the rename cleanly.
+		await auth.api.updateOrgRole({
+			headers: ownerHeaders,
+			body: {
+				organizationId: org!.id,
+				roleName: "partial-legacy",
+				data: {
+					roleName: "partial-viewer",
+					permission: { project: ["read"] },
+				},
+			},
+		});
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "partial-legacy" },
+				],
+				limit: 200,
+			}),
+		).toHaveLength(0);
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "partial-viewer" },
+				],
+				limit: 10,
+			}),
+		).toHaveLength(1);
+	});
+
+	it("does not clobber a concurrent update when reverting a losing post-commit rename", async () => {
+		const store: Record<string, Record<string, unknown>[]> = {
+			user: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+			organizationRole: [],
+		};
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			database: memoryAdapter(store, { debugLogs: false }),
+			plugins: [
+				organization({
+					ac,
+					roles: acRoles,
+					dynamicAccessControl: { enabled: true },
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Guarded Revert Org", slug: "guarded-revert-org" },
+		});
+
+		const legacyRole = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "legacy",
+				permission: JSON.stringify({ project: ["read"] }),
+				createdAt: new Date("2025-01-01T00:00:00.000Z"),
+			},
+		});
+
+		const ctx = await auth.$context;
+		let renamedInTx!: () => void;
+		const txRenamed = new Promise<void>((resolve) => {
+			renamedInTx = resolve;
+		});
+		let allowTxCommit!: () => void;
+		const releaseTxCommit = new Promise<void>((resolve) => {
+			allowTxCommit = resolve;
+		});
+
+		const txPromise = runWithTransaction(ctx.adapter, async () => {
+			await auth.api.updateOrgRole({
+				headers,
+				body: {
+					organizationId: org!.id,
+					roleId: legacyRole.id,
+					data: {
+						roleName: "target",
+						permission: { project: ["update"] },
+					},
+				},
+			});
+			renamedInTx();
+			await releaseTxCommit;
+		});
+
+		await txRenamed;
+
+		// Competing row claims "target" outside the transaction.
+		await db.create({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "target",
+				permission: JSON.stringify({ project: ["delete"] }),
+				createdAt: new Date(Date.now() + 10_000),
+			},
+		});
+
+		// Simulate a concurrent edit to legacyRole's permission at "target" right before
+		// the post-commit reconcile attempts its revert.
+		const originalBaseUpdateMany = ctx.adapter.updateMany.bind(ctx.adapter);
+		let concurrentEditApplied = false;
+		const spy = vi
+			.spyOn(ctx.adapter, "updateMany")
+			.mockImplementation(async (query) => {
+				if (
+					query.model === "organizationRole" &&
+					(query.update as { role?: string }).role === "legacy" &&
+					!concurrentEditApplied
+				) {
+					concurrentEditApplied = true;
+					await originalBaseUpdateMany({
+						model: "organizationRole",
+						where: [
+							{ field: "id", value: legacyRole.id },
+							{ field: "organizationId", value: org!.id },
+						],
+						update: { permission: JSON.stringify({ project: ["create"] }) },
+					});
+				}
+				return originalBaseUpdateMany(query);
+			});
+
+		allowTxCommit();
+		try {
+			await expect(txPromise).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN.code,
+				},
+			});
+		} finally {
+			spy.mockRestore();
+		}
+
+		const stored = await db.findOne<{ role: string; permission: string }>({
+			model: "organizationRole",
+			where: [{ field: "id", value: legacyRole.id }],
+		});
+		expect(stored?.role).toBe("target");
+		expect(JSON.parse(stored!.permission)).toEqual({ project: ["create"] });
+	});
+
+	it("does not falsely reject a chained role rename inside an outer transaction when the intermediate name is taken externally", async () => {
+		const store: Record<string, Record<string, unknown>[]> = {
+			user: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+			organizationRole: [],
+		};
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			database: memoryAdapter(store, { debugLogs: false }),
+			plugins: [
+				organization({
+					ac,
+					roles: acRoles,
+					dynamicAccessControl: { enabled: true },
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Chained Rename Org", slug: "chained-rename-org" },
+		});
+
+		const legacyRole = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "role-a",
+				permission: JSON.stringify({ project: ["read"] }),
+				createdAt: new Date("2025-01-01T00:00:00.000Z"),
+			},
+		});
+
+		const ctx = await auth.$context;
+		let chainedInTx!: () => void;
+		const txChained = new Promise<void>((resolve) => {
+			chainedInTx = resolve;
+		});
+		let allowTxCommit!: () => void;
+		const releaseTxCommit = new Promise<void>((resolve) => {
+			allowTxCommit = resolve;
+		});
+
+		const txPromise = runWithTransaction(ctx.adapter, async () => {
+			await auth.api.updateOrgRole({
+				headers,
+				body: {
+					organizationId: org!.id,
+					roleId: legacyRole.id,
+					data: { roleName: "role-b" },
+				},
+			});
+			await auth.api.updateOrgRole({
+				headers,
+				body: {
+					organizationId: org!.id,
+					roleId: legacyRole.id,
+					data: { roleName: "role-c" },
+				},
+			});
+			chainedInTx();
+			await releaseTxCommit;
+		});
+
+		await txChained;
+
+		const externalB = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "role-b",
+				permission: JSON.stringify({ project: ["delete"] }),
+				createdAt: new Date(Date.now() + 10_000),
+			},
+		});
+
+		allowTxCommit();
+		await expect(txPromise).resolves.toBeUndefined();
+
+		const moved = await db.findOne<{ role: string }>({
+			model: "organizationRole",
+			where: [{ field: "id", value: legacyRole.id }],
+		});
+		expect(moved?.role).toBe("role-c");
+		const storedB = await db.findOne<{ role: string }>({
+			model: "organizationRole",
+			where: [{ field: "id", value: externalB.id }],
+		});
+		expect(storedB?.role).toBe("role-b");
+	});
+
+	it("renames a role with a transformed additionalField without failing CAS checks", async () => {
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					ac,
+					roles: acRoles,
+					dynamicAccessControl: { enabled: true },
+					schema: {
+						organizationRole: {
+							additionalFields: {
+								label: {
+									type: "string",
+									required: false,
+									transform: {
+										input: (value) =>
+											typeof value === "string"
+												? `stored:${value.toLowerCase()}`
+												: value,
+										output: (value) =>
+											typeof value === "string"
+												? value.replace(/^stored:/, "")
+												: value,
+									},
+								},
+							},
+						},
+					},
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Transform Rename Org", slug: "transform-rename-org" },
+		});
+
+		const created = await auth.api.createOrgRole({
+			headers,
+			body: {
+				organizationId: org!.id,
+				role: "legacy-label",
+				permission: { project: ["read", "delete"] },
+				additionalFields: { label: "Initial" },
+			},
+		});
+
+		const updated = await auth.api.updateOrgRole({
+			headers,
+			body: {
+				organizationId: org!.id,
+				roleId: created.roleData.id,
+				data: {
+					roleName: "renamed-label",
+					permission: { project: ["read"] },
+					label: "Updated",
+				},
+			},
+		});
+
+		expect(updated.roleData.role).toBe("renamed-label");
+		expect(updated.roleData.label).toBe("Updated");
+
+		const stored = await db.findOne<{
+			role: string;
+			permission: string;
+			label?: string;
+		}>({
+			model: "organizationRole",
+			where: [{ field: "id", value: created.roleData.id }],
+		});
+		expect(stored?.role).toBe("renamed-label");
+		expect(JSON.parse(stored!.permission)).toEqual({ project: ["read"] });
+		expect(stored?.label).toBe("updated");
+	});
+
+	it("maps a unique violation from an aborted duplicate-cleanup transaction to ROLE_NAME_IS_ALREADY_TAKEN", async () => {
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					ac,
+					roles: acRoles,
+					dynamicAccessControl: { enabled: true },
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Unique Abort Org", slug: "unique-abort-org" },
+		});
+
+		for (let i = 0; i < 2; i++) {
+			await db.create({
+				model: "organizationRole",
+				data: {
+					organizationId: org!.id,
+					role: "dup-source",
+					permission: JSON.stringify({ project: ["read"] }),
+					createdAt: new Date(Date.now() + i),
+				},
+			});
+		}
+
+		const ctx = await auth.$context;
+		const originalTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+		let createdCompeting = false;
+		const txSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (callback) => {
+				try {
+					return await originalTransaction(async (trx) => {
+						const originalFindMany = trx.findMany.bind(trx);
+						const originalUpdateMany = trx.updateMany.bind(trx);
+						let txAborted = false;
+						const wrappedTrx = {
+							...trx,
+							findMany: (async <T>(
+								args: Parameters<typeof originalFindMany>[0],
+							) => {
+								if (txAborted) {
+									throw Object.assign(
+										new Error("current transaction is aborted"),
+										{ code: "25P02" },
+									);
+								}
+								return originalFindMany<T>(args);
+							}) as typeof originalFindMany,
+							updateMany: async (
+								args: Parameters<typeof originalUpdateMany>[0],
+							) => {
+								if (args.model === "organizationRole") {
+									txAborted = true;
+									throw Object.assign(
+										new Error("duplicate key value violates unique constraint"),
+										{ code: "23505" },
+									);
+								}
+								return originalUpdateMany(args);
+							},
+						};
+						return callback(wrappedTrx);
+					});
+				} catch (error) {
+					if (!createdCompeting) {
+						createdCompeting = true;
+						// Simulate the competing committed row visible after rollback.
+						await db.create({
+							model: "organizationRole",
+							data: {
+								organizationId: org!.id,
+								role: "dup-target",
+								permission: JSON.stringify({ project: ["delete"] }),
+								createdAt: new Date(),
+							},
+						});
+					}
+					throw error;
+				}
+			});
+
+		try {
+			await expect(
+				auth.api.updateOrgRole({
+					headers,
+					body: {
+						organizationId: org!.id,
+						roleName: "dup-source",
+						data: { roleName: "dup-target" },
+					},
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN.code,
+				},
+			});
+		} finally {
+			txSpy.mockRestore();
+		}
+
+		// Both original duplicate rows survived rollback untouched.
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "dup-source" },
+				],
+			}),
+		).toHaveLength(2);
 	});
 });
