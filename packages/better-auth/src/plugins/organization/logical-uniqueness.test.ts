@@ -559,6 +559,423 @@ describe("organization membership logical uniqueness", () => {
 		).toBe("pending");
 	});
 
+	it("does not expose organization membership while team capacity is checked on acceptInvitation", async () => {
+		let concurrentChecksError: unknown = null;
+		let ranConcurrentChecks = false;
+		let orgId = "";
+		let inviteeUserId = "";
+		let inviteeHeaders!: Headers;
+
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => ({
+								data: { ...user, emailVerified: true },
+							}),
+						},
+					},
+				},
+				plugins: [
+					organization({
+						teams: {
+							enabled: true,
+							maximumMembersPerTeam: async ({ organizationId }) => {
+								if (organizationId === orgId && inviteeHeaders) {
+									ranConcurrentChecks = true;
+									try {
+										await expect(
+											auth.api.listMembers({
+												headers: inviteeHeaders,
+												query: { organizationId },
+											}),
+										).rejects.toMatchObject({
+											status: "FORBIDDEN",
+											body: {
+												code: ORGANIZATION_ERROR_CODES
+													.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION.code,
+											},
+										});
+										await expect(
+											auth.api.getFullOrganization({
+												headers: inviteeHeaders,
+												query: { organizationId },
+											}),
+										).rejects.toMatchObject({
+											status: "FORBIDDEN",
+											body: {
+												code: ORGANIZATION_ERROR_CODES
+													.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION.code,
+											},
+										});
+										await expect(
+											auth.api.createInvitation({
+												headers: inviteeHeaders,
+												body: {
+													email: "side-invite@example.com",
+													role: "member",
+													organizationId,
+												},
+											}),
+										).rejects.toMatchObject({
+											status: "BAD_REQUEST",
+											body: {
+												code: ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND.code,
+											},
+										});
+									} catch (error) {
+										concurrentChecksError = error;
+									}
+								}
+								return 1;
+							},
+						},
+						async sendInvitationEmail() {},
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders, user: owner } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Full Team Org", slug: "full-team-org" },
+		});
+		orgId = org!.id;
+
+		const team = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Capped Team", organizationId: org!.id },
+		});
+
+		const inviteeEmail = "capped-invitee@example.com";
+		const invitation = await auth.api.createInvitation({
+			headers: ownerHeaders,
+			body: {
+				email: inviteeEmail,
+				role: "admin",
+				organizationId: org!.id,
+				teamId: team.id,
+			},
+		});
+		// Fill the team after the invitation is issued.
+		await auth.api.addTeamMember({
+			headers: ownerHeaders,
+			body: {
+				teamId: team.id,
+				userId: owner.id,
+				organizationId: org!.id,
+			},
+		});
+		const { user: invitee } = await auth.api.signUpEmail({
+			body: {
+				email: inviteeEmail,
+				password: "password123",
+				name: "Capped Invitee",
+			},
+		});
+		inviteeUserId = invitee.id;
+		const signedIn = await signInWithUser(inviteeEmail, "password123");
+		inviteeHeaders = signedIn.headers;
+
+		await expect(
+			auth.api.acceptInvitation({
+				headers: inviteeHeaders,
+				body: { invitationId: invitation.id },
+			}),
+		).rejects.toMatchObject({
+			status: "FORBIDDEN",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED.code,
+			},
+		});
+
+		expect(ranConcurrentChecks).toBe(true);
+		if (concurrentChecksError) {
+			throw concurrentChecksError;
+		}
+		expect(
+			await db.findMany({
+				model: "member",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "userId", value: inviteeUserId },
+				],
+			}),
+		).toHaveLength(0);
+		expect(
+			(
+				await db.findOne<{ status: string }>({
+					model: "invitation",
+					where: [{ field: "id", value: invitation.id }],
+				})
+			)?.status,
+		).toBe("pending");
+	});
+
+	it("undoes only team seats acquired by a failed acceptInvitation on non-transactional adapters and preserves pre-existing seats", async () => {
+		const store: Record<string, Record<string, unknown>[]> = {
+			user: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+			team: [],
+			teamMember: [],
+		};
+
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				database: memoryAdapter(store, { debugLogs: false }),
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => ({
+								data: { ...user, emailVerified: true },
+							}),
+						},
+					},
+				},
+				plugins: [
+					organization({
+						teams: {
+							enabled: true,
+							maximumMembersPerTeam: 1,
+						},
+						async sendInvitationEmail() {},
+					}),
+				],
+			});
+
+		const ctx = await auth.$context;
+		// Simulate a non-transactional adapter where writes persist immediately.
+		const origTx = ctx.adapter.transaction.bind(ctx.adapter);
+		const origTxConfig = ctx.adapter.options?.adapterConfig.transaction;
+		if (ctx.adapter.options?.adapterConfig) {
+			ctx.adapter.options.adapterConfig.transaction = false;
+		}
+		const txSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (cb) => cb(ctx.adapter));
+
+		try {
+			const { headers: ownerHeaders, user: owner } = await signInWithTestUser();
+			const org = await auth.api.createOrganization({
+				headers: ownerHeaders,
+				body: { name: "NonTx Teams Org", slug: "nontx-teams-org" },
+			});
+			const openTeam = await auth.api.createTeam({
+				headers: ownerHeaders,
+				body: { name: "Open Team", organizationId: org!.id },
+			});
+			const fullTeam = await auth.api.createTeam({
+				headers: ownerHeaders,
+				body: { name: "Full Team", organizationId: org!.id },
+			});
+
+			// Case 1: Multi-team invitation where team 1 admits and team 2 fills before accept.
+			const email1 = "nontx-full@example.com";
+			const inv1 = await auth.api.createInvitation({
+				headers: ownerHeaders,
+				body: {
+					email: email1,
+					role: "member",
+					organizationId: org!.id,
+					teamId: [openTeam.id, fullTeam.id],
+				},
+			});
+			await auth.api.addTeamMember({
+				headers: ownerHeaders,
+				body: {
+					teamId: fullTeam.id,
+					userId: owner.id,
+					organizationId: org!.id,
+				},
+			});
+			const { user: user1 } = await auth.api.signUpEmail({
+				body: {
+					email: email1,
+					password: "password123",
+					name: "NonTx Full",
+				},
+			});
+			const { headers: user1Headers } = await signInWithUser(
+				email1,
+				"password123",
+			);
+
+			await expect(
+				auth.api.acceptInvitation({
+					headers: user1Headers,
+					body: { invitationId: inv1.id },
+				}),
+			).rejects.toMatchObject({
+				status: "FORBIDDEN",
+				body: {
+					code: ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED.code,
+				},
+			});
+
+			expect(
+				await db.findMany({
+					model: "member",
+					where: [
+						{ field: "organizationId", value: org!.id },
+						{ field: "userId", value: user1.id },
+					],
+				}),
+			).toHaveLength(0);
+			expect(
+				await db.findMany({
+					model: "teamMember",
+					where: [
+						{ field: "teamId", value: openTeam.id },
+						{ field: "userId", value: user1.id },
+					],
+				}),
+			).toHaveLength(0);
+			expect(
+				(
+					await db.findOne<{ memberCount: number }>({
+						model: "team",
+						where: [{ field: "id", value: openTeam.id }],
+					})
+				)?.memberCount,
+			).toBe(0);
+
+			// Case 2: Pre-existing seat in openTeam survives when createMember loses a
+			// uniqueness race, while the newly acquired seat in secondOpenTeam is undone.
+			const secondOpenTeam = await auth.api.createTeam({
+				headers: ownerHeaders,
+				body: { name: "Second Open Team", organizationId: org!.id },
+			});
+			const email2 = "nontx-race-seat@example.com";
+			const inv2 = await auth.api.createInvitation({
+				headers: ownerHeaders,
+				body: {
+					email: email2,
+					role: "member",
+					organizationId: org!.id,
+					teamId: [openTeam.id, secondOpenTeam.id],
+				},
+			});
+			const { user: user2 } = await auth.api.signUpEmail({
+				body: {
+					email: email2,
+					password: "password123",
+					name: "NonTx Race Seat",
+				},
+			});
+			const { headers: user2Headers } = await signInWithUser(
+				email2,
+				"password123",
+			);
+
+			// Pre-create a teamMember in openTeam only (capacity 1, so user2 already holds it).
+			const existingTeamRow = await db.create<{ id: string }>({
+				model: "teamMember",
+				data: {
+					teamId: openTeam.id,
+					userId: user2.id,
+					createdAt: new Date(),
+				},
+			});
+			await db.update({
+				model: "team",
+				where: [{ field: "id", value: openTeam.id }],
+				update: { memberCount: 1 },
+			});
+
+			const originalCreate = ctx.adapter.create.bind(ctx.adapter);
+			let injectedCompetitor = false;
+			const createSpy = vi
+				.spyOn(ctx.adapter, "create")
+				.mockImplementation((async (
+					args: Parameters<typeof originalCreate>[0],
+				) => {
+					if (
+						args.model === "member" &&
+						(args.data as { userId?: string }).userId === user2.id &&
+						!injectedCompetitor
+					) {
+						injectedCompetitor = true;
+						await originalCreate({
+							model: "member",
+							data: {
+								organizationId: org!.id,
+								userId: user2.id,
+								role: "admin",
+								createdAt: new Date(),
+							},
+						});
+					}
+					return originalCreate(args);
+				}) as typeof originalCreate);
+
+			try {
+				await expect(
+					auth.api.acceptInvitation({
+						headers: user2Headers,
+						body: { invitationId: inv2.id },
+					}),
+				).rejects.toMatchObject({
+					status: "BAD_REQUEST",
+					body: {
+						code: ORGANIZATION_ERROR_CODES
+							.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION.code,
+					},
+				});
+			} finally {
+				createSpy.mockRestore();
+			}
+
+			// Pre-existing openTeam seat must survive; newly acquired secondOpenTeam seat must be undone.
+			const remainingOpenSeats = await db.findMany<{ id: string }>({
+				model: "teamMember",
+				where: [
+					{ field: "teamId", value: openTeam.id },
+					{ field: "userId", value: user2.id },
+				],
+			});
+			expect(remainingOpenSeats.map((row) => row.id)).toEqual([
+				existingTeamRow.id,
+			]);
+			expect(
+				(
+					await db.findOne<{ memberCount: number }>({
+						model: "team",
+						where: [{ field: "id", value: openTeam.id }],
+					})
+				)?.memberCount,
+			).toBe(1);
+			expect(
+				await db.findMany({
+					model: "teamMember",
+					where: [
+						{ field: "teamId", value: secondOpenTeam.id },
+						{ field: "userId", value: user2.id },
+					],
+				}),
+			).toHaveLength(0);
+			expect(
+				(
+					await db.findOne<{ memberCount: number }>({
+						model: "team",
+						where: [{ field: "id", value: secondOpenTeam.id }],
+					})
+				)?.memberCount,
+			).toBe(0);
+		} finally {
+			txSpy.mockRestore();
+			if (ctx.adapter.options?.adapterConfig && origTxConfig !== undefined) {
+				ctx.adapter.options.adapterConfig.transaction = origTxConfig;
+			}
+			void origTx;
+		}
+	});
+
 	it("removes every pre-existing duplicate member row while preserving a concurrent re-admission", async () => {
 		let reAdmittedMemberId: string | undefined;
 		let reAdmittedTeamMemberId: string | undefined;
