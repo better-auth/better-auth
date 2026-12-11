@@ -72,6 +72,30 @@ describe("jwt", async () => {
 		expect(token.length).toBeGreaterThan(10);
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+	 */
+	it("sets no-store cache headers on GET /token but leaves /jwks cacheable", async () => {
+		const tokenRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/token", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+
+		expect(tokenRes.status).toBe(200);
+		const tokenBody = (await tokenRes.json()) as { token?: string };
+		expect(tokenBody.token?.split(".")).toHaveLength(3);
+		expect(tokenRes.headers.get("cache-control")).toBe("no-store");
+		expect(tokenRes.headers.get("pragma")).toBe("no-cache");
+
+		const jwksRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/jwks"),
+		);
+		expect(jwksRes.status).toBe(200);
+		expect(jwksRes.headers.get("cache-control")).toBeNull();
+		expect(jwksRes.headers.get("pragma")).toBeNull();
+	});
+
 	it("does not issue a token for an expired session", async () => {
 		const { headers: expiredHeaders } = await signInWithTestUser();
 		const session = await auth.api.getSession({

@@ -5593,3 +5593,126 @@ describe("api key custom storage errors", async () => {
 		expect(output).not.toContain(created!.key);
 	});
 });
+
+describe("api-key storage failure redaction", async () => {
+	it("redacts raw storage errors on update and delete while logging them internally", async () => {
+		let failWrites = false;
+		let failDeletes = false;
+		const store = new Map<string, string>();
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				logger: {
+					level: "error",
+					log(level, message, ...args) {
+						if (level === "error") {
+							loggedErrors.push({ message, args });
+						}
+					},
+				},
+				plugins: [
+					apiKey({
+						storage: "secondary-storage",
+						customStorage: {
+							set(key, value) {
+								if (failWrites) {
+									throw new Error(
+										"FATAL: relation secret_internal_table violates constraint",
+									);
+								}
+								store.set(key, value);
+							},
+							get(key) {
+								return store.get(key) ?? null;
+							},
+							getAndDelete(key) {
+								const value = store.get(key) ?? null;
+								store.delete(key);
+								return value;
+							},
+							increment(key) {
+								const count = Number(store.get(key) ?? 0) + 1;
+								store.set(key, String(count));
+								return count;
+							},
+							delete(key) {
+								if (failDeletes) {
+									throw new Error(
+										"FATAL: redis://internal-host:6379 connection refused",
+									);
+								}
+								store.delete(key);
+							},
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [apiKeyClient()] } },
+		);
+
+		const { headers } = await signInWithTestUser();
+		const { data: created } = await client.apiKey.create(
+			{ name: "initial-name" },
+			{ headers },
+		);
+		expect(created?.id).toBeTruthy();
+
+		failWrites = true;
+		loggedErrors.length = 0;
+		const updateRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/update", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({
+					keyId: created!.id,
+					name: "updated-name",
+				}),
+			}),
+		);
+		failWrites = false;
+
+		expect(updateRes.status).toBe(500);
+		const updateBody = await updateRes.text();
+		expect(updateBody).toContain(ERROR_CODES.FAILED_TO_UPDATE_API_KEY.code);
+		expect(updateBody).toContain(ERROR_CODES.FAILED_TO_UPDATE_API_KEY.message);
+		expect(updateBody).not.toContain("secret_internal_table");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.message).toBe("Failed to update API key:");
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"secret_internal_table",
+		);
+
+		failDeletes = true;
+		loggedErrors.length = 0;
+		const deleteRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/delete", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({
+					keyId: created!.id,
+				}),
+			}),
+		);
+		failDeletes = false;
+
+		expect(deleteRes.status).toBe(500);
+		const deleteBody = await deleteRes.text();
+		expect(deleteBody).toContain(ERROR_CODES.FAILED_TO_DELETE_API_KEY.code);
+		expect(deleteBody).toContain(ERROR_CODES.FAILED_TO_DELETE_API_KEY.message);
+		expect(deleteBody).not.toContain("internal-host:6379");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.message).toBe("Failed to delete API key:");
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"internal-host:6379",
+		);
+	});
+});

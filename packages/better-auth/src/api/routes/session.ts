@@ -41,6 +41,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			// POST only triggers a refresh, so a bodyless one must not hit the media type check.
 			disableBody: true,
 			metadata: {
+				noStore: true,
 				openapi: {
 					operationId: "getSession",
 					description: "Get the current session",
@@ -75,8 +76,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			session: Session<Option["session"], Option["plugins"]>;
 			user: User<Option["user"], Option["plugins"]>;
 		} | null> => {
-			ctx.setHeader("cache-control", "no-store");
-			ctx.setHeader("pragma", "no-cache");
 			// Hooks may read the session only when this request returns one.
 			ctx.context.session = null;
 
@@ -707,6 +706,7 @@ export const listSessions = <Option extends BetterAuthOptions>() =>
 			use: [freshSessionMiddleware],
 			requireHeaders: true,
 			metadata: {
+				noStore: true,
 				openapi: {
 					operationId: "listUserSessions",
 					description: "List all active sessions for the user",
