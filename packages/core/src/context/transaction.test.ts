@@ -6,8 +6,10 @@ import { __getBetterAuthGlobal } from "./global";
 import {
 	getCurrentAdapter,
 	getCurrentDBAdapterAsyncLocalStorage,
+	hasActiveTransaction,
 	queueAfterTransactionHook,
 	runWithAdapter,
+	runWithDeferredAfterTransactionHooks,
 	runWithTransaction,
 } from "./transaction";
 
@@ -680,5 +682,46 @@ describe("runWithTransaction", () => {
 				currentAdapter === harnesses[index]?.transactionAdapter,
 		).length;
 		expect(transactionAdapterCount).toBe(harnesses.length);
+	});
+
+	it("stages deferred hooks until resolve and discards failed branches without affecting concurrent work", async () => {
+		const { adapter } = createTransactionHarness();
+		const events: string[] = [];
+		let releaseFailedBranch!: () => void;
+		const failedBranchGate = new Promise<void>((resolve) => {
+			releaseFailedBranch = resolve;
+		});
+
+		expect(await hasActiveTransaction()).toBe(false);
+
+		await runWithTransaction(adapter, async () => {
+			expect(await hasActiveTransaction()).toBe(true);
+
+			const failingBranch = runWithDeferredAfterTransactionHooks(async () => {
+				await queueAfterTransactionHook(
+					async () => {
+						events.push("discarded");
+					},
+					{
+						onRollback: async () => {
+							events.push("rolled-back");
+						},
+					},
+				);
+				await failedBranchGate;
+				throw new Error("branch failed");
+			}).catch(() => {});
+
+			await runWithDeferredAfterTransactionHooks(async () => {
+				await queueAfterTransactionHook(async () => {
+					events.push("committed");
+				});
+			});
+
+			releaseFailedBranch();
+			await failingBranch;
+		});
+
+		expect(events).toEqual(["rolled-back", "committed"]);
 	});
 });

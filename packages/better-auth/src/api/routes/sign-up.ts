@@ -2,8 +2,9 @@ import type { BetterAuthOptions } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
-	getCurrentDBAdapterAsyncLocalStorage,
+	hasActiveTransaction,
 	queueAfterTransactionHook,
+	runWithDeferredAfterTransactionHooks,
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { isDevelopment } from "@better-auth/core/env";
@@ -193,13 +194,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			},
 		},
 		async (ctx) => {
-			const txStorage = await getCurrentDBAdapterAsyncLocalStorage().catch(
-				() => undefined,
-			);
-			const outerTransactionStore = txStorage?.getStore();
-			const outerTransaction = outerTransactionStore?.isTransactionActive
-				? outerTransactionStore
-				: undefined;
+			const inOuterTransaction = await hasActiveTransaction();
 			let opaqueVetoResponse:
 				| (() => Promise<{
 						token: null;
@@ -372,71 +367,57 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				 */
 				const hash = await ctx.context.password.hash(password);
 				const canReturnOpaqueVeto =
-					shouldReturnGenericDuplicateResponse && !outerTransaction;
-				const localPendingHooks = outerTransaction
-					? ([] as typeof outerTransaction.pendingHooks)
-					: undefined;
-				const runCreatePhase = <T>(fn: () => Promise<T>) =>
-					txStorage && outerTransaction && localPendingHooks
-						? txStorage.run(
-								{
-									...outerTransaction,
-									pendingHooks: localPendingHooks,
-								},
-								fn,
-							)
-						: fn();
+					shouldReturnGenericDuplicateResponse && !inOuterTransaction;
 				let userHookPassed = false;
 				let provisionalUser: User | undefined;
-				try {
-					await runCreatePhase(async () => {
-						const user = await ctx.context.internalAdapter.createUser(
-							{
-								email: normalizedEmail,
-								name,
-								image,
-								...additionalUserFields,
-								emailVerified: false,
+				const createRecords = async () => {
+					const user = await ctx.context.internalAdapter.createUser(
+						{
+							email: normalizedEmail,
+							name,
+							image,
+							...additionalUserFields,
+							emailVerified: false,
+						},
+						{ method: "email-password" },
+						{
+							validateWrite() {
+								userHookPassed = true;
 							},
-							{ method: "email-password" },
-							{
-								validateWrite() {
-									userHookPassed = true;
-								},
-							},
+						},
+					);
+					if (!user) {
+						if (!userHookPassed && canReturnOpaqueVeto) {
+							opaqueVetoResponse = buildGenericDuplicateResponse;
+							throw OPAQUE_SIGN_UP_VETOED;
+						}
+						throw APIError.from(
+							"BAD_REQUEST",
+							BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
 						);
-						if (!user) {
-							if (!userHookPassed && canReturnOpaqueVeto) {
-								opaqueVetoResponse = buildGenericDuplicateResponse;
-								throw OPAQUE_SIGN_UP_VETOED;
-							}
-							throw APIError.from(
-								"BAD_REQUEST",
-								BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-							);
-						}
-						provisionalUser = user;
-						const createdAccount =
-							await ctx.context.internalAdapter.linkAccount({
-								userId: user.id,
-								providerId: "credential",
-								accountId: user.id,
-								password: hash,
-							});
-						if (!createdAccount) {
-							if (canReturnOpaqueVeto) {
-								opaqueVetoResponse = buildGenericDuplicateResponse;
-								throw OPAQUE_SIGN_UP_VETOED;
-							}
-							throw APIError.from(
-								"BAD_REQUEST",
-								BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-							);
-						}
-					});
-					if (outerTransaction && localPendingHooks?.length) {
-						outerTransaction.pendingHooks.push(...localPendingHooks);
 					}
+					provisionalUser = user;
+					const createdAccount = await ctx.context.internalAdapter.linkAccount({
+						userId: user.id,
+						providerId: "credential",
+						accountId: user.id,
+						password: hash,
+					});
+					if (!createdAccount) {
+						if (canReturnOpaqueVeto) {
+							opaqueVetoResponse = buildGenericDuplicateResponse;
+							throw OPAQUE_SIGN_UP_VETOED;
+						}
+						throw APIError.from(
+							"BAD_REQUEST",
+							BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+						);
+					}
+				};
+				try {
+					await (inOuterTransaction
+						? runWithDeferredAfterTransactionHooks(createRecords)
+						: createRecords());
 				} catch (e) {
 					if (provisionalUser) {
 						await (await getCurrentAdapter(ctx.context.adapter))
