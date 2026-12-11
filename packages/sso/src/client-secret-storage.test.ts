@@ -664,9 +664,10 @@ describe("migrateSSOClientSecrets", () => {
 		}
 	});
 
-	it("visits every provider across mixed-case and punctuated IDs when paging with limit 1", async () => {
+	it("visits every provider across empty, mixed-case, and punctuated IDs when paging with limit 1", async () => {
 		const db = createDatabase();
 		const providers = [
+			{ providerId: "", clientSecret: "secret-empty" },
 			{ providerId: "a-provider", clientSecret: "secret-a" },
 			{ providerId: "B-provider", clientSecret: "secret-B" },
 			{ providerId: "acme_eu", clientSecret: "secret-underscore" },

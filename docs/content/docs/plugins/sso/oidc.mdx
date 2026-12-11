@@ -225,7 +225,7 @@ do {
 } while (cursor);
 ```
 
-Providers it cannot migrate are listed in `failed`. The reason `client_secret_unreadable` means the secret version or `decrypt` function that stored the secret is no longer configured. If providers can be deleted while the migration runs, repeat the pass until a full pass reports `migrated: 0` before removing the old secret version or `decrypt` function. The method has no HTTP route.
+Providers it cannot migrate are listed in `failed`. The reason `client_secret_unreadable` means the secret version or `decrypt` function that stored the secret is no longer configured. If providers can be deleted while the migration runs, restart the loop with `cursor` unset until every call in a full pass returns `migrated: 0` with no `error` failures. Because this method only converts between `storeClientSecret` formats and skips secrets already stored in the configured format, keep older Better Auth secret versions or custom keys configured until those secrets are rewritten. The method has no HTTP route.
 
 ## Shared redirect URI
 
