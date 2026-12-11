@@ -222,31 +222,33 @@ export async function deleteApiKey(
 
 export async function listApiKeys(
 	ctx: GenericEndpointContext,
-	where: Where[],
-	page: {
-		limit?: number | undefined;
-		offset?: number | undefined;
-		sortBy?: { field: string; direction: "asc" | "desc" } | undefined;
-	},
-): Promise<{ apiKeys: ApiKey[]; total: number }> {
+	referenceId: string,
+	configIds: ReadonlySet<string>,
+	sortBy?: { field: string; direction: "asc" | "desc" },
+): Promise<ApiKey[]> {
 	const adapter = ctx.context.adapter;
-	const total = await adapter.count({ model: "apikey", where });
-	if (page.limit === 0) return { apiKeys: [], total };
+	const where: Where[] = [{ field: "referenceId", value: referenceId }];
+	// The default also covers legacy null and empty configuration IDs.
+	if (!configIds.has("default")) {
+		where.push({ field: "configId", operator: "in", value: [...configIds] });
+	}
 
-	let limit = page.limit ?? total + 1;
+	// SQL collation can match more rows than the exact owner and configuration.
+	// Use the count only to size the read, then filter before counting or paging.
+	let limit = (await adapter.count({ model: "apikey", where })) + 1;
 	for (;;) {
 		const apiKeys = await adapter.findMany<ApiKey>({
 			model: "apikey",
 			where,
-			...page,
+			sortBy,
 			limit,
 		});
-		if (page.limit !== undefined || apiKeys.length < limit) {
-			return {
-				apiKeys,
-				total:
-					page.limit === undefined && !page.offset ? apiKeys.length : total,
-			};
+		if (apiKeys.length < limit) {
+			return apiKeys.filter(
+				(key) =>
+					key.referenceId === referenceId &&
+					configIds.has(key.configId || "default"),
+			);
 		}
 		// A concurrent insert can make the count too small for an unbounded read.
 		limit *= 2;

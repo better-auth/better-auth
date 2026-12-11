@@ -18,6 +18,60 @@ describe("organization API keys", async () => {
 		vi.useRealTimers();
 	});
 
+	/** @see https://dev.mysql.com/doc/refman/8.0/en/case-sensitivity.html */
+	it("counts and paginates only exact configuration matches for the current owner", async () => {
+		const { auth, signInWithTestUser, signInWithUser } = await getTestInstance(
+			{
+				advanced: { database: { generateId: "serial" } },
+				plugins: [
+					organization(),
+					apiKey([
+						{ configId: "default" },
+						{ configId: "team" },
+						{ configId: "Team", references: "organization" },
+					]),
+				],
+			},
+			{ testWith: "mysql" },
+		);
+		const { headers, user } = await signInWithTestUser();
+		const owner = { email: "owner@test.com", password: "password123" };
+		await auth.api.signUpEmail({ body: { ...owner, name: "Owner" } });
+		const { headers: ownerHeaders } = await signInWithUser(
+			owner.email,
+			owner.password,
+		);
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Team", slug: "team" },
+		});
+		expect(org.id).toBe(user.id);
+		await auth.api.createApiKey({
+			headers: ownerHeaders,
+			body: { configId: "Team", organizationId: org.id, name: "A" },
+		});
+		const personal = await auth.api.createApiKey({
+			headers,
+			body: { configId: "team", name: "B" },
+		});
+
+		const page = await auth.api.listApiKeys({
+			headers,
+			query: { sortBy: "name", limit: 1, configId: "team" },
+		});
+		expect.soft(page.total).toBe(1);
+		expect.soft(page.apiKeys.map(({ id }) => id)).toEqual([personal.id]);
+
+		const all = await auth.api.listApiKeys({ headers });
+		expect.soft(all.apiKeys.map(({ id }) => id)).toEqual([personal.id]);
+
+		const unknown = await auth.api.listApiKeys({
+			headers,
+			query: { configId: "TEAM", limit: 0 },
+		});
+		expect(unknown).toMatchObject({ apiKeys: [], total: 0 });
+	});
+
 	describe("basic organization ownership", async () => {
 		const { auth, client, signInWithTestUser, signInWithUser } =
 			await getTestInstance(

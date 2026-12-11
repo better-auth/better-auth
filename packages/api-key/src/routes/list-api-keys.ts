@@ -1,6 +1,5 @@
 import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import type { Where } from "@better-auth/core/db/adapter";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
@@ -12,7 +11,7 @@ import {
 import { checkOrgApiKeyPermission } from "../org-authorization";
 import type { apiKeySchema } from "../schema";
 import type { PredefinedApiKeyOptions } from ".";
-import { configIdMatches, isDefaultConfigId, resolveConfiguration } from ".";
+import { resolveConfiguration } from ".";
 
 const listApiKeysQuerySchema = z
 	.object({
@@ -260,58 +259,41 @@ export function listApiKeys({
 			}
 
 			const referenceId = organizationId ?? session.user.id;
-			if (configId) {
-				resolveConfiguration(ctx.context, configurations, configId);
-			}
-
-			const filters = keyConfigurationFilter(
-				configurations,
-				Boolean(organizationId),
-				configId,
+			const selected = configId
+				? [resolveConfiguration(ctx.context, configurations, configId)]
+				: configurations;
+			const configIds = new Set(
+				selected
+					.filter(
+						(config) =>
+							(config.references === "organization") ===
+							Boolean(organizationId),
+					)
+					.map((config) => config.configId || "default"),
 			);
-			if (!filters) {
+			if (!configIds.size || (configId && !configIds.has(configId))) {
 				return ctx.json({ apiKeys: [], total: 0, limit, offset });
 			}
 
-			// Prisma rejects null filters on the required configId field.
-			const filterBeforePagination =
-				ctx.context.adapter.id === "prisma" &&
-				filters.some(({ value }) => value === null);
-			const where: Where[] = [
-				...(filterBeforePagination ? [] : filters),
-				{ field: "referenceId", value: referenceId },
-			];
-			const result = await listApiKeysFromDatabase(ctx, where, {
-				limit: filterBeforePagination ? undefined : limit,
-				offset: filterBeforePagination ? undefined : offset,
-				sortBy: ctx.query?.sortBy
+			const keys = await listApiKeysFromDatabase(
+				ctx,
+				referenceId,
+				configIds,
+				ctx.query?.sortBy
 					? {
 							field: ctx.query.sortBy,
 							direction: ctx.query.sortDirection ?? "asc",
 						}
 					: undefined,
-			});
+			);
 
 			deleteAllExpiredApiKeys(ctx.context);
 
-			const matchingApiKeys = result.apiKeys.filter((apiKey) => {
-				const configuration = configurations.find((config) =>
-					configIdMatches(config.configId, apiKey.configId),
-				);
-				return (
-					apiKey.referenceId === referenceId &&
-					(configuration?.references === "organization") ===
-						Boolean(organizationId) &&
-					(!configId || configIdMatches(apiKey.configId, configId))
-				);
-			});
 			const start = offset ?? 0;
-			const page = filterBeforePagination
-				? matchingApiKeys.slice(
-						start,
-						limit === undefined ? undefined : start + limit,
-					)
-				: matchingApiKeys;
+			const page = keys.slice(
+				start,
+				limit === undefined ? undefined : start + limit,
+			);
 			const returningApiKeys = page.map((apiKey) => {
 				const { key: _key, ...rest } = apiKey;
 				return {
@@ -331,64 +313,10 @@ export function listApiKeys({
 
 			return ctx.json({
 				apiKeys: returningApiKeys,
-				total: filterBeforePagination ? matchingApiKeys.length : result.total,
+				total: keys.length,
 				limit,
 				offset,
 			});
 		},
 	);
-}
-
-function keyConfigurationFilter(
-	configurations: PredefinedApiKeyOptions[],
-	organization: boolean,
-	configId?: string,
-): Where[] | null {
-	const belongsToOrganization = (id: string) =>
-		configurations.find((config) => configIdMatches(config.configId, id))
-			?.references === "organization";
-
-	const legacyDefault: Where = {
-		field: "configId",
-		value: null,
-		connector: "OR",
-	};
-
-	if (configId) {
-		if (belongsToOrganization(configId) !== organization) return null;
-		return isDefaultConfigId(configId)
-			? [
-					{
-						field: "configId",
-						operator: "in",
-						value: ["default", ""],
-						connector: "OR",
-					},
-					legacyDefault,
-				]
-			: [{ field: "configId", value: configId }];
-	}
-
-	const organizationConfigs = new Set(
-		configurations
-			.map((config) => config.configId || "default")
-			.filter(belongsToOrganization),
-	);
-	if (organizationConfigs.size === 0) return organization ? null : [];
-	const includesDefault = organizationConfigs.has("default");
-	if (includesDefault) organizationConfigs.add("");
-
-	const named: Where = {
-		field: "configId",
-		operator: organization ? "in" : "not_in",
-		value: [...organizationConfigs],
-	};
-
-	if (organization === includesDefault) {
-		return [{ ...named, connector: "OR" }, legacyDefault];
-	}
-	if (!organization) {
-		return [named, { field: "configId", operator: "ne", value: null }];
-	}
-	return [named];
 }
