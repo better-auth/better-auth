@@ -1253,9 +1253,16 @@ export const addTeamMember = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
-			const toBeAddedMember = await adapter.findMemberByOrgId({
-				userId: ctx.body.userId,
-				organizationId: organizationId,
+			const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
+			// During replacement the old row may still exist alongside the new membership.
+			const [toBeAddedMember] = await currentAdapter.findMany<Member>({
+				model: "member",
+				where: [
+					{ field: "userId", value: ctx.body.userId },
+					{ field: "organizationId", value: organizationId },
+				],
+				sortBy: { field: "createdAt", direction: "desc" },
+				limit: 1,
 			});
 
 			if (!toBeAddedMember) {
@@ -1322,18 +1329,21 @@ export const addTeamMember = <O extends OrganizationOptions>(options: O) =>
 							})
 						: ctx.context.orgOptions.teams.maximumMembersPerTeam
 					: undefined;
-			const result = await admitTeamMember(ctx.context.adapter, {
-				teamId: ctx.body.teamId,
-				userId: ctx.body.userId,
-				maximumMembersPerTeam,
-			});
+			const result = await admitTeamMember(
+				ctx.context.adapter,
+				{
+					teamId: ctx.body.teamId,
+					userId: ctx.body.userId,
+					maximumMembersPerTeam,
+				},
+				toBeAddedMember,
+			);
 			if (result.status === "limitReached") {
 				throw APIError.from(
 					"FORBIDDEN",
 					ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
 				);
 			}
-			const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
 			const matchingMembers = await currentAdapter.findMany<Member>({
 				model: "member",
 				where: [
@@ -1350,10 +1360,8 @@ export const addTeamMember = <O extends OrganizationOptions>(options: O) =>
 				if (result.created) {
 					try {
 						await removeTeamMemberById(currentAdapter, {
-							teamMemberId: result.member.id,
-							createdAt: result.member.createdAt,
-							teamId: ctx.body.teamId,
-							userId: ctx.body.userId,
+							...result.member,
+							membershipKey: result.membershipKey,
 						});
 					} catch (cleanupError) {
 						ctx.context.logger.error(

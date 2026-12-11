@@ -204,3 +204,162 @@ it("removes a captured serial member stored with PostgreSQL microsecond precisio
 	});
 	expect(await db.findOne({ model: "member", where })).toBeNull();
 });
+
+it("releases a grant authorized by the removed member even when it was absent from the initial grant snapshot", async () => {
+	const options = { teams: { enabled: true } } as const;
+	const { auth, db, signInWithTestUser } = await getTestInstance({
+		plugins: [organization(options)],
+	});
+	const { headers, user } = await signInWithTestUser();
+	const org = await auth.api.createOrganization({
+		headers,
+		body: { name: "Grant ownership", slug: "grant-ownership" },
+	});
+	const organizationId = org!.id;
+	const team = await auth.api.createTeam({
+		headers,
+		body: { organizationId, name: "Support" },
+	});
+	const pair = { organizationId, userId: user.id };
+	const targetMembers = await db.findMany<Member>({
+		model: "member",
+		where: [{ field: "organizationId", value: organizationId }],
+	});
+	expect(targetMembers).toHaveLength(1);
+	const preHookTeamMembers = await captureOrgTeamMembers(db, undefined, pair);
+	await auth.api.addTeamMember({ headers, body: { ...pair, teamId: team.id } });
+	const replacement = await db.create<Member>({
+		model: "member",
+		data: { ...pair, role: "member", createdAt: new Date() },
+	});
+	await deleteMemberSnapshot(await auth.$context, options, {
+		...pair,
+		targetMembers,
+		preHookTeamMembers,
+	});
+	expect(
+		await db.findOne({
+			model: "member",
+			where: [{ field: "id", value: replacement.id }],
+		}),
+	).toBeTruthy();
+	expect(
+		await db.count({
+			model: "teamMember",
+			where: [{ field: "teamId", value: team.id }],
+		}),
+	).toBe(0);
+	expect(
+		await db.findOne({
+			model: "team",
+			where: [{ field: "id", value: team.id }],
+		}),
+	).toMatchObject({ memberCount: 0 });
+});
+
+it("requires a fresh team grant for a replacement organization member", async () => {
+	const { auth, db, signInWithTestUser } = await getTestInstance({
+		plugins: [
+			organization({
+				teams: { enabled: true, defaultTeam: { enabled: false } },
+			}),
+		],
+	});
+	const { headers, user } = await signInWithTestUser();
+	const org = await auth.api.createOrganization({
+		headers,
+		body: { name: "Team grant", slug: "team-grant" },
+	});
+	const organizationId = org!.id;
+	const team = await auth.api.createTeam({
+		headers,
+		body: { organizationId, name: "Support" },
+	});
+	const body = { organizationId, teamId: team.id, userId: user.id };
+	await auth.api.addTeamMember({ headers, body });
+	const teams = () =>
+		auth.api.listUserTeams({ headers, query: { organizationId } });
+	expect((await teams()).map((entry) => entry.id)).toEqual([team.id]);
+	await db.deleteMany({
+		model: "member",
+		where: [{ field: "organizationId", value: organizationId }],
+	});
+	await db.create<Member>({
+		model: "member",
+		data: {
+			organizationId,
+			userId: user.id,
+			role: "owner",
+			createdAt: new Date(),
+		},
+	});
+	expect(await teams()).toEqual([]);
+	await expect(
+		auth.api.listTeamMembers({ headers, query: { teamId: team.id } }),
+	).rejects.toMatchObject({
+		body: { code: "USER_IS_NOT_A_MEMBER_OF_THE_TEAM" },
+	});
+	await auth.api.addTeamMember({ headers, body });
+	expect((await teams()).map((entry) => entry.id)).toEqual([team.id]);
+	expect(
+		await db.findOne({
+			model: "team",
+			where: [{ field: "id", value: team.id }],
+		}),
+	).toMatchObject({ memberCount: 1 });
+});
+
+it.each([null, "existing-pair-key"])(
+	"keeps a legacy grant with key %s usable until removal",
+	async (membershipKey) => {
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				organization({
+					teams: { enabled: true, defaultTeam: { enabled: false } },
+				}),
+			],
+		});
+		const { headers, user } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Legacy grant", slug: "legacy-grant" },
+		});
+		const organizationId = org!.id;
+		const team = await auth.api.createTeam({
+			headers,
+			body: { organizationId, name: "Support" },
+		});
+		const grant = await db.create<{ id: string }>({
+			model: "teamMember",
+			data: {
+				teamId: team.id,
+				userId: user.id,
+				membershipKey,
+				createdAt: new Date(),
+			},
+		});
+		expect(
+			await auth.api.listTeamMembers({ headers, query: { teamId: team.id } }),
+		).toEqual([expect.objectContaining({ id: grant.id, userId: user.id })]);
+		const member = await db.findOne<Member>({
+			model: "member",
+			where: [{ field: "organizationId", value: organizationId }],
+		});
+		expect.assert(member);
+		await deleteMemberSnapshot(
+			await auth.$context,
+			{ teams: { enabled: true } },
+			{
+				organizationId,
+				userId: user.id,
+				targetMembers: [member],
+			},
+		);
+		expect(
+			await db.findOne({
+				model: "teamMember",
+				where: [{ field: "id", value: grant.id }],
+			}),
+		).toBeNull();
+	},
+);

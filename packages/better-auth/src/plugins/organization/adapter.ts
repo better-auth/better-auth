@@ -51,14 +51,63 @@ type StoredTeamMember = TeamMember & {
 	membershipKey?: string;
 };
 
-async function computeTeamMembershipKey(data: {
-	teamId: string;
-	userId: string;
-}) {
+type Membership = Pick<
+	Member,
+	"id" | "createdAt" | "organizationId" | "userId"
+>;
+
+// Pair-only keys are unprefixed base64url. The prefix distinguishes them
+// from grants bound to the organization member who authorized the seat.
+const memberKeyPrefix = "m.";
+
+async function hashKey(parts: unknown[]) {
 	const digest = await createHash("SHA-256").digest(
-		new TextEncoder().encode(JSON.stringify([data.teamId, data.userId])),
+		new TextEncoder().encode(JSON.stringify(parts)),
 	);
 	return base64Url.encode(new Uint8Array(digest), { padding: false });
+}
+
+async function memberGrantPrefix(member: Membership) {
+	const identity = await hashKey([
+		member.organizationId,
+		member.userId,
+		member.id,
+		parseTimestamp(member.createdAt),
+	]);
+	return memberKeyPrefix + identity + ".";
+}
+
+function grantOwner(key: string | null | undefined) {
+	if (!key?.startsWith(memberKeyPrefix)) return undefined;
+	return key.slice(0, key.lastIndexOf(".") + 1);
+}
+
+async function currentUserGrants<T extends StoredTeamMember>(
+	adapter: DBTransactionAdapter,
+	userId: string,
+	grants: T[],
+	defaultPageSize?: number,
+	organizationId?: string,
+) {
+	if (!grants.some((grant) => grantOwner(grant.membershipKey))) return grants;
+	const where: Where[] = [{ field: "userId", value: userId }];
+	if (organizationId) {
+		where.push({ field: "organizationId", value: organizationId });
+	}
+	const members = await findAllPages<Member>(
+		adapter,
+		{
+			model: "member",
+			where,
+			select: ["id", "organizationId", "userId", "createdAt"],
+		},
+		{ defaultPageSize },
+	);
+	const owners = new Set(await Promise.all(members.map(memberGrantPrefix)));
+	return grants.filter((grant) => {
+		const owner = grantOwner(grant.membershipKey);
+		return !owner || owners.has(owner);
+	});
 }
 
 async function findTeamMemberByKeyOrPair(
@@ -120,11 +169,22 @@ type TeamSeat = {
 async function reserveTeamSeat(
 	adapter: DBTransactionAdapter,
 	data: TeamAdmission & { userId: string },
+	organizationId?: string,
 ): Promise<TeamSeat | null> {
-	const membershipKey = await computeTeamMembershipKey(data);
+	const membershipKey = await hashKey([data.teamId, data.userId]);
 	const key = { teamId: data.teamId, userId: data.userId, membershipKey };
 	const existing = await findTeamMemberByKeyOrPair(adapter, key);
-	if (existing) return { ...key, existing, reserved: false };
+	if (existing) {
+		const active = await currentUserGrants(
+			adapter,
+			data.userId,
+			[existing],
+			undefined,
+			organizationId,
+		);
+		if (active.length) return { ...key, existing, reserved: false };
+		await removeTeamMemberById(adapter, existing);
+	}
 
 	await syncTeamMemberCount(adapter, data.teamId);
 	const where: Where[] = [{ field: "id", value: data.teamId }];
@@ -189,7 +249,11 @@ async function createTeamMemberWithKey(
 			// PostgreSQL cannot read a conflicting row until the transaction rolls back.
 			throw error;
 		}
-		if (existing) {
+		if (
+			existing &&
+			(!existing.membershipKey?.startsWith(memberKeyPrefix) ||
+				existing.membershipKey === data.membershipKey)
+		) {
 			return { status: "existing" as const, member: existing };
 		}
 		throw error;
@@ -371,8 +435,28 @@ async function deleteCapturedRow(
 	return removed;
 }
 
-async function commitTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
-	if (seat.existing) return stripTeamMembershipKey(seat.existing);
+async function commitTeamSeat(
+	adapter: DBTransactionAdapter,
+	seat: TeamSeat,
+	member?: Membership,
+) {
+	if (member) {
+		seat.membershipKey = (await memberGrantPrefix(member)) + seat.membershipKey;
+	}
+	if (seat.existing) {
+		if (
+			!member ||
+			!grantOwner(seat.existing.membershipKey) ||
+			seat.existing.membershipKey === seat.membershipKey
+		) {
+			return stripTeamMembershipKey(seat.existing);
+		}
+		// A concurrent removal still owns this seat. Never adopt its grant.
+		throw APIError.from(
+			"CONFLICT",
+			ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_TEAM,
+		);
+	}
 	const result = await createTeamMemberWithKey(adapter, seat);
 	if (result.status === "created") {
 		seat.createdGrant = result.member;
@@ -388,7 +472,8 @@ async function undoTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
 		await removeTeamMemberById(adapter, {
 			teamId: seat.teamId,
 			userId: seat.userId,
-			teamMemberId: seat.createdGrant.id,
+			id: seat.createdGrant.id,
+			membershipKey: seat.membershipKey,
 			createdAt: seat.createdGrant.createdAt,
 		});
 		seat.createdGrant = undefined;
@@ -401,17 +486,45 @@ async function undoTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
 export async function admitTeamMember(
 	baseAdapter: DBAdapter,
 	data: TeamAdmission & { userId: string },
+	organizationMember?: Membership,
 ): Promise<
-	| { status: "added"; member: TeamMember; created: boolean }
+	| {
+			status: "added";
+			member: TeamMember;
+			created: boolean;
+			membershipKey: string;
+	  }
 	| { status: "limitReached" }
 > {
 	return runWithTransaction(baseAdapter, async () => {
 		const adapter = await getCurrentAdapter(baseAdapter);
-		const seat = await reserveTeamSeat(adapter, data);
+		let owner = organizationMember;
+		if (!owner) {
+			const team = await adapter.findOne<Team>({
+				model: "team",
+				where: [{ field: "id", value: data.teamId }],
+			});
+			if (team) {
+				owner =
+					(await adapter.findOne<Member>({
+						model: "member",
+						where: [
+							{ field: "organizationId", value: team.organizationId },
+							{ field: "userId", value: data.userId },
+						],
+					})) ?? undefined;
+			}
+		}
+		const seat = await reserveTeamSeat(adapter, data, owner?.organizationId);
 		if (!seat) return { status: "limitReached" };
 		try {
-			const member = await commitTeamSeat(adapter, seat);
-			return { status: "added", member, created: !!seat.createdGrant };
+			const member = await commitTeamSeat(adapter, seat, owner);
+			return {
+				status: "added",
+				member,
+				created: !!seat.createdGrant,
+				membershipKey: seat.membershipKey,
+			};
 		} catch (error) {
 			if (
 				adapter === baseAdapter ||
@@ -610,7 +723,11 @@ export async function createMemberWithTeams<O extends OrganizationOptions>(
 				// Reserve counts only. Until the member insert succeeds there is no
 				// team grant for another admission to reuse or lose on rollback.
 				for (const team of teams) {
-					const seat = await reserveTeamSeat(adapter, { ...team, userId });
+					const seat = await reserveTeamSeat(
+						adapter,
+						{ ...team, userId },
+						organizationId,
+					);
 					if (!seat) {
 						throw APIError.from(
 							"FORBIDDEN",
@@ -642,7 +759,7 @@ export async function createMemberWithTeams<O extends OrganizationOptions>(
 						}
 						seat.existing = existing;
 					}
-					await commitTeamSeat(adapter, seat);
+					await commitTeamSeat(adapter, seat, member);
 				}
 
 				if (immediate) {
@@ -700,19 +817,19 @@ export async function createMemberWithTeams<O extends OrganizationOptions>(
 }
 
 export async function removeTeamMemberById(
-	adapter: DBTransactionAdapter,
-	data: {
-		teamMemberId: string;
-		createdAt: Date;
-		teamId: string;
-		userId: string;
-	},
+	adapter: Pick<
+		DBTransactionAdapter,
+		"findOne" | "deleteMany" | "incrementOne"
+	>,
+	data: StoredTeamMember,
 ): Promise<number> {
+	if (!data.membershipKey) return 0;
 	const deleted = await deleteCapturedRow(
 		adapter,
 		"teamMember",
 		[
-			{ field: "id", value: data.teamMemberId },
+			{ field: "id", value: data.id },
+			{ field: "membershipKey", value: data.membershipKey },
 			{ field: "teamId", value: data.teamId },
 			{ field: "userId", value: data.userId },
 		],
@@ -897,17 +1014,44 @@ async function deleteCapturedMembersAndTeams(
 				userId: data.userId,
 			});
 		}
-		return;
+	} else {
+		await deleteRowsByIds(
+			adapter,
+			"member",
+			survivingTargets.map((row) => row.id),
+			[
+				{ field: "organizationId", value: data.organizationId },
+				{ field: "userId", value: data.userId },
+			],
+		);
 	}
-	await deleteRowsByIds(
+	if (!options?.teams?.enabled) return;
+	// A grant can finish after the snapshot while its authorizing member is
+	// still present. After deletion only grants bound to the removed rows qualify.
+	const grants = await findAllPages<StoredTeamMember>(
 		adapter,
-		"member",
-		survivingTargets.map((row) => row.id),
-		[
-			{ field: "organizationId", value: data.organizationId },
-			{ field: "userId", value: data.userId },
-		],
+		{
+			model: "teamMember",
+			where: [
+				{ field: "userId", value: data.userId },
+				{
+					field: "membershipKey",
+					operator: "starts_with",
+					value: memberKeyPrefix,
+				},
+			],
+		},
+		{ defaultPageSize },
 	);
+	const removedOwners = new Set(
+		await Promise.all(survivingTargets.map(memberGrantPrefix)),
+	);
+	for (const grant of grants) {
+		const owner = grantOwner(grant.membershipKey);
+		if (owner && removedOwners.has(owner)) {
+			await removeTeamMemberById(adapter, grant);
+		}
+	}
 }
 
 export async function deleteMemberSnapshot<T extends BetterAuthOptions>(
@@ -1951,20 +2095,29 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listTeamsByUser: async (data: { userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const results = await findAll<TeamMember & { team: Team }>(adapter, {
-				model: "teamMember",
-				where: [
-					{
-						field: "userId",
-						value: data.userId,
+			const results = await findAll<StoredTeamMember & { team: Team }>(
+				adapter,
+				{
+					model: "teamMember",
+					where: [
+						{
+							field: "userId",
+							value: data.userId,
+						},
+					],
+					join: {
+						team: true,
 					},
-				],
-				join: {
-					team: true,
 				},
-			});
+			);
 
-			return results.map(
+			const current = await currentUserGrants(
+				adapter,
+				data.userId,
+				results,
+				defaultPageSize,
+			);
+			return current.map(
 				(result) =>
 					filterTeam(
 						result.team as Team & { memberCount?: number },
@@ -1974,7 +2127,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		findTeamMember: async (data: { teamId: string; userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const member = await adapter.findOne<StoredTeamMember>({
+			const grants = await findAll<StoredTeamMember>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1988,6 +2141,12 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				],
 			});
 
+			const [member] = await currentUserGrants(
+				adapter,
+				data.userId,
+				grants,
+				defaultPageSize,
+			);
 			return member ? stripTeamMembershipKey(member) : null;
 		},
 

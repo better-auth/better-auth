@@ -3,4 +3,4 @@
 "better-auth": patch
 ---
 
-Removing an organization member now releases their captured team grants before deleting the membership. For serial IDs, cleanup checks the captured grant’s key and creation time before releasing its seat. Deletion also checks the captured creation time when the database stores a legacy timestamp format.
+Removing an organization member now revokes team grants added during removal, including when the user rejoins the organization. New grants are tied to the organization membership that authorized them. Cleanup checks the captured creation time when deleting rows with serial IDs, including legacy timestamps.
