@@ -1266,31 +1266,17 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					}
 					return revert;
 				};
-				const buildScalarGuardWhere = (
-					fields: Record<string, unknown>,
-				): Where[] => {
-					const guards: Where[] = [];
-					for (const [field, value] of Object.entries(fields)) {
-						if (
-							typeof value === "string" ||
-							typeof value === "number" ||
-							typeof value === "boolean"
-						) {
-							guards.push({ field, value });
-						}
-					}
-					return guards;
-				};
 				const buildExpectedValuesGuard = (
 					snap: (typeof snapshots)[number],
 					appliedNonRename: boolean,
 				): Where[] => {
-					if (appliedNonRename) {
-						return buildScalarGuardWhere(nonRenameUpdate);
+					if (appliedNonRename && nonRenameUpdate.permission !== undefined) {
+						return [{ field: "permission", value: nonRenameUpdate.permission }];
 					}
-					return snap.previousRawPermission !== undefined
-						? [{ field: "permission", value: snap.previousRawPermission }]
-						: [];
+					if (!appliedNonRename && snap.previousRawPermission !== undefined) {
+						return [{ field: "permission", value: snap.previousRawPermission }];
+					}
+					return [];
 				};
 				const revertSnapshots = async (
 					targetAdapter: Pick<DBAdapter, "updateMany">,
@@ -1516,19 +1502,29 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					);
 				}
 			} else {
-				// Scoped by snapshotted IDs + organization + resolved role name so both
-				// roleName and roleId updates keep legacy duplicates in sync without
-				// touching a role concurrently re-created under the old name.
-				for (const snap of snapshots) {
+				// Scoped by snapshotted IDs + organization + resolved role name in a
+				// single statement per chunk (<=90 IDs for D1 parameter limits) so
+				// concurrent non-rename updates cannot interleave row-by-row or touch a
+				// role concurrently re-created under the old name.
+				const snapshotIds = snapshots.map((snap) => snap.id);
+				for (let i = 0; i < snapshotIds.length; i += 90) {
+					const chunk = snapshotIds.slice(i, i + 90);
 					await adapter.updateMany({
 						model: "organizationRole",
 						where: [
-							{
-								field: "id",
-								value: snap.id,
-								operator: "eq",
-								connector: "AND",
-							},
+							chunk.length === 1
+								? {
+										field: "id",
+										value: chunk[0]!,
+										operator: "eq",
+										connector: "AND",
+									}
+								: {
+										field: "id",
+										value: chunk,
+										operator: "in",
+										connector: "AND",
+									},
 							{
 								field: "organizationId",
 								value: organizationId,
