@@ -12,6 +12,7 @@ import {
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
+import { generateKeyPair } from "jose";
 import { describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProviderResourceClient } from "./client-resource";
@@ -24,6 +25,11 @@ import {
 import { oauthProvider } from "./oauth";
 import type { ClientDiscovery, OAuthOptions, Scope } from "./types";
 import type { AuthServerMetadata, OAuthClient } from "./types/oauth";
+
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
 
 describe("oauth metadata", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
@@ -466,8 +472,8 @@ describe("oauth metadata", async () => {
 				advertised: [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS],
 			},
 			{
-				assertionSigningAlgorithms: ["ML-DSA-65", "ES256"],
-				advertised: ["ML-DSA-65", "ES256"],
+				assertionSigningAlgorithms: ["EdDSA", "ES256"],
+				advertised: ["EdDSA", "ES256"],
 			},
 		])(
 			"should advertise $advertised for every endpoint that accepts client assertions",
@@ -524,6 +530,34 @@ describe("oauth metadata", async () => {
 					>["assertionSigningAlgorithms"],
 				}),
 			).toThrowError(error);
+		});
+
+		/**
+		 * @see https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-supports
+		 */
+		describe("on the runtime's WebCrypto", () => {
+			const createProvider = () =>
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					assertionSigningAlgorithms: ["ML-DSA-65"],
+				});
+
+			it.runIf(!mlDsaSupported)(
+				"should reject an algorithm it cannot verify at startup",
+				() => {
+					expect(createProvider).toThrowError(
+						"assertionSigningAlgorithms includes ML-DSA-65, which this runtime's WebCrypto cannot verify",
+					);
+				},
+			);
+
+			it.skipIf(!mlDsaSupported)(
+				"should accept an algorithm it can verify",
+				() => {
+					expect(createProvider).not.toThrow();
+				},
+			);
 		});
 
 		it("should not let a metadata consumer change the accepted algorithms", async () => {

@@ -181,7 +181,7 @@ Seconds of clock skew accepted on the `nbf`, `exp`, and `iat` of a `private_key_
 
 `assertionSigningAlgorithms` <span className="opacity-70">`string[]`</span>
 
-JWS algorithms accepted on `private_key_jwt` assertions and listed in discovery. Defaults to `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, and `Ed25519`. Startup fails for an empty list, a repeated value, or an unsupported algorithm. See [Signing algorithms](/docs/plugins/oauth-provider/clients#signing-algorithms).
+JWS algorithms accepted on `private_key_jwt` assertions and listed in discovery. Defaults to `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, and `Ed25519`. Startup fails for an empty list, a repeated value, an unsupported algorithm, or an algorithm the runtime's WebCrypto cannot verify. See [Signing algorithms](/docs/plugins/oauth-provider/clients#signing-algorithms).
 
 `allowClientKeyRotation` <span className="opacity-70">`boolean`</span>
 
