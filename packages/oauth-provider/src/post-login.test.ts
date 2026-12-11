@@ -165,6 +165,50 @@ describe("post-login organization selection", () => {
 		expect(redirect.searchParams.get("code")).toBeNull();
 		expect(redirect.searchParams.get(postLoginClearedParam)).toBeNull();
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13265
+	 */
+	it("continues to consent after a router folds repeated ba_param keys into a JSON array", async () => {
+		const { auth, client, headers, organizations, authorize } =
+			await createPostLoginTestInstance();
+		const selection = await authorize();
+
+		const folded = new URLSearchParams();
+		for (const key of new Set(selection.searchParams.keys())) {
+			const values = selection.searchParams.getAll(key);
+			folded.set(key, values.length > 1 ? JSON.stringify(values) : values[0]!);
+		}
+		const foldedWithPageParam = new URLSearchParams(folded);
+		foldedWithPageParam.set("tab", "orgs");
+
+		await auth.api.setActiveOrganization({
+			headers,
+			body: { organizationId: organizations[1]!.id },
+		});
+
+		vi.stubGlobal("window", {
+			location: { search: `?${foldedWithPageParam.toString()}` },
+		});
+		try {
+			const continuation = await client.oauth2.continue({
+				postLogin: true,
+				fetchOptions: { headers, throw: true },
+			});
+			const consent = new URL(continuation.url, baseURL);
+			expect(consent.pathname).toBe("/consent");
+		} finally {
+			vi.unstubAllGlobals();
+		}
+
+		// Also verify submitting a router-folded signed query directly to /oauth2/continue.
+		const directContinuation = await client.oauth2.continue({
+			postLogin: true,
+			oauth_query: folded.toString(),
+			fetchOptions: { headers, throw: true },
+		});
+		expect(new URL(directContinuation.url, baseURL).pathname).toBe("/consent");
+	});
 });
 
 describe.each([
