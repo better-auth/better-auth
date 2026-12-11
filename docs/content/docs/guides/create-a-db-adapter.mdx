@@ -208,7 +208,7 @@ Rows usually already include an `id`. When the user uses serial or database-gene
 
 If the database may return rows out of insert order, reorder them to match `data`. If you insert and then query the new rows, run both in one transaction.
 
-Do not split `data` yourself. Better Auth already chunks large batches, inserts mixed-key rows one at a time, and uses sequential `create` when generated ids cannot be returned in bulk.
+Do not split `data` yourself. Better Auth already chunks large batches and only calls your method with rows your config can insert in bulk.
 
 <Callout>
   `forceAllowId` is handled internally, the same as `create`. You do not need to implement it.
@@ -601,14 +601,7 @@ The maximum number of bound parameters your database allows in one insert. Bette
 
 The limit is on parameters, not rows. A bulk insert binds one parameter per column per row, so `INSERT INTO user (id, name, email) VALUES (?, ?, ?), (?, ?, ?)` uses 6 parameters for 2 rows. Better Auth sizes each chunk as `createManyMaxParameters / columnCount`. Wider rows produce smaller chunks.
 
-Defaults to `999`, which is safe for SQLite.
-
-Set this when your database's limit is different:
-
-* Cloudflare D1 allows 100 bound parameters. Passing `database: env.DB` or a Drizzle SQLite client that looks like D1 selects 100 automatically. If you wrap D1 in `{ db, type: "sqlite" }`, set `createManyMaxParameters: 100` on the Kysely adapter.
-* PostgreSQL and MySQL typically allow 65535.
-* SQL Server typically allows 2099 parameters. Also set [`createManyMaxRows`](#createmanymaxrows) to 1000.
-* Databases that do not use SQL bind parameters, such as MongoDB, can use a much higher value so batches are not split.
+Defaults to `999`, which is safe for SQLite. Set this to your database's limit. For example, Cloudflare D1 allows 100 bound parameters, PostgreSQL and MySQL typically allow 65535, and SQL Server typically allows 2099. Databases that do not use SQL bind parameters, such as MongoDB, can use a much higher value so batches are not split.
 
 If you set this higher than your database allows, inserts can fail with a bound-parameter error.
 
@@ -616,9 +609,7 @@ If you set this higher than your database allows, inserts can fail with a bound-
 
 The maximum number of rows your database allows in one insert, separate from the bound-parameter limit. Better Auth splits batches so they stay at or below both limits.
 
-There is no default. Omit it unless your database has a row cap.
-
-SQL Server rejects a single `INSERT ... VALUES` statement with more than 1000 rows, even when the parameter count is under 2099. Built-in SQL Server adapters set this to `1000`. Set the same value in a custom adapter that talks to SQL Server.
+There is no default. Omit it unless your database has a row cap. For example, SQL Server rejects a single `INSERT ... VALUES` statement with more than 1000 rows.
 
 ### `createManyColumnCount`
 
@@ -630,13 +621,13 @@ By default Better Auth counts the distinct keys in the batch. Set a function whe
 
 Whether native `createMany` always returns rows in the same order as `data`. Defaults to `false`.
 
-When `false`, Better Auth only calls native `createMany` when every row in the batch already includes an id; mixed-id batches use sequential `create`. Your method must restore input order (for example by matching ids). When `true`, Better Auth may also send rows without ids if [`createManyBulkGeneratedIds`](#createmanybulkgeneratedids) is set.
+When `false`, Better Auth only calls native `createMany` when every row in the batch already includes an id. Your method must restore input order (for example by matching ids). When `true`, Better Auth may also send rows without ids if [`createManyBulkGeneratedIds`](#createmanybulkgeneratedids) is set.
 
 <Callout type="warn">
   Only set this if the driver always returns rows in the same order as `data`. PostgreSQL and SQLite `RETURNING` do not guarantee that. If you set it incorrectly, `createMany` can return rows paired with the wrong input.
 </Callout>
 
-MongoDB `insertMany({ ordered: true })` can set this. Leave it `false` for SQL adapters that reorder by id.
+Set this for drivers that always return rows in input order, such as MongoDB `insertMany({ ordered: true })`.
 
 ### `createManyBulkGeneratedIds`
 
@@ -644,7 +635,7 @@ Whether native `createMany` can return generated ids for rows that omit `id`. De
 
 Set this only together with [`createManyPreservesInsertOrder`](#createmanypreservesinsertorder). Otherwise Better Auth inserts those rows one at a time with `create`.
 
-Use this when the database assigns ids and your bulk insert returns those ids in input order (for example MongoDB `insertMany`). Do not set it for SQL `RETURNING` or Prisma `createManyAndReturn` unless the driver documents a stable order.
+Use this when the database assigns ids and your bulk insert returns those ids in input order (for example MongoDB `insertMany`).
 
 ### `disableIdGeneration`
 
