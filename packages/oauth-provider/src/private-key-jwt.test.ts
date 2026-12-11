@@ -2,7 +2,10 @@ import type {
 	BetterAuthOptions,
 	GenericEndpointContext,
 } from "@better-auth/core";
-import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
+import type {
+	DBAdapter,
+	DBTransactionAdapter,
+} from "@better-auth/core/db/adapter";
 import { CLIENT_ASSERTION_TYPE } from "@better-auth/core/oauth2";
 import type { MemoryDB } from "@better-auth/memory-adapter";
 import { memoryAdapter } from "@better-auth/memory-adapter";
@@ -2438,6 +2441,146 @@ describe("private_key_jwt authentication", async () => {
 			expect(Number(idA)).toBeLessThanOrEqual(-1);
 			expect(Number(idB)).toBeLessThanOrEqual(-1);
 			expect(idA).not.toBe(idB);
+		});
+
+		it("preserves serial jti replay protection across secret rotation and rolling deployments", async () => {
+			const oldSecret = "secret-v1-01234567890123456789012345678901";
+			const newSecret = "secret-v2-01234567890123456789012345678901";
+			const preRotationInstance = await getTestInstance(
+				{
+					baseURL: authServerBaseUrl,
+					secret: oldSecret,
+					advanced: { database: { generateId: "serial" } },
+					plugins: [jwt(), oauthProvider(idStrategyOptions)],
+				},
+				{ disableTestUser: true },
+			);
+			const preRotationCtx = await preRotationInstance.auth.$context;
+			const sharedDatabase: BetterAuthOptions["database"] = () =>
+				preRotationCtx.adapter as unknown as DBAdapter<BetterAuthOptions>;
+			const rotatingInstance = await getTestInstance(
+				{
+					baseURL: authServerBaseUrl,
+					database: sharedDatabase,
+					secrets: [
+						{ version: 2, value: newSecret },
+						{ version: 1, value: oldSecret },
+					],
+					advanced: { database: { generateId: "serial" } },
+					plugins: [jwt(), oauthProvider(idStrategyOptions)],
+				},
+				{ disableTestUser: true },
+			);
+			const rotatingCtx = await rotatingInstance.auth.$context;
+			const postRotationInstance = await getTestInstance(
+				{
+					baseURL: authServerBaseUrl,
+					database: sharedDatabase,
+					secrets: [{ version: 2, value: newSecret }],
+					advanced: { database: { generateId: "serial" } },
+					plugins: [jwt(), oauthProvider(idStrategyOptions)],
+				},
+				{ disableTestUser: true },
+			);
+			const postRotationCtx = await postRotationInstance.auth.$context;
+
+			// 1. Pre-rotation consumption is rejected after adding a new secret, and
+			// rolling back any partial insert leaves only the original tombstone row.
+			const preRotationAssertion = {
+				namespace: "private_key_jwt:id-strategy-client",
+				payload: {
+					aud: tokenEndpoint,
+					exp: Math.floor(Date.now() / 1000) + 120,
+					jti: "jti-before-secret-rotation",
+				},
+				expectedAudience: tokenEndpoint,
+			};
+			await consumeClientAssertion(
+				{ context: preRotationCtx } as GenericEndpointContext,
+				idStrategyOptions,
+				preRotationAssertion,
+			);
+			await expect(
+				consumeClientAssertion(
+					{ context: rotatingCtx } as GenericEndpointContext,
+					idStrategyOptions,
+					preRotationAssertion,
+				),
+			).rejects.toMatchObject({
+				body: {
+					error: "invalid_client",
+					error_description: "client assertion jti has already been used",
+				},
+			});
+			const rowsAfterReplay = await rotatingCtx.adapter.findMany<{
+				id: string;
+			}>({
+				model: "oauthClientAssertion",
+			});
+			expect(rowsAfterReplay).toHaveLength(1);
+
+			// 2. Concurrent rolling-deployment race between [old] and [new, old]
+			// allows exactly one winner.
+			const raceAssertion = {
+				namespace: "private_key_jwt:id-strategy-client",
+				payload: {
+					aud: tokenEndpoint,
+					exp: Math.floor(Date.now() / 1000) + 120,
+					jti: "jti-rolling-deploy-race",
+				},
+				expectedAudience: tokenEndpoint,
+			};
+			const raceResults = await Promise.allSettled([
+				consumeClientAssertion(
+					{ context: preRotationCtx } as GenericEndpointContext,
+					idStrategyOptions,
+					raceAssertion,
+				),
+				consumeClientAssertion(
+					{ context: rotatingCtx } as GenericEndpointContext,
+					idStrategyOptions,
+					raceAssertion,
+				),
+			]);
+			const fulfilled = raceResults.filter((r) => r.status === "fulfilled");
+			const rejected = raceResults.filter((r) => r.status === "rejected");
+			expect(fulfilled).toHaveLength(1);
+			expect(rejected).toHaveLength(1);
+			expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+				body: {
+					error: "invalid_client",
+					error_description: "client assertion jti has already been used",
+				},
+			});
+
+			// 3. Consumption during transition ([new, old]) stays blocked after
+			// retiring the old secret ([new]).
+			const transitionAssertion = {
+				namespace: "private_key_jwt:id-strategy-client",
+				payload: {
+					aud: tokenEndpoint,
+					exp: Math.floor(Date.now() / 1000) + 120,
+					jti: "jti-during-secret-rotation",
+				},
+				expectedAudience: tokenEndpoint,
+			};
+			await consumeClientAssertion(
+				{ context: rotatingCtx } as GenericEndpointContext,
+				idStrategyOptions,
+				transitionAssertion,
+			);
+			await expect(
+				consumeClientAssertion(
+					{ context: postRotationCtx } as GenericEndpointContext,
+					idStrategyOptions,
+					transitionAssertion,
+				),
+			).rejects.toMatchObject({
+				body: {
+					error: "invalid_client",
+					error_description: "client assertion jti has already been used",
+				},
+			});
 		});
 
 		/**

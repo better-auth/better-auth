@@ -3,6 +3,7 @@ import type {
 	BetterAuthOptions,
 	GenericEndpointContext,
 	InternalAdapter,
+	SecretConfig,
 	UserProvisioningSource,
 	UserWriteOptions,
 	ValidateUserInfoSource,
@@ -34,6 +35,7 @@ import { getIP } from "@better-auth/core/utils/ip";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { createHash } from "@better-auth/utils/hash";
 import { createHMAC } from "@better-auth/utils/hmac";
+import { getVerificationSecrets } from "../crypto/secrets";
 import type { Account, Session, User, Verification } from "../types";
 import { getDate } from "../utils/date";
 import {
@@ -125,6 +127,7 @@ export const createInternalAdapter = (
 		hooks: DatabaseHooksEntry[];
 		generateId: AuthContext["generateId"];
 		secret?: string | undefined;
+		secretConfig?: string | SecretConfig | undefined;
 	},
 ): InternalAdapter => {
 	const findAccountsByUserId = async (userId: string) =>
@@ -156,6 +159,31 @@ export const createInternalAdapter = (
 		!!secondaryStorage &&
 		options.session?.storeSessionInDatabase === true &&
 		options.session?.preserveSessionInDatabase !== true;
+	const getSerialReservationSecrets = () => {
+		if (options.advanced?.database?.generateId !== "serial") {
+			return [];
+		}
+		const secrets: string[] = [];
+		const pushUnique = (value: string | undefined) => {
+			if (value && !secrets.includes(value)) {
+				secrets.push(value);
+			}
+		};
+		if (ctx.secretConfig) {
+			for (const value of getVerificationSecrets(ctx.secretConfig)) {
+				pushUnique(value);
+			}
+		} else {
+			if (options.secrets) {
+				for (const entry of options.secrets) {
+					pushUnique(entry.value);
+				}
+			}
+			pushUnique(ctx.secret);
+			pushUnique(options.secret);
+		}
+		return secrets;
+	};
 	const {
 		createWithHooks,
 		updateWithHooks,
@@ -1805,11 +1833,19 @@ export const createInternalAdapter = (
 			}
 
 			if (!secondaryStorage || options.verification?.storeInDatabase) {
-				await deleteWithHooks(
-					[{ field: "identifier", value: storedIdentifier }],
-					"verification",
-					undefined,
-				);
+				if (getSerialReservationSecrets().length > 1) {
+					await deleteManyWithHooks(
+						[{ field: "identifier", value: storedIdentifier }],
+						"verification",
+						undefined,
+					);
+				} else {
+					await deleteWithHooks(
+						[{ field: "identifier", value: storedIdentifier }],
+						"verification",
+						undefined,
+					);
+				}
 			}
 		},
 		/**
@@ -2010,24 +2046,6 @@ export const createInternalAdapter = (
 			}
 
 			const reservationInput = "reserve:" + data.identifier;
-			const reservationSecret = ctx.secret || options.secret;
-			// Under "serial", the deterministic primary key is truncated to 31 bits.
-			// Keying it with HMAC-SHA256 under the server secret prevents offline
-			// collision grinding across shared verification reservation purposes.
-			const reservationDigest =
-				options.advanced?.database?.generateId === "serial" && reservationSecret
-					? await createHMAC("SHA-256").sign(
-							reservationSecret,
-							reservationInput,
-						)
-					: await createHash("SHA-256").digest(
-							new TextEncoder().encode(reservationInput),
-						);
-			const [fullId, shortId] = encodeDeterministicIdCandidates(
-				new Uint8Array(reservationDigest),
-				options,
-				{ adapter, model: "verification" },
-			);
 			const storageOption = getStorageOption(
 				data.identifier,
 				options.verification?.storeIdentifier,
@@ -2069,6 +2087,59 @@ export const createInternalAdapter = (
 					})
 					.catch(() => 0);
 
+			const reservationSecrets = getSerialReservationSecrets();
+
+			// Under "serial", the deterministic primary key is truncated to 31 bits.
+			// Keying it with HMAC-SHA256 under every active server secret prevents
+			// offline collision grinding while preserving atomic single-use
+			// enforcement across secret rotation and rolling deployments.
+			let fullId: string;
+			let shortId: string | undefined;
+			let serialIds: string[] | null = null;
+			if (reservationSecrets.length > 0) {
+				const firstDigest = await createHMAC("SHA-256").sign(
+					reservationSecrets[0]!,
+					reservationInput,
+				);
+				[fullId, shortId] = encodeDeterministicIdCandidates(
+					new Uint8Array(firstDigest),
+					options,
+					{ adapter, model: "verification" },
+				);
+				if (/^-\d+$/.test(fullId)) {
+					const ids = [fullId];
+					for (const secret of reservationSecrets.slice(1)) {
+						const digest = await createHMAC("SHA-256").sign(
+							secret,
+							reservationInput,
+						);
+						const [derivedId] = encodeDeterministicIdCandidates(
+							new Uint8Array(digest),
+							options,
+							{ adapter, model: "verification" },
+						);
+						if (!ids.includes(derivedId)) {
+							ids.push(derivedId);
+						}
+					}
+					if (ids.length > 1) {
+						// Canonical ascending order avoids lock-order deadlocks across
+						// workers during rolling secret rotation.
+						ids.sort((a, b) => Number(a) - Number(b));
+						serialIds = ids;
+					}
+				}
+			} else {
+				const reservationDigest = await createHash("SHA-256").digest(
+					new TextEncoder().encode(reservationInput),
+				);
+				[fullId, shortId] = encodeDeterministicIdCandidates(
+					new Uint8Array(reservationDigest),
+					options,
+					{ adapter, model: "verification" },
+				);
+			}
+
 			// A column widened while short-id markers are still valid would
 			// otherwise accept the full id beside them.
 			if (shortId) {
@@ -2086,7 +2157,11 @@ export const createInternalAdapter = (
 			let reservationId = fullId;
 			const recordCreated = (
 				created: Awaited<ReturnType<typeof createMarker>> | null,
+				targetId: string,
 			) => {
+				if (targetId !== fullId) {
+					return;
+				}
 				if (created) {
 					reservationId = created.id;
 				} else if (shortId) {
@@ -2138,7 +2213,7 @@ export const createInternalAdapter = (
 					if (state === "collision") throw error;
 					if (state === "absent" && !isUniqueViolation(lastError)) throw error;
 					try {
-						recordCreated(await createMarker(id));
+						recordCreated(await createMarker(id), id);
 						return true;
 					} catch (retryError) {
 						lastError = retryError;
@@ -2147,31 +2222,67 @@ export const createInternalAdapter = (
 				if ((await checkOrReclaim()) === "taken") return false;
 				throw error;
 			};
-			try {
-				recordCreated(await createMarker(fullId));
-			} catch (error) {
-				// Only a column too narrow for the full id moves to the short id.
-				// No copy can have stored the full id there. After any other
-				// failure, such as a busy database, a concurrent copy may hold the
-				// full id, so reserving the short id could let both copies win.
-				if (shortId && isValueTooLong(error)) {
-					reservationId = shortId;
-					try {
-						await createMarker(shortId);
-					} catch (shortError) {
-						if (!(await createAfterFailure(shortId, shortError, [shortId]))) {
-							return false;
+
+			const rollbackCreated = async (createdIds: string[]) => {
+				for (const createdId of createdIds) {
+					await adapter
+						.deleteMany({
+							model: "verification",
+							where: [
+								{ field: "id", value: createdId },
+								{ field: "identifier", value: storedIdentifier },
+								{ field: "value", value: data.value },
+							],
+						})
+						.catch(() => 0);
+				}
+			};
+
+			if (serialIds) {
+				const createdIds: string[] = [];
+				try {
+					for (const id of serialIds) {
+						try {
+							recordCreated(await createMarker(id), id);
+						} catch (error) {
+							if (!(await createAfterFailure(id, error, [id]))) {
+								await rollbackCreated(createdIds);
+								return false;
+							}
 						}
+						createdIds.push(id);
 					}
-				} else if (
-					// MySQL without strict mode collides on the truncated short id.
-					!(await createAfterFailure(
-						fullId,
-						error,
-						shortId ? [fullId, shortId] : [fullId],
-					))
-				) {
-					return false;
+				} catch (error) {
+					await rollbackCreated(createdIds);
+					throw error;
+				}
+			} else {
+				try {
+					recordCreated(await createMarker(fullId), fullId);
+				} catch (error) {
+					// Only a column too narrow for the full id moves to the short id.
+					// No copy can have stored the full id there. After any other
+					// failure, such as a busy database, a concurrent copy may hold the
+					// full id, so reserving the short id could let both copies win.
+					if (shortId && isValueTooLong(error)) {
+						reservationId = shortId;
+						try {
+							await createMarker(shortId);
+						} catch (shortError) {
+							if (!(await createAfterFailure(shortId, shortError, [shortId]))) {
+								return false;
+							}
+						}
+					} else if (
+						// MySQL without strict mode collides on the truncated short id.
+						!(await createAfterFailure(
+							fullId,
+							error,
+							shortId ? [fullId, shortId] : [fullId],
+						))
+					) {
+						return false;
+					}
 				}
 			}
 

@@ -420,6 +420,7 @@ Most of the features of Better Auth will not work correctly.`,
 				: [],
 			generateId: generateIdFunc,
 			secret,
+			secretConfig,
 		}),
 		createAuthCookie: createCookieGetter(options),
 		async runMigrations() {

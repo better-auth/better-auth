@@ -116,6 +116,7 @@ export async function runPluginInit(context: AuthContext) {
 		hooks: dbHooks,
 		generateId: context.generateId,
 		secret: context.secret,
+		secretConfig: context.secretConfig,
 	});
 	context.options = options;
 }

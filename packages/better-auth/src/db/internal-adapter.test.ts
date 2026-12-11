@@ -4199,6 +4199,99 @@ describe("internal adapter test", async () => {
 				expect(markerB).not.toBeNull();
 				expect(markerA!.id).not.toBe(markerB!.id);
 			});
+
+			it("preserves serial reservations across secret rotation and cleans up all rotated rows on delete", async () => {
+				const oldSecret = "secret-v1-01234567890123456789012345678901";
+				const newSecret = "secret-v2-01234567890123456789012345678901";
+				const sharedDb = new DatabaseSync(":memory:");
+
+				const preRotationOpts = {
+					secret: oldSecret,
+					database: sharedDb,
+					advanced: { database: { generateId: "serial" as const } },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(preRotationOpts)).runMigrations();
+				const preRotationCtx = await init(preRotationOpts);
+				const rotatingCtx = await init({
+					secrets: [
+						{ version: 2, value: newSecret },
+						{ version: 1, value: oldSecret },
+					],
+					database: sharedDb,
+					advanced: { database: { generateId: "serial" as const } },
+				});
+				const postRotationCtx = await init({
+					secrets: [{ version: 2, value: newSecret }],
+					database: sharedDb,
+					advanced: { database: { generateId: "serial" as const } },
+				});
+
+				// 1. Existing pre-rotation marker blocks the rotated worker and rolls
+				// back any partial insert.
+				const preData = {
+					identifier: "reserve:before-rotation",
+					value: "lock",
+					expiresAt: new Date(Date.now() + 60_000),
+				};
+				expect(
+					await preRotationCtx.internalAdapter.reserveVerificationValue(
+						preData,
+					),
+				).toBe(true);
+				expect(
+					await rotatingCtx.internalAdapter.reserveVerificationValue(preData),
+				).toBe(false);
+				const preRows = await rotatingCtx.adapter.findMany({
+					model: "verification",
+					where: [{ field: "identifier", value: preData.identifier }],
+				});
+				expect(preRows).toHaveLength(1);
+
+				// 2. Concurrent rolling-deployment race between [old] and [new, old]
+				// yields exactly one winner.
+				const raceData = {
+					identifier: "reserve:rolling-race",
+					value: "lock",
+					expiresAt: new Date(Date.now() + 60_000),
+				};
+				const raceResults = await Promise.all([
+					preRotationCtx.internalAdapter.reserveVerificationValue(raceData),
+					rotatingCtx.internalAdapter.reserveVerificationValue(raceData),
+				]);
+				expect(raceResults.filter(Boolean)).toHaveLength(1);
+
+				// 3. Marker acquired during rotation blocks post-rotation workers, and
+				// deleteVerificationByIdentifier clears all rotated rows so a lock can
+				// be acquired again.
+				const transitionData = {
+					identifier: "reserve:during-rotation",
+					value: "lock",
+					expiresAt: new Date(Date.now() + 60_000),
+				};
+				expect(
+					await rotatingCtx.internalAdapter.reserveVerificationValue(
+						transitionData,
+					),
+				).toBe(true);
+				expect(
+					await postRotationCtx.internalAdapter.reserveVerificationValue(
+						transitionData,
+					),
+				).toBe(false);
+				await rotatingCtx.internalAdapter.deleteVerificationByIdentifier(
+					transitionData.identifier,
+				);
+				const remainingRows = await rotatingCtx.adapter.findMany({
+					model: "verification",
+					where: [{ field: "identifier", value: transitionData.identifier }],
+				});
+				expect(remainingRows).toHaveLength(0);
+				expect(
+					await postRotationCtx.internalAdapter.reserveVerificationValue(
+						transitionData,
+					),
+				).toBe(true);
+			});
 		});
 	});
 
