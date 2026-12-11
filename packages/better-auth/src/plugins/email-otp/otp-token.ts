@@ -32,7 +32,8 @@ export function unwrapRealStoredOTP(storedOtp: string): string {
 }
 
 function wrapRealStoredOTP(encodedOtp: string): string {
-	return encodedOtp.startsWith("$")
+	return encodedOtp.startsWith(DUMMY_OTP_PREFIX) ||
+		encodedOtp.startsWith(ESCAPED_REAL_OTP_PREFIX)
 		? `${ESCAPED_REAL_OTP_PREFIX}${encodedOtp}`
 		: encodedOtp;
 }

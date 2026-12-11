@@ -3998,4 +3998,58 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 		]);
 		expect(missingCodes).toEqual(existingCodes);
 	});
+
+	it("preserves built-in encrypted OTP storage format with versioned secrets", async () => {
+		let deliveredOtp = "";
+		const {
+			auth,
+			client: scopedClient,
+			testUser: existingUser,
+		} = await getTestInstance(
+			{
+				secrets: [
+					{
+						version: 1,
+						value: "old-secret-value-at-least-32-chars-long-1111",
+					},
+					{
+						version: 2,
+						value: "new-secret-value-at-least-32-chars-long-2222",
+					},
+				],
+				plugins: [
+					emailOTP({
+						storeOTP: "encrypted",
+						async sendVerificationOTP({ otp }) {
+							deliveredOtp = otp;
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [emailOTPClient()],
+				},
+			},
+		);
+
+		await scopedClient.emailOtp.sendVerificationOtp({
+			email: existingUser.email,
+			type: "sign-in",
+		});
+
+		const authCtx = await auth.$context;
+		const stored = await authCtx.internalAdapter.findVerificationValue(
+			`sign-in-otp-${existingUser.email}`,
+		);
+		expect(stored?.value.startsWith("$ba$")).toBe(true);
+		expect(stored?.value.startsWith("$real$:")).toBe(false);
+
+		const signInRes = await scopedClient.signIn.emailOtp({
+			email: existingUser.email,
+			otp: deliveredOtp,
+		});
+		expect(signInRes.error).toBeNull();
+		expect(signInRes.data?.token).toBeDefined();
+	});
 });
