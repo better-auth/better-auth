@@ -780,8 +780,7 @@ export async function runProjectionBatchTransaction<Result>(
 	}
 
 	throw createSCIMError("CONFLICT", {
-		detail:
-			"The SCIM projection subject changed concurrently; retry the request",
+		detail: "The SCIM projection state changed concurrently; retry the request",
 	});
 }
 
