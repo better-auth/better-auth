@@ -23,7 +23,7 @@ import type { OAuthClaimExtensionInput, OAuthOptions, Scope } from "./types";
 import type { OAuthClient } from "./types/oauth";
 
 const authServerBaseUrl = "http://localhost:3000";
-const rpBaseUrl = "http://localhost:5000";
+const rpBaseUrl = "https://rp.example.com";
 const providerId = "test";
 const redirectUri = `${rpBaseUrl}/api/auth/callback/${providerId}`;
 const state = "123";

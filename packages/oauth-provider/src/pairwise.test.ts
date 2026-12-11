@@ -1,5 +1,5 @@
 import { createAuthClient } from "better-auth/client";
-import { generateRandomString } from "better-auth/crypto";
+import { generateRandomString, makeSignature } from "better-auth/crypto";
 import {
 	authorizationCodeRequest,
 	createAuthorizationURL,
@@ -11,12 +11,13 @@ import { decodeJwt } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
+import type { SchemaClient, Scope } from "./types";
 import type { OAuthClient } from "./types/oauth";
 
 describe("pairwise subject identifiers", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
-	const rpBaseUrl = "http://localhost:5000";
-	const rpBaseUrl2 = "http://localhost:6000";
+	const rpBaseUrl = "https://rp-a.example.com";
+	const rpBaseUrl2 = "https://rp-b.example.com";
 	const validResource = "https://myapi.example.com";
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
@@ -307,7 +308,7 @@ describe("pairwise subject identifiers", async () => {
 
 describe("pairwise DCR validation", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
-	const rpBaseUrl = "http://localhost:5000";
+	const rpBaseUrl = "https://rp.example.com";
 	const redirectUri = `${rpBaseUrl}/api/auth/callback/test`;
 
 	it("should reject pairwise subject_type when pairwiseSecret not configured", async () => {
@@ -722,5 +723,199 @@ describe("pairwise client credentials introspection", async () => {
 			sub: machine.client_id,
 			client_id: machine.client_id,
 		});
+	});
+});
+
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg
+ */
+describe("pairwise sector host validation", async () => {
+	const baseURL = "http://localhost:4128";
+	const pairwiseSecret = "test-pairwise-secret-key-32chars!!";
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL,
+		plugins: [
+			jwt(),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				pairwiseSecret,
+				allowDynamicClientRegistration: true,
+				clientPrivileges: () => true,
+			}),
+		],
+	});
+	const { headers, user } = await signInWithTestUser();
+	const dcrClient = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	it.each([
+		[
+			"empty host (authority-free private-use URI)",
+			"com.example.app:/callback",
+		],
+		["localhost", "http://localhost:3000/callback"],
+		["IPv4 loopback", "http://127.0.0.1:8080/callback"],
+		["IPv6 loopback", "http://[::1]:8080/callback"],
+	])(
+		"rejects pairwise registration when redirect_uri has %s",
+		async (_label, badRedirectUri) => {
+			const dcrRes = await dcrClient.$fetch<OAuthClient>("/oauth2/register", {
+				method: "POST",
+				body: {
+					redirect_uris: [badRedirectUri],
+					application_type: "native",
+					subject_type: "pairwise",
+					token_endpoint_auth_method: "none",
+				},
+			});
+			expect(dcrRes.error?.status).toBe(400);
+			expect(dcrRes.error).toMatchObject({ error: "invalid_client_metadata" });
+
+			await expect(
+				auth.api.adminCreateOAuthClient({
+					headers,
+					body: {
+						redirect_uris: [badRedirectUri],
+						application_type: "native",
+						subject_type: "pairwise",
+					},
+				}),
+			).rejects.toMatchObject({
+				statusCode: 400,
+				body: expect.objectContaining({
+					error: "invalid_client_metadata",
+					error_description: expect.stringContaining("non-loopback host"),
+				}),
+			});
+		},
+	);
+
+	it("rejects updating a pairwise client to a loopback or empty-host redirect URI", async () => {
+		const created = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: ["https://rp.example.com/callback"],
+				application_type: "native",
+				subject_type: "pairwise",
+			},
+		});
+
+		await expect(
+			auth.api.updateOAuthClient({
+				headers,
+				body: {
+					client_id: created.client_id,
+					update: {
+						redirect_uris: ["http://127.0.0.1:8080/callback"],
+					},
+				},
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: expect.objectContaining({
+				error: "invalid_client_metadata",
+				error_description: expect.stringContaining("non-loopback host"),
+			}),
+		});
+
+		await expect(
+			auth.api.updateOAuthClient({
+				headers,
+				body: {
+					client_id: created.client_id,
+					update: {
+						redirect_uris: ["com.example.app:/callback"],
+					},
+				},
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: expect.objectContaining({
+				error: "invalid_client_metadata",
+				error_description: expect.stringContaining("non-loopback host"),
+			}),
+		});
+	});
+
+	it("allows unrelated updates on a legacy loopback pairwise client without rotating its subject", async () => {
+		const { adapter } = await auth.$context;
+		const legacyClientId = `legacy-loopback-${generateRandomString(8)}`;
+		await adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId: legacyClientId,
+				userId: user.id,
+				redirectUris: ["http://localhost:5000/callback"],
+				applicationType: "native",
+				tokenEndpointAuthMethod: "none",
+				grantTypes: ["authorization_code"],
+				responseTypes: ["code"],
+				subjectType: "pairwise",
+				skipConsent: true,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const partialUpdated = await auth.api.updateOAuthClient({
+			headers,
+			body: {
+				client_id: legacyClientId,
+				update: { client_name: "Renamed Legacy Client" },
+			},
+		});
+		expect(partialUpdated.client_name).toBe("Renamed Legacy Client");
+
+		const fullUpdated = await auth.api.updateOAuthClient({
+			headers,
+			body: {
+				client_id: legacyClientId,
+				update: {
+					client_name: "Renamed Legacy Client Again",
+					redirect_uris: ["http://localhost:5000/callback"],
+				},
+			},
+		});
+		expect(fullUpdated.client_name).toBe("Renamed Legacy Client Again");
+
+		const stored = await adapter.findOne<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: legacyClientId }],
+		});
+		expect(stored).not.toBeNull();
+		if (!stored) {
+			throw new Error("expected stored oauthClient row");
+		}
+		expect(stored.redirectUris).toEqual(["http://localhost:5000/callback"]);
+		expect(stored.subjectType).toBe("pairwise");
+
+		const { resolveSubjectIdentifier } = await import("./utils");
+		const sub = await resolveSubjectIdentifier(user.id, stored, {
+			loginPage: "/login",
+			consentPage: "/consent",
+			pairwiseSecret,
+		});
+		expect(sub).toBe(
+			await makeSignature(`localhost:5000.${user.id}`, pairwiseSecret),
+		);
+	});
+
+	it("throws when resolving a pairwise subject for a stored client with an empty redirect host", async () => {
+		const { resolveSubjectIdentifier } = await import("./utils");
+		await expect(
+			resolveSubjectIdentifier(
+				user.id,
+				{
+					clientId: "legacy-empty-host",
+					redirectUris: ["com.example.app:/callback"],
+					subjectType: "pairwise",
+				},
+				{ loginPage: "/login", consentPage: "/consent", pairwiseSecret },
+			),
+		).rejects.toThrow("no host");
 	});
 });

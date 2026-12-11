@@ -1,3 +1,4 @@
+import { matchSCIMMultiValuedPrimaryPath } from "./patch-path";
 import { stripSCIMCoreAttributePrefix } from "./resource-schema-registry";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -71,26 +72,6 @@ function isActivePath(path: unknown): boolean {
 	);
 }
 
-// Whitespace tolerance must match user-patch.ts's SCIM_VALUE_PATH/SCIM_PRIMARY_VALUE_PATH,
-// or a spaced-out filter bypasses normalization and fails boolean validation downstream.
-const MULTI_VALUED_PRIMARY_PATH_PATTERN =
-	/^(emails|phonenumbers|addresses|roles|entitlements)\s*(\[[^\]]*\])?(?:\s*\.\s*(primary))?$/i;
-
-/**
- * Matches a path targeting one of the multi-valued `primary` attributes,
- * with or without a `[type eq "..."]` filter. `targetsPrimary` is true only
- * when the path ends in `.primary`, in which case the operation value is the
- * primary value itself rather than a container that holds it.
- */
-function matchMultiValuedPrimaryPath(
-	path: unknown,
-): { targetsPrimary: boolean } | null {
-	if (typeof path !== "string") return null;
-	const stripped = stripSCIMCoreAttributePrefix("User", path.trim());
-	const match = MULTI_VALUED_PRIMARY_PATH_PATTERN.exec(stripped);
-	return match ? { targetsPrimary: Boolean(match[3]) } : null;
-}
-
 function isPathless(path: unknown): boolean {
 	return (
 		path === undefined || (typeof path === "string" && path.trim().length === 0)
@@ -103,7 +84,7 @@ function normalizePatchOperation(operation: unknown): unknown {
 		const value = normalizeSCIMStringBooleanValue(operation.value);
 		return value === operation.value ? operation : { ...operation, value };
 	}
-	const primaryMatch = matchMultiValuedPrimaryPath(operation.path);
+	const primaryMatch = matchSCIMMultiValuedPrimaryPath(operation.path);
 	if (primaryMatch) {
 		const value = primaryMatch.targetsPrimary
 			? normalizeSCIMStringBooleanValue(operation.value)

@@ -19,6 +19,7 @@ import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
 } from "../../utils/password";
+import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { safeCloneRequest } from "../../utils/request";
 import { formCsrfMiddleware } from "../middlewares/origin-check";
 import { createEmailVerificationToken } from "./email-verification";
@@ -217,7 +218,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				} = body;
 				const isValidEmail = z.email().safeParse(email);
 
-				if (!isValidEmail.success) {
+				if (!isValidEmail.success || isPlaceholderEmail(email)) {
 					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 				}
 

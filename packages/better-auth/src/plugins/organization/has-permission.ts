@@ -11,6 +11,22 @@ import type { OrganizationRole } from "./schema";
 
 const rolePermissionsSchema = z.record(z.string(), z.array(z.string()));
 
+function canonicalizePermissions(
+	data: Record<string, readonly string[]>,
+): string {
+	const normalized = Object.entries(data)
+		.map(
+			([resource, actions]) =>
+				[
+					resource,
+					[...new Set(actions)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+				] as const,
+		)
+		.filter(([, actions]) => actions.length > 0)
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	return JSON.stringify(normalized);
+}
+
 type ResolvedRoles = Map<string, Parameters<typeof hasPermissionFn>[1]>;
 
 /**
@@ -38,6 +54,15 @@ async function getRequestScopedRolesCache(
 	return roles;
 }
 
+export async function invalidateOrganizationRoleCache(
+	ctx: GenericEndpointContext,
+	options: HasPermissionBaseInput["options"],
+	organizationId: string,
+) {
+	const cache = await getRequestScopedRolesCache(ctx, options);
+	cache?.delete(organizationId);
+}
+
 export const hasPermission = async (
 	input: {
 		organizationId: string;
@@ -51,8 +76,10 @@ export const hasPermission = async (
 	} & HasPermissionBaseInput,
 	ctx: GenericEndpointContext,
 ) => {
+	const staticRoles: Parameters<typeof hasPermissionFn>[1] =
+		input.options.roles || defaultRoles;
 	const acRoles: Parameters<typeof hasPermissionFn>[1] = {
-		...(input.options.roles || defaultRoles),
+		...staticRoles,
 	};
 	const ac = input.options.ac;
 	if (
@@ -72,7 +99,6 @@ export const hasPermission = async (
 		return hasPermissionFn(input, cached);
 	}
 
-	// Load roles from database
 	const roles = await findAllPages<
 		Omit<OrganizationRole, "permission"> & { permission: string }
 	>(
@@ -91,6 +117,8 @@ export const hasPermission = async (
 				ctx.context.options.advanced?.database?.defaultFindManyLimit,
 		},
 	);
+	const seenDynamicSignatures = new Map<string, string>();
+	const conflictedRoles = new Set<string>();
 
 	for (const { role, permission: permissionsString } of roles) {
 		const permissions: unknown = JSON.parse(permissionsString);
@@ -108,8 +136,35 @@ export const hasPermission = async (
 			});
 		}
 
+		if (conflictedRoles.has(role)) {
+			continue;
+		}
+
+		const signature = canonicalizePermissions(result.data);
+		const previousSignature = seenDynamicSignatures.get(role);
+		if (previousSignature !== undefined) {
+			if (previousSignature === signature) {
+				continue;
+			}
+			conflictedRoles.add(role);
+			ctx.context.logger.error(
+				"[hasPermission] Conflicting duplicate definitions for role " + role,
+				{
+					organizationId: input.organizationId,
+					role,
+				},
+			);
+			if (staticRoles[role]) {
+				acRoles[role] = staticRoles[role];
+			} else {
+				delete acRoles[role];
+			}
+			continue;
+		}
+
+		seenDynamicSignatures.set(role, signature);
 		const merged: Record<string, readonly string[]> = {
-			...acRoles[role]?.statements,
+			...staticRoles[role]?.statements,
 		};
 		for (const [key, actions] of Object.entries(result.data)) {
 			merged[key] = [...new Set([...(merged[key] ?? []), ...actions])];

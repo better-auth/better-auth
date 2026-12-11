@@ -353,25 +353,6 @@ function getJwksCacheKey(client: SchemaClient<Scope[]>): string {
 	return `${client.clientDiscoveryId ?? "managed"}:${client.jwksUri ?? ""}`;
 }
 
-// WebCrypto reports an algorithm it does not implement as a `NotSupportedError`
-// DOMException, which the client only sees as a failed signature.
-function logUnsupportedAlgorithm(
-	ctx: GenericEndpointContext,
-	error: unknown,
-	algorithm: string | undefined,
-) {
-	if (
-		typeof error === "object" &&
-		error !== null &&
-		"name" in error &&
-		error.name === "NotSupportedError"
-	) {
-		ctx.context.logger.error(
-			`oauth-provider cannot verify ${algorithm} client assertions because this runtime's WebCrypto does not implement it`,
-		);
-	}
-}
-
 // RFC 7519 §4.1.4 allows leeway "usually no more than a few minutes". Raising
 // this cap later is compatible; lowering it would not be.
 const MAX_ASSERTION_CLOCK_TOLERANCE_SECONDS = 60;
@@ -1019,7 +1000,6 @@ export async function verifyClientAssertion(
 			verifyOpts,
 		));
 	} catch (verifyErr) {
-		logUnsupportedAlgorithm(ctx, verifyErr, header.alg);
 		// Only refetch JWKS on key-related errors (e.g., no matching key after
 		// rotation). Claim validation failures (expired, bad audience) should
 		// not trigger a refetch.
@@ -1039,8 +1019,7 @@ export async function verifyClientAssertion(
 						createLocalJWKSet(refreshed),
 						verifyOpts,
 					));
-				} catch (refreshedErr) {
-					logUnsupportedAlgorithm(ctx, refreshedErr, header.alg);
+				} catch {
 					throw new APIError(
 						"UNAUTHORIZED",
 						{

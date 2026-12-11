@@ -1,6 +1,8 @@
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
+import { parseCookies } from "better-auth/cookies";
 import { jwt } from "better-auth/plugins/jwt";
+import { organization } from "better-auth/plugins/organization";
 import { getTestInstance } from "better-auth/test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "../client";
@@ -827,5 +829,265 @@ describe("clientPrivileges client ID across owners", async () => {
 				clientId: client.client_id,
 			}),
 		);
+	});
+});
+
+describe("single session snapshot for OAuth client authority", () => {
+	it("passes the same session snapshot to clientPrivileges and clientReference and strips cookie-cache skew", async () => {
+		const observedPrivilegesSessions: unknown[] = [];
+		const observedReferenceSessions: unknown[] = [];
+		const observedPrivilegeCookies: (string | null)[] = [];
+		let lookupActiveMember: (
+			headers: Headers,
+		) => Promise<{ organizationId: string; role: string } | null> = async () =>
+			null;
+
+		const { auth, signInWithUser, cookieSetter } = await getTestInstance({
+			session: {
+				cookieCache: {
+					enabled: true,
+					maxAge: 300,
+				},
+			},
+			plugins: [
+				organization(),
+				jwt(),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					clientReference: ({ session }) => {
+						observedReferenceSessions.push(session);
+						return (
+							(session?.activeOrganizationId as string | undefined) ?? undefined
+						);
+					},
+					clientPrivileges: async ({ headers, session }) => {
+						observedPrivilegesSessions.push(session);
+						observedPrivilegeCookies.push(headers.get("cookie"));
+						if (!session?.activeOrganizationId) return false;
+						const member = await lookupActiveMember(headers);
+						return (
+							member?.organizationId === session.activeOrganizationId &&
+							member.role === "owner"
+						);
+					},
+				}),
+			],
+		});
+		lookupActiveMember = (reqHeaders) =>
+			auth.api.getActiveMember({ headers: reqHeaders });
+
+		const ownerUser = {
+			email: "snap-owner@test.com",
+			password: "test123456",
+			name: "Snap Owner",
+		};
+		const otherOwner = {
+			email: "other-owner@test.com",
+			password: "test123456",
+			name: "Other Owner",
+		};
+		const ownerSignUp = await auth.api.signUpEmail({ body: ownerUser });
+		await auth.api.signUpEmail({ body: otherOwner });
+
+		const { headers: otherHeaders } = await signInWithUser(
+			otherOwner.email,
+			otherOwner.password,
+		);
+		const orgB = await auth.api.createOrganization({
+			headers: otherHeaders,
+			body: { name: "Org B", slug: "org-b" },
+		});
+		if (!orgB) throw new Error("failed to create orgB");
+
+		const { headers } = await signInWithUser(
+			ownerUser.email,
+			ownerUser.password,
+		);
+		const orgA = await auth.api.createOrganization({
+			headers,
+			body: { name: "Org A", slug: "org-a" },
+		});
+		if (!orgA) throw new Error("failed to create orgA");
+
+		// Add snap-owner as plain member of orgB
+		await auth.api.addMember({
+			body: {
+				organizationId: orgB.id,
+				userId: ownerSignUp.user.id,
+				role: "member",
+			},
+		});
+
+		// Refresh session_data cookie while activeOrganizationId is orgA (owner)
+		const orgAHeaders = new Headers(headers);
+		await auth.api.setActiveOrganization({
+			headers: orgAHeaders,
+			body: { organizationId: orgA.id },
+		});
+		const orgASessionRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: orgAHeaders,
+			}),
+		);
+		cookieSetter(orgAHeaders)({ response: orgASessionRes });
+		const staleOrgACookie = `${orgAHeaders.get("cookie")!}; custom=a%3Bb`;
+		expect(parseCookies(staleOrgACookie).has("better-auth.session_data")).toBe(
+			true,
+		);
+
+		// Sanity check: while DB active org is orgA (owner), create succeeds,
+		// both callbacks receive the exact same session object reference,
+		// session_data is stripped, and unrelated encoded cookies stay verbatim.
+		observedPrivilegesSessions.length = 0;
+		observedReferenceSessions.length = 0;
+		observedPrivilegeCookies.length = 0;
+		const created = await auth.api.createOAuthClient({
+			headers: new Headers({ cookie: staleOrgACookie }),
+			body: { redirect_uris: ["https://rp.example.com/cb"] },
+		});
+		expect(created.reference_id).toBe(orgA.id);
+		expect(observedPrivilegesSessions).toHaveLength(1);
+		expect(observedReferenceSessions).toHaveLength(1);
+		expect(observedPrivilegesSessions[0]).toBe(observedReferenceSessions[0]);
+		expect(observedPrivilegeCookies[0]).not.toContain(
+			"better-auth.session_data",
+		);
+		expect(observedPrivilegeCookies[0]).toContain("custom=a%3Bb");
+
+		// Switch DB activeOrganizationId to orgB (where user is only "member"),
+		// then replay the stale orgA session_data cookie.
+		await auth.api.setActiveOrganization({
+			headers,
+			body: { organizationId: orgB.id },
+		});
+
+		await expect(
+			auth.api.createOAuthClient({
+				headers: new Headers({ cookie: staleOrgACookie }),
+				body: { redirect_uris: ["https://rp.example.com/cb-skew"] },
+			}),
+		).rejects.toMatchObject({ statusCode: 401 });
+	});
+
+	it("rejects the request if the stored session mutates while clientPrivileges runs", async () => {
+		let mutateDuringHook = false;
+		let orgBId = "";
+		let mutateSessionOrg: (sessionId: string) => Promise<void> = async () => {};
+
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				organization(),
+				jwt(),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					clientReference: ({ session }) =>
+						(session?.activeOrganizationId as string | undefined) ?? undefined,
+					clientPrivileges: async ({ session }) => {
+						if (mutateDuringHook && session) {
+							await mutateSessionOrg(session.id);
+						}
+						return true;
+					},
+				}),
+			],
+		});
+		mutateSessionOrg = async (sessionId) => {
+			const { adapter } = await auth.$context;
+			await adapter.update({
+				model: "session",
+				where: [{ field: "id", value: sessionId }],
+				update: { activeOrganizationId: orgBId },
+			});
+		};
+
+		const { headers } = await signInWithTestUser();
+		const orgA = await auth.api.createOrganization({
+			headers,
+			body: { name: "Concurrent Org A", slug: "concurrent-org-a" },
+		});
+		const orgB = await auth.api.createOrganization({
+			headers,
+			body: { name: "Concurrent Org B", slug: "concurrent-org-b" },
+		});
+		if (!orgA || !orgB) throw new Error("failed to create orgs");
+		orgBId = orgB.id;
+
+		await auth.api.setActiveOrganization({
+			headers,
+			body: { organizationId: orgA.id },
+		});
+
+		mutateDuringHook = true;
+		await expect(
+			auth.api.createOAuthClient({
+				headers,
+				body: { redirect_uris: ["https://rp.example.com/cb-concurrent"] },
+			}),
+		).rejects.toMatchObject({ statusCode: 401 });
+
+		const { adapter } = await auth.$context;
+		const createdClients = await adapter.findMany({
+			model: "oauthClient",
+			where: [],
+		});
+		expect(createdClients).toHaveLength(0);
+	});
+
+	it("rejects synthetic sessions created outside the session store on client management endpoints", async () => {
+		let syntheticUser: {
+			id: string;
+			email: string;
+			name: string;
+			emailVerified: boolean;
+			createdAt: Date;
+			updatedAt: Date;
+		} | null = null;
+
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				{
+					id: "synthetic-session-test",
+					hooks: {
+						before: [
+							{
+								matcher: (ctx) => Boolean(ctx.headers?.get("x-api-key")),
+								handler: createAuthMiddleware(async (ctx) => {
+									if (!syntheticUser) return;
+									ctx.context.session = {
+										user: syntheticUser,
+										session: {
+											id: "synthetic-session-id",
+											userId: syntheticUser.id,
+											token: "synthetic-api-key-token",
+											expiresAt: new Date(Date.now() + 60_000),
+											createdAt: new Date(),
+											updatedAt: new Date(),
+										},
+									};
+								}),
+							},
+						],
+					},
+				},
+				jwt(),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					clientPrivileges: () => true,
+				}),
+			],
+		});
+
+		const { user } = await signInWithTestUser();
+		syntheticUser = user;
+
+		await expect(
+			auth.api.createOAuthClient({
+				headers: new Headers({ "x-api-key": "test-key" }),
+				body: { redirect_uris: ["https://rp.example.com/cb-synthetic"] },
+			}),
+		).rejects.toMatchObject({ statusCode: 401 });
 	});
 });
