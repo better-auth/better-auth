@@ -1,3 +1,4 @@
+import { runWithEndpointContext } from "@better-auth/core/context";
 import { APIError } from "@better-auth/core/error";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { BetterAuthPlugin, User } from "better-auth";
@@ -35,6 +36,7 @@ declare module "@better-auth/core" {
 
 export const stripe = <O extends StripeOptions>(options: O) => {
 	const client = options.stripeClient;
+	const internalCustomerLinkWrites = new Set<string>();
 
 	const subscriptionEndpoints = {
 		upgradeSubscription: upgradeSubscription(options),
@@ -300,116 +302,149 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 										return;
 									}
 
-									try {
-										// Check if user customer already exists in Stripe by email
-										let stripeCustomer: Stripe.Customer | undefined;
-										try {
-											const result = await client.customers.search({
-												query: `email:"${escapeStripeSearchValue(user.email)}" AND -metadata["${customerMetadata.keys.customerType}"]:"organization"`,
-												limit: 1,
-											});
-											stripeCustomer = result.data[0];
-										} catch {
-											// Search API unavailable in some regions, so fall back to paginated list
-											ctx.context.logger.warn(
-												"Stripe customers.search failed, falling back to customers.list",
-											);
-											for await (const customer of client.customers.list({
-												email: user.email,
-												limit: 100,
-											})) {
-												if (
-													customer.metadata?.[
-														customerMetadata.keys.customerType
-													] !== "organization"
-												) {
-													stripeCustomer = customer;
-													break;
+									await ctx.context.runInBackgroundOrAwait(
+										runWithEndpointContext(ctx, async () => {
+											try {
+												// Check if user customer already exists in Stripe by email
+												let stripeCustomer: Stripe.Customer | undefined;
+												try {
+													const result = await client.customers.search({
+														query: `email:"${escapeStripeSearchValue(user.email)}" AND -metadata["${customerMetadata.keys.customerType}"]:"organization"`,
+														limit: 1,
+													});
+													stripeCustomer = result.data[0];
+												} catch {
+													// Search API unavailable in some regions, so fall back to paginated list
+													ctx.context.logger.warn(
+														"Stripe customers.search failed, falling back to customers.list",
+													);
+													for await (const customer of client.customers.list({
+														email: user.email,
+														limit: 100,
+													})) {
+														if (
+															customer.metadata?.[
+																customerMetadata.keys.customerType
+															] !== "organization"
+														) {
+															stripeCustomer = customer;
+															break;
+														}
+													}
 												}
-											}
-										}
 
-										// Reuse a customer matched by email only when the email is
-										// verified and it is not already associated with a
-										// different user. Otherwise create a new one.
-										if (stripeCustomer) {
-											const ownerId = customerMetadata.get(
-												stripeCustomer.metadata,
-											).userId;
-											const ownedByOther = !!ownerId && ownerId !== user.id;
-											if (ownedByOther || !user.emailVerified) {
-												stripeCustomer = undefined;
-											}
-										}
+												// Reuse a customer matched by email only when the email is
+												// verified and it is not already associated with a
+												// different user. Otherwise create a new one.
+												if (stripeCustomer) {
+													const ownerId = customerMetadata.get(
+														stripeCustomer.metadata,
+													).userId;
+													const ownedByOther = !!ownerId && ownerId !== user.id;
+													if (ownedByOther || !user.emailVerified) {
+														stripeCustomer = undefined;
+													}
+												}
 
-										// If user customer exists, link it to prevent duplicate creation
-										if (stripeCustomer) {
-											await ctx.context.internalAdapter.updateUser(user.id, {
-												stripeCustomerId: stripeCustomer.id,
-											});
-											await options.onCustomerCreate?.(
-												{
-													stripeCustomer,
-													user: {
-														...user,
-														stripeCustomerId: stripeCustomer.id,
-													},
-												},
-												ctx,
-											);
-											ctx.context.logger.info(
-												`Linked existing Stripe customer ${stripeCustomer.id} to user ${user.id}`,
-											);
-											return;
-										}
+												const hasLinkedCustomer = async () => {
+													const latestUser =
+														(await ctx.context.internalAdapter.findUserById(
+															user.id,
+														)) as (User & WithStripeCustomerId) | null;
+													return Boolean(latestUser?.stripeCustomerId);
+												};
 
-										// Create new Stripe customer
-										let extraCreateParams: Partial<Stripe.CustomerCreateParams> =
-											{};
-										if (options.getCustomerCreateParams) {
-											extraCreateParams = await options.getCustomerCreateParams(
-												user,
-												ctx,
-											);
-										}
+												const linkCustomerId = async (customerId: string) => {
+													if (await hasLinkedCustomer()) {
+														return false;
+													}
+													const linkKey = `${user.id}:${customerId}`;
+													internalCustomerLinkWrites.add(linkKey);
+													try {
+														await ctx.context.internalAdapter.updateUser(
+															user.id,
+															{
+																stripeCustomerId: customerId,
+															},
+														);
+														return true;
+													} finally {
+														internalCustomerLinkWrites.delete(linkKey);
+													}
+												};
 
-										const params = defu(
-											{
-												email: user.email,
-												name: user.name,
-												metadata: customerMetadata.set(
+												// If user customer exists, link it to prevent duplicate creation
+												if (stripeCustomer) {
+													const linked = await linkCustomerId(
+														stripeCustomer.id,
+													);
+													if (!linked) return;
+													await options.onCustomerCreate?.(
+														{
+															stripeCustomer,
+															user: {
+																...user,
+																stripeCustomerId: stripeCustomer.id,
+															},
+														},
+														ctx,
+													);
+													ctx.context.logger.info(
+														`Linked existing Stripe customer ${stripeCustomer.id} to user ${user.id}`,
+													);
+													return;
+												}
+
+												if (await hasLinkedCustomer()) {
+													return;
+												}
+
+												// Create new Stripe customer
+												let extraCreateParams: Partial<Stripe.CustomerCreateParams> =
+													{};
+												if (options.getCustomerCreateParams) {
+													extraCreateParams =
+														await options.getCustomerCreateParams(user, ctx);
+												}
+
+												const params = defu(
 													{
-														userId: user.id,
-														customerType: "user",
+														email: user.email,
+														name: user.name,
+														metadata: customerMetadata.set(
+															{
+																userId: user.id,
+																customerType: "user",
+															},
+															extraCreateParams?.metadata,
+														),
 													},
-													extraCreateParams?.metadata,
-												),
-											},
-											extraCreateParams,
-										);
-										stripeCustomer = await client.customers.create(params);
-										await ctx.context.internalAdapter.updateUser(user.id, {
-											stripeCustomerId: stripeCustomer.id,
-										});
-										await options.onCustomerCreate?.(
-											{
-												stripeCustomer,
-												user: {
-													...user,
-													stripeCustomerId: stripeCustomer.id,
-												},
-											},
-											ctx,
-										);
-										ctx.context.logger.info(
-											`Created new Stripe customer ${stripeCustomer.id} for user ${user.id}`,
-										);
-									} catch (e: any) {
-										ctx.context.logger.error(
-											`Failed to create or link Stripe customer: ${e.message}`,
-											e,
-										);
-									}
+													extraCreateParams,
+												);
+												stripeCustomer = await client.customers.create(params);
+												const linked = await linkCustomerId(stripeCustomer.id);
+												if (!linked) return;
+												await options.onCustomerCreate?.(
+													{
+														stripeCustomer,
+														user: {
+															...user,
+															stripeCustomerId: stripeCustomer.id,
+														},
+													},
+													ctx,
+												);
+												ctx.context.logger.info(
+													`Created new Stripe customer ${stripeCustomer.id} for user ${user.id}`,
+												);
+											} catch (e: any) {
+												ctx.context.logger.error(
+													`Failed to create or link Stripe customer: ${e.message}`,
+													e,
+												);
+											}
+										}),
+									);
 								},
 							},
 							update: {
@@ -420,39 +455,54 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 									)
 										return;
 
-									try {
-										// Get the user from the database to check if email actually changed
-										// The 'user' parameter here is the freshly updated user
-										// We need to check if the Stripe customer's email matches
-										const stripeCustomer = await client.customers.retrieve(
-											user.stripeCustomerId,
-										);
-
-										// Check if customer was deleted
-										if (stripeCustomer.deleted) {
-											ctx.context.logger.warn(
-												`Stripe customer ${user.stripeCustomerId} was deleted, cannot update email`,
-											);
-											return;
-										}
-
-										// If Stripe customer email doesn't match the user's current email, update it
-										if (stripeCustomer.email !== user.email) {
-											await client.customers.update(user.stripeCustomerId, {
-												email: user.email,
-											});
-											ctx.context.logger.info(
-												`Updated Stripe customer email from ${stripeCustomer.email} to ${user.email}`,
-											);
-										}
-									} catch (e: any) {
-										// Ignore errors - this is a best-effort sync
-										// Email might have been deleted or Stripe customer might not exist
-										ctx.context.logger.error(
-											`Failed to sync email to Stripe customer: ${e.message}`,
-											e,
-										);
+									if (
+										internalCustomerLinkWrites.has(
+											`${user.id}:${user.stripeCustomerId}`,
+										)
+									) {
+										return;
 									}
+
+									await ctx.context.runInBackgroundOrAwait(
+										runWithEndpointContext(ctx, async () => {
+											try {
+												// Get the user from the database to check if email actually changed
+												// The 'user' parameter here is the freshly updated user
+												// We need to check if the Stripe customer's email matches
+												const stripeCustomer = await client.customers.retrieve(
+													user.stripeCustomerId!,
+												);
+
+												// Check if customer was deleted
+												if (stripeCustomer.deleted) {
+													ctx.context.logger.warn(
+														`Stripe customer ${user.stripeCustomerId} was deleted, cannot update email`,
+													);
+													return;
+												}
+
+												// If Stripe customer email doesn't match the user's current email, update it
+												if (stripeCustomer.email !== user.email) {
+													await client.customers.update(
+														user.stripeCustomerId!,
+														{
+															email: user.email,
+														},
+													);
+													ctx.context.logger.info(
+														`Updated Stripe customer email from ${stripeCustomer.email} to ${user.email}`,
+													);
+												}
+											} catch (e: any) {
+												// Ignore errors - this is a best-effort sync
+												// Email might have been deleted or Stripe customer might not exist
+												ctx.context.logger.error(
+													`Failed to sync email to Stripe customer: ${e.message}`,
+													e,
+												);
+											}
+										}),
+									);
 								},
 							},
 						},

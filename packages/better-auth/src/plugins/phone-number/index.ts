@@ -112,6 +112,25 @@ export const phoneNumber = (options?: PhoneNumberOptions | undefined) => {
 		hooks: {
 			before: [
 				{
+					matcher: (ctx) => ctx.path === "/sign-up/email",
+					handler: createAuthMiddleware(async (ctx) => {
+						const rawPhone = ctx.body?.[opts.phoneNumber];
+						if (rawPhone) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_CANNOT_BE_SET,
+							);
+						}
+						// Match the database hook's empty-string normalization before
+						// generic sign-up branches on email existence. `runBeforeHooks`
+						// merges returned `context.body` with `defu`, which cannot clear
+						// an existing key, so clear it on `ctx.body` directly.
+						if (rawPhone === "" && ctx.body && typeof ctx.body === "object") {
+							delete (ctx.body as Record<string, unknown>)[opts.phoneNumber];
+						}
+					}),
+				},
+				{
 					matcher: (ctx) =>
 						// Block phone number changes except disassociation (when phoneNumber is null)
 						ctx.path === "/update-user" && ctx.body?.phoneNumber != null,

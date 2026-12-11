@@ -129,9 +129,11 @@ export type UserWriteOptions = {
  * The outcome of `InternalAdapter.verifyVerificationValue`.
  *
  * - `"verified"`: the guess matched.
- * - `"invalid"`: the guess was compared and did not match.
+ * - `"invalid"`: the guess did not match, or the stored code was expired and
+ *   either had no remaining attempts or did not match.
  * - `"missing"`: no code is stored.
- * - `"expired"`: the stored code expired.
+ * - `"expired"`: the guess matched a stored code that had expired (with
+ *   remaining attempt budget).
  * - `"exhausted"`: every allowed attempt was used. The code stays stored, so
  *   later attempts are refused until it expires or is replaced.
  * - `"superseded"`: another request consumed or replaced the code during

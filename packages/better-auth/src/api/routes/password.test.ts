@@ -838,4 +838,65 @@ describe("resetPassword when account.create.before vetoes credential creation", 
 			await ctx.internalAdapter.findCredentialAccount(user.id),
 		).not.toBeNull();
 	});
+
+	it("enforces the generic response timing floor for existing and missing emails", async () => {
+		const { auth, testUser } = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				async sendResetPassword() {},
+			},
+		});
+
+		const startExisting = Date.now();
+		const existingRes = await auth.api.requestPasswordReset({
+			body: { email: testUser.email, redirectTo: "/reset" },
+		});
+		const elapsedExisting = Date.now() - startExisting;
+
+		const startMissing = Date.now();
+		const missingRes = await auth.api.requestPasswordReset({
+			body: { email: "missing-reset@example.com", redirectTo: "/reset" },
+		});
+		const elapsedMissing = Date.now() - startMissing;
+
+		expect(existingRes.status).toBe(true);
+		expect(missingRes.status).toBe(true);
+		expect(elapsedExisting).toBeGreaterThanOrEqual(450);
+		expect(elapsedMissing).toBeGreaterThanOrEqual(450);
+	});
+
+	it("rejects malformed redirectTo identically before branching on user existence", async () => {
+		const sendResetPassword = vi.fn();
+		const { auth, testUser } = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				sendResetPassword,
+			},
+		});
+		const ctx = await auth.$context;
+		const malformedRedirect = "/reset?\uD800";
+
+		const existingErr = await auth.api
+			.requestPasswordReset({
+				body: { email: testUser.email, redirectTo: malformedRedirect },
+			})
+			.catch((e) => e);
+		const missingErr = await auth.api
+			.requestPasswordReset({
+				body: {
+					email: "missing-surrogate@example.com",
+					redirectTo: malformedRedirect,
+				},
+			})
+			.catch((e) => e);
+
+		expect(existingErr?.statusCode).toBe(400);
+		expect(missingErr?.statusCode).toBe(400);
+		expect(existingErr?.body?.code).toBe("INVALID_REDIRECT_URL");
+		expect(missingErr?.body?.code).toBe("INVALID_REDIRECT_URL");
+		expect(sendResetPassword).not.toHaveBeenCalled();
+		expect(await ctx.adapter.findMany({ model: "verification" })).toHaveLength(
+			0,
+		);
+	});
 });

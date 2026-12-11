@@ -1514,3 +1514,208 @@ describe("sign-up reserved placeholder email guard", async () => {
 		).toBeNull();
 	});
 });
+
+describe("sign-up generic response timing, validation, and normalization", async () => {
+	it("enforces the timing floor across generic sign-up persistence and after-transaction delivery", async () => {
+		const sendVerificationEmail = vi.fn(async () => {});
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "floor-signup@example.com";
+		const startNew = Date.now();
+		await auth.api.signUpEmail({
+			body: { email, password: "password123", name: "Floor User" },
+		});
+		const elapsedNew = Date.now() - startNew;
+
+		const startDuplicate = Date.now();
+		await auth.api.signUpEmail({
+			body: { email, password: "password123", name: "Floor User" },
+		});
+		const elapsedDuplicate = Date.now() - startDuplicate;
+
+		expect(elapsedNew).toBeGreaterThanOrEqual(450);
+		expect(elapsedDuplicate).toBeGreaterThanOrEqual(450);
+		expect(sendVerificationEmail).toHaveBeenCalledTimes(1);
+	});
+
+	it("rejects malformed callbackURL identically for new and existing emails", async () => {
+		const sendVerificationEmail = vi.fn(async () => {});
+		const { auth, testUser } = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				requireEmailVerification: true,
+			},
+			emailVerification: {
+				sendOnSignUp: true,
+				sendVerificationEmail,
+			},
+		});
+		sendVerificationEmail.mockClear();
+		const malformedCallback = "/welcome?\uD800";
+
+		const existingErr = await auth.api
+			.signUpEmail({
+				body: {
+					email: testUser.email,
+					password: "password123",
+					name: "Existing",
+					callbackURL: malformedCallback,
+				},
+			})
+			.catch((e) => e);
+		const newErr = await auth.api
+			.signUpEmail({
+				body: {
+					email: "new-surrogate@example.com",
+					password: "password123",
+					name: "New",
+					callbackURL: malformedCallback,
+				},
+			})
+			.catch((e) => e);
+
+		expect(existingErr?.statusCode).toBe(400);
+		expect(newErr?.statusCode).toBe(400);
+		expect(existingErr?.body?.code).toBe("INVALID_CALLBACK_URL");
+		expect(newErr?.body?.code).toBe("INVALID_CALLBACK_URL");
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail("new-surrogate@example.com"),
+		).toBeNull();
+	});
+
+	it("returns generic response when user.create.before vetoes in generic mode", async () => {
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							async before(user) {
+								if (user.email === "vetoed-generic@example.com") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const created = await auth.api.signUpEmail({
+			body: {
+				email: "allowed-generic@example.com",
+				password: "password123",
+				name: "Allowed",
+			},
+		});
+		const vetoed = await auth.api.signUpEmail({
+			body: {
+				email: "vetoed-generic@example.com",
+				password: "password123",
+				name: "Vetoed",
+			},
+		});
+
+		expect(vetoed.token).toBeNull();
+		expect(Object.keys(vetoed.user)).toEqual(Object.keys(created.user));
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail("vetoed-generic@example.com"),
+		).toBeNull();
+	});
+
+	it("recovers from concurrent duplicate-email unique violations in both generic and standard modes", async () => {
+		const onExistingUserSignUp = vi.fn(async () => {});
+		const { auth: genericAuth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+					onExistingUserSignUp,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const genericEmail = "race-generic@example.com";
+		const [g1, g2] = await Promise.all([
+			genericAuth.api.signUpEmail({
+				body: {
+					email: genericEmail,
+					password: "password123",
+					name: "Race A",
+				},
+			}),
+			genericAuth.api.signUpEmail({
+				body: {
+					email: genericEmail,
+					password: "password456",
+					name: "Race B",
+				},
+			}),
+		]);
+
+		expect(g1.token).toBeNull();
+		expect(g2.token).toBeNull();
+		expect(Object.keys(g1.user)).toEqual(Object.keys(g2.user));
+		expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
+
+		const { auth: standardAuth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: false,
+					autoSignIn: true,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const standardEmail = "race-standard@example.com";
+		const results = await Promise.allSettled([
+			standardAuth.api.signUpEmail({
+				body: {
+					email: standardEmail,
+					password: "password123",
+					name: "Race A",
+				},
+			}),
+			standardAuth.api.signUpEmail({
+				body: {
+					email: standardEmail,
+					password: "password456",
+					name: "Race B",
+				},
+			}),
+		]);
+
+		const fulfilled = results.filter((r) => r.status === "fulfilled");
+		const rejected = results.filter((r) => r.status === "rejected");
+		expect(fulfilled).toHaveLength(1);
+		expect(rejected).toHaveLength(1);
+		expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+			statusCode: 422,
+			body: {
+				code: BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL.code,
+			},
+		});
+	});
+});

@@ -1090,5 +1090,116 @@ describe("stripe customer", () => {
 
 			expect(stripeMock.customers.create).toHaveBeenCalledTimes(1);
 		});
+
+		test("defers Stripe customer creation via backgroundTasks, avoids redundant retrieve, and preserves an already-linked customer", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const backgroundTasks: Promise<unknown>[] = [];
+			let createFinished = false;
+			let resolveCreate!: () => void;
+			const createGate = new Promise<void>((resolve) => {
+				resolveCreate = resolve;
+			});
+
+			stripeMock.customers.create.mockImplementationOnce(async () => {
+				await Promise.race([
+					createGate,
+					new Promise((resolve) => setTimeout(resolve, 250)),
+				]);
+				createFinished = true;
+				return {
+					id: "cus_bg_123",
+					email: "bg-signup@example.com",
+				};
+			});
+
+			const { client, auth } = await getTestInstance(
+				{
+					database: memory,
+					advanced: {
+						backgroundTasks: {
+							handler: (promise: Promise<unknown>) => {
+								backgroundTasks.push(promise);
+							},
+						},
+					},
+					plugins: [stripe(stripeOptions)],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+
+			const userRes = await client.signUp.email(
+				{
+					email: "bg-signup@example.com",
+					password: "password",
+					name: "BG User",
+				},
+				{ throw: true },
+			);
+
+			// Sign-up returned before the deferred Stripe customer creation resolved.
+			expect(createFinished).toBe(false);
+			expect(backgroundTasks.length).toBeGreaterThan(0);
+
+			resolveCreate();
+			await Promise.all(backgroundTasks);
+
+			const ctx = await auth.$context;
+			const persisted = await ctx.adapter.findOne<
+				User & { stripeCustomerId?: string }
+			>({
+				model: "user",
+				where: [{ field: "id", value: userRes.user.id }],
+			});
+			expect(persisted?.stripeCustomerId).toBe("cus_bg_123");
+			expect(stripeMock.customers.retrieve).not.toHaveBeenCalled();
+
+			// If another flow already links stripeCustomerId while background creation
+			// is still running, the background hook does not overwrite it.
+			backgroundTasks.length = 0;
+			let releaseRace!: () => void;
+			const raceGate = new Promise<void>((resolve) => {
+				releaseRace = resolve;
+			});
+			stripeMock.customers.create.mockImplementationOnce(async () => {
+				await Promise.race([
+					raceGate,
+					new Promise((resolve) => setTimeout(resolve, 250)),
+				]);
+				return {
+					id: "cus_bg_stale",
+					email: "bg-race@example.com",
+				};
+			});
+
+			const racedRes = await client.signUp.email(
+				{
+					email: "bg-race@example.com",
+					password: "password",
+					name: "Race User",
+				},
+				{ throw: true },
+			);
+			await ctx.adapter.update({
+				model: "user",
+				where: [{ field: "id", value: racedRes.user.id }],
+				update: { stripeCustomerId: "cus_upgrade_winner" },
+			});
+			releaseRace();
+			await Promise.all(backgroundTasks);
+
+			const afterRace = await ctx.adapter.findOne<
+				User & { stripeCustomerId?: string }
+			>({
+				model: "user",
+				where: [{ field: "id", value: racedRes.user.id }],
+			});
+			expect(afterRace?.stripeCustomerId).toBe("cus_upgrade_winner");
+		});
 	});
 });

@@ -3785,4 +3785,217 @@ describe("email OTP issuance vetoed by a verification hook", () => {
 		expect(await free.json()).toEqual(await taken.json());
 		expect(sendVerificationOTP).not.toHaveBeenCalled();
 	});
+
+	it("returns identical pre-proof error-code sequences for existing and missing emails", async () => {
+		const sendVerificationOTP = vi.fn(async () => {});
+		const {
+			client: scopedClient,
+			auth,
+			testUser: existingUser,
+		} = await getTestInstance(
+			{
+				plugins: [
+					emailOTP({
+						sendVerificationOTP,
+						disableSignUp: true,
+						allowedAttempts: 2,
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [emailOTPClient()],
+				},
+			},
+		);
+
+		const missingEmail = "missing-attempts@example.com";
+		await scopedClient.emailOtp.sendVerificationOtp({
+			email: existingUser.email,
+			type: "sign-in",
+		});
+		await scopedClient.emailOtp.sendVerificationOtp({
+			email: missingEmail,
+			type: "sign-in",
+		});
+
+		// Server-only lookup must never expose a dummy code for a missing user.
+		const dummyLookup = await auth.api.getVerificationOTP({
+			query: { email: missingEmail, type: "sign-in" },
+		});
+		expect(dummyLookup.otp).toBeNull();
+
+		const collectCodes = async (email: string) => {
+			const codes: Array<{ status?: number; code?: string }> = [];
+			for (let i = 0; i < 3; i++) {
+				const res = await scopedClient.emailOtp.checkVerificationOtp({
+					email,
+					type: "sign-in",
+					otp: `00000${i}`,
+				});
+				codes.push({ status: res.error?.status, code: res.error?.code });
+			}
+			return codes;
+		};
+
+		const existingSeq = await collectCodes(existingUser.email);
+		const missingSeq = await collectCodes(missingEmail);
+
+		expect(existingSeq).toEqual([
+			{ status: 400, code: "INVALID_OTP" },
+			{ status: 400, code: "INVALID_OTP" },
+			{ status: 403, code: "TOO_MANY_ATTEMPTS" },
+		]);
+		expect(missingSeq).toEqual(existingSeq);
+	});
+
+	it("returns INVALID_OTP for a wrong guess on an expired OTP and OTP_EXPIRED for the matching OTP", async () => {
+		let issuedOtp = "";
+		const { client: scopedClient, testUser: existingUser } =
+			await getTestInstance(
+				{
+					plugins: [
+						emailOTP({
+							async sendVerificationOTP({ otp }) {
+								issuedOtp = otp;
+							},
+							expiresIn: 5,
+							allowedAttempts: 3,
+						}),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [emailOTPClient()],
+					},
+				},
+			);
+
+		vi.useFakeTimers();
+		try {
+			await scopedClient.emailOtp.sendVerificationOtp({
+				email: existingUser.email,
+				type: "sign-in",
+			});
+			await vi.advanceTimersByTimeAsync(10_000);
+
+			const wrongRes = await scopedClient.emailOtp.checkVerificationOtp({
+				email: existingUser.email,
+				type: "sign-in",
+				otp: issuedOtp === "000000" ? "111111" : "000000",
+			});
+			expect(wrongRes.error?.code).toBe("INVALID_OTP");
+
+			const matchingRes = await scopedClient.emailOtp.checkVerificationOtp({
+				email: existingUser.email,
+				type: "sign-in",
+				otp: issuedOtp,
+			});
+			expect(matchingRes.error?.code).toBe("OTP_EXPIRED");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not send a sign-up verification OTP on duplicate generic sign-up", async () => {
+		const sendVerificationOTP = vi.fn(async () => {});
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				plugins: [
+					emailOTP({
+						sendVerificationOTP,
+						sendVerificationOnSignUp: true,
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "dup-otp-signup@example.com";
+		await auth.api.signUpEmail({
+			body: { email, password: "password123", name: "First" },
+		});
+		expect(sendVerificationOTP).toHaveBeenCalledTimes(1);
+
+		await auth.api.signUpEmail({
+			body: { email, password: "password123", name: "Duplicate" },
+		});
+		expect(sendVerificationOTP).toHaveBeenCalledTimes(1);
+	});
+
+	it("resets attempts identically on resend when resendStrategy is reuse and storeOTP is hashed", async () => {
+		const sendVerificationOTP = vi.fn(async () => {});
+		const { client: scopedClient, testUser: existingUser } =
+			await getTestInstance(
+				{
+					plugins: [
+						emailOTP({
+							sendVerificationOTP,
+							disableSignUp: true,
+							resendStrategy: "reuse",
+							storeOTP: "hashed",
+							allowedAttempts: 3,
+						}),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [emailOTPClient()],
+					},
+				},
+			);
+
+		const missingEmail = "hashed-reuse-missing@example.com";
+		const runSequence = async (email: string) => {
+			await scopedClient.emailOtp.sendVerificationOtp({
+				email,
+				type: "sign-in",
+			});
+			const first = await scopedClient.emailOtp.checkVerificationOtp({
+				email,
+				type: "sign-in",
+				otp: "000001",
+			});
+			const second = await scopedClient.emailOtp.checkVerificationOtp({
+				email,
+				type: "sign-in",
+				otp: "000002",
+			});
+			await scopedClient.emailOtp.sendVerificationOtp({
+				email,
+				type: "sign-in",
+			});
+			const third = await scopedClient.emailOtp.checkVerificationOtp({
+				email,
+				type: "sign-in",
+				otp: "000003",
+			});
+			const fourth = await scopedClient.emailOtp.checkVerificationOtp({
+				email,
+				type: "sign-in",
+				otp: "000004",
+			});
+			return [
+				first.error?.code,
+				second.error?.code,
+				third.error?.code,
+				fourth.error?.code,
+			];
+		};
+
+		const existingCodes = await runSequence(existingUser.email);
+		const missingCodes = await runSequence(missingEmail);
+
+		expect(existingCodes).toEqual([
+			"INVALID_OTP",
+			"INVALID_OTP",
+			"INVALID_OTP",
+			"INVALID_OTP",
+		]);
+		expect(missingCodes).toEqual(existingCodes);
+	});
 });
