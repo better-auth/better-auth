@@ -132,7 +132,9 @@ async function revealClientSecret(
  * Parses a stored `oidcConfig` value. With `decryptSecret`, the client secret
  * is decrypted; otherwise it is left out, so callers that only build an
  * authorization URL or compare provider references never call a custom
- * `decrypt` function.
+ * `decrypt` function. It is also left out for `private_key_jwt`, whose token
+ * request never sends it, so a secret kept from an earlier method cannot
+ * block sign-in.
  */
 export async function readOIDCConfig(
 	context: SecretContext,
@@ -146,7 +148,8 @@ export async function readOIDCConfig(
 	const config = safeJsonParse<StoredOIDCConfig>(stored);
 	if (!config) return null;
 	const { clientSecret, ...rest } = config;
-	if (!decryptSecret) return rest;
+	if (!decryptSecret || rest.tokenEndpointAuthentication === "private_key_jwt")
+		return rest;
 	const revealed = await revealClientSecret(
 		context,
 		options,

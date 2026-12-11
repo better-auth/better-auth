@@ -1,6 +1,7 @@
 import { betterFetch } from "@better-fetch/fetch";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { getTestInstance } from "better-auth/test";
+import { exportJWK, generateKeyPair } from "jose";
 import { OAuth2Server } from "oauth2-mock-server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sso } from ".";
@@ -391,6 +392,70 @@ describe("storeClientSecret", () => {
 		expect(unreadable?.[0]).toContain('"retired-key-provider"');
 		// An error name has no spaces; the logged cause must be the message.
 		expect(unreadable?.[0]).toMatch(/\(\S+ .+\)$/);
+	});
+
+	it("signs in with private_key_jwt without reading a secret left from client_secret_basic", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		const { privateKey } = await generateKeyPair("RS256", {
+			extractable: true,
+		});
+		const privateKeyJwk = await exportJWK(privateKey);
+		let resolvedKeys = 0;
+		const resolvePrivateKey: SSOOptions["resolvePrivateKey"] = async ({
+			keyId,
+		}) => {
+			resolvedKeys++;
+			return { privateKeyJwk, kid: keyId, algorithm: "RS256" };
+		};
+		const encrypt = (secret: string) => `kms:${secret}`;
+		const instance = await createInstance(db, {
+			storeClientSecret: { encrypt, decrypt: (stored) => stored },
+			resolvePrivateKey,
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "switched-provider",
+				oidcConfig: oidcConfig("unused-client-secret"),
+			},
+			headers,
+		});
+		await instance.auth.api.updateSSOProvider({
+			body: {
+				providerId: "switched-provider",
+				oidcConfig: {
+					tokenEndpointAuthentication: "private_key_jwt",
+					privateKeyId: "switched-key",
+					privateKeyAlgorithm: "RS256",
+				},
+			},
+			headers,
+		});
+		expect(
+			JSON.parse(storedOIDCConfig(db, "switched-provider")).clientSecret,
+		).toMatchObject({ codec: "custom" });
+
+		const failing = await createInstance(
+			db,
+			{
+				storeClientSecret: {
+					encrypt,
+					decrypt: () => {
+						throw new Error("KMS key removed");
+					},
+				},
+				resolvePrivateKey,
+			},
+			{ disableTestUser: true },
+		);
+		expect(await signInThroughProvider(failing, "switched-provider")).toContain(
+			"/dashboard",
+		);
+		expect(resolvedKeys).toBe(1);
+		expect(tokenRequestSecrets).toEqual([]);
 	});
 
 	it("keeps encrypted secrets readable after encryption is turned off", async () => {
