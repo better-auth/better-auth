@@ -5113,6 +5113,20 @@ describe("organization additionalFields with returned: false", async () => {
 		expect("role" in full!.invitations[0]!).toBe(false);
 		expect(full?.members.some((m) => "role" in m)).toBe(false);
 
+		const ownRole = await roleAuth.api.getActiveMemberRole({
+			query: { organizationId: org!.id },
+			headers: plain.headers,
+		});
+		expect("role" in ownRole).toBe(false);
+		const otherRole = await roleAuth.api.getActiveMemberRole({
+			query: {
+				organizationId: org!.id,
+				userId: admin.user.id,
+			},
+			headers: plain.headers,
+		});
+		expect("role" in otherRole).toBe(false);
+
 		const invitee = await signInVerified(inviteeEmail);
 		await roleAuth.api.acceptInvitation({
 			body: { invitationId: adminInvitation.id },

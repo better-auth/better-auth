@@ -1198,9 +1198,12 @@ export const getActiveMemberRole = <O extends OrganizationOptions>(
 				);
 			}
 			if (!ctx.query?.userId) {
-				return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>({
-					role: isMember.role,
-				});
+				return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>(
+					filterOutputFields(
+						{ role: isMember.role },
+						options?.schema?.member?.additionalFields,
+					),
+				);
 			}
 			const userIdToGetRole = ctx.query?.userId;
 			const member = await adapter.findMemberByOrgId({
@@ -1214,8 +1217,11 @@ export const getActiveMemberRole = <O extends OrganizationOptions>(
 				);
 			}
 
-			return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>({
-				role: member.role,
-			});
+			return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>(
+				filterOutputFields(
+					{ role: member.role },
+					options?.schema?.member?.additionalFields,
+				),
+			);
 		},
 	);
