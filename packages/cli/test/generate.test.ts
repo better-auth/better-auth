@@ -3263,8 +3263,8 @@ describe("Prisma scalar list fields by provider", () => {
 			options,
 		});
 
-		expect(schema.code).toMatch(/tags\s+String\s*\n/);
-		expect(schema.code).toMatch(/scores\s+String\s*\n/);
+		expect(schema.code).toMatch(/tags\s+String(?:\s+@db\.Text)?\s*\n/);
+		expect(schema.code).toMatch(/scores\s+String(?:\s+@db\.Text)?\s*\n/);
 	});
 
 	it.each(["sqlite", "sqlserver"] as const)(
@@ -3532,5 +3532,56 @@ describe("Prisma SQL Server string lengths", () => {
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true });
 		}
+	});
+});
+
+/**
+ * @see https://dev.mysql.com/doc/refman/8.4/en/blob.html
+ */
+describe("Prisma MySQL list and JSON fields", () => {
+	const generateMySqlSchema = () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "mysql" }),
+			plugins: [
+				{
+					id: "clients",
+					schema: {
+						oauthClient: {
+							fields: {
+								redirectUris: { type: "string[]", required: true },
+								clientCredentialsScopes: {
+									type: "string[]",
+									required: false,
+									defaultValue: [],
+								},
+								scores: { type: "number[]", defaultValue: [1, 2] },
+								metadata: { type: "json", required: false },
+								settings: { type: "json", defaultValue: {} },
+								labels: { type: "string[]", index: true },
+							},
+						},
+					},
+				},
+			],
+		};
+		return generatePrismaSchema({
+			file: "mysql-lists.prisma",
+			adapter: prismaAdapter({}, { provider: "mysql" })(options),
+			options,
+		});
+	};
+
+	it("types list and JSON fields as Text without a database default", async () => {
+		const { code } = await generateMySqlSchema();
+		const line = (name: string) =>
+			code!.split("\n").find((l) => new RegExp(`^\\s+${name}\\s`).test(l));
+
+		// MySQL rejects a default on a TEXT column (error 1101).
+		expect(line("redirectUris")).toMatch(/String\s+@db\.Text\s*$/);
+		expect(line("clientCredentialsScopes")).toMatch(/String\?\s+@db\.Text\s*$/);
+		expect(line("scores")).toMatch(/String\s+@db\.Text\s*$/);
+		expect(line("metadata")).toMatch(/String\?\s+@db\.Text\s*$/);
+		expect(line("settings")).toMatch(/String\s+@db\.Text\s*$/);
+		expect(line("labels")).not.toContain("@db.");
 	});
 });
