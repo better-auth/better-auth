@@ -1,5 +1,6 @@
 import { APIError } from "@better-auth/core/error";
 import { betterFetch } from "@better-fetch/fetch";
+import type { ClientAssertionGetter } from "better-auth";
 import { createAuthClient } from "better-auth/client";
 import { organization } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
@@ -9,7 +10,9 @@ import {
 	exportJWK,
 	exportPKCS8,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
+	SignJWT,
 } from "jose";
 import { OAuth2Server } from "oauth2-mock-server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -1904,6 +1907,11 @@ describe("OIDC SSO with private_key_jwt", async () => {
 		);
 		expect(tokenReq.client_id).toBe("private-key-jwt-client");
 		expect(tokenReq.client_secret).toBeUndefined();
+		expect(decodeProtectedHeader(tokenReq.client_assertion as string)).toEqual({
+			alg: "RS256",
+			typ: "JWT",
+			kid: "private-key-jwt-key",
+		});
 
 		const jwks = createLocalJWKSet({
 			keys: [
@@ -1930,6 +1938,146 @@ describe("OIDC SSO with private_key_jwt", async () => {
 			fetchOptions: { headers: sessionHeaders },
 		});
 		expect(session.data?.user.email).toBe("jwt-auth-user@private-key-jwt.com");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12141
+	 */
+	describe("custom clientAssertion from resolvePrivateKey", () => {
+		it("should send the client assertion returned by resolvePrivateKey", async () => {
+			capturedTokenRequest = undefined;
+			const clientAssertion = vi.fn<ClientAssertionGetter>(
+				async ({ clientId, tokenEndpoint }) => {
+					const now = Math.floor(Date.now() / 1000);
+					return new SignJWT({})
+						.setProtectedHeader({
+							alg: "RS256",
+							typ: "JWT",
+							"x5t#S256": "thumbprint",
+						})
+						.setIssuer(clientId)
+						.setSubject(clientId)
+						.setAudience(tokenEndpoint)
+						.setIssuedAt(now)
+						.setExpirationTime(now + 120)
+						.setJti(crypto.randomUUID())
+						.sign(await importJWK(privateJwk, "RS256"));
+				},
+			);
+			resolvePrivateKey.mockResolvedValueOnce({ clientAssertion });
+
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId: "private-key-jwt-provider",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: cookieSetter(signInHeaders),
+				},
+			});
+			const { callbackURL, headers: sessionHeaders } = await simulateOAuthFlow(
+				res.url,
+				signInHeaders,
+			);
+
+			expect(callbackURL).toContain("/dashboard");
+			expect(
+				new URL(callbackURL, "http://localhost:3000").searchParams.get("error"),
+			).toBeNull();
+			expect(clientAssertion).toHaveBeenCalledWith({
+				clientId: "private-key-jwt-client",
+				tokenEndpoint: `${server.issuer.url}/token`,
+				grantType: "authorization_code",
+			});
+			const tokenReq = capturedTokenRequest! as unknown as Record<
+				string,
+				unknown
+			>;
+			expect(tokenReq.client_assertion).toBe(
+				await clientAssertion.mock.results[0]!.value,
+			);
+			expect(tokenReq.client_assertion_type).toBe(
+				"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+			);
+			expect(tokenReq.client_secret).toBeUndefined();
+			expect(
+				decodeProtectedHeader(tokenReq.client_assertion as string),
+			).toEqual({
+				alg: "RS256",
+				typ: "JWT",
+				"x5t#S256": "thumbprint",
+			});
+
+			const session = await authClient.getSession({
+				fetchOptions: { headers: sessionHeaders },
+			});
+			expect(session.data?.user.email).toBe(
+				"jwt-auth-user@private-key-jwt.com",
+			);
+		});
+
+		it("should fail sign-in when resolvePrivateKey returns both clientAssertion and key material", async () => {
+			capturedTokenRequest = undefined;
+			const clientAssertion = vi.fn<ClientAssertionGetter>(
+				async () => "unused",
+			);
+			resolvePrivateKey.mockResolvedValueOnce(
+				// @ts-expect-error clientAssertion and key material are mutually exclusive
+				{ clientAssertion, privateKeyJwk: privateJwk },
+			);
+
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId: "private-key-jwt-provider",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: cookieSetter(signInHeaders),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
+
+			const errorParams = new URL(callbackURL, "http://localhost:3000")
+				.searchParams;
+			expect(errorParams.get("error")).toBe("invalid_provider");
+			expect(errorParams.get("error_description")).toBe(
+				"client_assertion_with_private_key",
+			);
+			expect(clientAssertion).not.toHaveBeenCalled();
+			expect(capturedTokenRequest).toBeUndefined();
+		});
+
+		it("should redirect with client_assertion_failed without leaking signer error details when clientAssertion throws", async () => {
+			capturedTokenRequest = undefined;
+			const clientAssertion = vi.fn<ClientAssertionGetter>(async () => {
+				throw new Error(
+					"KMS AccessDenied: arn:aws:kms:us-east-1:123456789012:key/secret",
+				);
+			});
+			resolvePrivateKey.mockResolvedValueOnce({ clientAssertion });
+
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId: "private-key-jwt-provider",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: cookieSetter(signInHeaders),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
+
+			const errorParams = new URL(callbackURL, "http://localhost:3000")
+				.searchParams;
+			expect(errorParams.get("error")).toBe("invalid_provider");
+			expect(errorParams.get("error_description")).toBe(
+				"client_assertion_failed",
+			);
+			expect(callbackURL).not.toContain("AccessDenied");
+			expect(callbackURL).not.toContain("arn:aws:kms");
+			expect(clientAssertion).toHaveBeenCalledTimes(1);
+			expect(capturedTokenRequest).toBeUndefined();
+		});
 	});
 
 	it("should redirect with no_private_key_available when resolvePrivateKey returns no key material", async () => {
@@ -2843,4 +2991,464 @@ describe("OIDC discovery trustedOrigins policy", () => {
 			});
 		},
 	);
+});
+
+describe("SSO domain lookup with domain verification", () => {
+	const makeOidcConfig = (id: string) => ({
+		clientId: `client-${id}`,
+		clientSecret: `secret-${id}`,
+		authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+		tokenEndpoint: `https://idp.example.com/${id}/token`,
+		jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+		discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+		skipDiscovery: true,
+	});
+
+	it("uses the verified provider when an unverified provider has the same exact domain", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-exact",
+				issuer: "https://idp.example.com/unverified-exact",
+				domain: "acme.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-exact")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-exact",
+				issuer: "https://idp.example.com/verified-exact",
+				domain: "acme.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-exact")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "alice@acme.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-exact/authorize",
+		);
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/verified-exact",
+			),
+		);
+	});
+
+	it("uses a verified parent-domain provider when an unverified provider has the exact subdomain", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-subdomain",
+				issuer: "https://idp.example.com/unverified-subdomain",
+				domain: "eu.acme.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-subdomain")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-parent",
+				issuer: "https://idp.example.com/verified-parent",
+				domain: "acme.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-parent")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "alice@eu.acme.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-parent/authorize",
+		);
+	});
+
+	it("uses a verified multi-domain provider when an unverified provider claims one of its domains exactly", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-claimant",
+				issuer: "https://idp.example.com/unverified-claimant",
+				domain: "target.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-claimant")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-multi",
+				issuer: "https://idp.example.com/verified-multi",
+				domain: "primary.example.com,target.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-multi")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "bob@target.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-multi/authorize",
+		);
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/verified-multi",
+			),
+		);
+	});
+
+	it("uses a verified subdomain/multi-domain provider when an unverified parent-domain provider precedes it on the first page", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-parent",
+				issuer: "https://idp.example.com/unverified-parent",
+				domain: "example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-parent")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "verified-subdomain",
+				issuer: "https://idp.example.com/verified-subdomain",
+				domain: "other.example.org,tenant.example.com",
+				domainVerified: true,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("verified-subdomain")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "carol@sub.tenant.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain(
+			"https://idp.example.com/verified-subdomain/authorize",
+		);
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/verified-subdomain",
+			),
+		);
+	});
+	it("still rejects with 401 when only unverified providers match on exact or first-page lookup", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso({ domainVerification: { enabled: true } })],
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-exact",
+				issuer: "https://idp.example.com/unverified-exact",
+				domain: "only-unverified.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-exact")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "unverified-first-page",
+				issuer: "https://idp.example.com/unverified-first-page",
+				domain: "other.example.org,unverified-multi.example.com",
+				domainVerified: false,
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("unverified-first-page")),
+			},
+		});
+
+		const exactRes = await client.signIn.sso({
+			email: "frank@only-unverified.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(exactRes.error?.status).toBe(401);
+		expect(exactRes.error?.message).toBe(
+			"Provider domain has not been verified",
+		);
+
+		const firstPageRes = await client.signIn.sso({
+			email: "grace@sub.unverified-multi.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(firstPageRes.error?.status).toBe(401);
+		expect(firstPageRes.error?.message).toBe(
+			"Provider domain has not been verified",
+		);
+	});
+
+	it("keeps the first matching provider on the first page when domain verification is disabled", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { user } = await signInWithTestUser();
+		const context = await auth.$context;
+
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "first-parent",
+				issuer: "https://idp.example.com/first-parent",
+				domain: "example.com",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("first-parent")),
+			},
+		});
+		await context.adapter.create({
+			model: "ssoProvider",
+			data: {
+				providerId: "second-subdomain",
+				issuer: "https://idp.example.com/second-subdomain",
+				domain: "team.example.com",
+				userId: user.id,
+				oidcConfig: JSON.stringify(makeOidcConfig("second-subdomain")),
+			},
+		});
+
+		const res = await client.signIn.sso({
+			email: "heidi@app.team.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				throw: true,
+			},
+		});
+
+		expect(res.redirect).toBe(true);
+		expect(res.url).toContain("https://idp.example.com/first-parent/authorize");
+		expect(res.url).toContain(
+			encodeURIComponent(
+				"http://localhost:3000/api/auth/sso/callback/first-parent",
+			),
+		);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13071
+ */
+describe("OIDC JWKS reuse between sign-ins", async () => {
+	const createInstance = () =>
+		getTestInstance(
+			{
+				trustedOrigins: ["http://localhost:8080"],
+				plugins: [sso()],
+			},
+			{ clientOptions: { plugins: [ssoClient()] } },
+		);
+	const first = await createInstance();
+	const second = await createInstance();
+
+	const userinfoHandler = (userInfoResponse: any) => {
+		userInfoResponse.body = {
+			sub: "jwks-reuse-user",
+			email: "jwks-reuse@test.com",
+			name: "JWKS Reuse User",
+			email_verified: true,
+		};
+		userInfoResponse.statusCode = 200;
+	};
+	const tokenHandler = (token: any) => {
+		token.payload.sub = "jwks-reuse-user";
+		token.payload.email = "jwks-reuse@test.com";
+		token.payload.email_verified = true;
+		token.payload.name = "JWKS Reuse User";
+	};
+
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.on("beforeUserinfo", userinfoHandler);
+		server.service.on("beforeTokenSigning", tokenHandler);
+		await server.start(8080, "localhost");
+
+		for (const instance of [first, second]) {
+			const { headers } = await instance.signInWithTestUser();
+			await instance.auth.api.registerSSOProvider({
+				body: {
+					issuer: server.issuer.url!,
+					domain: "jwks-reuse.com",
+					providerId: "jwks-reuse",
+					oidcConfig: {
+						clientId: "jwks-reuse",
+						clientSecret: "jwks-reuse-secret",
+						authorizationEndpoint: `${server.issuer.url}/authorize`,
+						tokenEndpoint: `${server.issuer.url}/token`,
+						jwksEndpoint: `${server.issuer.url}/jwks`,
+						discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
+					},
+				},
+				headers,
+			});
+		}
+	});
+
+	afterAll(async () => {
+		vi.restoreAllMocks();
+		server.service.removeListener("beforeUserinfo", userinfoHandler);
+		server.service.removeListener("beforeTokenSigning", tokenHandler);
+		await server.stop().catch(() => {});
+	});
+
+	async function signIn(instance: typeof first) {
+		const headers = new Headers();
+		const res = await instance.client.signIn.sso({
+			email: "user@jwks-reuse.com",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true, onSuccess: instance.cookieSetter(headers) },
+		});
+		let location: string | null = null;
+		await betterFetch(res.url, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+		if (!location) throw new Error("No redirect location found");
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl: instance.customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+			},
+		});
+		return callbackURL;
+	}
+
+	it("fetches the provider's keys once per auth instance", async () => {
+		const jwksURL = `${server.issuer.url}/jwks`;
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const jwksFetches = () =>
+			fetchSpy.mock.calls.filter(([input]) => String(input) === jwksURL).length;
+
+		expect(await signIn(first)).toContain("/dashboard");
+		expect(await signIn(first)).toContain("/dashboard");
+		expect(jwksFetches()).toBe(1);
+
+		// Another auth instance keeps its own key sets.
+		expect(await signIn(second)).toContain("/dashboard");
+		expect(jwksFetches()).toBe(2);
+	});
 });

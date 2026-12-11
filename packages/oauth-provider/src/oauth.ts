@@ -268,12 +268,13 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 
 	if (
 		opts.disableJwtPlugin &&
+		scopes.has("openid") &&
 		(opts.storeClientSecret === "hashed" ||
 			(typeof opts.storeClientSecret === "object" &&
 				"hash" in opts.storeClientSecret))
 	) {
 		throw new BetterAuthError(
-			"unable to store hashed secrets because id tokens will be signed with secret",
+			"unable to store hashed secrets because id tokens will be signed with secret. Remove openid from scopes, use encrypted storage, or enable the jwt plugin",
 		);
 	}
 
@@ -655,7 +656,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						const query = ctx.body.oauth_query;
 						const isValid = await verifyOAuthQueryParams(
 							query,
-							ctx.context.secret,
+							ctx.context.secretConfig,
 						);
 						if (!isValid) {
 							throw new APIError("BAD_REQUEST", {

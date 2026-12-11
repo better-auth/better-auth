@@ -298,7 +298,7 @@ A client whose clock runs ahead of the provider's can send an `nbf` that is stil
 
 ### Signing algorithms
 
-By default, the provider accepts assertions signed with `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, or `EdDSA`, and lists them in its discovery metadata. To change the list, set `assertionSigningAlgorithms`:
+By default, the provider accepts assertions signed with `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, or `Ed25519`, and lists them in its discovery metadata. To change the list, set `assertionSigningAlgorithms`:
 
 ```ts title="auth.ts"
 oauthProvider({

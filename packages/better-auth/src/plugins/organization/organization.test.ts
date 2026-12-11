@@ -1,7 +1,12 @@
+import { DatabaseSync } from "node:sqlite";
+import { runWithTransaction } from "@better-auth/core/context";
 import { APIError } from "@better-auth/core/error";
+import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import type { Prettify } from "better-call";
+import { Kysely } from "kysely";
 import {
+	afterEach,
 	beforeAll,
 	describe,
 	expect,
@@ -10,12 +15,14 @@ import {
 	onTestFinished,
 	vi,
 } from "vitest";
+import { betterAuth } from "../../auth/full";
 import type {
 	BetterFetchError,
 	PreinitializedWritableAtom,
 } from "../../client";
 import { createAuthClient } from "../../client";
 import { parseSetCookieHeader } from "../../cookies";
+import { getMigrations } from "../../db/get-migration";
 import { nextCookies } from "../../integrations/next-js";
 import { getTestInstance } from "../../test-utils/test-instance";
 import type { User } from "../../types";
@@ -23,6 +30,7 @@ import type { PrettifyDeep } from "../../types/helper";
 import { isAPIError } from "../../utils/is-api-error";
 import { createAccessControl } from "../access";
 import { admin } from "../admin";
+import { bearer } from "../bearer";
 import { adminAc, defaultStatements, memberAc, ownerAc } from "./access";
 import { inferOrgAdditionalFields, organizationClient } from "./client";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
@@ -2030,6 +2038,212 @@ describe("invitation limit", async () => {
 					ORGANIZATION_ERROR_CODES.INVITATION_LIMIT_REACHED.message,
 				);
 			});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12698
+ */
+describe("limits past the default findMany limit", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("refuses an invitation once the live pending invitations reach the limit", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ invitationLimit: 3, invitationExpiresIn: 60 })],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Organization", slug: "organization" },
+		});
+		const invite = (email: string) =>
+			auth.api.createInvitation({
+				headers,
+				body: { organizationId: org!.id, email, role: "member" },
+			});
+		await invite("expired@example.com");
+		vi.setSystemTime(new Date("2030-01-01T00:01:01.000Z"));
+		for (let i = 0; i < 3; i++) {
+			await invite(`fresh-${i}@example.com`);
+		}
+
+		await expect(invite("overflow@example.com")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.INVITATION_LIMIT_REACHED.message,
+		);
+	});
+
+	it("refuses an organization past a numeric organizationLimit above the default read", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ organizationLimit: 3 })],
+		});
+		const { adapter } = await auth.$context;
+		const { headers } = await signInWithTestUser();
+		const create = (slug: string) =>
+			auth.api.createOrganization({
+				headers,
+				body: { name: slug, slug },
+			});
+		await create("first");
+		await create("second");
+
+		await runWithTransaction(adapter, async () => {
+			await create("third");
+			await expect(create("fourth")).rejects.toThrow(
+				ORGANIZATION_ERROR_CODES
+					.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_ORGANIZATIONS.message,
+			);
+		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12053
+ */
+describe("owner checks past the default findMany limit", () => {
+	async function createOrganizationWithLateOwner() {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ membershipLimit: 2 })],
+		});
+		const { adapter } = await auth.$context;
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Organization", slug: "organization" },
+		});
+		const addMember = async (name: string, role: string) => {
+			const user = await adapter.create<{ id: string }>({
+				model: "user",
+				data: { email: `${name}@example.com`, name },
+			});
+			return adapter.create<{ id: string }>({
+				model: "member",
+				data: {
+					organizationId: org.id,
+					userId: user.id,
+					role,
+					createdAt: new Date(),
+				},
+			});
+		};
+		await addMember("member-filler", "member");
+		await addMember("first", "owner-billing");
+		await addMember("second", "owner-billing");
+		const lateOwner = await addMember("late-owner", "owner");
+		return {
+			auth,
+			headers,
+			organizationId: org.id,
+			ownMemberId: org.members[0]!.id,
+			lateOwnerId: lateOwner.id,
+		};
+	}
+
+	it("lets an owner remove another owner listed after other members", async () => {
+		const { auth, headers, organizationId, lateOwnerId } =
+			await createOrganizationWithLateOwner();
+
+		const result = await auth.api.removeMember({
+			headers,
+			body: { organizationId, memberIdOrEmail: lateOwnerId },
+		});
+
+		expect(result?.member).toMatchObject({ id: lateOwnerId, role: "owner" });
+	});
+
+	it("lets an owner leave when another owner is listed after other members", async () => {
+		const { auth, headers, organizationId, ownMemberId } =
+			await createOrganizationWithLateOwner();
+
+		const result = await auth.api.leaveOrganization({
+			headers,
+			body: { organizationId },
+		});
+
+		expect(result).toMatchObject({ id: ownMemberId });
+	});
+
+	it("lets an owner give up the owner role when another owner is listed after other members", async () => {
+		const { auth, headers, organizationId, ownMemberId } =
+			await createOrganizationWithLateOwner();
+
+		const result = await auth.api.updateMemberRole({
+			headers,
+			body: { organizationId, memberId: ownMemberId, role: "admin" },
+		});
+
+		expect(result).toMatchObject({ role: "admin" });
+	});
+
+	it("removes an owner from a 150-member organization in statements of at most 100 bound parameters", async () => {
+		// Cloudflare D1 rejects a statement with more than 100 bound parameters.
+		let trackParameters = false;
+		let maxParameters = 0;
+		const db = new Kysely({
+			dialect: new NodeSqliteDialect({
+				database: new DatabaseSync(":memory:"),
+			}),
+			log(event) {
+				if (!trackParameters) return;
+				maxParameters = Math.max(maxParameters, event.query.parameters.length);
+			},
+		});
+		const options = {
+			baseURL: "http://localhost:3000",
+			secret: "better-auth-secret-that-is-long-enough-for-validation-test",
+			database: { db, type: "sqlite" as const },
+			emailAndPassword: { enabled: true },
+			plugins: [bearer(), organization({ membershipLimit: 200 })],
+		};
+		const { runMigrations } = await getMigrations(options);
+		await runMigrations();
+		const auth = betterAuth(options);
+		const { adapter } = await auth.$context;
+
+		const signedUp = await auth.api.signUpEmail({
+			body: { email: "owner@example.com", password: "password", name: "Owner" },
+		});
+		const headers = new Headers({ authorization: `Bearer ${signedUp.token}` });
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Organization", slug: "organization" },
+		});
+		const addMember = async (name: string, role: string) => {
+			const user = await adapter.create<{ id: string }>({
+				model: "user",
+				data: { email: `${name}@example.com`, name },
+			});
+			return adapter.create<{ id: string }>({
+				model: "member",
+				data: {
+					organizationId: org.id,
+					userId: user.id,
+					role,
+					createdAt: new Date(),
+				},
+			});
+		};
+		for (let i = 0; i < 148; i++) {
+			await addMember(`member-${i}`, "member");
+		}
+		const secondOwner = await addMember("second-owner", "owner");
+
+		trackParameters = true;
+		const result = await auth.api.removeMember({
+			headers,
+			body: { organizationId: org.id, memberIdOrEmail: secondOwner.id },
+		});
+		trackParameters = false;
+
+		expect(result?.member).toMatchObject({ id: secondOwner.id, role: "owner" });
+		expect(maxParameters).toBeGreaterThan(0);
+		expect(maxParameters).toBeLessThanOrEqual(100);
 	});
 });
 
@@ -4047,6 +4261,490 @@ describe("organization additionalFields with returned: false", async () => {
 
 		const dbOrg = db.organization.find((o) => o.id === org.data?.id);
 		expect(dbOrg?.secretField).toBe("updated-secret");
+	});
+
+	it("omits member returned:false fields across all member endpoints", async () => {
+		const org = await client.organization.create({
+			name: "Member Surface Org",
+			slug: "member-surface-org",
+			publicField: "public",
+		});
+		const organizationId = org.data!.id;
+
+		const memberUser = await auth.api.signUpEmail({
+			body: {
+				email: "member-surface@example.com",
+				password: "password123",
+				name: "Member Surface",
+			},
+		});
+		const leaveUser = await auth.api.signUpEmail({
+			body: {
+				email: "member-leave@example.com",
+				password: "password123",
+				name: "Member Leave",
+			},
+		});
+
+		const added = await auth.api.addMember({
+			body: {
+				userId: memberUser.user.id,
+				role: "member",
+				organizationId,
+				memberPublicField: "pub-member",
+				memberSecretField: "sec-member",
+			},
+			headers,
+		});
+		expect(added?.memberPublicField).toBe("pub-member");
+		expect("memberSecretField" in (added ?? {})).toBe(false);
+		expect(db.member.find((m) => m.id === added?.id)?.memberSecretField).toBe(
+			"sec-member",
+		);
+
+		const listed = await client.organization.listMembers({
+			query: { organizationId },
+		});
+		const listedMember = listed.data?.members.find((m) => m.id === added?.id);
+		expect(listedMember?.memberPublicField).toBe("pub-member");
+		expect("memberSecretField" in (listedMember ?? {})).toBe(false);
+
+		const memberSignInHeaders = new Headers();
+		await auth.api
+			.signInEmail({
+				body: {
+					email: "member-surface@example.com",
+					password: "password123",
+				},
+				asResponse: true,
+			})
+			.then((res) => {
+				const cookie = res.headers.get("set-cookie");
+				if (cookie) memberSignInHeaders.set("cookie", cookie);
+			});
+		await auth.api.setActiveOrganization({
+			body: { organizationId },
+			headers: memberSignInHeaders,
+		});
+		const activeMember = await auth.api.getActiveMember({
+			headers: memberSignInHeaders,
+		});
+		expect(activeMember?.memberPublicField).toBe("pub-member");
+		expect("memberSecretField" in (activeMember ?? {})).toBe(false);
+
+		const updated = await auth.api.updateMemberRole({
+			body: {
+				memberId: added!.id,
+				role: "admin",
+				organizationId,
+			},
+			headers,
+		});
+		expect((updated as any)?.memberPublicField).toBe("pub-member");
+		expect("memberSecretField" in (updated ?? {})).toBe(false);
+
+		const removedByEmail = await auth.api.removeMember({
+			body: {
+				memberIdOrEmail: "member-surface@example.com",
+				organizationId,
+			},
+			headers,
+		});
+		expect(removedByEmail?.member?.memberPublicField).toBe("pub-member");
+		expect("memberSecretField" in (removedByEmail?.member ?? {})).toBe(false);
+
+		const addedForLeave = await auth.api.addMember({
+			body: {
+				userId: leaveUser.user.id,
+				role: "member",
+				organizationId,
+				memberPublicField: "pub-leave",
+				memberSecretField: "sec-leave",
+			},
+			headers,
+		});
+		const leaveHeaders = new Headers();
+		await auth.api
+			.signInEmail({
+				body: {
+					email: "member-leave@example.com",
+					password: "password123",
+				},
+				asResponse: true,
+			})
+			.then((res) => {
+				const cookie = res.headers.get("set-cookie");
+				if (cookie) leaveHeaders.set("cookie", cookie);
+			});
+		const left = await auth.api.leaveOrganization({
+			body: { organizationId },
+			headers: leaveHeaders,
+		});
+		expect(left?.memberPublicField).toBe("pub-leave");
+		expect("memberSecretField" in (left ?? {})).toBe(false);
+
+		const addedForIdRemoval = await auth.api.addMember({
+			body: {
+				userId: leaveUser.user.id,
+				role: "member",
+				organizationId,
+				memberPublicField: "pub-remove-id",
+				memberSecretField: "sec-remove-id",
+			},
+			headers,
+		});
+		const removedById = await auth.api.removeMember({
+			body: {
+				memberIdOrEmail: addedForIdRemoval!.id,
+				organizationId,
+			},
+			headers,
+		});
+		expect(removedById?.member?.memberPublicField).toBe("pub-remove-id");
+		expect("memberSecretField" in (removedById?.member ?? {})).toBe(false);
+		expect(addedForLeave?.id).toBeDefined();
+	});
+
+	it("omits invitation returned:false fields across all invitation endpoints", async () => {
+		const org = await client.organization.create({
+			name: "Invite Surface Org",
+			slug: "invite-surface-org",
+			publicField: "public",
+		});
+		const organizationId = org.data!.id;
+
+		const inviteeEmail = "invite-surface-accept@example.com";
+		const inviteeSignUp = await auth.api.signUpEmail({
+			body: {
+				email: inviteeEmail,
+				password: "password123",
+				name: "Invitee Accept",
+			},
+		});
+		const orgCtx = await auth.$context;
+		await orgCtx.internalAdapter.updateUser(inviteeSignUp.user.id, {
+			emailVerified: true,
+		});
+		const inviteeHeaders = new Headers();
+		await auth.api
+			.signInEmail({
+				body: { email: inviteeEmail, password: "password123" },
+				asResponse: true,
+			})
+			.then((res) => {
+				const cookie = res.headers.get("set-cookie");
+				if (cookie) inviteeHeaders.set("cookie", cookie);
+			});
+
+		const created = await client.organization.inviteMember({
+			email: inviteeEmail,
+			role: "member",
+			organizationId,
+			invitationPublicField: "pub-inv",
+			invitationSecretField: "sec-inv",
+		});
+		expect(created.data?.invitationPublicField).toBe("pub-inv");
+		expect("invitationSecretField" in (created.data ?? {})).toBe(false);
+		expect(
+			db.invitation.find((i) => i.id === created.data?.id)
+				?.invitationSecretField,
+		).toBe("sec-inv");
+
+		const resent = await client.organization.inviteMember({
+			email: inviteeEmail,
+			role: "member",
+			organizationId,
+			resend: true,
+			invitationPublicField: "pub-inv",
+			invitationSecretField: "sec-inv",
+		});
+		expect(resent.data?.invitationPublicField).toBe("pub-inv");
+		expect("invitationSecretField" in (resent.data ?? {})).toBe(false);
+
+		const fetched = await auth.api.getInvitation({
+			query: { id: created.data!.id },
+			headers: inviteeHeaders,
+		});
+		expect(fetched?.invitationPublicField).toBe("pub-inv");
+		expect("invitationSecretField" in (fetched ?? {})).toBe(false);
+
+		const orgInvites = await auth.api.listInvitations({
+			query: { organizationId },
+			headers,
+		});
+		const listedOrgInv = orgInvites.find((i) => i.id === created.data?.id);
+		expect(listedOrgInv?.invitationPublicField).toBe("pub-inv");
+		expect("invitationSecretField" in (listedOrgInv ?? {})).toBe(false);
+
+		const userInvites = await auth.api.listUserInvitations({
+			headers: inviteeHeaders,
+		});
+		const listedUserInv = userInvites.find((i) => i.id === created.data?.id);
+		expect(listedUserInv?.invitationPublicField).toBe("pub-inv");
+		expect("invitationSecretField" in (listedUserInv ?? {})).toBe(false);
+
+		const accepted = await auth.api.acceptInvitation({
+			body: { invitationId: created.data!.id },
+			headers: inviteeHeaders,
+		});
+		expect(accepted?.invitation?.invitationPublicField).toBe("pub-inv");
+		expect("invitationSecretField" in (accepted?.invitation ?? {})).toBe(false);
+		expect("memberSecretField" in (accepted?.member ?? {})).toBe(false);
+
+		const rejectEmail = "invite-surface-reject@example.com";
+		const rejectSignUp = await auth.api.signUpEmail({
+			body: {
+				email: rejectEmail,
+				password: "password123",
+				name: "Invitee Reject",
+			},
+		});
+		await orgCtx.internalAdapter.updateUser(rejectSignUp.user.id, {
+			emailVerified: true,
+		});
+		const rejectHeaders = new Headers();
+		await auth.api
+			.signInEmail({
+				body: { email: rejectEmail, password: "password123" },
+				asResponse: true,
+			})
+			.then((res) => {
+				const cookie = res.headers.get("set-cookie");
+				if (cookie) rejectHeaders.set("cookie", cookie);
+			});
+		const toReject = await client.organization.inviteMember({
+			email: rejectEmail,
+			role: "member",
+			organizationId,
+			invitationPublicField: "pub-reject",
+			invitationSecretField: "sec-reject",
+		});
+		const rejected = await auth.api.rejectInvitation({
+			body: { invitationId: toReject.data!.id },
+			headers: rejectHeaders,
+		});
+		expect((rejected?.invitation as any)?.invitationPublicField).toBe(
+			"pub-reject",
+		);
+		expect("invitationSecretField" in (rejected?.invitation ?? {})).toBe(false);
+
+		const toCancel = await client.organization.inviteMember({
+			email: "invite-surface-cancel@example.com",
+			role: "member",
+			organizationId,
+			invitationPublicField: "pub-cancel",
+			invitationSecretField: "sec-cancel",
+		});
+		const canceled = await auth.api.cancelInvitation({
+			body: { invitationId: toCancel.data!.id },
+			headers,
+		});
+		expect(canceled?.invitationPublicField).toBe("pub-cancel");
+		expect("invitationSecretField" in (canceled ?? {})).toBe(false);
+	});
+
+	it("rejects filtering or sorting members by returned:false fields including fieldName aliases", async () => {
+		const {
+			auth: aliasAuth,
+			client: aliasClient,
+			signInWithTestUser: signIn,
+		} = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						schema: {
+							member: {
+								additionalFields: {
+									secretNote: {
+										type: "string",
+										required: false,
+										returned: false,
+										fieldName: "secret_note_col",
+									},
+									visibleNote: {
+										type: "string",
+										required: false,
+										fieldName: "visible_note_col",
+									},
+								},
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+		const { headers: ownerHeaders } = await signIn();
+		const org = await aliasClient.organization.create({
+			name: "Member Query Org",
+			slug: "member-query-org",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const organizationId = org.data!.id;
+
+		const memberUser = await aliasAuth.api.signUpEmail({
+			body: {
+				email: "member-query@example.com",
+				password: "password123",
+				name: "Member Query",
+			},
+		});
+		await aliasAuth.api.addMember({
+			body: {
+				userId: memberUser.user.id,
+				role: "member",
+				organizationId,
+				secretNote: "hidden-val",
+				visibleNote: "shown-val",
+			} as any,
+			headers: ownerHeaders,
+		});
+
+		for (const field of ["secretNote", "secret_note_col"]) {
+			const filterRes = await aliasClient.organization.listMembers({
+				query: {
+					organizationId,
+					filterField: field,
+					filterValue: "hidden-val",
+					filterOperator: "eq",
+				},
+				fetchOptions: { headers: ownerHeaders },
+			});
+			expect(filterRes.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+
+			const sortRes = await aliasClient.organization.listMembers({
+				query: {
+					organizationId,
+					sortBy: field,
+				},
+				fetchOptions: { headers: ownerHeaders },
+			});
+			expect(sortRes.error).toMatchObject({
+				status: 400,
+				code: "FIELD_NOT_ALLOWED",
+			});
+		}
+
+		for (const field of ["visibleNote", "visible_note_col"]) {
+			const okRes = await aliasClient.organization.listMembers({
+				query: {
+					organizationId,
+					filterField: field,
+					filterValue: "shown-val",
+					filterOperator: "eq",
+				},
+				fetchOptions: { headers: ownerHeaders },
+			});
+			expect(okRes.error).toBeNull();
+			expect(okRes.data?.total).toBe(1);
+			expect(okRes.data?.members[0]?.userId).toBe(memberUser.user.id);
+		}
+	});
+
+	it("omits returned:false fields from createOrganization founding member and organization after hooks", async () => {
+		let hookMember: Record<string, unknown> | undefined;
+		let hookInvitation: Record<string, unknown> | undefined;
+		const {
+			auth: hookAuth,
+			client: hookClient,
+			signInWithTestUser: signIn,
+		} = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						async sendInvitationEmail() {},
+						schema: {
+							member: {
+								additionalFields: {
+									memberPublic: {
+										type: "string",
+										required: false,
+										defaultValue: "public-default",
+									},
+									memberSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+										defaultValue: "secret-default",
+									},
+								},
+							},
+							invitation: {
+								additionalFields: {
+									invPublic: { type: "string", required: false },
+									invSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+									},
+								},
+							},
+						},
+						organizationHooks: {
+							afterAddMember: async ({ member }) => {
+								hookMember = member as Record<string, unknown>;
+							},
+							afterCreateInvitation: async ({ invitation }) => {
+								hookInvitation = invitation as Record<string, unknown>;
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+		const { headers: ownerHeaders } = await signIn();
+		const createdOrg = await hookClient.organization.create({
+			name: "Hook Filter Org",
+			slug: "hook-filter-org",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		expect(createdOrg.error).toBeNull();
+		const foundingMember = createdOrg.data?.members?.[0] as
+			| Record<string, unknown>
+			| undefined;
+		expect(foundingMember?.memberPublic).toBe("public-default");
+		expect("memberSecret" in (foundingMember ?? {})).toBe(false);
+		expect(hookMember?.memberPublic).toBe("public-default");
+		expect("memberSecret" in (hookMember ?? {})).toBe(false);
+
+		const createdInv = await hookAuth.api.createInvitation({
+			body: {
+				email: "hook-invitee@example.com",
+				role: "member",
+				organizationId: createdOrg.data!.id,
+				invPublic: "pub-hook-inv",
+				invSecret: "sec-hook-inv",
+			} as any,
+			headers: ownerHeaders,
+		});
+		expect(hookInvitation?.invPublic).toBe("pub-hook-inv");
+		expect("invSecret" in (hookInvitation ?? {})).toBe(false);
+
+		const hookCtx = await hookAuth.$context;
+		const storedMember = await hookCtx.adapter.findOne<{
+			memberSecret?: string;
+		}>({
+			model: "member",
+			where: [{ field: "id", value: foundingMember!.id as string }],
+		});
+		expect(storedMember?.memberSecret).toBe("secret-default");
+		const storedInv = await hookCtx.adapter.findOne<{ invSecret?: string }>({
+			model: "invitation",
+			where: [{ field: "id", value: createdInv.id }],
+		});
+		expect(storedInv?.invSecret).toBe("sec-hook-inv");
 	});
 });
 

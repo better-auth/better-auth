@@ -1225,3 +1225,132 @@ describe("dynamic access control", async () => {
 		});
 	});
 });
+
+describe("dynamic access control returned:false additionalFields", async () => {
+	const ac = createAccessControl({
+		project: ["create", "read", "update", "delete"],
+		...defaultStatements,
+	});
+	const ownerRole = ac.newRole({
+		project: ["create", "read", "update", "delete"],
+		...ownerAc.statements,
+	});
+
+	it("omits returned:false fields from create, get, list, and update role responses while storing them", async () => {
+		const { auth, client, signInWithTestUser, sessionSetter } =
+			await getTestInstance(
+				{
+					plugins: [
+						organization({
+							ac,
+							roles: { owner: ownerRole },
+							dynamicAccessControl: { enabled: true },
+							schema: {
+								organizationRole: {
+									additionalFields: {
+										publicTag: {
+											type: "string",
+											required: false,
+										},
+										secretNote: {
+											type: "string",
+											required: false,
+											returned: false,
+											input: true,
+										},
+									},
+								},
+							},
+						}),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [
+							organizationClient({
+								ac,
+								roles: { owner: ownerRole },
+								dynamicAccessControl: { enabled: true },
+							}),
+						],
+					},
+				},
+			);
+
+		const { headers } = await signInWithTestUser();
+		const org = await client.organization.create(
+			{
+				name: "Role Visibility Org",
+				slug: "role-visibility-org",
+			},
+			{
+				headers,
+				onSuccess: sessionSetter(headers),
+			},
+		);
+		const organizationId = org.data!.id;
+
+		const created = await auth.api.createOrgRole({
+			body: {
+				organizationId,
+				role: "auditor",
+				permission: { project: ["read"] },
+				additionalFields: {
+					publicTag: "visible-tag",
+					secretNote: "hidden-role-secret",
+				},
+			},
+			headers,
+		});
+		expect(created.roleData.publicTag).toBe("visible-tag");
+		expect("secretNote" in created.roleData).toBe(false);
+
+		const ctx = await auth.$context;
+		const stored = await ctx.adapter.findOne<{
+			id: string;
+			secretNote?: string;
+		}>({
+			model: "organizationRole",
+			where: [{ field: "id", value: created.roleData.id }],
+		});
+		expect(stored?.secretNote).toBe("hidden-role-secret");
+
+		const fetched = await auth.api.getOrgRole({
+			query: { organizationId, roleId: created.roleData.id },
+			headers,
+		});
+		expect(fetched.publicTag).toBe("visible-tag");
+		expect("secretNote" in fetched).toBe(false);
+
+		const listed = await auth.api.listOrgRoles({
+			query: { organizationId },
+			headers,
+		});
+		const listedRole = listed.find((r) => r.id === created.roleData.id);
+		expect(listedRole?.publicTag).toBe("visible-tag");
+		expect("secretNote" in (listedRole ?? {})).toBe(false);
+
+		const updated = await auth.api.updateOrgRole({
+			body: {
+				organizationId,
+				roleId: created.roleData.id,
+				data: {
+					publicTag: "updated-tag",
+					secretNote: "updated-secret",
+				},
+			},
+			headers,
+		});
+		expect(updated.roleData.publicTag).toBe("updated-tag");
+		expect("secretNote" in updated.roleData).toBe(false);
+
+		const storedAfterUpdate = await ctx.adapter.findOne<{
+			id: string;
+			secretNote?: string;
+		}>({
+			model: "organizationRole",
+			where: [{ field: "id", value: created.roleData.id }],
+		});
+		expect(storedAfterUpdate?.secretNote).toBe("updated-secret");
+	});
+});

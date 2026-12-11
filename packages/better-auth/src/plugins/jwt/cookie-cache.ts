@@ -36,14 +36,8 @@ async function importLocalPublicKey(
 	}
 
 	const adapter = getJwksAdapter(ctx.context.adapter, options);
-	const keys = await adapter.getAllKeys(ctx);
-	if (!keys?.length) {
-		ctx.context.logger.debug("No JWKS keys available for cookie-cache JWT");
-		return null;
-	}
-
-	const key = keys.find((entry) => entry.id === kid);
-	if (!key) {
+	const key = await adapter.getKeyById(ctx, kid);
+	if (!key || key.id !== kid) {
 		ctx.context.logger.debug(
 			`No JWKS key found for cookie-cache JWT kid: ${kid}`,
 		);

@@ -385,7 +385,9 @@ describe("oauthClient", async () => {
 	it("should get clients with allowed user", async () => {
 		const clients = await allowedAuthClient.oauth2.getClients();
 		expect(clients?.data?.length).toBe(2);
-		const [_, client] = clients.data ?? [];
+		const client = clients.data?.find(
+			(c) => c.client_id === oauthClient.client_id,
+		);
 		const { client_secret, ...check } = client ?? {};
 		const { client_secret: _clientSecret, ...expected } = oauthClient;
 		expect(client_secret).toBeUndefined();

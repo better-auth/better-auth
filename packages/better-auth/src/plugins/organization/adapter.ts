@@ -7,6 +7,7 @@ import type {
 	DBTransactionAdapter,
 	WhereOperator,
 } from "@better-auth/core/db/adapter";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
@@ -180,11 +181,35 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 	options?: O | undefined,
 ) => {
 	const baseAdapter = context.adapter;
+	const findAll = <T>(
+		adapter: Parameters<typeof findAllPages>[0],
+		query: Parameters<typeof findAllPages>[1],
+	) =>
+		findAllPages<T>(adapter, query, {
+			defaultPageSize: context.options.advanced?.database?.defaultFindManyLimit,
+		});
 	const orgAdditionalFields = options?.schema?.organization?.additionalFields;
 	const memberAdditionalFields = options?.schema?.member?.additionalFields;
 	const invitationAdditionalFields =
 		options?.schema?.invitation?.additionalFields;
 	const teamAdditionalFields = options?.schema?.team?.additionalFields;
+	const filterMember = <T extends Record<string, unknown> | null>(
+		member: T,
+	): T => filterOutputFields(member, memberAdditionalFields);
+	const filterInvitation = <T extends Record<string, unknown> | null>(
+		invitation: T,
+	): T => filterOutputFields(invitation, invitationAdditionalFields);
+	const filterTeam = <
+		T extends (Record<string, unknown> & { memberCount?: number }) | null,
+	>(
+		team: T,
+	) => {
+		if (!team) {
+			return team;
+		}
+		const { memberCount: _memberCount, ...output } = team;
+		return filterOutputFields(output, teamAdditionalFields);
+	};
 	return {
 		findOrganizationBySlug: async (
 			slug: string,
@@ -270,7 +295,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				return null;
 			}
 			return {
-				...member,
+				...filterMember(member),
 				user: {
 					id: user.id,
 					name: user.name,
@@ -369,7 +394,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 						);
 					}
 					return {
-						...member,
+						...filterMember(member),
 						user: {
 							id: user.id,
 							name: user.name,
@@ -408,7 +433,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			const { user, ...member } = result;
 
 			return {
-				...member,
+				...filterMember(member),
 				user: {
 					id: user.id,
 					name: user.name,
@@ -439,7 +464,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			const { user, ...member } = result;
 
 			return {
-				...(member as unknown as InferMember<O, false>),
+				...(filterMember(member) as unknown as InferMember<O, false>),
 				user: {
 					id: user.id,
 					name: user.name,
@@ -464,7 +489,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					createdAt: new Date(),
 				},
 			});
-			return member;
+			return filterMember(member);
 		},
 		updateMember: async (memberId: string, role: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
@@ -480,7 +505,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					role,
 				},
 			});
-			return member;
+			return filterMember(member);
 		},
 		deleteMember: async ({
 			memberId,
@@ -516,7 +541,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					],
 				});
 				if (options?.teams?.enabled) {
-					const teams = await adapter.findMany<Team>({
+					const teams = await findAll<Team>(adapter, {
 						model: "team",
 						where: [{ field: "organizationId", value: organizationId }],
 					});
@@ -654,7 +679,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				],
 			});
-			return member;
+			return filterMember(member);
 		},
 		/**
 		 * @requires db
@@ -736,8 +761,11 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			const filteredInvitations = invitations.map((inv) =>
 				filterOutputFields(inv, invitationAdditionalFields),
 			);
-			const filteredTeams = teams?.map((team) =>
-				filterOutputFields(team, teamAdditionalFields),
+			const filteredTeams = teams?.map(
+				(team) =>
+					filterTeam(
+						team as InferTeam<O, false> & { memberCount?: number },
+					) as unknown as InferTeam<O>,
 			);
 
 			return {
@@ -751,9 +779,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			userId: string,
 		): Promise<InferOrganization<O>[]> => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const result = await adapter.findMany<
+			const result = await findAll<
 				InferMember<O, false> & { organization: InferOrganization<O, false> }
-			>({
+			>(adapter, {
 				model: "member",
 				where: [
 					{
@@ -790,11 +818,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				data: { ...data, memberCount: 0 },
 				forceAllowId: true,
 			});
-			const { memberCount: _memberCount, ...output } = team;
-			return filterOutputFields(
-				output,
-				teamAdditionalFields,
-			) as unknown as InferTeam<O>;
+			return filterTeam(team) as unknown as InferTeam<O>;
 		},
 		findTeamById: async <IncludeMembers extends boolean>({
 			teamId,
@@ -883,11 +907,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				},
 			});
 			if (!team) return team;
-			const { memberCount: _memberCount, ...output } = team;
-			return filterOutputFields(
-				output,
-				teamAdditionalFields,
-			) as unknown as InferTeam<O>;
+			return filterTeam(team) as unknown as InferTeam<O>;
 		},
 
 		deleteTeam: async (teamId: string) => {
@@ -916,7 +936,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeams: async (organizationId: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const teams = await adapter.findMany<InferTeam<O, false>>({
+			const teams = await findAll<InferTeam<O, false>>(adapter, {
 				model: "team",
 				where: [
 					{
@@ -925,16 +945,12 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				],
 			});
-			return teams.map((team) => {
-				const { memberCount: _memberCount, ...output } = team as InferTeam<
-					O,
-					false
-				> & { memberCount?: number };
-				return filterOutputFields(
-					output,
-					teamAdditionalFields,
-				) as unknown as InferTeam<O>;
-			});
+			return teams.map(
+				(team) =>
+					filterTeam(
+						team as InferTeam<O, false> & { memberCount?: number },
+					) as unknown as InferTeam<O>,
+			);
 		},
 
 		createTeamInvitation: async ({
@@ -957,7 +973,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 			const invitation = await adapter.create<
 				InvitationInput,
-				InferInvitation<O>
+				InferInvitation<O, false>
 			>({
 				model: "invitation",
 				data: {
@@ -971,7 +987,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				},
 			});
 
-			return invitation;
+			return filterInvitation(invitation) as InferInvitation<O>;
 		},
 
 		setActiveTeam: async (
@@ -990,7 +1006,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeamMembers: async (data: { teamId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const members = await adapter.findMany<StoredTeamMember>({
+			const members = await findAll<StoredTeamMember>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1020,7 +1036,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listTeamsByUser: async (data: { userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const results = await adapter.findMany<TeamMember & { team: Team }>({
+			const results = await findAll<TeamMember & { team: Team }>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1033,15 +1049,12 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				},
 			});
 
-			return results.map((result) => {
-				const { memberCount: _memberCount, ...team } = result.team as Team & {
-					memberCount?: number;
-				};
-				return filterOutputFields(
-					team,
-					teamAdditionalFields,
-				) as unknown as InferTeam<O>;
-			});
+			return results.map(
+				(result) =>
+					filterTeam(
+						result.team as Team & { memberCount?: number },
+					) as unknown as InferTeam<O>,
+			);
 		},
 
 		findTeamMember: async (data: { teamId: string; userId: string }) => {
@@ -1169,15 +1182,15 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				],
 			});
-			return invitations;
+			return invitations.map(filterInvitation);
 		},
 		listUserInvitations: async (email: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<
+			const invitations = await findAll<
 				InferInvitation<O, false> & {
 					organization: InferOrganization<O, false>;
 				}
-			>({
+			>(adapter, {
 				model: "invitation",
 				where: [{ field: "email", value: email.toLowerCase() }],
 				join: {
@@ -1185,7 +1198,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				},
 			});
 			return invitations.filter(Boolean).map(({ organization, ...inv }) => ({
-				...inv,
+				...filterInvitation(inv),
 				organizationName: organization?.name,
 			}));
 		},
@@ -1229,7 +1242,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				forceAllowId: true,
 			});
 
-			return invite;
+			return filterInvitation(invite);
 		},
 		findInvitationById: async (id: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
@@ -1242,14 +1255,14 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				],
 			});
-			return invitation;
+			return filterInvitation(invitation);
 		},
 		findPendingInvitation: async (data: {
 			email: string;
 			organizationId: string;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitation = await adapter.findMany<InferInvitation<O, false>>({
+			const invitation = await findAll<InferInvitation<O, false>>(adapter, {
 				model: "invitation",
 				where: [
 					{
@@ -1266,9 +1279,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				],
 			});
-			return invitation.filter(
-				(invite) => new Date(invite.expiresAt) > new Date(),
-			);
+			return invitation
+				.filter((invite) => new Date(invite.expiresAt) > new Date())
+				.map(filterInvitation);
 		},
 		findPendingInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
@@ -1285,13 +1298,13 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				],
 			});
-			return invitations.filter(
-				(invite) => new Date(invite.expiresAt) > new Date(),
-			);
+			return invitations
+				.filter((invite) => new Date(invite.expiresAt) > new Date())
+				.map(filterInvitation);
 		},
 		listInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<InferInvitation<O, false>>({
+			const invitations = await findAll<InferInvitation<O, false>>(adapter, {
 				model: "invitation",
 				where: [
 					{
@@ -1300,7 +1313,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					},
 				],
 			});
-			return invitations;
+			return invitations.map(filterInvitation);
 		},
 		updateInvitation: async (data: {
 			invitationId: string;
@@ -1325,7 +1338,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					status: data.status,
 				},
 			});
-			return invitation;
+			return filterInvitation(invitation);
 		},
 	};
 };

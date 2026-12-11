@@ -15,8 +15,13 @@ import {
 	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "../../api";
-import { deleteSessionCookie, expireCookie } from "../../cookies";
-import { symmetricEncrypt } from "../../crypto";
+import {
+	deleteSessionCookie,
+	expireCookie,
+	getSignedCookie,
+} from "../../cookies";
+import { verifyWithSecrets } from "../../crypto";
+import { getHmacKey } from "../../crypto/hmac-key";
 import { generateRandomString } from "../../crypto/random";
 import { mergeSchema } from "../../db/schema";
 import { shouldRequirePassword, validatePassword } from "../../utils/password";
@@ -32,7 +37,7 @@ import { TWO_FACTOR_ERROR_CODES } from "./error-code";
 import { otp2fa } from "./otp";
 import { schema } from "./schema";
 import { replaceSession } from "./session";
-import { resolveTOTPOptions, totp2fa } from "./totp";
+import { encodeTOTPSecret, resolveTOTPOptions, totp2fa } from "./totp";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -74,10 +79,7 @@ async function readSignInTwoFactorState(
 		maxAge: trustDeviceMaxAge,
 	});
 	// Check for trust device cookie
-	const trustDeviceCookie = await ctx.getSignedCookie(
-		cookie.name,
-		ctx.context.secret,
-	);
+	const trustDeviceCookie = await getSignedCookie(ctx, cookie.name);
 	if (!trustDeviceCookie) {
 		return {
 			requiresTwoFactor: true,
@@ -91,11 +93,16 @@ async function readSignInTwoFactorState(
 			trustDeviceCookie,
 		};
 	}
-	const expectedToken = await createHMAC("SHA-256", "base64urlnopad").sign(
-		ctx.context.secret,
-		`${data.user.id}!${trustIdentifier}`,
+	const tokenIsValid = await verifyWithSecrets(
+		ctx.context.secretConfig,
+		async (secret) =>
+			(await createHMAC("SHA-256", "base64urlnopad").verify(
+				await getHmacKey(secret),
+				`${data.user.id}!${trustIdentifier}`,
+				token,
+			)) || false,
 	);
-	if (token !== expectedToken) {
+	if (!tokenIsValid) {
 		return {
 			requiresTwoFactor: true,
 			trustDeviceCookie,
@@ -338,10 +345,11 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						backupCodeOptions,
 					);
 					const secret = generateRandomString(32);
-					const encryptedSecret = await symmetricEncrypt({
-						key: ctx.context.secretConfig,
-						data: secret,
-					});
+					const encryptedSecret = await encodeTOTPSecret(
+						ctx,
+						secret,
+						options?.totpOptions,
+					);
 					if (options?.skipVerificationOnEnable) {
 						const updatedUser = await ctx.context.internalAdapter.updateUser(
 							user.id,
@@ -477,9 +485,9 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							maxAge: trustDeviceMaxAge,
 						},
 					);
-					const disableTrustValue = await ctx.getSignedCookie(
+					const disableTrustValue = await getSignedCookie(
+						ctx,
 						disableTrustCookie.name,
-						ctx.context.secret,
 					);
 					if (disableTrustValue) {
 						const [, trustId] = disableTrustValue.split("!");
@@ -524,7 +532,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 								"SHA-256",
 								"base64urlnopad",
 							).sign(
-								ctx.context.secret,
+								await getHmacKey(ctx.context.secret),
 								`${data.user.id}!${newTrustIdentifier}`,
 							);
 							const trustRecord =

@@ -12,8 +12,11 @@ import { getAuthoritativeSessionFromCtx, getSessionFromCtx } from "../../api";
 import {
 	deleteSessionCookie,
 	expireCookie,
+	getSignedCookie,
 	setSessionCookie,
 } from "../../cookies";
+import { cleanupRecordWithoutTransaction } from "../../db/cleanup";
+import { assertQueryableField } from "../../db/query-field";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
 import { getDate } from "../../utils/date";
 import {
@@ -425,12 +428,23 @@ export const createUser = <O extends AdminOptions>(opts: O) =>
 				}
 				// Only create credential account if password is provided
 				if (hashedPassword !== undefined) {
-					await ctx.context.internalAdapter.linkAccount({
+					const createdAccount = await ctx.context.internalAdapter.linkAccount({
 						providerId: "credential",
 						accountId: user.id,
 						password: hashedPassword,
 						userId: user.id,
 					});
+					if (!createdAccount) {
+						await cleanupRecordWithoutTransaction(
+							ctx.context.adapter,
+							"user",
+							user.id,
+						);
+						throw APIError.from(
+							"INTERNAL_SERVER_ERROR",
+							ADMIN_ERROR_CODES.FAILED_TO_CREATE_USER,
+						);
+					}
 				}
 				return user;
 			});
@@ -698,6 +712,21 @@ export const listUsers = (opts: AdminOptions) =>
 				throw APIError.from(
 					"FORBIDDEN",
 					ADMIN_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_LIST_USERS,
+				);
+			}
+
+			for (const field of [
+				ctx.query?.searchField ||
+					(ctx.query?.searchValue ? "email" : undefined),
+				ctx.query?.filterField ||
+					(ctx.query?.filterValue !== undefined ? "email" : undefined),
+				ctx.query?.sortBy,
+			]) {
+				assertQueryableField(
+					ctx.context.tables,
+					"user",
+					field,
+					ctx.context.options,
 				);
 			}
 
@@ -1180,9 +1209,9 @@ export const impersonateUser = (opts: AdminOptions) =>
 			}
 			const authCookies = ctx.context.authCookies;
 			deleteSessionCookie(ctx);
-			const dontRememberMeCookie = await ctx.getSignedCookie(
+			const dontRememberMeCookie = await getSignedCookie(
+				ctx,
 				ctx.context.authCookies.dontRememberToken.name,
-				ctx.context.secret,
 			);
 			const adminCookieProp = ctx.context.createAuthCookie("admin_session");
 			await ctx.setSignedCookie(
@@ -1200,7 +1229,7 @@ export const impersonateUser = (opts: AdminOptions) =>
 				true,
 			);
 			return ctx.json({
-				session: session,
+				session: parseSessionOutput(ctx.context.options, session),
 				user: parseUserOutput(ctx.context.options, targetUser) as UserWithRole,
 			});
 		},
@@ -1253,10 +1282,7 @@ export const stopImpersonating = () =>
 			}
 			const adminSessionCookie = ctx.context.createAuthCookie("admin_session");
 
-			const adminCookie = await ctx.getSignedCookie(
-				adminSessionCookie.name,
-				ctx.context.secret,
-			);
+			const adminCookie = await getSignedCookie(ctx, adminSessionCookie.name);
 
 			if (!adminCookie) {
 				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
@@ -1628,12 +1654,18 @@ export const setUserPassword = (opts: AdminOptions) =>
 					hashedPassword,
 				);
 			} else {
-				await ctx.context.internalAdapter.createAccount({
+				const createdAccount = await ctx.context.internalAdapter.createAccount({
 					userId,
 					providerId: "credential",
 					accountId: user.id,
 					password: hashedPassword,
 				});
+				if (!createdAccount) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
+					);
+				}
 			}
 			return ctx.json({
 				status: true,

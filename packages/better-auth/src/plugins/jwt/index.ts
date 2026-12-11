@@ -6,6 +6,7 @@ import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { JSONWebKeySet, JWTPayload } from "jose";
 import * as z from "zod";
@@ -255,27 +256,41 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 						throw new APIError("NOT_FOUND");
 					}
 
-					const adapter = getJwksAdapter(ctx.context.adapter, options);
-
-					let keySets = await adapter.getAllKeys(ctx);
-
-					if (!keySets || keySets?.length === 0) {
-						await createJwk(ctx, options);
-						keySets = await adapter.getAllKeys(ctx);
-					}
-
-					if (!keySets?.length) {
-						throw new BetterAuthError(
-							"No key sets found. Make sure you have a key in your database.",
-						);
-					}
-
 					const now = Date.now();
 					const DEFAULT_GRACE_PERIOD = 60 * 60 * 24 * 30;
 					const gracePeriod =
 						(options?.jwks?.gracePeriod ?? DEFAULT_GRACE_PERIOD) * 1000;
+					const cutoff = new Date(now - gracePeriod);
 
-					const keys = keySets.filter((key) => {
+					const adapter = getJwksAdapter(ctx.context.adapter, options);
+
+					let keySets = await adapter.getPublishableKeys(ctx, cutoff);
+
+					if (!keySets || keySets.length === 0) {
+						const isEmpty = options?.adapter?.getJwks
+							? true
+							: (
+									await (
+										await getCurrentAdapter(ctx.context.adapter)
+									).findMany<{ id: string }>({
+										model: "jwks",
+										select: ["id"],
+										limit: 1,
+									})
+								).length === 0;
+						if (isEmpty) {
+							await createJwk(ctx, options);
+						}
+						// Also covers a key inserted concurrently after the first read.
+						keySets = await adapter.getPublishableKeys(ctx, cutoff);
+						if (isEmpty && !keySets?.length) {
+							throw new BetterAuthError(
+								"No key sets found. Make sure you have a key in your database.",
+							);
+						}
+					}
+
+					const keys = (keySets ?? []).filter((key) => {
 						if (!key.expiresAt) {
 							return true;
 						}

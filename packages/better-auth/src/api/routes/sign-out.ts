@@ -1,6 +1,6 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
 import * as z from "zod";
-import { deleteSessionCookie } from "../../cookies";
+import { deleteSessionCookie, getSignedCookie } from "../../cookies";
 import { decryptOAuthToken } from "../../oauth2/utils";
 
 const signOutBodySchema = z
@@ -76,9 +76,9 @@ export const signOut = createAuthEndpoint(
 		},
 	},
 	async (ctx) => {
-		const sessionCookieToken = await ctx.getSignedCookie(
+		const sessionCookieToken = await getSignedCookie(
+			ctx,
 			ctx.context.authCookies.sessionToken.name,
-			ctx.context.secret,
 		);
 		let currentSession: Awaited<
 			ReturnType<typeof ctx.context.internalAdapter.findSession>

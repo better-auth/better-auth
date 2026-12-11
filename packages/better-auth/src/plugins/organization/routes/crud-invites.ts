@@ -1,6 +1,9 @@
 import type { GenerateIdFn, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { runWithTransaction } from "@better-auth/core/context";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
 import {
@@ -460,11 +463,18 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 						)
 					: (ctx.context.orgOptions.invitationLimit ?? 100);
 
-			const pendingInvitations = await adapter.findPendingInvitations({
-				organizationId: organizationId,
+			const pendingInvitationCount = await (
+				await getCurrentAdapter(ctx.context.adapter)
+			).count({
+				model: "invitation",
+				where: [
+					{ field: "organizationId", value: organizationId },
+					{ field: "status", value: "pending" },
+					{ field: "expiresAt", operator: "gt", value: new Date() },
+				],
 			});
 
-			if (pendingInvitations.length >= invitationLimit) {
+			if (pendingInvitationCount >= invitationLimit) {
 				throw APIError.from(
 					"FORBIDDEN",
 					ORGANIZATION_ERROR_CODES.INVITATION_LIMIT_REACHED,
