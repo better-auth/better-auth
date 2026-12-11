@@ -1493,6 +1493,107 @@ describe("SSO shared redirectURI", async () => {
 	});
 });
 
+describe("SSO sign-in domain lookup normalization", () => {
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc1035#section-2.3.3
+	 * @see https://datatracker.ietf.org/doc/html/rfc5321#section-2.4
+	 */
+	it("matches a lowercase stored domain past defaultFindManyLimit when signing in with mixed-case email or padded domain while keeping mixed-case stored domains working", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				advanced: {
+					database: {
+						defaultFindManyLimit: 1,
+					},
+				},
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const makeOidcConfig = (id: string) => ({
+			clientId: `client-${id}`,
+			clientSecret: `secret-${id}`,
+			authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+			tokenEndpoint: `https://idp.example.com/${id}/token`,
+			jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+			discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+			skipDiscovery: true,
+		});
+
+		await client.sso.register({
+			providerId: "other-idp",
+			issuer: "https://idp.example.com/other-idp",
+			domain: "other.example.com",
+			oidcConfig: makeOidcConfig("other-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		await client.sso.register({
+			providerId: "acme-idp",
+			issuer: "https://idp.example.com/acme-idp",
+			domain: "acme.example.com",
+			oidcConfig: makeOidcConfig("acme-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		await client.sso.register({
+			providerId: "mixed-idp",
+			issuer: "https://idp.example.com/mixed-idp",
+			domain: "MixedCase.Example.com",
+			oidcConfig: makeOidcConfig("mixed-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+
+		// Confirm the fallback scan page contains only the first provider so the
+		// target providers are reachable only through the exact findOne lookup.
+		const context = await auth.$context;
+		const firstPage = await context.adapter.findMany<{ providerId: string }>({
+			model: "ssoProvider",
+		});
+		expect(firstPage.map((p) => p.providerId)).toEqual(["other-idp"]);
+
+		const emailRes = await client.signIn.sso({
+			email: "Alice@Acme.Example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		expect(emailRes.redirect).toBe(true);
+		const emailAuthUrl = new URL(emailRes.url);
+		expect(`${emailAuthUrl.origin}${emailAuthUrl.pathname}`).toBe(
+			"https://idp.example.com/acme-idp/authorize",
+		);
+		expect(emailAuthUrl.searchParams.get("login_hint")).toBe(
+			"Alice@Acme.Example.com",
+		);
+
+		const domainRes = await client.signIn.sso({
+			domain: "  Acme.Example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		expect(domainRes.redirect).toBe(true);
+		const domainAuthUrl = new URL(domainRes.url);
+		expect(`${domainAuthUrl.origin}${domainAuthUrl.pathname}`).toBe(
+			"https://idp.example.com/acme-idp/authorize",
+		);
+
+		const mixedStoredRes = await client.signIn.sso({
+			email: "bob@MixedCase.Example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		expect(mixedStoredRes.redirect).toBe(true);
+		const mixedStoredAuthUrl = new URL(mixedStoredRes.url);
+		expect(`${mixedStoredAuthUrl.origin}${mixedStoredAuthUrl.pathname}`).toBe(
+			"https://idp.example.com/mixed-idp/authorize",
+		);
+	});
+});
+
 describe("OIDC SSO with defaultSSO array", async () => {
 	const { customFetchImpl, cookieSetter } = await getTestInstance({
 		trustedOrigins: ["http://localhost:8080"],

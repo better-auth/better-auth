@@ -1026,7 +1026,7 @@ export const signInSSO = (options?: SSOOptions) => {
 					message: "email, organizationSlug, domain or providerId is required",
 				});
 			}
-			domain = body.domain || email?.split("@")[1];
+			domain = body.domain?.trim() || email?.split("@")[1]?.trim();
 			let orgId = "";
 			if (organizationSlug) {
 				orgId = await ctx.context.adapter
@@ -1118,12 +1118,24 @@ export const signInSSO = (options?: SSOOptions) => {
 				} else if (domain) {
 					// For domain lookup, support comma-separated domains
 					// First try exact match (fast path)
-					const exactMatch = await ctx.context.adapter.findOne<
+					let exactMatch = await ctx.context.adapter.findOne<
 						SSOProvider<SSOOptions>
 					>({
 						model: "ssoProvider",
 						where: [{ field: "domain", value: domain }],
 					});
+					const lowerDomain = domain.toLowerCase();
+					if (!(exactMatch && isUsable(exactMatch)) && lowerDomain !== domain) {
+						const lowerExactMatch = await ctx.context.adapter.findOne<
+							SSOProvider<SSOOptions>
+						>({
+							model: "ssoProvider",
+							where: [{ field: "domain", value: lowerDomain }],
+						});
+						if (lowerExactMatch && (isUsable(lowerExactMatch) || !exactMatch)) {
+							exactMatch = lowerExactMatch;
+						}
+					}
 					if (exactMatch && isUsable(exactMatch)) {
 						provider = parseProvider(exactMatch);
 					} else {
