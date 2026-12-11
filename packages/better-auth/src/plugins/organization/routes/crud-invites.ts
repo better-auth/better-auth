@@ -743,7 +743,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
-			const membershipLimit = ctx.context.orgOptions?.membershipLimit || 100;
+			const membershipLimit = ctx.context.orgOptions?.membershipLimit ?? 100;
 			const membersCount = await adapter.countMembers({
 				organizationId: invitation.organizationId,
 			});
@@ -813,9 +813,17 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					ctx.context.orgOptions.teams.enabled &&
 					"teamId" in acceptedI &&
 					acceptedI.teamId
-						? (acceptedI.teamId as string).split(",")
+						? Array.from(
+								new Set(
+									(acceptedI.teamId as string).split(",").filter(Boolean),
+								),
+							)
 						: [];
 
+				const teamAdmissions: Array<{
+					teamId: string;
+					maximumMembersPerTeam: number | undefined;
+				}> = [];
 				for (const teamId of teamIds) {
 					// Confirm each team still belongs to the accepted invitation's
 					// organization before creating the membership row.
@@ -829,6 +837,19 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							ORGANIZATION_ERROR_CODES.TEAM_NOT_FOUND,
 						);
 					}
+					const maximumMembersPerTeam =
+						typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
+						"undefined"
+							? typeof ctx.context.orgOptions.teams.maximumMembersPerTeam ===
+								"function"
+								? await ctx.context.orgOptions.teams.maximumMembersPerTeam({
+										teamId,
+										session: session,
+										organizationId: acceptedI.organizationId,
+									})
+								: ctx.context.orgOptions.teams.maximumMembersPerTeam
+							: undefined;
+					teamAdmissions.push({ teamId, maximumMembersPerTeam });
 				}
 
 				let acquiredTeams: Array<{ teamId: string; teamMemberId: string }> = [];
@@ -844,25 +865,10 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					// Complete team admission before creating the organization member so
 					// concurrent requests never observe membership while team capacity can
 					// still reject the acceptance.
-					if (teamIds.length > 0) {
+					if (teamAdmissions.length > 0) {
 						await runWithTransaction(ctx.context.adapter, async () => {
 							acquiredTeams = [];
-							for (const teamId of teamIds) {
-								const maximumMembersPerTeam =
-									typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
-									"undefined"
-										? typeof ctx.context.orgOptions.teams
-												.maximumMembersPerTeam === "function"
-											? await ctx.context.orgOptions.teams.maximumMembersPerTeam(
-													{
-														teamId,
-														session: session,
-														organizationId: acceptedI.organizationId,
-													},
-												)
-											: ctx.context.orgOptions.teams.maximumMembersPerTeam
-										: undefined;
-
+							for (const { teamId, maximumMembersPerTeam } of teamAdmissions) {
 								const result = await admitTeamMember(ctx.context.adapter, {
 									teamId,
 									userId: session.user.id,
@@ -885,13 +891,20 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					}
 
 					// Normalize again on accept so invitations stored before roles were trimmed
-					// on create cannot produce a padded member role.
-					const createdMember = await adapter.createMember({
-						organizationId: acceptedI.organizationId,
-						userId: session.user.id,
-						role: parseRoles(acceptedI.role),
-						createdAt: new Date(),
-					});
+					// on create cannot produce a padded member role. Keep createMember outside
+					// the team transaction so PostgreSQL unique-violation conflict lookups do
+					// not run on an aborted transaction.
+					const createdMember = await adapter.createMember(
+						{
+							organizationId: acceptedI.organizationId,
+							userId: session.user.id,
+							role: parseRoles(acceptedI.role),
+							createdAt: new Date(),
+						},
+						{
+							maxMembers: limit,
+						},
+					);
 					createdMemberId = createdMember.id;
 
 					let updatedTeamSession:
@@ -941,6 +954,28 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							);
 						} catch {}
 					}
+					if (createdMemberId) {
+						try {
+							const currentAdapter = await getCurrentAdapter(
+								ctx.context.adapter,
+							);
+							await deleteMemberById(currentAdapter, {
+								memberId: createdMemberId,
+								organizationId: acceptedI.organizationId,
+								userId: session.user.id,
+							});
+						} catch (cleanupError) {
+							ctx.context.logger.error(
+								"Failed to clean up created member after acceptInvitation failure",
+								{
+									memberId: createdMemberId,
+									organizationId: acceptedI.organizationId,
+									userId: session.user.id,
+									error: cleanupError,
+								},
+							);
+						}
+					}
 					if (acquiredTeams.length > 0) {
 						try {
 							const currentAdapter = await getCurrentAdapter(
@@ -969,28 +1004,6 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							ctx.context.logger.error(
 								"Failed to resolve adapter for team seat cleanup after acceptInvitation failure",
 								{
-									userId: session.user.id,
-									error: cleanupError,
-								},
-							);
-						}
-					}
-					if (createdMemberId) {
-						try {
-							const currentAdapter = await getCurrentAdapter(
-								ctx.context.adapter,
-							);
-							await deleteMemberById(currentAdapter, {
-								memberId: createdMemberId,
-								organizationId: acceptedI.organizationId,
-								userId: session.user.id,
-							});
-						} catch (cleanupError) {
-							ctx.context.logger.error(
-								"Failed to clean up created member after acceptInvitation failure",
-								{
-									memberId: createdMemberId,
-									organizationId: acceptedI.organizationId,
 									userId: session.user.id,
 									error: cleanupError,
 								},

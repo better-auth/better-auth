@@ -391,84 +391,173 @@ export async function removeTeamMemberById(
 	return deleted;
 }
 
+export type TeamMemberSnapshot = {
+	teamId: string;
+	ids: string[];
+};
+
+function parseTimestamp(value: unknown): number | undefined {
+	if (value instanceof Date) {
+		const time = value.getTime();
+		return Number.isFinite(time) ? time : undefined;
+	}
+	if (typeof value === "string" || typeof value === "number") {
+		const time = new Date(value).getTime();
+		return Number.isFinite(time) ? time : undefined;
+	}
+	return undefined;
+}
+
+export function matchesCapturedMember(
+	row: Pick<Member, "id" | "createdAt">,
+	captured: Pick<Member, "id" | "createdAt">,
+): boolean {
+	if (String(row.id) !== String(captured.id)) {
+		return false;
+	}
+	const rowTime = parseTimestamp(row.createdAt);
+	const capturedTime = parseTimestamp(captured.createdAt);
+	if (rowTime !== undefined && capturedTime !== undefined) {
+		return rowTime === capturedTime;
+	}
+	return true;
+}
+
+export async function captureOrgTeamMembers(
+	adapter: Pick<DBAdapter, "findMany">,
+	defaultPageSize: number | undefined,
+	data: {
+		organizationId: string;
+		userId: string;
+	},
+): Promise<TeamMemberSnapshot[]> {
+	const teams = await findAllPages<Team>(
+		adapter,
+		{
+			model: "team",
+			where: [{ field: "organizationId", value: data.organizationId }],
+		},
+		{ defaultPageSize },
+	);
+	if (teams.length === 0) {
+		return [];
+	}
+	const idsByTeam = new Map<string, string[]>();
+	for (const teamChunk of chunkArray(teams)) {
+		const rows = await findAllPages<StoredTeamMember>(
+			adapter,
+			{
+				model: "teamMember",
+				where: [
+					{ field: "userId", value: data.userId },
+					{
+						field: "teamId",
+						operator: "in",
+						value: teamChunk.map((team) => team.id),
+					},
+				],
+			},
+			{ defaultPageSize },
+		);
+		for (const row of rows) {
+			const existing = idsByTeam.get(row.teamId);
+			if (existing) {
+				existing.push(row.id);
+			} else {
+				idsByTeam.set(row.teamId, [row.id]);
+			}
+		}
+	}
+	return Array.from(idsByTeam, ([teamId, ids]) => ({ teamId, ids }));
+}
+
 async function deleteCapturedMembersAndTeams(
 	adapter: DBTransactionAdapter,
 	options: OrganizationOptions | undefined,
 	defaultPageSize: number | undefined,
 	data: {
-		memberIds: readonly string[];
+		targetMembers: readonly Pick<Member, "id" | "createdAt">[];
+		preHookTeamMembers?: readonly TeamMemberSnapshot[] | undefined;
 		organizationId: string;
 		userId: string;
 	},
 ): Promise<void> {
-	let teamMemberSnapshots: { teamId: string; ids: string[] }[] = [];
-	if (options?.teams?.enabled) {
-		const teams = await findAllPages<Team>(
-			adapter,
-			{
-				model: "team",
-				where: [{ field: "organizationId", value: data.organizationId }],
-			},
-			{ defaultPageSize },
-		);
-		teamMemberSnapshots = await Promise.all(
-			teams.map(async (team) => {
-				const rows = await findAllPages<StoredTeamMember>(
-					adapter,
-					{
-						model: "teamMember",
-						where: [
-							{ field: "userId", value: data.userId },
-							{ field: "teamId", value: team.id },
-						],
-					},
-					{ defaultPageSize },
-				);
-				return {
-					teamId: team.id,
-					ids: rows.map((row) => row.id),
-				};
-			}),
-		);
-	}
+	// Capture team rows BEFORE reading live member rows. Because re-admission
+	// paths require the old member row to be gone before inserting a new team
+	// row, if any captured target member row is still present in `liveMembers`
+	// below, `liveTeamSnapshots` cannot contain team rows from a concurrent
+	// re-admission.
+	const liveTeamSnapshots = options?.teams?.enabled
+		? await captureOrgTeamMembers(adapter, defaultPageSize, {
+				organizationId: data.organizationId,
+				userId: data.userId,
+			})
+		: [];
 
-	await deleteRowsByIds(adapter, "member", data.memberIds, [
-		{ field: "organizationId", value: data.organizationId },
-		{ field: "userId", value: data.userId },
-	]);
-
-	if (options?.teams?.enabled && teamMemberSnapshots.length > 0) {
-		const remaining = await adapter.findMany<Member>({
+	const liveMembers = await findAllPages<Member>(
+		adapter,
+		{
 			model: "member",
 			where: [
 				{ field: "organizationId", value: data.organizationId },
 				{ field: "userId", value: data.userId },
 			],
-			limit: 1,
-		});
-		if (remaining.length === 0) {
-			for (const snapshot of teamMemberSnapshots) {
-				if (snapshot.ids.length === 0) continue;
-				const deleted = await deleteRowsByIds(
-					adapter,
-					"teamMember",
-					snapshot.ids,
-					[
-						{ field: "userId", value: data.userId },
-						{ field: "teamId", value: snapshot.teamId },
-					],
-				);
-				await releaseTeamSeats(adapter, snapshot.teamId, deleted);
-			}
+		},
+		{ defaultPageSize },
+	);
+
+	const survivingTargetMemberIds: string[] = [];
+	let hasConcurrentNewMember = false;
+	for (const row of liveMembers) {
+		if (
+			data.targetMembers.some((captured) =>
+				matchesCapturedMember(row, captured),
+			)
+		) {
+			survivingTargetMemberIds.push(row.id);
+		} else {
+			hasConcurrentNewMember = true;
 		}
 	}
+
+	if (survivingTargetMemberIds.length === 0) {
+		return;
+	}
+
+	// Delete team rows and release seats BEFORE deleting the member rows so that
+	// once the member row disappears and re-admission becomes possible, old team
+	// grants are already gone and cannot be reused or retained.
+	if (options?.teams?.enabled) {
+		const snapshotsToDelete = hasConcurrentNewMember
+			? (data.preHookTeamMembers ?? liveTeamSnapshots)
+			: liveTeamSnapshots;
+		for (const snapshot of snapshotsToDelete) {
+			if (snapshot.ids.length === 0) continue;
+			const deleted = await deleteRowsByIds(
+				adapter,
+				"teamMember",
+				snapshot.ids,
+				[
+					{ field: "userId", value: data.userId },
+					{ field: "teamId", value: snapshot.teamId },
+				],
+			);
+			await releaseTeamSeats(adapter, snapshot.teamId, deleted);
+		}
+	}
+
+	await deleteRowsByIds(adapter, "member", survivingTargetMemberIds, [
+		{ field: "organizationId", value: data.organizationId },
+		{ field: "userId", value: data.userId },
+	]);
 }
 
 export async function deleteMemberSnapshot(
 	context: AuthContext,
 	options: OrganizationOptions | undefined,
 	data: {
-		memberIds: readonly string[];
+		targetMembers: readonly Pick<Member, "id" | "createdAt">[];
+		preHookTeamMembers?: readonly TeamMemberSnapshot[] | undefined;
 		organizationId: string;
 		userId: string;
 	},
@@ -980,7 +1069,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					return;
 				}
 				await deleteCapturedMembersAndTeams(adapter, options, defaultPageSize, {
-					memberIds: existingMembers.map((existing) => existing.id),
+					targetMembers: existingMembers,
 					organizationId,
 					userId,
 				});
