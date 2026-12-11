@@ -14,6 +14,7 @@ import { mergeSchema } from "../../db/schema";
 import type { InferOptionSchema, User } from "../../types";
 import { toChecksumAddress } from "../../utils/hashing";
 import { isAPIError } from "../../utils/is-api-error";
+import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { PACKAGE_VERSION } from "../../version";
 import { normalizeSiweDomain, parseSiweMessage } from "./parse-message";
 import type { WalletAddressSchema } from "./schema";
@@ -320,7 +321,11 @@ export const siwe = (options: SIWEPluginOptions) => {
 							// separate authenticated link flow. Land on `next` after main->next sync.
 							let userEmail = walletEmail;
 							let emailClaimIdentifier: string | undefined;
-							if (!isAnon && normalizedEmail) {
+							if (
+								!isAnon &&
+								normalizedEmail &&
+								!isPlaceholderEmail(normalizedEmail)
+							) {
 								const identifier = `siwe-email-claim-${normalizedEmail}`;
 								let reserved = false;
 								try {
