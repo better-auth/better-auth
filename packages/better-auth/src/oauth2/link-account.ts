@@ -11,6 +11,8 @@ import { APIError } from "@better-auth/core/error";
 import { mergeScopes, parseStringBoolean } from "@better-auth/core/oauth2";
 import { createEmailVerificationToken } from "../api";
 import { isStateful } from "../api/routes/session";
+import { isSessionOutsideStore } from "../api/state/session-source";
+import { readSignedCookie } from "../cookies";
 import { setAccountCookie } from "../cookies/session-store";
 import { symmetricDecrypt } from "../crypto";
 import { deriveEncryptionKey } from "../crypto/purpose";
@@ -25,12 +27,21 @@ import { OAUTH_CALLBACK_ERROR_CODES, redirectOnError } from "./errors";
 import { setTokenUtil } from "./utils";
 
 const ACCOUNT_CREATE_VETOED = Symbol("ACCOUNT_CREATE_VETOED");
+const PERSISTENCE_FENCE_ABORTED = Symbol("PERSISTENCE_FENCE_ABORTED");
 
 function isAccountCreateVetoed(error: unknown): boolean {
 	return (
 		typeof error === "object" &&
 		error !== null &&
 		ACCOUNT_CREATE_VETOED in error
+	);
+}
+
+function isPersistenceFenceAborted(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		PERSISTENCE_FENCE_ABORTED in error
 	);
 }
 
@@ -83,30 +94,345 @@ function linkOAuthAccountFailure(
 	return { linked: false, error: { code, message } };
 }
 
+interface UserStateSnapshot {
+	readonly id: string;
+	readonly email: string | null;
+	readonly emailVerified: boolean;
+	readonly updatedAtMs: number | null;
+}
+
+interface InitiatingSessionState {
+	readonly token: string;
+	readonly userId: string;
+	userSnapshot: UserStateSnapshot | null;
+}
+
+interface PersistenceFence {
+	readonly initiatingSession: InitiatingSessionState | null;
+	targetUserSnapshot: UserStateSnapshot | null;
+}
+
+function persistenceFenceFailure() {
+	return {
+		error: "unable to link account",
+		data: null,
+		isRegister: false,
+	};
+}
+
+function normalizeEmail(value: unknown): string | null {
+	return typeof value === "string" ? value.toLowerCase() : null;
+}
+
+function normalizeEmailVerified(value: unknown): boolean {
+	return parseStringBoolean(value) ?? Boolean(value);
+}
+
+function normalizeTimestampMs(value: unknown): number | null {
+	if (value == null) return null;
+	if (value instanceof Date) {
+		const ms = value.getTime();
+		return Number.isFinite(ms) ? ms : Number.NaN;
+	}
+	if (typeof value === "number") {
+		return Number.isFinite(value) ? value : Number.NaN;
+	}
+	if (typeof value === "string") {
+		const ms = new Date(value).getTime();
+		return Number.isFinite(ms) ? ms : Number.NaN;
+	}
+	return Number.NaN;
+}
+
+function isFutureTimestamp(value: unknown): boolean {
+	const ms = normalizeTimestampMs(value);
+	return ms !== null && Number.isFinite(ms) && ms > Date.now();
+}
+
+function captureUserSnapshot(
+	user: Pick<User, "id" | "emailVerified" | "updatedAt"> & {
+		email?: string | null | undefined;
+	},
+): UserStateSnapshot {
+	return {
+		id: String(user.id),
+		email: normalizeEmail(user.email),
+		emailVerified: normalizeEmailVerified(user.emailVerified),
+		updatedAtMs: normalizeTimestampMs(user.updatedAt),
+	};
+}
+
+function matchesUserSnapshot(
+	current: User | null | undefined,
+	expected: UserStateSnapshot,
+): boolean {
+	if (!current) return false;
+	if (String(current.id) !== expected.id) return false;
+	if (normalizeEmail(current.email) !== expected.email) return false;
+	if (
+		normalizeEmailVerified(current.emailVerified) !== expected.emailVerified
+	) {
+		return false;
+	}
+	const currentUpdatedAtMs = normalizeTimestampMs(current.updatedAt);
+	if (Number.isNaN(expected.updatedAtMs) || Number.isNaN(currentUpdatedAtMs)) {
+		return false;
+	}
+	return currentUpdatedAtMs === expected.updatedAtMs;
+}
+
+async function readAuthoritativeUser(
+	c: GenericEndpointContext,
+	userId: string,
+	fallbackUser?: User | null | undefined,
+): Promise<User | null> {
+	const dbUser = await c.context.internalAdapter.findUserById(userId);
+	if (dbUser) return dbUser;
+	if (!c.context.options.database && fallbackUser) {
+		return fallbackUser;
+	}
+	return null;
+}
+
+async function readAuthoritativeSession(
+	c: GenericEndpointContext,
+	token: string,
+	expectedUserId?: string,
+) {
+	if (await isSessionOutsideStore(token)) {
+		return null;
+	}
+	const source = await c.context.internalAdapter.findSession(token);
+	if (!source) return null;
+	if (
+		expectedUserId !== undefined &&
+		String(source.session.userId) !== String(expectedUserId)
+	) {
+		return null;
+	}
+	if (!isFutureTimestamp(source.session.expiresAt)) {
+		return null;
+	}
+	return source;
+}
+
+async function readRequestSessionToken(
+	c: GenericEndpointContext,
+): Promise<string | null> {
+	const cookieName = c.context.authCookies?.sessionToken?.name;
+	if (cookieName && typeof c.getSignedCookie === "function") {
+		const signed = await readSignedCookie(c, cookieName).catch(() => null);
+		if (signed && typeof signed === "object" && signed.value) {
+			return signed.value;
+		}
+	}
+	const contextToken = c.context.session?.session?.token;
+	if (typeof contextToken === "string" && contextToken.length > 0) {
+		return contextToken;
+	}
+	return null;
+}
+
 /**
- * Whether the session that started a link is still live when the provider
- * returns. Links whose state carries no session token (started before the
- * token was recorded, or built by a direct caller) are not checked.
+ * Captures the initiating session (if any) and target user snapshot at entry
+ * to an explicit account-link callback. Always reads directly from the server
+ * store rather than cookie cache or request-memoized `c.context.session`.
  */
-async function isLinkSessionLive(
+async function captureLinkPersistenceFence(
 	c: GenericEndpointContext,
 	link: LinkOAuthAccountOptions["link"],
-) {
-	if (!link.encryptedSessionToken || !isStateful(c)) return true;
-	const sessionToken = await symmetricDecrypt({
-		key: deriveEncryptionKey(
-			c.context.secretConfig,
-			"oauth-link-session-token",
-		),
-		data: link.encryptedSessionToken,
-	}).catch(() => null);
-	if (!sessionToken) return false;
-	const source = await c.context.internalAdapter.findSession(sessionToken);
-	if (!source) return false;
-	return (
-		source.session.userId === link.userId &&
-		source.session.expiresAt > new Date()
+): Promise<PersistenceFence | null> {
+	let initiatingSession: InitiatingSessionState | null = null;
+	let fallbackSessionUser: User | null = null;
+	if (isStateful(c)) {
+		if (link.encryptedSessionToken) {
+			const sessionToken = await symmetricDecrypt({
+				key: deriveEncryptionKey(
+					c.context.secretConfig,
+					"oauth-link-session-token",
+				),
+				data: link.encryptedSessionToken,
+			}).catch(() => null);
+			if (!sessionToken) return null;
+			const source = await readAuthoritativeSession(
+				c,
+				sessionToken,
+				link.userId,
+			);
+			if (!source) return null;
+			fallbackSessionUser = source.user;
+			initiatingSession = {
+				token: sessionToken,
+				userId: String(link.userId),
+				userSnapshot: null,
+			};
+		} else {
+			const reqSessionToken = await readRequestSessionToken(c);
+			if (reqSessionToken) {
+				const source = await readAuthoritativeSession(
+					c,
+					reqSessionToken,
+					link.userId,
+				);
+				if (!source) return null;
+				fallbackSessionUser = source.user;
+				initiatingSession = {
+					token: reqSessionToken,
+					userId: String(link.userId),
+					userSnapshot: null,
+				};
+			}
+		}
+	}
+
+	const initialUser = await readAuthoritativeUser(
+		c,
+		link.userId,
+		fallbackSessionUser,
 	);
+	if (!initialUser && c.context.options.database) {
+		return null;
+	}
+	const targetUserSnapshot = initialUser
+		? captureUserSnapshot(initialUser)
+		: null;
+	if (initiatingSession) {
+		initiatingSession.userSnapshot = targetUserSnapshot;
+	}
+	return {
+		initiatingSession,
+		targetUserSnapshot,
+	};
+}
+
+/**
+ * Captures an active initiating session on an OAuth sign-in / implicit-link
+ * request. A session that is already dead or expired at entry (including one
+ * read from a stale cookie cache by an earlier hook) is treated as absent so
+ * users whose prior session expired or was revoked remotely can still sign in.
+ */
+async function captureSignInPersistenceFence(
+	c: GenericEndpointContext,
+): Promise<PersistenceFence> {
+	if (!isStateful(c)) {
+		return { initiatingSession: null, targetUserSnapshot: null };
+	}
+	const reqSessionToken = await readRequestSessionToken(c);
+	if (!reqSessionToken) {
+		return { initiatingSession: null, targetUserSnapshot: null };
+	}
+	const source = await readAuthoritativeSession(c, reqSessionToken);
+	if (!source) {
+		return { initiatingSession: null, targetUserSnapshot: null };
+	}
+	const initiatingUser = await readAuthoritativeUser(
+		c,
+		source.session.userId,
+		source.user,
+	);
+	if (!initiatingUser && c.context.options.database) {
+		return { initiatingSession: null, targetUserSnapshot: null };
+	}
+	return {
+		initiatingSession: {
+			token: reqSessionToken,
+			userId: String(source.session.userId),
+			userSnapshot: initiatingUser ? captureUserSnapshot(initiatingUser) : null,
+		},
+		targetUserSnapshot: null,
+	};
+}
+
+async function verifyPersistenceFence(
+	c: GenericEndpointContext,
+	fence: PersistenceFence,
+): Promise<boolean> {
+	let verifiedInitiatingUser: User | null = null;
+	if (fence.initiatingSession && isStateful(c)) {
+		const source = await readAuthoritativeSession(
+			c,
+			fence.initiatingSession.token,
+			fence.initiatingSession.userId,
+		);
+		if (!source) return false;
+		if (fence.initiatingSession.userSnapshot) {
+			verifiedInitiatingUser = await readAuthoritativeUser(
+				c,
+				fence.initiatingSession.userId,
+				source.user,
+			);
+			if (
+				!matchesUserSnapshot(
+					verifiedInitiatingUser,
+					fence.initiatingSession.userSnapshot,
+				)
+			) {
+				return false;
+			}
+		}
+	}
+	if (fence.targetUserSnapshot) {
+		const currentTargetUser =
+			verifiedInitiatingUser &&
+			String(verifiedInitiatingUser.id) === fence.targetUserSnapshot.id
+				? verifiedInitiatingUser
+				: await readAuthoritativeUser(c, fence.targetUserSnapshot.id);
+		if (!matchesUserSnapshot(currentTargetUser, fence.targetUserSnapshot)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+async function refreshUserSnapshotAfterOwnWrite(
+	c: GenericEndpointContext,
+	fence: PersistenceFence,
+	userId: string,
+	opts: {
+		updatedUser?: User | null | undefined;
+		allowedEmails?: (string | null | undefined)[] | undefined;
+		allowedEmailVerified?: boolean[] | undefined;
+	} = {},
+): Promise<boolean> {
+	const prior = fence.targetUserSnapshot;
+	const current = await readAuthoritativeUser(c, userId, opts.updatedUser);
+	if (!current) {
+		return !prior && !c.context.options.database;
+	}
+	if (String(current.id) !== String(userId)) {
+		return false;
+	}
+	if (prior) {
+		const allowedEmails = new Set<string | null>([prior.email]);
+		for (const email of opts.allowedEmails ?? []) {
+			if (email !== undefined) allowedEmails.add(normalizeEmail(email));
+		}
+		if (opts.updatedUser) {
+			allowedEmails.add(normalizeEmail(opts.updatedUser.email));
+		}
+		if (!allowedEmails.has(normalizeEmail(current.email))) {
+			return false;
+		}
+
+		const allowedVerified = new Set<boolean>([prior.emailVerified]);
+		for (const verified of opts.allowedEmailVerified ?? []) {
+			allowedVerified.add(verified);
+		}
+		if (opts.updatedUser) {
+			allowedVerified.add(
+				normalizeEmailVerified(opts.updatedUser.emailVerified),
+			);
+		}
+		if (!allowedVerified.has(normalizeEmailVerified(current.emailVerified))) {
+			return false;
+		}
+	}
+	const nextSnapshot = captureUserSnapshot(current);
+	fence.targetUserSnapshot = nextSnapshot;
+	if (fence.initiatingSession?.userId === nextSnapshot.id) {
+		fence.initiatingSession.userSnapshot = nextSnapshot;
+	}
+	return true;
 }
 
 export async function linkOAuthAccount(
@@ -118,7 +444,8 @@ export async function linkOAuthAccount(
 		...opts.userInfo,
 		emailVerified: parseStringBoolean(opts.userInfo.emailVerified) ?? false,
 	};
-	if (!(await isLinkSessionLive(c, link))) {
+	const fence = await captureLinkPersistenceFence(c, link);
+	if (!fence) {
 		return linkOAuthAccountFailure(
 			OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
 		);
@@ -188,12 +515,17 @@ export async function linkOAuthAccount(
 				scope: mergedScope || undefined,
 			}).filter(([_, value]) => value !== undefined),
 		);
+		if (!(await verifyPersistenceFence(c, fence))) {
+			return linkOAuthAccountFailure(
+				OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
+			);
+		}
 		await c.context.internalAdapter.updateAccount(
 			existingAccount.id,
 			updateData,
 		);
 	} else {
-		const newAccount = await c.context.internalAdapter.createAccount({
+		const accountPayload = {
 			...accountFields,
 			userId: link.userId,
 			...account,
@@ -201,7 +533,14 @@ export async function linkOAuthAccount(
 			refreshToken: await setTokenUtil(account.refreshToken, c.context),
 			idToken: await setTokenUtil(account.idToken, c.context),
 			scope: scopes?.join(",") ?? account.scope,
-		});
+		};
+		if (!(await verifyPersistenceFence(c, fence))) {
+			return linkOAuthAccountFailure(
+				OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
+			);
+		}
+		const newAccount =
+			await c.context.internalAdapter.createAccount(accountPayload);
 		if (!newAccount) {
 			return linkOAuthAccountFailure(
 				OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
@@ -260,6 +599,7 @@ export async function handleOAuthUserInfo(
 	};
 	const requireExactAccountBinding =
 		!!opts.selectedUser || opts.requireExactAccountBinding === true;
+	const fence = await captureSignInPersistenceFence(c);
 	let pendingAccountCookie: Account | null = null;
 	const accountOwner = await c.context.internalAdapter
 		.findAccountOwnerByKey({
@@ -343,6 +683,14 @@ export async function handleOAuthUserInfo(
 	const isRegister = !user;
 
 	if (dbUser) {
+		if (
+			fence.initiatingSession?.userSnapshot &&
+			fence.initiatingSession.userId === String(dbUser.user.id) &&
+			!matchesUserSnapshot(dbUser.user, fence.initiatingSession.userSnapshot)
+		) {
+			return persistenceFenceFailure();
+		}
+		fence.targetUserSnapshot = captureUserSnapshot(dbUser.user);
 		const linkedAccount =
 			dbUser.linkedAccount ??
 			dbUser.accounts.find(
@@ -387,7 +735,7 @@ export async function handleOAuthUserInfo(
 					},
 					source: { ...source, action: "link-account" },
 				});
-				const createdAccount = await c.context.internalAdapter.linkAccount({
+				const linkPayload = {
 					...accountFields,
 					providerId: account.providerId,
 					accountId: account.accountId,
@@ -398,7 +746,12 @@ export async function handleOAuthUserInfo(
 					accessTokenExpiresAt: account.accessTokenExpiresAt,
 					refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 					scope: account.scope,
-				});
+				};
+				if (!(await verifyPersistenceFence(c, fence))) {
+					return persistenceFenceFailure();
+				}
+				const createdAccount =
+					await c.context.internalAdapter.linkAccount(linkPayload);
 				if (!createdAccount) {
 					return {
 						error: "unable to link account",
@@ -417,9 +770,14 @@ export async function handleOAuthUserInfo(
 					});
 				}
 				if (c.context.options.account?.storeAccountCookie) {
-					if (opts.deferNonDatabaseWrites)
-						pendingAccountCookie = createdAccount;
-					else await setAccountCookie(c, createdAccount);
+					pendingAccountCookie = createdAccount;
+				}
+				// Absorb benign `updatedAt` bumps from `account.create.after` hooks
+				// while still rejecting if `email` or `emailVerified` changed.
+				if (
+					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id))
+				) {
+					return persistenceFenceFailure();
 				}
 			} catch (e) {
 				if (isAPIError(e)) {
@@ -442,15 +800,45 @@ export async function handleOAuthUserInfo(
 				!dbUser.user.emailVerified &&
 				userInfo.email.toLowerCase() === dbUser.user.email
 			) {
-				await c.context.internalAdapter.updateUser(dbUser.user.id, {
-					emailVerified: true,
-				});
+				if (!(await verifyPersistenceFence(c, fence))) {
+					return persistenceFenceFailure();
+				}
+				const promotedUser = await c.context.internalAdapter.updateUser(
+					dbUser.user.id,
+					{
+						emailVerified: true,
+					},
+				);
+				if (
+					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
+						updatedUser: promotedUser,
+						allowedEmailVerified: [true],
+					}))
+				) {
+					return persistenceFenceFailure();
+				}
 			}
 
-			if (!opts.selectedUser) {
-				user =
-					(await applyUpdateUserInfoOnLink(c, dbUser.user.id, userInfo)) ??
-					user;
+			if (
+				!opts.selectedUser &&
+				c.context.options.account?.accountLinking?.updateUserInfoOnLink === true
+			) {
+				if (!(await verifyPersistenceFence(c, fence))) {
+					return persistenceFenceFailure();
+				}
+				const updatedProfileUser = await applyUpdateUserInfoOnLink(
+					c,
+					dbUser.user.id,
+					userInfo,
+				);
+				if (
+					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
+						updatedUser: updatedProfileUser,
+					}))
+				) {
+					return persistenceFenceFailure();
+				}
+				user = updatedProfileUser ?? user;
 			}
 		} else {
 			const { id: _accountId, ...providerUserInfo } = userInfo;
@@ -486,16 +874,10 @@ export async function handleOAuthUserInfo(
 				? { ...accountFields, ...freshTokens }
 				: freshTokens;
 
-			if (c.context.options.account?.storeAccountCookie) {
-				const accountCookie = {
-					...linkedAccount,
-					...freshAccount,
-				};
-				if (opts.deferNonDatabaseWrites) pendingAccountCookie = accountCookie;
-				else await setAccountCookie(c, accountCookie);
-			}
-
 			if (Object.keys(freshAccount).length > 0) {
+				if (!(await verifyPersistenceFence(c, fence))) {
+					return persistenceFenceFailure();
+				}
 				const updatedAccount = await c.context.internalAdapter.updateAccount(
 					linkedAccount.id,
 					freshAccount,
@@ -517,9 +899,21 @@ export async function handleOAuthUserInfo(
 						message: "Account hook changed the selected authentication binding",
 					});
 				}
-				if (opts.deferNonDatabaseWrites && pendingAccountCookie) {
+				if (c.context.options.account?.storeAccountCookie) {
 					pendingAccountCookie = updatedAccount;
 				}
+				// Absorb benign `updatedAt` bumps from `account.update.after` hooks
+				// while still rejecting if `email` or `emailVerified` changed.
+				if (
+					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id))
+				) {
+					return persistenceFenceFailure();
+				}
+			} else if (c.context.options.account?.storeAccountCookie) {
+				pendingAccountCookie = {
+					...linkedAccount,
+					...freshAccount,
+				};
 			}
 
 			if (
@@ -528,9 +922,23 @@ export async function handleOAuthUserInfo(
 				!dbUser.user.emailVerified &&
 				userInfo.email.toLowerCase() === dbUser.user.email
 			) {
-				await c.context.internalAdapter.updateUser(dbUser.user.id, {
-					emailVerified: true,
-				});
+				if (!(await verifyPersistenceFence(c, fence))) {
+					return persistenceFenceFailure();
+				}
+				const promotedUser = await c.context.internalAdapter.updateUser(
+					dbUser.user.id,
+					{
+						emailVerified: true,
+					},
+				);
+				if (
+					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
+						updatedUser: promotedUser,
+						allowedEmailVerified: [true],
+					}))
+				) {
+					return persistenceFenceFailure();
+				}
 			}
 		}
 		if (
@@ -551,6 +959,14 @@ export async function handleOAuthUserInfo(
 				providerProfile,
 				"update",
 			);
+			if (!(await verifyPersistenceFence(c, fence))) {
+				return persistenceFenceFailure();
+			}
+			const nextEmail = userInfo.email.toLowerCase();
+			const nextEmailVerified =
+				nextEmail === dbUser.user.email
+					? dbUser.user.emailVerified || userInfo.emailVerified
+					: userInfo.emailVerified;
 			// update user info from the provider if overrideUserInfo is true
 			const updatedUser = await c.context.internalAdapter.updateUser(
 				dbUser.user.id,
@@ -558,11 +974,8 @@ export async function handleOAuthUserInfo(
 					name,
 					image,
 					...additionalUserFields,
-					email: userInfo.email.toLowerCase(),
-					emailVerified:
-						userInfo.email.toLowerCase() === dbUser.user.email
-							? dbUser.user.emailVerified || userInfo.emailVerified
-							: userInfo.emailVerified,
+					email: nextEmail,
+					emailVerified: nextEmailVerified,
 				},
 			);
 			if (updatedUser == null) {
@@ -579,6 +992,15 @@ export async function handleOAuthUserInfo(
 					code: "user_hook_selection_conflict",
 					message: "User hook changed the selected user",
 				});
+			}
+			if (
+				!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
+					updatedUser,
+					allowedEmails: [nextEmail],
+					allowedEmailVerified: [nextEmailVerified],
+				}))
+			) {
+				return persistenceFenceFailure();
 			}
 			user = updatedUser ?? user;
 		}
@@ -615,6 +1037,9 @@ export async function handleOAuthUserInfo(
 				providerId: account.providerId,
 				accountId: account.accountId,
 			};
+			if (!(await verifyPersistenceFence(c, fence))) {
+				return persistenceFenceFailure();
+			}
 			const created = await runWithTransaction(c.context.adapter, async () => {
 				const createdUser = await c.context.internalAdapter.createUser(
 					{
@@ -628,6 +1053,17 @@ export async function handleOAuthUserInfo(
 				);
 				// A `user.create.before` hook returning false aborts with null.
 				if (!createdUser) return null;
+				if (
+					fence.initiatingSession &&
+					!(await verifyPersistenceFence(c, fence))
+				) {
+					await cleanupRecordWithoutTransaction(
+						c.context.adapter,
+						"user",
+						createdUser.id,
+					);
+					throw { [PERSISTENCE_FENCE_ABORTED]: true };
+				}
 				const createdAccount = await c.context.internalAdapter.createAccount({
 					...accountData,
 					userId: createdUser.id,
@@ -662,11 +1098,28 @@ export async function handleOAuthUserInfo(
 				});
 			}
 			user = createdUser;
+			// Re-read after `runWithTransaction` so post-commit `user.create.after`
+			// and `account.create.after` hooks (e.g. billing customer setup) are
+			// reflected in the snapshot before `dispatchVerificationEmail` and
+			// `createSession`.
+			const committedUser = await readAuthoritativeUser(
+				c,
+				createdUser.id,
+				createdUser,
+			);
+			if (!committedUser && c.context.options.database) {
+				return persistenceFenceFailure();
+			}
+			fence.targetUserSnapshot = committedUser
+				? captureUserSnapshot(committedUser)
+				: null;
 			if (c.context.options.account?.storeAccountCookie) {
-				if (opts.deferNonDatabaseWrites) pendingAccountCookie = createdAccount;
-				else await setAccountCookie(c, createdAccount);
+				pendingAccountCookie = createdAccount;
 			}
 		} catch (e) {
+			if (isPersistenceFenceAborted(e)) {
+				return persistenceFenceFailure();
+			}
 			if (isAccountCreateVetoed(e)) {
 				return {
 					error: "unable to create user",
@@ -727,6 +1180,10 @@ export async function handleOAuthUserInfo(
 		};
 	}
 
+	if (!(await verifyPersistenceFence(c, fence))) {
+		return persistenceFenceFailure();
+	}
+
 	const session = await c.context.internalAdapter.createSession(
 		user.id,
 		undefined,
@@ -749,6 +1206,11 @@ export async function handleOAuthUserInfo(
 			code: "session_hook_user_conflict",
 			message: "Session hook changed the selected user",
 		});
+	}
+
+	if (pendingAccountCookie && !opts.deferNonDatabaseWrites) {
+		await setAccountCookie(c, pendingAccountCookie);
+		pendingAccountCookie = null;
 	}
 
 	return {
