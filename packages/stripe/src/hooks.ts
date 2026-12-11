@@ -915,6 +915,9 @@ export async function onSubscriptionUpdated(
 				: null,
 			seats,
 			stripeSubscriptionId: stripeSubscriptionUpdated.id,
+			...(canonicalCustomerId && !subscription.stripeCustomerId
+				? { stripeCustomerId: canonicalCustomerId }
+				: {}),
 			billingInterval: subscriptionItem.price.recurring?.interval,
 			stripeScheduleId:
 				stripeSubscriptionUpdated.status === "canceled"
