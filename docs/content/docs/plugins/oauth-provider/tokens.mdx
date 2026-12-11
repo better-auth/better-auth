@@ -74,7 +74,7 @@ A string uses the plugin defaults. An object sets per-resource policy:
 | `dpopBoundAccessTokensRequired` | Issue only [DPoP](#dpop)-bound tokens for this resource.                                                                              |
 | `disabled`                      | Stop issuing tokens for this resource. Tokens already issued still verify until they expire.                                          |
 
-For automatic rotation, set `signingAlgorithm` to the JWT plugin's primary algorithm or one listed in `jwks.keyPairConfigs`.
+To enable automatic rotation, set `jwks.rotationInterval` on the JWT plugin. Resources use the primary algorithm by default. To rotate keys for a different algorithm, list it in `jwks.keyPairConfigs` and set the resource's `signingAlgorithm` to it.
 
 In a request for several resources, a `signingAlgorithm` or `signingKeyId` set on one of them applies to the whole token, and resources without one do not conflict with it. The request fails with `invalid_request` only when two resources set different values, because one token carries one signature. To fix it, set the same value on both resources, or leave it unset on one of them.
 
