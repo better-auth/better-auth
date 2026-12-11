@@ -3,7 +3,7 @@ import type {
 	BetterAuthPlugin,
 	GenericEndpointContext,
 } from "@better-auth/core";
-import { getCurrentAuthContext } from "@better-auth/core/context";
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { PACKAGE_VERSION } from "../../version";
 import { EMAIL_OTP_ERROR_CODES } from "./error-codes";
 import { defaultOTPGenerator, issueOTP } from "./otp-token";
@@ -52,9 +52,7 @@ export const emailOTP = (options: EmailOTPOptions) => {
 			if (opts.overrideDefaultEmailVerification) {
 				pluginOptions.emailVerification = {
 					async sendVerificationEmail(data, request) {
-						const activeCtx = await getCurrentAuthContext().catch(
-							() => undefined,
-						);
+						const activeCtx = tryGetCurrentAuthEndpointContext();
 						const endpointCtx = (activeCtx ?? {
 							context: ctx,
 							request,

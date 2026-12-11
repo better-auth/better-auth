@@ -306,6 +306,12 @@ async function verifyInDatabase(
 			if (result) {
 				await invalidateCache();
 				if (!holdsCode(result)) return { status: "superseded" };
+				// A concurrent resend may have extended `expiresAt` on the same code
+				// before this write landed; treat the live row as a normal claim.
+				if (!isExpired(result)) {
+					claimed = result;
+					break;
+				}
 				return (await matches(code))
 					? { status: "expired" }
 					: { status: "invalid" };

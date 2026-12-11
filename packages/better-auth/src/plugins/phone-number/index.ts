@@ -115,7 +115,11 @@ export const phoneNumber = (options?: PhoneNumberOptions | undefined) => {
 					matcher: (ctx) => ctx.path === "/sign-up/email",
 					handler: createAuthMiddleware(async (ctx) => {
 						const rawPhone = ctx.body?.[opts.phoneNumber];
-						if (rawPhone) {
+						if (
+							rawPhone !== undefined &&
+							rawPhone !== null &&
+							rawPhone !== ""
+						) {
 							throw APIError.from(
 								"BAD_REQUEST",
 								PHONE_NUMBER_ERROR_CODES.PHONE_NUMBER_CANNOT_BE_SET,

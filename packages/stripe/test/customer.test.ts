@@ -1104,10 +1104,7 @@ describe("stripe customer", () => {
 			});
 
 			stripeMock.customers.create.mockImplementationOnce(async () => {
-				await Promise.race([
-					createGate,
-					new Promise((resolve) => setTimeout(resolve, 250)),
-				]);
+				await createGate;
 				createFinished = true;
 				return {
 					id: "cus_bg_123",
@@ -1133,20 +1130,23 @@ describe("stripe customer", () => {
 				},
 			);
 
-			const userRes = await client.signUp.email(
-				{
-					email: "bg-signup@example.com",
-					password: "password",
-					name: "BG User",
-				},
-				{ throw: true },
-			);
+			let userRes!: Awaited<ReturnType<typeof client.signUp.email>>;
+			try {
+				userRes = await client.signUp.email(
+					{
+						email: "bg-signup@example.com",
+						password: "password",
+						name: "BG User",
+					},
+					{ throw: true },
+				);
 
-			// Sign-up returned before the deferred Stripe customer creation resolved.
-			expect(createFinished).toBe(false);
-			expect(backgroundTasks.length).toBeGreaterThan(0);
-
-			resolveCreate();
+				// Sign-up returned before the deferred Stripe customer creation resolved.
+				expect(createFinished).toBe(false);
+				expect(backgroundTasks.length).toBeGreaterThan(0);
+			} finally {
+				resolveCreate();
+			}
 			await Promise.all(backgroundTasks);
 
 			const ctx = await auth.$context;
@@ -1167,30 +1167,31 @@ describe("stripe customer", () => {
 				releaseRace = resolve;
 			});
 			stripeMock.customers.create.mockImplementationOnce(async () => {
-				await Promise.race([
-					raceGate,
-					new Promise((resolve) => setTimeout(resolve, 250)),
-				]);
+				await raceGate;
 				return {
 					id: "cus_bg_stale",
 					email: "bg-race@example.com",
 				};
 			});
 
-			const racedRes = await client.signUp.email(
-				{
-					email: "bg-race@example.com",
-					password: "password",
-					name: "Race User",
-				},
-				{ throw: true },
-			);
-			await ctx.adapter.update({
-				model: "user",
-				where: [{ field: "id", value: racedRes.user.id }],
-				update: { stripeCustomerId: "cus_upgrade_winner" },
-			});
-			releaseRace();
+			let racedRes!: Awaited<ReturnType<typeof client.signUp.email>>;
+			try {
+				racedRes = await client.signUp.email(
+					{
+						email: "bg-race@example.com",
+						password: "password",
+						name: "Race User",
+					},
+					{ throw: true },
+				);
+				await ctx.adapter.update({
+					model: "user",
+					where: [{ field: "id", value: racedRes.user.id }],
+					update: { stripeCustomerId: "cus_upgrade_winner" },
+				});
+			} finally {
+				releaseRace();
+			}
 			await Promise.all(backgroundTasks);
 
 			const afterRace = await ctx.adapter.findOne<

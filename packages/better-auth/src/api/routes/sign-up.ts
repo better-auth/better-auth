@@ -321,6 +321,36 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				error: unknown,
 			): error is Error & { cause: unknown } =>
 				error instanceof Error && createUserUniqueViolation in error;
+			const runOnExistingUserSignUp = async (
+				existingUser: User,
+				deferToAfterTransaction: boolean,
+			) => {
+				const onExistingUserSignUp =
+					ctx.context.options.emailAndPassword?.onExistingUserSignUp;
+				if (!onExistingUserSignUp) {
+					return;
+				}
+				const request = safeCloneRequest(ctx.request);
+				const dispatch = async () => {
+					await ctx.context.runInBackgroundOrAwait(
+						onExistingUserSignUp({ user: existingUser }, request),
+					);
+				};
+				const onError = (error: unknown) =>
+					ctx.context.logger.error(
+						"Failed to run onExistingUserSignUp after sign-up",
+						error,
+					);
+				if (deferToAfterTransaction) {
+					await queueAfterTransactionHook(dispatch, { onError });
+					return;
+				}
+				try {
+					await dispatch();
+				} catch (error) {
+					onError(error);
+				}
+			};
 			const executeSignUp = async () => {
 				try {
 					return await runWithTransaction(ctx.context.adapter, async () => {
@@ -338,25 +368,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 								 * between existing and non-existing emails.
 								 */
 								await ctx.context.password.hash(password);
-								const onExistingUserSignUp =
-									ctx.context.options.emailAndPassword?.onExistingUserSignUp;
-								if (onExistingUserSignUp) {
-									const request = safeCloneRequest(ctx.request);
-									await queueAfterTransactionHook(
-										async () => {
-											await ctx.context.runInBackgroundOrAwait(
-												onExistingUserSignUp({ user: dbUser.user }, request),
-											);
-										},
-										{
-											onError: (error) =>
-												ctx.context.logger.error(
-													"Failed to run onExistingUserSignUp after sign-up",
-													error,
-												),
-										},
-									);
-								}
+								await runOnExistingUserSignUp(dbUser.user, true);
 								return buildGenericDuplicateResponse();
 							}
 							throw APIError.from(
@@ -520,23 +532,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 							);
 						if (racedUser?.user) {
 							if (shouldReturnGenericDuplicateResponse) {
-								const onExistingUserSignUp =
-									ctx.context.options.emailAndPassword?.onExistingUserSignUp;
-								if (onExistingUserSignUp) {
-									try {
-										await ctx.context.runInBackgroundOrAwait(
-											onExistingUserSignUp(
-												{ user: racedUser.user },
-												safeCloneRequest(ctx.request),
-											),
-										);
-									} catch (error) {
-										ctx.context.logger.error(
-											"Failed to run onExistingUserSignUp after sign-up",
-											error,
-										);
-									}
-								}
+								await runOnExistingUserSignUp(racedUser.user, false);
 								return buildGenericDuplicateResponse();
 							}
 							throw APIError.from(
