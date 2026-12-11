@@ -1972,4 +1972,148 @@ describe("organization dynamic role logical uniqueness", () => {
 			}),
 		).toHaveLength(1);
 	});
+
+	it("preserves conflicting sibling definitions when a transactional updateOrgRole rename loses post-commit reconciliation", async () => {
+		const store: Record<string, Record<string, unknown>[]> = {
+			user: [],
+			session: [],
+			account: [],
+			verification: [],
+			organization: [],
+			member: [],
+			invitation: [],
+			organizationRole: [],
+		};
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				database: memoryAdapter(store, { debugLogs: false }),
+				plugins: [
+					organization({
+						ac,
+						roles: acRoles,
+						dynamicAccessControl: { enabled: true },
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Tx Conflict Org", slug: "tx-conflict-org" },
+		});
+
+		const elevatedRow = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "conflicted-tx",
+				permission: JSON.stringify({ project: ["delete"] }),
+				createdAt: new Date("2025-01-01T00:00:00.000Z"),
+			},
+		});
+		const siblingRow = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "conflicted-tx",
+				permission: JSON.stringify({ project: ["read"] }),
+				createdAt: new Date("2025-01-02T00:00:00.000Z"),
+			},
+		});
+
+		const { user: holder } = await auth.api.signUpEmail({
+			body: {
+				email: "holder@example.com",
+				password: "password123",
+				name: "Holder",
+			},
+		});
+		const holderMember = await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: holder.id,
+				role: "member",
+			},
+		});
+		await db.update({
+			model: "member",
+			where: [{ field: "id", value: holderMember!.id }],
+			update: { role: "conflicted-tx" },
+		});
+		const { headers: holderHeaders } = await signInWithUser(
+			"holder@example.com",
+			"password123",
+		);
+		await auth.api.setActiveOrganization({
+			headers: holderHeaders,
+			body: { organizationId: org!.id },
+		});
+
+		const ctx = await auth.$context;
+		let txUpdated!: () => void;
+		const waitTxUpdated = new Promise<void>((resolve) => {
+			txUpdated = resolve;
+		});
+		let allowCommit!: () => void;
+		const waitAllowCommit = new Promise<void>((resolve) => {
+			allowCommit = resolve;
+		});
+
+		const renamePromise = runWithTransaction(ctx.adapter, async () => {
+			await auth.api.updateOrgRole({
+				headers: ownerHeaders,
+				body: {
+					organizationId: org!.id,
+					roleId: elevatedRow.id,
+					data: {
+						roleName: "contested-target",
+						permission: { project: ["read"] },
+					},
+				},
+			});
+			txUpdated();
+			await waitAllowCommit;
+		});
+
+		await waitTxUpdated;
+
+		// Competing role claims the target name before the transaction commits.
+		await db.create({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "contested-target",
+				permission: JSON.stringify({ project: ["update"] }),
+				createdAt: new Date(),
+			},
+		});
+
+		allowCommit();
+		await expect(renamePromise).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN.code,
+			},
+		});
+
+		const remainingOld = await db.findMany<{ id: string }>({
+			model: "organizationRole",
+			where: [
+				{ field: "organizationId", value: org!.id },
+				{ field: "role", value: "conflicted-tx" },
+			],
+		});
+		expect(remainingOld.map((row) => row.id).sort()).toEqual(
+			[elevatedRow.id, siblingRow.id].sort(),
+		);
+		// Conflicting duplicates must remain fail-closed.
+		expect(
+			(
+				await auth.api.hasPermission({
+					headers: holderHeaders,
+					body: { permissions: { project: ["delete"] } },
+				})
+			).success,
+		).toBe(false);
+	});
 });

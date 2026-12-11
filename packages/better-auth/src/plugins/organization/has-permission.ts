@@ -40,7 +40,7 @@ export function throwPermissionCheckError(
 	);
 }
 
-const rolePermissionsSchema = z.record(z.string(), z.array(z.string()));
+export const rolePermissionsSchema = z.record(z.string(), z.array(z.string()));
 
 export function canonicalizePermissions(
 	data: Record<string, readonly string[]>,
