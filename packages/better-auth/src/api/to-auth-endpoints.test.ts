@@ -4,7 +4,7 @@ import {
 } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { kAPIErrorHeaderSymbol } from "better-call";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as z from "zod";
 import { init } from "../context/init";
 import { parseSetCookieHeader } from "../cookies";
@@ -1579,5 +1579,294 @@ describe("Access-Control-Expose-Headers on APIError", async () => {
 		expect(response.headers.get("access-control-expose-headers")).toBe(
 			"X-Request-Id, WWW-Authenticate",
 		);
+	});
+});
+
+describe("before hook context propagation and error short-circuit", () => {
+	it("propagates context patches from earlier before hooks to later matchers and handlers", async () => {
+		const observedBySecondMatcher: (string | null)[] = [];
+		const observedBySecondHandler: (string | null)[] = [];
+		const endpoints = {
+			inspect: createAuthEndpoint("/inspect", { method: "GET" }, async (c) => ({
+				header: c.headers?.get("x-from-first") ?? null,
+				query: c.query,
+			})),
+		};
+		const authContext = init({
+			plugins: [
+				{
+					id: "first",
+					hooks: {
+						before: [
+							{
+								matcher: () => true,
+								handler: createAuthMiddleware(async () => ({
+									context: {
+										headers: new Headers({ "x-from-first": "normalized" }),
+										query: { stage: "one" },
+									},
+								})),
+							},
+						],
+					},
+				},
+				{
+					id: "second",
+					hooks: {
+						before: [
+							{
+								matcher(ctx) {
+									observedBySecondMatcher.push(
+										ctx.headers?.get("x-from-first") ?? null,
+									);
+									return true;
+								},
+								handler: createAuthMiddleware(async (ctx) => {
+									observedBySecondHandler.push(
+										ctx.headers?.get("x-from-first") ?? null,
+									);
+									return {
+										context: {
+											query: {
+												...ctx.query,
+												second: "two",
+											},
+										},
+									};
+								}),
+							},
+						],
+					},
+				},
+			],
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const res = await api.inspect({});
+		expect(observedBySecondMatcher).toEqual(["normalized"]);
+		expect(observedBySecondHandler).toEqual(["normalized"]);
+		expect(res).toEqual({
+			header: "normalized",
+			query: { stage: "one", second: "two" },
+		});
+	});
+
+	it("forwards before-hook thrown APIError to onAPIError.onError while preserving cookies and no-store headers", async () => {
+		const onError = vi.fn();
+		const { auth } = await getTestInstance({
+			onAPIError: { onError },
+			hooks: {
+				before: createAuthMiddleware(async (c) => {
+					if (c.path === "/get-session") {
+						c.setCookie("from_before", "1");
+						throw c.error(
+							"FORBIDDEN",
+							{ message: "denied" },
+							{ "x-reason": "policy" },
+						);
+					}
+				}),
+			},
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session"),
+		);
+		expect(response.status).toBe(403);
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(response.headers.get("x-reason")).toBe("policy");
+		expect(response.headers.getSetCookie()).toEqual(["from_before=1"]);
+		expect(await response.json()).toMatchObject({ message: "denied" });
+		expect(onError).toHaveBeenCalledTimes(1);
+		expect(isAPIError(onError.mock.calls[0]?.[0])).toBe(true);
+
+		let caught: unknown;
+		try {
+			await auth.api.getSession({ headers: new Headers() });
+		} catch (e) {
+			caught = e;
+		}
+		expect(isAPIError(caught)).toBe(true);
+		const headers = (
+			caught as { [kAPIErrorHeaderSymbol]?: Headers } | undefined
+		)?.[kAPIErrorHeaderSymbol];
+		expect(headers?.get("set-cookie")).toContain("from_before=1");
+		expect(headers?.get("x-reason")).toBe("policy");
+	});
+
+	it("treats a before hook returning { context: null } as a no-op", async () => {
+		const endpoints = {
+			nullContext: createAuthEndpoint(
+				"/null-context",
+				{ method: "GET" },
+				async () => ({ handler: true }),
+			),
+		};
+		const authContext = init({
+			hooks: {
+				before: createAuthMiddleware(async () => ({ context: null })),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const res = await api.nullContext({});
+		expect(res).toEqual({ handler: true });
+	});
+});
+
+describe("after hook APIError status propagation", () => {
+	const endpoints = {
+		created: createAuthEndpoint("/created", { method: "POST" }, async (c) => {
+			c.setStatus(201);
+			return { created: true };
+		}),
+		noContent: createAuthEndpoint(
+			"/no-content",
+			{ method: "DELETE" },
+			async (c) => {
+				c.setStatus(204);
+			},
+		),
+		badRequest: createAuthEndpoint(
+			"/bad-request",
+			{ method: "POST" },
+			async (c) => {
+				throw c.error("BAD_REQUEST", { message: "handler error" });
+			},
+		),
+	};
+
+	it("overrides a 201 handler status when an after hook throws APIError", async () => {
+		const authContext = init({
+			hooks: {
+				after: createAuthMiddleware(async (c) => {
+					c.setCookie("after_cookie", "1");
+					throw c.error("FORBIDDEN", { message: "blocked in after hook" });
+				}),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const response = await api.created({ asResponse: true });
+		expect(response.status).toBe(403);
+		expect(response.headers.get("set-cookie")).toContain("after_cookie=1");
+		expect(await response.json()).toMatchObject({
+			message: "blocked in after hook",
+		});
+
+		await expect(api.created({})).rejects.toSatisfy(
+			(err) => isAPIError(err) && err.statusCode === 403,
+		);
+	});
+
+	it("overrides a 204 handler status when an after hook throws APIError", async () => {
+		const authContext = init({
+			hooks: {
+				after: createAuthMiddleware(async (c) => {
+					throw c.error("BAD_REQUEST", { message: "rejected after 204" });
+				}),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const response = await api.noContent({ asResponse: true });
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			message: "rejected after 204",
+		});
+	});
+
+	it("overrides handler status and merges explicit headers when an after hook returns APIError or redirect", async () => {
+		const authContext = init({
+			hooks: {
+				after: createAuthMiddleware(async (c) => {
+					if (c.path === "/created") {
+						return c.error(
+							"FORBIDDEN",
+							{ message: "returned error" },
+							{ "x-reason": "policy" },
+						);
+					}
+					if (c.path === "/no-content") {
+						c.setCookie("redirect_cookie", "1");
+						return c.redirect("/step-up");
+					}
+				}),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const forbiddenRes = await api.created({ asResponse: true });
+		expect(forbiddenRes.status).toBe(403);
+		expect(forbiddenRes.headers.get("x-reason")).toBe("policy");
+		expect(await forbiddenRes.json()).toMatchObject({
+			message: "returned error",
+		});
+
+		const redirectRes = await api.noContent({ asResponse: true });
+		expect(redirectRes.status).toBe(302);
+		expect(redirectRes.headers.get("location")).toBe("/step-up");
+		expect(redirectRes.headers.getSetCookie()).toHaveLength(1);
+	});
+
+	it("overrides a handler APIError status when an after hook throws a different APIError", async () => {
+		const authContext = init({
+			hooks: {
+				after: createAuthMiddleware(async (c) => {
+					throw c.error("FORBIDDEN", { message: "escalated" });
+				}),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const response = await api.badRequest({ asResponse: true });
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({ message: "escalated" });
+	});
+
+	it("does not duplicate Set-Cookie when an after hook passes through the handler APIError", async () => {
+		const passThroughEndpoints = {
+			cookieError: createAuthEndpoint(
+				"/cookie-error",
+				{ method: "POST" },
+				async (c) => {
+					c.setCookie("from_handler", "1");
+					throw c.error("UNAUTHORIZED", { message: "unauthenticated" });
+				},
+			),
+		};
+		const authContext = init({
+			hooks: {
+				after: createAuthMiddleware(async (c) => {
+					c.setCookie("from_after", "2");
+					return c.context.returned;
+				}),
+			},
+		});
+		const api = toAuthEndpoints(passThroughEndpoints, authContext);
+
+		const response = await api.cookieError({ asResponse: true });
+		expect(response.status).toBe(401);
+		expect(response.headers.getSetCookie()).toEqual([
+			"from_handler=1",
+			"from_after=2",
+		]);
+	});
+
+	it("preserves a 201 handler status when an after hook returns a normal object", async () => {
+		const authContext = init({
+			hooks: {
+				after: createAuthMiddleware(async () => ({ created: true, extra: 1 })),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const response = await api.created({ asResponse: true });
+		expect(response.status).toBe(201);
+		expect(await response.json()).toEqual({ created: true, extra: 1 });
+
+		const withStatus = await api.created({ returnStatus: true });
+		expect(withStatus.status).toBe(201);
+		expect(withStatus.response).toEqual({ created: true, extra: 1 });
 	});
 });
