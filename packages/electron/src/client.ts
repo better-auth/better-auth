@@ -120,11 +120,33 @@ const createCookieJar = (
 		}
 	};
 
+	const migrateVolatilePersistentCookies = (): StoredCookieMap => {
+		const diskPersistent = splitStoredCookies(
+			parseStoredCookies(decryptStoredBlob()),
+		).persistent;
+		if (volatilePersistentCookies.size === 0) {
+			return diskPersistent;
+		}
+		const volatilePersistent = splitStoredCookies(
+			Object.fromEntries(volatilePersistentCookies),
+		).persistent;
+		const merged: StoredCookieMap = {
+			...diskPersistent,
+			...volatilePersistent,
+		};
+		if (
+			Object.keys(volatilePersistent).length === 0 ||
+			encryptAndWritePersistent(merged)
+		) {
+			volatilePersistentCookies.clear();
+		}
+		return merged;
+	};
+
 	const readPersistedCookies = (): StoredCookieMap => {
 		purgePersistedSessionCookies();
 		if (isEncryptionAvailable()) {
-			const raw = decryptStoredBlob();
-			return splitStoredCookies(parseStoredCookies(raw)).persistent;
+			return migrateVolatilePersistentCookies();
 		}
 		return splitStoredCookies(Object.fromEntries(volatilePersistentCookies))
 			.persistent;
@@ -209,6 +231,9 @@ const createCookieJar = (
 				?.whenReady?.()
 				.then(() => {
 					purgePersistedSessionCookies();
+					if (isEncryptionAvailable() && volatilePersistentCookies.size > 0) {
+						migrateVolatilePersistentCookies();
+					}
 				})
 				.catch(() => {});
 		}

@@ -269,23 +269,41 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) => {
 				state: ctx.query.state,
 			};
 			const searchParams = new URLSearchParams(query);
-			const innerRequest = new Request(
+			let innerRequest = new Request(
 				`${ctx.context.baseURL}/sign-in/social?${searchParams.toString()}`,
 				{
 					method: "POST",
 					headers,
 				},
 			);
+			const innerAuthContext = {
+				...ctx.context,
+				session: null,
+				newSession: null,
+			};
+
+			// Preserve plugin onRequest guards (such as CAPTCHA) configured for
+			// /sign-in/social while keeping ambient auth headers stripped.
+			for (const plugin of ctx.context.options.plugins || []) {
+				if (plugin.onRequest) {
+					const pluginRes = await plugin.onRequest(
+						innerRequest,
+						innerAuthContext,
+					);
+					if (pluginRes && "response" in pluginRes) {
+						return pluginRes.response;
+					}
+					if (pluginRes && "request" in pluginRes) {
+						innerRequest = pluginRes.request;
+					}
+				}
+			}
 
 			const result = (await runWithRequestState(new WeakMap(), () =>
 				dispatchAuthEndpoint(signInSocialEndpoint, {
-					context: {
-						...ctx.context,
-						session: null,
-						newSession: null,
-					},
+					context: innerAuthContext,
 					request: innerRequest,
-					headers,
+					headers: innerRequest.headers,
 					method: "POST",
 					query,
 					body: {
