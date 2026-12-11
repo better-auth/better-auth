@@ -269,13 +269,16 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) => {
 				state: ctx.query.state,
 			};
 			const searchParams = new URLSearchParams(query);
-			let innerRequest = new Request(
-				`${ctx.context.baseURL}/sign-in/social?${searchParams.toString()}`,
-				{
-					method: "POST",
-					headers,
-				},
-			);
+			const onRequestHeaders = new Headers(headers);
+			const captchaResponse = sourceHeaders?.get("x-captcha-response");
+			if (captchaResponse) {
+				onRequestHeaders.set("x-captcha-response", captchaResponse);
+			}
+			const innerURL = `${ctx.context.baseURL}/sign-in/social?${searchParams.toString()}`;
+			let innerRequest = new Request(innerURL, {
+				method: "POST",
+				headers: onRequestHeaders,
+			});
 			const innerAuthContext = {
 				...ctx.context,
 				session: null,
@@ -299,11 +302,18 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) => {
 				}
 			}
 
+			const dispatchHeaders = new Headers(innerRequest.headers);
+			dispatchHeaders.delete("x-captcha-response");
+			const dispatchRequest = new Request(innerRequest.url, {
+				method: "POST",
+				headers: dispatchHeaders,
+			});
+
 			const result = (await runWithRequestState(new WeakMap(), () =>
 				dispatchAuthEndpoint(signInSocialEndpoint, {
 					context: innerAuthContext,
-					request: innerRequest,
-					headers: innerRequest.headers,
+					request: dispatchRequest,
+					headers: dispatchHeaders,
 					method: "POST",
 					query,
 					body: {
@@ -312,18 +322,30 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) => {
 					asResponse: false,
 					returnHeaders: true,
 				}),
-			)) as {
-				headers: Headers | null;
-				response: {
-					url: string | undefined;
-					redirect: boolean;
-					user?: User & Record<string, any>;
-					token?: string;
-				};
-			};
+			)) as
+				| Response
+				| {
+						headers: Headers | null;
+						response:
+							| Response
+							| {
+									url: string | undefined;
+									redirect: boolean;
+									user?: User & Record<string, any>;
+									token?: string;
+							  };
+				  };
+
+			if (result instanceof Response) {
+				return result;
+			}
 
 			for (const cookie of result.headers?.getSetCookie() ?? []) {
 				ctx.responseHeaders.append("set-cookie", cookie);
+			}
+
+			if (result.response instanceof Response) {
+				return result.response;
 			}
 
 			if (isAPIError(result.response)) {

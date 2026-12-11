@@ -41,6 +41,8 @@ const createCookieJar = (
 	const sessionCookies = new Map<string, StoredCookie>();
 	// Fallback store for persistent cookies only when OS encryption is unavailable.
 	const volatilePersistentCookies = new Map<string, StoredCookie>();
+	// Keys deleted or superseded by session-only cookies while encryption was unavailable.
+	const evictedPersistentKeys = new Set<string>();
 	let purgedLegacyCookies = false;
 
 	const getSafeStorage = () => electron?.safeStorage;
@@ -124,7 +126,17 @@ const createCookieJar = (
 		const diskPersistent = splitStoredCookies(
 			parseStoredCookies(decryptStoredBlob()),
 		).persistent;
+		let diskChanged = false;
+		for (const key of Object.keys(diskPersistent)) {
+			if (sessionCookies.has(key) || evictedPersistentKeys.has(key)) {
+				delete diskPersistent[key];
+				diskChanged = true;
+			}
+		}
 		if (volatilePersistentCookies.size === 0) {
+			if (diskChanged && encryptAndWritePersistent(diskPersistent)) {
+				evictedPersistentKeys.clear();
+			}
 			return diskPersistent;
 		}
 		const volatilePersistent = splitStoredCookies(
@@ -135,10 +147,11 @@ const createCookieJar = (
 			...volatilePersistent,
 		};
 		if (
-			Object.keys(volatilePersistent).length === 0 ||
+			(Object.keys(volatilePersistent).length === 0 && !diskChanged) ||
 			encryptAndWritePersistent(merged)
 		) {
 			volatilePersistentCookies.clear();
+			evictedPersistentKeys.clear();
 		}
 		return merged;
 	};
@@ -197,8 +210,17 @@ const createCookieJar = (
 				encryptAndWritePersistent(persistent);
 			}
 		} else {
+			for (const key of Object.keys(prevPersisted)) {
+				if (!(key in persistent)) {
+					evictedPersistentKeys.add(key);
+				}
+			}
+			for (const key of Object.keys(session)) {
+				evictedPersistentKeys.add(key);
+			}
 			volatilePersistentCookies.clear();
 			for (const [key, entry] of Object.entries(persistent)) {
+				evictedPersistentKeys.delete(key);
 				volatilePersistentCookies.set(key, entry);
 			}
 		}
@@ -209,6 +231,7 @@ const createCookieJar = (
 	const clear = () => {
 		sessionCookies.clear();
 		volatilePersistentCookies.clear();
+		evictedPersistentKeys.clear();
 		if (storage.getItem(cookieName) !== null) {
 			if (isEncryptionAvailable()) {
 				encryptAndWritePersistent({});
@@ -231,7 +254,12 @@ const createCookieJar = (
 				?.whenReady?.()
 				.then(() => {
 					purgePersistedSessionCookies();
-					if (isEncryptionAvailable() && volatilePersistentCookies.size > 0) {
+					if (
+						isEncryptionAvailable() &&
+						(volatilePersistentCookies.size > 0 ||
+							evictedPersistentKeys.size > 0 ||
+							sessionCookies.size > 0)
+					) {
 						migrateVolatilePersistentCookies();
 					}
 				})

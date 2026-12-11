@@ -240,7 +240,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			expect((await makeReq()).status).toBe(429);
 		});
 
-		it("enforces CAPTCHA plugin onRequest checks configured for /sign-in/social", async () => {
+		it("enforces CAPTCHA plugin onRequest checks configured for /sign-in/social and forwards valid proof", async () => {
 			const { auth } = await getTestInstance({
 				socialProviders: {
 					google: {
@@ -258,14 +258,36 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 				],
 			});
 
-			const res = await auth.handler(
+			const missingRes = await auth.handler(
 				new Request(
 					"http://localhost:3000/api/auth/electron/init-oauth-proxy?provider=google&state=cap-1&code_challenge=cap-c1",
 					{ method: "GET" },
 				),
 			);
-			expect(res.status).toBe(400);
-			expect((await res.json()).code).toBe("MISSING_RESPONSE");
+			expect(missingRes.status).toBe(400);
+			expect((await missingRes.json()).code).toBe("MISSING_RESPONSE");
+
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ success: true }), { status: 200 }),
+				);
+			const validRes = await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/electron/init-oauth-proxy?provider=google&state=cap-2&code_challenge=cap-c2",
+					{
+						method: "GET",
+						headers: {
+							"x-captcha-response": "valid-turnstile-token",
+						},
+					},
+				),
+			);
+			expect(validRes.status).toBe(302);
+			expect(validRes.headers.get("location")).toContain(
+				"https://accounts.google.com/o/oauth2/v2/auth",
+			);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
 		});
 	});
 
@@ -906,6 +928,75 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			expect(persisted["better-auth.session_token"]?.value).toBeTypeOf(
 				"string",
 			);
+		});
+
+		it("evicts prior persistent cookie from disk when replaced by rememberMe: false before encryption is ready", async ({
+			setProcessType,
+		}) => {
+			setProcessType("browser");
+			const future = new Date(Date.now() + 3600_000).toISOString();
+			const seedEncrypted = base64.encode(
+				mockElectron.safeStorage.encryptString(
+					JSON.stringify({
+						"better-auth.session_token": {
+							value: "old-persistent-token",
+							expires: future,
+						},
+					}),
+				),
+			);
+			const backing = new Map<string, unknown>([
+				["better-auth.cookie", seedEncrypted],
+			]);
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
+			mockElectron.__deferReady();
+
+			const { client, testUser } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: (name, value) => {
+										backing.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
+			);
+
+			// Sign in with rememberMe: false before encryption becomes available
+			const signInRes = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: false,
+			});
+			expect(signInRes.error).toBeNull();
+			expect(client.getCookie()).not.toContain("old-persistent-token");
+
+			// Once encryption becomes available, the old persistent session_token must be evicted from disk
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
+			mockElectron.__resolveReady();
+			await Promise.resolve();
+			await Promise.resolve();
+
+			const persisted = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(backing.get("better-auth.cookie") as string),
+					),
+				),
+			);
+			expect(persisted["better-auth.session_token"]).toBeUndefined();
 		});
 
 		it("creates electronClient outside the main process without throwing when safeStorage is unavailable", ({

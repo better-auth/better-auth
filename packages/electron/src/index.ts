@@ -237,7 +237,7 @@ export const electron = (options?: ElectronOptions | undefined) => {
 							!transferPayload ||
 							transferPayload.client_id !== opts.clientID
 						) {
-							if (transferCookie) {
+							if (transferCookie !== null) {
 								ctx.setCookie(cookie.name, "", {
 									...cookie.attributes,
 									maxAge: 0,
