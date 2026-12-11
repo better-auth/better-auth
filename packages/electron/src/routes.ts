@@ -1,14 +1,16 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { runWithRequestState } from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { createHash } from "@better-auth/utils/hash";
-import { betterFetch } from "@better-fetch/fetch";
-import { createAuthEndpoint, sessionMiddleware } from "better-auth/api";
 import {
-	parseSetCookieHeader,
-	setSessionCookie,
-	toCookieOptions,
-} from "better-auth/cookies";
+	createAuthEndpoint,
+	dispatchAuthEndpoint,
+	sensitiveSessionMiddleware,
+	signInSocial,
+} from "better-auth/api";
+import { setSessionCookie } from "better-auth/cookies";
 import type { User } from "better-auth/db";
 import { parseUserOutput } from "better-auth/db";
 import { generateCodeChallenge } from "better-auth/oauth2";
@@ -43,6 +45,7 @@ export const electronToken = (_opts: ElectronOptions) =>
 			method: "POST",
 			body: electronTokenBodySchema,
 			metadata: {
+				noStore: true,
 				scope: "http",
 				openapi: {
 					description: "Exchange the electron token for a session",
@@ -85,11 +88,8 @@ export const electronToken = (_opts: ElectronOptions) =>
 			}
 
 			const tokenRecord = safeJSONParse<ElectronVerificationValue>(token.value);
-			if (!tokenRecord) {
-				throw APIError.from(
-					"INTERNAL_SERVER_ERROR",
-					ELECTRON_ERROR_CODES.INVALID_TOKEN,
-				);
+			if (!tokenRecord?.sourceSessionTokenHash) {
+				throw APIError.from("NOT_FOUND", ELECTRON_ERROR_CODES.INVALID_TOKEN);
 			}
 
 			if (tokenRecord.state !== ctx.body.state) {
@@ -113,17 +113,22 @@ export const electronToken = (_opts: ElectronOptions) =>
 			}
 			const sessions = await ctx.context.internalAdapter.listSessions(
 				tokenRecord.userId,
+				{ onlyActiveSessions: true },
 			);
 			const now = Date.now();
-			const sourceSessionHashes = await Promise.all(
-				sessions
-					.filter((session) => new Date(session.expiresAt).getTime() > now)
-					.map((session) => hashSessionToken(session.token)),
+			const activeSessions = sessions.filter(
+				(session) => new Date(session.expiresAt).getTime() > now,
 			);
-			if (
-				!tokenRecord.sourceSessionTokenHash ||
-				!sourceSessionHashes.includes(tokenRecord.sourceSessionTokenHash)
-			) {
+			const hashedSessions = await Promise.all(
+				activeSessions.map(async (session) => ({
+					session,
+					hash: await hashSessionToken(session.token),
+				})),
+			);
+			const sourceSession = hashedSessions.find(
+				({ hash }) => hash === tokenRecord.sourceSessionTokenHash,
+			)?.session;
+			if (!sourceSession) {
 				throw APIError.from("NOT_FOUND", ELECTRON_ERROR_CODES.INVALID_TOKEN);
 			}
 			const user = await ctx.context.internalAdapter.findUserById(
@@ -136,7 +141,31 @@ export const electronToken = (_opts: ElectronOptions) =>
 				);
 			}
 
-			const session = await ctx.context.internalAdapter.createSession(user.id);
+			const createNow = Date.now();
+			const sourceCreatedAt = new Date(sourceSession.createdAt);
+			const sourceExpiresAt = new Date(sourceSession.expiresAt);
+			if (sourceExpiresAt.getTime() <= createNow) {
+				throw APIError.from("NOT_FOUND", ELECTRON_ERROR_CODES.INVALID_TOKEN);
+			}
+			const defaultExpiresAt = new Date(
+				createNow + ctx.context.sessionConfig.expiresIn * 1000,
+			);
+			const expiresAt =
+				sourceExpiresAt.getTime() < defaultExpiresAt.getTime()
+					? sourceExpiresAt
+					: defaultExpiresAt;
+
+			// overrideAll is required for createSession to honor expiresAt; passing
+			// only createdAt and expiresAt keeps generated id/token/userId intact.
+			const session = await ctx.context.internalAdapter.createSession(
+				user.id,
+				false,
+				{
+					createdAt: sourceCreatedAt,
+					expiresAt,
+				},
+				true,
+			);
 			if (!session) {
 				throw APIError.from(
 					"INTERNAL_SERVER_ERROR",
@@ -144,10 +173,19 @@ export const electronToken = (_opts: ElectronOptions) =>
 				);
 			}
 
-			await setSessionCookie(ctx, {
-				session,
-				user,
-			});
+			const maxAge = Math.max(
+				1,
+				Math.ceil((new Date(session.expiresAt).getTime() - Date.now()) / 1000),
+			);
+			await setSessionCookie(
+				ctx,
+				{
+					session,
+					user,
+				},
+				false,
+				{ maxAge },
+			);
 
 			return ctx.json({
 				token: session.token,
@@ -163,8 +201,12 @@ const electronInitOAuthProxyQuerySchema = z.object({
 	code_challenge: z.string(),
 });
 
-export const electronInitOAuthProxy = (opts: ElectronOptions) =>
-	createAuthEndpoint(
+const ALLOWED_OAUTH_INIT_HEADERS = ["user-agent", "accept-language"] as const;
+
+export const electronInitOAuthProxy = (opts: ElectronOptions) => {
+	const signInSocialEndpoint = signInSocial();
+
+	return createAuthEndpoint(
 		"/electron/init-oauth-proxy",
 		{
 			method: "GET",
@@ -208,50 +250,77 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) =>
 			},
 		},
 		async (ctx) => {
-			const headers = new Headers(ctx.request?.headers);
-			headers.set("origin", new URL(ctx.context.baseURL).origin);
-			let setCookies: string[] = [];
-			const searchParams = new URLSearchParams();
-			searchParams.set("client_id", opts.clientID || "electron");
-			searchParams.set("code_challenge", ctx.query.code_challenge);
-			searchParams.set("state", ctx.query.state);
-			const res = await betterFetch<{
-				url: string | undefined;
-				redirect: boolean;
-				user?: User & Record<string, any>;
-				token?: string;
-			}>(`/sign-in/social?${searchParams.toString()}`, {
-				baseURL: ctx.context.baseURL,
-				method: "POST",
-				body: {
-					provider: ctx.query.provider,
-				},
-				onResponse: (innerCtx) => {
-					setCookies = innerCtx.response.headers.getSetCookie();
-				},
-				headers,
-			});
-
-			if (res.error) {
-				throw new APIError("INTERNAL_SERVER_ERROR", {
-					message: res.error.message || "An unknown error occurred.",
-				});
+			if (ctx.context.options.disabledPaths?.includes("/sign-in/social")) {
+				throw new APIError("NOT_FOUND");
 			}
 
-			for (const cookieStr of setCookies) {
-				const parsed = parseSetCookieHeader(cookieStr);
-				parsed.forEach((attrs, name) => {
-					ctx.setCookie(name, attrs.value, toCookieOptions(attrs));
-				});
+			const sourceHeaders = ctx.headers ?? ctx.request?.headers;
+			const headers = new Headers();
+			for (const name of ALLOWED_OAUTH_INIT_HEADERS) {
+				const value = sourceHeaders?.get(name);
+				if (value) {
+					headers.set(name, value);
+				}
 			}
-			if (res.data.url && res.data.redirect) {
-				ctx.setHeader("Location", res.data.url);
+
+			const query = {
+				client_id: opts.clientID || "electron",
+				code_challenge: ctx.query.code_challenge,
+				state: ctx.query.state,
+			};
+			const searchParams = new URLSearchParams(query);
+			const innerRequest = new Request(
+				`${ctx.context.baseURL}/sign-in/social?${searchParams.toString()}`,
+				{
+					method: "POST",
+					headers,
+				},
+			);
+
+			const result = (await runWithRequestState(new WeakMap(), () =>
+				dispatchAuthEndpoint(signInSocialEndpoint, {
+					context: {
+						...ctx.context,
+						session: null,
+						newSession: null,
+					},
+					request: innerRequest,
+					headers,
+					method: "POST",
+					query,
+					body: {
+						provider: ctx.query.provider,
+					},
+					asResponse: false,
+					returnHeaders: true,
+				}),
+			)) as {
+				headers: Headers | null;
+				response: {
+					url: string | undefined;
+					redirect: boolean;
+					user?: User & Record<string, any>;
+					token?: string;
+				};
+			};
+
+			for (const cookie of result.headers?.getSetCookie() ?? []) {
+				ctx.responseHeaders.append("set-cookie", cookie);
+			}
+
+			if (isAPIError(result.response)) {
+				throw result.response;
+			}
+
+			if (result.response.url && result.response.redirect) {
+				ctx.setHeader("Location", result.response.url);
 				ctx.setStatus(302);
 				return;
 			}
-			return ctx.json(res.data);
+			return ctx.json(result.response);
 		},
 	);
+};
 
 const electronTransferUserQuerySchema = z.object({
 	client_id: z.string(),
@@ -263,7 +332,7 @@ const electronTransferUserBodySchema = z.object({
 });
 
 export const electronTransferUser = (
-	_opts: ElectronOptions,
+	opts: ElectronOptions,
 	{
 		handleTransfer,
 	}: {
@@ -274,6 +343,7 @@ export const electronTransferUser = (
 				state: string;
 				code_challenge: string;
 			},
+			sourceSession: NonNullable<GenericEndpointContext["context"]["session"]>,
 		) => Promise<string | null>;
 	},
 ) =>
@@ -283,9 +353,10 @@ export const electronTransferUser = (
 			method: "POST",
 			query: electronTransferUserQuerySchema,
 			body: electronTransferUserBodySchema,
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			requireHeaders: true,
 			metadata: {
+				noStore: true,
 				openapi: {
 					description: "Transfer the user to the electron app",
 					operationId: "electronTransferUser",
@@ -323,12 +394,22 @@ export const electronTransferUser = (
 			},
 		},
 		async (ctx) => {
-			const identifier = await handleTransfer(ctx, ctx.query);
-			if (identifier === null) {
+			if (ctx.query.client_id !== (opts.clientID || "electron")) {
 				throw APIError.from(
 					"BAD_REQUEST",
 					ELECTRON_ERROR_CODES.INVALID_CLIENT_ID,
 				);
+			}
+			const identifier = await handleTransfer(
+				ctx,
+				ctx.query,
+				ctx.context.session,
+			);
+			if (identifier === null) {
+				throw APIError.from("UNAUTHORIZED", {
+					message: "Unauthorized",
+					code: "UNAUTHORIZED",
+				});
 			}
 
 			return ctx.json({
