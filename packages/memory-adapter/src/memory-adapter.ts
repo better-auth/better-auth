@@ -143,12 +143,15 @@ export const memoryAdapter = (
 	) => {
 		let max = lastSerialIds.get(model) ?? 0;
 		for (const row of rows ?? []) {
-			if (typeof row.id === "number" && row.id > max) max = row.id;
+			if (Number.isSafeInteger(row.id) && (row.id as number) > max) {
+				max = row.id as number;
+			}
 		}
 		lastSerialIds.set(model, max + 1);
 		return max + 1;
 	};
 	const advanceSerialId = (model: string, id: number) => {
+		if (!Number.isSafeInteger(id)) return;
 		const current = lastSerialIds.get(model) ?? 0;
 		if (id > current) {
 			lastSerialIds.set(model, id);

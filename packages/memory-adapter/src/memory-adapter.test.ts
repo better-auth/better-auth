@@ -638,6 +638,23 @@ it('preserves explicit numeric ids passed with forceAllowId under generateId: "s
 
 	expect(forced.id).toBe("-42");
 	expect(auto.id).toBe("1");
+
+	// Non-finite or fractional forced ids must not poison the serial counter.
+	await adapter.create({
+		model: "widget",
+		data: { id: "Infinity", name: "non-finite" },
+		forceAllowId: true,
+	});
+	await adapter.create({
+		model: "widget",
+		data: { id: "2.5", name: "fractional" },
+		forceAllowId: true,
+	});
+	const nextAuto = (await adapter.create({
+		model: "widget",
+		data: { name: "after-non-integer" },
+	})) as { id: string };
+	expect(nextAuto.id).toBe("2");
 });
 
 it("advances the shared serial counter for forced positive ids inside a transaction", async () => {
