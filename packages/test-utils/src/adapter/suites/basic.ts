@@ -1869,6 +1869,100 @@ export const getNormalTestSuiteTests = (
 			expect(result.length).toEqual(2);
 			expect(users.find((x) => x.id === result[0]!.id)).not.toBeNull();
 		},
+		"findMany - omitted limit defaults to 100": async () => {
+			await insertRandom("user", 101);
+			const defaulted = await adapter.findMany<User>({
+				model: "user",
+			});
+			expect(defaulted.length).toEqual(100);
+		},
+		"findAll - returns every matching row": async () => {
+			await insertRandom("user", 101);
+			const unbounded = await adapter.findAll<User>({
+				model: "user",
+			});
+			expect(unbounded.length).toEqual(101);
+		},
+		"findMany - should return no rows when limit is 0": async () => {
+			await insertRandom("user", 3);
+			const result = await adapter.findMany<User>({
+				model: "user",
+				limit: 0,
+			});
+			expect(result).toEqual([]);
+		},
+		"findMany - should return no rows when limit is 0 even with offset":
+			async () => {
+				await insertRandom("user", 3);
+				const result = await adapter.findMany<User>({
+					model: "user",
+					limit: 0,
+					offset: 1,
+				});
+				expect(result).toEqual([]);
+			},
+		"findAll - with offset returns every remaining row": async () => {
+			await insertRandom("user", 10);
+			const skipped = await adapter.findAll<User>({
+				model: "user",
+				offset: 2,
+			});
+			expect(skipped.length).toEqual(8);
+			const all = await adapter.findAll<User>({
+				model: "user",
+				offset: 0,
+			});
+			expect(all.length).toEqual(10);
+		},
+		"findAll - returns every joined one-to-many row": async () => {
+			const user = await adapter.create<User>({
+				model: "user",
+				data: { ...(await generate("user")) },
+				forceAllowId: true,
+			});
+			for (let i = 0; i < 101; i++) {
+				await adapter.create<Session>({
+					model: "session",
+					data: { ...(await generate("session")), userId: user.id },
+					forceAllowId: true,
+				});
+			}
+			const capped = await adapter.findMany<User & { session: Session[] }>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				join: { session: true },
+			});
+			expect(capped).toHaveLength(1);
+			expect(capped[0]?.session).toHaveLength(100);
+			const unbounded = await adapter.findAll<User & { session: Session[] }>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				join: { session: true },
+			});
+			expect(unbounded).toHaveLength(1);
+			expect(unbounded[0]?.session).toHaveLength(101);
+		},
+		"findAll - honors an explicit join limit": async () => {
+			const user = await adapter.create<User>({
+				model: "user",
+				data: { ...(await generate("user")) },
+				forceAllowId: true,
+			});
+			for (let i = 0; i < 5; i++) {
+				await adapter.create<Session>({
+					model: "session",
+					data: { ...(await generate("session")), userId: user.id },
+					forceAllowId: true,
+				});
+			}
+			const result = await adapter.findAll<User & { session: Session[] }>({
+				model: "user",
+				where: [{ field: "id", value: user.id }],
+				join: { session: { limit: 2 } },
+			});
+			expect(result).toHaveLength(1);
+			expect(result[0]?.session).toHaveLength(2);
+		},
 		"findMany - should find many models with offset": async () => {
 			// Note: The returned rows are ordered in no particular order
 			// This is because databases return rows in whatever order is fastest for the query.

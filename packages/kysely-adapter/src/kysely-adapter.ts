@@ -83,7 +83,7 @@ export const kyselyAdapter = (
 	const createCustomAdapter = (
 		db: Kysely<any>,
 		inTransaction = false,
-	): AdapterFactoryCustomizeAdapterCreator => {
+	): AdapterFactoryCustomizeAdapterCreator<true> => {
 		return ({
 			getFieldName,
 			schema,
@@ -474,6 +474,7 @@ export const kyselyAdapter = (
 
 				// Group rows by main model ID
 				const groupedByMainId = new Map<string, any>();
+				const seenJoinIds = new Map<unknown, Map<string, Set<unknown>>>();
 
 				for (const currentRow of rows) {
 					// Separate main model columns from joined columns
@@ -529,6 +530,14 @@ export const kyselyAdapter = (
 						// Initialize joined models based on uniqueness
 						for (const [joinModel, joinAttr] of Object.entries(joinConfig)) {
 							entry[joinModel] = joinAttr.relation === "one-to-one" ? null : [];
+							if (joinAttr.relation !== "one-to-one") {
+								let byJoin = seenJoinIds.get(mainId);
+								if (!byJoin) {
+									byJoin = new Map();
+									seenJoinIds.set(mainId, byJoin);
+								}
+								byJoin.set(joinModel, new Set());
+							}
 						}
 
 						groupedByMainId.set(mainId, entry);
@@ -539,7 +548,7 @@ export const kyselyAdapter = (
 					// Add joined records to the entry
 					for (const [joinModel, joinAttr] of Object.entries(joinConfig)) {
 						const isUnique = joinAttr.relation === "one-to-one";
-						const limit = joinAttr.limit ?? 100;
+						const limit = joinAttr.limit;
 
 						const joinedObj = joinedModelFields[joinModel];
 
@@ -557,7 +566,10 @@ export const kyselyAdapter = (
 							const joinModelName = joinModel;
 							if (Array.isArray(entry[joinModelName]) && hasData) {
 								// Check if we've reached the limit before processing
-								if (entry[joinModelName].length >= limit) {
+								if (
+									typeof limit === "number" &&
+									entry[joinModelName].length >= limit
+								) {
 									continue;
 								}
 
@@ -567,20 +579,24 @@ export const kyselyAdapter = (
 									field: "id",
 								});
 								const joinedId = joinedObj[idFieldName];
+								const seenIds = seenJoinIds.get(mainId)?.get(joinModel);
 
 								// Only deduplicate if we have an id field
 								if (joinedId) {
-									const exists = entry[joinModelName].some(
-										(item: any) => item[idFieldName] === joinedId,
-									);
-									if (!exists && entry[joinModelName].length < limit) {
+									if (
+										seenIds &&
+										!seenIds.has(joinedId) &&
+										(typeof limit !== "number" ||
+											entry[joinModelName].length < limit)
+									) {
+										seenIds.add(joinedId);
 										entry[joinModelName].push(joinedObj);
 									}
-								} else {
-									// If no id field, still add the object if it has data and limit not reached
-									if (entry[joinModelName].length < limit) {
-										entry[joinModelName].push(joinedObj);
-									}
+								} else if (
+									typeof limit !== "number" ||
+									entry[joinModelName].length < limit
+								) {
+									entry[joinModelName].push(joinedObj);
 								}
 							}
 						}
@@ -595,8 +611,11 @@ export const kyselyAdapter = (
 						if (joinAttr.relation !== "one-to-one") {
 							const joinModelName = joinModel;
 							if (Array.isArray(entry[joinModelName])) {
-								const limit = joinAttr.limit ?? 100;
-								if (entry[joinModelName].length > limit) {
+								const limit = joinAttr.limit;
+								if (
+									typeof limit === "number" &&
+									entry[joinModelName].length > limit
+								) {
 									entry[joinModelName] = entry[joinModelName].slice(0, limit);
 								}
 							}
@@ -698,6 +717,9 @@ export const kyselyAdapter = (
 					sortBy,
 					join,
 				}) {
+					if (limit === 0) {
+						return [];
+					}
 					const { and, or } = convertWhereClause(model, modelKey, where);
 					let query: any = db
 						.selectFrom((eb) => {
@@ -710,13 +732,31 @@ export const kyselyAdapter = (
 											getFieldName({ model: modelKey, field: "id" }),
 										);
 									}
-									b = b.offset(offset).fetch(limit || 100);
-								} else if (limit !== undefined) {
+									// OFFSET does not require FETCH. FETCH must be >= 1, so
+									// unbounded queries omit FETCH instead of using a magic cap.
+									b = b.offset(offset);
+									if (typeof limit === "number") {
+										b = b.fetch(limit);
+									}
+								} else if (typeof limit === "number") {
 									b = b.top(limit);
+								} else if (sortBy?.field) {
+									// ORDER BY in a derived table is invalid on SQL Server
+									// unless TOP, OFFSET, or FOR XML is also specified.
+									b = b.offset(0);
 								}
 							} else {
-								if (limit !== undefined) {
+								if (typeof limit === "number") {
 									b = b.limit(limit);
+								} else if (
+									offset !== undefined &&
+									config?.type !== "postgres"
+								) {
+									// MySQL and SQLite reject OFFSET without LIMIT.
+									// Unknown type: a non-negative cap is valid on both.
+									b = b.limit(
+										config?.type === "sqlite" ? -1 : Number.MAX_SAFE_INTEGER,
+									);
 								}
 								if (offset !== undefined) {
 									b = b.offset(offset);
@@ -1053,7 +1093,7 @@ export const kyselyAdapter = (
 			};
 		};
 	};
-	let adapterOptions: AdapterFactoryOptions | null = null;
+	let adapterOptions: AdapterFactoryOptions<true> | null = null;
 	adapterOptions = {
 		config: {
 			adapterId: "kysely",
@@ -1077,6 +1117,7 @@ export const kyselyAdapter = (
 					: false,
 			supportsArrays: false, // Even if field supports JSON, we must pass stringified arrays to the database.
 			supportsUUIDs: config?.type === "postgres" ? true : false,
+			supportsUnboundedFindMany: true,
 			transaction: config?.transaction
 				? (cb) =>
 						db.transaction().execute((trx) => {

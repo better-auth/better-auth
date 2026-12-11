@@ -37,6 +37,7 @@ import {
 	sql,
 } from "drizzle-orm";
 import { fromDriverDate, toDriverDate } from "./date-columns";
+import { drizzleJoinRelation, findManyPaging } from "./find-many-paging";
 import type { RelationKeysByModel } from "./join-relation-key";
 import {
 	buildRelationKeysByModel,
@@ -190,7 +191,10 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 	const getRelationKeysByModel = () =>
 		(relationKeysByModel ??= buildRelationKeysByModel(db._?.schema));
 	const createCustomAdapter =
-		(db: DB, inTransaction = false): AdapterFactoryCustomizeAdapterCreator =>
+		(
+			db: DB,
+			inTransaction = false,
+		): AdapterFactoryCustomizeAdapterCreator<true> =>
 		({
 			getFieldName,
 			getDefaultFieldName,
@@ -823,10 +827,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							includes = {};
 							const joinEntries = Object.entries(join);
 							for (const [joinModel, joinAttr] of joinEntries) {
-								const limit =
-									joinAttr.limit ??
-									options.advanced?.database?.defaultFindManyLimit ??
-									100;
 								const isUnique = joinAttr.relation === "one-to-one";
 								const relationKey = getJoinRelationKey(
 									model,
@@ -836,7 +836,10 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 									relationKeys,
 									isUnique,
 								);
-								includes[relationKey] = isUnique ? true : { limit };
+								includes[relationKey] = drizzleJoinRelation(
+									isUnique,
+									joinAttr.limit,
+								);
 								if (relationKey !== joinModel) {
 									renamedJoinResults.push({
 										key: relationKey,
@@ -903,6 +906,9 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					offset,
 					join,
 				}) {
+					if (limit === 0) {
+						return [];
+					}
 					const table = getSchema(model);
 					const clause = where
 						? convertWhereClause(where, model, modelKey)
@@ -927,10 +933,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							const joinEntries = Object.entries(join);
 							for (const [joinModel, joinAttr] of joinEntries) {
 								const isUnique = joinAttr.relation === "one-to-one";
-								const limit =
-									joinAttr.limit ??
-									options.advanced?.database?.defaultFindManyLimit ??
-									100;
 								const relationKey = getJoinRelationKey(
 									model,
 									joinModel,
@@ -939,7 +941,10 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 									relationKeys,
 									isUnique,
 								);
-								includes[relationKey] = isUnique ? true : { limit };
+								includes[relationKey] = drizzleJoinRelation(
+									isUnique,
+									joinAttr.limit,
+								);
 								if (relationKey !== joinModel) {
 									renamedJoinResults.push({
 										key: relationKey,
@@ -970,8 +975,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 												{} as Record<string, boolean>,
 											)
 										: undefined,
-								limit: limit ?? 100,
-								offset: offset ?? 0,
+								...findManyPaging(config.provider, limit, offset),
 								orderBy,
 							});
 							const res = await query;
@@ -1004,15 +1008,12 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						)
 						.from(table);
 
-					const effectiveLimit = limit;
-					const effectiveOffset = offset;
-
-					if (typeof effectiveLimit !== "undefined") {
-						builder = builder.limit(effectiveLimit);
+					const paging = findManyPaging(config.provider, limit, offset);
+					if (paging.limit !== undefined) {
+						builder = builder.limit(paging.limit);
 					}
-
-					if (typeof effectiveOffset !== "undefined") {
-						builder = builder.offset(effectiveOffset);
+					if (paging.offset !== undefined) {
+						builder = builder.offset(paging.offset);
 					}
 
 					if (sortBy?.field) {
@@ -1224,7 +1225,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				options: config,
 			};
 		};
-	let adapterOptions: AdapterFactoryOptions | null = null;
+	let adapterOptions: AdapterFactoryOptions<true> | null = null;
 	adapterOptions = {
 		config: {
 			adapterId: "drizzle",
@@ -1232,6 +1233,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			usePlural: config.usePlural ?? false,
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "pg" ? true : false,
+			supportsUnboundedFindMany: true,
 			supportsJSON:
 				config.provider === "pg" // even though mysql also supports it, mysql requires to pass stringified json anyway.
 					? true

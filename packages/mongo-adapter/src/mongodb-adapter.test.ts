@@ -20,6 +20,118 @@ describe("mongodb-adapter", () => {
 		expect(adapter).toBeDefined();
 	});
 
+	it("returns no rows for limit 0 without sending $limit: 0", async () => {
+		const aggregate = vi.fn();
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: (...args: unknown[]) => {
+					aggregate(...args);
+					return { toArray: async () => [{ id: "should-not-run" }] };
+				},
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db)({});
+		await expect(
+			adapter.findMany({ model: "user", limit: 0 }),
+		).resolves.toEqual([]);
+		await expect(
+			adapter.findMany({ model: "user", limit: 0, offset: 2 }),
+		).resolves.toEqual([]);
+		expect(aggregate).not.toHaveBeenCalled();
+	});
+
+	it("returns an empty relation for join.limit 0", async () => {
+		const pipelines: Record<string, unknown>[][] = [];
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: (pipeline: Record<string, unknown>[]) => {
+					pipelines.push(pipeline);
+					return { toArray: async () => [] };
+				},
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db)({
+			advanced: { database: { joins: true } },
+		});
+		await adapter.findMany({
+			model: "user",
+			join: { session: { limit: 0 } },
+		});
+		expect(pipelines[0]).toEqual(
+			expect.arrayContaining([{ $addFields: { session: [] } }]),
+		);
+		expect(
+			pipelines[0]?.some((stage) => {
+				const lookup = stage.$lookup as
+					| { pipeline?: Record<string, unknown>[] }
+					| undefined;
+				return lookup?.pipeline?.some((step) => Object.hasOwn(step, "$limit"));
+			}),
+		).toBe(false);
+	});
+
+	it("still sends $limit for a negative join cap", async () => {
+		const pipelines: Record<string, unknown>[][] = [];
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: (pipeline: Record<string, unknown>[]) => {
+					pipelines.push(pipeline);
+					return { toArray: async () => [] };
+				},
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db)({
+			advanced: { database: { joins: true } },
+		});
+		await adapter.findMany({
+			model: "user",
+			join: { session: { limit: -1 } },
+		});
+		expect(
+			pipelines[0]?.some((stage) => {
+				const lookup = stage.$lookup as
+					| { pipeline?: Record<string, unknown>[] }
+					| undefined;
+				return lookup?.pipeline?.some((step) => step.$limit === -1);
+			}),
+		).toBe(true);
+	});
+
+	it("still sends $limit for a negative numeric cap", async () => {
+		// A negative number must not be treated as unbounded. MongoDB will
+		// reject `$limit: -1`; that is preferred to returning every row.
+		const pipelines: Record<string, unknown>[][] = [];
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: (pipeline: Record<string, unknown>[]) => {
+					pipelines.push(pipeline);
+					return { toArray: async () => [] };
+				},
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db)({});
+		await adapter.findMany({ model: "user", limit: -1 });
+		expect(pipelines[0]).toEqual(expect.arrayContaining([{ $limit: -1 }]));
+	});
+
+	it("omits $limit when unbounded and still applies $skip", async () => {
+		const pipelines: Record<string, unknown>[][] = [];
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate: (pipeline: Record<string, unknown>[]) => {
+					pipelines.push(pipeline);
+					return { toArray: async () => [] };
+				},
+			})),
+		} as any;
+		const adapter = mongodbAdapter(db)({});
+		await adapter.findAll({ model: "user", offset: 2 });
+		expect(pipelines[0]).toEqual(expect.arrayContaining([{ $skip: 2 }]));
+		expect(pipelines[0]?.some((stage) => Object.hasOwn(stage, "$limit"))).toBe(
+			false,
+		);
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10925
 	 */
