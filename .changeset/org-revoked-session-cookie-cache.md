@@ -2,4 +2,4 @@
 "better-auth": patch
 ---
 
-Prevent organization cleanup on leave, member removal, and organization deletion from re-minting the session cookie cache when a store-backed session is revoked or expired.
+Leaving or deleting an organization, or removing yourself from one, no longer renews the session cookie cache for a session that was already revoked or expired.

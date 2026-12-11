@@ -1098,34 +1098,32 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 						uniqueUserIds.includes(activeCurrentSession.user.id)) &&
 					currentOrgSession.activeOrganizationId === organizationId
 				) {
-					const source = await getSessionSource(currentOrgSession.token);
-					if (source !== "plugin-synthetic") {
-						try {
-							const updated = await context.internalAdapter.updateSession(
-								currentOrgSession.token,
-								patch,
-							);
-							if (updated) {
-								await refreshCurrentCookieCache(updated);
-							} else if (
-								!hasServerSessionStore(context.options) &&
-								source === "stateless-cookie"
-							) {
-								await refreshCurrentCookieCache({
-									...currentOrgSession,
-									...patch,
-								});
-							}
-						} catch (error) {
-							context.logger.error(
-								"Failed to clear activeOrganizationId on current session",
-								{
-									userId: activeCurrentSession.user.id,
-									organizationId,
-									error,
-								},
-							);
+					try {
+						const updated = await context.internalAdapter.updateSession(
+							currentOrgSession.token,
+							patch,
+						);
+						if (updated) {
+							await refreshCurrentCookieCache(updated);
+						} else if (
+							!hasServerSessionStore(context.options) &&
+							(await getSessionSource(currentOrgSession.token)) ===
+								"stateless-cookie"
+						) {
+							await refreshCurrentCookieCache({
+								...currentOrgSession,
+								...patch,
+							});
 						}
+					} catch (error) {
+						context.logger.error(
+							"Failed to clear activeOrganizationId on current session",
+							{
+								userId: activeCurrentSession.user.id,
+								organizationId,
+								error,
+							},
+						);
 					}
 				}
 			}
