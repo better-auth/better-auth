@@ -483,6 +483,36 @@ async function undoTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
 	}
 }
 
+export async function findMemberForTeamGrant(
+	adapter: Pick<DBTransactionAdapter, "findMany">,
+	organizationId: string,
+	userId: string,
+) {
+	const members = await findAllPages<Member>(adapter, {
+		model: "member",
+		where: [
+			{ field: "organizationId", value: organizationId },
+			{ field: "userId", value: userId },
+		],
+	});
+	if (members.length < 2) return members[0];
+
+	// Legacy text dates can sort differently from ISO dates. IDs need not
+	// increase with time, so they cannot break ties during replacement.
+	const times = members.map((member) => parseTimestamp(member.createdAt));
+	if (times.every((time) => time !== undefined)) {
+		const latest = times.reduce((a, b) => Math.max(a, b));
+		const index = times.indexOf(latest);
+		if (index === times.lastIndexOf(latest)) {
+			return members[index];
+		}
+	}
+	throw APIError.fromStatus("CONFLICT", {
+		message:
+			"Could not determine which organization membership should receive the team grant.",
+	});
+}
+
 export async function admitTeamMember(
 	baseAdapter: DBAdapter,
 	data: TeamAdmission & { userId: string },
@@ -505,14 +535,11 @@ export async function admitTeamMember(
 				where: [{ field: "id", value: data.teamId }],
 			});
 			if (team) {
-				owner =
-					(await adapter.findOne<Member>({
-						model: "member",
-						where: [
-							{ field: "organizationId", value: team.organizationId },
-							{ field: "userId", value: data.userId },
-						],
-					})) ?? undefined;
+				owner = await findMemberForTeamGrant(
+					adapter,
+					team.organizationId,
+					data.userId,
+				);
 			}
 		}
 		const seat = await reserveTeamSeat(adapter, data, owner?.organizationId);

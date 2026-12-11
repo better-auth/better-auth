@@ -13,6 +13,7 @@ import { toZodSchema } from "../../../db";
 import type { PrettifyDeep } from "../../../types/helper";
 import {
 	admitTeamMember,
+	findMemberForTeamGrant,
 	getOrgAdapter,
 	matchesCapturedMember,
 	removeTeamMemberById,
@@ -1254,16 +1255,11 @@ export const addTeamMember = <O extends OrganizationOptions>(options: O) =>
 			}
 
 			const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
-			// During replacement the old row may still exist alongside the new membership.
-			const [toBeAddedMember] = await currentAdapter.findMany<Member>({
-				model: "member",
-				where: [
-					{ field: "userId", value: ctx.body.userId },
-					{ field: "organizationId", value: organizationId },
-				],
-				sortBy: { field: "createdAt", direction: "desc" },
-				limit: 1,
-			});
+			const toBeAddedMember = await findMemberForTeamGrant(
+				currentAdapter,
+				organizationId,
+				ctx.body.userId,
+			);
 
 			if (!toBeAddedMember) {
 				throw APIError.from(

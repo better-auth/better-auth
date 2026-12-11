@@ -64,7 +64,7 @@ it.each(["legacy", "keyed"])(
 				organizationId,
 				userId: user.id,
 				role: "member",
-				createdAt: new Date(),
+				createdAt: new Date(targetMembers[0]!.createdAt.getTime() + 1000),
 			},
 		});
 		const replacementGrant = await auth.api.addTeamMember({
@@ -363,3 +363,57 @@ it.each([null, "existing-pair-key"])(
 		).toBeNull();
 	},
 );
+
+it("rejects a team grant when the newest memberships have the same creation time", async () => {
+	const { auth, db, signInWithTestUser } = await getTestInstance({
+		plugins: [organization({ teams: { enabled: true } })],
+	});
+	const { headers, user } = await signInWithTestUser();
+	const org = await auth.api.createOrganization({
+		headers,
+		body: { name: "Membership tie", slug: "membership-tie" },
+	});
+	const organizationId = org!.id;
+	const team = await auth.api.createTeam({
+		headers,
+		body: { organizationId, name: "Support" },
+	});
+	const original = await db.findOne<Member>({
+		model: "member",
+		where: [{ field: "organizationId", value: organizationId }],
+	});
+	expect.assert(original);
+	const replacement = await db.create<Member>({
+		model: "member",
+		data: {
+			organizationId,
+			userId: user.id,
+			role: "owner",
+			createdAt: original.createdAt,
+		},
+	});
+	expect(replacement.id).not.toBe(original.id);
+	const add = () =>
+		auth.api.addTeamMember({
+			headers,
+			body: { organizationId, userId: user.id, teamId: team.id },
+		});
+	await expect(add()).rejects.toMatchObject({ status: "CONFLICT" });
+	expect(
+		await db.count({
+			model: "teamMember",
+			where: [{ field: "teamId", value: team.id }],
+		}),
+	).toBe(0);
+	expect(
+		await db.findOne({
+			model: "team",
+			where: [{ field: "id", value: team.id }],
+		}),
+	).toMatchObject({ memberCount: 0 });
+	await db.deleteMany({
+		model: "member",
+		where: [{ field: "id", value: original.id }],
+	});
+	expect(await add()).toMatchObject({ teamId: team.id, userId: user.id });
+});
