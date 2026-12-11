@@ -998,40 +998,69 @@ export const createInternalAdapter = (
 			);
 			return updatedSession;
 		},
-		deleteSession: async (token: string) => {
+		deleteSession: async (
+			token: string,
+			storageOptions?:
+				| { deferSecondaryStorageWrites?: boolean | undefined }
+				| undefined,
+		) => {
 			if (secondaryStorage) {
-				// remove the session from the active sessions list
-				const data = await secondaryStorage.get(token);
-				if (data) {
-					const { session } =
-						safeJSONParse<{
-							session: Session;
-							user: User;
-						}>(data) ?? {};
-					if (!session) {
-						logger.error("Session not found in secondary storage");
-						return;
-					}
-					const userId = session.userId;
+				const removeCachedSession = async () => {
+					// remove the session from the active sessions list
+					const data = await secondaryStorage.get(token);
+					if (data) {
+						const { session } =
+							safeJSONParse<{
+								session: Session;
+								user: User;
+							}>(data) ?? {};
+						if (!session) {
+							logger.error("Session not found in secondary storage");
+							return false;
+						}
+						const userId = session.userId;
 
-					const currentList = await secondaryStorage.get(
-						`active-sessions-${userId}`,
-					);
-					if (currentList) {
-						const list: { token: string; expiresAt: number }[] =
-							safeJSONParse(currentList) || [];
-						const now = Date.now();
-
-						const filtered = list.filter(
-							(session) => session.expiresAt > now && session.token !== token,
+						const currentList = await secondaryStorage.get(
+							`active-sessions-${userId}`,
 						);
-						await setActiveSessionReferences(userId, filtered, now);
-					} else {
-						logger.error("Active sessions list not found in secondary storage");
-					}
-				}
+						if (currentList) {
+							const list: { token: string; expiresAt: number }[] =
+								safeJSONParse(currentList) || [];
+							const now = Date.now();
 
-				await secondaryStorage.delete(token);
+							const filtered = list.filter(
+								(session) => session.expiresAt > now && session.token !== token,
+							);
+							await setActiveSessionReferences(userId, filtered, now);
+						} else {
+							logger.error(
+								"Active sessions list not found in secondary storage",
+							);
+						}
+					}
+
+					await secondaryStorage.delete(token);
+					return true;
+				};
+				if (storageOptions?.deferSecondaryStorageWrites === true) {
+					// Removed only once the surrounding transaction commits, so a
+					// rollback keeps the session usable from secondary storage too.
+					await queueAfterTransactionHook(
+						async () => {
+							await removeCachedSession();
+						},
+						{
+							onError(error: unknown) {
+								logger.error(
+									"Failed to remove committed session deletion from secondary storage",
+									error,
+								);
+							},
+						},
+					);
+				} else if (!(await removeCachedSession())) {
+					return;
+				}
 
 				if (!options.session?.storeSessionInDatabase) {
 					return;
