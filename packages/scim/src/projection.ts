@@ -14,6 +14,7 @@ import type {
 } from "./configuration";
 import { findDecommissionedSCIMConnectionIds } from "./connection-state";
 import type { SCIMIdentityCoordinator } from "./identity";
+import { isSCIMIdentityMutationConflict } from "./identity";
 import type {
 	SCIMGroup,
 	SCIMGroupMember,
@@ -23,7 +24,7 @@ import type {
 } from "./persistence";
 import { chunkSCIMIds, SCIM_UNBOUNDED_ROW_LIMIT } from "./persistence";
 import { createScopedKey } from "./resource-key";
-import { runSCIMApplicationCallback } from "./scim-error";
+import { createSCIMError, runSCIMApplicationCallback } from "./scim-error";
 import { assertNativeSCIMTransactions } from "./transaction";
 
 export type SCIMProjectionCoordinator = ReturnType<
@@ -31,6 +32,7 @@ export type SCIMProjectionCoordinator = ReturnType<
 >;
 
 const SCIM_PROJECTION_BATCH_SIZE = 50;
+const SCIM_PROJECTION_BATCH_ATTEMPTS = 3;
 const SCIM_PROJECTION_SUBJECT_CONFLICT = Symbol(
 	"scim-projection-subject-conflict",
 );
@@ -757,6 +759,32 @@ export async function reconcileSCIMProjectionDomainBatch(input: {
 	}
 }
 
+/** Runs one projection replay batch transaction with optimistic conflict retry. */
+export async function runProjectionBatchTransaction<Result>(
+	adapter: DBAdapter,
+	callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+): Promise<Result> {
+	for (let attempt = 1; attempt <= SCIM_PROJECTION_BATCH_ATTEMPTS; attempt++) {
+		try {
+			return await runWithTransaction(adapter, async () =>
+				callback(await getCurrentAdapter(adapter)),
+			);
+		} catch (error) {
+			if (
+				!isSCIMProjectionSubjectConflict(error) &&
+				!isSCIMIdentityMutationConflict(error)
+			) {
+				throw error;
+			}
+		}
+	}
+
+	throw createSCIMError("CONFLICT", {
+		detail:
+			"The SCIM projection subject changed concurrently; retry the request",
+	});
+}
+
 async function reconcileProjectionDomain(input: {
 	database: DBAdapter;
 	auth: AuthContext;
@@ -769,23 +797,27 @@ async function reconcileProjectionDomain(input: {
 	let batches = 0;
 
 	while (true) {
-		const batch = await findSCIMProjectionDomainBatch({
-			database: input.database,
-			provisioningDomainId: input.provisioningDomainId,
-			cursorUserId: cursor,
-		});
+		const batch = await runProjectionBatchTransaction(
+			input.database,
+			async (trx) => {
+				const discoveredBatch = await findSCIMProjectionDomainBatch({
+					database: trx,
+					provisioningDomainId: input.provisioningDomainId,
+					cursorUserId: cursor,
+				});
+				if (!discoveredBatch) return null;
+				await reconcileSCIMProjectionDomainBatch({
+					database: trx,
+					auth: input.auth,
+					provisioningDomainId: input.provisioningDomainId,
+					projection: input.projection,
+					identity: input.identity,
+					batch: discoveredBatch,
+				});
+				return discoveredBatch;
+			},
+		);
 		if (!batch) break;
-		await runWithTransaction(input.database, async () => {
-			const trx = await getCurrentAdapter(input.database);
-			await reconcileSCIMProjectionDomainBatch({
-				database: trx,
-				auth: input.auth,
-				provisioningDomainId: input.provisioningDomainId,
-				projection: input.projection,
-				identity: input.identity,
-				batch,
-			});
-		});
 
 		batches++;
 		reconciledUsers += batch.userIds.length;

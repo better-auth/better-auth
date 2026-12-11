@@ -1,8 +1,14 @@
-import type { User } from "better-auth";
+import type { BetterAuthOptions, DBAdapter, User } from "better-auth";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { describe, expect, it } from "vitest";
 import { scim } from ".";
+import {
+	SCIM_MAX_ATTRIBUTE_LIST_LENGTH,
+	SCIM_MAX_ATTRIBUTE_PATHS,
+	SCIM_MAX_FILTER_LENGTH,
+	SCIM_MAX_START_INDEX,
+} from "./collection-query";
 import type { SCIMBearerCredentialOptions, SCIMOptions } from "./configuration";
 
 const BASE_URL = "http://localhost:3000";
@@ -637,4 +643,226 @@ describe("SCIM HTTP contract", () => {
 			);
 		},
 	);
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc7644#section-3.4.2
+	 */
+	it("authenticates before validating oversized GET query parameters and avoids DB reads on rejection", async () => {
+		const data = {
+			user: [] as User[],
+			session: [] as { id: string }[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as { id: string }[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [] as { id: string; userId: string }[],
+			scimUser: [] as { id: string }[],
+			scimGroup: [] as { id: string }[],
+			scimGroupMember: [] as { id: string }[],
+			scimProjectionGrant: [] as { id: string }[],
+		};
+		let resourceQueries = 0;
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				count: async (input) => {
+					if (input.model === "scimUser" || input.model === "scimGroup") {
+						resourceQueries += 1;
+					}
+					return adapter.count(input);
+				},
+				findOne: async (input) => {
+					if (input.model === "scimUser" || input.model === "scimGroup") {
+						resourceQueries += 1;
+					}
+					return adapter.findOne(input);
+				},
+				findMany: async (input) => {
+					if (input.model === "scimUser" || input.model === "scimGroup") {
+						resourceQueries += 1;
+					}
+					return adapter.findMany(input);
+				},
+			};
+		};
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database,
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "active-scim-token",
+									token: "active-scim-token",
+								},
+							],
+						},
+					],
+				}),
+			],
+		});
+		const headers = {
+			accept: SCIM_MEDIA_TYPE,
+			authorization: "Bearer active-scim-token",
+		};
+		const oversizedFilter = `userName eq "${"a".repeat(SCIM_MAX_FILTER_LENGTH)}"`;
+		const oversizedAttributes = Array.from(
+			{ length: SCIM_MAX_ATTRIBUTE_PATHS + 1 },
+			() => "id",
+		).join(",");
+
+		const unauthenticated = await auth.handler(
+			new Request(
+				`${SCIM_USERS_URL}?filter=${encodeURIComponent(oversizedFilter)}&startIndex=${SCIM_MAX_START_INDEX + 1}`,
+				{ headers: { accept: SCIM_MEDIA_TYPE } },
+			),
+		);
+		await expectSCIMError(unauthenticated, 401);
+		expect(unauthenticated.headers.get("www-authenticate")).toBe(
+			'Bearer realm="SCIM"',
+		);
+		expect(resourceQueries).toBe(0);
+
+		const badFilter = await auth.handler(
+			new Request(
+				`${SCIM_USERS_URL}?filter=${encodeURIComponent(oversizedFilter)}`,
+				{ headers },
+			),
+		);
+		await expectSCIMError(badFilter, 400, "invalidFilter");
+		expect(resourceQueries).toBe(0);
+
+		const badStartIndex = await auth.handler(
+			new Request(`${SCIM_USERS_URL}?startIndex=${SCIM_MAX_START_INDEX + 1}`, {
+				headers,
+			}),
+		);
+		await expectSCIMError(badStartIndex, 400, "invalidValue");
+		expect(resourceQueries).toBe(0);
+
+		const badAttributes = await auth.handler(
+			new Request(
+				`${SCIM_USERS_URL}?attributes=${encodeURIComponent(oversizedAttributes)}`,
+				{ headers },
+			),
+		);
+		await expectSCIMError(badAttributes, 400, "invalidValue");
+		expect(resourceQueries).toBe(0);
+
+		const badExcludedOnGet = await auth.handler(
+			new Request(
+				`${SCIM_GROUPS_URL}/missing-id?excludedAttributes=${"a".repeat(SCIM_MAX_ATTRIBUTE_LIST_LENGTH + 1)}`,
+				{ headers },
+			),
+		);
+		await expectSCIMError(badExcludedOnGet, 400, "invalidValue");
+		expect(resourceQueries).toBe(0);
+
+		await expect(
+			auth.api.listSCIMUsers({
+				query: {
+					attributes: Array.from(
+						{ length: SCIM_MAX_ATTRIBUTE_PATHS + 1 },
+						() => "id",
+					),
+				},
+				headers,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: expect.objectContaining({ scimType: "invalidValue" }),
+		});
+		expect(resourceQueries).toBe(0);
+	});
+
+	it("scopes onRequest path matching to the mounted Better Auth basePath", async () => {
+		const plugin = scim({
+			connections: [
+				{
+					id: "workforce",
+					credentials: [
+						{
+							type: "bearer",
+							id: "active-scim-token",
+							token: "active-scim-token",
+						},
+					],
+				},
+			],
+		});
+		const defaultOptions: BetterAuthOptions = {
+			baseURL: BASE_URL,
+			plugins: [plugin],
+		};
+		const defaultCtx = await betterAuth(defaultOptions).$context;
+		const customOptions: BetterAuthOptions = {
+			baseURL: BASE_URL,
+			basePath: "/custom/auth",
+			plugins: [plugin],
+		};
+		const customCtx = await betterAuth(customOptions).$context;
+		const rootOptions: BetterAuthOptions = {
+			baseURL: BASE_URL,
+			basePath: "/",
+			plugins: [plugin],
+		};
+		const rootCtx = await betterAuth(rootOptions).$context;
+
+		const deleteReq = (url: string) =>
+			new Request(url, {
+				method: "DELETE",
+				headers: { authorization: "Bearer active-scim-token" },
+				body: new Blob([]),
+			});
+
+		expect(
+			await plugin.onRequest?.(
+				deleteReq(`${BASE_URL}/api/auth/scim/v2/Users/u1`),
+				defaultCtx,
+			),
+		).toMatchObject({ request: expect.any(Request) });
+		expect(
+			await plugin.onRequest?.(
+				deleteReq(`${BASE_URL}/custom/auth/scim/v2/Users/u1`),
+				customCtx,
+			),
+		).toMatchObject({ request: expect.any(Request) });
+		expect(
+			await plugin.onRequest?.(
+				deleteReq(`${BASE_URL}/scim/v2/Users/u1`),
+				rootCtx,
+			),
+		).toMatchObject({ request: expect.any(Request) });
+
+		// Paths outside the configured basePath or with non-SCIM prefixes must be ignored.
+		expect(
+			await plugin.onRequest?.(
+				deleteReq(`${BASE_URL}/scim/v2/Users/u1`),
+				defaultCtx,
+			),
+		).toBeUndefined();
+		expect(
+			await plugin.onRequest?.(
+				deleteReq(`${BASE_URL}/x/api/auth/scim/v2/Users/u1`),
+				defaultCtx,
+			),
+		).toBeUndefined();
+		expect(
+			await plugin.onRequest?.(
+				deleteReq(`${BASE_URL}/api/auth/other/scim/v2/Users/u1`),
+				defaultCtx,
+			),
+		).toBeUndefined();
+		expect(
+			await plugin.onRequest?.(
+				deleteReq(`${BASE_URL}/api/auth/scim/v20/Users/u1`),
+				defaultCtx,
+			),
+		).toBeUndefined();
+	});
 });

@@ -13,6 +13,27 @@ export type { SCIMResourceType } from "./resource-schema-registry";
 /** Maximum number of resources returned by one classic SCIM page. */
 export const SCIM_MAX_PAGE_SIZE = 100;
 
+/** Maximum one-based `startIndex` accepted for classic SCIM pagination. */
+export const SCIM_MAX_START_INDEX = 100_000;
+
+/** Maximum raw string length accepted for numeric pagination parameters. */
+const SCIM_MAX_INTEGER_PARAM_LENGTH = 64;
+
+/** Maximum raw UTF-16 length of a SCIM `filter` query parameter. */
+export const SCIM_MAX_FILTER_LENGTH = 4_096;
+
+/** Maximum number of `and`-joined equality expressions in one SCIM filter. */
+export const SCIM_MAX_FILTER_EXPRESSIONS = 10;
+
+/** Maximum cumulative UTF-16 length of `attributes` or `excludedAttributes`. */
+export const SCIM_MAX_ATTRIBUTE_LIST_LENGTH = 8_192;
+
+/** Maximum number of attribute path items in `attributes` or `excludedAttributes`. */
+export const SCIM_MAX_ATTRIBUTE_PATHS = 128;
+
+/** Maximum trimmed UTF-16 length of a single response attribute path. */
+export const SCIM_MAX_ATTRIBUTE_PATH_LENGTH = 256;
+
 export type SCIMUserFilterAttribute =
 	(typeof SCIM_RESOURCE_SCHEMA_REGISTRY.User.filterAttributes)[number];
 
@@ -47,10 +68,30 @@ export type SCIMCollectionQueryInput = {
 	excludedAttributes?: string | readonly string[];
 };
 
+function createAttributeListQueryParameterSchema(
+	parameter: "attributes" | "excludedAttributes",
+) {
+	return z
+		.union([
+			z.string(),
+			z
+				.custom<string[]>(
+					(value) =>
+						Array.isArray(value) && value.length <= SCIM_MAX_ATTRIBUTE_PATHS,
+					{
+						message: `${parameter} cannot contain more than ${SCIM_MAX_ATTRIBUTE_PATHS} attribute paths`,
+					},
+				)
+				.pipe(z.array(z.string())),
+		])
+		.optional();
+}
+
 /** HTTP query shape shared by resource-returning SCIM endpoints. */
 export const scimAttributeProjectionQuerySchema = z.object({
-	attributes: z.union([z.string(), z.array(z.string())]).optional(),
-	excludedAttributes: z.union([z.string(), z.array(z.string())]).optional(),
+	attributes: createAttributeListQueryParameterSchema("attributes"),
+	excludedAttributes:
+		createAttributeListQueryParameterSchema("excludedAttributes"),
 });
 
 /** HTTP query shape shared by the User and Group collection endpoints. */
@@ -123,40 +164,51 @@ export interface SCIMCollectionQuery<Attribute extends string> {
 
 type SCIMFilterAttribute = SCIMUserFilterAttribute | SCIMGroupFilterAttribute;
 
+function invalidIntegerError(
+	parameter: "startIndex" | "count",
+	detail = `${parameter} must be an integer`,
+): SCIMQueryParseResult<never> {
+	return {
+		ok: false,
+		error:
+			parameter === "startIndex"
+				? {
+						code: "invalid-start-index",
+						parameter,
+						scimType: "invalidValue",
+						detail,
+					}
+				: {
+						code: "invalid-count",
+						parameter,
+						scimType: "invalidValue",
+						detail,
+					},
+	};
+}
+
 function parseInteger(
 	input: number | string | undefined,
 	parameter: "startIndex" | "count",
 ): SCIMQueryParseResult<number | undefined> {
 	if (input === undefined) return { ok: true, value: undefined };
 
-	const parsed =
-		typeof input === "number"
-			? input
-			: /^-?\d+$/.test(input.trim())
-				? Number(input.trim())
-				: Number.NaN;
-
-	if (!Number.isSafeInteger(parsed)) {
-		return {
-			ok: false,
-			error:
-				parameter === "startIndex"
-					? {
-							code: "invalid-start-index",
-							parameter,
-							scimType: "invalidValue",
-							detail: "startIndex must be an integer",
-						}
-					: {
-							code: "invalid-count",
-							parameter,
-							scimType: "invalidValue",
-							detail: "count must be an integer",
-						},
-		};
+	let parsed: number;
+	if (typeof input === "number") {
+		parsed = input;
+	} else {
+		if (input.length > SCIM_MAX_INTEGER_PARAM_LENGTH) {
+			return invalidIntegerError(parameter);
+		}
+		const trimmed = input.trim();
+		parsed = /^-?\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
 	}
 
-	return { ok: true, value: parsed };
+	if (!Number.isSafeInteger(parsed)) {
+		return invalidIntegerError(parameter);
+	}
+
+	return { ok: true, value: parsed === 0 ? 0 : parsed };
 }
 
 /** Parse and normalize RFC 7644 classic pagination parameters. */
@@ -166,6 +218,16 @@ function parseSCIMClassicPagination(input: {
 }): SCIMQueryParseResult<SCIMClassicPagination> {
 	const parsedStartIndex = parseInteger(input.startIndex, "startIndex");
 	if (!parsedStartIndex.ok) return parsedStartIndex;
+
+	if (
+		parsedStartIndex.value !== undefined &&
+		parsedStartIndex.value > SCIM_MAX_START_INDEX
+	) {
+		return invalidIntegerError(
+			"startIndex",
+			`startIndex cannot exceed ${SCIM_MAX_START_INDEX}`,
+		);
+	}
 
 	const parsedCount = parseInteger(input.count, "count");
 	if (!parsedCount.ok) return parsedCount;
@@ -229,12 +291,6 @@ interface SCIMFilterOperation {
 	rawValue: string;
 }
 
-interface SCIMTopLevelWord {
-	end: number;
-	start: number;
-	value: string;
-}
-
 function invalidFilterSyntax(detail: string): SCIMQueryParseResult<never> {
 	return {
 		ok: false,
@@ -247,10 +303,23 @@ function invalidFilterSyntax(detail: string): SCIMQueryParseResult<never> {
 	};
 }
 
+function isASCIIAlpha(character: string | undefined): boolean {
+	if (!character) return false;
+	const code = character.charCodeAt(0);
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isWhitespace(character: string | undefined): boolean {
+	return character !== undefined && /\s/.test(character);
+}
+
 function scanSCIMFilterTopLevel(
 	filter: string,
-): SCIMQueryParseResult<readonly SCIMTopLevelWord[]> {
-	const words: SCIMTopLevelWord[] = [];
+	onWord: (
+		start: number,
+		end: number,
+	) => SCIMQueryParseResult<void> | undefined,
+): SCIMQueryParseResult<void> {
 	let bracketDepth = 0;
 	let quoted = false;
 	let escaped = false;
@@ -287,50 +356,46 @@ function scanSCIMFilterTopLevel(
 			bracketDepth -= 1;
 			continue;
 		}
-		if (bracketDepth !== 0 || !character || !/[A-Za-z]/.test(character)) {
+		if (bracketDepth !== 0 || !isASCIIAlpha(character)) {
 			continue;
 		}
 
 		const start = index;
-		while (/[A-Za-z]/.test(filter[index + 1] ?? "")) index += 1;
+		while (isASCIIAlpha(filter[index + 1])) index += 1;
 		const end = index + 1;
-		words.push({ start, end, value: filter.slice(start, end) });
+		const callbackResult = onWord(start, end);
+		if (callbackResult && !callbackResult.ok) return callbackResult;
 	}
 
 	if (quoted || bracketDepth !== 0) {
 		return invalidFilterSyntax("filter contains malformed quotes or brackets");
 	}
-	return { ok: true, value: words };
+	return { ok: true, value: undefined };
 }
 
 function findTopLevelFilterOperation(
 	filter: string,
 ): SCIMQueryParseResult<SCIMFilterOperation | undefined> {
-	const scan = scanSCIMFilterTopLevel(filter);
-	if (!scan.ok) return scan;
-
-	for (const word of scan.value) {
-		const before = filter[word.start - 1];
-		const after = filter[word.end];
-		if (
-			before === undefined ||
-			after === undefined ||
-			!/\s/.test(before) ||
-			!/\s/.test(after)
-		) {
-			continue;
+	let operation: SCIMFilterOperation | undefined;
+	const scan = scanSCIMFilterTopLevel(filter, (start, end) => {
+		if (operation) return undefined;
+		if (!isWhitespace(filter[start - 1]) || !isWhitespace(filter[end])) {
+			return undefined;
 		}
 
-		const rawAttribute = filter.slice(0, word.start).trim();
-		const rawValue = filter.slice(word.end).trim();
-		if (!rawAttribute || !rawValue) continue;
-		return {
-			ok: true,
-			value: { rawAttribute, rawOperator: word.value, rawValue },
+		const rawAttribute = filter.slice(0, start).trim();
+		const rawValue = filter.slice(end).trim();
+		if (!rawAttribute || !rawValue) return undefined;
+		operation = {
+			rawAttribute,
+			rawOperator: filter.slice(start, end),
+			rawValue,
 		};
-	}
+		return undefined;
+	});
+	if (!scan.ok) return scan;
 
-	return { ok: true, value: undefined };
+	return { ok: true, value: operation };
 }
 
 function parseSCIMEqualityFilter(
@@ -423,37 +488,41 @@ function parseSCIMEqualityFilter(
 function splitFilterConjunction(
 	filter: string,
 ): SCIMQueryParseResult<readonly string[]> {
-	const scan = scanSCIMFilterTopLevel(filter);
-	if (!scan.ok) return scan;
 	const expressions: string[] = [];
 	let expressionStart = 0;
+	let tooManyExpressions = false;
 
-	for (const word of scan.value) {
-		const before = filter[word.start - 1];
-		const after = filter[word.end];
+	const scan = scanSCIMFilterTopLevel(filter, (start, end) => {
 		if (
-			word.value.toLowerCase() === "and" &&
-			before !== undefined &&
-			after !== undefined &&
-			/\s/.test(before) &&
-			/\s/.test(after)
+			end - start !== 3 ||
+			!isWhitespace(filter[start - 1]) ||
+			!isWhitespace(filter[end]) ||
+			filter.slice(start, end).toLowerCase() !== "and"
 		) {
-			const expression = filter.slice(expressionStart, word.start).trim();
-			if (!expression) {
-				return invalidFilterSyntax("filter contains an invalid conjunction");
-			}
-			expressions.push(expression);
-			expressionStart = word.end;
+			return undefined;
 		}
-	}
+
+		const expression = filter.slice(expressionStart, start).trim();
+		if (!expression) {
+			return invalidFilterSyntax("filter contains an invalid conjunction");
+		}
+		expressionStart = end;
+		if (expressions.length >= SCIM_MAX_FILTER_EXPRESSIONS - 1) {
+			tooManyExpressions = true;
+			return undefined;
+		}
+		expressions.push(expression);
+		return undefined;
+	});
+	if (!scan.ok) return scan;
 
 	const finalExpression = filter.slice(expressionStart).trim();
 	if (!finalExpression) {
 		return invalidFilterSyntax("filter contains an invalid conjunction");
 	}
-	if (expressions.length >= 10) {
+	if (tooManyExpressions) {
 		return invalidFilterSyntax(
-			"filter supports at most 10 equality expressions",
+			`filter supports at most ${SCIM_MAX_FILTER_EXPRESSIONS} equality expressions`,
 		);
 	}
 	expressions.push(finalExpression);
@@ -475,7 +544,15 @@ function parseSCIMFilter(
 	resourceType: SCIMResourceType,
 	filter?: string,
 ): SCIMQueryParseResult<readonly SCIMEqualityFilter<SCIMFilterAttribute>[]> {
-	if (filter === undefined || filter.trim() === "") {
+	if (filter === undefined) {
+		return { ok: true, value: [] };
+	}
+	if (filter.length > SCIM_MAX_FILTER_LENGTH) {
+		return invalidFilterSyntax(
+			`filter exceeds the maximum length of ${SCIM_MAX_FILTER_LENGTH} characters`,
+		);
+	}
+	if (filter.trim() === "") {
 		return { ok: true, value: [] };
 	}
 	const expressions = splitFilterConjunction(filter);
@@ -493,6 +570,21 @@ function parseSCIMFilter(
 	return { ok: true, value: filters };
 }
 
+function invalidAttributeListError(
+	parameter: "attributes" | "excludedAttributes",
+	detail: string,
+): SCIMQueryParseResult<never> {
+	return {
+		ok: false,
+		error: {
+			code: "invalid-attribute-list",
+			parameter,
+			scimType: "invalidValue",
+			detail,
+		},
+	};
+}
+
 function normalizeAttributeList(
 	resourceType: SCIMResourceType,
 	input: string | readonly string[] | undefined,
@@ -501,28 +593,57 @@ function normalizeAttributeList(
 	if (input === undefined) return { ok: true, value: undefined };
 	const values = typeof input === "string" ? [input] : input;
 	if (values.length === 0) return { ok: true, value: undefined };
+	if (values.length > SCIM_MAX_ATTRIBUTE_PATHS) {
+		return invalidAttributeListError(
+			parameter,
+			`${parameter} cannot contain more than ${SCIM_MAX_ATTRIBUTE_PATHS} attribute paths`,
+		);
+	}
 
 	const attributes = new Set<string>();
+	let totalLength = 0;
+	let rawItemCount = 0;
 	for (const value of values) {
+		totalLength += value.length;
+		if (totalLength > SCIM_MAX_ATTRIBUTE_LIST_LENGTH) {
+			return invalidAttributeListError(
+				parameter,
+				`${parameter} exceeds the maximum length of ${SCIM_MAX_ATTRIBUTE_LIST_LENGTH} characters`,
+			);
+		}
 		if (value.trim() === "") continue;
-		for (const part of value.split(",")) {
-			const attribute = part.trim();
+
+		let cursor = 0;
+		while (cursor <= value.length) {
+			const commaIndex = value.indexOf(",", cursor);
+			const end = commaIndex === -1 ? value.length : commaIndex;
+			rawItemCount += 1;
+			if (rawItemCount > SCIM_MAX_ATTRIBUTE_PATHS) {
+				return invalidAttributeListError(
+					parameter,
+					`${parameter} cannot contain more than ${SCIM_MAX_ATTRIBUTE_PATHS} attribute paths`,
+				);
+			}
+			const attribute = value.slice(cursor, end).trim();
 			if (!attribute || !/^\S+$/.test(attribute)) {
-				return {
-					ok: false,
-					error: {
-						code: "invalid-attribute-list",
-						parameter,
-						scimType: "invalidValue",
-						detail: `${parameter} must be a comma-separated list of attribute paths`,
-					},
-				};
+				return invalidAttributeListError(
+					parameter,
+					`${parameter} must be a comma-separated list of attribute paths`,
+				);
+			}
+			if (attribute.length > SCIM_MAX_ATTRIBUTE_PATH_LENGTH) {
+				return invalidAttributeListError(
+					parameter,
+					`${parameter} path exceeds the maximum length of ${SCIM_MAX_ATTRIBUTE_PATH_LENGTH} characters`,
+				);
 			}
 			const normalizedAttribute = resolveSCIMResponseAttributePath(
 				resourceType,
 				attribute,
 			);
 			attributes.add(normalizedAttribute.toLowerCase());
+			if (commaIndex === -1) break;
+			cursor = commaIndex + 1;
 		}
 	}
 
