@@ -1,8 +1,19 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
+import {
+	chunkArray,
+	findAllPages,
+	isPaginationProgressError,
+} from "@better-auth/core/db/internal";
+import { mapConcurrent } from "@better-auth/core/utils/async";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
+import {
+	classifyHost,
+	isPublicRoutableHost,
+} from "@better-auth/core/utils/host";
 import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
-import { deleteSessionCookie } from "better-auth/cookies";
+import { deleteSessionCookie, getSignedCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getJwks } from "better-auth/oauth2";
 import { resolveSigningKey, signJWT } from "better-auth/plugins";
@@ -16,6 +27,7 @@ import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
 	decryptStoredClientSecret,
 	getClient,
+	getClientSecretStorage,
 	getJwksSource,
 	getJwtPlugin,
 	isRedirectUriTransportAllowed,
@@ -34,6 +46,117 @@ const LOGOUT_TOKEN_LIFETIME_SECONDS = 120;
 // Spec §2.5: "the OP SHOULD NOT retransmit", so a single attempt within the
 // window is enough.
 const BACKCHANNEL_DISPATCH_TIMEOUT_MS = 5_000;
+
+const BACKCHANNEL_DNS_CONCURRENCY = 16;
+const BACKCHANNEL_DELIVERY_CONCURRENCY = 16;
+let activeDnsLookups = 0;
+const dnsWaiters: Array<() => void> = [];
+
+async function acquireDnsSlot(signal: AbortSignal): Promise<void> {
+	if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+	if (activeDnsLookups < BACKCHANNEL_DNS_CONCURRENCY) {
+		activeDnsLookups++;
+		return;
+	}
+	return new Promise<void>((resolve, reject) => {
+		const onSlot = () => {
+			signal.removeEventListener("abort", onAbort);
+			activeDnsLookups++;
+			resolve();
+		};
+		const onAbort = () => {
+			const idx = dnsWaiters.indexOf(onSlot);
+			if (idx !== -1) dnsWaiters.splice(idx, 1);
+			reject(signal.reason ?? new Error("Aborted"));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		dnsWaiters.push(onSlot);
+	});
+}
+
+function releaseDnsSlot(): void {
+	activeDnsLookups--;
+	dnsWaiters.shift()?.();
+}
+
+async function raceWithAbort<T>(
+	promise: Promise<T>,
+	signal: AbortSignal,
+): Promise<T> {
+	if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+/**
+ * Returns a rejection reason when `uri` must not receive a back-channel logout
+ * POST, or `null` when delivery is allowed.
+ */
+async function checkBackchannelLogoutTarget(
+	uri: string,
+	context: { isTrustedOrigin: (url: string) => boolean },
+	signal: AbortSignal,
+): Promise<string | null> {
+	let parsed: URL;
+	try {
+		parsed = new URL(uri);
+	} catch {
+		return "invalid backchannel_logout_uri";
+	}
+	if (parsed.protocol !== "https:") {
+		return "backchannel_logout_uri must use https";
+	}
+	const host = classifyHost(parsed.hostname);
+	if (host.kind !== "public") {
+		return `non-public host "${parsed.hostname}" (${host.kind})`;
+	}
+	if (host.literal !== "fqdn" || context.isTrustedOrigin(parsed.origin)) {
+		return null;
+	}
+	let dns: typeof import("node:dns/promises");
+	try {
+		dns = await import("node:dns/promises");
+	} catch {
+		return null;
+	}
+	try {
+		await acquireDnsSlot(signal);
+	} catch {
+		return `DNS lookup aborted for "${parsed.hostname}"`;
+	}
+	let resolved: Array<{ address: string }>;
+	const lookupPromise = dns.lookup(parsed.hostname, { all: true });
+	lookupPromise.then(
+		() => releaseDnsSlot(),
+		() => releaseDnsSlot(),
+	);
+	try {
+		resolved = await raceWithAbort(lookupPromise, signal);
+	} catch {
+		return `DNS lookup failed for "${parsed.hostname}"`;
+	}
+	if (resolved.length === 0) {
+		return `DNS lookup returned no addresses for "${parsed.hostname}"`;
+	}
+	for (const { address } of resolved) {
+		if (!isPublicRoutableHost(address)) {
+			return `host "${parsed.hostname}" resolves to non-public address ${address}`;
+		}
+	}
+	return null;
+}
 
 interface TokenRow {
 	id: string;
@@ -136,19 +259,31 @@ async function prepareBackchannelLogoutPlan(
 	if (!userId) return null;
 
 	const logger = ctx.context.logger;
+	const defaultPageSize =
+		ctx.context.options.advanced?.database?.defaultFindManyLimit;
 	try {
 		const adapter = await getCurrentAdapter(ctx.context.adapter);
 		const where = [{ field: "sessionId", value: sessionId }];
 
 		const [accessTokens, refreshTokens] = await Promise.all([
-			adapter.findMany<TokenRow>({
-				model: "oauthAccessToken",
-				where,
-			}),
-			adapter.findMany<TokenRow>({
-				model: "oauthRefreshToken",
-				where,
-			}),
+			findAllPages<TokenRow>(
+				adapter,
+				{
+					model: "oauthAccessToken",
+					where,
+					select: ["id", "clientId", "scopes", "revoked"],
+				},
+				{ defaultPageSize },
+			),
+			findAllPages<TokenRow>(
+				adapter,
+				{
+					model: "oauthRefreshToken",
+					where,
+					select: ["id", "clientId", "scopes", "revoked"],
+				},
+				{ defaultPageSize },
+			),
 		]);
 
 		const affectedClientIds = new Set<string>();
@@ -156,16 +291,24 @@ async function prepareBackchannelLogoutPlan(
 		for (const t of refreshTokens) affectedClientIds.add(t.clientId);
 		if (affectedClientIds.size === 0) return null;
 
-		const clients = await adapter.findMany<SchemaClient<Scope[]>>({
-			model: "oauthClient",
-			where: [
+		const clients: SchemaClient<Scope[]>[] = [];
+		for (const clientIdChunk of chunkArray(Array.from(affectedClientIds))) {
+			const chunkClients = await findAllPages<SchemaClient<Scope[]>>(
+				adapter,
 				{
-					field: "clientId",
-					operator: "in",
-					value: Array.from(affectedClientIds),
+					model: "oauthClient",
+					where: [
+						{
+							field: "clientId",
+							operator: "in",
+							value: clientIdChunk,
+						},
+					],
 				},
-			],
-		});
+				{ defaultPageSize },
+			);
+			clients.push(...chunkClients);
+		}
 
 		// Access tokens are always revoked (OP hardening). Refresh tokens follow
 		// §2.7: revoke unless `offline_access` was granted. The non-offline_access
@@ -211,7 +354,39 @@ async function prepareBackchannelLogoutPlan(
 		};
 	} catch (error) {
 		logger.error("back-channel logout planning failed", error);
+		if (isPaginationProgressError(error)) {
+			throw error;
+		}
 		return null;
+	}
+}
+
+async function revokeTokenRows(
+	adapter: Pick<DBAdapter, "updateMany">,
+	model: "oauthAccessToken" | "oauthRefreshToken",
+	ids: readonly string[],
+	revokedAt: Date,
+): Promise<void> {
+	const errors: unknown[] = [];
+	for (const idChunk of chunkArray(ids)) {
+		try {
+			await adapter.updateMany({
+				model,
+				where: [{ field: "id", operator: "in", value: idChunk }],
+				update: { revoked: revokedAt },
+			});
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		throw new AggregateError(
+			errors,
+			`Failed to revoke ${errors.length} ${model} batches`,
+		);
 	}
 }
 
@@ -228,18 +403,20 @@ async function applyBackchannelLogoutPlan(
 	const adapter = await getCurrentAdapter(ctx.context.adapter);
 	const revocations = await Promise.allSettled([
 		plan.accessTokenIds.length > 0
-			? adapter.updateMany({
-					model: "oauthAccessToken",
-					where: [{ field: "id", operator: "in", value: plan.accessTokenIds }],
-					update: { revoked: revokedAt },
-				})
+			? revokeTokenRows(
+					adapter,
+					"oauthAccessToken",
+					plan.accessTokenIds,
+					revokedAt,
+				)
 			: Promise.resolve(),
 		plan.refreshTokenIds.length > 0
-			? adapter.updateMany({
-					model: "oauthRefreshToken",
-					where: [{ field: "id", operator: "in", value: plan.refreshTokenIds }],
-					update: { revoked: revokedAt },
-				})
+			? revokeTokenRows(
+					adapter,
+					"oauthRefreshToken",
+					plan.refreshTokenIds,
+					revokedAt,
+				)
 			: Promise.resolve(),
 	]);
 	// The refresh grant and introspection check the session at use, but
@@ -277,17 +454,31 @@ async function deliverBackchannelLogoutTokens(
 	const logger = ctx.context.logger;
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
 	const iss = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
-	const iat = Math.floor(Date.now() / 1000);
-	const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 	// Resolve the signing key once and reuse it for every RP target. A custom
 	// remote signer (`jwt.sign`) owns its own key material, so skip resolution.
 	const resolvedKey = jwtPluginOptions?.jwt?.sign
 		? null
 		: await resolveSigningKey(ctx, jwtPluginOptions);
 
-	await Promise.allSettled(
-		plan.targets.map(async ({ client, sub }) => {
+	await mapConcurrent(
+		plan.targets,
+		async ({ client, sub }) => {
 			try {
+				const uri = client.backchannelLogoutUri!;
+				const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
+				const rejection = await checkBackchannelLogoutTarget(
+					uri,
+					ctx.context,
+					signal,
+				);
+				if (rejection) {
+					logger.warn(
+						`back-channel logout to client ${client.clientId} skipped: ${rejection}`,
+					);
+					return;
+				}
+				const iat = Math.floor(Date.now() / 1000);
+				const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
 				const token = await signLogoutToken(
 					ctx,
@@ -303,14 +494,14 @@ async function deliverBackchannelLogoutTokens(
 						jti,
 					},
 				);
-				const response = await fetch(client.backchannelLogoutUri!, {
+				const response = await fetch(uri, {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/x-www-form-urlencoded",
 						Accept: "application/json",
 					},
 					body: new URLSearchParams({ logout_token: token }),
-					signal: AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS),
+					signal,
 					// Not "error": Workers rejects it. The status check refuses 3xx and opaque redirects.
 					redirect: "manual",
 				});
@@ -327,11 +518,16 @@ async function deliverBackchannelLogoutTokens(
 					error,
 				);
 			}
-		}),
+		},
+		{ concurrency: BACKCHANNEL_DELIVERY_CONCURRENCY },
 	);
 }
 
-export { applyBackchannelLogoutPlan, prepareBackchannelLogoutPlan };
+export {
+	applyBackchannelLogoutPlan,
+	checkBackchannelLogoutTarget,
+	prepareBackchannelLogoutPlan,
+};
 
 const LOGOUT_CONFIRMATION_TTL_SECONDS = 5 * 60;
 const LOGOUT_CONFIRMATION_COOKIE_SUFFIX = ".oauth_logout_confirmation";
@@ -500,10 +696,7 @@ async function setLogoutConfirmationState(
 async function getLogoutConfirmationState(
 	ctx: GenericEndpointContext,
 ): Promise<LogoutConfirmationState | null> {
-	const value = await ctx.getSignedCookie(
-		logoutConfirmationCookieName(ctx),
-		ctx.context.secret,
-	);
+	const value = await getSignedCookie(ctx, logoutConfirmationCookieName(ctx));
 	if (typeof value !== "string") return null;
 
 	try {
@@ -562,9 +755,9 @@ function clearLogoutConfirmationState(ctx: GenericEndpointContext): void {
 async function getCurrentBrowserSession(
 	ctx: GenericEndpointContext,
 ): Promise<CurrentBrowserSession | null> {
-	const token = await ctx.getSignedCookie(
+	const token = await getSignedCookie(
+		ctx,
 		ctx.context.authCookies.sessionToken.name,
-		ctx.context.secret,
 	);
 	if (typeof token !== "string" || token.length === 0) return null;
 
@@ -690,7 +883,7 @@ async function verifyLogoutHint(
 			if (!client.clientSecret) return null;
 			const secret = await decryptStoredClientSecret(
 				ctx,
-				opts.storeClientSecret,
+				getClientSecretStorage(opts),
 				client.clientSecret,
 			);
 			const { payload: verifiedPayload } = await compactVerify(

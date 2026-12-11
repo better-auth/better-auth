@@ -269,6 +269,82 @@ describe("passkey", async () => {
 		expect(serverMocks.verifyRegistrationResponse).not.toHaveBeenCalled();
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11729
+	 */
+	it("should answer 400 when the registration response fails verification", async () => {
+		const { headers } = await signInWithTestUser();
+		headers.set("origin", "http://localhost:3000");
+		await client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		headers.set("content-type", "application/json");
+		// @simplewebauthn/server throws on a challenge/origin/RP ID mismatch
+		// instead of returning `verified: false`.
+		serverMocks.verifyRegistrationResponse.mockRejectedValue(
+			new Error(
+				'Unexpected registration response challenge "wrong", expected "secret-challenge"',
+			),
+		);
+
+		const response = await customFetchImpl(
+			"http://localhost:3000/api/auth/passkey/verify-registration",
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({ response: mockRegistrationResponse }),
+			},
+		);
+
+		expect(response.status).toBe(400);
+		const body = await response.text();
+		expect(body).toContain("FAILED_TO_VERIFY_REGISTRATION");
+		expect(body).not.toContain("secret-challenge");
+	});
+
+	it("should still answer 500 when registration fails after verification", async () => {
+		const {
+			auth: failingAuth,
+			client: failingClient,
+			cookieSetter: failingCookieSetter,
+		} = await getTestInstance({
+			plugins: [
+				passkey({
+					registration: {
+						requireSession: false,
+						resolveUser: async () => ({
+							id: "after-verification-user",
+							name: "after-verification@example.com",
+						}),
+						afterVerification: async () => {
+							throw new Error("database unavailable");
+						},
+					},
+				}),
+			],
+		});
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		await failingClient.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			onResponse: failingCookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValue(
+			mockRegistrationVerification,
+		);
+
+		await expect(
+			failingAuth.api.verifyPasskeyRegistration({
+				headers,
+				body: { response: mockRegistrationResponse },
+			}),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: { code: "FAILED_TO_VERIFY_REGISTRATION" },
+		});
+	});
+
 	it("should generate register options", async () => {
 		const { headers } = await signInWithTestUser();
 		const options = await auth.api.generatePasskeyRegistrationOptions({
@@ -1007,7 +1083,7 @@ describe("passkey", async () => {
 				name: "mockName",
 				counter: 0,
 				deviceType: "singleDevice",
-				credentialID: "mockCredentialID",
+				credentialID: "mockCredentialID-verify-auth",
 				createdAt: new Date(),
 				backedUp: false,
 				transports: "mockTransports",
@@ -1052,7 +1128,7 @@ describe("passkey", async () => {
 			headers,
 			body: {
 				response: {
-					id: "mockCredentialID",
+					id: "mockCredentialID-verify-auth",
 					rawId: "mockRawId",
 					response: {
 						clientDataJSON: "mockClientDataJSON",
@@ -1117,7 +1193,7 @@ describe("passkey", async () => {
 				name: "mockName",
 				counter: 0,
 				deviceType: "singleDevice",
-				credentialID: "mockCredentialID",
+				credentialID: "mockCredentialID-verify-auth-fail",
 				createdAt: new Date(),
 				backedUp: false,
 				transports: "mockTransports",
@@ -1155,7 +1231,7 @@ describe("passkey", async () => {
 				headers,
 				body: {
 					response: {
-						id: "mockCredentialID",
+						id: "mockCredentialID-verify-auth-fail",
 						rawId: "mockRawId",
 						response: {
 							clientDataJSON: "mockClientDataJSON",
@@ -2013,5 +2089,117 @@ describe("passkey user handle", async () => {
 		});
 
 		expect(decodeUserHandle(options.user.id)).toBe(handle);
+	});
+});
+
+describe("complete passkey reads", () => {
+	async function setupPasskeys(count = 3) {
+		const instance = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [
+				passkey({
+					stepUp: {
+						enabled: true,
+						authorizeFirstPasskey: async () => true,
+					},
+				}),
+			],
+		});
+		const { auth, client, signInWithTestUser } = instance;
+		const { headers, user } = await signInWithTestUser();
+		const otherSignUp = await client.signUp.email({
+			email: "other-passkey-user@test.com",
+			password: "password123456",
+			name: "Other User",
+		});
+		const otherUserId = otherSignUp.data!.user.id;
+		const context = await auth.$context;
+
+		const seedPasskey = (userId: string, credentialID: string, name: string) =>
+			context.adapter.create<Omit<Passkey, "id">, Passkey>({
+				model: "passkey",
+				data: {
+					userId,
+					publicKey: "mockPublicKey",
+					name,
+					counter: 0,
+					deviceType: "singleDevice",
+					credentialID,
+					createdAt: new Date(),
+					backedUp: false,
+					transports: "internal",
+					aaguid: "mockAAGUID",
+				} satisfies Omit<Passkey, "id">,
+			});
+
+		const userCredentialIDs = Array.from(
+			{ length: count },
+			(_, i) => `user-cred-${i + 1}`,
+		);
+		for (const [i, credentialID] of userCredentialIDs.entries()) {
+			await seedPasskey(user.id, credentialID, `Passkey ${i + 1}`);
+		}
+		await seedPasskey(otherUserId, "other-user-cred-1", "Other Passkey");
+
+		return { ...instance, headers, user, userCredentialIDs };
+	}
+
+	it("lists every passkey of the user beyond defaultFindManyLimit", async () => {
+		const { auth, headers, userCredentialIDs } = await setupPasskeys();
+
+		const passkeys = await auth.api.listPasskeys({ headers });
+
+		expect(passkeys.map((p) => p.credentialID).sort()).toEqual(
+			userCredentialIDs,
+		);
+	});
+
+	it("includes every user passkey in signed-in authentication allowCredentials", async () => {
+		const { auth, headers, userCredentialIDs } = await setupPasskeys();
+
+		const options = await auth.api.generatePasskeyAuthenticationOptions({
+			headers,
+		});
+
+		expect(options.allowCredentials?.map((c) => c.id).sort()).toEqual(
+			userCredentialIDs,
+		);
+	});
+
+	it("includes every user passkey in registration excludeCredentials and stepUp allowCredentials", async () => {
+		const { client, headers, userCredentialIDs } = await setupPasskeys();
+
+		const result = await client.$fetch<{
+			excludeCredentials?: { id: string }[];
+			stepUp?: { allowCredentials?: { id: string }[] };
+		}>("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+		});
+
+		expect(result.error).toBeNull();
+		expect(result.data?.excludeCredentials?.map((c) => c.id).sort()).toEqual(
+			userCredentialIDs,
+		);
+		expect(
+			result.data?.stepUp?.allowCredentials?.map((c) => c.id).sort(),
+		).toEqual(userCredentialIDs);
+	});
+
+	it("includes every user passkey in standalone step-up allowCredentials", async () => {
+		const { client, headers, userCredentialIDs } = await setupPasskeys();
+
+		const result = await client.$fetch<{
+			allowCredentials?: { id: string }[];
+		}>("/passkey/generate-step-up-options", {
+			method: "POST",
+			headers,
+			body: {},
+		});
+
+		expect(result.error).toBeNull();
+		expect(result.data?.allowCredentials?.map((c) => c.id).sort()).toEqual(
+			userCredentialIDs,
+		);
 	});
 });

@@ -528,7 +528,7 @@ describe("team", async () => {
  * @see https://github.com/better-auth/better-auth/issues/9237
  */
 describe("setActiveTeam org scoping", async () => {
-	const { auth, db, signInWithTestUser } = await getTestInstance({
+	const { auth, db, signInWithTestUser, cookieSetter } = await getTestInstance({
 		plugins: [
 			organization({
 				async sendInvitationEmail() {},
@@ -784,6 +784,60 @@ describe("setActiveTeam org scoping", async () => {
 			(sessionAfterMissingOrganization.data?.session as any)
 				.activeOrganizationId,
 		).toBeNull();
+	});
+
+	it("should reject setting an active team when the user has a teamMember row but is not an organization member", async () => {
+		const { user: nonOrgUser } = await auth.api.signUpEmail({
+			body: {
+				email: "stray-team-member@example.com",
+				password: "password123",
+				name: "Stray Team Member",
+			},
+		});
+		const nonOrgHeaders = new Headers();
+		await client.signIn.email({
+			email: "stray-team-member@example.com",
+			password: "password123",
+			fetchOptions: {
+				onSuccess: cookieSetter(nonOrgHeaders),
+			},
+		});
+		const nonOrgSession = await client.getSession({
+			fetchOptions: { headers: nonOrgHeaders },
+		});
+		const nonOrgSessionToken = nonOrgSession.data?.session.token as string;
+
+		// Point the session at the organization and seed a stray teamMember row without a member row.
+		await db.update({
+			model: "session",
+			where: [{ field: "token", value: nonOrgSessionToken }],
+			update: { activeOrganizationId },
+		});
+		await db.create({
+			model: "teamMember",
+			data: {
+				teamId: scopedTeamId,
+				userId: nonOrgUser.id,
+				createdAt: new Date(),
+			},
+		});
+
+		const result = await client.organization.setActiveTeam(
+			{ teamId: scopedTeamId },
+			{ headers: nonOrgHeaders },
+		);
+		expect(result.error?.status).toBe(403);
+		expect(result.error?.code).toBe(
+			ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION.code,
+		);
+		expect(result.data).toBeNull();
+
+		// Unsetting the active team with teamId: null continues to work.
+		const unsetResult = await client.organization.setActiveTeam(
+			{ teamId: null },
+			{ headers: nonOrgHeaders },
+		);
+		expect(unsetResult.error).toBeNull();
 	});
 });
 
@@ -2226,5 +2280,113 @@ describe("accept-invitation validates team capacity before adding the member", a
 			where: [{ field: "id", value: invitationId }],
 		});
 		expect(invitationAfter?.status).toBe("rejected");
+	});
+
+	it("omits team memberCount and returned:false additional fields from getFullOrganization", async () => {
+		const {
+			auth: teamAuth,
+			client: teamClient,
+			signInWithTestUser: signIn,
+		} = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						teams: { enabled: true },
+						schema: {
+							team: {
+								additionalFields: {
+									publicLabel: { type: "string", required: false },
+									internalSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+									},
+								},
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+
+		const { headers: ownerHeaders } = await signIn();
+		const createdOrg = await teamClient.organization.create({
+			name: "Team Visibility Org",
+			slug: "team-visibility-org",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const organizationId = createdOrg.data!.id;
+
+		const createdTeam = await teamAuth.api.createTeam({
+			headers: ownerHeaders,
+			body: {
+				name: "Secret Team",
+				organizationId,
+				publicLabel: "visible-team",
+				internalSecret: "hidden-team-secret",
+			} as any,
+		});
+		expect("memberCount" in createdTeam).toBe(false);
+		expect("internalSecret" in createdTeam).toBe(false);
+		expect((createdTeam as any).publicLabel).toBe("visible-team");
+
+		const fullOrg = await teamClient.organization.getFullOrganization({
+			query: { organizationId },
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const teamInFullOrg = fullOrg.data?.teams?.find(
+			(t) => t.id === createdTeam.id,
+		);
+		expect(teamInFullOrg).toBeDefined();
+		expect("memberCount" in (teamInFullOrg ?? {})).toBe(false);
+		expect("internalSecret" in (teamInFullOrg ?? {})).toBe(false);
+		expect((teamInFullOrg as any).publicLabel).toBe("visible-team");
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12698
+ */
+describe("team checks past the default findMany limit", () => {
+	const teamOptions = {
+		advanced: { database: { defaultFindManyLimit: 2 } },
+	};
+
+	it("refuses a team past maximumTeams", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			...teamOptions,
+			plugins: [
+				organization({
+					teams: {
+						enabled: true,
+						defaultTeam: { enabled: false },
+						maximumTeams: 3,
+					},
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Org", slug: "org" },
+		});
+		const createTeam = (name: string) =>
+			auth.api.createTeam({
+				headers,
+				body: { name, organizationId: org!.id },
+			});
+		await createTeam("first");
+		await createTeam("second");
+		await createTeam("third");
+
+		await expect(createTeam("fourth")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_TEAMS
+				.message,
+		);
 	});
 });

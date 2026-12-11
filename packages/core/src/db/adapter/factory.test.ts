@@ -97,6 +97,57 @@ describe("createAdapterFactory model identity", () => {
 	});
 });
 
+describe("createAdapterFactory findMany select", () => {
+	it("omits unselected fields and skips their output transforms, including mapped ids", async () => {
+		const fieldTransformOutput = vi.fn((value: unknown) => {
+			if (value === undefined) {
+				throw new Error("transform.output should not run on unselected fields");
+			}
+			return String(value);
+		});
+		const customTransformOutput = vi.fn(({ data }) => data);
+		const adapter = createAdapterFactory<BetterAuthOptions>({
+			config: {
+				adapterId: "test-adapter",
+				mapKeysTransformOutput: { _id: "id" },
+				customTransformOutput,
+			},
+			adapter: () =>
+				createCustomAdapter({
+					findMany: async <T>() =>
+						[{ _id: "user-1", email: "ada@example.com" }] as T[],
+				}),
+		})({
+			user: {
+				additionalFields: {
+					secret: {
+						type: "string",
+						required: false,
+						transform: {
+							output: fieldTransformOutput,
+						},
+					},
+				},
+			},
+		});
+
+		const rows = await adapter.findMany({
+			model: "user",
+			select: ["id"],
+		});
+
+		expect(rows).toStrictEqual([{ id: "user-1" }]);
+		expect(fieldTransformOutput).not.toHaveBeenCalled();
+		expect(customTransformOutput).toHaveBeenCalledTimes(1);
+		expect(customTransformOutput).toHaveBeenCalledWith(
+			expect.objectContaining({
+				field: "id",
+				select: ["id"],
+			}),
+		);
+	});
+});
+
 describe("createAdapterFactory fallback join", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/12064

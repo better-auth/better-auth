@@ -44,7 +44,14 @@ import {
 } from "vitest";
 import { getMigrations } from "../../better-auth/src/db/get-migration";
 import { getAuthStateVerificationIdentifier } from "../../better-auth/src/state";
-import { sso, validateSAMLTimestamp } from ".";
+import {
+	DataEncryptionAlgorithm,
+	DigestAlgorithm,
+	KeyEncryptionAlgorithm,
+	SignatureAlgorithm,
+	sso,
+	validateSAMLTimestamp,
+} from ".";
 import { ssoClient } from "./client";
 import { DEFAULT_CLOCK_SKEW_MS } from "./constants";
 import { computeSSOProviderReference } from "./provider-reference";
@@ -380,6 +387,10 @@ interface MockSAMLTemplateOverrides {
 	destination?: string;
 	inResponseTo?: string;
 	subjectRecipient?: string;
+	/** `NotOnOrAfter` for `Conditions`; an empty string omits the attribute. */
+	conditionsNotOnOrAfter?: string;
+	/** `NotOnOrAfter` for bearer `SubjectConfirmationData`; an empty string omits it. */
+	subjectConfirmationNotOnOrAfter?: string;
 }
 
 const createTemplateCallback =
@@ -416,8 +427,11 @@ const createTemplateCallback =
 			AssertionConsumerServiceURL: assertionConsumerServiceUrl,
 			StatusCode: "urn:oasis:names:tc:SAML:2.0:status:Success",
 			ConditionsNotBefore: now.toISOString(),
-			ConditionsNotOnOrAfter: fiveMinutesLater.toISOString(),
-			SubjectConfirmationDataNotOnOrAfter: fiveMinutesLater.toISOString(),
+			ConditionsNotOnOrAfter:
+				overrides.conditionsNotOnOrAfter ?? fiveMinutesLater.toISOString(),
+			SubjectConfirmationDataNotOnOrAfter:
+				overrides.subjectConfirmationNotOnOrAfter ??
+				fiveMinutesLater.toISOString(),
 			NameIDFormat: selectedNameIDFormat,
 			NameID: email,
 			InResponseTo: overrides.inResponseTo ?? "null",
@@ -429,7 +443,10 @@ const createTemplateCallback =
 
 		return {
 			id,
-			context: saml.SamlLib.replaceTagsByValue(template, tagValues),
+			context: saml.SamlLib.replaceTagsByValue(template, tagValues).replaceAll(
+				' NotOnOrAfter=""',
+				"",
+			),
 		};
 	};
 
@@ -600,6 +617,10 @@ const createMockSAMLIdP = (port: number, options: MockIdPOptions = {}) => {
 						? requestId
 						: "null",
 				subjectRecipient: queryValue(req.query.recipient),
+				conditionsNotOnOrAfter: queryValue(req.query.conditionsNotOnOrAfter),
+				subjectConfirmationNotOnOrAfter: queryValue(
+					req.query.confirmationNotOnOrAfter,
+				),
 			};
 			const { context, entityEndpoint } = (await idp.createLoginResponse(
 				sp,
@@ -793,6 +814,9 @@ describe("SAML SSO with defaultSSO array", async () => {
 		).rejects.toThrow(/additionalParams is not supported for SAML/);
 	});
 
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-metadata-2.0-os.pdf
+	 */
 	it("should fetch sp metadata for a defaultSSO provider", async () => {
 		const spMetadataRes = await auth.api.spMetadata({
 			query: {
@@ -801,6 +825,13 @@ describe("SAML SSO with defaultSSO array", async () => {
 		});
 		const spMetadataResValue = await spMetadataRes.text();
 		expect(spMetadataRes.status).toBe(200);
+		expect(spMetadataRes.headers.get("content-type")).toBe(
+			"application/samlmetadata+xml",
+		);
+		expect(spMetadataRes.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(spMetadataRes.headers.get("content-security-policy")).toBe(
+			"default-src 'none'; sandbox",
+		);
 		expect(spMetadataResValue).toBe(spMetadata);
 	});
 });
@@ -4479,6 +4510,20 @@ describe("SAML SSO - Timestamp Validation", () => {
 				}),
 			).not.toThrow();
 		});
+
+		/**
+		 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§2.5)
+		 */
+		it("should reject an array of multiple Conditions elements", () => {
+			const future = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+			const past = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+			expect(() =>
+				validateSAMLTimestamp([
+					{ notOnOrAfter: past },
+					{ notOnOrAfter: future },
+				]),
+			).toThrow("SAML assertion must contain at most one Conditions element");
+		});
 	});
 });
 
@@ -5288,6 +5333,140 @@ describe("SAML SSO - Assertion Replay Protection", () => {
 
 		expect(succeeded).toHaveLength(1);
 		expect(replayed).toHaveLength(1);
+	});
+});
+
+/**
+ * The Web Browser SSO profile requires `NotOnOrAfter` on bearer
+ * `SubjectConfirmationData`, and the SP keeps used assertion IDs for as long as
+ * that `NotOnOrAfter` allows the assertion to be delivered.
+ * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf (§4.1.4.2, §4.1.4.3, §4.1.4.5)
+ */
+describe("SAML SSO - Bearer SubjectConfirmationData NotOnOrAfter", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	async function setup(providerId: string) {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [sso({ saml: { allowIdpInitiated: true } })],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.registerSSOProvider({
+			body: {
+				providerId,
+				issuer: "http://localhost:8081",
+				domain: "http://localhost:8081",
+				samlConfig: {
+					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+					cert: certificate,
+					wantAssertionsSigned: false,
+					signatureAlgorithm: "sha256",
+					digestAlgorithm: "sha256",
+					idpMetadata: { metadata: idpMetadata },
+					spMetadata: { metadata: spMetadata },
+					identifierFormat:
+						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+				},
+			},
+			headers,
+		});
+		/** Asks the mock IdP for a response with the given validity bounds. */
+		const issue = async (validity: {
+			conditions?: string;
+			confirmation?: string;
+		}) => {
+			const query = new URLSearchParams({
+				idpInitiated: "true",
+				conditionsNotOnOrAfter: validity.conditions ?? "",
+				confirmationNotOnOrAfter: validity.confirmation ?? "",
+			});
+			const { data } = await betterFetch<{ samlResponse: string }>(
+				`http://localhost:8081/api/sso/saml2/idp/post?${query}`,
+			);
+			if (!data) throw new Error("mock IdP returned no SAML response");
+			return data.samlResponse;
+		};
+		const submit = (samlResponse: string) =>
+			auth.handler(
+				new Request(
+					`http://localhost:3000/api/auth/sso/saml2/sp/acs/${providerId}`,
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							SAMLResponse: samlResponse,
+						}),
+					},
+				),
+			);
+		return { auth, issue, submit };
+	}
+
+	const minutesFromNow = (minutes: number) =>
+		new Date(Date.now() + minutes * 60 * 1000).toISOString();
+
+	it("rejects a bearer assertion without SubjectConfirmationData NotOnOrAfter", async () => {
+		const { issue, submit } = await setup("scd-missing-provider");
+		const response = await submit(await issue({}));
+
+		const location = response.headers.get("location") || "";
+		expect(location).toContain("error=invalid_saml_response");
+		expect(new URL(location).searchParams.get("error_description")).toBe(
+			"SAML assertion subject confirmation or validity window is invalid",
+		);
+		expect(response.headers.get("set-cookie") ?? "").not.toContain(
+			"better-auth.session_token=",
+		);
+
+		// When Conditions carries NotOnOrAfter, samlify accepts the window and
+		// Better Auth's binding validator rejects the missing bearer NotOnOrAfter.
+		const withConditionsResponse = await submit(
+			await issue({ conditions: minutesFromNow(5) }),
+		);
+		const withConditionsLocation =
+			withConditionsResponse.headers.get("location") || "";
+		expect(withConditionsLocation).toContain("error=invalid_saml_response");
+		expect(
+			new URL(withConditionsLocation).searchParams.get("error_description"),
+		).toBe("SAML bearer SubjectConfirmationData is missing NotOnOrAfter");
+	});
+
+	it("rejects a bearer assertion whose SubjectConfirmationData NotOnOrAfter has passed", async () => {
+		const { issue, submit } = await setup("scd-expired-provider");
+		const response = await submit(
+			await issue({ confirmation: minutesFromNow(-10) }),
+		);
+
+		const location = response.headers.get("location") || "";
+		expect(location).toContain("error=invalid_saml_response");
+		expect(new URL(location).searchParams.get("error_description")).toBe(
+			"SAML assertion subject confirmation or validity window is invalid",
+		);
+	});
+
+	it("rejects an IdP-initiated replay for as long as SubjectConfirmationData NotOnOrAfter allows delivery", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const { auth, issue, submit } = await setup("scd-replay-provider");
+		const assertion = await issue({ confirmation: minutesFromNow(60) });
+
+		const first = await submit(assertion);
+		expect(first.headers.get("location") || "").not.toContain("error");
+		expect(
+			parseSetCookieHeader(first.headers.get("set-cookie") ?? "").get(
+				"better-auth.session_token",
+			)?.value,
+		).toBeDefined();
+
+		vi.setSystemTime(Date.now() + 30 * 60 * 1000);
+		// Any verification lookup runs the periodic sweep of expired rows, as
+		// other sign-in traffic would.
+		const context = await auth.$context;
+		await context.internalAdapter.findVerificationValue("saml-sweep-trigger");
+		const replay = await submit(assertion);
+		expect(replay.headers.get("location") || "").toContain(
+			"error=replay_detected",
+		);
 	});
 });
 
@@ -9275,9 +9454,6 @@ describe("SAML SSO Hardening", () => {
 	});
 });
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("SAML AuthnRequest vetoed by a verification hook", () => {
 	it("does not redirect to the IdP when the AuthnRequest was not stored", async () => {
 		const veto = { active: false };
@@ -9323,5 +9499,1000 @@ describe("SAML AuthnRequest vetoed by a verification hook", () => {
 
 		expect(res.status).toBe(500);
 		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
+	});
+});
+
+describe("SAML single-reader verified extract validation", () => {
+	const BASE_URL = "http://localhost:3000/api/auth";
+	const IDP_ENTITY_ID = "http://localhost:8081/api/sso/saml2/idp/metadata";
+	const SP_ENTITY_ID = "http://localhost:3001/api/sso/saml2/sp/metadata";
+
+	const minutesFromNow = (minutes: number) =>
+		new Date(Date.now() + minutes * 60_000).toISOString();
+
+	interface SignedResponseOptions {
+		providerId: string;
+		email?: string;
+		audience?: string;
+		assertionId?: string | null;
+		outerInResponseTo?: string | null;
+		subjectInResponseTo?: string | null;
+		conditionsXml?: string;
+		authnStatementsXml?: string;
+		signMode?: "response" | "assertion";
+		signatureAlgorithm?: string;
+		extraResponseXml?: string;
+	}
+
+	function buildSignedSAMLResponse(opts: SignedResponseOptions): string {
+		const acsUrl = `${BASE_URL}/sso/saml2/sp/acs/${opts.providerId}`;
+		const now = new Date().toISOString();
+		const notBefore = minutesFromNow(-1);
+		const notOnOrAfter = minutesFromNow(5);
+		const email = opts.email ?? `saml-${randomUUID()}@example.com`;
+		const audience = opts.audience ?? SP_ENTITY_ID;
+		const outerInResponseToAttr =
+			opts.outerInResponseTo != null
+				? ` InResponseTo="${opts.outerInResponseTo}"`
+				: "";
+		const subjectInResponseToAttr =
+			opts.subjectInResponseTo != null
+				? ` InResponseTo="${opts.subjectInResponseTo}"`
+				: "";
+		const assertionIdAttr =
+			opts.assertionId === null
+				? ""
+				: ` ID="${opts.assertionId ?? `_${randomUUID()}`}"`;
+		const conditionsXml =
+			opts.conditionsXml ??
+			`<saml:Conditions NotBefore="${notBefore}" NotOnOrAfter="${notOnOrAfter}"><saml:AudienceRestriction><saml:Audience>${audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions>`;
+		const authnStatementsXml =
+			opts.authnStatementsXml ??
+			`<saml:AuthnStatement AuthnInstant="${now}" SessionIndex="_${randomUUID()}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`;
+
+		const unsignedXml = [
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_${randomUUID()}" Version="2.0" IssueInstant="${now}" Destination="${acsUrl}"${outerInResponseToAttr}>`,
+			`<saml:Issuer>${IDP_ENTITY_ID}</saml:Issuer>`,
+			`<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>`,
+			`<saml:Assertion${assertionIdAttr} Version="2.0" IssueInstant="${now}">`,
+			`<saml:Issuer>${IDP_ENTITY_ID}</saml:Issuer>`,
+			`<saml:Subject>`,
+			`<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${email}</saml:NameID>`,
+			`<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">`,
+			`<saml:SubjectConfirmationData NotOnOrAfter="${notOnOrAfter}" Recipient="${acsUrl}"${subjectInResponseToAttr}/>`,
+			`</saml:SubjectConfirmation>`,
+			`</saml:Subject>`,
+			conditionsXml,
+			authnStatementsXml,
+			`<saml:AttributeStatement><saml:Attribute Name="email"><saml:AttributeValue>${email}</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>`,
+			`</saml:Assertion>`,
+			opts.extraResponseXml ?? "",
+			`</samlp:Response>`,
+		].join("");
+
+		const signAssertion = opts.signMode === "assertion";
+		const signed = saml.SamlLib.constructSAMLSignature({
+			rawSamlMessage: unsignedXml,
+			referenceTagXPath: signAssertion
+				? "/*[local-name(.)='Response']/*[local-name(.)='Assertion']"
+				: undefined,
+			privateKey: idPk,
+			privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+			signatureAlgorithm:
+				opts.signatureAlgorithm ?? SignatureAlgorithm.RSA_SHA256,
+			signingCert: saml.Utility.normalizeCerString(
+				extractSigningCertificateFromMetadata(idpMetadata),
+			),
+			isBase64Output: false,
+			isMessageSigned: !signAssertion,
+			signatureConfig: {
+				prefix: "ds",
+				location: {
+					reference: signAssertion
+						? "/*[local-name(.)='Response']/*[local-name(.)='Assertion']/*[local-name(.)='Issuer']"
+						: "/*[local-name(.)='Response']/*[local-name(.)='Issuer']",
+					action: "after",
+				},
+			},
+		});
+		return signed;
+	}
+
+	async function setupProvider(opts: {
+		providerId: string;
+		samlOptions?: SSOOptions["saml"];
+		audience?: string;
+		wantAssertionsSigned?: boolean;
+		encrypted?: boolean;
+		customSpMetadata?: string;
+		customIdpMetadata?: string;
+	}) {
+		const encryptionCert = certificate
+			.replace(/-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----/g, "")
+			.replace(/\s+/g, "");
+		const effectiveSpMetadata =
+			opts.customSpMetadata ??
+			(opts.encrypted
+				? spMetadata.replace(
+						/<ds:X509Certificate>[^<]+<\/ds:X509Certificate>/g,
+						`<ds:X509Certificate>${encryptionCert}</ds:X509Certificate>`,
+					)
+				: spMetadata
+			).replace(
+				'WantAssertionsSigned="false"',
+				`WantAssertionsSigned="${opts.wantAssertionsSigned ? "true" : "false"}"`,
+			);
+
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [sso({ saml: opts.samlOptions })],
+		});
+		const { headers } = await signInWithTestUser();
+		await auth.api.registerSSOProvider({
+			body: {
+				providerId: opts.providerId,
+				issuer: SP_ENTITY_ID,
+				domain: "example.com",
+				samlConfig: {
+					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+					cert: mockIdpSigningCert,
+					callbackUrl: "http://localhost:3000/dashboard",
+					audience: opts.audience,
+					wantAssertionsSigned: opts.wantAssertionsSigned ?? false,
+					idpMetadata: {
+						metadata: opts.customIdpMetadata ?? idpMetadata,
+						isAssertionEncrypted: opts.encrypted ?? false,
+					},
+					spMetadata: {
+						metadata: effectiveSpMetadata,
+						isAssertionEncrypted: opts.encrypted ?? false,
+						encPrivateKey: opts.encrypted ? idpPrivateKey : undefined,
+						encPrivateKeyPass: opts.encrypted
+							? "q9ALNhGT5EhfcRmp8Pg7e9zTQeP2x1bW"
+							: undefined,
+					},
+				},
+			},
+			headers,
+		});
+
+		const postAcs = async (samlResponseBase64: string, relayState?: string) => {
+			const body = new URLSearchParams({ SAMLResponse: samlResponseBase64 });
+			if (relayState) body.set("RelayState", relayState);
+			const response = await auth.handler(
+				new Request(`${BASE_URL}/sso/saml2/sp/acs/${opts.providerId}`, {
+					method: "POST",
+					headers: { "Content-Type": "application/x-www-form-urlencoded" },
+					body,
+				}),
+			);
+			const location = new URL(
+				response.headers.get("location") ?? "",
+				BASE_URL,
+			);
+			return {
+				status: response.status,
+				location,
+				error: location.searchParams.get("error"),
+				errorDescription: location.searchParams.get("error_description"),
+				signedIn: (response.headers.get("set-cookie") ?? "").includes(
+					"better-auth.session_token=",
+				),
+			};
+		};
+
+		const startSpInitiated = async () => {
+			const signInRes = await auth.api.signInSSO({
+				body: {
+					providerId: opts.providerId,
+					callbackURL: "http://localhost:3000/dashboard",
+				},
+			});
+			const redirectUrl = new URL(signInRes.url);
+			const samlRequest = redirectUrl.searchParams.get("SAMLRequest")!;
+			const relayState = redirectUrl.searchParams.get("RelayState")!;
+			const inflated = inflateRawSync(
+				Buffer.from(samlRequest, "base64"),
+			).toString("utf8");
+			const idMatch = inflated.match(/\bID="([^"]+)"/);
+			if (!idMatch?.[1]) throw new Error("Missing AuthnRequest ID");
+			return { requestId: idMatch[1], relayState };
+		};
+
+		return { auth, postAcs, startSpInitiated, effectiveSpMetadata };
+	}
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf (§4.1.4.2, §4.1.4.3)
+	 */
+	describe("InResponseTo bound to the signed assertion", () => {
+		it("rejects retargeting an assertion-only-signed response to another pending AuthnRequest (A1)", async () => {
+			const providerId = `irt-a1-${randomUUID()}`;
+			const { auth, postAcs, startSpInitiated } = await setupProvider({
+				providerId,
+			});
+			const req1 = await startSpInitiated();
+			const req2 = await startSpInitiated();
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				subjectInResponseTo: req1.requestId,
+				outerInResponseTo: req2.requestId,
+			});
+
+			const result = await postAcs(
+				Buffer.from(signedXml).toString("base64"),
+				req2.relayState,
+			);
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("invalid_saml_response");
+			expect(result.errorDescription).toMatch(/InResponseTo/i);
+
+			const ctx = await auth.$context;
+			const req2StillPending = await ctx.internalAdapter.findVerificationValue(
+				`saml-authn-request:${req2.requestId}`,
+			);
+			expect(req2StillPending).not.toBeNull();
+		});
+
+		it("rejects a forged outer InResponseTo on an assertion-only-signed unsolicited assertion when allowIdpInitiated is false (A2)", async () => {
+			const providerId = `irt-a2-${randomUUID()}`;
+			const { auth, postAcs, startSpInitiated } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: false },
+			});
+			const pending = await startSpInitiated();
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				subjectInResponseTo: null,
+				outerInResponseTo: pending.requestId,
+			});
+
+			const result = await postAcs(
+				Buffer.from(signedXml).toString("base64"),
+				pending.relayState,
+			);
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("invalid_saml_response");
+			expect(result.errorDescription).toMatch(/InResponseTo/i);
+
+			const ctx = await auth.$context;
+			const pendingStillPresent =
+				await ctx.internalAdapter.findVerificationValue(
+					`saml-authn-request:${pending.requestId}`,
+				);
+			expect(pendingStillPresent).not.toBeNull();
+		});
+
+		it("validates the signed bearer InResponseTo even when outer Response/@InResponseTo is stripped with allowIdpInitiated true (A3)", async () => {
+			const providerId = `irt-a3-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+			});
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				subjectInResponseTo: `_unknown-${randomUUID()}`,
+				outerInResponseTo: null,
+			});
+
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("invalid_saml_response");
+			expect(result.errorDescription).toBe("Unknown or expired request ID");
+		});
+
+		it("consumes the stored AuthnRequest from signed bearer InResponseTo when outer Response/@InResponseTo is omitted (A3 valid)", async () => {
+			const providerId = `irt-a3-valid-${randomUUID()}`;
+			const { auth, postAcs, startSpInitiated } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+			});
+			const pending = await startSpInitiated();
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				subjectInResponseTo: pending.requestId,
+				outerInResponseTo: null,
+			});
+
+			const result = await postAcs(
+				Buffer.from(signedXml).toString("base64"),
+				pending.relayState,
+			);
+			expect(result.signedIn).toBe(true);
+			expect(result.error).toBeNull();
+
+			const ctx = await auth.$context;
+			const consumed = await ctx.internalAdapter.findVerificationValue(
+				`saml-authn-request:${pending.requestId}`,
+			);
+			expect(consumed).toBeNull();
+		});
+	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§2.3.3)
+	 */
+	describe("mandatory Assertion ID for replay protection", () => {
+		it("rejects a SAML response whose Assertion omits the ID attribute (B)", async () => {
+			const providerId = `missing-id-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+			});
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				assertionId: null,
+			});
+
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("invalid_saml_response");
+			expect(result.errorDescription).toBe("SAML assertion is missing an ID");
+		});
+
+		it("rejects a SAML response whose Assertion has an empty ID attribute (B)", async () => {
+			const providerId = `empty-id-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+			});
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				assertionId: "",
+			});
+
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("invalid_saml_response");
+			expect(result.errorDescription).toBe("SAML assertion is missing an ID");
+		});
+	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§2.5)
+	 */
+	describe("single Conditions enforcement", () => {
+		it("rejects a response containing two Conditions elements even when the second is unexpired", async () => {
+			const providerId = `two-conditions-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+			});
+
+			const twoConditionsXml = [
+				`<saml:Conditions NotBefore="${minutesFromNow(-20)}" NotOnOrAfter="${minutesFromNow(-10)}"><saml:AudienceRestriction><saml:Audience>${SP_ENTITY_ID}</saml:Audience></saml:AudienceRestriction></saml:Conditions>`,
+				`<saml:Conditions NotBefore="${minutesFromNow(-1)}" NotOnOrAfter="${minutesFromNow(10)}"><saml:AudienceRestriction><saml:Audience>${SP_ENTITY_ID}</saml:Audience></saml:AudienceRestriction></saml:Conditions>`,
+			].join("");
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				conditionsXml: twoConditionsXml,
+			});
+
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("invalid_saml_response");
+			expect(result.errorDescription).toMatch(/Conditions/i);
+		});
+	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§5.4.2)
+	 */
+	describe("encrypted assertion wrapper and signature binding (C1)", () => {
+		it("accepts a sign-then-encrypt assertion when wantAssertionsSigned is true and rejects an encrypted wrapper with an extra assertion", async () => {
+			const providerId = `enc-c1-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+				wantAssertionsSigned: true,
+				encrypted: true,
+			});
+
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+
+			// Valid sign-then-encrypt assertion
+			const signedAssertionXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+			});
+			const encryptedValidBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedAssertionXml,
+			);
+			const validResult = await postAcs(encryptedValidBase64);
+			expect(validResult.signedIn).toBe(true);
+			expect(validResult.error).toBeNull();
+
+			// Wrapped decoy: encrypted assertion plus an injected plaintext assertion
+			const encryptedXml = Buffer.from(encryptedValidBase64, "base64").toString(
+				"utf8",
+			);
+			const wrappedXml = encryptedXml.replace(
+				"</samlp:Response>",
+				`<saml:Assertion ID="_decoy" Version="2.0" IssueInstant="${new Date().toISOString()}"><saml:Issuer>${IDP_ENTITY_ID}</saml:Issuer><saml:Subject><saml:NameID>attacker@example.com</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>`,
+			);
+			const wrappedResult = await postAcs(
+				Buffer.from(wrappedXml).toString("base64"),
+			);
+			expect(wrappedResult.signedIn).toBe(false);
+			expect(wrappedResult.error).toBe("saml_multiple_assertions");
+		});
+	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§2.5.1.4)
+	 */
+	describe("audience alias compatibility", () => {
+		it("accepts an assertion addressed to the configured samlConfig.audience alias rather than the SP entityID", async () => {
+			const providerId = `aud-alias-${randomUUID()}`;
+			const audienceAlias = "https://alias.example.com/saml/audience";
+			const { postAcs } = await setupProvider({
+				providerId,
+				audience: audienceAlias,
+				samlOptions: { allowIdpInitiated: true },
+			});
+
+			const aliasResponse = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				audience: audienceAlias,
+			});
+			const accepted = await postAcs(
+				Buffer.from(aliasResponse).toString("base64"),
+			);
+			expect(accepted.signedIn).toBe(true);
+			expect(accepted.error).toBeNull();
+
+			const spEntityIdResponse = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				audience: SP_ENTITY_ID,
+			});
+			const rejected = await postAcs(
+				Buffer.from(spEntityIdResponse).toString("base64"),
+			);
+			expect(rejected.signedIn).toBe(false);
+			expect(rejected.error).toBe("invalid_saml_response");
+			expect(rejected.errorDescription).toBe("Audience mismatch");
+		});
+	});
+
+	/**
+	 * @see https://www.w3.org/TR/xmlenc-core1/ (§5.4.1)
+	 */
+	describe("decryption algorithm policy (RSA-1.5 / 3DES)", () => {
+		async function buildDeprecatedEncryptedResponse(
+			providerId: string,
+			effectiveSpMetadata: string,
+		): Promise<string> {
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+			});
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const entitySetting = idp.entitySetting as Record<string, unknown>;
+			entitySetting.keyEncryptionAlgorithm = KeyEncryptionAlgorithm.RSA_1_5;
+			entitySetting.dataEncryptionAlgorithm =
+				DataEncryptionAlgorithm.TRIPLEDES_CBC;
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			return saml.SamlLib.encryptAssertion(idp, sp, signedXml);
+		}
+
+		it("accepts RSA-1.5 and 3DES encrypted assertions by default with a deprecation warning", async () => {
+			const providerId = `enc-alg-warn-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+				encrypted: true,
+			});
+			const encryptedBase64 = await buildDeprecatedEncryptedResponse(
+				providerId,
+				effectiveSpMetadata,
+			);
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const result = await postAcs(encryptedBase64);
+				expect(result.signedIn).toBe(true);
+				expect(result.error).toBeNull();
+				expect(warnSpy).toHaveBeenCalledWith(
+					expect.stringContaining("SAML Security Warning"),
+				);
+			} finally {
+				warnSpy.mockRestore();
+			}
+		});
+
+		it("rejects RSA-1.5 and 3DES encrypted assertions before decryption when onDeprecated is reject", async () => {
+			const providerId = `enc-alg-reject-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+				encrypted: true,
+			});
+			const encryptedBase64 = await buildDeprecatedEncryptedResponse(
+				providerId,
+				effectiveSpMetadata,
+			);
+			const decryptSpy = vi.spyOn(saml.SamlLib, "decryptAssertion");
+			try {
+				const result = await postAcs(encryptedBase64);
+				expect(result.signedIn).toBe(false);
+				expect(result.error).toBe("saml_deprecated_algorithm");
+				expect(decryptSpy).not.toHaveBeenCalled();
+			} finally {
+				decryptSpy.mockRestore();
+			}
+		});
+
+		it("rejects a deprecated algorithm URI spelled with character references before decryption", async () => {
+			const providerId = `enc-alg-charref-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+				encrypted: true,
+			});
+			const encryptedXml = Buffer.from(
+				await buildDeprecatedEncryptedResponse(providerId, effectiveSpMetadata),
+				"base64",
+			).toString("utf8");
+			const respelled = encryptedXml
+				.replaceAll("xmlenc#rsa-1_5", "xmlenc#rsa&#x2D;1_5")
+				.replaceAll("xmlenc#tripledes-cbc", "xmlenc#tripledes&#x2D;cbc");
+			expect(respelled).not.toBe(encryptedXml);
+			const decryptSpy = vi.spyOn(saml.SamlLib, "decryptAssertion");
+			try {
+				const result = await postAcs(Buffer.from(respelled).toString("base64"));
+				expect(result.signedIn).toBe(false);
+				expect(result.error).toBe("saml_deprecated_algorithm");
+				expect(decryptSpy).not.toHaveBeenCalled();
+			} finally {
+				decryptSpy.mockRestore();
+			}
+		});
+	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf (§4.4)
+	 */
+	describe("Single Logout clock skew and multi-AuthnStatement SessionIndex", () => {
+		it("forwards saml.clockSkew as clockDrifts to SLO LogoutRequest validation", async () => {
+			const sloIdpMetadata = idpMetadata;
+			const buildLogoutRequestUrl = (
+				providerId: string,
+				notOnOrAfter: string,
+			) => {
+				const sloLocation = `${BASE_URL}/sso/saml2/sp/slo/${providerId}`;
+				const idp = saml.IdentityProvider({
+					metadata: sloIdpMetadata,
+					privateKey: idPk,
+					privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+					logoutRequestTemplate: {
+						context: `<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{ID}" Version="2.0" IssueInstant="{IssueInstant}" Destination="{Destination}" NotOnOrAfter="${notOnOrAfter}"><saml:Issuer>{Issuer}</saml:Issuer><saml:NameID>{NameID}</saml:NameID></samlp:LogoutRequest>`,
+					},
+				});
+				const sp = saml.ServiceProvider({
+					entityID: SP_ENTITY_ID,
+					assertionConsumerService: [
+						{
+							Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+							Location: `${BASE_URL}/sso/saml2/sp/acs/${providerId}`,
+						},
+					],
+					singleLogoutService: [
+						{
+							Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+							Location: sloLocation,
+						},
+					],
+				});
+				const logoutRequest = idp.createLogoutRequest(
+					sp,
+					saml.Constants.wording.binding.redirect,
+					{ logoutNameID: "slo-skew@example.com" },
+					undefined,
+					(template: string) => ({
+						id: `_${randomUUID()}`,
+						context: saml.SamlLib.replaceTagsByValue(template, {
+							ID: `_${randomUUID()}`,
+							IssueInstant: new Date().toISOString(),
+							Destination: sloLocation,
+							Issuer: IDP_ENTITY_ID,
+							NameID: "slo-skew@example.com",
+						}),
+					}),
+				) as { context: string };
+				const parsed = new URL(logoutRequest.context);
+				return `${sloLocation}?SAMLRequest=${encodeURIComponent(parsed.searchParams.get("SAMLRequest")!)}`;
+			};
+
+			const expiredTwoMinutesAgo = minutesFromNow(-2);
+
+			const strictProviderId = `slo-skew-strict-${randomUUID()}`;
+			const { auth: strictAuth } = await setupProvider({
+				providerId: strictProviderId,
+				samlOptions: {
+					enableSingleLogout: true,
+					clockSkew: 60_000,
+				},
+			});
+			const strictRes = await strictAuth.handler(
+				new Request(
+					buildLogoutRequestUrl(strictProviderId, expiredTwoMinutesAgo),
+					{ method: "GET" },
+				),
+			);
+			expect(strictRes.status).toBe(400);
+
+			const lenientProviderId = `slo-skew-lenient-${randomUUID()}`;
+			const { auth: lenientAuth } = await setupProvider({
+				providerId: lenientProviderId,
+				samlOptions: {
+					enableSingleLogout: true,
+					clockSkew: 3 * 60_000,
+				},
+			});
+			const lenientRes = await lenientAuth.handler(
+				new Request(
+					buildLogoutRequestUrl(lenientProviderId, expiredTwoMinutesAgo),
+					{ method: "GET" },
+				),
+			);
+			expect(lenientRes.status).toBe(302);
+			expect(lenientRes.headers.get("location")).toContain("SAMLResponse=");
+		});
+
+		it("records the first non-empty SessionIndex when an assertion contains multiple AuthnStatements", async () => {
+			const providerId = `multi-authn-${randomUUID()}`;
+			const email = `multi-authn-${randomUUID()}@example.com`;
+			const { auth, postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					enableSingleLogout: true,
+				},
+			});
+			const now = new Date().toISOString();
+			const authnStatementsXml = [
+				`<saml:AuthnStatement AuthnInstant="${now}" SessionIndex="_first-session-index"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`,
+				`<saml:AuthnStatement AuthnInstant="${now}" SessionIndex="_second-session-index"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`,
+			].join("");
+
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				email,
+				signMode: "response",
+				authnStatementsXml,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(true);
+
+			const ctx = await auth.$context;
+			const record = await ctx.internalAdapter.findVerificationValue(
+				`saml-session:${providerId}:${email}`,
+			);
+			expect(record).not.toBeNull();
+			expect(JSON.parse(record!.value).sessionIndex).toBe(
+				"_first-session-index",
+			);
+		});
+	});
+
+	/**
+	 * @see https://www.w3.org/TR/xmldsig-core1/ (§4.1, §6.2, §6.4)
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§5.4)
+	 */
+	describe("HTTP-POST XML signature and digest algorithm policy", () => {
+		it("accepts a POST response signed with RSA-SHA1 by default with a deprecation warning", async () => {
+			const providerId = `post-alg-warn-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: { allowIdpInitiated: true },
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+				expect(result.signedIn).toBe(true);
+				expect(result.error).toBeNull();
+				expect(warnSpy).toHaveBeenCalledWith(
+					expect.stringContaining("SAML Security Warning"),
+				);
+			} finally {
+				warnSpy.mockRestore();
+			}
+		});
+
+		it("rejects a POST response signed with RSA-SHA1 when onDeprecated is reject", async () => {
+			const providerId = `post-alg-reject-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_deprecated_algorithm");
+			expect(result.errorDescription).toContain(SignatureAlgorithm.RSA_SHA1);
+		});
+
+		it("rejects a POST assertion-signed response using RSA-SHA1 when onDeprecated is reject", async () => {
+			const providerId = `post-alg-assertion-reject-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_deprecated_algorithm");
+			expect(result.errorDescription).toContain(SignatureAlgorithm.RSA_SHA1);
+		});
+
+		it("rejects a POST response whose signature algorithm is not in allowedSignatureAlgorithms", async () => {
+			const providerId = `post-alg-sig-allowlist-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA256],
+					},
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_algorithm_not_allowed");
+			expect(result.errorDescription).toBe(
+				`SAML signature algorithm not in allow-list: ${SignatureAlgorithm.RSA_SHA1}`,
+			);
+		});
+
+		it("rejects a POST response whose SHA-1 digest algorithm is not in allowedDigestAlgorithms", async () => {
+			const providerId = `post-alg-digest-allowlist-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA1],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_algorithm_not_allowed");
+			expect(result.errorDescription).toBe(
+				`SAML digest algorithm not in allow-list: ${DigestAlgorithm.SHA1}`,
+			);
+		});
+
+		it("accepts a POST response signed with RSA-SHA256 under a strict allowlist", async () => {
+			const providerId = `post-alg-strict-ok-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						onDeprecated: "reject",
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA256],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA256,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(true);
+			expect(result.error).toBeNull();
+		});
+
+		it("accepts a POST response signed with RSA-PSS (sha256-rsa-MGF1) when onDeprecated is reject", async () => {
+			const providerId = `post-alg-pss-ok-${randomUUID()}`;
+			const { postAcs } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "response",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA256_MGF1,
+			});
+			const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+			expect(result.signedIn).toBe(true);
+			expect(result.error).toBeNull();
+		});
+
+		it("rejects a sign-then-encrypt assertion signed with RSA-SHA1 when onDeprecated is reject", async () => {
+			const providerId = `post-alg-enc-reject-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+				encrypted: true,
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			const encryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const result = await postAcs(encryptedBase64);
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_deprecated_algorithm");
+			expect(result.errorDescription).toContain(SignatureAlgorithm.RSA_SHA1);
+		});
+
+		it("rejects a disallowed digest algorithm on a sign-then-encrypt assertion", async () => {
+			const providerId = `post-alg-enc-digest-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA1],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+				encrypted: true,
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA1,
+			});
+			expect(signedXml).toContain(DigestAlgorithm.SHA1);
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			const encryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const result = await postAcs(encryptedBase64);
+			expect(result.signedIn).toBe(false);
+			expect(result.error).toBe("saml_algorithm_not_allowed");
+			expect(result.errorDescription).toContain(
+				`digest algorithm not in allow-list: ${DigestAlgorithm.SHA1}`,
+			);
+		});
+
+		it("reuses decryption for algorithm policy and wantAssertionsSigned on sign-then-encrypt assertions", async () => {
+			const providerId = `post-alg-enc-reuse-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						onDeprecated: "reject",
+						allowedSignatureAlgorithms: [SignatureAlgorithm.RSA_SHA256],
+						allowedDigestAlgorithms: [DigestAlgorithm.SHA256],
+					},
+				},
+				wantAssertionsSigned: true,
+				encrypted: true,
+			});
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+				signatureAlgorithm: SignatureAlgorithm.RSA_SHA256,
+			});
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({
+				metadata: effectiveSpMetadata,
+			});
+			const encryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const decryptSpy = vi.spyOn(saml.SamlLib, "decryptAssertion");
+			try {
+				const result = await postAcs(encryptedBase64);
+				expect(result.signedIn).toBe(true);
+				expect(result.error).toBeNull();
+				// Once inside samlify's postFlow and once in saml-pipeline.ts (shared
+				// between XML algorithm policy and wantAssertionsSigned verification).
+				expect(decryptSpy).toHaveBeenCalledTimes(2);
+			} finally {
+				decryptSpy.mockRestore();
+			}
+		});
 	});
 });

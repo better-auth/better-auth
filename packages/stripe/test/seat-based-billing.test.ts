@@ -896,9 +896,6 @@ describe("seat-based billing", () => {
 	});
 
 	describe("seat sync on member changes", () => {
-		/**
-		 * @see https://www.better-auth.com/docs/plugins/stripe#schema
-		 */
 		test.for(["active", "trialing", "canceled"] as const)(
 			"should select an eligible subscription from history when the replacement is %s",
 			async (status, { stripeMock }) => {
@@ -1563,6 +1560,9 @@ describe("seat-based billing", () => {
 			);
 
 			webhookMock.mockResolvedValue(mockUpdateEvent);
+			stripeMock.subscriptions.retrieve.mockResolvedValueOnce(
+				mockUpdateEvent.data.object,
+			);
 
 			const response = await auth.handler(
 				new Request("http://localhost:3000/api/auth/stripe/webhook", {

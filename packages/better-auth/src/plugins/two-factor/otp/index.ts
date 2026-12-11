@@ -2,14 +2,10 @@ import type { Awaitable, GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import * as z from "zod";
-import {
-	constantTimeEqual,
-	generateRandomString,
-	symmetricDecrypt,
-	symmetricEncrypt,
-} from "../../../crypto";
+import { generateRandomString } from "../../../crypto";
 import { parseUserOutput } from "../../../db/schema";
-import { restoreVerification } from "../../../db/verification";
+import type { StoreOTPOption } from "../../../utils/otp-storage";
+import { encodeOTP, matchesStoredOTP } from "../../../utils/otp-storage";
 import { PACKAGE_VERSION } from "../../../version";
 import { TWO_FACTOR_ERROR_CODES } from "../error-code";
 import { replaceSession } from "../session";
@@ -18,7 +14,6 @@ import type {
 	TwoFactorTable,
 	UserWithTwoFactor,
 } from "../types";
-import { defaultKeyHasher } from "../utils";
 import {
 	assertTwoFactorNotLocked,
 	recordTwoFactorFailure,
@@ -71,18 +66,7 @@ export interface OTPOptions {
 	 * @default 5
 	 */
 	allowedAttempts?: number | undefined;
-	storeOTP?:
-		| (
-				| "plain"
-				| "encrypted"
-				| "hashed"
-				| { hash: (token: string) => Promise<string> }
-				| {
-						encrypt: (token: string) => Promise<string>;
-						decrypt: (token: string) => Promise<string>;
-				  }
-		  )
-		| undefined;
+	storeOTP?: StoreOTPOption | undefined;
 }
 
 const verifyOTPBodySchema = z.object({
@@ -119,59 +103,11 @@ const send2FaOTPBodySchema = z
  */
 export const otp2fa = (options?: OTPOptions | undefined) => {
 	const opts = {
-		storeOTP: "plain",
+		storeOTP: "plain" as const,
 		digits: 6,
 		...options,
 		period: (options?.period || 3) * 60 * 1000,
 	};
-
-	async function storeOTP(ctx: GenericEndpointContext, otp: string) {
-		if (opts.storeOTP === "hashed") {
-			return await defaultKeyHasher(otp);
-		}
-		if (typeof opts.storeOTP === "object" && "hash" in opts.storeOTP) {
-			return await opts.storeOTP.hash(otp);
-		}
-		if (typeof opts.storeOTP === "object" && "encrypt" in opts.storeOTP) {
-			return await opts.storeOTP.encrypt(otp);
-		}
-		if (opts.storeOTP === "encrypted") {
-			return await symmetricEncrypt({
-				key: ctx.context.secretConfig,
-				data: otp,
-			});
-		}
-		return otp;
-	}
-
-	async function decryptOrHashForComparison(
-		ctx: GenericEndpointContext,
-		storedOtp: string,
-		userInput: string,
-	): Promise<[string, string]> {
-		if (opts.storeOTP === "hashed") {
-			// For hashed storage: hash the user input and compare with stored hash
-			return [storedOtp, await defaultKeyHasher(userInput)];
-		}
-		if (opts.storeOTP === "encrypted") {
-			// For encrypted storage: decrypt stored value and compare with plain input
-			const decrypted = await symmetricDecrypt({
-				key: ctx.context.secretConfig,
-				data: storedOtp,
-			});
-			return [decrypted, userInput];
-		}
-		if (typeof opts.storeOTP === "object" && "encrypt" in opts.storeOTP) {
-			const decrypted = await opts.storeOTP.decrypt(storedOtp);
-			return [decrypted, userInput];
-		}
-		if (typeof opts.storeOTP === "object" && "hash" in opts.storeOTP) {
-			// For custom hash: hash the user input and compare with stored hash
-			return [storedOtp, await opts.storeOTP.hash(userInput)];
-		}
-		// Plain storage: compare directly
-		return [storedOtp, userInput];
-	}
 
 	/**
 	 * Generate OTP and send it to the user.
@@ -217,10 +153,10 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 			}
 			const { session, key } = await verifyTwoFactor(ctx);
 			const code = generateRandomString(opts.digits, "0-9");
-			const hashedCode = await storeOTP(ctx, code);
+			const encodedCode = await encodeOTP(ctx, opts.storeOTP, code);
 			const verification =
 				await ctx.context.internalAdapter.createVerificationValue({
-					value: `${hashedCode}:0`,
+					value: `${encodedCode}:0`,
 					identifier: `2fa-otp-${key}`,
 					expiresAt: new Date(Date.now() + opts.period),
 				});
@@ -340,41 +276,35 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 					await assertTwoFactorNotLocked(ctx, twoFactorTable, twoFactor);
 				}
 			}
-			// Consume the OTP row atomically as the race gate. The first concurrent
-			// submission wins the row; every other racer receives null and is
-			// rejected, so a burst of guesses cannot all read the same attempt
-			// counter before any write lands. Expiry is gated inside the consume,
-			// so a stale row returns null without minting a session.
-			const consumed =
-				await ctx.context.internalAdapter.consumeVerificationValue(
-					`2fa-otp-${key}`,
-				);
-			if (!consumed) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					TWO_FACTOR_ERROR_CODES.OTP_HAS_EXPIRED,
-				);
-			}
-			const [otp, counter] = consumed.value?.split(":") ?? [];
-			const allowedAttempts = options?.allowedAttempts || 5;
-			const attempts = parseInt(counter!, 10) || 0;
-			if (attempts >= allowedAttempts) {
-				// The budget is spent. The row stays consumed, so the next
-				// submission is rejected as expired/already-consumed.
+			// The attempt is counted before the code is compared, so a burst of
+			// guesses compares no more often than allowed. A matching code is
+			// consumed, so only one concurrent submission mints a session.
+			const result = await ctx.context.internalAdapter.verifyVerificationValue(
+				`2fa-otp-${key}`,
+				{
+					allowedAttempts: options?.allowedAttempts || 5,
+					matches: (storedCode) =>
+						matchesStoredOTP(ctx, opts.storeOTP, storedCode, ctx.body.code),
+				},
+			);
+			if (result.status === "exhausted") {
 				throw APIError.from(
 					"BAD_REQUEST",
 					TWO_FACTOR_ERROR_CODES.TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE,
 				);
 			}
-			const [storedValue, inputValue] = await decryptOrHashForComparison(
-				ctx,
-				otp!,
-				ctx.body.code,
-			);
-			const isCodeValid = constantTimeEqual(
-				new TextEncoder().encode(storedValue),
-				new TextEncoder().encode(inputValue),
-			);
+			if (result.status === "vetoed") {
+				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
+					message: "Unable to complete OTP verification",
+				});
+			}
+			if (result.status !== "verified" && result.status !== "invalid") {
+				throw APIError.from(
+					"BAD_REQUEST",
+					TWO_FACTOR_ERROR_CODES.OTP_HAS_EXPIRED,
+				);
+			}
+			const isCodeValid = result.status === "verified";
 			if (isCodeValid) {
 				if (twoFactor) {
 					await resetTwoFactorFailures(ctx, twoFactorTable, twoFactor);
@@ -405,18 +335,7 @@ export const otp2fa = (options?: OTPOptions | undefined) => {
 				}
 				return valid(ctx);
 			}
-			// Wrong code within budget: re-arm the row with the incremented counter
-			// and the original expiry and creation time. The recreated counter is
-			// the durable record of the attempt, so the next submission either keeps
-			// guessing or hits the lock-out guard above. The original expiry caps
-			// the whole burst. A code sent while this one was being checked
-			// replaces it, so the re-arm yields to it.
-			await restoreVerification(ctx, {
-				value: `${otp}:${attempts + 1}`,
-				identifier: `2fa-otp-${key}`,
-				expiresAt: consumed.expiresAt,
-				createdAt: consumed.createdAt,
-			});
+			// The attempt was counted before the comparison, so nothing is written.
 			if (twoFactor) {
 				await recordTwoFactorFailure(ctx, twoFactorTable, twoFactor);
 			}

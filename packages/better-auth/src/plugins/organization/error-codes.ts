@@ -96,4 +96,8 @@ export const ORGANIZATION_ERROR_CODES = defineErrorCodes({
 	ROLE_IS_ASSIGNED_TO_MEMBERS:
 		"Cannot delete a role that is assigned to members. Please reassign the members to a different role first",
 	INVALID_TEAM_ID: "Team id contains a reserved character",
+	TOO_MANY_MEMBER_ROLES: "Member has too many roles assigned",
+	PERMISSION_CHECK_LIMIT_EXCEEDED:
+		"Too many permissions requested in a single check",
+	INVALID_PERMISSION_REQUEST: "Invalid permission check request",
 });

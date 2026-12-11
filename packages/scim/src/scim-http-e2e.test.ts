@@ -26,11 +26,14 @@ describe("SCIM HTTP end-to-end", () => {
 			plugins: [plugin],
 		};
 		const context = await betterAuth(options).$context;
-		const request = new Request("https://example.com/scim/v2/Users/user-1", {
-			method: "DELETE",
-			headers: { authorization: "Bearer streaming-token" },
-			body: new Blob([]),
-		});
+		const request = new Request(
+			"https://example.com/api/auth/scim/v2/Users/user-1",
+			{
+				method: "DELETE",
+				headers: { authorization: "Bearer streaming-token" },
+				body: new Blob([]),
+			},
+		);
 
 		const result = await plugin.onRequest?.(request, context);
 		if (!result || !("request" in result) || !result.request) {

@@ -15,9 +15,10 @@ import {
 } from "@better-auth/core/instrumentation";
 import { normalizePathname } from "@better-auth/core/utils/url";
 import type { Endpoint, Middleware } from "better-call";
-import { createRouter } from "better-call";
+import { createRouter, toResponse } from "better-call";
 import type { OverrideMerge, UnionToIntersection } from "../types";
 import { isAPIError } from "../utils/is-api-error";
+import { mergeAPIErrorHeaders } from "./dispatch";
 import { originCheckMiddleware } from "./middlewares";
 import { onRequestRateLimit } from "./rate-limiter";
 import {
@@ -279,6 +280,76 @@ export const router = <Option extends BetterAuthOptions>(
 	const { api, middlewares } = getEndpoints(ctx, options);
 	const basePath = new URL(ctx.baseURL).pathname;
 
+	const reportError = async (e: unknown) => {
+		if (isAPIError(e) && e.status === "FOUND") {
+			return;
+		}
+		if (options.onAPIError?.throw) {
+			throw e;
+		}
+		if (options.onAPIError?.onError) {
+			try {
+				await options.onAPIError.onError(e, ctx);
+			} catch (hookError) {
+				ctx.logger.error("onAPIError.onError threw", hookError);
+			}
+			return;
+		}
+
+		const optLogLevel = options.logger?.level;
+		const log =
+			optLogLevel === "error" ||
+			optLogLevel === "warn" ||
+			optLogLevel === "debug"
+				? logger
+				: undefined;
+		if (options.logger?.disabled !== true) {
+			if (
+				e &&
+				typeof e === "object" &&
+				"message" in e &&
+				typeof e.message === "string"
+			) {
+				if (
+					e.message.includes("no column") ||
+					e.message.includes("column") ||
+					e.message.includes("relation") ||
+					e.message.includes("table") ||
+					e.message.includes("does not exist")
+				) {
+					ctx.logger?.error(e.message);
+					return;
+				}
+			}
+
+			if (isAPIError(e)) {
+				if (e.status === "INTERNAL_SERVER_ERROR") {
+					ctx.logger.error(e.status, e);
+				}
+				log?.error(e.message);
+			} else {
+				ctx.logger?.error(
+					e && typeof e === "object" && "name" in e ? (e.name as string) : "",
+					e,
+				);
+			}
+		}
+	};
+
+	// Answer every error here. Otherwise better-call's fallback also prints
+	// unexpected errors with console.error, bypassing the logger and onAPIError.
+	const onError = async (e: unknown): Promise<Response> => {
+		await reportError(e);
+		if (isAPIError(e)) {
+			const headers = mergeAPIErrorHeaders(e);
+			return toResponse(e, headers ? { headers } : undefined);
+		}
+		return new Response(null, {
+			status: 500,
+			statusText: "Internal Server Error",
+		});
+	};
+
 	return createRouter(api, {
 		routerContext: ctx,
 		openapi: {
@@ -352,61 +423,7 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 			return res;
 		},
-		async onError(e) {
-			if (isAPIError(e) && e.status === "FOUND") {
-				return;
-			}
-			if (options.onAPIError?.throw) {
-				throw e;
-			}
-			if (options.onAPIError?.onError) {
-				try {
-					await options.onAPIError.onError(e, ctx);
-				} catch (hookError) {
-					ctx.logger.error("onAPIError.onError threw", hookError);
-				}
-				return;
-			}
-
-			const optLogLevel = options.logger?.level;
-			const log =
-				optLogLevel === "error" ||
-				optLogLevel === "warn" ||
-				optLogLevel === "debug"
-					? logger
-					: undefined;
-			if (options.logger?.disabled !== true) {
-				if (
-					e &&
-					typeof e === "object" &&
-					"message" in e &&
-					typeof e.message === "string"
-				) {
-					if (
-						e.message.includes("no column") ||
-						e.message.includes("column") ||
-						e.message.includes("relation") ||
-						e.message.includes("table") ||
-						e.message.includes("does not exist")
-					) {
-						ctx.logger?.error(e.message);
-						return;
-					}
-				}
-
-				if (isAPIError(e)) {
-					if (e.status === "INTERNAL_SERVER_ERROR") {
-						ctx.logger.error(e.status, e);
-					}
-					log?.error(e.message);
-				} else {
-					ctx.logger?.error(
-						e && typeof e === "object" && "name" in e ? (e.name as string) : "",
-						e,
-					);
-				}
-			}
-		},
+		onError,
 	});
 };
 

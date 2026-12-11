@@ -3,7 +3,10 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBFieldAttribute } from "@better-auth/core/db";
+import { chunkArray, findAllPages } from "@better-auth/core/db/internal";
 import { filterOutputFields } from "@better-auth/core/utils/db";
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
+import { base64Url } from "@better-auth/utils/base64";
 import type { AuthContext } from "better-auth";
 import {
 	APIError,
@@ -17,6 +20,12 @@ import {
 	mapDiscoveryErrorToAPIError,
 	validateOIDCEndpointUrls,
 } from "../oidc";
+import {
+	migrateOIDCConfig,
+	readOIDCConfig,
+	serializeOIDCConfig,
+	UNREADABLE_CLIENT_SECRET,
+} from "../oidc/client-secret";
 import { computeSSOProviderReference } from "../provider-reference";
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
@@ -451,19 +460,18 @@ async function batchCheckOrgAdmin(
 		context: AuthContext;
 	},
 	userId: string,
-	organizationIds: string[],
 ): Promise<Set<string>> {
-	if (organizationIds.length === 0) {
-		return new Set();
-	}
-
-	const members = await ctx.context.adapter.findMany<Member>({
-		model: "member",
-		where: [
-			{ field: "userId", value: userId },
-			{ field: "organizationId", value: organizationIds, operator: "in" },
-		],
-	});
+	const members = await findAllPages<Member>(
+		ctx.context.adapter,
+		{
+			model: "member",
+			where: [{ field: "userId", value: userId }],
+		},
+		{
+			defaultPageSize:
+				ctx.context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
 
 	const adminOrgIds = new Set<string>();
 	for (const member of members) {
@@ -572,52 +580,53 @@ export const listSSOProviders = (options?: SSOOptions) => {
 		async (ctx) => {
 			const userId = ctx.context.session.user.id;
 
-			const allProviders =
-				await ctx.context.adapter.findMany<SSOProviderRecord>({
-					model: "ssoProvider",
-				});
+			const defaultPageSize =
+				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const userProviders = (
+				await findAllPages<SSOProviderRecord>(
+					ctx.context.adapter,
+					{
+						model: "ssoProvider",
+						where: [{ field: "userId", value: userId }],
+					},
+					{ defaultPageSize },
+				)
+			).filter((p) => p.userId === userId);
 
-			const userOwnedProviders = allProviders.filter(
-				(p) => p.userId === userId && !p.organizationId,
-			);
+			let accessibleProviders = userProviders;
 
-			const orgProviders = allProviders.filter(
-				(p) => p.organizationId !== null && p.organizationId !== undefined,
-			);
+			if (ctx.context.hasPlugin("organization")) {
+				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId);
 
-			const orgPluginEnabled = ctx.context.hasPlugin("organization");
-
-			let accessibleProviders: typeof userOwnedProviders = [
-				...userOwnedProviders,
-			];
-
-			if (orgPluginEnabled && orgProviders.length > 0) {
-				const orgIds = [
-					...new Set(
-						orgProviders
-							.map((p) => p.organizationId)
-							.filter((id): id is string => id !== null && id !== undefined),
-					),
-				];
-
-				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId, orgIds);
-
-				const orgAccessibleProviders = orgProviders.filter(
-					(provider) =>
-						provider.organizationId && adminOrgIds.has(provider.organizationId),
-				);
+				const orgAccessibleProviders: SSOProviderRecord[] = [];
+				for (const organizationIds of chunkArray([...adminOrgIds])) {
+					const chunk = await findAllPages<SSOProviderRecord>(
+						ctx.context.adapter,
+						{
+							model: "ssoProvider",
+							where: [
+								{
+									field: "organizationId",
+									value: organizationIds,
+									operator: "in",
+								},
+							],
+						},
+						{ defaultPageSize },
+					);
+					for (const provider of chunk) {
+						if (
+							provider.organizationId &&
+							adminOrgIds.has(provider.organizationId)
+						) {
+							orgAccessibleProviders.push(provider);
+						}
+					}
+				}
 
 				accessibleProviders = [
-					...accessibleProviders,
+					...userProviders.filter((p) => !p.organizationId),
 					...orgAccessibleProviders,
-				];
-			} else if (!orgPluginEnabled) {
-				const userOwnedOrgProviders = orgProviders.filter(
-					(p) => p.userId === userId,
-				);
-				accessibleProviders = [
-					...accessibleProviders,
-					...userOwnedOrgProviders,
 				];
 			}
 
@@ -974,10 +983,26 @@ export const updateSSOProvider = (options: SSOOptions) => {
 							throw error;
 						}
 
-						const currentOidcConfig = parseAndValidateConfig<OIDCConfig>(
+						const currentOidcConfig = await readOIDCConfig(
+							ctx.context,
+							options,
 							existingProvider.oidcConfig,
-							"OIDC",
-						);
+							// A replaced secret is not decrypted, so a provider whose old
+							// secret is unreadable can still be given a new one.
+							{
+								decryptSecret: body.oidcConfig.clientSecret === undefined,
+								providerId,
+							},
+						).catch((error: unknown) => {
+							if (isAPIError(error)) throw error;
+							return null;
+						});
+						if (!currentOidcConfig) {
+							throw new APIError("BAD_REQUEST", {
+								message:
+									"Cannot update OIDC config for a provider that doesn't have OIDC configured",
+							});
+						}
 
 						const updatedOidcConfig = mergeOIDCConfig(
 							currentOidcConfig,
@@ -1022,7 +1047,11 @@ export const updateSSOProvider = (options: SSOOptions) => {
 							providerIdentityBoundaryChanged = true;
 						}
 
-						updateData.oidcConfig = JSON.stringify(updatedOidcConfig);
+						updateData.oidcConfig = await serializeOIDCConfig(
+							ctx.context,
+							options,
+							updatedOidcConfig,
+						);
 					}
 
 					await guardSSOProviderMutation(
@@ -1152,3 +1181,206 @@ export const deleteSSOProvider = (options?: SSOOptions) => {
 		},
 	);
 };
+
+const DEFAULT_MIGRATION_BATCH_SIZE = 100;
+const MAX_MIGRATION_BATCH_SIZE = 1000;
+const MIGRATION_CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/;
+const migrationCursorDecoder = new TextDecoder("utf-8", { fatal: true });
+
+type MigrationCursor = {
+	offset: number;
+	id: string;
+	providerId: string;
+};
+
+function encodeMigrationCursor(cursor: MigrationCursor): string {
+	return base64Url.encode(
+		JSON.stringify([cursor.offset, cursor.id, cursor.providerId]),
+		{ padding: false },
+	);
+}
+
+function decodeMigrationCursor(raw: string): MigrationCursor | null {
+	if (!MIGRATION_CURSOR_PATTERN.test(raw) || raw.length % 4 === 1) {
+		return null;
+	}
+	try {
+		const decoded = migrationCursorDecoder.decode(base64Url.decode(raw));
+		const parsed: unknown = JSON.parse(decoded);
+		if (!Array.isArray(parsed) || parsed.length !== 3) {
+			return null;
+		}
+		const [offset, id, providerId] = parsed;
+		if (
+			typeof offset !== "number" ||
+			!Number.isSafeInteger(offset) ||
+			offset < 1 ||
+			!Number.isSafeInteger(offset + MAX_MIGRATION_BATCH_SIZE) ||
+			typeof id !== "string" ||
+			id.length === 0 ||
+			typeof providerId !== "string"
+		) {
+			return null;
+		}
+		const cursor = { offset, id, providerId };
+		return encodeMigrationCursor(cursor) === raw ? cursor : null;
+	} catch {
+		return null;
+	}
+}
+
+const migrateSSOClientSecretsBodySchema = z.object({
+	/**
+	 * Providers to scan in this call. Defaults to 100, at most 1000.
+	 */
+	limit: z.number().int().min(1).max(MAX_MIGRATION_BATCH_SIZE).optional(),
+	/**
+	 * Opaque `nextCursor` from the previous call.
+	 */
+	cursor: z
+		.string()
+		.refine((value) => decodeMigrationCursor(value) !== null, "Invalid cursor")
+		.optional(),
+});
+
+type ClientSecretMigrationFailure = {
+	providerId: string;
+	reason: "client_secret_unreadable" | "invalid_config" | "error";
+};
+
+/**
+ * Stores every OIDC client secret the way `storeClientSecret` is currently
+ * set.
+ * Server only. Call it repeatedly with `nextCursor` until it returns `null`,
+ * and restart with `cursor` unset if it throws
+ * `SSO_CLIENT_SECRET_MIGRATION_CURSOR_STALE`.
+ */
+export const migrateSSOClientSecrets = (options?: SSOOptions) => {
+	return createAuthEndpoint.serverOnly(
+		{
+			method: "POST",
+			body: migrateSSOClientSecretsBodySchema,
+		},
+		async (ctx) => {
+			const limit = ctx.body.limit ?? DEFAULT_MIGRATION_BATCH_SIZE;
+			const parsedCursor =
+				ctx.body.cursor !== undefined
+					? decodeMigrationCursor(ctx.body.cursor)
+					: null;
+			const offset = parsedCursor?.offset ?? 0;
+			// The row lock only holds inside a real transaction. Without one, a
+			// concurrent update could be overwritten by the migrated snapshot.
+			assertSSONativeTransactionSupport(ctx.context.adapter, {
+				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_NATIVE_TRANSACTIONS",
+				message:
+					"Migrating SSO client secrets requires a database adapter with native transaction support",
+			});
+			await assertSSOAsyncContextSupport({
+				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_ASYNC_CONTEXT",
+				message:
+					"Migrating SSO client secrets requires database transaction async context support",
+			});
+			const rows = await ctx.context.adapter.findMany<SSOProviderRecord>({
+				model: "ssoProvider",
+				// Offset paging avoids collation mismatches between `ORDER BY` and
+				// `>` across adapters (for example SQL Server varchar columns with
+				// Unicode parameters). Overlapping by one row verifies the previous
+				// page boundary in application code so concurrent deletes or inserts
+				// cannot silently skip a provider.
+				sortBy: { field: "providerId", direction: "asc" },
+				limit: parsedCursor ? limit + 1 : limit,
+				offset: parsedCursor ? offset - 1 : 0,
+			});
+			let providers = rows;
+			if (parsedCursor) {
+				const [anchor, ...rest] = rows;
+				if (
+					!anchor ||
+					anchor.id !== parsedCursor.id ||
+					anchor.providerId !== parsedCursor.providerId
+				) {
+					throw new APIError("CONFLICT", {
+						code: "SSO_CLIENT_SECRET_MIGRATION_CURSOR_STALE",
+						message:
+							"SSO providers changed during client secret migration; restart with cursor unset",
+					});
+				}
+				providers = rest;
+			}
+
+			let migrated = 0;
+			let unchanged = 0;
+			const failed: ClientSecretMigrationFailure[] = [];
+			for (const provider of providers) {
+				let outcome:
+					| "migrated"
+					| "unchanged"
+					| ClientSecretMigrationFailure["reason"];
+				try {
+					outcome = await migrateProviderClientSecret(
+						ctx.context,
+						options,
+						provider,
+					);
+				} catch (error) {
+					outcome =
+						isAPIError(error) && error.body?.code === UNREADABLE_CLIENT_SECRET
+							? "client_secret_unreadable"
+							: "error";
+					if (outcome === "error") {
+						// The error may carry the secret, from a custom `encrypt` or a
+						// failed write, so only its name is logged.
+						ctx.context.logger.error(
+							`Failed to migrate the OIDC client secret of SSO provider ${JSON.stringify(provider.providerId)}: ${error instanceof Error ? error.name : typeof error}`,
+						);
+					}
+				}
+				if (outcome === "migrated") migrated++;
+				else if (outcome === "unchanged") unchanged++;
+				else failed.push({ providerId: provider.providerId, reason: outcome });
+			}
+
+			const lastProvider = providers.at(-1);
+			return ctx.json({
+				scanned: providers.length,
+				migrated,
+				unchanged,
+				failed,
+				nextCursor:
+					providers.length === limit && lastProvider
+						? encodeMigrationCursor({
+								offset: offset + providers.length,
+								id: lastProvider.id,
+								providerId: lastProvider.providerId,
+							})
+						: null,
+			});
+		},
+	);
+};
+
+async function migrateProviderClientSecret(
+	context: AuthContext,
+	options: SSOOptions | undefined,
+	provider: SSOProviderRecord,
+): Promise<"migrated" | "unchanged" | "invalid_config"> {
+	return runWithTransaction(context.adapter, async () => {
+		// Re-read under the row lock so a concurrent update is not overwritten.
+		const locked = await lockSSOProviderRow(context, provider);
+		if (!locked) return "unchanged";
+		const result = await migrateOIDCConfig(
+			context,
+			options,
+			locked.oidcConfig as string | null | undefined,
+			locked.providerId,
+		);
+		if (result.status !== "migrated") return result.status;
+		const trx = await getCurrentAdapter(context.adapter);
+		await trx.update({
+			model: "ssoProvider",
+			where: [{ field: "id", value: locked.id }],
+			update: { oidcConfig: result.oidcConfig },
+		});
+		return "migrated";
+	});
+}

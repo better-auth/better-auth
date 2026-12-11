@@ -512,7 +512,6 @@ describe("private_key_jwt authentication", async () => {
 				assertionSigningAlgorithms,
 			});
 			return {
-				logger: provider.ctx.context.logger,
 				verify: (assertion: string) =>
 					verifyClientAssertion(
 						provider.ctx,
@@ -568,56 +567,174 @@ describe("private_key_jwt authentication", async () => {
 				});
 			},
 		);
+	});
 
-		/**
-		 * @see https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
-		 */
-		it.runIf(!mlDsaSupported)(
-			"logs when the runtime's WebCrypto cannot import ML-DSA keys",
-			async () => {
-				const verifier = await createVerifier(
-					{
-						kty: "AKP",
-						alg: "ML-DSA-65",
-						pub: "public",
-					},
-					["ML-DSA-65"],
-				);
-				const logError = vi
-					.spyOn(verifier.logger, "error")
-					.mockImplementation(() => {});
-				const now = Math.floor(Date.now() / 1000);
-				// Importing the key fails before the signature is checked.
-				const assertion = [
-					{
-						alg: "ML-DSA-65",
-						kid: "pq",
-					},
-					{
-						iss: clientId,
-						sub: clientId,
-						aud: audience,
-						iat: now,
-						exp: now + 120,
-						jti: crypto.randomUUID(),
-					},
-				]
-					.map((part) =>
-						Buffer.from(JSON.stringify(part)).toString("base64url"),
-					)
-					.concat("signature")
-					.join(".");
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11348
+	 */
+	describe("Ed25519 client assertions (RFC 9864)", () => {
+		const clientId = "https://ed25519.example.com/client.json";
+		const audience = "https://ed25519-provider.example.com/oauth2/token";
 
-				await expect(verifier.verify(assertion)).rejects.toMatchObject({
-					body: {
-						error_description: "client assertion signature verification failed",
-					},
-				});
-				expect(logError).toHaveBeenCalledWith(
-					"oauth-provider cannot verify ML-DSA-65 client assertions because this runtime's WebCrypto does not implement it",
-				);
-			},
-		);
+		async function createVerifier(
+			publicJwk: JWK,
+			assertionSigningAlgorithms?: OAuthOptions<
+				Scope[]
+			>["assertionSigningAlgorithms"],
+		) {
+			const provider = await createDiscoveredClientVerifier({
+				baseURL: new URL(audience).origin,
+				clientId,
+				clientDiscoveryId: "ed25519-discovery",
+				fetchClientMetadataResource: vi.fn(async () =>
+					Response.json({
+						keys: [
+							{
+								...publicJwk,
+								kid: "ed-key",
+							},
+						],
+					}),
+				),
+				jwksUri: "https://ed25519.example.com/jwks.json",
+				assertionSigningAlgorithms,
+			});
+			return {
+				verify: (assertion: string) =>
+					verifyClientAssertion(
+						provider.ctx,
+						provider.opts,
+						assertion,
+						CLIENT_ASSERTION_TYPE,
+						clientId,
+						audience,
+					),
+			};
+		}
+
+		it("verifies an Ed25519 assertion by default for an untagged Ed25519 JWK and an alg: Ed25519 JWK", async () => {
+			const { publicKey, privateKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const publicJwk = await exportJWK(publicKey);
+
+			const untaggedVerifier = await createVerifier(publicJwk);
+			await expect(
+				untaggedVerifier.verify(
+					await signDiscoveredClientAssertion({
+						alg: "Ed25519",
+						audience,
+						clientId,
+						key: privateKey,
+						keyId: "ed-key",
+					}),
+				),
+			).resolves.toMatchObject({ clientId });
+
+			// Untagged JWK also accepts EdDSA
+			await expect(
+				untaggedVerifier.verify(
+					await signDiscoveredClientAssertion({
+						alg: "EdDSA",
+						audience,
+						clientId,
+						key: privateKey,
+						keyId: "ed-key",
+					}),
+				),
+			).resolves.toMatchObject({ clientId });
+
+			// Tagged alg: "Ed25519" JWK accepts Ed25519
+			const taggedVerifier = await createVerifier({
+				...publicJwk,
+				alg: "Ed25519",
+			});
+			await expect(
+				taggedVerifier.verify(
+					await signDiscoveredClientAssertion({
+						alg: "Ed25519",
+						audience,
+						clientId,
+						key: privateKey,
+						keyId: "ed-key",
+					}),
+				),
+			).resolves.toMatchObject({ clientId });
+		});
+
+		it("rejects cross-name EdDSA/Ed25519 mismatch between JWK alg and assertion header", async () => {
+			const { publicKey, privateKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const publicJwk = await exportJWK(publicKey);
+
+			const edDsaKeyVerifier = await createVerifier({
+				...publicJwk,
+				alg: "EdDSA",
+			});
+			await expect(
+				edDsaKeyVerifier.verify(
+					await signDiscoveredClientAssertion({
+						alg: "Ed25519",
+						audience,
+						clientId,
+						key: privateKey,
+						keyId: "ed-key",
+					}),
+				),
+			).rejects.toMatchObject({
+				body: {
+					error: "invalid_client",
+					error_description: "client assertion signature verification failed",
+				},
+			});
+
+			const ed25519KeyVerifier = await createVerifier({
+				...publicJwk,
+				alg: "Ed25519",
+			});
+			await expect(
+				ed25519KeyVerifier.verify(
+					await signDiscoveredClientAssertion({
+						alg: "EdDSA",
+						audience,
+						clientId,
+						key: privateKey,
+						keyId: "ed-key",
+					}),
+				),
+			).rejects.toMatchObject({
+				body: {
+					error: "invalid_client",
+					error_description: "client assertion signature verification failed",
+				},
+			});
+		});
+
+		it("rejects an Ed25519 assertion when assertionSigningAlgorithms only allows EdDSA", async () => {
+			const { publicKey, privateKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const publicJwk = await exportJWK(publicKey);
+			const verifier = await createVerifier(publicJwk, ["EdDSA"]);
+
+			await expect(
+				verifier.verify(
+					await signDiscoveredClientAssertion({
+						alg: "Ed25519",
+						audience,
+						clientId,
+						key: privateKey,
+						keyId: "ed-key",
+					}),
+				),
+			).rejects.toMatchObject({
+				body: {
+					error: "invalid_client",
+					error_description: "unsupported assertion signing algorithm: Ed25519",
+				},
+			});
+		});
 	});
 
 	describe("jwks_uri fetch sharing", () => {

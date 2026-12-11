@@ -1,11 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { GenericEndpointContext } from "@better-auth/core";
-import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	createAuthEndpoint,
+	createAuthMiddleware,
+} from "@better-auth/core/api";
 import {
 	runWithEndpointContext,
 	runWithRequestState,
 } from "@better-auth/core/context";
+import { APIError } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
+import { base64Url } from "@better-auth/utils/base64";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import {
 	afterEach,
@@ -1092,6 +1097,49 @@ describe("cookie cache", () => {
 			expect(session.data).toBeNull();
 		},
 	);
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12891
+	 */
+	it.for([
+		["value", "not base64!"],
+		[
+			"signature",
+			base64Url.encode(
+				JSON.stringify({
+					session: {},
+					expiresAt: Date.now() + 60_000,
+					signature: "not base64!",
+				}),
+				{ padding: false },
+			),
+		],
+	])(
+		"falls back to the database when the cached %s is not base64url",
+		async ([, sessionData]) => {
+			const { client, headers, cookieSetter, findOne } =
+				await createCachedSession();
+			const cached = await client.getSession({ fetchOptions: { headers } });
+			const signedSessionToken = parseCookies(headers.get("cookie") || "").get(
+				"better-auth.session_token",
+			);
+			headers.set(
+				"cookie",
+				`better-auth.session_token=${signedSessionToken}; better-auth.session_data=${sessionData}`,
+			);
+
+			const session = await client.getSession({
+				fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+			});
+			expect(session.error).toBeNull();
+			expect(session.data?.session.token).toBe(cached.data?.session.token);
+			expect(findOne).toHaveBeenCalledOnce();
+
+			const replaced = await client.getSession({ fetchOptions: { headers } });
+			expect(replaced.data).toEqual(session.data);
+			expect(findOne).toHaveBeenCalledOnce();
+		},
+	);
 });
 
 describe("cookie cache with JWT strategy", async () => {
@@ -1282,6 +1330,10 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 	});
 
 	const fn = vi.spyOn(ctx.adapter, "findOne");
+	// Verifying the cookie reads its signing key; only session and user reads
+	// show whether the session came from the cookie.
+	const sessionReads = () =>
+		fn.mock.calls.filter(([query]) => query.model !== "jwks").length;
 
 	it("should cache cookies with JWKS-backed JWT strategy", async () => {
 		const headers = new Headers();
@@ -1295,7 +1347,7 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 				onSuccess: cookieSetter(headers),
 			},
 		);
-		expect(fn).toHaveBeenCalledTimes(1);
+		expect(sessionReads()).toBe(1);
 
 		const session = await client.getSession({
 			fetchOptions: {
@@ -1327,7 +1379,7 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 		expect(verified.payload.sid).toBe(session.data?.session.token);
 		expect(session.data?.session).not.toHaveProperty("sensitiveData");
 		expect(session.data).not.toBeNull();
-		expect(fn).toHaveBeenCalledTimes(1);
+		expect(sessionReads()).toBe(1);
 	});
 
 	it("should ignore a JWKS cookie cache from a different session token", async () => {
@@ -1758,6 +1810,58 @@ describe("cookie cache refreshCache", () => {
 			expect(findOne).not.toHaveBeenCalled();
 		},
 	);
+
+	it("keeps a refreshed cache of a session that should not be remembered as a browser-session cookie", async () => {
+		const { auth, testUser } = await getTestInstance({
+			database: undefined,
+			session: {
+				cookieCache: {
+					enabled: true,
+					maxAge: 300,
+					strategy: "compact",
+					refreshCache: { updateAge: 60 },
+				},
+			},
+		});
+		const signIn = await auth.api.signInEmail({
+			body: {
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: false,
+			},
+			returnHeaders: true,
+		});
+		const cookie = signIn.headers
+			.getSetCookie()
+			.map((value) => value.split(";")[0])
+			.join("; ");
+
+		vi.useFakeTimers();
+		await vi.advanceTimersByTimeAsync(241_000);
+		const response = await auth.api.getSession({
+			headers: new Headers({ cookie }),
+			asResponse: true,
+		});
+
+		expect(await response.json()).not.toBeNull();
+		const sessionData = parseSetCookieHeader(
+			response.headers.get("set-cookie") || "",
+		).get("better-auth.session_data");
+		expect(sessionData?.value).toBeTruthy();
+		expect(sessionData?.["max-age"]).toBeUndefined();
+
+		// The refreshed cache keeps the configured lifetime, not a 60-second one.
+		await vi.advanceTimersByTimeAsync(120_000);
+		const later = await auth.api.getSession({
+			headers: new Headers({
+				cookie: cookie.replace(
+					/better-auth\.session_data=[^;]*/,
+					`better-auth.session_data=${sessionData?.value}`,
+				),
+			}),
+		});
+		expect(later).not.toBeNull();
+	});
 
 	it("should not refresh cache when refreshCache is disabled (false)", async () => {
 		const {
@@ -3163,5 +3267,585 @@ describe("get-session cache headers", async () => {
 
 		expect(res.status).toBe(200);
 		expect(res.headers.get("cache-control")).toBeNull();
+	});
+
+	it("sets no-store headers on /get-session handler errors and before-hook short-circuits", async () => {
+		const shortCircuitPlugin = {
+			id: "short-circuit-get-session",
+			hooks: {
+				before: [
+					{
+						matcher: (ctx: { path?: string }) => ctx.path === "/get-session",
+						handler: createAuthMiddleware(async (ctx) => {
+							if (ctx.headers?.get("x-short-circuit") === "1") {
+								return {
+									session: { token: "synthetic-token" },
+									user: { id: "u1" },
+								};
+							}
+							if (ctx.headers?.get("x-short-circuit") === "error") {
+								return ctx.error(
+									"TOO_MANY_REQUESTS",
+									{ message: "slow down" },
+									{ "Retry-After": "60" },
+								);
+							}
+							if (ctx.headers?.get("x-short-circuit") === "redirect") {
+								ctx.setCookie("short_cookie", "1");
+								return ctx.redirect("/after-hook");
+							}
+						}),
+					},
+				],
+			},
+		};
+		const { auth } = await getTestInstance({
+			plugins: [shortCircuitPlugin],
+		});
+
+		const errRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				method: "POST",
+			}),
+		);
+		expect(errRes.status).toBe(405);
+		expect(errRes.headers.get("cache-control")).toBe("no-store");
+		expect(errRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "1" },
+			}),
+		);
+		expect(shortRes.status).toBe(200);
+		expect(await shortRes.json()).toEqual({
+			session: { token: "synthetic-token" },
+			user: { id: "u1" },
+		});
+		expect(shortRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortErrRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "error" },
+			}),
+		);
+		expect(shortErrRes.status).toBe(429);
+		expect(shortErrRes.headers.get("retry-after")).toBe("60");
+		expect(shortErrRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortErrRes.headers.get("pragma")).toBe("no-cache");
+
+		const shortRedirectRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-short-circuit": "redirect" },
+			}),
+		);
+		expect(shortRedirectRes.status).toBe(302);
+		expect(shortRedirectRes.headers.get("location")).toBe("/after-hook");
+		expect(shortRedirectRes.headers.getSetCookie()).toEqual(["short_cookie=1"]);
+		expect(shortRedirectRes.headers.get("cache-control")).toBe("no-store");
+		expect(shortRedirectRes.headers.get("pragma")).toBe("no-cache");
+	});
+});
+
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+ */
+describe("list-sessions cache headers", () => {
+	it("sets no-store headers on GET /list-sessions", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance();
+		const { headers } = await signInWithTestUser();
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/list-sessions", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+
+		expect(res.status).toBe(200);
+		const sessions = (await res.json()) as { token?: string }[];
+		expect(sessions.length).toBeGreaterThan(0);
+		expect(sessions[0]?.token).toBeTruthy();
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(res.headers.get("pragma")).toBe("no-cache");
+	});
+});
+
+describe("revoke-other-sessions pagination and veto handling", () => {
+	it("revokes active other sessions even when more than 100 expired rows exist", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance();
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+
+		const past = new Date(Date.now() - 60_000);
+		const future = new Date(Date.now() + 3_600_000);
+		for (let i = 0; i < 110; i++) {
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token: `expired-other-${String(i).padStart(3, "0")}`,
+					expiresAt: past,
+					createdAt: past,
+					updatedAt: past,
+				},
+			});
+		}
+		const activeOtherTokens: string[] = [];
+		for (let i = 0; i < 15; i++) {
+			const token = `active-other-${String(i).padStart(3, "0")}`;
+			activeOtherTokens.push(token);
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
+
+		const response = await client.revokeOtherSessions({
+			fetchOptions: { headers },
+		});
+		expect(response.error).toBeNull();
+		expect(response.data?.status).toBe(true);
+
+		for (const token of activeOtherTokens) {
+			expect(await internalAdapter.findSession(token)).toBeNull();
+		}
+		const currentSession = await auth.api.getSession({ headers });
+		expect(currentSession?.user.id).toBe(user.id);
+	});
+
+	it("revokes more than 100 active other sessions while preserving the current session", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance();
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		const otherTokens: string[] = [];
+		for (let i = 0; i < 120; i++) {
+			const token = `active-many-other-${String(i).padStart(3, "0")}`;
+			otherTokens.push(token);
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
+
+		const response = await client.revokeOtherSessions({
+			fetchOptions: { headers },
+		});
+		expect(response.error).toBeNull();
+		expect(response.data?.status).toBe(true);
+
+		const remaining = await internalAdapter.listSessions(user.id, {
+			onlyActiveSessions: true,
+		});
+		expect(remaining).toHaveLength(1);
+		expect(
+			await internalAdapter.findSession(otherTokens[otherTokens.length - 1]!),
+		).toBeNull();
+		const currentSession = await auth.api.getSession({ headers });
+		expect(currentSession?.user.id).toBe(user.id);
+	});
+
+	it("returns status false when a delete.before hook vetoes revoking another session", async () => {
+		const vetoToken = "vetoed-other-session-token";
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async (session) => {
+							if (session.token === vetoToken) {
+								return false;
+							}
+						},
+					},
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: vetoToken,
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "allowed-other-session-token",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const response = await client.revokeOtherSessions({
+			fetchOptions: { headers },
+		});
+		expect(response.error).toBeNull();
+		expect(response.data?.status).toBe(false);
+
+		expect(await internalAdapter.findSession(vetoToken)).not.toBeNull();
+		expect(
+			await internalAdapter.findSession("allowed-other-session-token"),
+		).toBeNull();
+		expect(await auth.api.getSession({ headers })).not.toBeNull();
+	});
+
+	it("continues revoking remaining sessions when one deleteSession call fails", async () => {
+		const failingToken = "failing-other-session-token";
+		const survivingToken = "second-other-session-token";
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async (session) => {
+							if (session.token === failingToken) {
+								throw new Error("delete hook failure");
+							}
+						},
+					},
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter, internalAdapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		await adapter.create({
+			model: "session",
+			forceAllowId: true,
+			data: {
+				id: "000-failing-session",
+				userId: user.id,
+				token: failingToken,
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		await adapter.create({
+			model: "session",
+			forceAllowId: true,
+			data: {
+				id: "001-second-session",
+				userId: user.id,
+				token: survivingToken,
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const response = await client.revokeOtherSessions({
+			fetchOptions: { headers },
+		});
+		expect(response.error).not.toBeNull();
+		expect(response.error?.status).toBe(500);
+		expect(response.error?.code).toBe("INTERNAL_SERVER_ERROR");
+		expect(response.error?.message).toBe("Internal Server Error");
+		expect(JSON.stringify(response.error)).not.toContain("delete hook failure");
+		// Even though the first session threw, the subsequent other session was still revoked.
+		expect(await internalAdapter.findSession(survivingToken)).toBeNull();
+		expect(await internalAdapter.findSession(failingToken)).not.toBeNull();
+		expect(await auth.api.getSession({ headers })).not.toBeNull();
+	});
+
+	it("redacts single and multiple adapter errors in revoke-other-sessions while logging them internally", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: {
+				level: "error",
+				log(level, message, ...args) {
+					if (level === "error") {
+						loggedErrors.push({ message, args });
+					}
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		for (const token of ["fail-other-1", "fail-other-2"]) {
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
+
+		const originalDelete = adapter.delete.bind(adapter);
+		let failTokens = new Set(["fail-other-1"]);
+		vi.spyOn(adapter, "delete").mockImplementation(async (input) => {
+			if (
+				input.model === "session" &&
+				input.where.some(
+					(clause) =>
+						clause.field === "token" &&
+						typeof clause.value === "string" &&
+						failTokens.has(clause.value),
+				)
+			) {
+				throw new Error("FATAL: relation session_secret_idx corrupted");
+			}
+			return originalDelete(input);
+		});
+
+		// Single adapter failure logs the Error and returns redacted 500
+		const singleRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(singleRes.status).toBe(500);
+		const singleBody = await singleRes.text();
+		expect(JSON.parse(singleBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(singleBody).not.toContain("session_secret_idx");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect(loggedErrors[0]?.args[0]).not.toBeInstanceOf(AggregateError);
+
+		await expect(
+			auth.api.revokeOtherSessions({ headers }),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: expect.any(Error),
+		});
+
+		// Multiple adapter failures log AggregateError and return redacted 500
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "fail-other-2",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		failTokens = new Set(["fail-other-1", "fail-other-2"]);
+		loggedErrors.length = 0;
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(res.status).toBe(500);
+		const bodyText = await res.text();
+		expect(JSON.parse(bodyText)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(bodyText).not.toContain("session_secret_idx");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(AggregateError);
+
+		loggedErrors.length = 0;
+		await expect(
+			auth.api.revokeOtherSessions({ headers }),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: expect.any(AggregateError),
+		});
+
+		const asResponse = await auth.api.revokeOtherSessions({
+			headers,
+			asResponse: true,
+		});
+		expect(asResponse.status).toBe(500);
+		expect(await asResponse.json()).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+	});
+
+	it("redacts adapter failures during revoke-session lookup and list-sessions while preserving server cause", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: {
+				level: "error",
+				log(level, message, ...args) {
+					if (level === "error") {
+						loggedErrors.push({ message, args });
+					}
+				},
+			},
+		});
+		const { headers } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+
+		const originalFindOne = adapter.findOne.bind(adapter);
+		vi.spyOn(adapter, "findOne").mockImplementation(async (input) => {
+			if (
+				input.model === "session" &&
+				input.where.some(
+					(clause) =>
+						clause.field === "token" && clause.value === "lookup-fail",
+				)
+			) {
+				throw new Error("FATAL: relation session_lookup_idx corrupted");
+			}
+			return originalFindOne(input);
+		});
+
+		const revokeRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-session", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ token: "lookup-fail" }),
+			}),
+		);
+		expect(revokeRes.status).toBe(500);
+		const revokeBody = await revokeRes.text();
+		expect(JSON.parse(revokeBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(revokeBody).not.toContain("session_lookup_idx");
+		expect(loggedErrors).toHaveLength(1);
+
+		const originalFindMany = adapter.findMany.bind(adapter);
+		const listErr = new Error("FATAL: relation session_list_idx corrupted");
+		vi.spyOn(adapter, "findMany").mockImplementation(async (input) => {
+			if (input.model === "session") {
+				throw listErr;
+			}
+			return originalFindMany(input);
+		});
+
+		loggedErrors.length = 0;
+		const listRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/list-sessions", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(listRes.status).toBe(500);
+		const listBody = await listRes.text();
+		expect(JSON.parse(listBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(listBody).not.toContain("session_list_idx");
+		expect(loggedErrors).toHaveLength(1);
+
+		await expect(auth.api.listSessions({ headers })).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: listErr,
+		});
+	});
+
+	it("preserves APIError status and body thrown by session delete hooks across revoke endpoints", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async () => {
+							throw new APIError("FORBIDDEN", {
+								code: "REVOCATION_BLOCKED",
+								message: "Revocation blocked",
+							});
+						},
+					},
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+		const future = new Date(Date.now() + 3_600_000);
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "hook-blocked-other-session",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const cookie = headers.get("cookie") || "";
+		const revokeOne = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-session", {
+				method: "POST",
+				headers: { "content-type": "application/json", cookie },
+				body: JSON.stringify({ token: "hook-blocked-other-session" }),
+			}),
+		);
+		expect(revokeOne.status).toBe(403);
+		expect(await revokeOne.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
+
+		const revokeAll = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-sessions", {
+				method: "POST",
+				headers: { cookie },
+			}),
+		);
+		expect(revokeAll.status).toBe(403);
+		expect(await revokeAll.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
+
+		const revokeOther = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie },
+			}),
+		);
+		expect(revokeOther.status).toBe(403);
+		expect(await revokeOther.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
 	});
 });

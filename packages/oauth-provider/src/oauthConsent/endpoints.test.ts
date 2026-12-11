@@ -143,7 +143,11 @@ describe("oauthConsent", async () => {
 	it("should get user's consents", async () => {
 		const consents = await authClient.oauth2.getConsents();
 		expect(consents.data?.length).toBe(2);
-		expect(consents.data).toStrictEqual([consent1, consent2]);
+		const byId = (a: { id: string }, b: { id: string }) =>
+			a.id.localeCompare(b.id);
+		expect([...(consents.data ?? [])].sort(byId)).toStrictEqual(
+			[consent1, consent2].sort(byId),
+		);
 	});
 
 	it("should not allow updates to scopes not granted to client", async () => {
@@ -198,5 +202,90 @@ describe("oauthConsent", async () => {
 			id: consent1.id,
 		});
 		expect(consent.data).toBeNull();
+	});
+});
+
+describe("oauthConsent - list beyond defaultFindManyLimit", () => {
+	it("returns every consent owned by the user beyond defaultFindManyLimit with owner isolation", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+					}),
+					jwt(),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [oauthProviderClient()],
+				},
+			},
+		);
+
+		const { headers, user } = await signInWithTestUser();
+		const otherUser = await auth.api.signUpEmail({
+			body: {
+				email: "other-consent-list-owner@test.com",
+				password: "password123",
+				name: "Other Consent List Owner",
+			},
+		});
+
+		const ctx = await auth.$context;
+		const now = new Date();
+		const expectedIds: string[] = [];
+		let lastClientId = "";
+		for (let i = 0; i < 3; i++) {
+			const createdClient = await auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					redirect_uris: ["https://rp.example.com/callback"],
+					application_type: "native",
+				},
+			});
+			lastClientId = createdClient.client_id;
+			const consent = await ctx.adapter.create<
+				Record<string, unknown>,
+				OAuthConsent<Scope[]>
+			>({
+				model: "oauthConsent",
+				data: {
+					clientId: createdClient.client_id,
+					userId: user.id,
+					scopes: ["openid"],
+					createdAt: now,
+					updatedAt: now,
+				},
+			});
+			expectedIds.push(consent.id);
+		}
+		const otherConsent = await ctx.adapter.create<
+			Record<string, unknown>,
+			OAuthConsent<Scope[]>
+		>({
+			model: "oauthConsent",
+			data: {
+				clientId: lastClientId,
+				userId: otherUser.user.id,
+				scopes: ["openid"],
+				createdAt: now,
+				updatedAt: now,
+			},
+		});
+
+		const listed = await client.oauth2.getConsents({
+			fetchOptions: { headers },
+		});
+		expect(listed.error).toBeNull();
+		expect(listed.data).toHaveLength(3);
+		expect(listed.data?.map((c) => c.id).sort()).toEqual(expectedIds.sort());
+		expect(listed.data?.map((c) => c.id)).not.toContain(otherConsent.id);
 	});
 });

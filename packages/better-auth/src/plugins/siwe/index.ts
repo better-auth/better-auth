@@ -9,10 +9,12 @@ import { createPlaceholderEmail } from "@better-auth/core/utils/email";
 import * as z from "zod";
 import { APIError } from "../../api";
 import { setSessionCookie } from "../../cookies";
+import { cleanupRecordWithoutTransaction } from "../../db/cleanup";
 import { mergeSchema } from "../../db/schema";
 import type { InferOptionSchema, User } from "../../types";
 import { toChecksumAddress } from "../../utils/hashing";
 import { isAPIError } from "../../utils/is-api-error";
+import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { PACKAGE_VERSION } from "../../version";
 import { normalizeSiweDomain, parseSiweMessage } from "./parse-message";
 import type { WalletAddressSchema } from "./schema";
@@ -319,7 +321,11 @@ export const siwe = (options: SIWEPluginOptions) => {
 							// separate authenticated link flow. Land on `next` after main->next sync.
 							let userEmail = walletEmail;
 							let emailClaimIdentifier: string | undefined;
-							if (!isAnon && normalizedEmail) {
+							if (
+								!isAnon &&
+								normalizedEmail &&
+								!isPlaceholderEmail(normalizedEmail)
+							) {
 								const identifier = `siwe-email-claim-${normalizedEmail}`;
 								let reserved = false;
 								try {
@@ -359,10 +365,16 @@ export const siwe = (options: SIWEPluginOptions) => {
 											},
 											{ method: "siwe" },
 										);
+									if (!createdUser) {
+										throw APIError.from(
+											"BAD_REQUEST",
+											BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+										);
+									}
 									const adapter = await getCurrentAdapter(ctx.context.adapter);
 
 									// Create wallet address record
-									await adapter.create({
+									const createdWallet = await adapter.create<{ id: string }>({
 										model: "walletAddress",
 										data: {
 											userId: createdUser.id,
@@ -374,19 +386,41 @@ export const siwe = (options: SIWEPluginOptions) => {
 									});
 
 									// Create account record for wallet authentication
-									await ctx.context.internalAdapter.createAccount({
-										userId: createdUser.id,
-										providerId: "siwe",
-										accountId: `${walletAddress}:${chainId}`,
-										createdAt: new Date(),
-										updatedAt: new Date(),
-									});
+									const createdAccount =
+										await ctx.context.internalAdapter.createAccount({
+											userId: createdUser.id,
+											providerId: "siwe",
+											accountId: `${walletAddress}:${chainId}`,
+											createdAt: new Date(),
+											updatedAt: new Date(),
+										});
+									if (!createdAccount) {
+										if (createdWallet?.id) {
+											await cleanupRecordWithoutTransaction(
+												ctx.context.adapter,
+												"walletAddress",
+												createdWallet.id,
+											);
+										}
+										await cleanupRecordWithoutTransaction(
+											ctx.context.adapter,
+											"user",
+											createdUser.id,
+										);
+										throw APIError.from(
+											"BAD_REQUEST",
+											BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
+										);
+									}
 									return createdUser;
 								});
 
 							try {
 								user = await createSIWEUser(userEmail);
 							} catch (error) {
+								if (isAPIError(error)) {
+									throw error;
+								}
 								if (userEmail !== normalizedEmail || !normalizedEmail) {
 									throw error;
 								}
@@ -417,25 +451,43 @@ export const siwe = (options: SIWEPluginOptions) => {
 						} else {
 							// User exists, but check if this specific address/chain combo exists
 							if (!existingWalletAddress) {
+								const existingUserId = user.id;
 								// Add this new chainId to existing user's addresses
-								await ctx.context.adapter.create({
-									model: "walletAddress",
-									data: {
-										userId: user.id,
-										address: walletAddress,
-										chainId,
-										isPrimary: false, // Additional addresses are not primary by default
-										createdAt: new Date(),
-									},
-								});
+								await runWithTransaction(ctx.context.adapter, async () => {
+									const adapter = await getCurrentAdapter(ctx.context.adapter);
+									const createdWallet = await adapter.create<{ id: string }>({
+										model: "walletAddress",
+										data: {
+											userId: existingUserId,
+											address: walletAddress,
+											chainId,
+											isPrimary: false, // Additional addresses are not primary by default
+											createdAt: new Date(),
+										},
+									});
 
-								// Create account record for this new wallet+chain combination
-								await ctx.context.internalAdapter.createAccount({
-									userId: user.id,
-									providerId: "siwe",
-									accountId: `${walletAddress}:${chainId}`,
-									createdAt: new Date(),
-									updatedAt: new Date(),
+									// Create account record for this new wallet+chain combination
+									const createdAccount =
+										await ctx.context.internalAdapter.createAccount({
+											userId: existingUserId,
+											providerId: "siwe",
+											accountId: `${walletAddress}:${chainId}`,
+											createdAt: new Date(),
+											updatedAt: new Date(),
+										});
+									if (!createdAccount) {
+										if (createdWallet?.id) {
+											await cleanupRecordWithoutTransaction(
+												ctx.context.adapter,
+												"walletAddress",
+												createdWallet.id,
+											);
+										}
+										throw APIError.from(
+											"BAD_REQUEST",
+											BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
+										);
+									}
 								});
 							}
 						}

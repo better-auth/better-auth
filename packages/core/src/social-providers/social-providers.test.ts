@@ -19,12 +19,15 @@ import {
 } from "../oauth2";
 import { cognito } from "./cognito";
 import { discord } from "./discord";
+import { facebook } from "./facebook";
 import { socialProviders } from "./index";
 import { kakao } from "./kakao";
+import { linear } from "./linear";
 import { microsoft } from "./microsoft-entra-id";
 import { roblox } from "./roblox";
 import { slack } from "./slack";
 import { tiktok } from "./tiktok";
+import { twitch } from "./twitch";
 import { wechat } from "./wechat";
 import { zoom } from "./zoom";
 
@@ -713,6 +716,87 @@ describe("cognito provider", () => {
 			});
 
 			expect(result?.user.emailVerified).toBe(verified);
+		},
+	);
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc7636.html#appendix-B
+ * @see https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.1
+ */
+describe("PKCE conformance", () => {
+	const rfc7636Verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+	const rfc7636Challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+	it.each([
+		{
+			label: "discord",
+			create: () => discord(credentials),
+			expectsPkce: true,
+		},
+		{
+			label: "linear",
+			create: () => linear(credentials),
+			expectsPkce: true,
+		},
+		{
+			label: "twitch",
+			create: () => twitch(credentials),
+			expectsPkce: true,
+		},
+		{
+			label: "zoom (default)",
+			create: () => zoom(credentials),
+			expectsPkce: true,
+		},
+		{
+			label: "zoom (pkce: false)",
+			create: () => zoom({ ...credentials, pkce: false }),
+			expectsPkce: false,
+		},
+		{
+			label: "facebook",
+			create: () => facebook(credentials),
+			expectsPkce: false,
+		},
+	])(
+		"$label symmetrically handles PKCE challenge and verifier",
+		async ({ create, expectsPkce }) => {
+			const provider = create();
+			const url = await provider.createAuthorizationURL({
+				state: baseState,
+				codeVerifier: rfc7636Verifier,
+				redirectURI: baseCallback,
+			});
+
+			if (expectsPkce) {
+				expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+				expect(url.searchParams.get("code_challenge")).toBe(rfc7636Challenge);
+			} else {
+				expect(url.searchParams.has("code_challenge")).toBe(false);
+				expect(url.searchParams.has("code_challenge_method")).toBe(false);
+			}
+
+			mockedBetterFetch.mockResolvedValueOnce({
+				data: {
+					access_token: "access-token",
+					token_type: "Bearer",
+					expires_in: 3600,
+				},
+				error: null,
+			});
+
+			await provider.validateAuthorizationCode({
+				code: "auth-code",
+				codeVerifier: rfc7636Verifier,
+				redirectURI: baseCallback,
+			});
+
+			const [, init] = mockedBetterFetch.mock.calls[0] ?? [];
+			const body = init?.body as URLSearchParams;
+			expect(body.get("code_verifier")).toBe(
+				expectsPkce ? rfc7636Verifier : null,
+			);
 		},
 	);
 });

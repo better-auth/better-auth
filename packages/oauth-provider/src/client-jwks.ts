@@ -4,7 +4,10 @@ import {
 	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 } from "@better-auth/core/oauth2";
-import { hasPrivateJwkMember } from "@better-auth/core/oauth2/internal";
+import {
+	hasPrivateJwkMember,
+	runtimeCanVerifyJws,
+} from "@better-auth/core/oauth2/internal";
 import { APIError } from "better-auth/api";
 import type { JSONWebKeySet } from "jose";
 import type { OAuthClient } from "./types/oauth";
@@ -38,6 +41,11 @@ export function assertValidAssertionSigningAlgorithms(
 		if (!supported.includes(algorithm)) {
 			throw new BetterAuthError(
 				`assertionSigningAlgorithms does not support ${algorithm}. Use one of ${supported.join(", ")}.`,
+			);
+		}
+		if (!runtimeCanVerifyJws(algorithm)) {
+			throw new BetterAuthError(
+				`assertionSigningAlgorithms includes ${algorithm}, which this runtime's WebCrypto cannot verify`,
 			);
 		}
 		if (seen.has(algorithm)) {
@@ -135,7 +143,10 @@ function canSignWith(
 				EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE[key.crv] === algorithm
 			);
 		case "OKP":
-			return isSupportedOkpSigningCurve(key.crv) && algorithm === "EdDSA";
+			return (
+				isSupportedOkpSigningCurve(key.crv) &&
+				(algorithm === "EdDSA" || algorithm === "Ed25519")
+			);
 		case "AKP":
 			return algorithm.startsWith("ML-DSA-");
 		default:

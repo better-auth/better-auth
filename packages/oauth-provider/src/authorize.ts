@@ -33,6 +33,7 @@ import type {
 import { authorizationQuerySchema, RedirectUriSyntaxSchema } from "./types/zod";
 
 import {
+	canSignIdTokens,
 	clientAllowsGrant,
 	findConsent,
 	getClient,
@@ -452,8 +453,14 @@ export function authorizeRedirectOnError(
 
 export type AuthorizeEndpointSettings = {
 	isAuthorize?: boolean;
-	postLogin?: boolean;
 	isPostLoginContinuation?: boolean;
+	saveConsent?: (params: {
+		user: NonNullable<Awaited<ReturnType<typeof getSessionFromCtx>>>["user"];
+		session: NonNullable<
+			Awaited<ReturnType<typeof getSessionFromCtx>>
+		>["session"];
+		scopes: string[];
+	}) => Promise<{ referenceId: string | undefined }>;
 };
 
 export async function authorizeEndpoint(
@@ -657,12 +664,17 @@ export async function authorizeEndpoint(
 			getErrorURL(ctx, "invalid_redirect", "invalid redirect uri"),
 		);
 	}
+	const allowedScopes = (client.scopes ?? opts.scopes ?? []).filter(
+		(scope) => canSignIdTokens(opts) || scope !== "openid",
+	);
 	// Check for invalid scopes if requested from query
-	let requestedScopes = query.scope?.split(" ").filter((s) => s);
+	let requestedScopes = query.scope?.split(" ").filter(Boolean);
 	if (requestedScopes) {
-		const validScopes = new Set(client.scopes ?? opts.scopes);
+		requestedScopes = Array.from(new Set(requestedScopes));
+		query.scope = requestedScopes.join(" ");
+		const validScopes = new Set(allowedScopes);
 		const invalidScopes = requestedScopes.filter((scope) => {
-			return !validScopes?.has(scope);
+			return !validScopes.has(scope);
 		});
 		if (invalidScopes.length) {
 			return handleRedirect(
@@ -691,7 +703,7 @@ export async function authorizeEndpoint(
 	}
 	// Always set default scopes if not originally sent
 	if (!requestedScopes) {
-		requestedScopes = client.scopes ?? opts.scopes ?? [];
+		requestedScopes = Array.from(new Set(allowedScopes));
 		query.scope = requestedScopes.join(" ");
 	}
 	const openidRequested = requestedScopes.includes("openid");
@@ -828,7 +840,9 @@ export async function authorizeEndpoint(
 
 	// `resource` was already validated above via resolveResourcePolicy (entity
 	// + legacy fallback aware). Just normalize it for downstream consent/binding.
-	const requestedResources = toResourceList(query.resource) ?? [];
+	const requestedResources = Array.from(
+		new Set(toResourceList(query.resource) ?? []),
+	);
 
 	// Check for session
 	const session = await getSessionFromCtx(ctx);
@@ -927,7 +941,7 @@ export async function authorizeEndpoint(
 		}
 	}
 
-	if (!settings?.postLogin && opts.postLogin) {
+	if (opts.postLogin) {
 		const postLoginRedirect = await opts.postLogin.shouldRedirect({
 			headers,
 			user: session.user,
@@ -947,6 +961,23 @@ export async function authorizeEndpoint(
 			}
 			return redirectWithPromptCode(ctx, opts, "post_login");
 		}
+	}
+
+	if (settings?.saveConsent) {
+		const { referenceId } = await settings.saveConsent({
+			user: session.user,
+			session: session.session,
+			scopes: requestedScopes,
+		});
+		return redirectWithAuthorizationCode(ctx, opts, {
+			query,
+			clientId: client.clientId,
+			userId: session.user.id,
+			sessionId: session.session.id,
+			authTime: new Date(session.session.createdAt).getTime(),
+			referenceId,
+			resource: requestedResources,
+		});
 	}
 
 	// Force consent screen
@@ -981,11 +1012,15 @@ export async function authorizeEndpoint(
 		referenceId,
 	);
 
+	const consentScopeSet = consent ? new Set(consent.scopes) : undefined;
+	const consentUserInfoClaimSet = consent
+		? new Set(consent.requestedUserInfoClaims ?? [])
+		: undefined;
 	if (
 		!consent ||
-		!requestedScopes.every((val) => consent.scopes.includes(val)) ||
+		!requestedScopes.every((val) => consentScopeSet!.has(val)) ||
 		!requestedUserInfoClaims.every((claim) =>
-			(consent.requestedUserInfoClaims ?? []).includes(claim),
+			consentUserInfoClaimSet!.has(claim),
 		)
 	) {
 		if (promptNone) {
@@ -1003,10 +1038,10 @@ export async function authorizeEndpoint(
 	}
 
 	// Prompt again whenever a requested resource is not covered by stored consent.
-	const consentedResources = consent?.resources ?? [];
+	const consentedResourceSet = new Set(consent.resources ?? []);
 	if (
 		requestedResources.some(
-			(requestedResource) => !consentedResources.includes(requestedResource),
+			(requestedResource) => !consentedResourceSet.has(requestedResource),
 		)
 	) {
 		if (promptNone) {
@@ -1121,9 +1156,11 @@ async function redirectWithPromptCode(
 ) {
 	// `consent` is the only type reachable past the postLogin gate in
 	// authorize, so when `opts.postLogin` is configured its signed query
-	// attests that postLogin is cleared for the specific session recorded
-	// in the marker. Skip the marker otherwise: there is no postLogin gate
-	// to clear, and an unused session id does not belong in the URL.
+	// records the session id that passed the gate. On consent resume, a
+	// matching session receives `isContinuation: true` while still
+	// re-evaluating `postLogin.shouldRedirect`. Skip the marker otherwise:
+	// there is no postLogin gate to signal, and an unused session id does not
+	// belong in the URL.
 	const queryParams = await signParams(ctx, opts, {
 		postLoginClearedForSession:
 			type === "consent" && opts.postLogin ? options?.sessionId : undefined,

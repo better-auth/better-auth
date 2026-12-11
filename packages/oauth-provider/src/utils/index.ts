@@ -1,4 +1,8 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type {
+	AuthContext,
+	GenericEndpointContext,
+	SecretConfig,
+} from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
 import { decodeBasicCredentials } from "@better-auth/core/oauth2";
 import { isLoopbackHost } from "@better-auth/core/utils/host";
@@ -9,6 +13,7 @@ import {
 	makeSignature,
 	symmetricDecrypt,
 	symmetricEncrypt,
+	verifyWithSecrets,
 } from "better-auth/crypto";
 import type { jwt } from "better-auth/plugins";
 import type { Session } from "better-auth/types";
@@ -374,34 +379,37 @@ function getTrustedClientCache(
 
 /**
  * Verify the signature and expiration of an OAuth query issued by this provider.
- * Use the provider's current auth secret on the server before displaying a
- * consent page. A valid signature does not replace client or session checks.
+ * Call it on the server before displaying a consent page. A valid signature
+ * does not replace client or session checks.
+ *
+ * Pass `ctx.context.secretConfig` (or `(await auth.$context).secretConfig`) so
+ * a query signed before a `secrets` rotation still verifies while the earlier
+ * secret stays configured. A plain secret string checks that secret only.
  */
 export async function verifyOAuthQueryParams(
 	oauth_query: string,
-	secret: string,
+	secret: string | SecretConfig,
 ) {
 	const queryParams = new URLSearchParams(oauth_query);
 	const sig = queryParams.get("sig");
 	const sigs = queryParams.getAll("sig");
 	const exp = Number(queryParams.get("exp"));
 	queryParams.delete("sig");
-	const verifySig = await makeSignature(
-		canonicalizeOAuthQueryParams(queryParams).toString(),
-		secret,
-	);
+	if (sigs.length !== 1 || !sig || !(new Date(exp * 1000) >= new Date())) {
+		return false;
+	}
+	const canonicalQuery = canonicalizeOAuthQueryParams(queryParams).toString();
 	// A standard base64 `sig` can carry `+`, which reads back as a space once
 	// something in front of the server decodes the query. Restore it, then
 	// compare both sides in base64url so either alphabet matches.
-	return (
-		sigs.length === 1 &&
-		!!sig &&
+	const providedSig = toBase64Url(sig.replace(/ /g, "+"));
+	const verified = await verifyWithSecrets(secret, async (candidate) =>
 		constantTimeEqual(
-			toBase64Url(sig.replace(/ /g, "+")),
-			toBase64Url(verifySig),
-		) &&
-		new Date(exp * 1000) >= new Date()
+			providedSig,
+			toBase64Url(await makeSignature(canonicalQuery, candidate)),
+		),
 	);
+	return verified !== null;
 }
 
 /**
@@ -503,6 +511,42 @@ const defaultHasher = async (value: string) => {
 };
 
 /**
+ * The client secret storage in effect, including the default when the option
+ * is unset.
+ *
+ * @internal
+ */
+export function getClientSecretStorage(opts: OAuthOptions<Scope[]>) {
+	return (
+		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed")
+	);
+}
+
+/**
+ * Whether the configured storage can return the original client secret, which
+ * HS256 ID tokens and their logout hints need when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+function isClientSecretRecoverable(opts: OAuthOptions<Scope[]>) {
+	const storageMethod = getClientSecretStorage(opts);
+	return (
+		storageMethod === "encrypted" ||
+		(typeof storageMethod === "object" && "decrypt" in storageMethod)
+	);
+}
+
+/**
+ * Whether the provider can sign ID tokens, either with the JWT plugin or with
+ * a recoverable client secret when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+export function canSignIdTokens(opts: OAuthOptions<Scope[]>) {
+	return !opts.disableJwtPlugin || isClientSecretRecoverable(opts);
+}
+
+/**
  * Decrypts a storedClientSecret for signing
  *
  * @internal
@@ -537,8 +581,7 @@ async function verifyStoredClientSecret(
 	storedClientSecret: string,
 	clientSecret?: string,
 ): Promise<boolean> {
-	const storageMethod =
-		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed");
+	const storageMethod = getClientSecretStorage(opts);
 
 	if (clientSecret && opts.prefix?.clientSecret) {
 		if (!clientSecret.startsWith(opts.prefix.clientSecret)) {
@@ -609,8 +652,7 @@ export async function storeClientSecret(
 	opts: OAuthOptions<Scope[]>,
 	clientSecret: string,
 ) {
-	const storageMethod =
-		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed");
+	const storageMethod = getClientSecretStorage(opts);
 
 	if (storageMethod === "encrypted") {
 		return await symmetricEncrypt({
@@ -1200,7 +1242,13 @@ function getSectorIdentifier(client: SchemaClient<Scope[]>): string {
 			"Client has no redirect URIs for sector identifier",
 		);
 	}
-	return new URL(uri).host;
+	const host = new URL(uri).host;
+	if (!host) {
+		throw new BetterAuthError(
+			"Client redirect URI has no host for sector identifier",
+		);
+	}
+	return host;
 }
 
 /**

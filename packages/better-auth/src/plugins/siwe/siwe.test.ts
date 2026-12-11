@@ -1550,4 +1550,211 @@ describe("siwe", async () => {
 			expect(sessionsAfter.length).toBe(sessionsBefore.length);
 		});
 	});
+
+	describe("account.create.before veto handling", () => {
+		it("rolls back new SIWE user and walletAddress when account.create.before returns false", async () => {
+			const { auth, client } = await getTestInstance(
+				{
+					plugins: [
+						siwe({
+							domain,
+							async getNonce() {
+								return NONCE;
+							},
+							async verifyMessage({ signature }) {
+								return signature === "valid_signature";
+							},
+						}),
+					],
+					databaseHooks: {
+						account: {
+							create: {
+								async before(account) {
+									if (account.providerId === "siwe") {
+										return false;
+									}
+								},
+							},
+						},
+					},
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [siweClient()],
+					},
+				},
+			);
+
+			await client.siwe.nonce();
+			const res = await client.siwe.verify({
+				message: siweMessage(),
+				signature: "valid_signature",
+			});
+
+			expect(res.data).toBeNull();
+			expect(res.error?.status).toBe(400);
+
+			const ctx = await auth.$context;
+			expect(await ctx.adapter.findMany({ model: "user" })).toHaveLength(0);
+			expect(
+				await ctx.adapter.findMany({ model: "walletAddress" }),
+			).toHaveLength(0);
+			expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+			expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+		});
+
+		it("rolls back a new chain walletAddress for an existing user when account.create.before returns false", async () => {
+			let vetoNewChain = false;
+			const { auth, client } = await getTestInstance(
+				{
+					plugins: [
+						siwe({
+							domain,
+							async getNonce() {
+								return NONCE;
+							},
+							async verifyMessage({ signature }) {
+								return signature === "valid_signature";
+							},
+						}),
+					],
+					databaseHooks: {
+						account: {
+							create: {
+								async before(account) {
+									if (vetoNewChain && account.providerId === "siwe") {
+										return false;
+									}
+								},
+							},
+						},
+					},
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [siweClient()],
+					},
+				},
+			);
+
+			// Initial sign-in on chain 1 succeeds
+			await client.siwe.nonce();
+			const first = await client.siwe.verify({
+				message: siweMessage({ chainId: 1 }),
+				signature: "valid_signature",
+			});
+			expect(first.data?.success).toBe(true);
+
+			// Adding chain 137 is vetoed
+			vetoNewChain = true;
+			await client.siwe.nonce();
+			const second = await client.siwe.verify({
+				message: siweMessage({ chainId: 137 }),
+				signature: "valid_signature",
+			});
+			expect(second.data).toBeNull();
+			expect(second.error?.status).toBe(400);
+
+			const ctx = await auth.$context;
+			const wallets = await ctx.adapter.findMany<{ chainId: number }>({
+				model: "walletAddress",
+			});
+			expect(wallets.map((w) => w.chainId)).toEqual([1]);
+			const accounts = await ctx.adapter.findMany<{ accountId: string }>({
+				model: "account",
+			});
+			expect(accounts).toHaveLength(1);
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc2606.html#section-2
+	 * @see https://www.rfc-editor.org/rfc/rfc6761.html#section-6.4
+	 */
+	it("ignores reserved placeholder email claims when anonymous is false and preserves wallet enrollment", async () => {
+		const otherWallet = "0x1111111111111111111111111111111111111111";
+		let nonceCounter = 0;
+		const { client, auth } = await getTestInstance(
+			{
+				plugins: [
+					siwe({
+						domain,
+						anonymous: false,
+						async getNonce() {
+							nonceCounter += 1;
+							return `A1b2C3d4E5f6G7h8${nonceCounter}`;
+						},
+						async verifyMessage({ signature }) {
+							return signature === "valid_signature";
+						},
+					}),
+				],
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [siweClient()],
+				},
+			},
+		);
+
+		const targetPlaceholder = `${otherWallet.toLowerCase()}@siwe.placeholder.invalid`;
+		const firstNonce = await client.siwe.nonce();
+		const first = await client.siwe.verify({
+			message: siweMessage({
+				address: walletAddress,
+				nonce: firstNonce.data!.nonce,
+			}),
+			signature: "valid_signature",
+			email: targetPlaceholder,
+		});
+
+		expect(first.error).toBeNull();
+		expect(first.data?.success).toBe(true);
+
+		const ctx = await auth.$context;
+		const claimedUser =
+			await ctx.internalAdapter.findUserByEmail(targetPlaceholder);
+		expect(claimedUser).toBeNull();
+
+		const ownUser = await ctx.internalAdapter.findUserByEmail(
+			`${walletAddress.toLowerCase()}@siwe.placeholder.invalid`,
+		);
+		expect(ownUser).not.toBeNull();
+		const ownWallet = await ctx.adapter.findOne<{
+			userId: string;
+			address: string;
+		}>({
+			model: "walletAddress",
+			where: [{ field: "address", operator: "eq", value: walletAddress }],
+		});
+		expect(ownWallet?.userId).toBe(ownUser?.user.id);
+
+		// The second wallet can still enroll with its own wallet-derived placeholder.
+		const secondNonce = await client.siwe.nonce();
+		const second = await client.siwe.verify({
+			message: siweMessage({
+				address: otherWallet,
+				nonce: secondNonce.data!.nonce,
+			}),
+			signature: "valid_signature",
+			email: targetPlaceholder,
+		});
+		expect(second.error).toBeNull();
+		expect(second.data?.success).toBe(true);
+		const otherUser =
+			await ctx.internalAdapter.findUserByEmail(targetPlaceholder);
+		expect(otherUser).not.toBeNull();
+		expect(otherUser?.user.id).not.toBe(ownUser?.user.id);
+		const enrolledOtherWallet = await ctx.adapter.findOne<{
+			userId: string;
+			address: string;
+		}>({
+			model: "walletAddress",
+			where: [{ field: "address", operator: "eq", value: otherWallet }],
+		});
+		expect(enrolledOtherWallet?.userId).toBe(otherUser?.user.id);
+	});
 });

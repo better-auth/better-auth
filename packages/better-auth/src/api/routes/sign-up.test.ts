@@ -1392,4 +1392,125 @@ describe("sign-up side effects run after the commit", async () => {
 		const ctx = await auth.$context;
 		expect(await ctx.internalAdapter.findUserByEmail(email)).not.toBeNull();
 	});
+
+	it("aborts email sign-up without an orphan user or session when account.create.before returns false", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth, client } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "vetoed-account-signup@test.com";
+		const res = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "Vetoed Account",
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
+		});
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+	});
+
+	it("cleans up the newly created user on a transaction: false adapter when account.create.before vetoes", async () => {
+		const { auth, client } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				databaseHooks: {
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+		ctx.adapter.transaction = (cb) => cb(ctx.adapter);
+		const adapterConfig = ctx.adapter.options!.adapterConfig as {
+			transaction: unknown;
+		};
+		adapterConfig.transaction = false;
+
+		const email = "vetoed-non-tx-signup@test.com";
+		const res = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "No Tx Veto",
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
+		});
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc2606.html#section-2
+ * @see https://www.rfc-editor.org/rfc/rfc6761.html#section-6.4
+ */
+describe("sign-up reserved placeholder email guard", async () => {
+	const { auth, client } = await getTestInstance(
+		{
+			emailAndPassword: {
+				enabled: true,
+				requireEmailVerification: true,
+			},
+		},
+		{ disableTestUser: true },
+	);
+
+	it.each([
+		"user@placeholder.invalid",
+		"123@roblox.placeholder.invalid",
+		"0xabc@SIWE.PLACEHOLDER.INVALID",
+		"nested@a.b.placeholder.invalid",
+	])("rejects sign-up for reserved placeholder email %s", async (email) => {
+		const res = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "Reserved Domain User",
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.INVALID_EMAIL.code,
+		});
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail(email.toLowerCase()),
+		).toBeNull();
+	});
 });

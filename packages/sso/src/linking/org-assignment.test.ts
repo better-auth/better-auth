@@ -1,6 +1,7 @@
 import type { GenericEndpointContext, User } from "better-auth";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
+import { APIError } from "better-auth/api";
 import { organization } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
 import { sso } from "..";
@@ -9,7 +10,10 @@ import {
 	assignOrganizationFromProvider,
 } from "./org-assignment";
 
-const createTestContext = (domainVerificationEnabled = true) => {
+const createTestContext = (
+	domainVerificationEnabled = true,
+	organizationOptions?: Parameters<typeof organization>[0],
+) => {
 	const data = {
 		user: [] as User[],
 		session: [] as { id: string }[],
@@ -23,13 +27,13 @@ const createTestContext = (domainVerificationEnabled = true) => {
 			organizationId: string | null;
 			userId: string;
 		}[],
-		member: [] as {
+		member: [] as ({
 			id: string;
 			organizationId: string;
 			userId: string;
 			role: string;
 			createdAt: Date;
-		}[],
+		} & Record<string, unknown>)[],
 		invitation: [] as {
 			id: string;
 			email: string;
@@ -65,7 +69,7 @@ const createTestContext = (domainVerificationEnabled = true) => {
 						}
 					: {},
 			),
-			organization(),
+			organization(organizationOptions),
 		],
 	});
 
@@ -709,4 +713,225 @@ describe("assignOrganizationFromProvider", () => {
 			});
 		},
 	);
+
+	it("enforces organization membershipLimit, hooks, additionalFields, and role normalization", async () => {
+		const beforeAddMember = vi.fn(async ({ member }) => ({
+			data: {
+				...member,
+				department: "sso-auto",
+			},
+		}));
+		const afterAddMember = vi.fn(async () => {});
+
+		const { data, createContext } = createTestContext(false, {
+			membershipLimit: 1,
+			schema: {
+				member: {
+					additionalFields: {
+						source: {
+							type: "string",
+							required: true,
+							defaultValue: "provisioning",
+						},
+						department: {
+							type: "string",
+							required: true,
+						},
+					},
+				},
+			},
+			organizationHooks: {
+				beforeAddMember,
+				afterAddMember,
+			},
+		});
+
+		const org = createOrg();
+		const provider = {
+			...createProvider({ organizationId: org.id }),
+			organizationId: org.id,
+		};
+		const firstUser = createUser({ id: "user-1", email: "one@example.com" });
+		const secondUser = createUser({ id: "user-2", email: "two@example.com" });
+		data.organization.push(org);
+		data.ssoProvider.push(provider);
+		data.user.push(firstUser, secondUser);
+
+		const ctx = (await createContext()) as GenericEndpointContext;
+
+		await assignOrganizationFromProvider(ctx, {
+			user: firstUser,
+			provider,
+			profile: {
+				providerType: "oidc",
+				providerId: provider.providerId,
+				accountId: "acc-1",
+				email: firstUser.email,
+				emailVerified: true,
+			},
+			provisioningOptions: {
+				getRole: async () => " admin , member , admin ",
+			},
+		});
+
+		expect(data.member).toHaveLength(1);
+		expect(data.member[0]).toMatchObject({
+			organizationId: org.id,
+			userId: firstUser.id,
+			role: "admin,member",
+			source: "provisioning",
+			department: "sso-auto",
+		});
+		expect(beforeAddMember).toHaveBeenCalledTimes(1);
+		expect(afterAddMember).toHaveBeenCalledTimes(1);
+
+		// Second user hits membershipLimit (1) without throwing or creating a row.
+		await assignOrganizationFromProvider(ctx, {
+			user: secondUser,
+			provider,
+			profile: {
+				providerType: "oidc",
+				providerId: provider.providerId,
+				accountId: "acc-2",
+				email: secondUser.email,
+				emailVerified: true,
+			},
+		});
+
+		expect(data.member).toHaveLength(1);
+		expect(beforeAddMember).toHaveBeenCalledTimes(1);
+		expect(afterAddMember).toHaveBeenCalledTimes(1);
+	});
+
+	it("skips membership cleanly when beforeAddMember rejects with a 4xx APIError or org is missing", async () => {
+		const beforeAddMember = vi.fn(async () => {
+			throw new APIError("FORBIDDEN", {
+				message: "SSO member blocked by policy",
+			});
+		});
+		const afterAddMember = vi.fn(async () => {});
+
+		const { data, createContext } = createTestContext(false, {
+			organizationHooks: {
+				beforeAddMember,
+				afterAddMember,
+			},
+		});
+
+		const org = createOrg();
+		const provider = {
+			...createProvider({ organizationId: org.id }),
+			organizationId: org.id,
+		};
+		const user = createUser();
+		data.organization.push(org);
+		data.ssoProvider.push(provider);
+		data.user.push(user);
+
+		const ctx = (await createContext()) as GenericEndpointContext;
+
+		await expect(
+			assignOrganizationFromProvider(ctx, {
+				user,
+				provider,
+				profile: {
+					providerType: "oidc",
+					providerId: provider.providerId,
+					accountId: "acc-1",
+					email: user.email,
+					emailVerified: true,
+				},
+			}),
+		).resolves.toBeUndefined();
+		expect(data.member).toHaveLength(0);
+		expect(beforeAddMember).toHaveBeenCalledTimes(1);
+		expect(afterAddMember).not.toHaveBeenCalled();
+
+		// Dangling provider organizationId does not create an orphan member row.
+		await expect(
+			assignOrganizationFromProvider(ctx, {
+				user,
+				provider: {
+					...createProvider({ organizationId: "missing-org" }),
+					organizationId: "missing-org",
+				},
+				profile: {
+					providerType: "oidc",
+					providerId: provider.providerId,
+					accountId: "acc-1",
+					email: user.email,
+					emailVerified: true,
+				},
+			}),
+		).resolves.toBeUndefined();
+		expect(data.member).toHaveLength(0);
+	});
+
+	it("enforces membershipLimit across concurrent SSO assignments", async () => {
+		let enteredHook = 0;
+		let releaseAllEntered: (() => void) | undefined;
+		const allEntered = new Promise<void>((resolve) => {
+			releaseAllEntered = resolve;
+		});
+		let releaseFirstCommitted: (() => void) | undefined;
+		const firstCommitted = new Promise<void>((resolve) => {
+			releaseFirstCommitted = resolve;
+		});
+		const beforeAddMember = vi.fn(async () => {
+			const call = enteredHook++;
+			if (enteredHook === 3) {
+				releaseAllEntered?.();
+			}
+			await allEntered;
+			if (call > 0) {
+				await firstCommitted;
+			}
+		});
+		const afterAddMember = vi.fn(async () => {
+			releaseFirstCommitted?.();
+		});
+		const { data, createContext } = createTestContext(false, {
+			membershipLimit: 1,
+			organizationHooks: {
+				beforeAddMember,
+				afterAddMember,
+			},
+		});
+
+		const org = createOrg();
+		const provider = {
+			...createProvider({ organizationId: org.id }),
+			organizationId: org.id,
+		};
+		const users = [
+			createUser({ id: "user-1", email: "u1@example.com" }),
+			createUser({ id: "user-2", email: "u2@example.com" }),
+			createUser({ id: "user-3", email: "u3@example.com" }),
+		];
+		data.organization.push(org);
+		data.ssoProvider.push(provider);
+		data.user.push(...users);
+
+		const ctx = (await createContext()) as GenericEndpointContext;
+
+		await Promise.all(
+			users.map((user, index) =>
+				assignOrganizationFromProvider(ctx, {
+					user,
+					provider,
+					profile: {
+						providerType: "oidc",
+						providerId: provider.providerId,
+						accountId: `acc-${index}`,
+						email: user.email,
+						emailVerified: true,
+					},
+				}),
+			),
+		);
+
+		expect(beforeAddMember).toHaveBeenCalledTimes(3);
+		expect(afterAddMember).toHaveBeenCalledTimes(1);
+		expect(data.member).toHaveLength(1);
+	});
 });

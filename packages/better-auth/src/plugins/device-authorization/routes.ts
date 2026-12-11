@@ -398,8 +398,6 @@ Follow [rfc8628#section-3.2](https://datatracker.ietf.org/doc/html/rfc8628#secti
 						userCode,
 					);
 
-				ctx.setHeader("Cache-Control", "no-store");
-				ctx.setHeader("Pragma", "no-cache");
 				return ctx.json({
 					device_code: deviceCode,
 					user_code: userCode,
@@ -726,8 +724,6 @@ Follow [rfc8628#section-3.4](https://datatracker.ietf.org/doc/html/rfc8628#secti
 
 			ctx.context.setNewSession({ session, user });
 
-			ctx.setHeader("Cache-Control", "no-store");
-			ctx.setHeader("Pragma", "no-cache");
 			return ctx.json({
 				access_token: session.token,
 				token_type: "Bearer",

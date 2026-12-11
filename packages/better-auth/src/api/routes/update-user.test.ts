@@ -1,9 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
+import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAuthClient } from "../../client";
 import { inferAdditionalFields } from "../../client/plugins";
 import { getTestInstance } from "../../test-utils/test-instance";
 import type { Account, BetterAuthOptions, Session } from "../../types";
+import { createEmailVerificationToken } from "./email-verification";
 
 describe("updateUser", () => {
 	it("should update the user's name", async () => {
@@ -1096,9 +1098,13 @@ describe("delete user when a database statement fails", () => {
 		for (const spy of spies.splice(0)) spy.mockRestore();
 	});
 
-	async function deleteUserWithFailingStatement(failing: string | null) {
+	async function deleteUserWithFailingStatement(
+		failing: string | null,
+		extraOptions: Partial<BetterAuthOptions> = {},
+	) {
 		const { auth, client, db, signInWithTestUser } = await getTestInstance({
 			user: { deleteUser: { enabled: true } },
+			...extraOptions,
 		});
 		const { user, headers } = await signInWithTestUser();
 		const sessionsBefore = await db.findMany({
@@ -1122,6 +1128,7 @@ describe("delete user when a database statement fails", () => {
 			});
 		spies.push(spy);
 		const response = await client.deleteUser({ fetchOptions: { headers } });
+		spy.mockRestore();
 		return {
 			failed,
 			response,
@@ -1156,7 +1163,28 @@ describe("delete user when a database statement fails", () => {
 
 	it("fails and deletes nothing when the account lookup fails", async () => {
 		const result = await deleteUserWithFailingStatement(
-			'select "primary".* from (select * from "account" where "account"."userId" = ? limit ?) as "primary"',
+			'select "primary".* from (select * from "account" where "account"."userId" = ? order by "id" asc limit ? offset ?) as "primary" order by "id" asc',
+			{
+				databaseHooks: {
+					account: {
+						delete: {
+							after: async () => {},
+						},
+					},
+				},
+			},
+		);
+
+		expect(result.failed).toBe(true);
+		expect(result.response.error?.status).toBe(500);
+		expect(result.user).not.toBeNull();
+		expect(result.sessions).toHaveLength(result.sessionCount);
+		expect(result.accounts).toHaveLength(1);
+	});
+
+	it("fails and deletes nothing when the account delete fails", async () => {
+		const result = await deleteUserWithFailingStatement(
+			'delete from "account" where "account"."userId" = ?',
 		);
 
 		expect(result.failed).toBe(true);
@@ -1735,5 +1763,664 @@ describe("change-email token binding", async () => {
 		});
 		expect(res.error?.status).toBe(401);
 		expect(await emailOf(user.userId)).toBe(`owner-${suffix}@example.com`);
+	});
+});
+
+describe("updateUser cookie cache refresh from persisted row", () => {
+	const cookieCacheSession = {
+		cookieCache: {
+			enabled: true,
+			maxAge: 300,
+		},
+	} as const;
+
+	const createCookieCacheInstance = (
+		options?: Omit<BetterAuthOptions, "session">,
+		testOptions?: Parameters<typeof getTestInstance>[1],
+	) =>
+		getTestInstance(
+			{
+				session: cookieCacheSession,
+				...options,
+			},
+			testOptions,
+		);
+
+	it("refreshes the cookie cache with the transformed persisted row", async () => {
+		const { client, signInWithTestUser, cookieSetter } =
+			await createCookieCacheInstance({
+				databaseHooks: {
+					user: {
+						update: {
+							async before(user) {
+								return {
+									data: {
+										...user,
+										name: `Persisted:${user.name ?? ""}`,
+									},
+								};
+							},
+						},
+					},
+				},
+			});
+
+		const { headers } = await signInWithTestUser();
+		const res = await client.updateUser({
+			name: "Submitted",
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+
+		expect(res.data?.status).toBe(true);
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(session.data?.user.name).toBe("Persisted:Submitted");
+	});
+
+	it("rejects a vetoed update without updating the cookie cache", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await createCookieCacheInstance({
+				databaseHooks: {
+					user: {
+						update: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			});
+
+		const { headers, user } = await signInWithTestUser();
+		const res = await client.updateUser({
+			name: "Rejected Name",
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_UPDATE_USER.code,
+		});
+
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(session.data?.user.name).toBe(user.name);
+
+		const ctx = await auth.$context;
+		const stored = await ctx.internalAdapter.findUserById(user.id);
+		expect(stored?.name).toBe(user.name);
+	});
+
+	it("refreshes the cookie cache from findUserById when an idempotent update returns null", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await createCookieCacheInstance();
+
+		const { headers, user } = await signInWithTestUser();
+		const ctx = await auth.$context;
+		const updateSpy = vi
+			.spyOn(ctx.adapter, "update")
+			.mockResolvedValueOnce(null);
+
+		const res = await client.updateUser({
+			name: "Unpersisted Body Name",
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+		updateSpy.mockRestore();
+
+		expect(res.data?.status).toBe(true);
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		// Must reflect the persisted DB row, not the unpersisted request body
+		expect(session.data?.user.name).toBe(user.name);
+	});
+
+	it("fails closed when update returns null and the user row no longer exists", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await createCookieCacheInstance();
+
+		const { headers, user } = await signInWithTestUser();
+		const ctx = await auth.$context;
+		const updateSpy = vi
+			.spyOn(ctx.adapter, "update")
+			.mockResolvedValueOnce(null);
+		const findSpy = vi
+			.spyOn(ctx.internalAdapter, "findUserById")
+			.mockResolvedValueOnce(null);
+
+		const res = await client.updateUser({
+			name: "Ghost Update",
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+		updateSpy.mockRestore();
+		findSpy.mockRestore();
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_UPDATE_USER.code,
+		});
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(session.data?.user.name).toBe(user.name);
+	});
+
+	it("rejects immediate changeEmail when user.update.before vetoes without updating cookie or emailing", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth, client, cookieSetter } = await createCookieCacheInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+				emailVerification: {
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					user: {
+						update: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const originalEmail = "unverified-veto@example.com";
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: originalEmail,
+				password: "password123",
+				name: "Unverified User",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const res = await client.changeEmail({
+			newEmail: "blocked-new@example.com",
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_UPDATE_USER.code,
+		});
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(session.data?.user.email).toBe(originalEmail);
+
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail("blocked-new@example.com"),
+		).toBeNull();
+	});
+
+	it("rejects setPassword when account.create.before vetoes", async () => {
+		let vetoAccountCreate = false;
+		const { auth, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				account: {
+					create: {
+						async before(account) {
+							if (vetoAccountCreate && account.providerId === "credential") {
+								return false;
+							}
+						},
+					},
+				},
+			},
+		});
+
+		const { headers, user } = await signInWithTestUser();
+		const ctx = await auth.$context;
+		await ctx.adapter.delete({
+			model: "account",
+			where: [
+				{ field: "userId", value: user.id },
+				{ field: "providerId", value: "credential" },
+			],
+		});
+		vetoAccountCreate = true;
+
+		await expect(
+			auth.api.setPassword({
+				body: { newPassword: "new-password-123" },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: { code: BASE_ERROR_CODES.FAILED_TO_UPDATE_USER.code },
+		});
+
+		const credential = await ctx.internalAdapter.findCredentialAccount(user.id);
+		expect(credential).toBeNull();
+	});
+
+	it("uses the hook-transformed persisted email for cookie cache and verification email in immediate changeEmail", async () => {
+		const sent: Array<{ email: string; token: string }> = [];
+		const { client, cookieSetter } = await createCookieCacheInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+				emailVerification: {
+					async sendVerificationEmail({ user, token }) {
+						sent.push({ email: user.email, token });
+					},
+				},
+				databaseHooks: {
+					user: {
+						update: {
+							async before(user) {
+								if (typeof user.email === "string") {
+									return {
+										data: {
+											...user,
+											email: `canonical+${user.email}`,
+										},
+									};
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "unverified-transform@example.com",
+				password: "password123",
+				name: "Transform User",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const res = await client.changeEmail({
+			newEmail: "requested@example.com",
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+
+		expect(res.data?.status).toBe(true);
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(session.data?.user.email).toBe("canonical+requested@example.com");
+		expect(sent).toHaveLength(1);
+		expect(sent[0]?.email).toBe("canonical+requested@example.com");
+
+		const verifyRes = await client.verifyEmail({
+			query: { token: sent[0]!.token },
+		});
+		expect(verifyRes.data?.status).toBe(true);
+	});
+
+	it("rejects immediate changeEmail when adapter.update returns null and stored email did not change", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth, client, cookieSetter } = await createCookieCacheInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+				emailVerification: {
+					sendVerificationEmail,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const originalEmail = "unverified-noop@example.com";
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: originalEmail,
+				password: "password123",
+				name: "Noop User",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const ctx = await auth.$context;
+		const updateSpy = vi
+			.spyOn(ctx.adapter, "update")
+			.mockResolvedValueOnce(null);
+
+		const res = await client.changeEmail({
+			newEmail: "never-applied@example.com",
+			fetchOptions: {
+				headers,
+				onSuccess: cookieSetter(headers),
+			},
+		});
+		updateSpy.mockRestore();
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_UPDATE_USER.code,
+		});
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(session.data?.user.email).toBe(originalEmail);
+	});
+
+	it("supports DB-less stateless updateUser with hook transformations and vetoes", async () => {
+		let vetoUpdate = false;
+		const { createAuthEndpoint } = await import("@better-auth/core/api");
+		const { betterAuth } = await import("../../index");
+		const { setSessionCookie } = await import("../../cookies");
+		const now = new Date();
+		const sessionUser = {
+			id: "stateless-user-1",
+			email: "stateless@example.com",
+			name: "Initial Stateless",
+			emailVerified: true,
+			image: null,
+			createdAt: now,
+			updatedAt: now,
+		};
+		const sessionRecord = {
+			id: "stateless-session-1",
+			token: "stateless-session-token-1",
+			userId: sessionUser.id,
+			expiresAt: new Date(Date.now() + 60_000),
+			createdAt: now,
+			updatedAt: now,
+		};
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			secret: "stateless-update-user-test-secret-0123456789",
+			session: cookieCacheSession,
+			plugins: [
+				{
+					id: "seed-stateless-session",
+					endpoints: {
+						seedStatelessSession: createAuthEndpoint(
+							"/seed-stateless-session",
+							{ method: "POST" },
+							async (ctx) => {
+								await setSessionCookie(ctx, {
+									session: sessionRecord,
+									user: sessionUser,
+								});
+								return ctx.json({ ok: true });
+							},
+						),
+					},
+				},
+			],
+			databaseHooks: {
+				user: {
+					update: {
+						async before(user) {
+							if (vetoUpdate) {
+								return false;
+							}
+							return {
+								data: {
+									...user,
+									name: `Stateless:${user.name ?? ""}`,
+								},
+							};
+						},
+					},
+				},
+			},
+		});
+
+		const cookieJar = new Map<string, string>();
+		const applySetCookies = (headers: Headers) => {
+			for (const header of headers.getSetCookie()) {
+				const pair = header.split(";")[0];
+				if (!pair) continue;
+				const eqIdx = pair.indexOf("=");
+				if (eqIdx === -1) continue;
+				cookieJar.set(pair.slice(0, eqIdx), pair.slice(eqIdx + 1));
+			}
+		};
+		const buildCookieHeader = () =>
+			Array.from(cookieJar.entries())
+				.map(([k, v]) => `${k}=${v}`)
+				.join("; ");
+
+		// Seed stateless session cookies (user row is intentionally absent from memoryAdapter)
+		const seedRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/seed-stateless-session", {
+				method: "POST",
+			}),
+		);
+		expect(seedRes.status).toBe(200);
+		applySetCookies(seedRes.headers);
+
+		// Normal stateless update succeeds and reflects user.update.before transformation
+		const okRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/update-user", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: buildCookieHeader(),
+				},
+				body: JSON.stringify({ name: "Updated" }),
+			}),
+		);
+		expect(okRes.status).toBe(200);
+		applySetCookies(okRes.headers);
+
+		const sessionAfterOk = await auth.api.getSession({
+			headers: new Headers({ cookie: buildCookieHeader() }),
+		});
+		expect(sessionAfterOk?.user.name).toBe("Stateless:Updated");
+
+		// Vetoed stateless update rejects and leaves cookie unchanged
+		vetoUpdate = true;
+		const vetoRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/update-user", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: buildCookieHeader(),
+				},
+				body: JSON.stringify({ name: "Vetoed" }),
+			}),
+		);
+		expect(vetoRes.status).toBe(400);
+		const sessionAfterVeto = await auth.api.getSession({
+			headers: new Headers({ cookie: buildCookieHeader() }),
+		});
+		expect(sessionAfterVeto?.user.name).toBe("Stateless:Updated");
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc2606.html#section-2
+ * @see https://www.rfc-editor.org/rfc/rfc6761.html#section-6.4
+ */
+describe("change-email reserved placeholder email guard", async () => {
+	it("rejects changing email to a reserved placeholder domain without updating user or sending mail", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+				emailVerification: {
+					sendVerificationEmail,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		const originalEmail = "real-user@example.com";
+		await client.signUp.email(
+			{
+				email: originalEmail,
+				password: "password123",
+				name: "Real User",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const res = await client.changeEmail({
+			newEmail: "user@discord.placeholder.invalid",
+			fetchOptions: { headers },
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.INVALID_EMAIL.code,
+		});
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail(
+				"user@discord.placeholder.invalid",
+			),
+		).toBeNull();
+		const session = await client.getSession({ fetchOptions: { headers } });
+		expect(session.data?.user.email).toBe(originalEmail);
+	});
+
+	it("allows a user with an internal placeholder email to change to a normal email", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const passwordHash = await ctx.password.hash("password123");
+		const placeholderEmail = "roblox-user-1@roblox.placeholder.invalid";
+		const user = await ctx.internalAdapter.createUser(
+			{
+				email: placeholderEmail,
+				name: "Roblox User",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+		await ctx.internalAdapter.linkAccount({
+			userId: user.id,
+			providerId: "credential",
+			accountId: user.id,
+			password: passwordHash,
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: placeholderEmail,
+				password: "password123",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const res = await client.changeEmail({
+			newEmail: "upgraded@example.com",
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+
+		expect(res.error).toBeNull();
+		expect(res.data?.status).toBe(true);
+		const updated = await ctx.internalAdapter.findUserById(user.id);
+		expect(updated?.email).toBe("upgraded@example.com");
+	});
+
+	it("rejects redeeming a change-email verification token targeting a reserved placeholder email", async () => {
+		const { auth, client } = await getTestInstance(
+			{
+				user: {
+					changeEmail: { enabled: true },
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				email: "existing@example.com",
+				name: "Existing User",
+				emailVerified: true,
+			},
+			{ method: "test" },
+		);
+
+		const token = await createEmailVerificationToken(
+			ctx.secret,
+			user.email,
+			"user@roblox.placeholder.invalid",
+			60,
+			{
+				requestType: "change-email-verification",
+				userId: user.id,
+			},
+		);
+
+		const res = await client.verifyEmail({
+			query: { token },
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 401,
+			code: BASE_ERROR_CODES.INVALID_EMAIL.code,
+		});
+		const persisted = await ctx.internalAdapter.findUserById(user.id);
+		expect(persisted?.email).toBe("existing@example.com");
 	});
 });
