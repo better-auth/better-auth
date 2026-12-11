@@ -25,8 +25,10 @@ export function parseEnvelope(
 	const firstSep = ENVELOPE_PREFIX.length;
 	const secondSep = data.indexOf("$", firstSep);
 	if (secondSep === -1) return null;
-	const version = parseInt(data.slice(firstSep, secondSep), 10);
-	if (!Number.isInteger(version) || version < 0) return null;
+	const rawVersion = data.slice(firstSep, secondSep);
+	if (!/^(?:0|[1-9]\d*)$/.test(rawVersion)) return null;
+	const version = Number(rawVersion);
+	if (!Number.isSafeInteger(version)) return null;
 	const ciphertext = data.slice(secondSep + 1);
 	return { version, ciphertext };
 }

@@ -77,6 +77,53 @@ describe("decryptOAuthToken", () => {
 		const result = await decryptOAuthToken(oddLengthToken, ctx);
 		expect(result).toBe(oddLengthToken);
 	});
+
+	it.each([
+		["32-char lowercase hex", "a".repeat(32)],
+		["40-char lowercase hex", "0123456789abcdef0123456789abcdef01234567"],
+		["64-char lowercase hex", "f".repeat(64)],
+		["80-char lowercase hex", "0".repeat(80)],
+		["uppercase hex above 82 chars", "A".repeat(96)],
+		["non-envelope $ba$ prefix", "$ba$custom-token"],
+		["malformed $ba$ version", "$ba$1abc$" + "a".repeat(82)],
+	])(
+		"should handle migration: plaintext %s token is returned as-is when encryption is enabled",
+		async (_label, plainToken) => {
+			const ctx = createMockContext(true);
+			const result = await decryptOAuthToken(plainToken, ctx);
+			expect(result).toBe(plainToken);
+		},
+	);
+
+	it("should decrypt a 1-byte encrypted token (82 hex chars)", async () => {
+		const ctx = createMockContext(true);
+		const encrypted = (await setTokenUtil("x", ctx)) as string;
+		expect(encrypted).toHaveLength(82);
+		expect(await decryptOAuthToken(encrypted, ctx)).toBe("x");
+	});
+
+	it("should fail closed when a valid ciphertext or versioned envelope cannot be decrypted", async () => {
+		const ctx = createMockContext(true);
+		const corruptedBareHex = "a".repeat(82);
+		await expect(decryptOAuthToken(corruptedBareHex, ctx)).rejects.toThrow();
+
+		const versionedCtx = {
+			secret: "secret-v1-at-least-32-chars-long!",
+			secretConfig: {
+				keys: new Map([[1, "secret-v1-at-least-32-chars-long!"]]),
+				currentVersion: 1,
+			},
+			options: {
+				account: {
+					encryptOAuthTokens: true,
+				},
+			},
+		} as unknown as AuthContext;
+		const unknownVersionEnvelope = `$ba$99$${"a".repeat(82)}`;
+		await expect(
+			decryptOAuthToken(unknownVersionEnvelope, versionedCtx),
+		).rejects.toThrow(/Secret version 99 not found/);
+	});
 });
 
 /**

@@ -24,7 +24,10 @@ import { parseAccountOutput } from "../../db/schema";
 import { resolveOAuthAccountFields } from "../../oauth2/account-fields";
 import { resolveOAuthAccountKeyForAPI } from "../../oauth2/account-key";
 import { missingEmailLogMessage } from "../../oauth2/errors";
-import { hasMismatchedIdTokenSubject } from "../../oauth2/id-token-subject";
+import {
+	hasMismatchedIdTokenSubject,
+	hasMismatchedRefreshedIdTokenSubject,
+} from "../../oauth2/id-token-subject";
 import { applyUpdateUserInfoOnLink } from "../../oauth2/link-account";
 import { generateIdTokenNonce, generateState } from "../../oauth2/state";
 import {
@@ -299,6 +302,15 @@ export const linkSocialAccount = createAuthEndpoint(
 				accessToken: c.body.idToken.accessToken,
 				refreshToken: c.body.idToken.refreshToken,
 			};
+			if (c.body.idToken.refreshToken) {
+				c.context.logger.warn(
+					"Ignoring client-submitted refreshToken during ID-token linking because its subject cannot be verified; use the OAuth redirect flow to store refresh tokens.",
+					{ provider: provider.id },
+				);
+			}
+			const persistedAccessToken = provider.getUserInfoFromIdToken
+				? undefined
+				: c.body.idToken.accessToken;
 			const linkingUserInfo = provider.getUserInfoFromIdToken
 				? await provider.getUserInfoFromIdToken(token)
 				: await provider.getUserInfo(oauthTokens);
@@ -354,15 +366,8 @@ export const linkSocialAccount = createAuthEndpoint(
 					Object.entries({
 						...accountFields,
 						providerId: provider.id,
-						accessToken: await setTokenUtil(
-							c.body.idToken.accessToken,
-							c.context,
-						),
+						accessToken: await setTokenUtil(persistedAccessToken, c.context),
 						idToken: await setTokenUtil(token, c.context),
-						refreshToken: await setTokenUtil(
-							c.body.idToken.refreshToken,
-							c.context,
-						),
 					}).filter(([_, value]) => value !== undefined),
 				);
 				await c.context.internalAdapter.updateAccount(
@@ -425,15 +430,8 @@ export const linkSocialAccount = createAuthEndpoint(
 					...accountFields,
 					userId: session.user.id,
 					...accountKey,
-					accessToken: await setTokenUtil(
-						c.body.idToken.accessToken,
-						c.context,
-					),
+					accessToken: await setTokenUtil(persistedAccessToken, c.context),
 					idToken: await setTokenUtil(token, c.context),
-					refreshToken: await setTokenUtil(
-						c.body.idToken.refreshToken,
-						c.context,
-					),
 				});
 			} catch {
 				throw APIError.from("EXPECTATION_FAILED", {
@@ -676,6 +674,27 @@ async function resolveUserAccount(
 	throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.ACCOUNT_NOT_FOUND);
 }
 
+async function assertRefreshedIdTokenSubject(
+	ctx: GenericEndpointContext,
+	account: Account,
+	refreshedIdToken: string | undefined,
+) {
+	if (!refreshedIdToken || !account.idToken) {
+		return;
+	}
+	const storedIdToken = await decryptOAuthToken(account.idToken, ctx.context);
+	if (hasMismatchedRefreshedIdTokenSubject(storedIdToken, refreshedIdToken)) {
+		ctx.context.logger.error(
+			"Refusing refreshed OAuth tokens because the returned ID token subject does not match the linked account",
+			{
+				providerId: account.providerId,
+				accountId: account.id,
+			},
+		);
+		throw new Error("Refreshed ID token subject mismatch");
+	}
+}
+
 /**
  * Fetches a currently-valid access token for a user's provider account,
  * refreshing and persisting it when it is within five seconds of expiry.
@@ -741,6 +760,7 @@ async function getValidAccessToken(
 				ctx.context,
 			);
 			newTokens = await provider.refreshAccessToken(refreshToken, ctx);
+			await assertRefreshedIdTokenSubject(ctx, account, newTokens?.idToken);
 			const updatedData = {
 				accessToken: await setTokenUtil(newTokens?.accessToken, ctx.context),
 				accessTokenExpiresAt: newTokens?.accessTokenExpiresAt,
@@ -791,7 +811,7 @@ async function getValidAccessToken(
 			accessTokenExpiresAt,
 			scopes: parseStoredScopes(account.scope),
 			idToken:
-				newTokens?.idToken ??
+				newTokens?.idToken ||
 				(account.idToken
 					? await decryptOAuthToken(account.idToken, ctx.context)
 					: undefined),
@@ -945,6 +965,7 @@ export const refreshToken = createAuthEndpoint(
 				decryptedRefreshToken,
 				ctx,
 			);
+			await assertRefreshedIdTokenSubject(ctx, account, tokens.idToken);
 
 			const resolvedRefreshToken = tokens.refreshToken
 				? await setTokenUtil(tokens.refreshToken, ctx.context)

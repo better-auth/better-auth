@@ -1,10 +1,14 @@
 import type { AccountKey } from "@better-auth/core/db";
+import { logger } from "@better-auth/core/env";
 import {
 	APIError,
 	BASE_ERROR_CODES,
 	BetterAuthError,
 } from "@better-auth/core/error";
 import type { OAuth2Tokens, OAuthProvider } from "@better-auth/core/oauth2";
+
+const UNSAFE_NUMERIC_SUBJECT_REASON =
+	"OAuth provider returned an unsafe numeric account subject. Distinct large JSON numbers round to the same JavaScript number and can collide across accounts; configure `accountSubject` to return a string subject field instead.";
 
 /**
  * Exposes a provider-declared profile as the raw claim record used by
@@ -25,19 +29,30 @@ export async function resolveOAuthAccountKey<Profile extends object>(
 ): Promise<AccountKey> {
 	const accountKeyContext = { tokens, profile };
 	const accountSubject = provider.accountSubject;
-	const resolvedSubject = await accountSubject(accountKeyContext);
-	const accountId = String(resolvedSubject);
+	const resolvedSubject: unknown = await accountSubject(accountKeyContext);
+	if (typeof resolvedSubject === "number") {
+		if (!Number.isSafeInteger(resolvedSubject)) {
+			logger.error(UNSAFE_NUMERIC_SUBJECT_REASON, { providerId: provider.id });
+			throw new BetterAuthError("OAUTH_ACCOUNT_SUBJECT_INVALID", {
+				cause: UNSAFE_NUMERIC_SUBJECT_REASON,
+			});
+		}
+		return { providerId: provider.id, accountId: String(resolvedSubject) };
+	}
+	if (typeof resolvedSubject !== "string") {
+		throw new BetterAuthError("OAUTH_ACCOUNT_SUBJECT_INVALID", {
+			cause: `OAuth provider "${provider.id}" returned an unsupported account subject type (${typeof resolvedSubject}); return a non-empty string or safe integer.`,
+		});
+	}
 	if (
-		(typeof resolvedSubject === "number" &&
-			!Number.isFinite(resolvedSubject)) ||
-		accountId.trim().length === 0 ||
-		accountId === "undefined" ||
-		accountId === "null"
+		resolvedSubject.trim().length === 0 ||
+		resolvedSubject === "undefined" ||
+		resolvedSubject === "null"
 	) {
 		throw new BetterAuthError("OAUTH_ACCOUNT_SUBJECT_INVALID");
 	}
 
-	return { providerId: provider.id, accountId };
+	return { providerId: provider.id, accountId: resolvedSubject };
 }
 
 /**
@@ -54,7 +69,18 @@ export async function resolveOAuthAccountKeyForAPI<Profile extends object>(
 ): Promise<AccountKey> {
 	try {
 		return await resolveOAuthAccountKey(provider, tokens, profile);
-	} catch {
+	} catch (error) {
+		if (
+			!(
+				error instanceof BetterAuthError &&
+				error.cause === UNSAFE_NUMERIC_SUBJECT_REASON
+			)
+		) {
+			logger.error("Unable to derive provider account identity", {
+				providerId: provider.id,
+				error,
+			});
+		}
 		throw APIError.from(
 			"UNAUTHORIZED",
 			BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO,

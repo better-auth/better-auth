@@ -33,6 +33,9 @@ describe("secret rotation", () => {
 
 		it("parseEnvelope rejects non-integer version", () => {
 			expect(parseEnvelope("$ba$abc$abcdef")).toBeNull();
+			expect(parseEnvelope("$ba$1abc$abcdef")).toBeNull();
+			expect(parseEnvelope("$ba$01$abcdef")).toBeNull();
+			expect(parseEnvelope("$ba$9007199254740992$abcdef")).toBeNull();
 		});
 
 		it("formatEnvelope produces correct format", () => {
