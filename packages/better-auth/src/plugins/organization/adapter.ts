@@ -972,8 +972,8 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			const adapter = await getCurrentAdapter(baseAdapter);
 			const result = await adapter.findOne<
 				InferOrganization<O, false> & {
-					invitation: InferInvitation<O>[];
-					member: InferMember<O>[];
+					invitation: InferInvitation<O, false>[];
+					member: InferMember<O, false>[];
 					team: InferTeam<O>[] | undefined;
 				}
 			>({
