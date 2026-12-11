@@ -53,6 +53,7 @@ describe("rate-limiter", async () => {
 
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11463
+	 * @see https://github.com/better-auth/better-auth/issues/13340
 	 */
 	it("should send JSON content type for rate limit responses", async () => {
 		const { auth } = await getTestInstance(
@@ -72,6 +73,7 @@ describe("rate-limiter", async () => {
 		expect(limited.headers.get("content-type")).toBe("application/json");
 		expect(limited.headers.get("x-retry-after")).toBeTruthy();
 		expect(await limited.json()).toEqual({
+			code: "RATE_LIMIT_EXCEEDED",
 			message: "Too many requests. Please try again later.",
 		});
 	});
