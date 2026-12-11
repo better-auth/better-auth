@@ -89,7 +89,9 @@ export const hasActiveTransaction = async (): Promise<boolean> => {
  * in an isolated list. When an active transaction is present, staged hooks are
  * appended to the outer transaction's queue only if `fn` resolves; if `fn`
  * throws, staged hooks are discarded (running any `onRollback` handlers)
- * without affecting hooks queued concurrently in the same transaction.
+ * without affecting hooks queued concurrently in the same transaction. Callers
+ * that throw after making writes are responsible for rolling back or deleting
+ * those writes.
  */
 export const runWithDeferredAfterTransactionHooks = async <R>(
 	fn: () => Promise<R> | R,

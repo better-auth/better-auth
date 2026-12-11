@@ -697,6 +697,7 @@ describe("runWithTransaction", () => {
 		await runWithTransaction(adapter, async () => {
 			expect(await hasActiveTransaction()).toBe(true);
 
+			let branchError: unknown;
 			const failingBranch = runWithDeferredAfterTransactionHooks(async () => {
 				await queueAfterTransactionHook(
 					async () => {
@@ -710,7 +711,9 @@ describe("runWithTransaction", () => {
 				);
 				await failedBranchGate;
 				throw new Error("branch failed");
-			}).catch(() => {});
+			}).catch((error) => {
+				branchError = error;
+			});
 
 			await runWithDeferredAfterTransactionHooks(async () => {
 				await queueAfterTransactionHook(async () => {
@@ -720,6 +723,8 @@ describe("runWithTransaction", () => {
 
 			releaseFailedBranch();
 			await failingBranch;
+			expect(branchError).toBeInstanceOf(Error);
+			expect((branchError as Error).message).toBe("branch failed");
 		});
 
 		expect(events).toEqual(["rolled-back", "committed"]);
