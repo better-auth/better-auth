@@ -1699,7 +1699,7 @@ describe("organization dynamic role logical uniqueness", () => {
 		expect(ownerCanDelete.success).toBe(true);
 	});
 
-	it("updates every legacy duplicate role definition on updateOrgRole rename and denies the old role name", async () => {
+	it("removes leftover duplicate role definitions when updateOrgRole renames a role", async () => {
 		const { auth, signInWithTestUser, signInWithUser, db } =
 			await getTestInstance({
 				advanced: { database: { defaultFindManyLimit: 2 } },
@@ -1718,9 +1718,8 @@ describe("organization dynamic role logical uniqueness", () => {
 			body: { name: "Legacy Rename Org", slug: "legacy-rename-org" },
 		});
 
-		const seededIds: string[] = [];
 		for (let i = 0; i < 3; i++) {
-			const row = await db.create<{ id: string }>({
+			await db.create({
 				model: "organizationRole",
 				data: {
 					organizationId: org!.id,
@@ -1729,7 +1728,6 @@ describe("organization dynamic role logical uniqueness", () => {
 					createdAt: new Date(Date.now() + i),
 				},
 			});
-			seededIds.push(row.id);
 		}
 
 		const { user: oldRoleUser } = await auth.api.signUpEmail({
@@ -1772,14 +1770,16 @@ describe("organization dynamic role logical uniqueness", () => {
 			},
 		});
 
-		const remainingOld = await db.findMany({
-			model: "organizationRole",
-			where: [
-				{ field: "organizationId", value: org!.id },
-				{ field: "role", value: "legacy-editor" },
-			],
-		});
-		expect(remainingOld).toHaveLength(0);
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "legacy-editor" },
+				],
+				limit: 10,
+			}),
+		).toHaveLength(0);
 
 		const renamedRows = await db.findMany<{ id: string; permission: string }>({
 			model: "organizationRole",
@@ -1789,14 +1789,11 @@ describe("organization dynamic role logical uniqueness", () => {
 			],
 			limit: 10,
 		});
-		expect(renamedRows.map((row) => row.id).sort()).toEqual(
-			[...seededIds].sort(),
-		);
-		for (const row of renamedRows) {
-			expect(JSON.parse(row.permission)).toEqual({ project: ["read"] });
-		}
+		expect(renamedRows).toHaveLength(1);
+		expect(JSON.parse(renamedRows[0]!.permission)).toEqual({
+			project: ["read"],
+		});
 
-		// Member still assigned the old role name must no longer hold its permissions.
 		expect(
 			(
 				await auth.api.hasPermission({
@@ -1814,7 +1811,6 @@ describe("organization dynamic role logical uniqueness", () => {
 			).success,
 		).toBe(false);
 
-		// Member assigned the new role name gets only the reduced permission.
 		await db.update({
 			model: "member",
 			where: [{ field: "id", value: oldRoleMember!.id }],
@@ -1838,10 +1834,9 @@ describe("organization dynamic role logical uniqueness", () => {
 		).toBe(false);
 	});
 
-	it("updates every legacy duplicate role definition by roleId for both rename and non-rename updates", async () => {
+	it("requires caller permissions before renaming conflicting duplicate roles without supplying permission", async () => {
 		const { auth, signInWithTestUser, signInWithUser, db } =
 			await getTestInstance({
-				advanced: { database: { defaultFindManyLimit: 2 } },
 				plugins: [
 					organization({
 						ac,
@@ -1854,45 +1849,79 @@ describe("organization dynamic role logical uniqueness", () => {
 		const { headers: ownerHeaders } = await signInWithTestUser();
 		const org = await auth.api.createOrganization({
 			headers: ownerHeaders,
-			body: { name: "RoleId Dup Org", slug: "roleid-dup-org" },
+			body: { name: "Conflicted Rename Org", slug: "conflicted-rename-org" },
 		});
 
-		// Case 1: Conflicting duplicates across multiple pages renamed by roleId
-		// without data.permission stay fail-closed.
-		const conflict1 = await db.create<{ id: string }>({
-			model: "organizationRole",
-			data: {
-				organizationId: org!.id,
-				role: "conflicted-old",
-				permission: JSON.stringify({ project: ["read"] }),
-				createdAt: new Date("2025-01-01T00:00:00.000Z"),
-			},
-		});
-		const conflict2 = await db.create<{ id: string }>({
-			model: "organizationRole",
-			data: {
-				organizationId: org!.id,
-				role: "conflicted-old",
-				permission: JSON.stringify({ project: ["delete"] }),
-				createdAt: new Date("2025-01-02T00:00:00.000Z"),
-			},
-		});
-		const conflict3 = await db.create<{ id: string }>({
-			model: "organizationRole",
-			data: {
-				organizationId: org!.id,
-				role: "conflicted-old",
-				permission: JSON.stringify({ project: ["update"] }),
-				createdAt: new Date("2025-01-03T00:00:00.000Z"),
-			},
-		});
-
-		await auth.api.updateOrgRole({
+		await auth.api.createOrgRole({
 			headers: ownerHeaders,
 			body: {
 				organizationId: org!.id,
-				roleId: conflict1.id,
-				data: { roleName: "conflicted-new" },
+				role: "role-manager",
+				permission: { ac: ["update"], project: ["read"] },
+			},
+		});
+
+		const { user: managerUser } = await auth.api.signUpEmail({
+			body: {
+				email: "role-manager@example.com",
+				password: "password123",
+				name: "Role Manager",
+			},
+		});
+		const managerMember = await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: managerUser.id,
+				role: "member",
+			},
+		});
+		await db.update({
+			model: "member",
+			where: [{ field: "id", value: managerMember!.id }],
+			update: { role: "role-manager" },
+		});
+		const { headers: managerHeaders } = await signInWithUser(
+			"role-manager@example.com",
+			"password123",
+		);
+		await auth.api.setActiveOrganization({
+			headers: managerHeaders,
+			body: { organizationId: org!.id },
+		});
+
+		const elevatedRow = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "conflicted-role",
+				permission: JSON.stringify({ project: ["delete"] }),
+				createdAt: new Date("2025-01-01T00:00:00.000Z"),
+			},
+		});
+		await db.create({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "conflicted-role",
+				permission: JSON.stringify({ project: ["read"] }),
+				createdAt: new Date("2025-01-02T00:00:00.000Z"),
+			},
+		});
+
+		await expect(
+			auth.api.updateOrgRole({
+				headers: managerHeaders,
+				body: {
+					organizationId: org!.id,
+					roleId: elevatedRow.id,
+					data: { roleName: "activated-role" },
+				},
+			}),
+		).rejects.toMatchObject({
+			status: "FORBIDDEN",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_UPDATE_A_ROLE
+					.code,
 			},
 		});
 
@@ -1901,238 +1930,46 @@ describe("organization dynamic role logical uniqueness", () => {
 				model: "organizationRole",
 				where: [
 					{ field: "organizationId", value: org!.id },
-					{ field: "role", value: "conflicted-old" },
+					{ field: "role", value: "conflicted-role" },
 				],
-				limit: 10,
+			}),
+		).toHaveLength(2);
+		expect(
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "activated-role" },
+				],
 			}),
 		).toHaveLength(0);
-		expect(
-			(
-				await db.findMany<{ id: string }>({
-					model: "organizationRole",
-					where: [
-						{ field: "organizationId", value: org!.id },
-						{ field: "role", value: "conflicted-new" },
-					],
-					limit: 10,
-				})
-			)
-				.map((row) => row.id)
-				.sort(),
-		).toEqual([conflict1.id, conflict2.id, conflict3.id].sort());
 
-		const { user: memberUser } = await auth.api.signUpEmail({
-			body: {
-				email: "roleid-member@example.com",
-				password: "password123",
-				name: "RoleId Member",
-			},
-		});
-		const member = await auth.api.addMember({
-			body: {
-				organizationId: org!.id,
-				userId: memberUser.id,
-				role: "member",
-			},
-		});
-		const { headers: memberHeaders } = await signInWithUser(
-			"roleid-member@example.com",
-			"password123",
-		);
-		await auth.api.setActiveOrganization({
-			headers: memberHeaders,
-			body: { organizationId: org!.id },
-		});
-
-		// Neither old name nor renamed conflicted role should grant permissions.
-		await db.update({
-			model: "member",
-			where: [{ field: "id", value: member!.id }],
-			update: { role: "conflicted-old" },
-		});
-		expect(
-			(
-				await auth.api.hasPermission({
-					headers: memberHeaders,
-					body: { permissions: { project: ["delete"] } },
-				})
-			).success,
-		).toBe(false);
-
-		await db.update({
-			model: "member",
-			where: [{ field: "id", value: member!.id }],
-			update: { role: "conflicted-new" },
-		});
-		expect(
-			(
-				await auth.api.hasPermission({
-					headers: memberHeaders,
-					body: { permissions: { project: ["read"] } },
-				})
-			).success,
-		).toBe(false);
-		expect(
-			(
-				await auth.api.hasPermission({
-					headers: memberHeaders,
-					body: { permissions: { project: ["delete"] } },
-				})
-			).success,
-		).toBe(false);
-
-		// Case 2: Non-rename permission update by roleId updates all siblings together.
 		await auth.api.updateOrgRole({
 			headers: ownerHeaders,
 			body: {
 				organizationId: org!.id,
-				roleId: conflict2.id,
-				data: { permission: { project: ["read"] } },
+				roleId: elevatedRow.id,
+				data: { roleName: "activated-role" },
 			},
 		});
+
 		expect(
-			(
-				await auth.api.hasPermission({
-					headers: memberHeaders,
-					body: { permissions: { project: ["read"] } },
-				})
-			).success,
-		).toBe(true);
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "conflicted-role" },
+				],
+			}),
+		).toHaveLength(0);
 		expect(
-			(
-				await auth.api.hasPermission({
-					headers: memberHeaders,
-					body: { permissions: { project: ["delete"] } },
-				})
-			).success,
-		).toBe(false);
-	});
-
-	it("reverts every legacy duplicate row when a rename loses a race against a competing target role", async () => {
-		const { auth, signInWithTestUser, db } = await getTestInstance({
-			advanced: { database: { defaultFindManyLimit: 2 } },
-			plugins: [
-				organization({
-					ac,
-					roles: acRoles,
-					dynamicAccessControl: { enabled: true },
-				}),
-			],
-		});
-
-		const { headers } = await signInWithTestUser();
-		const org = await auth.api.createOrganization({
-			headers,
-			body: { name: "Dup Rename Race Org", slug: "dup-rename-race-org" },
-		});
-
-		const dup1 = await db.create<{ id: string }>({
-			model: "organizationRole",
-			data: {
-				organizationId: org!.id,
-				role: "legacy-dup",
-				permission: JSON.stringify({ project: ["read"] }),
-				createdAt: new Date("2025-01-01T00:00:00.000Z"),
-			},
-		});
-		const dup2 = await db.create<{ id: string }>({
-			model: "organizationRole",
-			data: {
-				organizationId: org!.id,
-				role: "legacy-dup",
-				permission: JSON.stringify({ project: ["read"] }),
-				createdAt: new Date("2025-01-02T00:00:00.000Z"),
-			},
-		});
-		const dup3 = await db.create<{ id: string }>({
-			model: "organizationRole",
-			data: {
-				organizationId: org!.id,
-				role: "legacy-dup",
-				permission: JSON.stringify({ project: ["read"] }),
-				createdAt: new Date("2025-01-03T00:00:00.000Z"),
-			},
-		});
-
-		const ctx = await auth.$context;
-		const originalUpdateMany = ctx.adapter.updateMany.bind(ctx.adapter);
-		let renameCalls = 0;
-		let competingId: string | undefined;
-		const spy = vi
-			.spyOn(ctx.adapter, "updateMany")
-			.mockImplementation(async (query) => {
-				if (
-					query.model === "organizationRole" &&
-					(query.update as { role?: string }).role === "claimed-target"
-				) {
-					renameCalls++;
-					if (renameCalls === 2 && !competingId) {
-						const competing = await db.create<{ id: string }>({
-							model: "organizationRole",
-							data: {
-								organizationId: org!.id,
-								role: "claimed-target",
-								permission: JSON.stringify({ project: ["delete"] }),
-								createdAt: new Date(Date.now() + 10_000),
-							},
-						});
-						competingId = competing.id;
-					}
-				}
-				return originalUpdateMany(query);
-			});
-
-		try {
-			await expect(
-				auth.api.updateOrgRole({
-					headers,
-					body: {
-						organizationId: org!.id,
-						roleName: "legacy-dup",
-						data: {
-							roleName: "claimed-target",
-							permission: { project: ["update"] },
-						},
-					},
-				}),
-			).rejects.toMatchObject({
-				status: "BAD_REQUEST",
-				body: {
-					code: ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN.code,
-				},
-			});
-		} finally {
-			spy.mockRestore();
-		}
-
-		expect(renameCalls).toBe(3);
-
-		const restored = await db.findMany<{ id: string; permission: string }>({
-			model: "organizationRole",
-			where: [
-				{ field: "organizationId", value: org!.id },
-				{ field: "role", value: "legacy-dup" },
-			],
-			limit: 10,
-		});
-		expect(restored.map((row) => row.id).sort()).toEqual(
-			[dup1.id, dup2.id, dup3.id].sort(),
-		);
-		for (const row of restored) {
-			expect(JSON.parse(row.permission)).toEqual({ project: ["read"] });
-		}
-
-		const targetRows = await db.findMany<{ id: string; permission: string }>({
-			model: "organizationRole",
-			where: [
-				{ field: "organizationId", value: org!.id },
-				{ field: "role", value: "claimed-target" },
-			],
-		});
-		expect(targetRows).toHaveLength(1);
-		expect(targetRows[0]!.id).toBe(competingId);
-		expect(JSON.parse(targetRows[0]!.permission)).toEqual({
-			project: ["delete"],
-		});
+			await db.findMany({
+				model: "organizationRole",
+				where: [
+					{ field: "organizationId", value: org!.id },
+					{ field: "role", value: "activated-role" },
+				],
+			}),
+		).toHaveLength(1);
 	});
 });

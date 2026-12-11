@@ -6,7 +6,11 @@ import {
 } from "@better-auth/core/context";
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
+import {
+	chunkArray,
+	findAllPages,
+	isUniqueViolation,
+} from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
@@ -26,6 +30,7 @@ import {
 import { orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import {
+	canonicalizePermissions,
 	hasPermission,
 	invalidateOrganizationRoleCache,
 } from "../has-permission";
@@ -1160,33 +1165,11 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 			const previousRoleName = role.role;
-			const defaultPageSize =
-				ctx.context.options.advanced?.database?.defaultFindManyLimit;
-			const matchingRoles = await findAllPages<OrganizationRole>(
-				adapter,
-				{
-					model: "organizationRole",
-					where: [
-						{ field: "organizationId", value: organizationId },
-						{ field: "role", value: previousRoleName },
-					],
-				},
-				{ defaultPageSize },
-			);
-			const seenSnapshotIds = new Set<string>([String(role.id)]);
-			const snapshotRoles: OrganizationRole[] = [role];
-			for (const candidate of matchingRoles) {
-				const key = String(candidate.id);
-				if (seenSnapshotIds.has(key)) continue;
-				seenSnapshotIds.add(key);
-				snapshotRoles.push(candidate);
-			}
-			const snapshots = snapshotRoles.map((row) => ({
-				id: row.id,
-				previousUpdatedAt: row.updatedAt ?? null,
-				previousRawPermission: row.permission as never as string | undefined,
-				rawOriginal: { ...(row as Record<string, unknown>) },
-			}));
+			const previousUpdatedAt = role.updatedAt ?? null;
+			const previousRawPermission = role.permission as never as
+				| string
+				| undefined;
+			const rawOriginalRole = { ...(role as Record<string, unknown>) };
 			role.permission = role.permission
 				? JSON.parse(role.permission as never as string)
 				: undefined;
@@ -1219,6 +1202,7 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 				updateData.permission = newPermission;
 			}
 			let newRoleName: string | undefined;
+			let siblingIds: string[] = [];
 			if (ctx.body.data.roleName) {
 				newRoleName = normalizeRoleName(ctx.body.data.roleName);
 
@@ -1234,6 +1218,68 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					ctx,
 				});
 
+				const defaultPageSize =
+					ctx.context.options.advanced?.database?.defaultFindManyLimit;
+				const matchingRoles = await findAllPages<OrganizationRole>(
+					adapter,
+					{
+						model: "organizationRole",
+						where: [
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", value: previousRoleName },
+						],
+					},
+					{ defaultPageSize },
+				);
+				const siblings = matchingRoles.filter(
+					(candidate) => String(candidate.id) !== String(role.id),
+				);
+				siblingIds = [...new Set(siblings.map((candidate) => candidate.id))];
+				if (siblingIds.length > 0 && !ctx.body.data.permission) {
+					const canonicalSignature = canonicalizePermissions(
+						(role.permission as Record<string, string[]> | undefined) ?? {},
+					);
+					const hasConflictingSibling = siblings.some((candidate) => {
+						try {
+							const parsed: unknown = candidate.permission
+								? JSON.parse(candidate.permission as never as string)
+								: {};
+							if (
+								!parsed ||
+								typeof parsed !== "object" ||
+								Array.isArray(parsed)
+							) {
+								return true;
+							}
+							for (const actions of Object.values(parsed)) {
+								if (
+									!Array.isArray(actions) ||
+									!actions.every((action) => typeof action === "string")
+								) {
+									return true;
+								}
+							}
+							return (
+								canonicalizePermissions(parsed as Record<string, string[]>) !==
+								canonicalSignature
+							);
+						} catch {
+							return true;
+						}
+					});
+					if (hasConflictingSibling && role.permission) {
+						await checkIfMemberHasPermission({
+							ctx,
+							member,
+							options,
+							organizationId,
+							permissionRequired: role.permission as Record<string, string[]>,
+							user,
+							action: "update",
+						});
+					}
+				}
+
 				updateData.role = newRoleName;
 			}
 
@@ -1247,252 +1293,168 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 			};
 			const updateTimestamp = new Date();
 			if (newRoleName !== undefined) {
-				const targetName = newRoleName;
-				const buildRenameRevert = (
-					snap: (typeof snapshots)[number],
-				): Record<string, unknown> => ({
-					role: previousRoleName,
-					updatedAt: snap.previousUpdatedAt,
-				});
-				const buildFullRevert = (
-					snap: (typeof snapshots)[number],
-				): Record<string, unknown> => {
-					const revert = buildRenameRevert(snap);
-					if ("permission" in nonRenameUpdate) {
-						revert.permission = snap.previousRawPermission ?? null;
-					}
-					for (const key of Object.keys(additionalFields)) {
-						revert[key] = snap.rawOriginal[key] ?? null;
-					}
-					return revert;
-				};
-				const buildExpectedValuesGuard = (
-					snap: (typeof snapshots)[number],
-					appliedNonRename: boolean,
-				): Where[] => {
-					if (appliedNonRename && nonRenameUpdate.permission !== undefined) {
-						return [{ field: "permission", value: nonRenameUpdate.permission }];
-					}
-					if (!appliedNonRename && snap.previousRawPermission !== undefined) {
-						return [{ field: "permission", value: snap.previousRawPermission }];
-					}
-					return [];
-				};
-				const revertSnapshots = async (
-					targetAdapter: Pick<DBAdapter, "updateMany">,
-					rowsToRevert: typeof snapshots,
-					getRevertFields: (
-						snap: (typeof snapshots)[number],
-					) => Record<string, unknown>,
-					throwOnError: boolean,
-					getExtraWhere?: (snap: (typeof snapshots)[number]) => Where[],
-				) => {
-					let firstError: unknown;
-					let hasError = false;
-					for (const snap of rowsToRevert) {
-						try {
-							await targetAdapter.updateMany({
-								model: "organizationRole",
-								where: [
-									{ field: "id", value: snap.id },
-									{ field: "organizationId", value: organizationId },
-									{ field: "role", value: targetName },
-									...(getExtraWhere ? getExtraWhere(snap) : []),
-								],
-								update: getRevertFields(snap),
-							});
-						} catch (error) {
-							if (!hasError) {
-								hasError = true;
-								firstError = error;
-							}
-						}
-					}
-					if (throwOnError && hasError) {
-						throw firstError;
-					}
-				};
-
-				// Claim the new name across every snapshotted row first without
-				// mutating permissions or additional fields, so a losing rename race
-				// can revert cleanly without corrupting any row.
-				const renamedSnapshots: typeof snapshots = [];
-				for (let i = 0; i < snapshots.length; i++) {
-					const snap = snapshots[i]!;
-					let updatedCount: number;
-					try {
-						updatedCount = await adapter.updateMany({
+				// Claim the new name on this physical row first without mutating
+				// permissions or additional fields, so a losing rename race can
+				// revert cleanly without corrupting either row.
+				let updatedCount: number;
+				try {
+					updatedCount = await adapter.updateMany({
+						model: "organizationRole",
+						where: [
+							{ field: "id", value: role.id },
+							{ field: "organizationId", value: organizationId },
+							{ field: "role", value: previousRoleName },
+						],
+						update: {
+							role: newRoleName,
+							updatedAt: updateTimestamp,
+						},
+					});
+				} catch (error) {
+					if (
+						isUniqueViolation(error) &&
+						(await hasConflictingRowAfterUniqueViolation(adapter, {
 							model: "organizationRole",
 							where: [
-								{ field: "id", value: snap.id },
 								{ field: "organizationId", value: organizationId },
-								{ field: "role", value: previousRoleName },
+								{ field: "role", value: newRoleName },
 							],
-							update: {
-								role: targetName,
-								updatedAt: updateTimestamp,
-							},
-						});
-					} catch (error) {
-						if (renamedSnapshots.length > 0) {
-							await revertSnapshots(
-								adapter,
-								renamedSnapshots,
-								buildRenameRevert,
-								false,
-							);
-						}
-						if (
-							isUniqueViolation(error) &&
-							(await hasConflictingRowAfterUniqueViolation(adapter, {
-								model: "organizationRole",
-								where: [
-									{ field: "organizationId", value: organizationId },
-									{ field: "role", value: targetName },
-								],
-								excludeId: snap.id,
-							}))
-						) {
-							throw APIError.from(
-								"BAD_REQUEST",
-								ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
-							);
-						}
-						throw error;
+							excludeId: role.id,
+						}))
+					) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
+						);
 					}
-					if (updatedCount === 0) {
-						if (i === 0) {
-							throw APIError.from(
-								"BAD_REQUEST",
-								ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
-							);
-						}
-						continue;
-					}
-					renamedSnapshots.push(snap);
+					throw error;
+				}
+				if (updatedCount === 0) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+					);
 				}
 
-				const renamedIds = new Set(renamedSnapshots.map((s) => String(s.id)));
-				const hasCompetingTarget = async (
-					targetAdapter: Pick<DBAdapter, "findMany">,
-				) => {
-					if (renamedSnapshots.length === 1) {
-						return hasOtherRow(targetAdapter, {
-							model: "organizationRole",
-							where: [
-								{ field: "organizationId", value: organizationId },
-								{ field: "role", value: targetName },
-							],
-							id: renamedSnapshots[0]!.id,
-						});
-					}
-					const rows = await findAllPages<{ id: string }>(
-						targetAdapter,
-						{
-							model: "organizationRole",
-							where: [
-								{ field: "organizationId", value: organizationId },
-								{ field: "role", value: targetName },
-							],
-						},
-						{ defaultPageSize },
-					);
-					return rows.some((row) => !renamedIds.has(String(row.id)));
-				};
+				const targetName = newRoleName;
 				const reconcileRename = async (
 					targetAdapter: Pick<DBAdapter, "findMany" | "updateMany">,
-					getRevertFields: (
-						snap: (typeof snapshots)[number],
-					) => Record<string, unknown>,
+					revertFields: Record<string, unknown>,
 				) => {
-					if (await hasCompetingTarget(targetAdapter)) {
-						await revertSnapshots(
-							targetAdapter,
-							renamedSnapshots,
-							getRevertFields,
-							true,
-						);
-						await invalidateOrganizationRoleCache(ctx, options, organizationId);
+					if (
+						await hasOtherRow(targetAdapter, {
+							model: "organizationRole",
+							where: [
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: targetName },
+							],
+							id: role.id,
+						})
+					) {
+						await targetAdapter.updateMany({
+							model: "organizationRole",
+							where: [
+								{ field: "id", value: role.id },
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: targetName },
+							],
+							update: revertFields,
+						});
 						throw APIError.from(
 							"BAD_REQUEST",
 							ORGANIZATION_ERROR_CODES.ROLE_NAME_IS_ALREADY_TAKEN,
 						);
 					}
 				};
-				await reconcileRename(adapter, buildRenameRevert);
+				const renameRevert: Record<string, unknown> = {
+					role: previousRoleName,
+					updatedAt: previousUpdatedAt,
+				};
+				await reconcileRename(adapter, renameRevert);
 
 				if (Object.keys(nonRenameUpdate).length > 0) {
-					const updatedNonRenameIds = new Set<string>();
-					for (let i = 0; i < renamedSnapshots.length; i++) {
-						const snap = renamedSnapshots[i]!;
-						let nonRenameUpdated: number;
+					let nonRenameUpdated: number;
+					try {
+						nonRenameUpdated = await adapter.updateMany({
+							model: "organizationRole",
+							where: [
+								{ field: "id", value: role.id },
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: newRoleName },
+							],
+							update: nonRenameUpdate,
+						});
+					} catch (updateError) {
 						try {
-							nonRenameUpdated = await adapter.updateMany({
+							await adapter.updateMany({
 								model: "organizationRole",
 								where: [
-									{ field: "id", value: snap.id },
+									{ field: "id", value: role.id },
 									{ field: "organizationId", value: organizationId },
-									{ field: "role", value: targetName },
+									{ field: "role", value: newRoleName },
 								],
-								update: nonRenameUpdate,
+								update: renameRevert,
 							});
-						} catch (updateError) {
-							await revertSnapshots(
-								adapter,
-								renamedSnapshots,
-								(s) =>
-									updatedNonRenameIds.has(String(s.id))
-										? buildFullRevert(s)
-										: buildRenameRevert(s),
-								false,
-								(s) =>
-									buildExpectedValuesGuard(
-										s,
-										updatedNonRenameIds.has(String(s.id)),
-									),
+						} catch {}
+						throw updateError;
+					}
+					if (nonRenameUpdated === 0) {
+						const stillAtTarget = await adapter.findOne<OrganizationRole>({
+							model: "organizationRole",
+							where: [
+								{ field: "id", value: role.id },
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: newRoleName },
+							],
+						});
+						if (!stillAtTarget) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
 							);
-							throw updateError;
 						}
-						if (nonRenameUpdated === 0) {
-							const stillAtTarget = await adapter.findOne<OrganizationRole>({
+					}
+				}
+				const postCommitRevert: Record<string, unknown> = {
+					...renameRevert,
+				};
+				if ("permission" in nonRenameUpdate) {
+					postCommitRevert.permission = previousRawPermission ?? null;
+				}
+				for (const key of Object.keys(additionalFields)) {
+					postCommitRevert[key] = rawOriginalRole[key] ?? null;
+				}
+				if (siblingIds.length > 0) {
+					try {
+						for (const chunk of chunkArray(siblingIds)) {
+							await adapter.deleteMany({
 								model: "organizationRole",
 								where: [
-									{ field: "id", value: snap.id },
 									{ field: "organizationId", value: organizationId },
-									{ field: "role", value: targetName },
+									{ field: "role", value: previousRoleName },
+									{ field: "id", operator: "in", value: chunk },
 								],
 							});
-							if (!stillAtTarget && i === 0) {
-								const otherRenamed = renamedSnapshots.slice(1);
-								if (otherRenamed.length > 0) {
-									await revertSnapshots(
-										adapter,
-										otherRenamed,
-										(s) =>
-											updatedNonRenameIds.has(String(s.id))
-												? buildFullRevert(s)
-												: buildRenameRevert(s),
-										false,
-										(s) =>
-											buildExpectedValuesGuard(
-												s,
-												updatedNonRenameIds.has(String(s.id)),
-											),
-									);
-								}
-								throw APIError.from(
-									"BAD_REQUEST",
-									ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
-								);
-							}
 						}
-						updatedNonRenameIds.add(String(snap.id));
+					} catch (deleteError) {
+						try {
+							await adapter.updateMany({
+								model: "organizationRole",
+								where: [
+									{ field: "id", value: role.id },
+									{ field: "organizationId", value: organizationId },
+									{ field: "role", value: newRoleName },
+								],
+								update: postCommitRevert,
+							});
+						} catch {}
+						throw deleteError;
 					}
 				}
 				if (adapter !== baseAdapter) {
 					await queueAfterTransactionHook(
 						async () => {
-							await reconcileRename(baseAdapter, buildFullRevert);
+							await reconcileRename(baseAdapter, postCommitRevert);
 						},
 						{
 							onError: (error) => {
@@ -1502,48 +1464,24 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					);
 				}
 			} else {
-				// Scoped by snapshotted IDs + organization + resolved role name in a
-				// single statement per chunk (<=90 IDs for D1 parameter limits) so
-				// concurrent non-rename updates cannot interleave row-by-row or touch a
-				// role concurrently re-created under the old name.
-				const snapshotIds = snapshots.map((snap) => snap.id);
-				for (let i = 0; i < snapshotIds.length; i += 90) {
-					const chunk = snapshotIds.slice(i, i + 90);
-					await adapter.updateMany({
-						model: "organizationRole",
-						where: [
-							chunk.length === 1
-								? {
-										field: "id",
-										value: chunk[0]!,
-										operator: "eq",
-										connector: "AND",
-									}
-								: {
-										field: "id",
-										value: chunk,
-										operator: "in",
-										connector: "AND",
-									},
-							{
-								field: "organizationId",
-								value: organizationId,
-								operator: "eq",
-								connector: "AND",
-							},
-							{
-								field: "role",
-								value: previousRoleName,
-								operator: "eq",
-								connector: "AND",
-							},
-						],
-						update: {
-							...nonRenameUpdate,
-							updatedAt: updateTimestamp,
+				// Scoped by organization + role: updateMany applies the multi-clause
+				// filter portably, where a multi-clause `update` does not across adapters.
+				await adapter.updateMany({
+					model: "organizationRole",
+					where: [
+						{
+							field: "organizationId",
+							value: organizationId,
+							operator: "eq",
+							connector: "AND",
 						},
-					});
-				}
+						condition,
+					],
+					update: {
+						...nonRenameUpdate,
+						updatedAt: updateTimestamp,
+					},
+				});
 			}
 
 			await invalidateOrganizationRoleCache(ctx, options, organizationId);
