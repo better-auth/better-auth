@@ -357,8 +357,6 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			};
 			const executeSignUp = async () => {
 				const inOuterTransaction = await hasActiveTransaction();
-				const canReturnOpaqueVeto =
-					shouldReturnGenericDuplicateResponse && !inOuterTransaction;
 				try {
 					return await runWithTransaction(ctx.context.adapter, async () => {
 						const dbUser =
@@ -394,6 +392,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						const hash = await ctx.context.password.hash(password);
 						let userHookPassed = false;
 						let provisionalUser: User | undefined;
+						const canReturnOpaqueVeto = () =>
+							shouldReturnGenericDuplicateResponse &&
+							(!provisionalUser || !inOuterTransaction);
 						const createRecords = async () => {
 							const user = await ctx.context.internalAdapter.createUser(
 								{
@@ -411,7 +412,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 								},
 							);
 							if (!user) {
-								if (!userHookPassed && canReturnOpaqueVeto) {
+								if (!userHookPassed && canReturnOpaqueVeto()) {
 									throw OPAQUE_SIGN_UP_VETOED;
 								}
 								throw APIError.from(
@@ -428,7 +429,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 									password: hash,
 								});
 							if (!createdAccount) {
-								if (canReturnOpaqueVeto) {
+								if (canReturnOpaqueVeto()) {
 									throw OPAQUE_SIGN_UP_VETOED;
 								}
 								throw APIError.from(
@@ -462,7 +463,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 								// Under generic-duplicate mode, a gate rejection (403) returns the
 								// same opaque success as an existing email to prevent account
 								// enumeration.
-								if (e.statusCode === 403 && canReturnOpaqueVeto) {
+								if (e.statusCode === 403 && canReturnOpaqueVeto()) {
 									throw OPAQUE_SIGN_UP_VETOED;
 								}
 								throw e;

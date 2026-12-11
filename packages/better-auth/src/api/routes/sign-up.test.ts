@@ -1809,6 +1809,53 @@ describe("opaque sign-up database hook vetoes", () => {
 		expect(await ctx.internalAdapter.findUserByEmail(throwingEmail)).toBeNull();
 		expect(await ctx.internalAdapter.findUserByEmail(responseEmail)).toBeNull();
 	});
+
+	it("returns the generic response for pre-write vetoes and validateUserInfo rejections inside an outer runWithTransaction", async () => {
+		const { runWithTransaction } = await import("@better-auth/core/context");
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true, requireEmailVerification: true },
+				user: {
+					validateUserInfo({ user }) {
+						if (user.email === "nested-blocked@test.com") {
+							return { error: "email_not_allowed" };
+						}
+					},
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							async before(user) {
+								if (user.email === "nested-user-veto@test.com") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		for (const email of [
+			"nested-blocked@test.com",
+			"nested-user-veto@test.com",
+		]) {
+			const res = await runWithTransaction(ctx.adapter, () =>
+				auth.api.signUpEmail({
+					body: {
+						email,
+						password: "password123",
+						name: "Nested Pre-Write",
+					},
+				}),
+			);
+			expect(res.token).toBeNull();
+			expect(res.user.email).toBe(email);
+			expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		}
+	});
 });
 
 describe("sign-up generic response timing, validation, and normalization", async () => {
