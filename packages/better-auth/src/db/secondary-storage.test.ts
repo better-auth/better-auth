@@ -2,7 +2,15 @@ import { runWithTransaction } from "@better-auth/core/context";
 import type { SecondaryStorage, Session } from "@better-auth/core/db";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { memoryAdapter } from "@better-auth/memory-adapter";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import { admin } from "../plugins/admin/admin";
 import { adminClient } from "../plugins/admin/client";
 import { anonymous } from "../plugins/anonymous";
@@ -669,6 +677,46 @@ describe("secondary storage - session cache consistency", () => {
 			if (operation === "update") expect(result).toBeNull();
 			expect(store.has(token)).toBe(false);
 			await expect(internalAdapter.findSession(token)).resolves.toBeNull();
+		},
+	);
+
+	it.each([true, false])(
+		"keeps a signed-out session ended across a pending expiry extension (storage expires keys: %s)",
+		async (expiresKeys) => {
+			const store = new Map<string, string>();
+			const storage = createStringSecondaryStorage(store);
+			const publishing = Promise.withResolvers<string>();
+			const release = Promise.withResolvers<void>();
+			const { auth, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: storage,
+			});
+			const { headers } = await signInWithTestUser();
+			const { session } = (await auth.api.getSession({ headers }))!;
+			const { internalAdapter } = await auth.$context;
+			const oldExpiry = session.expiresAt.getTime();
+			const set = storage.set;
+			vi.spyOn(storage, "set").mockImplementationOnce(
+				async (key, value, ttl) => {
+					publishing.resolve(key);
+					await release.promise;
+					await set(key, value, ttl);
+				},
+			);
+			const refresh = internalAdapter.updateSession(session.token, {
+				expiresAt: new Date(oldExpiry + 60_000),
+			});
+			const publishingKey = await publishing.promise;
+			const clock = vi.spyOn(Date, "now").mockReturnValue(oldExpiry);
+			onTestFinished(() => clock.mockRestore());
+			try {
+				expect(publishingKey).toBe(session.token);
+				if (expiresKeys) store.delete(session.token);
+				expect((await auth.api.signOut({ headers })).success).toBe(true);
+			} finally {
+				release.resolve();
+			}
+			expect(await refresh).toBeNull();
+			expect(await internalAdapter.findSession(session.token)).toBeNull();
 		},
 	);
 

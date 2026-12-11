@@ -97,6 +97,7 @@ type PendingRevocation = {
 };
 
 type TrackedSessionToken = {
+	pendingUpdates: number;
 	userId: string;
 	expiresAt: number;
 	createdAt: number;
@@ -290,29 +291,31 @@ export const createInternalAdapter = (
 		const createdAtMs =
 			typeof createdAt === "number" ? createdAt : new Date(createdAt).getTime();
 		const now = Date.now();
-		if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
-			trackedSessionTokens.delete(token);
-			return;
-		}
+		if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) return;
+		const tracked = Object.assign(
+			trackedSessionTokens.get(token) ?? { pendingUpdates: 0 },
+			{
+				userId,
+				expiresAt: expiresAtMs,
+				createdAt: Number.isFinite(createdAtMs) ? createdAtMs : now,
+				revocation,
+			},
+		);
 		trackedSessionTokens.delete(token);
-		trackedSessionTokens.set(token, {
-			userId,
-			expiresAt: expiresAtMs,
-			createdAt: Number.isFinite(createdAtMs) ? createdAtMs : now,
-			revocation,
-		});
+		trackedSessionTokens.set(token, tracked);
 		if (trackedSessionTokens.size > MAX_TRACKED_SESSION_TOKENS) {
 			const oldestKey = trackedSessionTokens.keys().next().value;
 			if (oldestKey !== undefined) {
 				trackedSessionTokens.delete(oldestKey);
 			}
 		}
+		return tracked;
 	}
 
 	function getTrackedSessionToken(token: string) {
 		const entry = trackedSessionTokens.get(token);
 		if (!entry) return null;
-		if (entry.expiresAt <= Date.now()) {
+		if (entry.pendingUpdates === 0 && entry.expiresAt <= Date.now()) {
 			trackedSessionTokens.delete(token);
 			return null;
 		}
@@ -340,10 +343,7 @@ export const createInternalAdapter = (
 		const now = Date.now();
 		const expiresAt = new Date(session.expiresAt).getTime();
 		const ttl = getSessionTTLSeconds(expiresAt, now);
-		if (!ttl) {
-			trackedSessionTokens.delete(session.token);
-			return false;
-		}
+		if (!ttl) return false;
 
 		await secondaryStorage.set(session.token, JSON.stringify(cached), ttl);
 		if (index) {
@@ -635,39 +635,35 @@ export const createInternalAdapter = (
 		if (isReservedSessionStorageKey(token)) return false;
 
 		const cached = await getCachedSession(token);
-		if (cached) {
-			const active =
-				getSessionTTLSeconds(new Date(cached.session.expiresAt)) > 0;
-			if (active && !(await isRevokedSession(cached))) {
+		if (
+			cached &&
+			getSessionTTLSeconds(new Date(cached.session.expiresAt)) > 0 &&
+			!(await isRevokedSession(cached))
+		) {
+			return true;
+		}
+		const tracked = getTrackedSessionToken(token);
+		if (tracked && (!cached || tracked.pendingUpdates > 0)) {
+			if (
+				await isRevokedSessionState(
+					token,
+					tracked.userId,
+					tracked.createdAt,
+					tracked.revocation,
+				)
+			) {
+				trackedSessionTokens.delete(token);
+			} else {
 				return true;
 			}
-		} else {
-			const tracked = getTrackedSessionToken(token);
-			if (tracked) {
-				if (
-					await isRevokedSessionState(
-						token,
-						tracked.userId,
-						tracked.createdAt,
-						tracked.revocation,
-					)
-				) {
-					trackedSessionTokens.delete(token);
-				} else {
-					return true;
-				}
-			}
-			if (!databaseSessionFallbackEnabled) {
-				const staged = await readCachedSession(
-					`pending-session-${token}`,
-					token,
-				);
-				if (
-					staged &&
-					getSessionTTLSeconds(new Date(staged.session.expiresAt)) > 0
-				) {
-					return true;
-				}
+		}
+		if (!cached && !databaseSessionFallbackEnabled) {
+			const staged = await readCachedSession(`pending-session-${token}`, token);
+			if (
+				staged &&
+				getSessionTTLSeconds(new Date(staged.session.expiresAt)) > 0
+			) {
+				return true;
 			}
 		}
 
@@ -1549,7 +1545,8 @@ export const createInternalAdapter = (
 				(cached && (await isRevokedSession(cached)))
 			)
 				return null;
-			if (cached) {
+			const tracked =
+				cached &&
 				trackSessionToken(
 					cached.session.token,
 					cached.session.userId,
@@ -1557,30 +1554,34 @@ export const createInternalAdapter = (
 					cached.session.createdAt,
 					cached.revocation,
 				);
-			}
 
 			if (!options.session?.storeSessionInDatabase) {
-				if (
-					!cached ||
-					!getSessionTTLSeconds(new Date(cached.session.expiresAt))
-				)
-					return null;
-				return updateWithHooks<Session>(session, where, "session", {
-					async fn(data) {
-						const updated = parseSessionOutput(ctx.options, {
-							...cached.session,
-							...data,
-							createdAt: new Date(data.createdAt ?? cached.session.createdAt),
-							updatedAt: new Date(data.updatedAt ?? cached.session.updatedAt),
-							expiresAt: new Date(data.expiresAt ?? cached.session.expiresAt),
-						});
-						if (
-							!(await writeCachedSession({ ...cached, session: updated }, true))
-						)
-							return null;
-						return updated;
-					},
-				});
+				if (!cached || !tracked) return null;
+				// An update hook can extend the session past the cached expiry.
+				tracked.pendingUpdates++;
+				try {
+					return await updateWithHooks<Session>(session, where, "session", {
+						async fn(data) {
+							const updated = parseSessionOutput(ctx.options, {
+								...cached.session,
+								...data,
+								createdAt: new Date(data.createdAt ?? cached.session.createdAt),
+								updatedAt: new Date(data.updatedAt ?? cached.session.updatedAt),
+								expiresAt: new Date(data.expiresAt ?? cached.session.expiresAt),
+							});
+							if (
+								!(await writeCachedSession(
+									{ ...cached, session: updated },
+									true,
+								))
+							)
+								return null;
+							return updated;
+						},
+					});
+				} finally {
+					tracked.pendingUpdates--;
+				}
 			}
 
 			if (options.session?.preserveSessionInDatabase) {
