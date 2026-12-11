@@ -1,4 +1,4 @@
-import { BASE_ERROR_CODES } from "@better-auth/core/error";
+import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { admin } from "../../plugins/admin/admin";
 import { emailOTP } from "../../plugins/email-otp";
@@ -1512,5 +1512,379 @@ describe("sign-up reserved placeholder email guard", async () => {
 		expect(
 			await ctx.internalAdapter.findUserByEmail(email.toLowerCase()),
 		).toBeNull();
+	});
+});
+
+describe("opaque sign-up database hook vetoes", () => {
+	it("returns the same 200 synthetic response for existing email and account.create.before veto without orphan user, session, after-hook, or email", async () => {
+		let vetoAccountCreate = false;
+		const sendVerificationEmail = vi.fn();
+		const onExistingUserSignUp = vi.fn();
+		const userCreateAfter = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+					onExistingUserSignUp,
+				},
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							after: userCreateAfter,
+						},
+					},
+					account: {
+						create: {
+							async before() {
+								if (vetoAccountCreate) {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const existingEmail = "existing-opaque@test.com";
+		const seedRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: existingEmail,
+					password: "password123",
+					name: "Existing User",
+				}),
+			}),
+		);
+		expect(seedRes.status).toBe(200);
+		sendVerificationEmail.mockClear();
+		userCreateAfter.mockClear();
+
+		vetoAccountCreate = true;
+
+		const existingRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: existingEmail,
+					password: "password123",
+					name: "Existing User",
+				}),
+			}),
+		);
+		const existingBody = (await existingRes.json()) as {
+			token: string | null;
+			user: Record<string, unknown>;
+		};
+
+		const vetoedEmail = "vetoed-account-opaque@test.com";
+		const vetoedRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: vetoedEmail,
+					password: "password123",
+					name: "Vetoed Account",
+				}),
+			}),
+		);
+		const vetoedBody = (await vetoedRes.json()) as {
+			token: string | null;
+			user: Record<string, unknown>;
+		};
+
+		expect(vetoedRes.status).toBe(200);
+		expect(vetoedRes.status).toBe(existingRes.status);
+		expect(vetoedRes.headers.getSetCookie()).toEqual([]);
+		expect(existingRes.headers.getSetCookie()).toEqual([]);
+		expect(vetoedBody.token).toBeNull();
+		expect(existingBody.token).toBeNull();
+		expect(Object.keys(vetoedBody.user)).toEqual(
+			Object.keys(existingBody.user),
+		);
+		expect(vetoedBody.user.email).toBe(vetoedEmail);
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		expect(userCreateAfter).not.toHaveBeenCalled();
+		expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
+		expect(onExistingUserSignUp).toHaveBeenCalledWith(
+			expect.objectContaining({
+				user: expect.objectContaining({ email: existingEmail }),
+			}),
+			expect.anything(),
+		);
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(vetoedEmail)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+	});
+
+	it("returns the same 200 synthetic response for existing email and user.create.before veto when autoSignIn is false", async () => {
+		let vetoUserCreate = false;
+		const sendVerificationEmail = vi.fn();
+		const onExistingUserSignUp = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					autoSignIn: false,
+					onExistingUserSignUp,
+				},
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							async before() {
+								if (vetoUserCreate) {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const existingEmail = "existing-auto-false@test.com";
+		const seedRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: existingEmail,
+					password: "password123",
+					name: "Existing User",
+				}),
+			}),
+		);
+		expect(seedRes.status).toBe(200);
+		sendVerificationEmail.mockClear();
+
+		vetoUserCreate = true;
+
+		const existingRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: existingEmail,
+					password: "password123",
+					name: "Existing User",
+				}),
+			}),
+		);
+		const existingBody = (await existingRes.json()) as {
+			token: string | null;
+			user: Record<string, unknown>;
+		};
+
+		const vetoedEmail = "vetoed-user-opaque@test.com";
+		const vetoedRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: vetoedEmail,
+					password: "password123",
+					name: "Vetoed User",
+				}),
+			}),
+		);
+		const vetoedBody = (await vetoedRes.json()) as {
+			token: string | null;
+			user: Record<string, unknown>;
+		};
+
+		expect(vetoedRes.status).toBe(200);
+		expect(vetoedRes.status).toBe(existingRes.status);
+		expect(vetoedRes.headers.getSetCookie()).toEqual([]);
+		expect(vetoedBody.token).toBeNull();
+		expect(Object.keys(vetoedBody.user)).toEqual(
+			Object.keys(existingBody.user),
+		);
+		expect(vetoedBody.user.email).toBe(vetoedEmail);
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(vetoedEmail)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+	});
+
+	it("cleans up the provisional user on a transaction: false adapter and returns opaque 200 when account.create.before vetoes", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		ctx.adapter.transaction = (cb) => cb(ctx.adapter);
+		const adapterConfig = ctx.adapter.options!.adapterConfig as {
+			transaction: unknown;
+		};
+		adapterConfig.transaction = false;
+
+		const email = "vetoed-non-tx-opaque@test.com";
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email,
+					password: "password123",
+					name: "No Tx Opaque",
+				}),
+			}),
+		);
+		const body = (await res.json()) as {
+			token: string | null;
+			user: Record<string, unknown>;
+		};
+
+		expect(res.status).toBe(200);
+		expect(res.headers.getSetCookie()).toEqual([]);
+		expect(body.token).toBeNull();
+		expect(body.user.email).toBe(email);
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+	});
+
+	it("still surfaces genuine persistence failures and hook-thrown APIErrors in opaque sign-up", async () => {
+		let throwCustomError = false;
+		const { auth, client } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							async before() {
+								if (throwCustomError) {
+									throw APIError.from("BAD_REQUEST", {
+										code: "CUSTOM_HOOK_ERROR",
+										message: "Custom hook rejection",
+									});
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		throwCustomError = true;
+		const hookErrRes = await client.signUp.email({
+			email: "hook-api-error@test.com",
+			password: "password123",
+			name: "Hook Error",
+		});
+		expect(hookErrRes.data).toBeNull();
+		expect(hookErrRes.error).toMatchObject({
+			status: 400,
+			code: "CUSTOM_HOOK_ERROR",
+		});
+
+		throwCustomError = false;
+		const ctx = await auth.$context;
+		const originalTransaction = ctx.adapter.transaction.bind(ctx.adapter);
+		const txSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation((cb) =>
+				originalTransaction((trx) => {
+					const originalCreate = trx.create.bind(trx);
+					return cb({
+						...trx,
+						create: async (args) => {
+							if (args.model === "account") {
+								return null as never;
+							}
+							return originalCreate(args);
+						},
+					});
+				}),
+			);
+
+		const dbNullRes = await client.signUp.email({
+			email: "db-null-account@test.com",
+			password: "password123",
+			name: "DB Null",
+		});
+		txSpy.mockRestore();
+
+		expect(dbNullRes.data).toBeNull();
+		expect(dbNullRes.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
+		});
+		expect(
+			await ctx.internalAdapter.findUserByEmail("db-null-account@test.com"),
+		).toBeNull();
+
+		const userNullSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation((cb) =>
+				originalTransaction((trx) => {
+					const originalCreate = trx.create.bind(trx);
+					return cb({
+						...trx,
+						create: async (args) => {
+							if (args.model === "user") {
+								return null as never;
+							}
+							return originalCreate(args);
+						},
+					});
+				}),
+			);
+
+		const dbNullUserRes = await client.signUp.email({
+			email: "db-null-user@test.com",
+			password: "password123",
+			name: "DB Null User",
+		});
+		userNullSpy.mockRestore();
+
+		expect(dbNullUserRes.data).toBeNull();
+		expect(dbNullUserRes.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
+		});
 	});
 });

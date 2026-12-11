@@ -35,6 +35,23 @@ const signUpEmailBodySchema = z
 	})
 	.and(z.record(z.string(), z.any()));
 
+const OPAQUE_SIGN_UP_VETOED = Symbol("OPAQUE_SIGN_UP_VETOED");
+
+function isOpaqueSignUpVetoed(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) {
+		return false;
+	}
+	if (OPAQUE_SIGN_UP_VETOED in error) {
+		return true;
+	}
+	const cause = (error as { cause?: unknown }).cause;
+	return (
+		typeof cause === "object" &&
+		cause !== null &&
+		OPAQUE_SIGN_UP_VETOED in cause
+	);
+}
+
 export const signUpEmail = <O extends BetterAuthOptions>() =>
 	createAuthEndpoint(
 		"/sign-up/email",
@@ -190,7 +207,14 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			},
 		},
 		async (ctx) => {
+			let opaqueVetoResponse:
+				| (() => Promise<{
+						token: null;
+						user: User<O["user"], O["plugins"]>;
+				  }>)
+				| undefined;
 			return runWithTransaction(ctx.context.adapter, async () => {
+				opaqueVetoResponse = undefined;
 				if (
 					!ctx.context.options.emailAndPassword?.enabled ||
 					ctx.context.options.emailAndPassword?.disableSignUp
@@ -353,7 +377,14 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				 * may break the hashing should break
 				 * before the user is created.
 				 */
+				const throwOpaqueVeto = (): never => {
+					opaqueVetoResponse = buildGenericDuplicateResponse;
+					throw Object.assign(new Error("Sign-up vetoed"), {
+						[OPAQUE_SIGN_UP_VETOED]: true as const,
+					});
+				};
 				const hash = await ctx.context.password.hash(password);
+				let userHookPassed = false;
 				let createdUser: User;
 				try {
 					createdUser = await ctx.context.internalAdapter.createUser(
@@ -365,20 +396,19 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 							emailVerified: false,
 						},
 						{ method: "email-password" },
+						{
+							validateWrite() {
+								userHookPassed = true;
+							},
+						},
 					);
-					if (!createdUser) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
-						);
-					}
 				} catch (e) {
 					if (isAPIError(e)) {
 						// Under generic-duplicate mode, a gate rejection (403) returns the
 						// same opaque success as an existing email to prevent account
 						// enumeration.
 						if (e.statusCode === 403 && shouldReturnGenericDuplicateResponse) {
-							return buildGenericDuplicateResponse();
+							throwOpaqueVeto();
 						}
 						throw e;
 					}
@@ -392,23 +422,37 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					);
 				}
 				if (!createdUser) {
+					if (!userHookPassed && shouldReturnGenericDuplicateResponse) {
+						throwOpaqueVeto();
+					}
 					throw APIError.from(
-						"UNPROCESSABLE_ENTITY",
+						"BAD_REQUEST",
 						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
 					);
 				}
-				const createdAccount = await ctx.context.internalAdapter.linkAccount({
-					userId: createdUser.id,
-					providerId: "credential",
-					accountId: createdUser.id,
-					password: hash,
-				});
+				let accountHookPassed = false;
+				const createdAccount = await ctx.context.internalAdapter.linkAccount(
+					{
+						userId: createdUser.id,
+						providerId: "credential",
+						accountId: createdUser.id,
+						password: hash,
+					},
+					{
+						validateWrite() {
+							accountHookPassed = true;
+						},
+					},
+				);
 				if (!createdAccount) {
 					await cleanupRecordWithoutTransaction(
 						ctx.context.adapter,
 						"user",
 						createdUser.id,
 					);
+					if (!accountHookPassed && shouldReturnGenericDuplicateResponse) {
+						throwOpaqueVeto();
+					}
 					throw APIError.from(
 						"BAD_REQUEST",
 						BASE_ERROR_CODES.FAILED_TO_CREATE_USER,
@@ -484,6 +528,11 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						O["plugins"]
 					>,
 				});
+			}).catch((e) => {
+				if (opaqueVetoResponse && isOpaqueSignUpVetoed(e)) {
+					return opaqueVetoResponse();
+				}
+				throw e;
 			});
 		},
 	);

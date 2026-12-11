@@ -276,6 +276,7 @@ export interface InternalAdapter<
 
 	linkAccount(
 		account: Omit<Account, "id" | "createdAt" | "updatedAt"> & Partial<Account>,
+		options?: Pick<UserWriteOptions, "validateWrite"> | undefined,
 	): Promise<Account>;
 
 	// Record<string, any> is to take into account additional fields or plugin-added fields
