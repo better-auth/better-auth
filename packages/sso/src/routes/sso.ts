@@ -2553,23 +2553,10 @@ async function handleLogoutRequest(
 	const isEmptySessionIndex =
 		hasRequestedSessionIndex && requestedSessionIndices.length === 0;
 
-	const matchesRequestedSessionIndex = (
-		storedIndex: string | undefined,
-	): boolean => {
-		if (!hasRequestedSessionIndex) {
-			return true;
-		}
-		if (requestedSessionIndices.length === 0) {
-			return false;
-		}
-		const normalizedStored =
-			typeof storedIndex === "string" && storedIndex.length > 0
-				? storedIndex
-				: undefined;
-		return (
-			!normalizedStored || requestedSessionIndices.includes(normalizedStored)
-		);
-	};
+	const matchesRequestedSessionIndex = (storedIndex: string | undefined) =>
+		!hasRequestedSessionIndex ||
+		(typeof storedIndex === "string" &&
+			requestedSessionIndices.includes(storedIndex));
 
 	const parseValidSAMLSessionRecord = (
 		rawValue: string,
@@ -2612,7 +2599,9 @@ async function handleLogoutRequest(
 		? `${constants.SAML_SESSION_BY_ID_PREFIX}${currentSession.session.id}`
 		: undefined;
 	let currentBelongsToKey = false;
-	let currentOwnRecord: { id: string; data: SAMLSessionRecord } | undefined;
+	let currentOwnRecord:
+		| { id: string; identifier: string; data: SAMLSessionRecord }
+		| undefined;
 	if (currentSession?.session && key && currentLookupKey) {
 		const currentLookup =
 			await ctx.context.internalAdapter.findVerificationValue(currentLookupKey);
@@ -2622,28 +2611,50 @@ async function handleLogoutRequest(
 				const row = await findSAMLSessionRecord(
 					ctx.context,
 					stored.identifier,
+					key,
 					(candidate) => {
-						const parsedCandidate = parseValidSAMLSessionRecord(
-							candidate.value,
-						);
-						return (
-							parsedCandidate !== null &&
-							parsedCandidate !== "parse-error" &&
-							parsedCandidate.sessionId === currentSession.session.id
-						);
+						const data = parseValidSAMLSessionRecord(candidate.value);
+						return data && data !== "parse-error"
+							? data.sessionId === currentSession.session.id
+							: false;
 					},
 				);
 				if (row) {
 					const parsedRow = parseValidSAMLSessionRecord(row.value);
 					if (parsedRow && parsedRow !== "parse-error") {
-						currentOwnRecord = { id: row.id, data: parsedRow };
+						currentOwnRecord = {
+							id: row.id,
+							identifier: row.identifier,
+							data: parsedRow,
+						};
 					}
 				}
 			}
 		}
 	}
 
-	let storedSessionMismatch = false;
+	async function removeSessionRecord(record: {
+		id: string;
+		identifier: string;
+	}) {
+		try {
+			if (!secondaryStorageOnly) {
+				await ctx.context.adapter.delete({
+					model: "verification",
+					where: [{ field: "id", value: record.id }],
+				});
+			}
+			await ctx.context.options.secondaryStorage?.delete(
+				`verification:${record.identifier}`,
+			);
+		} catch (error) {
+			ctx.context.logger.warn(
+				"Failed to delete SAML session record during SLO",
+				error,
+			);
+		}
+	}
+
 	let storedSessionToken: string | undefined;
 	let storedSessionDeleted = false;
 
@@ -2667,7 +2678,7 @@ async function handleLogoutRequest(
 				}
 				storedSessionDeleted = true;
 				await ctx.context.internalAdapter
-					.deleteVerificationByIdentifier(
+					.consumeVerificationValue(
 						`${constants.SAML_SESSION_BY_ID_PREFIX}${data.sessionId}`,
 					)
 					.catch((e: unknown) =>
@@ -2676,16 +2687,8 @@ async function handleLogoutRequest(
 							e,
 						),
 					);
-				await ctx.context.internalAdapter
-					.deleteVerificationByIdentifier(key)
-					.catch((e: unknown) =>
-						ctx.context.logger.warn(
-							"Failed to delete SAML session key during SLO",
-							e,
-						),
-					);
+				await removeSessionRecord(stored);
 			} else {
-				storedSessionMismatch = true;
 				ctx.context.logger.warn(
 					"SessionIndex mismatch in LogoutRequest - skipping session deletion",
 					{
@@ -2713,43 +2716,33 @@ async function handleLogoutRequest(
 					deleteSessionCookie(ctx);
 				}
 			} else if (currentBelongsToKey && currentLookupKey) {
-				if (
-					!currentOwnRecord ||
-					matchesRequestedSessionIndex(currentOwnRecord.data.sessionIndex)
-				) {
+				const shouldRevokeCurrent = currentOwnRecord
+					? matchesRequestedSessionIndex(currentOwnRecord.data.sessionIndex)
+					: !hasRequestedSessionIndex || Boolean(secondaryStorageOnly);
+				if (shouldRevokeCurrent) {
 					await ctx.context.internalAdapter.deleteSession(
 						currentSession.session.token,
 					);
 					await ctx.context.internalAdapter
-						.deleteVerificationByIdentifier(currentLookupKey)
+						.consumeVerificationValue(currentLookupKey)
 						.catch((e: unknown) =>
 							ctx.context.logger.warn(
 								"Failed to delete SAML session lookup during SLO",
 								e,
 							),
 						);
-					if (currentOwnRecord && !storedSessionDeleted) {
-						await ctx.context.adapter
-							.delete({
-								model: "verification",
-								where: [{ field: "id", value: currentOwnRecord.id }],
-							})
-							.catch((e: unknown) =>
-								ctx.context.logger.warn(
-									"Failed to delete SAML session record during SLO",
-									e,
-								),
-							);
+					if (currentOwnRecord && currentOwnRecord.id !== stored?.id) {
+						await removeSessionRecord(currentOwnRecord);
 					}
 					deleteSessionCookie(ctx);
 				}
-			} else if (!storedSessionMismatch) {
+			} else if (!hasRequestedSessionIndex) {
 				await ctx.context.internalAdapter.deleteSession(
 					currentSession.session.token,
 				);
 				deleteSessionCookie(ctx);
 			}
-		} else if (!storedSessionMismatch) {
+		} else if (!hasRequestedSessionIndex) {
 			deleteSessionCookie(ctx);
 		}
 	}

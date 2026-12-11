@@ -276,6 +276,7 @@ async function extendSAMLSessionRecords(
 		const record = await findSAMLSessionRecord(
 			ctx,
 			latest.identifier,
+			lookup.value,
 			isOwnRecord,
 		);
 		if (record) {

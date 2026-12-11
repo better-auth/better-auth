@@ -311,14 +311,21 @@ const SAML_SESSION_RECORD_PAGE_SIZE = 100;
 
 export async function findSAMLSessionRecord(
 	ctx: Pick<AuthContext, "adapter">,
-	identifier: string,
+	storedIdentifier: string,
+	plainIdentifier: string,
 	isOwnRecord: (record: Verification) => boolean,
 ): Promise<Verification | undefined> {
 	for (let offset = 0; ; offset += SAML_SESSION_RECORD_PAGE_SIZE) {
 		const page = await ctx.adapter.findMany<Verification>({
 			model: "verification",
-			where: [{ field: "identifier", value: identifier }],
-			sortBy: { field: "createdAt", direction: "desc" },
+			where: [
+				{
+					field: "identifier",
+					operator: "in",
+					value: [storedIdentifier, plainIdentifier],
+				},
+			],
+			sortBy: { field: "id", direction: "asc" },
 			limit: SAML_SESSION_RECORD_PAGE_SIZE,
 			offset,
 		});
