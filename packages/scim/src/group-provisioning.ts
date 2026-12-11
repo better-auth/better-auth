@@ -577,10 +577,11 @@ async function assertConnectionOwnsUsers(
 	scimUserIds: string[],
 ): Promise<void> {
 	if (scimUserIds.length === 0) return;
-	const scimUserById = await findSCIMUsersByIds(
+	const scimUserById = await findSCIMUsersByIds<Pick<SCIMUser, "id">>(
 		adapter,
 		connectionId,
 		scimUserIds,
+		["id"],
 	);
 	if (scimUserById.size !== scimUserIds.length) {
 		throw createSCIMError("BAD_REQUEST", {
@@ -789,11 +790,13 @@ function createGroupResourceBase(baseURL: string, group: SCIMGroup) {
 	};
 }
 
+type SCIMGroupMemberUser = Pick<SCIMUser, "id" | "displayName">;
+
 function createGroupResourceFromMemberships(
 	baseURL: string,
 	group: SCIMGroup,
 	memberships: readonly SCIMGroupMember[],
-	scimUserById: ReadonlyMap<string, SCIMUser>,
+	scimUserById: ReadonlyMap<string, SCIMGroupMemberUser>,
 ) {
 	if (memberships.length > SCIM_MAX_GROUP_MEMBERS) {
 		throw createSCIMError("INTERNAL_SERVER_ERROR", {
@@ -827,26 +830,33 @@ async function findSCIMUsersForMemberships(
 	adapter: Pick<DBAdapter, "findMany">,
 	connectionId: string,
 	memberships: readonly SCIMGroupMember[],
-): Promise<Map<string, SCIMUser>> {
-	return findSCIMUsersByIds(adapter, connectionId, [
-		...new Set(memberships.map((membership) => membership.scimUserId)),
-	]);
+): Promise<Map<string, SCIMGroupMemberUser>> {
+	return findSCIMUsersByIds<SCIMGroupMemberUser>(
+		adapter,
+		connectionId,
+		[...new Set(memberships.map((membership) => membership.scimUserId))],
+		["id", "displayName"],
+	);
 }
 
-async function findSCIMUsersByIds(
+async function findSCIMUsersByIds<
+	Row extends Pick<SCIMUser, "id"> = SCIMGroupMemberUser,
+>(
 	adapter: Pick<DBAdapter, "findMany">,
 	connectionId: string,
 	scimUserIds: readonly string[],
-): Promise<Map<string, SCIMUser>> {
-	const scimUsers: SCIMUser[] = [];
+	select: (keyof Row & string)[],
+): Promise<Map<string, Row>> {
+	const scimUsers: Row[] = [];
 	for (const chunk of chunkSCIMIds(scimUserIds)) {
 		scimUsers.push(
-			...(await adapter.findMany<SCIMUser>({
+			...(await adapter.findMany<Row>({
 				model: "scimUser",
 				where: [
 					{ field: "connectionId", value: connectionId },
 					{ field: "id", value: chunk, operator: "in" },
 				],
+				select,
 				limit: chunk.length,
 			})),
 		);
@@ -1143,6 +1153,9 @@ export function getSCIMGroup(authMiddleware: SCIMConnectionMiddleware) {
 			use: [authMiddleware],
 		},
 		async (ctx) => {
+			const attributeProjection = requireGroupAttributeProjection(
+				ctx.query ?? {},
+			);
 			const adapter: DBAdapter = ctx.context.adapter;
 			const group = await findSCIMGroup(
 				adapter,
@@ -1155,21 +1168,11 @@ export function getSCIMGroup(authMiddleware: SCIMConnectionMiddleware) {
 				});
 			}
 
-			const attributeProjection = parseSCIMAttributeProjection(
-				"Group",
-				ctx.query ?? {},
-			);
-			if (!attributeProjection.ok) {
-				throw createSCIMError("BAD_REQUEST", {
-					detail: attributeProjection.error.detail,
-					scimType: attributeProjection.error.scimType,
-				});
-			}
 			const resource = await createProjectedGroupResource(
 				adapter,
 				ctx.context.baseURL,
 				group,
-				attributeProjection.value,
+				attributeProjection,
 			);
 
 			return ctx.json(resource);
@@ -1211,11 +1214,6 @@ export function listSCIMGroups(authMiddleware: SCIMConnectionMiddleware) {
 			use: [authMiddleware],
 		},
 		async (ctx) => {
-			const adapter: DBAdapter = ctx.context.adapter;
-			await assertGroupConnectionDomainStable(
-				adapter,
-				ctx.context.scimConnection,
-			);
 			const parsedQuery = parseSCIMCollectionQuery("Group", ctx.query ?? {});
 			if (!parsedQuery.ok) {
 				throw createSCIMError("BAD_REQUEST", {
@@ -1223,6 +1221,11 @@ export function listSCIMGroups(authMiddleware: SCIMConnectionMiddleware) {
 					scimType: parsedQuery.error.scimType,
 				});
 			}
+			const adapter: DBAdapter = ctx.context.adapter;
+			await assertGroupConnectionDomainStable(
+				adapter,
+				ctx.context.scimConnection,
+			);
 			const {
 				filters,
 				pagination,
@@ -1237,7 +1240,7 @@ export function listSCIMGroups(authMiddleware: SCIMConnectionMiddleware) {
 				where,
 			});
 			const groups =
-				pagination.count === 0
+				pagination.count === 0 || pagination.offset >= totalResults
 					? []
 					: await adapter.findMany<SCIMGroup>({
 							model: "scimGroup",

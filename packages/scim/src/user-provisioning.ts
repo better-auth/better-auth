@@ -19,7 +19,7 @@ import {
 	scimAttributeProjectionQuerySchema,
 	scimCollectionQuerySchema,
 } from "./collection-query";
-import type { SCIMConnection } from "./configuration";
+import type { SCIMConnection, SCIMIdentityResolution } from "./configuration";
 import type { SCIMConnectionMiddleware } from "./connection-authentication";
 import { fenceActiveSCIMConnection } from "./connection-state";
 import {
@@ -243,6 +243,151 @@ async function findSCIMUserByExternalIdKey(
 	return scimUser;
 }
 
+async function assertSCIMUserReplacementPreconditions(
+	adapter: Pick<DBAdapter, "findOne">,
+	input: {
+		connectionId: string;
+		source: SCIMUser;
+		email?: string;
+		userNameKey?: string;
+		externalIdKey?: string;
+		subject?: SCIMSubject | null;
+	},
+): Promise<SCIMSubject | null> {
+	if (input.userNameKey !== undefined || input.externalIdKey !== undefined) {
+		await assertSCIMUserKeysAvailable(adapter, {
+			connectionId: input.connectionId,
+			userNameKey: input.userNameKey,
+			externalIdKey: input.externalIdKey,
+			excludeSCIMUserId: input.source.id,
+		});
+	}
+	const subject =
+		input.subject !== undefined
+			? input.subject
+			: await adapter.findOne<SCIMSubject>({
+					model: "scimSubject",
+					where: [{ field: "userId", value: input.source.userId }],
+				});
+	if (subject?.profileSourceId === input.source.id) {
+		const user = await adapter.findOne<User>({
+			model: "user",
+			where: [{ field: "id", value: input.source.userId }],
+		});
+		if (!user) {
+			throw createSCIMError("CONFLICT", {
+				detail: "The linked Better Auth User no longer exists",
+			});
+		}
+		if (input.email !== undefined) {
+			await assertBetterAuthEmailAvailable(
+				adapter,
+				input.email,
+				input.source.userId,
+			);
+		}
+	}
+	return subject;
+}
+
+async function assertSCIMUserPatchPreconditions(
+	adapter: Pick<DBAdapter, "findOne">,
+	input: {
+		connectionId: string;
+		source: SCIMUser;
+		patch: Pick<SCIMUser, "userName" | "primaryEmail"> & {
+			externalId?: string;
+		};
+		subject?: SCIMSubject | null;
+	},
+): Promise<SCIMSubject | null> {
+	const nextUserNameKey = createUserNameKey(
+		input.connectionId,
+		input.patch.userName.toLowerCase(),
+	);
+	const nextExternalIdKey = createExternalIdKey(
+		input.connectionId,
+		input.patch.externalId,
+	);
+	return assertSCIMUserReplacementPreconditions(adapter, {
+		connectionId: input.connectionId,
+		source: input.source,
+		userNameKey:
+			nextUserNameKey !== input.source.userNameKey
+				? nextUserNameKey
+				: undefined,
+		externalIdKey:
+			nextExternalIdKey !== (input.source.externalIdKey ?? undefined)
+				? nextExternalIdKey
+				: undefined,
+		email:
+			input.patch.primaryEmail !== input.source.primaryEmail
+				? input.patch.primaryEmail
+				: undefined,
+		subject: input.subject,
+	});
+}
+
+async function assertLinkedSCIMUserAvailable(
+	adapter: Pick<DBAdapter, "findOne">,
+	input: {
+		connectionId: string;
+		resolution: Extract<SCIMIdentityResolution, { action: "link" }>;
+		email: string;
+	},
+): Promise<{
+	linkedUser: User;
+	subject: SCIMSubject | null;
+}> {
+	const linkedUser = await adapter.findOne<User>({
+		model: "user",
+		where: [{ field: "id", value: input.resolution.userId }],
+	});
+	if (!linkedUser) {
+		throw createSCIMError("CONFLICT", {
+			detail: "The resolved Better Auth User does not exist",
+		});
+	}
+	await assertConnectionUserAvailable(
+		adapter,
+		input.connectionId,
+		linkedUser.id,
+	);
+	const subject = await adapter.findOne<SCIMSubject>({
+		model: "scimSubject",
+		where: [{ field: "userId", value: linkedUser.id }],
+	});
+	if (input.resolution.profile === "manage") {
+		if (subject?.profileSourceId) {
+			throw createSCIMError("CONFLICT", {
+				detail: "Another SCIM source already manages this User profile",
+				scimType: "uniqueness",
+			});
+		}
+		await assertBetterAuthEmailAvailable(adapter, input.email, linkedUser.id);
+	}
+	return { linkedUser, subject };
+}
+
+async function assertResolvedSCIMUserAvailable(
+	adapter: Pick<DBAdapter, "findOne">,
+	input: {
+		connectionId: string;
+		resolution: SCIMIdentityResolution;
+		email: string;
+	},
+): Promise<void> {
+	if (input.resolution.action === "create") {
+		await assertBetterAuthEmailAvailable(adapter, input.email);
+		return;
+	}
+	await assertLinkedSCIMUserAvailable(adapter, {
+		connectionId: input.connectionId,
+		resolution: input.resolution,
+		email: input.email,
+	});
+}
+
 /**
  * Replaces a retained SCIM User's writable state in place and reconciles the
  * linked Better Auth User. Returns `null` when the guarded source row no longer
@@ -265,17 +410,40 @@ async function replaceSCIMUserSource(
 	},
 ): Promise<SCIMUser | null> {
 	const { auth, connection, identity, projection, source, profile } = input;
+	const subjectBeforeLock = await assertSCIMUserReplacementPreconditions(trx, {
+		connectionId: connection.id,
+		source,
+		email: profile.primaryEmail,
+		userNameKey: input.userNameKey,
+		externalIdKey: input.externalIdKey,
+	});
 	const updatedAt = new Date();
-	const subject = await identity.acquireSubject(trx, source.userId, updatedAt);
+	const subject = subjectBeforeLock
+		? await identity.acquireSubjectRevision(trx, subjectBeforeLock, updatedAt)
+		: await identity.acquireSubject(trx, source.userId, updatedAt);
+	const lockedSource = await findSCIMUser(trx, connection, source.id);
+	if (!lockedSource) return null;
+	if (lockedSource.userId !== source.userId) {
+		throw createSCIMError("CONFLICT", {
+			detail: "The SCIM User identity changed concurrently",
+		});
+	}
+	if (
+		input.sourceGuard?.some(
+			(clause) => Reflect.get(lockedSource, clause.field) !== clause.value,
+		)
+	) {
+		return null;
+	}
 	await assertSCIMUserKeysAvailable(trx, {
 		connectionId: connection.id,
 		userNameKey: input.userNameKey,
 		externalIdKey: input.externalIdKey,
-		excludeSCIMUserId: source.id,
+		excludeSCIMUserId: lockedSource.id,
 	});
-	if (subject.profileSourceId === source.id) {
+	if (subject.profileSourceId === lockedSource.id) {
 		await updateManagedBetterAuthUser(trx, auth.internalAdapter, {
-			userId: source.userId,
+			userId: lockedSource.userId,
 			email: profile.primaryEmail,
 			name: profile.displayName,
 			updatedAt,
@@ -285,7 +453,7 @@ async function replaceSCIMUserSource(
 	const updatedSource = await trx.update<SCIMUser>({
 		model: "scimUser",
 		where: [
-			{ field: "id", value: source.id },
+			{ field: "id", value: lockedSource.id },
 			{ field: "connectionId", value: connection.id },
 			...(input.sourceGuard ?? []),
 		],
@@ -340,6 +508,14 @@ async function reprovisionInactiveSCIMUser(
 		externalIdKey,
 	);
 	if (!retainedSource || retainedSource.active) return null;
+
+	await assertSCIMUserReplacementPreconditions(adapter, {
+		connectionId: connection.id,
+		source: retainedSource,
+		email: input.profile.primaryEmail,
+		userNameKey: input.userNameKey,
+		externalIdKey,
+	});
 
 	return runSCIMWriteWithUniquenessCheck(
 		() =>
@@ -478,23 +654,25 @@ async function assertSCIMUserKeysAvailable(
 	adapter: Pick<DBAdapter, "findOne">,
 	input: {
 		connectionId: string;
-		userNameKey: string;
+		userNameKey?: string;
 		externalIdKey?: string;
 		excludeSCIMUserId?: string;
 	},
 ): Promise<void> {
-	const existingUserName = await adapter.findOne<SCIMUser>({
-		model: "scimUser",
-		where: [
-			{ field: "connectionId", value: input.connectionId },
-			{ field: "userNameKey", value: input.userNameKey },
-		],
-	});
-	if (existingUserName && existingUserName.id !== input.excludeSCIMUserId) {
-		throw createSCIMError("CONFLICT", {
-			detail: "SCIM User userName already exists",
-			scimType: "uniqueness",
+	if (input.userNameKey !== undefined) {
+		const existingUserName = await adapter.findOne<SCIMUser>({
+			model: "scimUser",
+			where: [
+				{ field: "connectionId", value: input.connectionId },
+				{ field: "userNameKey", value: input.userNameKey },
+			],
 		});
+		if (existingUserName && existingUserName.id !== input.excludeSCIMUserId) {
+			throw createSCIMError("CONFLICT", {
+				detail: "SCIM User userName already exists",
+				scimType: "uniqueness",
+			});
+		}
 	}
 
 	if (!input.externalIdKey) return;
@@ -658,6 +836,11 @@ export function createSCIMUser(
 				{ database: adapter },
 			);
 			const { resolution } = resolvedIdentity;
+			await assertResolvedSCIMUserAvailable(adapter, {
+				connectionId: connection.id,
+				resolution,
+				email: profile.primaryEmail,
+			});
 
 			const scimUser = await runSCIMWriteWithUniquenessCheck(
 				() =>
@@ -670,29 +853,66 @@ export function createSCIMUser(
 								externalIdKey,
 							});
 
+							const managesProfile =
+								resolution.action === "create" ||
+								resolution.profile === "manage";
+							const now = new Date();
 							let user: User;
+							let subject: SCIMSubject;
 							if (resolution.action === "create") {
 								await assertBetterAuthEmailAvailable(trx, profile.primaryEmail);
 								user = await ctx.context.internalAdapter.createUser(
 									{ email: profile.primaryEmail, name: profile.displayName },
 									{ method: "scim" },
 								);
+								await assertConnectionUserAvailable(
+									trx,
+									connection.id,
+									user.id,
+								);
+								subject = await identity.acquireSubject(trx, user.id, now);
 							} else {
-								const linkedUser = await trx.findOne<User>({
+								const { linkedUser, subject: subjectBeforeLock } =
+									await assertLinkedSCIMUserAvailable(trx, {
+										connectionId: connection.id,
+										resolution,
+										email: profile.primaryEmail,
+									});
+								subject = subjectBeforeLock
+									? await identity.acquireSubjectRevision(
+											trx,
+											subjectBeforeLock,
+											now,
+										)
+									: await identity.acquireSubject(trx, linkedUser.id, now);
+								const lockedUser = await trx.findOne<User>({
 									model: "user",
-									where: [{ field: "id", value: resolution.userId }],
+									where: [{ field: "id", value: linkedUser.id }],
 								});
-								if (!linkedUser) {
+								if (!lockedUser) {
 									throw createSCIMError("CONFLICT", {
 										detail: "The resolved Better Auth User does not exist",
 									});
 								}
-								user = linkedUser;
+								user = lockedUser;
+								await assertSCIMUserKeysAvailable(trx, {
+									connectionId: connection.id,
+									userNameKey,
+									externalIdKey,
+								});
+								await assertConnectionUserAvailable(
+									trx,
+									connection.id,
+									user.id,
+								);
+								if (managesProfile && subject.profileSourceId) {
+									throw createSCIMError("CONFLICT", {
+										detail:
+											"Another SCIM source already manages this User profile",
+										scimType: "uniqueness",
+									});
+								}
 							}
-
-							await assertConnectionUserAvailable(trx, connection.id, user.id);
-							const now = new Date();
-							let subject = await identity.acquireSubject(trx, user.id, now);
 							const createdSCIMUser = await trx.create<
 								Omit<SCIMUser, "id">,
 								SCIMUser
@@ -731,9 +951,6 @@ export function createSCIMUser(
 								},
 							});
 
-							const managesProfile =
-								resolution.action === "create" ||
-								resolution.profile === "manage";
 							if (managesProfile) {
 								subject = await identity.claimProfileSource(
 									trx,
@@ -783,15 +1000,11 @@ export function createSCIMUser(
 						userNameKey,
 						externalIdKey,
 					});
-					if (resolution.action === "create") {
-						await assertBetterAuthEmailAvailable(adapter, profile.primaryEmail);
-						return;
-					}
-					await assertConnectionUserAvailable(
-						adapter,
-						connection.id,
-						resolution.userId,
-					);
+					await assertResolvedSCIMUserAvailable(adapter, {
+						connectionId: connection.id,
+						resolution,
+						email: profile.primaryEmail,
+					});
 				},
 			);
 
@@ -834,6 +1047,9 @@ export function getSCIMUser(authMiddleware: SCIMConnectionMiddleware) {
 			use: [authMiddleware],
 		},
 		async (ctx) => {
+			const attributeProjection = requireUserAttributeProjection(
+				ctx.query ?? {},
+			);
 			const adapter: DBAdapter = ctx.context.adapter;
 			const scimUser = await findSCIMUser(
 				adapter,
@@ -845,10 +1061,6 @@ export function getSCIMUser(authMiddleware: SCIMConnectionMiddleware) {
 					detail: "SCIM User not found",
 				});
 			}
-
-			const attributeProjection = requireUserAttributeProjection(
-				ctx.query ?? {},
-			);
 
 			return ctx.json(
 				projectSCIMResourceAttributes(
@@ -894,11 +1106,6 @@ export function listSCIMUsers(authMiddleware: SCIMConnectionMiddleware) {
 			use: [authMiddleware],
 		},
 		async (ctx) => {
-			const adapter: DBAdapter = ctx.context.adapter;
-			await assertUserConnectionDomainStable(
-				adapter,
-				ctx.context.scimConnection,
-			);
 			const parsedQuery = parseSCIMCollectionQuery("User", ctx.query ?? {});
 			if (!parsedQuery.ok) {
 				throw createSCIMError("BAD_REQUEST", {
@@ -906,6 +1113,11 @@ export function listSCIMUsers(authMiddleware: SCIMConnectionMiddleware) {
 					scimType: parsedQuery.error.scimType,
 				});
 			}
+			const adapter: DBAdapter = ctx.context.adapter;
+			await assertUserConnectionDomainStable(
+				adapter,
+				ctx.context.scimConnection,
+			);
 			const {
 				filters,
 				pagination,
@@ -920,7 +1132,7 @@ export function listSCIMUsers(authMiddleware: SCIMConnectionMiddleware) {
 				where,
 			});
 			const scimUsers =
-				pagination.count === 0
+				pagination.count === 0 || pagination.offset >= totalResults
 					? []
 					: await adapter.findMany<SCIMUser>({
 							model: "scimUser",
@@ -1002,11 +1214,12 @@ export function replaceSCIMUser(
 				connection.id,
 				ctx.body.externalId,
 			);
-			await assertSCIMUserKeysAvailable(adapter, {
+			await assertSCIMUserReplacementPreconditions(adapter, {
 				connectionId: connection.id,
+				source: scimUser,
+				email: profile.primaryEmail,
 				userNameKey,
 				externalIdKey,
-				excludeSCIMUserId: scimUser.id,
 			});
 
 			const active = ctx.body.active !== false;
@@ -1140,33 +1353,11 @@ export function patchSCIMUser(
 				initialAttributes,
 			);
 			if (initialChangesState) {
-				const initialUserNameKey = createUserNameKey(
-					connection.id,
-					initialPatch.userName.toLowerCase(),
-				);
-				const initialExternalIdKey = createExternalIdKey(
-					connection.id,
-					initialPatch.externalId,
-				);
-				await assertSCIMUserKeysAvailable(adapter, {
+				await assertSCIMUserPatchPreconditions(adapter, {
 					connectionId: connection.id,
-					userNameKey: initialUserNameKey,
-					externalIdKey: initialExternalIdKey,
-					excludeSCIMUserId: scimUser.id,
+					source: scimUser,
+					patch: initialPatch,
 				});
-				if (initialPatch.primaryEmail !== scimUser.primaryEmail) {
-					const initialSubject = await adapter.findOne<SCIMSubject>({
-						model: "scimSubject",
-						where: [{ field: "userId", value: scimUser.userId }],
-					});
-					if (initialSubject?.profileSourceId === scimUser.id) {
-						await assertBetterAuthEmailAvailable(
-							adapter,
-							initialPatch.primaryEmail,
-							scimUser.userId,
-						);
-					}
-				}
 			}
 
 			let attemptedUpdate:
@@ -1215,6 +1406,12 @@ export function patchSCIMUser(
 							trx,
 							sourceBeforeLock.userId,
 						);
+						await assertSCIMUserPatchPreconditions(trx, {
+							connectionId: connection.id,
+							source: sourceBeforeLock,
+							patch: preLockPatch,
+							subject: subjectBeforeLock,
+						});
 						const updatedAt = new Date();
 						const subject = await identity.acquireSubjectRevision(
 							trx,
