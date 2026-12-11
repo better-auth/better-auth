@@ -340,12 +340,29 @@ export const electronInitOAuthProxy = (opts: ElectronOptions) => {
 				return result;
 			}
 
-			for (const cookie of result.headers?.getSetCookie() ?? []) {
-				ctx.responseHeaders.append("set-cookie", cookie);
+			if (result.response instanceof Response) {
+				if (!result.headers) {
+					return result.response;
+				}
+				const mergedHeaders = new Headers(result.response.headers);
+				for (const cookie of result.headers.getSetCookie()) {
+					mergedHeaders.append("set-cookie", cookie);
+				}
+				result.headers.forEach((value, key) => {
+					if (key.toLowerCase() === "set-cookie") return;
+					if (!mergedHeaders.has(key)) {
+						mergedHeaders.set(key, value);
+					}
+				});
+				return new Response(result.response.body, {
+					status: result.response.status,
+					statusText: result.response.statusText,
+					headers: mergedHeaders,
+				});
 			}
 
-			if (result.response instanceof Response) {
-				return result.response;
+			for (const cookie of result.headers?.getSetCookie() ?? []) {
+				ctx.responseHeaders.append("set-cookie", cookie);
 			}
 
 			if (isAPIError(result.response)) {

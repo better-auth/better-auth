@@ -134,7 +134,7 @@ const createCookieJar = (
 			}
 		}
 		if (volatilePersistentCookies.size === 0) {
-			if (diskChanged && encryptAndWritePersistent(diskPersistent)) {
+			if (!diskChanged || encryptAndWritePersistent(diskPersistent)) {
 				evictedPersistentKeys.clear();
 			}
 			return diskPersistent;

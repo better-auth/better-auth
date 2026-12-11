@@ -997,6 +997,92 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 				),
 			);
 			expect(persisted["better-auth.session_token"]).toBeUndefined();
+
+			// Signing in persistently afterward must not be deleted by stale eviction markers
+			const persistentRes = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: true,
+			});
+			expect(persistentRes.error).toBeNull();
+			expect(client.getCookie()).toContain("better-auth.session_token=");
+			const persistedAfter = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(backing.get("better-auth.cookie") as string),
+					),
+				),
+			);
+			expect(persistedAfter["better-auth.session_token"]?.value).toBeTypeOf(
+				"string",
+			);
+		});
+
+		it("clears pre-ready eviction markers when disk was empty so a later persistent sign-in survives", async ({
+			setProcessType,
+		}) => {
+			setProcessType("browser");
+			const backing = new Map<string, unknown>();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
+			mockElectron.__deferReady();
+
+			const { client, testUser } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: (name, value) => {
+										backing.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
+			);
+
+			// Sign in with rememberMe: false before encryption is ready (disk is empty)
+			const sessionRes = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: false,
+			});
+			expect(sessionRes.error).toBeNull();
+
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
+			mockElectron.__resolveReady();
+			await Promise.resolve();
+			await Promise.resolve();
+
+			// Subsequent persistent sign-in must survive reads and stay persisted on disk
+			const persistentRes = await client.signIn.email({
+				email: testUser.email,
+				password: testUser.password,
+				rememberMe: true,
+			});
+			expect(persistentRes.error).toBeNull();
+			const persistedCookie = client.getCookie();
+			expect(persistedCookie).toContain("better-auth.session_token=");
+			// Second read must still return the persisted cookie (not delete it)
+			expect(client.getCookie()).toBe(persistedCookie);
+			const persisted = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(backing.get("better-auth.cookie") as string),
+					),
+				),
+			);
+			expect(persisted["better-auth.session_token"]?.value).toBeTypeOf(
+				"string",
+			);
 		});
 
 		it("creates electronClient outside the main process without throwing when safeStorage is unavailable", ({
