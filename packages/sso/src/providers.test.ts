@@ -361,6 +361,7 @@ describe("SSO provider read endpoints", () => {
 			verification: object[];
 			account: object[];
 			ssoProvider: SSOProviderData[];
+			ssoDomainClaim: object[];
 			member: object[];
 			organization: object[];
 		} = {
@@ -369,6 +370,7 @@ describe("SSO provider read endpoints", () => {
 			verification: [],
 			account: [],
 			ssoProvider: [],
+			ssoDomainClaim: [],
 			member: [],
 			organization: [],
 		};
@@ -807,11 +809,14 @@ describe("SSO provider read endpoints", () => {
 					id: `other-${i}`,
 					providerId: `other-${i}`,
 					issuer: "https://idp.example.com",
-					domain: "example.com",
+					domain: `other-${i}.example.com`,
 					userId: `other-user-${i}`,
 				});
 			}
-			await registerSAMLProvider(headers, "caller-org-provider", org!.id);
+			await auth.api.migrateSSODomainClaims({ body: {} });
+			await registerSAMLProvider(headers, "caller-org-provider", org!.id, {
+				domain: "caller-org.example.com",
+			});
 			await registerSAMLProvider(headers, "caller-personal-provider");
 
 			const response = await auth.api.listSSOProviders({ headers });
@@ -4106,6 +4111,7 @@ describe("SSO providerId namespace collisions", () => {
 			verification: [],
 			account: [],
 			ssoProvider: [],
+			ssoDomainClaim: [],
 		};
 		const auth = betterAuth({
 			database: memoryAdapter(data),

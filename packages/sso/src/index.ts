@@ -2,6 +2,7 @@ import type { AuthContext, BetterAuthPlugin, Verification } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { XMLValidator } from "fast-xml-parser";
 import { SAML_SESSION_BY_ID_PREFIX } from "./constants";
+import { migrateSSODomainClaims } from "./domain-claims";
 import { assignOrganizationByDomain } from "./linking";
 import { createOIDCJWKSCache } from "./oidc";
 import {
@@ -148,6 +149,7 @@ type SSOEndpoints<O extends SSOOptions> = {
 	getSSOProvider: ReturnType<typeof getSSOProvider>;
 	updateSSOProvider: ReturnType<typeof updateSSOProvider>;
 	deleteSSOProvider: ReturnType<typeof deleteSSOProvider>;
+	migrateSSODomainClaims: typeof migrateSSODomainClaims;
 	migrateSSOClientSecrets: ReturnType<typeof migrateSSOClientSecrets>;
 };
 
@@ -185,6 +187,7 @@ const SSO_PROVIDER_BUILT_IN_FIELD_KEYS = [
 	"organizationId",
 	"domain",
 	"domainVerified",
+	"domainClaimVersion",
 ] as const;
 
 const SSO_PROVIDER_RESPONSE_FIELD_KEYS = [
@@ -343,6 +346,7 @@ export function sso<O extends SSOOptions>(
 		updateSSOProvider: updateSSOProvider(optionsWithStore),
 		deleteSSOProvider: deleteSSOProvider(optionsWithStore),
 		migrateSSOClientSecrets: migrateSSOClientSecrets(optionsWithStore),
+		migrateSSODomainClaims,
 	};
 
 	if (options?.domainVerification?.enabled) {
@@ -525,7 +529,49 @@ export function sso<O extends SSOOptions>(
 								},
 							}
 						: {}),
+					domainClaimVersion: {
+						type: "string",
+						required: false,
+						index: true,
+						returned: false,
+						input: false,
+						fieldName: options?.schema?.ssoProvider?.fields?.domainClaimVersion,
+					},
 					...(options?.schema?.ssoProvider?.additionalFields ?? {}),
+				},
+			},
+			ssoDomainClaim: {
+				indexes: [{ fields: ["reservationKey"], unique: true }],
+				modelName:
+					options?.schema?.ssoDomainClaim?.modelName ?? "ssoDomainClaim",
+				fields: {
+					providerId: {
+						type: "string",
+						required: true,
+						index: true,
+						references: {
+							model: "ssoProvider",
+							field: "id",
+							onDelete: "cascade",
+						},
+						fieldName: options?.schema?.ssoDomainClaim?.fields?.providerId,
+					},
+					domainKey: {
+						type: "string",
+						required: true,
+						index: true,
+						fieldName: options?.schema?.ssoDomainClaim?.fields?.domainKey,
+					},
+					sourceVersion: {
+						type: "string",
+						required: false,
+						fieldName: options?.schema?.ssoDomainClaim?.fields?.sourceVersion,
+					},
+					reservationKey: {
+						type: "string",
+						required: true,
+						fieldName: options?.schema?.ssoDomainClaim?.fields?.reservationKey,
+					},
 				},
 			},
 		} as unknown as SSOProviderSchema<O>,

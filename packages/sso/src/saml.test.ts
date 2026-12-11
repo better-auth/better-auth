@@ -1169,6 +1169,7 @@ describe("SAML SSO", async () => {
 		verification: [],
 		account: [],
 		ssoProvider: [],
+		ssoDomainClaim: [],
 	};
 
 	const memory = memoryAdapter(data);
@@ -1231,6 +1232,7 @@ describe("SAML SSO", async () => {
 		data.verification = [];
 		data.account = [];
 		data.ssoProvider = [];
+		data.ssoDomainClaim = [];
 	});
 
 	async function getAuthHeaders() {
@@ -1520,6 +1522,7 @@ describe("SAML SSO", async () => {
 					verification: [],
 					account: [],
 					ssoProvider: [],
+					ssoDomainClaim: [],
 				}),
 				baseURL: "http://localhost:3000",
 				emailAndPassword: {
@@ -1766,7 +1769,7 @@ describe("SAML SSO", async () => {
 		const registerBody = (providerId: string) => ({
 			providerId,
 			issuer: "http://localhost:8081",
-			domain: "http://localhost:8081",
+			domain: `${providerId}.example.com`,
 			samlConfig: {
 				entryPoint: sharedMockIdP.metadataUrl,
 				cert: certificate,
@@ -3323,6 +3326,7 @@ describe("SAML SSO with custom fields", () => {
 		verification: [],
 		account: [],
 		sso_provider: [],
+		ssoDomainClaim: [],
 	};
 
 	const memory = memoryAdapter(data);
@@ -3366,6 +3370,7 @@ describe("SAML SSO with custom fields", () => {
 		data.verification = [];
 		data.account = [];
 		data.sso_provider = [];
+		data.ssoDomainClaim = [];
 	});
 
 	async function getAuthHeaders() {
@@ -3490,6 +3495,7 @@ describe("SSO Provider Config Parsing", () => {
 			verification: [] as any[],
 			account: [] as any[],
 			ssoProvider: [] as any[],
+			ssoDomainClaim: [],
 		};
 
 		const memory = memoryAdapter(data);
@@ -3566,6 +3572,7 @@ describe("SSO Provider Config Parsing", () => {
 				verification: [] as any[],
 				account: [] as any[],
 				ssoProvider: [] as any[],
+				ssoDomainClaim: [],
 			};
 
 			const memory = memoryAdapter(data);
@@ -6993,6 +7000,7 @@ describe("SAML user resolution HTTP", () => {
 						account: [],
 						verification: [],
 						ssoProvider: [],
+						ssoDomainClaim: [],
 					}),
 				}),
 				plugins: [
@@ -9382,6 +9390,7 @@ describe("SAML SSO Hardening", () => {
 				verification: [],
 				account: [],
 				ssoProvider: [],
+				ssoDomainClaim: [],
 			};
 			const memory = memoryAdapter(data);
 			let failProviderLookup = false;

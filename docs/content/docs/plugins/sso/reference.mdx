@@ -207,13 +207,17 @@ Column names for built-in fields, including `domainVerified`.
 
 Extra columns. See [Additional provider fields](#additional-provider-fields).
 
+`schema.ssoDomainClaim` <span className="opacity-70">`object`</span>
+
+Set `modelName` to rename the domain claim table, or `fields` to rename its `providerId`, `domainKey`, `sourceVersion`, or `reservationKey` columns.
+
 `modelName` <span className="opacity-70">`string`</span>
 
 Same as `schema.ssoProvider.modelName`, and takes precedence over it.
 
 `fields` <span className="opacity-70">`object`</span>
 
-Same as `schema.ssoProvider.fields` without `domainVerified`, and takes precedence over it.
+Overrides names in `schema.ssoProvider.fields`. Use `schema.ssoProvider.fields` to rename `domainVerified` or `domainClaimVersion`.
 
 ## Provider configuration
 
@@ -512,6 +516,8 @@ Paths are relative to your auth base path, `/api/auth` by default.
 
 `auth.api.migrateSSOClientSecrets` has no HTTP route. Call it from the server to store existing OIDC client secrets as `storeClientSecret` is set. See [Migrate stored secrets](/docs/plugins/sso/oidc#migrate-stored-secrets).
 
+`auth.api.migrateSSODomainClaims` runs on the server and indexes the domains of existing providers in batches. See [Migrate existing provider domains](/docs/plugins/sso#migrate-existing-provider-domains).
+
 For error codes, see [Discovery errors](/docs/plugins/sso/oidc#discovery-errors) and [SAML security](/docs/plugins/sso/saml-security).
 
 ## Additional provider fields
@@ -533,17 +539,18 @@ sso({
 Pass the field when you register or update a provider, for example `displayName: "Acme"`. Fields with `input: false` are rejected in requests, and fields with `returned: false` are left out of client types. Pass the same `schema` to `ssoClient()` so client types match.
 
 <Callout type="warn">
-  Startup throws when a field uses a built-in name (`id`, `issuer`, `oidcConfig`, `samlConfig`, `userId`, `providerId`, `organizationId`, `domain`, `domainVerified`) or a response name (`type`, `spMetadataUrl`, `redirectURI`, `domainVerificationToken`), or when its `fieldName` maps to a built-in column.
+  Startup throws when a field uses a built-in name (`id`, `issuer`, `oidcConfig`, `samlConfig`, `userId`, `providerId`, `organizationId`, `domain`, `domainVerified`, `domainClaimVersion`) or a response name (`type`, `spMetadataUrl`, `redirectURI`, `domainVerificationToken`), or when its `fieldName` maps to a built-in column.
 </Callout>
 
 ## Schema
 
-The plugin adds the `ssoProvider` table. Run `npx auth@latest generate` for the exact schema of your adapter.
+The plugin stores providers in `ssoProvider` and indexes their domain claims in `ssoDomainClaim`. Run `npx auth@latest generate` for the exact schema of your adapter.
 
 export const ssoProviderTableFields = [
   { name: "id", type: "string", description: "Database ID of the provider", isPrimaryKey: true },
   { name: "issuer", type: "string", description: "OIDC issuer or SAML SP entity ID" },
   { name: "domain", type: "string", description: "Email domain, or several separated by commas" },
+  { name: "domainClaimVersion", type: "string", description: "Internal version of the provider's indexed domain claims", isOptional: true },
   { name: "oidcConfig", type: "string", description: "OIDC configuration as a JSON string, including the client secret, which is unencrypted unless `storeClientSecret` is `\"encrypted\"` or custom functions", isOptional: true },
   { name: "samlConfig", type: "string", description: "SAML configuration as a JSON string, including private keys, unencrypted", isOptional: true },
   { name: "userId", type: "string", description: "User who registered the provider", isForeignKey: true, references: { model: "user", field: "id" } },
@@ -553,6 +560,16 @@ export const ssoProviderTableFields = [
 ];
 
 <DatabaseTable name="ssoProvider" fields={ssoProviderTableFields} />
+
+export const ssoDomainClaimTableFields = [
+  { name: "id", type: "string", description: "Database ID of the claim", isPrimaryKey: true },
+  { name: "providerId", type: "string", description: "Database ID of the provider that claims the domain", isForeignKey: true, references: { model: "ssoProvider", field: "id" } },
+  { name: "domainKey", type: "string", description: "Indexed digest of the normalized domain" },
+  { name: "sourceVersion", type: "string", description: "Provider version that acquired the reservation", isOptional: true },
+  { name: "reservationKey", type: "string", description: "Unique key used to reserve the claim", isUnique: true },
+];
+
+<DatabaseTable name="ssoDomainClaim" fields={ssoDomainClaimTableFields} />
 
 ### Verification records
 

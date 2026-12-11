@@ -3,7 +3,6 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import { findAllPages } from "@better-auth/core/db/internal";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import {
@@ -44,6 +43,12 @@ import type { BindingContext } from "samlify/types/src/entity";
 import type { RequestInfo } from "samlify/types/src/types";
 import * as z from "zod";
 import * as constants from "../constants";
+import {
+	assertDomainClaimsMigrated,
+	initializeProviderDomains,
+	removeProviderClaims,
+} from "../domain-claims";
+import { findProviderByDomain } from "../domain-lookup";
 import { assignOrganizationFromProvider } from "../linking";
 import type { HydratedOIDCConfig } from "../oidc";
 import {
@@ -91,12 +96,7 @@ import {
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
-import {
-	domainMatches,
-	parseProviderDomains,
-	safeJsonParse,
-	validateEmailDomain,
-} from "../utils";
+import { domainMatches, safeJsonParse, validateEmailDomain } from "../utils";
 import { getVerificationIdentifier } from "./domain-verification";
 import {
 	assertSAMLIdentityProviderAuthority,
@@ -705,6 +705,29 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 				? await serializeOIDCConfig(ctx.context, options, oidcConfig)
 				: null;
 
+			const providerConfig = {
+				oidcConfig: storedOIDCConfig,
+				samlConfig: body.samlConfig
+					? JSON.stringify({
+							issuer: body.issuer,
+							entryPoint: body.samlConfig.entryPoint,
+							cert: body.samlConfig.cert,
+							audience: body.samlConfig.audience,
+							callbackUrl: body.samlConfig.callbackUrl,
+							idpInitiatedCallbackUrl: body.samlConfig.idpInitiatedCallbackUrl,
+							idpMetadata: body.samlConfig.idpMetadata,
+							spMetadata: body.samlConfig.spMetadata,
+							wantAssertionsSigned: body.samlConfig.wantAssertionsSigned,
+							authnRequestsSigned: body.samlConfig.authnRequestsSigned,
+							signatureAlgorithm: body.samlConfig.signatureAlgorithm,
+							digestAlgorithm: body.samlConfig.digestAlgorithm,
+							identifierFormat: body.samlConfig.identifierFormat,
+							privateKey: body.samlConfig.privateKey,
+							mapping: body.samlConfig.mapping,
+						})
+					: null,
+			};
+
 			let domainVerificationToken: string | undefined;
 			let domainVerified: boolean | undefined;
 
@@ -717,6 +740,7 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 			// When that check fails, only the provider is removed: the token row may
 			// not be this request's, and a retry writes a fresh one.
 			let createdId: string | undefined;
+			const domainClaimVersion = generateRandomString(24);
 			let tokenVetoed = false;
 			const tokenIdentifier = () =>
 				getVerificationIdentifier(options, body.providerId);
@@ -735,42 +759,34 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 			const provider = await runWithTransaction(
 				ctx.context.adapter,
 				async () => {
-					const created = await (
-						await getCurrentAdapter(ctx.context.adapter)
-					).create<Record<string, any>, SSOProvider<O> & { id: string }>({
+					const trx = await getCurrentAdapter(ctx.context.adapter);
+					await assertDomainClaimsMigrated(trx);
+					const created = await trx.create<
+						Record<string, unknown>,
+						SSOProvider<O> & { id: string }
+					>({
 						model: "ssoProvider",
 						data: {
 							issuer: body.issuer,
-							domain: body.domain,
+							// Publish the domain and sign-in configuration together once its claims exist.
+							domain: "",
+							domainClaimVersion,
 							domainVerified: false,
 							...additionalFields,
-							oidcConfig: storedOIDCConfig,
-							samlConfig: body.samlConfig
-								? JSON.stringify({
-										issuer: body.issuer,
-										entryPoint: body.samlConfig.entryPoint,
-										cert: body.samlConfig.cert,
-										audience: body.samlConfig.audience,
-										callbackUrl: body.samlConfig.callbackUrl,
-										idpInitiatedCallbackUrl:
-											body.samlConfig.idpInitiatedCallbackUrl,
-										idpMetadata: body.samlConfig.idpMetadata,
-										spMetadata: body.samlConfig.spMetadata,
-										wantAssertionsSigned: body.samlConfig.wantAssertionsSigned,
-										authnRequestsSigned: body.samlConfig.authnRequestsSigned,
-										signatureAlgorithm: body.samlConfig.signatureAlgorithm,
-										digestAlgorithm: body.samlConfig.digestAlgorithm,
-										identifierFormat: body.samlConfig.identifierFormat,
-										privateKey: body.samlConfig.privateKey,
-										mapping: body.samlConfig.mapping,
-									})
-								: null,
 							organizationId: body.organizationId,
 							userId: ctx.context.session.user.id,
 							providerId: body.providerId,
 						},
 					});
 					createdId = created.id;
+					await initializeProviderDomains(
+						trx,
+						created.id,
+						domainClaimVersion,
+						body.domain,
+						providerConfig,
+						!!options?.domainVerification?.enabled,
+					);
 
 					if (options?.domainVerification?.enabled) {
 						domainVerified = false;
@@ -790,14 +806,19 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 							);
 						}
 					}
-					return created;
+					return { ...created, ...providerConfig, domain: body.domain };
 				},
 			).catch(async (error: unknown) => {
 				if (createdId && !(await keepProvider())) {
-					await ctx.context.adapter.deleteMany({
+					const removed = await ctx.context.adapter.deleteMany({
 						model: "ssoProvider",
-						where: [{ field: "id", value: createdId }],
+						where: [
+							{ field: "id", value: createdId },
+							{ field: "domainClaimVersion", value: domainClaimVersion },
+						],
 					});
+					if (removed)
+						await removeProviderClaims(ctx.context.adapter, createdId);
 				}
 				throw error;
 			});
@@ -839,75 +860,6 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 		},
 	);
 };
-
-type ProviderDomain = {
-	providerId: string;
-	domain: string;
-	domainVerified?: boolean;
-};
-
-async function findProviderByDomain(
-	adapter: DBAdapter,
-	domain: string,
-	requireVerified: boolean,
-	pageSize?: number,
-): Promise<SSOProvider<SSOOptions> | null> {
-	const select = ["providerId", "domain"];
-	if (requireVerified) select.push("domainVerified");
-	const query = { model: "ssoProvider", select };
-	const limit = pageSize ?? 100;
-	const firstPage = await adapter.findMany<ProviderDomain>({ ...query, limit });
-	// Adapters cannot portably trim stored domains. Read only routing fields
-	// when more pages could contain another spelling of the same domain.
-	const rows =
-		firstPage.length < limit
-			? firstPage
-			: await findAllPages<ProviderDomain>(
-					adapter,
-					{ ...query, sortBy: { field: "providerId", direction: "asc" } },
-					{ defaultPageSize: limit },
-				);
-	const normalized = domain.toLowerCase();
-	const isUsable = (row: ProviderDomain) =>
-		!requireVerified || row.domainVerified === true;
-	const exact = rows.filter(
-		(row) => row.domain.trim().toLowerCase() === normalized,
-	);
-	const matchesDomain = (row: ProviderDomain) =>
-		domainMatches(normalized, row.domain);
-	const broader = firstPage.filter(matchesDomain);
-	const match =
-		exact.find(isUsable) ??
-		broader.find(isUsable) ??
-		rows.find((row) => isUsable(row) && matchesDomain(row)) ??
-		exact[0] ??
-		broader[0];
-	if (!match) return null;
-
-	const storedDomain = match.domain.trim().toLowerCase();
-	const matchedDomains = (parseProviderDomains(match.domain) ?? []).filter(
-		(claim) => normalized === claim || normalized.endsWith(`.${claim}`),
-	);
-	const ambiguous =
-		isUsable(match) &&
-		rows.some(
-			(row) =>
-				row.providerId !== match.providerId &&
-				isUsable(row) &&
-				(row.domain.trim().toLowerCase() === storedDomain ||
-					parseProviderDomains(row.domain)?.some((claim) =>
-						matchedDomains.includes(claim),
-					)),
-		);
-	if (ambiguous) return null;
-	return adapter.findOne<SSOProvider<SSOOptions>>({
-		model: "ssoProvider",
-		where: [
-			{ field: "providerId", value: match.providerId },
-			{ field: "domain", value: match.domain },
-		],
-	});
-}
 
 const signInSSOBodySchema = z.object({
 	email: z
@@ -1207,7 +1159,6 @@ export const signInSSO = (options?: SSOOptions) => {
 							ctx.context.adapter,
 							domain,
 							!!options?.domainVerification?.enabled,
-							ctx.context.options.advanced?.database?.defaultFindManyLimit,
 						),
 					);
 				}
