@@ -2764,6 +2764,77 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		expect(store.get("revoked-session-missing")).toBe("1");
 	});
 
+	it.each([
+		["string", "2025-01-02T03:04:05Z"],
+		["parsed", "2025-01-02T03:04:05.000Z"],
+	])(
+		"revokes sessions for an ISO timestamp user ID in %s storage",
+		async (format, userId) => {
+			const secondaryStorage =
+				format === "string"
+					? createStringSecondaryStorage(new Map())
+					: createParsedSecondaryStorage(new Map());
+			const { auth } = await getTestInstance({
+				secondaryStorage,
+				advanced: {
+					database: {
+						generateId: ({ model }) =>
+							model === "user" ? userId : crypto.randomUUID(),
+					},
+				},
+			});
+			const { internalAdapter } = await auth.$context;
+			const { token } = await internalAdapter.createSession(userId);
+			expect(await internalAdapter.findSession(token)).not.toBeNull();
+
+			await internalAdapter.deleteUserSessions(userId);
+
+			expect(await internalAdapter.findSession(token)).toBeNull();
+			expect(await secondaryStorage.get(token)).toBeNull();
+		},
+	);
+
+	it("keeps another user's session listed in a stale index", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { user, headers } = await signInWithTestUser();
+		const { session } = (await auth.api.getSession({ headers }))!;
+		const { internalAdapter } = await auth.$context;
+		store.set(
+			"active-sessions-former-user",
+			store.get(`active-sessions-${user.id}`)!,
+		);
+
+		await internalAdapter.deleteUserSessions("former-user");
+
+		expect(store.has("active-sessions-former-user")).toBe(false);
+		expect((await internalAdapter.findSession(session.token))?.user.id).toBe(
+			user.id,
+		);
+	});
+
+	it("preserves a replacement written while recording revocation", async () => {
+		const store = new Map<string, string>();
+		const storage = createStringSecondaryStorage(store);
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: storage,
+		});
+		const { headers } = await signInWithTestUser();
+		const { session } = (await auth.api.getSession({ headers }))!;
+		const set = storage.set;
+		storage.set = (key, value, ttl) => {
+			if (key === `revoked-session-${session.token}`)
+				store.set(session.token, "app value");
+			return set(key, value, ttl);
+		};
+
+		await (await auth.$context).internalAdapter.deleteSession(session.token);
+
+		expect(store.get(session.token)).toBe("app value");
+	});
+
 	it("preserves an unrelated value under a stale session index entry", async () => {
 		const store = new Map<string, string>();
 		const { auth, signInWithTestUser } = await getTestInstance({

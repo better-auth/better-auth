@@ -616,20 +616,31 @@ export const createInternalAdapter = (
 	}
 
 	async function getCachedSessionForDeletion(token: string) {
-		const cached = await getCachedSession(token);
-		const session = cached?.session;
+		// Keep IDs literal. safeJSONParse revives ISO-shaped IDs as dates.
+		const raw = await secondaryStorage?.get(token);
+		let cached: unknown = raw;
+		if (typeof raw === "string") {
+			try {
+				cached = JSON.parse(raw);
+			} catch {
+				return null;
+			}
+		}
+		const session = (cached as CachedSession | null)?.session;
 		if (
 			session?.token !== token ||
-			typeof session.userId !== "string" ||
 			!(
 				typeof session.expiresAt === "string" ||
 				typeof session.expiresAt === "number" ||
 				session.expiresAt instanceof Date
-			) ||
-			!Number.isFinite(new Date(session.expiresAt).getTime())
+			)
 		)
 			return null;
-		return cached;
+		const expiresAt = new Date(session.expiresAt).getTime();
+		const id: unknown = session.userId;
+		const userId = id instanceof Date ? id.toJSON() : id;
+		if (typeof userId !== "string" || !Number.isFinite(expiresAt)) return null;
+		return { userId, expiresAt };
 	}
 
 	async function deleteCachedSessions(tokens: string[]) {
@@ -638,17 +649,17 @@ export const createInternalAdapter = (
 		for (const token of new Set(tokens)) {
 			if (isReservedSessionStorageKey(token)) continue;
 			const cached = await getCachedSessionForDeletion(token);
-			const ttl = cached
-				? getSessionTTLSeconds(new Date(cached.session.expiresAt))
-				: 0;
+			const ttl = cached ? getSessionTTLSeconds(cached.expiresAt) : 0;
 			await secondaryStorage.set(
 				tombstoneKey(token),
 				"1",
 				Math.max(revokedBeforeTTL, ttl),
 			);
 			if (cached) {
-				await secondaryStorage.delete(token);
-				const { userId } = cached.session;
+				const { userId } = cached;
+				// The key may have changed while the tombstone was being written.
+				const current = await getCachedSessionForDeletion(token);
+				if (current?.userId === userId) await secondaryStorage.delete(token);
 				const removed = byUser.get(userId) ?? new Set<string>();
 				removed.add(token);
 				byUser.set(userId, removed);
@@ -697,8 +708,7 @@ export const createInternalAdapter = (
 		);
 		for (const token of deletedTokens) {
 			const cached = await getCachedSessionForDeletion(token);
-			if (cached?.session.userId === userId)
-				await secondaryStorage.delete(token);
+			if (cached?.userId === userId) await secondaryStorage.delete(token);
 		}
 
 		await removeActiveSessionReferences(userId, deletedTokens);
