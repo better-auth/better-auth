@@ -112,7 +112,7 @@ export type CookieCacheSigner = {
 export type UserWriteOptions = {
 	/**
 	 * Runs after every `before` database hook has merged its changes and
-	 * immediately before the row is written. Throwing aborts the write;
+	 * immediately before the user row is written. Throwing aborts the write;
 	 * returning an object replaces the write payload with the normalized data.
 	 */
 	validateWrite?:
@@ -276,7 +276,6 @@ export interface InternalAdapter<
 
 	linkAccount(
 		account: Omit<Account, "id" | "createdAt" | "updatedAt"> & Partial<Account>,
-		options?: Pick<UserWriteOptions, "validateWrite"> | undefined,
 	): Promise<Account>;
 
 	// Record<string, any> is to take into account additional fields or plugin-added fields

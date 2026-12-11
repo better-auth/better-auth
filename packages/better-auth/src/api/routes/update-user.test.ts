@@ -1921,9 +1921,6 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 		expect(session.data?.user.name).toBe(user.name);
 	});
 
-	/**
-	 * @see https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#authentication-and-error-messages
-	 */
 	it("returns opaque success for immediate changeEmail when user.update.before vetoes without updating cookie or emailing", async () => {
 		const sendVerificationEmail = vi.fn();
 		const { auth, client, cookieSetter } = await createCookieCacheInstance(
@@ -2015,9 +2012,6 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 		).toBeNull();
 	});
 
-	/**
-	 * @see https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#authentication-and-error-messages
-	 */
 	it("returns opaque success for immediate changeEmail when user.update.before strips or resets email without writing or emailing", async () => {
 		let mode: "strip" | "reset" = "strip";
 		const sendVerificationEmail = vi.fn();

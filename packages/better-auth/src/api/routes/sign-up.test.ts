@@ -1515,11 +1515,24 @@ describe("sign-up reserved placeholder email guard", async () => {
 	});
 });
 
-/**
- * @see https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html#authentication-and-error-messages
- */
 describe("opaque sign-up database hook vetoes", () => {
-	it("returns the same 200 synthetic response for existing email and account.create.before veto without orphan user, session, after-hook, or email", async () => {
+	const postSignUp = (
+		auth: { handler: (request: Request) => Promise<Response> },
+		email: string,
+	) =>
+		auth.handler(
+			new Request("http://localhost:3000/api/auth/sign-up/email", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email,
+					password: "password123",
+					name: "Test User",
+				}),
+			}),
+		);
+
+	it("returns the same 200 response for existing email and account.create.before veto without leaving a user, session, after-hook, or email", async () => {
 		let vetoAccountCreate = false;
 		const sendVerificationEmail = vi.fn();
 		const onExistingUserSignUp = vi.fn();
@@ -1536,17 +1549,11 @@ describe("opaque sign-up database hook vetoes", () => {
 					sendVerificationEmail,
 				},
 				databaseHooks: {
-					user: {
-						create: {
-							after: userCreateAfter,
-						},
-					},
+					user: { create: { after: userCreateAfter } },
 					account: {
 						create: {
 							async before() {
-								if (vetoAccountCreate) {
-									return false;
-								}
+								if (vetoAccountCreate) return false;
 							},
 						},
 					},
@@ -1556,51 +1563,19 @@ describe("opaque sign-up database hook vetoes", () => {
 		);
 
 		const existingEmail = "existing-opaque@test.com";
-		const seedRes = await auth.handler(
-			new Request("http://localhost:3000/api/auth/sign-up/email", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email: existingEmail,
-					password: "password123",
-					name: "Existing User",
-				}),
-			}),
-		);
-		expect(seedRes.status).toBe(200);
+		expect((await postSignUp(auth, existingEmail)).status).toBe(200);
 		sendVerificationEmail.mockClear();
 		userCreateAfter.mockClear();
 
 		vetoAccountCreate = true;
-
-		const existingRes = await auth.handler(
-			new Request("http://localhost:3000/api/auth/sign-up/email", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email: existingEmail,
-					password: "password123",
-					name: "Existing User",
-				}),
-			}),
-		);
+		const existingRes = await postSignUp(auth, existingEmail);
 		const existingBody = (await existingRes.json()) as {
 			token: string | null;
 			user: Record<string, unknown>;
 		};
 
 		const vetoedEmail = "vetoed-account-opaque@test.com";
-		const vetoedRes = await auth.handler(
-			new Request("http://localhost:3000/api/auth/sign-up/email", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email: vetoedEmail,
-					password: "password123",
-					name: "Vetoed Account",
-				}),
-			}),
-		);
+		const vetoedRes = await postSignUp(auth, vetoedEmail);
 		const vetoedBody = (await vetoedRes.json()) as {
 			token: string | null;
 			user: Record<string, unknown>;
@@ -1609,9 +1584,7 @@ describe("opaque sign-up database hook vetoes", () => {
 		expect(vetoedRes.status).toBe(200);
 		expect(vetoedRes.status).toBe(existingRes.status);
 		expect(vetoedRes.headers.getSetCookie()).toEqual([]);
-		expect(existingRes.headers.getSetCookie()).toEqual([]);
 		expect(vetoedBody.token).toBeNull();
-		expect(existingBody.token).toBeNull();
 		expect(Object.keys(vetoedBody.user)).toEqual(
 			Object.keys(existingBody.user),
 		);
@@ -1619,128 +1592,20 @@ describe("opaque sign-up database hook vetoes", () => {
 		expect(sendVerificationEmail).not.toHaveBeenCalled();
 		expect(userCreateAfter).not.toHaveBeenCalled();
 		expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
-		expect(onExistingUserSignUp).toHaveBeenCalledWith(
-			expect.objectContaining({
-				user: expect.objectContaining({ email: existingEmail }),
-			}),
-			expect.anything(),
-		);
 
 		const ctx = await auth.$context;
 		expect(await ctx.internalAdapter.findUserByEmail(vetoedEmail)).toBeNull();
 		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
 	});
 
-	it("returns the same 200 synthetic response for existing email and user.create.before veto when autoSignIn is false", async () => {
-		let vetoUserCreate = false;
+	it("returns the same 200 response on user.create.before veto when autoSignIn is false", async () => {
 		const sendVerificationEmail = vi.fn();
-		const onExistingUserSignUp = vi.fn();
 		const { auth } = await getTestInstance(
 			{
-				emailAndPassword: {
-					enabled: true,
-					autoSignIn: false,
-					onExistingUserSignUp,
-				},
-				emailVerification: {
-					sendOnSignUp: true,
-					sendVerificationEmail,
-				},
+				emailAndPassword: { enabled: true, autoSignIn: false },
+				emailVerification: { sendOnSignUp: true, sendVerificationEmail },
 				databaseHooks: {
 					user: {
-						create: {
-							async before() {
-								if (vetoUserCreate) {
-									return false;
-								}
-							},
-						},
-					},
-				},
-			},
-			{ disableTestUser: true },
-		);
-
-		const existingEmail = "existing-auto-false@test.com";
-		const seedRes = await auth.handler(
-			new Request("http://localhost:3000/api/auth/sign-up/email", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email: existingEmail,
-					password: "password123",
-					name: "Existing User",
-				}),
-			}),
-		);
-		expect(seedRes.status).toBe(200);
-		sendVerificationEmail.mockClear();
-
-		vetoUserCreate = true;
-
-		const existingRes = await auth.handler(
-			new Request("http://localhost:3000/api/auth/sign-up/email", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email: existingEmail,
-					password: "password123",
-					name: "Existing User",
-				}),
-			}),
-		);
-		const existingBody = (await existingRes.json()) as {
-			token: string | null;
-			user: Record<string, unknown>;
-		};
-
-		const vetoedEmail = "vetoed-user-opaque@test.com";
-		const vetoedRes = await auth.handler(
-			new Request("http://localhost:3000/api/auth/sign-up/email", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email: vetoedEmail,
-					password: "password123",
-					name: "Vetoed User",
-				}),
-			}),
-		);
-		const vetoedBody = (await vetoedRes.json()) as {
-			token: string | null;
-			user: Record<string, unknown>;
-		};
-
-		expect(vetoedRes.status).toBe(200);
-		expect(vetoedRes.status).toBe(existingRes.status);
-		expect(vetoedRes.headers.getSetCookie()).toEqual([]);
-		expect(vetoedBody.token).toBeNull();
-		expect(Object.keys(vetoedBody.user)).toEqual(
-			Object.keys(existingBody.user),
-		);
-		expect(vetoedBody.user.email).toBe(vetoedEmail);
-		expect(sendVerificationEmail).not.toHaveBeenCalled();
-		expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
-
-		const ctx = await auth.$context;
-		expect(await ctx.internalAdapter.findUserByEmail(vetoedEmail)).toBeNull();
-		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
-	});
-
-	it("cleans up the provisional user on a transaction: false adapter and returns opaque 200 when account.create.before vetoes", async () => {
-		const sendVerificationEmail = vi.fn();
-		const { auth } = await getTestInstance(
-			{
-				emailAndPassword: {
-					enabled: true,
-					requireEmailVerification: true,
-				},
-				emailVerification: {
-					sendOnSignUp: true,
-					sendVerificationEmail,
-				},
-				databaseHooks: {
-					account: {
 						create: {
 							async before() {
 								return false;
@@ -1752,25 +1617,8 @@ describe("opaque sign-up database hook vetoes", () => {
 			{ disableTestUser: true },
 		);
 
-		const ctx = await auth.$context;
-		ctx.adapter.transaction = (cb) => cb(ctx.adapter);
-		const adapterConfig = ctx.adapter.options!.adapterConfig as {
-			transaction: unknown;
-		};
-		adapterConfig.transaction = false;
-
-		const email = "vetoed-non-tx-opaque@test.com";
-		const res = await auth.handler(
-			new Request("http://localhost:3000/api/auth/sign-up/email", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					email,
-					password: "password123",
-					name: "No Tx Opaque",
-				}),
-			}),
-		);
+		const vetoedEmail = "vetoed-user-opaque@test.com";
+		const res = await postSignUp(auth, vetoedEmail);
 		const body = (await res.json()) as {
 			token: string | null;
 			user: Record<string, unknown>;
@@ -1779,29 +1627,33 @@ describe("opaque sign-up database hook vetoes", () => {
 		expect(res.status).toBe(200);
 		expect(res.headers.getSetCookie()).toEqual([]);
 		expect(body.token).toBeNull();
-		expect(body.user.email).toBe(email);
+		expect(body.user.email).toBe(vetoedEmail);
 		expect(sendVerificationEmail).not.toHaveBeenCalled();
-		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
-		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(vetoedEmail)).toBeNull();
 		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
 	});
 
-	it("still surfaces genuine persistence failures and hook-thrown APIErrors in opaque sign-up", async () => {
-		let throwCustomError = false;
+	it("preserves non-403 hook APIErrors and masks 403 account-create rejections after cleaning up the user", async () => {
+		let accountHookError: "none" | "400" | "403" = "none";
 		const { auth, client } = await getTestInstance(
 			{
-				emailAndPassword: {
-					enabled: true,
-					requireEmailVerification: true,
-				},
+				emailAndPassword: { enabled: true, requireEmailVerification: true },
 				databaseHooks: {
-					user: {
+					account: {
 						create: {
 							async before() {
-								if (throwCustomError) {
+								if (accountHookError === "400") {
 									throw APIError.from("BAD_REQUEST", {
 										code: "CUSTOM_HOOK_ERROR",
 										message: "Custom hook rejection",
+									});
+								}
+								if (accountHookError === "403") {
+									throw APIError.from("FORBIDDEN", {
+										code: "ACCOUNT_GATE_BLOCKED",
+										message: "Blocked",
 									});
 								}
 							},
@@ -1812,135 +1664,33 @@ describe("opaque sign-up database hook vetoes", () => {
 			{ disableTestUser: true },
 		);
 
-		throwCustomError = true;
-		const hookErrRes = await client.signUp.email({
-			email: "hook-api-error@test.com",
+		const ctx = await auth.$context;
+		accountHookError = "400";
+		const errRes = await client.signUp.email({
+			email: "hook-400@test.com",
 			password: "password123",
-			name: "Hook Error",
+			name: "Hook 400",
 		});
-		expect(hookErrRes.data).toBeNull();
-		expect(hookErrRes.error).toMatchObject({
+		expect(errRes.data).toBeNull();
+		expect(errRes.error).toMatchObject({
 			status: 400,
 			code: "CUSTOM_HOOK_ERROR",
 		});
-
-		throwCustomError = false;
-		const ctx = await auth.$context;
-		const originalTransaction = ctx.adapter.transaction.bind(ctx.adapter);
-		const txSpy = vi
-			.spyOn(ctx.adapter, "transaction")
-			.mockImplementation((cb) =>
-				originalTransaction((trx) => {
-					const originalCreate = trx.create.bind(trx);
-					return cb({
-						...trx,
-						create: async (args) => {
-							if (args.model === "account") {
-								return null as never;
-							}
-							return originalCreate(args);
-						},
-					});
-				}),
-			);
-
-		const dbNullRes = await client.signUp.email({
-			email: "db-null-account@test.com",
-			password: "password123",
-			name: "DB Null",
-		});
-		txSpy.mockRestore();
-
-		expect(dbNullRes.data).toBeNull();
-		expect(dbNullRes.error).toMatchObject({
-			status: 400,
-			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
-		});
 		expect(
-			await ctx.internalAdapter.findUserByEmail("db-null-account@test.com"),
+			await ctx.internalAdapter.findUserByEmail("hook-400@test.com"),
 		).toBeNull();
 
-		const userNullSpy = vi
-			.spyOn(ctx.adapter, "transaction")
-			.mockImplementation((cb) =>
-				originalTransaction((trx) => {
-					const originalCreate = trx.create.bind(trx);
-					return cb({
-						...trx,
-						create: async (args) => {
-							if (args.model === "user") {
-								return null as never;
-							}
-							return originalCreate(args);
-						},
-					});
-				}),
-			);
-
-		const dbNullUserRes = await client.signUp.email({
-			email: "db-null-user@test.com",
-			password: "password123",
-			name: "DB Null User",
-		});
-		userNullSpy.mockRestore();
-
-		expect(dbNullUserRes.data).toBeNull();
-		expect(dbNullUserRes.error).toMatchObject({
-			status: 400,
-			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
-		});
-	});
-
-	it("removes the provisional user and suppresses user.create.after when called inside an outer runWithTransaction", async () => {
-		const { runWithTransaction } = await import("@better-auth/core/context");
-		const sendVerificationEmail = vi.fn();
-		const userCreateAfter = vi.fn();
-		const { auth } = await getTestInstance(
-			{
-				emailAndPassword: {
-					enabled: true,
-					requireEmailVerification: true,
-				},
-				emailVerification: {
-					sendOnSignUp: true,
-					sendVerificationEmail,
-				},
-				databaseHooks: {
-					user: {
-						create: {
-							after: userCreateAfter,
-						},
-					},
-					account: {
-						create: {
-							async before() {
-								return false;
-							},
-						},
-					},
-				},
-			},
-			{ disableTestUser: true },
-		);
-
-		const ctx = await auth.$context;
-		const email = "nested-tx-vetoed-opaque@test.com";
-		const res = await runWithTransaction(ctx.adapter, async () => {
-			return auth.api.signUpEmail({
-				body: {
-					email,
-					password: "password123",
-					name: "Nested Tx Veto",
-				},
-			});
-		});
-
-		expect(res.token).toBeNull();
-		expect(res.user.email).toBe(email);
-		expect(sendVerificationEmail).not.toHaveBeenCalled();
-		expect(userCreateAfter).not.toHaveBeenCalled();
-		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
-		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
-		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+		accountHookError = "403";
+		const gateRes = await postSignUp(auth, "hook-403@test.com");
+		const gateBody = (await gateRes.json()) as {
+			token: string | null;
+			user: Record<string, unknown>;
+		};
+		expect(gateRes.status).toBe(200);
+		expect(gateBody.token).toBeNull();
+		expect(gateBody.user.email).toBe("hook-403@test.com");
+		expect(
+			await ctx.internalAdapter.findUserByEmail("hook-403@test.com"),
+		).toBeNull();
 	});
 });

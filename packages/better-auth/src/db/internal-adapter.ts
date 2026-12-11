@@ -1537,7 +1537,6 @@ export const createInternalAdapter = (
 		linkAccount: async (
 			account: Omit<Account, "id" | "createdAt" | "updatedAt"> &
 				Partial<Account>,
-			writeOptions?: Pick<UserWriteOptions, "validateWrite"> | undefined,
 		) => {
 			const _account = await createWithHooks(
 				{
@@ -1548,7 +1547,6 @@ export const createInternalAdapter = (
 				},
 				"account",
 				undefined,
-				writeOptions?.validateWrite,
 			);
 			return _account;
 		},
