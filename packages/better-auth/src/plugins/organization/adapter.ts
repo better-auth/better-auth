@@ -17,6 +17,7 @@ import type {
 import {
 	chunkArray,
 	findAllPages,
+	findOneWithStoredDate,
 	isUniqueViolation,
 } from "@better-auth/core/db/internal";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
@@ -313,9 +314,14 @@ async function deleteMemberById(
 			return adapter.deleteMany({ model: "member", where: guarded });
 		}
 	}
-	// Some legacy date columns read as Date but store a different text format or precision.
-	const current = await adapter.findOne<Member>({ model: "member", where });
+	// Re-read legacy text at its stored precision before binding the delete predicate.
+	const { row: current, storedDateText } = await findOneWithStoredDate<Member>(
+		adapter,
+		{ model: "member", where },
+		"createdAt",
+	);
 	if (
+		time === undefined ||
 		!current ||
 		!matchesCapturedMember(current, {
 			id: data.memberId,
@@ -324,7 +330,34 @@ async function deleteMemberById(
 	) {
 		return 0;
 	}
-	return adapter.deleteMany({ model: "member", where });
+	const stored =
+		storedDateText ??
+		(typeof current.createdAt === "string" ||
+		typeof current.createdAt === "number"
+			? current.createdAt
+			: undefined);
+	// Native timestamps can have finer precision than the Date returned by the driver.
+	const timeWhere: Where[] =
+		stored !== undefined
+			? [{ field: "createdAt", value: stored }]
+			: [
+					{ field: "createdAt", operator: "gte", value: new Date(time) },
+					{ field: "createdAt", operator: "lt", value: new Date(time + 1) },
+				];
+	const removed = await adapter.deleteMany({
+		model: "member",
+		where: [...where, ...timeWhere],
+	});
+	if (!removed) {
+		const remaining = await adapter.findOne<Member>({ model: "member", where });
+		if (remaining && matchesCapturedMember(remaining, current)) {
+			throw APIError.fromStatus("CONFLICT", {
+				message:
+					"Could not remove the membership with its captured creation time.",
+			});
+		}
+	}
+	return removed;
 }
 
 async function commitTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {

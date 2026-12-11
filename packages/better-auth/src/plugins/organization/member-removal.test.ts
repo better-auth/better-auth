@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import type { BetterAuthOptions } from "@better-auth/core";
 import { getTestInstance } from "better-auth/test";
-import { expect, it } from "vitest";
+import { sql } from "kysely";
+import { expect, it, vi } from "vitest";
 import { captureOrgTeamMembers, deleteMemberSnapshot } from "./adapter";
 import { organization } from "./organization";
 import type { Member } from "./schema";
@@ -127,7 +128,65 @@ it.each(["canonical", "legacy"])(
 			id: stored.id,
 			createdAt: stored.createdAt,
 		});
-		await remove(stored.createdAt);
+		// A read-time match alone cannot constrain the later physical delete.
+		const removeMany = context.adapter.deleteMany.bind(context.adapter);
+		const observed = vi
+			.spyOn(context.adapter, "deleteMany")
+			.mockImplementation(async (args) => {
+				if (args.model === "member") {
+					expect(args.where.some((term) => term.field === "createdAt")).toBe(
+						true,
+					);
+				}
+				return removeMany(args);
+			});
+		const tx = vi
+			.spyOn(context.adapter, "transaction")
+			.mockImplementation((fn) => fn(context.adapter));
+		try {
+			await remove(stored.createdAt);
+			expect(observed).toHaveBeenCalled();
+		} finally {
+			tx.mockRestore();
+			observed.mockRestore();
+		}
 		expect(await db.findOne({ model: "member", where })).toBeNull();
 	},
 );
+
+it("removes a captured serial member stored with PostgreSQL microsecond precision", async () => {
+	const { auth, db, signInWithTestUser } = await getTestInstance(
+		{
+			advanced: { database: { generateId: "serial" } },
+			plugins: [organization()],
+		},
+		{ testWith: "postgres", transaction: true },
+	);
+	const { headers, user } = await signInWithTestUser();
+	const org = await auth.api.createOrganization({
+		headers,
+		body: { name: "Precision", slug: "precision" },
+	});
+	const options: BetterAuthOptions = auth.options;
+	const { database } = options;
+	expect.assert(database && typeof database === "object" && "db" in database);
+	const { rows } = await sql<{ micros: number }>`
+		UPDATE member SET "createdAt" = '2025-01-02T03:04:05.123456Z'
+		WHERE "organizationId" = ${org!.id}
+		RETURNING EXTRACT(MICROSECONDS FROM "createdAt")::int AS micros
+	`.execute(database.db);
+	expect(rows).toEqual([{ micros: 5123456 }]);
+	const where = [
+		{ field: "organizationId", value: org!.id },
+		{ field: "userId", value: user.id },
+	];
+	const member = await db.findOne<Member>({ model: "member", where });
+	expect.assert(member);
+	expect(member.createdAt.getUTCMilliseconds()).toBe(123);
+	await deleteMemberSnapshot(await auth.$context, undefined, {
+		targetMembers: [member],
+		organizationId: org!.id,
+		userId: user.id,
+	});
+	expect(await db.findOne({ model: "member", where })).toBeNull();
+});
