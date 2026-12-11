@@ -749,7 +749,14 @@ export const listSessions = <Option extends BetterAuthOptions>() =>
 					throw error;
 				}
 				ctx.context.logger.error("Failed to list sessions", error);
-				throw ctx.error("INTERNAL_SERVER_ERROR");
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					{
+						message: "Internal Server Error",
+						code: "INTERNAL_SERVER_ERROR",
+					},
+					{ cause: error },
+				);
 			}
 		},
 	);

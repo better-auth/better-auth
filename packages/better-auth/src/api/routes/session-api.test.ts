@@ -3601,12 +3601,64 @@ describe("revoke-other-sessions pagination and veto handling", () => {
 		}
 
 		const originalDelete = adapter.delete.bind(adapter);
+		let failTokens = new Set(["fail-other-1"]);
 		vi.spyOn(adapter, "delete").mockImplementation(async (input) => {
-			if (input.model === "session") {
+			if (
+				input.model === "session" &&
+				input.where.some(
+					(clause) =>
+						clause.field === "token" &&
+						typeof clause.value === "string" &&
+						failTokens.has(clause.value),
+				)
+			) {
 				throw new Error("FATAL: relation session_secret_idx corrupted");
 			}
 			return originalDelete(input);
 		});
+
+		// Single adapter failure logs the Error and returns redacted 500
+		const singleRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(singleRes.status).toBe(500);
+		const singleBody = await singleRes.text();
+		expect(JSON.parse(singleBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(singleBody).not.toContain("session_secret_idx");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect(loggedErrors[0]?.args[0]).not.toBeInstanceOf(AggregateError);
+
+		await expect(
+			auth.api.revokeOtherSessions({ headers }),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: expect.any(Error),
+		});
+
+		// Multiple adapter failures log AggregateError and return redacted 500
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "fail-other-2",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		failTokens = new Set(["fail-other-1", "fail-other-2"]);
+		loggedErrors.length = 0;
 
 		const res = await auth.handler(
 			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
@@ -3645,8 +3697,23 @@ describe("revoke-other-sessions pagination and veto handling", () => {
 			code: "INTERNAL_SERVER_ERROR",
 			message: "Internal Server Error",
 		});
+	});
 
-		// revokeSession also redacts adapter failures raised during findSession
+	it("redacts adapter failures during revoke-session lookup and list-sessions while preserving server cause", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: {
+				level: "error",
+				log(level, message, ...args) {
+					if (level === "error") {
+						loggedErrors.push({ message, args });
+					}
+				},
+			},
+		});
+		const { headers } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+
 		const originalFindOne = adapter.findOne.bind(adapter);
 		vi.spyOn(adapter, "findOne").mockImplementation(async (input) => {
 			if (
@@ -3661,7 +3728,6 @@ describe("revoke-other-sessions pagination and veto handling", () => {
 			return originalFindOne(input);
 		});
 
-		loggedErrors.length = 0;
 		const revokeRes = await auth.handler(
 			new Request("http://localhost:3000/api/auth/revoke-session", {
 				method: "POST",
@@ -3680,6 +3746,39 @@ describe("revoke-other-sessions pagination and veto handling", () => {
 		});
 		expect(revokeBody).not.toContain("session_lookup_idx");
 		expect(loggedErrors).toHaveLength(1);
+
+		const originalFindMany = adapter.findMany.bind(adapter);
+		const listErr = new Error("FATAL: relation session_list_idx corrupted");
+		vi.spyOn(adapter, "findMany").mockImplementation(async (input) => {
+			if (input.model === "session") {
+				throw listErr;
+			}
+			return originalFindMany(input);
+		});
+
+		loggedErrors.length = 0;
+		const listRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/list-sessions", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(listRes.status).toBe(500);
+		const listBody = await listRes.text();
+		expect(JSON.parse(listBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(listBody).not.toContain("session_list_idx");
+		expect(loggedErrors).toHaveLength(1);
+
+		await expect(auth.api.listSessions({ headers })).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: listErr,
+		});
 	});
 
 	it("preserves APIError status and body thrown by session delete hooks across revoke endpoints", async () => {
