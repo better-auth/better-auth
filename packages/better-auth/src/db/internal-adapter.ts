@@ -47,6 +47,8 @@ import {
 	parseUserOutput,
 } from "./schema";
 import { registerLogoutRevocationHandler } from "./session-logout";
+import type { RevocationGeneration } from "./session-token-tracker";
+import { createSessionTokenTracker } from "./session-token-tracker";
 import {
 	hydrateVerification,
 	verifyVerificationAttempt,
@@ -86,7 +88,6 @@ type CachedSession = {
 	revocation?: RevocationGeneration | null;
 };
 
-type RevocationGeneration = { epoch: string; seq: number };
 type StoredRevocationGeneration = RevocationGeneration & { expiresAt: number };
 
 type PendingRevocation = {
@@ -94,14 +95,6 @@ type PendingRevocation = {
 	revokedAt: number;
 	revision: number;
 	generation?: RevocationGeneration;
-};
-
-type TrackedSessionToken = {
-	pendingUpdates: number;
-	userId: string;
-	expiresAt: number;
-	createdAt: number;
-	revocation: RevocationGeneration | null | undefined;
 };
 
 const VERIFICATION_CLEANUP_INTERVAL_MS = 60_000;
@@ -177,7 +170,9 @@ export const createInternalAdapter = (
 		object,
 		Map<string, PendingRevocation>
 	>();
-	const trackedSessionTokens = new Map<string, TrackedSessionToken>();
+	const trackedSessionTokens = createSessionTokenTracker(
+		MAX_TRACKED_SESSION_TOKENS,
+	);
 	let nextVerificationCleanupAt = 0;
 	const sessionExpiration = options.session?.expiresIn || 60 * 60 * 24 * 7; // 7 days
 	// With secondary storage, the database is the authoritative session store
@@ -284,6 +279,7 @@ export const createInternalAdapter = (
 		expiresAt: Date | number | string,
 		createdAt: Date | number | string,
 		revocation: RevocationGeneration | null | undefined,
+		updating = false,
 	) {
 		if (!secondaryStorage || isReservedSessionStorageKey(token)) return;
 		const expiresAtMs =
@@ -292,24 +288,16 @@ export const createInternalAdapter = (
 			typeof createdAt === "number" ? createdAt : new Date(createdAt).getTime();
 		const now = Date.now();
 		if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) return;
-		const tracked = Object.assign(
-			trackedSessionTokens.get(token) ?? { pendingUpdates: 0 },
+		return trackedSessionTokens.track(
+			token,
 			{
 				userId,
 				expiresAt: expiresAtMs,
 				createdAt: Number.isFinite(createdAtMs) ? createdAtMs : now,
 				revocation,
 			},
+			updating,
 		);
-		trackedSessionTokens.delete(token);
-		trackedSessionTokens.set(token, tracked);
-		if (trackedSessionTokens.size > MAX_TRACKED_SESSION_TOKENS) {
-			const oldestKey = trackedSessionTokens.keys().next().value;
-			if (oldestKey !== undefined) {
-				trackedSessionTokens.delete(oldestKey);
-			}
-		}
-		return tracked;
 	}
 
 	function getTrackedSessionToken(token: string) {
@@ -745,7 +733,7 @@ export const createInternalAdapter = (
 			trackedSessionTokens.delete(token);
 			await secondaryStorage.delete(token);
 		}
-		for (const [token, entry] of trackedSessionTokens) {
+		for (const [token, entry] of trackedSessionTokens.entries()) {
 			if (
 				entry.userId === userId &&
 				(!pending.generation ||
@@ -1566,12 +1554,11 @@ export const createInternalAdapter = (
 					cached.session.expiresAt,
 					cached.session.createdAt,
 					cached.revocation,
+					!options.session?.storeSessionInDatabase,
 				);
 
 			if (!options.session?.storeSessionInDatabase) {
 				if (!cached || !tracked) return null;
-				// An update hook can extend the session past the cached expiry.
-				tracked.pendingUpdates++;
 				try {
 					return await updateWithHooks<Session>(session, where, "session", {
 						async fn(data) {
@@ -1593,7 +1580,7 @@ export const createInternalAdapter = (
 						},
 					});
 				} finally {
-					tracked.pendingUpdates--;
+					trackedSessionTokens.finishUpdate(sessionToken, tracked);
 				}
 			}
 
