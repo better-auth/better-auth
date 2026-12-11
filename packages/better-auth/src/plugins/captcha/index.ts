@@ -19,10 +19,21 @@ import * as verifyHandlers from "./verify-handlers";
 
 export type * from "./types";
 
-const normalizeEndpointPath = (pathname: string, basePath: string) => {
-	const pathWithoutBase = pathname.startsWith(basePath)
-		? pathname.slice(basePath.length)
-		: pathname;
+const normalizeEndpointPath = (
+	pathname: string,
+	basePath: string,
+): string | null => {
+	let pathWithoutBase: string;
+	if (!basePath) {
+		pathWithoutBase = pathname;
+	} else if (pathname === basePath) {
+		pathWithoutBase = "/";
+	} else if (pathname.startsWith(`${basePath}/`)) {
+		pathWithoutBase = pathname.slice(basePath.length);
+	} else {
+		return null;
+	}
+
 	let normalizedPathname = pathWithoutBase.replace(/\/{2,}/g, "/");
 	if (!normalizedPathname.startsWith("/")) {
 		normalizedPathname = `/${normalizedPathname}`;
@@ -45,8 +56,11 @@ export const captcha = (options: CaptchaOptions) =>
 					: defaultEndpoints;
 
 				const url = new URL(request.url);
-				const basePath = ctx.options.basePath ?? "/api/auth";
+				const basePath = new URL(ctx.baseURL).pathname.replace(/\/+$/, "");
 				const pathname = normalizeEndpointPath(url.pathname, basePath);
+				if (pathname === null) {
+					return undefined;
+				}
 
 				const match = endpoints.some((endpoint) =>
 					endpoint.includes("*")
