@@ -622,7 +622,7 @@ describe("migrateSSOClientSecrets", () => {
 			failed: [
 				{ providerId: "a-custom-provider", reason: "client_secret_unreadable" },
 			],
-			nextCursor: "1",
+			nextCursor: expect.any(String),
 		});
 		const secondPage = await encrypted.auth.api.migrateSSOClientSecrets({
 			body: { limit: 1, cursor: firstPage.nextCursor! },
@@ -631,8 +631,9 @@ describe("migrateSSOClientSecrets", () => {
 			scanned: 1,
 			migrated: 1,
 			failed: [],
-			nextCursor: "2",
+			nextCursor: expect.any(String),
 		});
+		expect(secondPage.nextCursor).not.toBe(firstPage.nextCursor);
 		expect(storedOIDCConfig(db, "b-plain-provider")).not.toContain(
 			"plain-secret",
 		);
@@ -645,13 +646,18 @@ describe("migrateSSOClientSecrets", () => {
 
 		for (const invalidCursor of [
 			"",
-			"0",
-			"01",
-			"-1",
-			"1.5",
-			" 1 ",
+			"1",
 			"a-custom-provider",
-			String(Number.MAX_SAFE_INTEGER + 1),
+			"WzEsIjEiLCJhIl0=",
+			"WzAsIjEiLCJhIl0",
+			"WzEsIiIsImEiXQ",
+			"WzEsIjEiLDFd",
+			"WzEsIjEiXQ",
+			"WyAxLCIxIiwiYSJd",
+			`${firstPage.nextCursor!} `,
+			Buffer.from(JSON.stringify([Number.MAX_SAFE_INTEGER, "1", "a"])).toString(
+				"base64url",
+			),
 		]) {
 			await expect(
 				encrypted.auth.api.migrateSSOClientSecrets({
@@ -706,6 +712,73 @@ describe("migrateSSOClientSecrets", () => {
 				value: expect.any(String),
 			});
 		}
+	});
+
+	it("rejects with a stale cursor conflict if an earlier provider is deleted between pages and migrates the surviving provider on restart", async () => {
+		const db = createDatabase();
+		await registerProviders(db, { storeClientSecret: "plain" }, [
+			{ providerId: "a-deleted-provider", clientSecret: "deleted-secret" },
+			{ providerId: "b-victim-provider", clientSecret: "victim-secret" },
+		]);
+
+		const encrypted = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+
+		const firstPage = await encrypted.auth.api.migrateSSOClientSecrets({
+			body: { limit: 1 },
+		});
+		expect(firstPage).toMatchObject({
+			scanned: 1,
+			migrated: 1,
+			failed: [],
+			nextCursor: expect.any(String),
+		});
+
+		// Delete the already-scanned provider before requesting the next page.
+		db.ssoProvider = db.ssoProvider!.filter(
+			(row) => row.providerId !== "a-deleted-provider",
+		);
+
+		await expect(
+			encrypted.auth.api.migrateSSOClientSecrets({
+				body: { limit: 1, cursor: firstPage.nextCursor! },
+			}),
+		).rejects.toMatchObject({
+			status: "CONFLICT",
+			body: {
+				code: "SSO_CLIENT_SECRET_MIGRATION_CURSOR_STALE",
+			},
+		});
+		expect(storedOIDCConfig(db, "b-victim-provider")).toContain(
+			"victim-secret",
+		);
+
+		// Restarting with cursor unset visits and migrates the surviving provider.
+		let cursor: string | undefined;
+		let totalMigrated = 0;
+		do {
+			const result = await encrypted.auth.api.migrateSSOClientSecrets({
+				body: { limit: 1, cursor },
+			});
+			totalMigrated += result.migrated;
+			expect(result.failed).toEqual([]);
+			cursor = result.nextCursor ?? undefined;
+		} while (cursor !== undefined);
+
+		expect(totalMigrated).toBe(1);
+		expect(storedOIDCConfig(db, "b-victim-provider")).not.toContain(
+			"victim-secret",
+		);
+		expect(
+			JSON.parse(storedOIDCConfig(db, "b-victim-provider")).clientSecret,
+		).toEqual({
+			v: 1,
+			codec: "better-auth",
+			value: expect.any(String),
+		});
 	});
 
 	it("stores encrypted secrets as plain text again when encryption is turned off", async () => {
