@@ -1,6 +1,7 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import { APIError } from "@better-auth/core/error";
+import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
 import { getSessionFromCtx, requestOnlySessionMiddleware } from "../../../api";
 import { setSessionCookie } from "../../../cookies";
@@ -306,7 +307,9 @@ export const createOrganization = <O extends OrganizationOptions>(
 					organization.metadata && typeof organization.metadata === "string"
 						? JSON.parse(organization.metadata)
 						: organization.metadata,
-				members: [member],
+				members: [
+					filterOutputFields(member, options?.schema?.member?.additionalFields),
+				],
 			});
 		},
 	);
@@ -841,7 +844,18 @@ export const getFullOrganization = <O extends OrganizationOptions>(
 						members: InferMember<O>[];
 						invitations: InferInvitation<O>[];
 					} & InferOrganization<O>;
-			return ctx.json(organization as unknown as OrganizationReturn);
+			return ctx.json({
+				...organization,
+				members: organization.members.map((member) =>
+					filterOutputFields(member, options?.schema?.member?.additionalFields),
+				),
+				invitations: organization.invitations.map((invitation) =>
+					filterOutputFields(
+						invitation,
+						options?.schema?.invitation?.additionalFields,
+					),
+				),
+			} as unknown as OrganizationReturn);
 		},
 	);
 
