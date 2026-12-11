@@ -153,6 +153,9 @@ const RESERVED_SESSION_STORAGE_PREFIXES = [
 	"revoked-session-",
 	"pending-session-",
 	"verification:",
+	"verification-attempts:",
+	"verification-attempts-returned:",
+	"totp-used:",
 	"dpop-proof:",
 	"api-key:",
 ] as const;
@@ -612,12 +615,29 @@ export const createInternalAdapter = (
 		);
 	}
 
+	async function getCachedSessionForDeletion(token: string) {
+		const cached = await getCachedSession(token);
+		const session = cached?.session;
+		if (
+			session?.token !== token ||
+			typeof session.userId !== "string" ||
+			!(
+				typeof session.expiresAt === "string" ||
+				typeof session.expiresAt === "number" ||
+				session.expiresAt instanceof Date
+			) ||
+			!Number.isFinite(new Date(session.expiresAt).getTime())
+		)
+			return null;
+		return cached;
+	}
+
 	async function deleteCachedSessions(tokens: string[]) {
 		if (!secondaryStorage) return;
 		const byUser = new Map<string, Set<string>>();
 		for (const token of new Set(tokens)) {
 			if (isReservedSessionStorageKey(token)) continue;
-			const cached = await getCachedSession(token);
+			const cached = await getCachedSessionForDeletion(token);
 			const ttl = cached
 				? getSessionTTLSeconds(new Date(cached.session.expiresAt))
 				: 0;
@@ -626,8 +646,8 @@ export const createInternalAdapter = (
 				"1",
 				Math.max(revokedBeforeTTL, ttl),
 			);
-			await secondaryStorage.delete(token);
 			if (cached) {
+				await secondaryStorage.delete(token);
 				const { userId } = cached.session;
 				const removed = byUser.get(userId) ?? new Set<string>();
 				removed.add(token);
@@ -676,7 +696,9 @@ export const createInternalAdapter = (
 				.filter((token) => !isReservedSessionStorageKey(token)),
 		);
 		for (const token of deletedTokens) {
-			await secondaryStorage.delete(token);
+			const cached = await getCachedSessionForDeletion(token);
+			if (cached?.session.userId === userId)
+				await secondaryStorage.delete(token);
 		}
 
 		await removeActiveSessionReferences(userId, deletedTokens);
