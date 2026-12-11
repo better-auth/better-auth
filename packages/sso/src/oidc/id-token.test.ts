@@ -1,6 +1,11 @@
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { assertOIDCAuthorizedParty, validateOIDCIdToken } from "./discovery";
+import {
+	assertOIDCAuthorizedParty,
+	createOIDCJWKSCache,
+	validateOIDCIdToken,
+} from "./discovery";
+import { DiscoveryError } from "./types";
 
 describe("OIDC authorized party validation", () => {
 	it("accepts the configured client as azp for a multi-audience token", () => {
@@ -61,6 +66,7 @@ describe("OIDC ID token claim validation", async () => {
 				issuer,
 			},
 			() => true,
+			createOIDCJWKSCache(),
 		);
 
 	beforeEach(() => {
@@ -97,5 +103,246 @@ describe("OIDC ID token claim validation", async () => {
 		await expect(validate(token, "")).rejects.toThrow(
 			"ID token audience is not configured",
 		);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13071
+ */
+describe("OIDC JWKS caching", async () => {
+	const issuer = "https://idp.example.com";
+	const clientId = "workforce-client";
+	const first = await generateKeyPair("RS256");
+	const second = await generateKeyPair("RS256");
+	const firstJwk = {
+		...(await exportJWK(first.publicKey)),
+		alg: "RS256",
+		kid: "k1",
+	};
+	const secondJwk = {
+		...(await exportJWK(second.publicKey)),
+		alg: "RS256",
+		kid: "k2",
+	};
+
+	const sign = (privateKey: CryptoKey, kid: string) =>
+		new SignJWT({})
+			.setProtectedHeader({ alg: "RS256", kid })
+			.setIssuer(issuer)
+			.setAudience(clientId)
+			.setSubject("user-1")
+			.setExpirationTime("5m")
+			.setIssuedAt()
+			.sign(privateKey);
+	const validate = (
+		token: string,
+		endpoint: string,
+		cache: ReturnType<typeof createOIDCJWKSCache>,
+		isTrustedOrigin: (url: string) => boolean = () => true,
+	) =>
+		validateOIDCIdToken(
+			token,
+			endpoint,
+			{ audience: clientId, issuer },
+			isTrustedOrigin,
+			cache,
+		);
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	it("keeps endpoints and caches apart", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ keys: [firstJwk] }));
+		vi.stubGlobal("fetch", fetchMock);
+		const token = await sign(first.privateKey, "k1");
+		const cache = createOIDCJWKSCache();
+
+		await validate(token, "https://idp.example.com/jwks-a", cache);
+		await validate(token, "https://idp.example.com/jwks-b", cache);
+		await validate(
+			token,
+			"https://idp.example.com/jwks-a",
+			createOIDCJWKSCache(),
+		);
+
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+	});
+
+	it("rejects cached keys from an endpoint the current policy refuses", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ keys: [firstJwk] }));
+		vi.stubGlobal("fetch", fetchMock);
+		const endpoint = "http://10.0.0.5/jwks";
+		const token = await sign(first.privateKey, "k1");
+		const cache = createOIDCJWKSCache();
+
+		await expect(
+			validate(token, endpoint, cache, () => true),
+		).resolves.toMatchObject({ payload: { sub: "user-1" } });
+		await expect(
+			validate(token, endpoint, cache, () => false),
+		).rejects.toBeInstanceOf(DiscoveryError);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("refetches for an unknown kid once the cooldown has passed", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		let keys = [firstJwk];
+		const fetchMock = vi.fn(async () => Response.json({ keys }));
+		vi.stubGlobal("fetch", fetchMock);
+		const endpoint = "https://idp.example.com/jwks";
+		const cache = createOIDCJWKSCache();
+
+		await validate(await sign(first.privateKey, "k1"), endpoint, cache);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		keys = [firstJwk, secondJwk];
+		const rotated = await sign(second.privateKey, "k2");
+		await expect(validate(rotated, endpoint, cache)).rejects.toThrow();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		vi.setSystemTime(Date.now() + 31_000);
+		await expect(validate(rotated, endpoint, cache)).resolves.toMatchObject({
+			payload: { sub: "user-1" },
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("evicts the least recently used endpoint after 100 distinct JWKS URLs", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ keys: [firstJwk] }));
+		vi.stubGlobal("fetch", fetchMock);
+		const token = await sign(first.privateKey, "k1");
+		const cache = createOIDCJWKSCache();
+
+		for (let i = 0; i < 101; i++) {
+			await validate(token, `https://idp.example.com/jwks-${i}`, cache);
+		}
+		expect(fetchMock).toHaveBeenCalledTimes(101);
+
+		await validate(token, "https://idp.example.com/jwks-1", cache);
+		expect(fetchMock).toHaveBeenCalledTimes(101);
+
+		await validate(token, "https://idp.example.com/jwks-0", cache);
+		expect(fetchMock).toHaveBeenCalledTimes(102);
+
+		// Reusing jwks-1 before jwks-0 refetched kept it ahead of jwks-2 in LRU order.
+		await validate(token, "https://idp.example.com/jwks-1", cache);
+		expect(fetchMock).toHaveBeenCalledTimes(102);
+	});
+});
+
+describe("OIDC JWKS refresh after a signature failure", async () => {
+	const issuer = "https://idp.example.com";
+	const clientId = "workforce-client";
+	const endpoint = "https://idp.example.com/jwks";
+	const first = await generateKeyPair("RS256");
+	const second = await generateKeyPair("RS256");
+	const firstJwk = { ...(await exportJWK(first.publicKey)), alg: "RS256" };
+	const secondJwk = { ...(await exportJWK(second.publicKey)), alg: "RS256" };
+
+	const signWithoutKid = (privateKey: CryptoKey) =>
+		new SignJWT({})
+			.setProtectedHeader({ alg: "RS256" })
+			.setIssuer(issuer)
+			.setAudience(clientId)
+			.setSubject("user-1")
+			.setExpirationTime("5m")
+			.setIssuedAt()
+			.sign(privateKey);
+	const validate = (
+		token: string,
+		cache: ReturnType<typeof createOIDCJWKSCache>,
+	) =>
+		validateOIDCIdToken(
+			token,
+			endpoint,
+			{ audience: clientId, issuer },
+			() => true,
+			cache,
+		);
+
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	it("reloads the keys once after the provider replaces its key", async () => {
+		let keys = [firstJwk];
+		const fetchMock = vi.fn(async () => Response.json({ keys }));
+		vi.stubGlobal("fetch", fetchMock);
+		const cache = createOIDCJWKSCache();
+
+		await validate(await signWithoutKid(first.privateKey), cache);
+		keys = [secondJwk];
+		vi.setSystemTime(Date.now() + 31_000);
+
+		await expect(
+			validate(await signWithoutKid(second.privateKey), cache),
+		).resolves.toMatchObject({ payload: { sub: "user-1" } });
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("reloads the keys when the provider replaces a key under the same kid", async () => {
+		const sign = (privateKey: CryptoKey) =>
+			new SignJWT({})
+				.setProtectedHeader({ alg: "RS256", kid: "k1" })
+				.setIssuer(issuer)
+				.setAudience(clientId)
+				.setSubject("user-1")
+				.setExpirationTime("5m")
+				.setIssuedAt()
+				.sign(privateKey);
+		let keys = [{ ...firstJwk, kid: "k1" }];
+		const fetchMock = vi.fn(async () => Response.json({ keys }));
+		vi.stubGlobal("fetch", fetchMock);
+		const cache = createOIDCJWKSCache();
+
+		await validate(await sign(first.privateKey), cache);
+		keys = [{ ...secondJwk, kid: "k1" }];
+		vi.setSystemTime(Date.now() + 31_000);
+
+		await expect(
+			validate(await sign(second.privateKey), cache),
+		).resolves.toMatchObject({
+			payload: { sub: "user-1" },
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the cached keys when the reload fails", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ keys: [firstJwk] }));
+		vi.stubGlobal("fetch", fetchMock);
+		const cache = createOIDCJWKSCache();
+		const valid = await signWithoutKid(first.privateKey);
+		await validate(valid, cache);
+
+		vi.setSystemTime(Date.now() + 31_000);
+		fetchMock.mockImplementation(async () => {
+			throw new TypeError("fetch failed");
+		});
+		const forged = await signWithoutKid(second.privateKey);
+		await expect(validate(forged, cache)).rejects.toThrow("fetch failed");
+
+		await expect(validate(valid, cache)).resolves.toMatchObject({
+			payload: { sub: "user-1" },
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not refetch for tokens without kid inside the cooldown", async () => {
+		const fetchMock = vi.fn(async () => Response.json({ keys: [firstJwk] }));
+		vi.stubGlobal("fetch", fetchMock);
+		const cache = createOIDCJWKSCache();
+		await validate(await signWithoutKid(first.privateKey), cache);
+
+		const forged = await signWithoutKid(second.privateKey);
+		await expect(validate(forged, cache)).rejects.toThrow();
+		await expect(validate(forged, cache)).rejects.toThrow();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });

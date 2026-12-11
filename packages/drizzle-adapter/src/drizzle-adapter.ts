@@ -28,7 +28,6 @@ import {
 	is,
 	isNotNull,
 	isNull,
-	like,
 	lt,
 	lte,
 	ne,
@@ -43,11 +42,13 @@ import {
 	getOneToOneRelationKey,
 } from "./join-relation-key";
 import {
+	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
-	insensitiveIlike,
 	insensitiveInArray,
 	insensitiveNe,
 	insensitiveNotInArray,
+	normalizeLikeValue,
 } from "./query-builders";
 import { findDrizzleSchemaProblems } from "./schema-check";
 
@@ -485,41 +486,30 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						}
 						return [notInArray(schemaModel[field], w.value)];
 					}
-					if (w.operator === "contains") {
-						if (isInsensitive && typeof w.value === "string") {
-							return [
-								insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}%`,
-									config.provider,
-								),
-							];
-						}
-						return [like(schemaModel[field], `%${w.value}%`)];
-					}
-					if (w.operator === "starts_with") {
-						if (isInsensitive && typeof w.value === "string") {
-							return [
-								insensitiveIlike(
-									schemaModel[field],
-									`${w.value}%`,
-									config.provider,
-								),
-							];
-						}
-						return [like(schemaModel[field], `${w.value}%`)];
-					}
-					if (w.operator === "ends_with") {
-						if (isInsensitive && typeof w.value === "string") {
-							return [
-								insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}`,
-									config.provider,
-								),
-							];
-						}
-						return [like(schemaModel[field], `%${w.value}`)];
+					if (
+						w.operator === "contains" ||
+						w.operator === "starts_with" ||
+						w.operator === "ends_with"
+					) {
+						const escaped = escapeLikePattern(
+							normalizeLikeValue(w.value, w.field, w.operator),
+						);
+						const pattern =
+							w.operator === "contains"
+								? `%${escaped}%`
+								: w.operator === "starts_with"
+									? `${escaped}%`
+									: `%${escaped}`;
+						return [
+							escapedLike(
+								schemaModel[field],
+								pattern,
+								config.provider,
+								isInsensitive && typeof w.value === "string"
+									? "insensitive"
+									: "sensitive",
+							),
+						];
 					}
 
 					if (w.operator === "lt") {
@@ -601,35 +591,28 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							return notInArray(schemaModel[field], w.value);
 						}
-						if (w.operator === "contains") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}%`);
-						}
-						if (w.operator === "starts_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `${w.value}%`);
-						}
-						if (w.operator === "ends_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}`);
+						if (
+							w.operator === "contains" ||
+							w.operator === "starts_with" ||
+							w.operator === "ends_with"
+						) {
+							const escaped = escapeLikePattern(
+								normalizeLikeValue(w.value, w.field, w.operator),
+							);
+							const pattern =
+								w.operator === "contains"
+									? `%${escaped}%`
+									: w.operator === "starts_with"
+										? `${escaped}%`
+										: `%${escaped}`;
+							return escapedLike(
+								schemaModel[field],
+								pattern,
+								config.provider,
+								isInsensitive && typeof w.value === "string"
+									? "insensitive"
+									: "sensitive",
+							);
 						}
 						if (w.operator === "lt") {
 							return lt(schemaModel[field], w.value);
@@ -704,35 +687,28 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							return notInArray(schemaModel[field], w.value);
 						}
-						if (w.operator === "contains") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}%`);
-						}
-						if (w.operator === "starts_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `${w.value}%`);
-						}
-						if (w.operator === "ends_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}`);
+						if (
+							w.operator === "contains" ||
+							w.operator === "starts_with" ||
+							w.operator === "ends_with"
+						) {
+							const escaped = escapeLikePattern(
+								normalizeLikeValue(w.value, w.field, w.operator),
+							);
+							const pattern =
+								w.operator === "contains"
+									? `%${escaped}%`
+									: w.operator === "starts_with"
+										? `${escaped}%`
+										: `%${escaped}`;
+							return escapedLike(
+								schemaModel[field],
+								pattern,
+								config.provider,
+								isInsensitive && typeof w.value === "string"
+									? "insensitive"
+									: "sensitive",
+							);
 						}
 						if (w.operator === "lt") {
 							return lt(schemaModel[field], w.value);

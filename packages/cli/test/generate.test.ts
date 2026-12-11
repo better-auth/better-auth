@@ -3197,3 +3197,340 @@ describe("generate: declined confirmation", () => {
 		expect(fs.readdirSync(cwd)).toEqual([]);
 	});
 });
+
+/**
+ * @see https://www.prisma.io/docs/orm/prisma-client/special-fields-and-types/working-with-scalar-lists-arrays
+ */
+describe("Prisma scalar list fields by provider", () => {
+	const listFieldsOptions = (
+		provider: "sqlite" | "mysql" | "sqlserver",
+	): BetterAuthOptions => ({
+		database: prismaAdapter({}, { provider }),
+		user: {
+			additionalFields: {
+				tags: { type: "string[]", required: true },
+				optionalTags: { type: "string[]", required: false },
+				scores: { type: "number[]", required: true },
+				optionalScores: { type: "number[]", required: false },
+			},
+		},
+	});
+
+	it("emits String/String? instead of scalar lists for sqlserver", async () => {
+		const options = listFieldsOptions("sqlserver");
+		const schema = await generatePrismaSchema({
+			file: "sqlserver-lists.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/tags\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalTags\s+String\?/);
+		expect(schema.code).toMatch(/scores\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalScores\s+String\?/);
+		expect(schema.code).not.toContain("String[]");
+		expect(schema.code).not.toContain("Int[]");
+	});
+
+	it.each(["sqlite", "mysql"] as const)(
+		"keeps optional number lists nullable for %s",
+		async (provider) => {
+			const options = listFieldsOptions(provider);
+			const schema = await generatePrismaSchema({
+				file: `${provider}-lists.prisma`,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+
+			expect(schema.code).toMatch(/scores\s+String(?![?[])/);
+			expect(schema.code).toMatch(/optionalScores\s+String\?/);
+		},
+	);
+
+	it("omits list defaults for mysql", async () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "mysql" }),
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", defaultValue: ["a"] },
+					scores: { type: "number[]", defaultValue: [1, 2] },
+				},
+			},
+		};
+		const schema = await generatePrismaSchema({
+			file: "mysql-list-defaults.prisma",
+			adapter: prismaAdapter({}, { provider: "mysql" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/tags\s+String\s*\n/);
+		expect(schema.code).toMatch(/scores\s+String\s*\n/);
+	});
+
+	it.each(["sqlite", "sqlserver"] as const)(
+		"writes list defaults as JSON strings for %s",
+		async (provider) => {
+			const options: BetterAuthOptions = {
+				database: prismaAdapter({}, { provider }),
+				user: {
+					additionalFields: {
+						emptyTags: { type: "string[]", defaultValue: [] },
+						tags: { type: "string[]", defaultValue: ["a", 'b"c'] },
+						scores: { type: "number[]", defaultValue: [1, 2] },
+					},
+				},
+			};
+			const schema = await generatePrismaSchema({
+				file: `${provider}-list-defaults.prisma`,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+
+			expect(schema.code).toMatch(
+				/emptyTags\s+String\s+(?:@db\.NVarChar\(Max\)\s+)?@default\("\[\]"\)/,
+			);
+			expect(schema.code).toContain('@default("[\\"a\\",\\"b\\\\\\"c\\"]")');
+			expect(schema.code).toMatch(
+				/scores\s+String\s+(?:@db\.NVarChar\(Max\)\s+)?@default\("\[1,2\]"\)/,
+			);
+		},
+	);
+
+	it("emits String for JSON fields on sqlserver", async () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+			user: {
+				additionalFields: {
+					settings: { type: "json", required: true },
+					optionalSettings: { type: "json", required: false },
+				},
+			},
+		};
+		const schema = await generatePrismaSchema({
+			file: "sqlserver-json.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/settings\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalSettings\s+String\?/);
+		expect(schema.code).not.toMatch(/\bJson\b/);
+	});
+});
+
+describe("Prisma list and JSON fields from earlier generated schemas", () => {
+	const fieldsOptions = (
+		provider: "sqlite" | "mysql" | "sqlserver",
+	): BetterAuthOptions => ({
+		database: prismaAdapter({}, { provider }),
+		user: {
+			additionalFields: {
+				tags: { type: "string[]", defaultValue: ["a", "b"] },
+				scores: { type: "number[]", required: false },
+				settings: { type: "json", required: false },
+			},
+		},
+	});
+
+	const regenerateFrom = async (
+		provider: "sqlite" | "mysql" | "sqlserver",
+		toEarlierOutput: (code: string) => string,
+	) => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-lists-"));
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const options = fieldsOptions(provider);
+		const generate = () =>
+			generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+		try {
+			const current = await generate();
+			const earlier = toEarlierOutput(current.code!);
+			expect(earlier).not.toBe(current.code);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), earlier);
+			return await generate();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	};
+
+	it("replaces sqlserver list and Json fields with String", async () => {
+		const updated = await regenerateFrom("sqlserver", (code) =>
+			code
+				.replace(/(\btags\s+)String[^\n]*/, '$1String[] @default(["a", "b"])')
+				.replace(/(\bscores\s+)String\?[^\n]*/, "$1Int[]")
+				.replace(/(\bsettings\s+)String\?[^\n]*/, "$1Json?"),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(
+			/tags\s+String\s+@db\.NVarChar\(Max\)\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+		);
+		expect(updated.code).toMatch(/scores\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(updated.code).toMatch(/settings\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(updated.code).not.toMatch(/String\[\]|Int\[\]|\bJson\b/);
+	});
+
+	it("replaces list literal defaults with JSON strings for sqlite", async () => {
+		const updated = await regenerateFrom("sqlite", (code) =>
+			code.replace(
+				/(\btags\s+String)\s+@default\([^\n]*\)/,
+				'$1 @default(["a", "b"])',
+			),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(
+			/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+		);
+	});
+
+	it("removes list literal defaults for mysql", async () => {
+		const updated = await regenerateFrom("mysql", (code) =>
+			code.replace(/(\btags\s+String)[^\n]*/, '$1 @default(["a", "b"])'),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(/tags\s+String\s*\n/);
+	});
+});
+
+/**
+ * @see https://learn.microsoft.com/en-us/sql/t-sql/data-types/nchar-and-nvarchar-transact-sql
+ */
+describe("Prisma SQL Server string lengths", () => {
+	const generateSqlServerSchema = () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+			plugins: [compoundIndexPlugin()],
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", defaultValue: [] },
+					settings: { type: "json", required: false },
+				},
+			},
+		};
+		return generatePrismaSchema({
+			file: "sqlserver-lengths.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+	};
+
+	it("emits NVarChar(Max) for unindexed string, list, and JSON fields", async () => {
+		const { code } = await generateSqlServerSchema();
+
+		expect(code).toMatch(/accessToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/refreshToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/idToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/value\s+String\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(
+			/tags\s+String\s+@db\.NVarChar\(Max\)\s+@default\("\[\]"\)/,
+		);
+		expect(code).toMatch(/settings\s+String\?\s+@db\.NVarChar\(Max\)/);
+	});
+
+	it("keeps key, indexed, and sortable fields bounded", async () => {
+		const { code } = await generateSqlServerSchema();
+		const line = (name: string) =>
+			code!.split("\n").find((l) => new RegExp(`^\\s+${name}\\s`).test(l));
+
+		// SQL Server cannot index NVARCHAR(MAX) columns.
+		for (const name of [
+			"id",
+			"email",
+			"userId",
+			"identifier",
+			"name",
+			"connection_id",
+			"external_id",
+			"provisioning_status",
+		]) {
+			expect(line(name)).toBeDefined();
+			expect(line(name)).not.toContain("@db.");
+		}
+	});
+
+	it("leaves an existing bare token field unchanged", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-mssql-bare-"));
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+		};
+		const generate = () =>
+			generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		try {
+			const current = await generate();
+			const earlier = current.code!.replace(
+				/(\baccessToken\s+String\?)\s+@db\.NVarChar\(Max\)/,
+				"$1",
+			);
+			expect(earlier).not.toBe(current.code);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), earlier);
+
+			const updated = await generate();
+			// An empty result means the schema needs no changes.
+			expect(updated.code).toBe("");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
+	it("bounds an existing NVarChar(Max) field when a table index adds it", async () => {
+		const tmpDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "prisma-mssql-index-"),
+		);
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const generate = (indexed: boolean) => {
+			const options: BetterAuthOptions = {
+				database: prismaAdapter({}, { provider: "sqlserver" }),
+				plugins: [
+					{
+						id: "audit",
+						schema: {
+							auditEvent: {
+								fields: {
+									actorId: { type: "string", fieldName: "actor_id" },
+									detail: { type: "string" },
+								},
+								...(indexed ? { indexes: [{ fields: ["actorId"] }] } : {}),
+							},
+						},
+					},
+				],
+			};
+			return generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		};
+		try {
+			const first = await generate(false);
+			expect(first.code).toMatch(/actor_id\s+String\s+@db\.NVarChar\(Max\)/);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), first.code!);
+
+			const updated = await generate(true);
+			expect(updated.code).toMatch(/@@index\(\[actor_id\]/);
+			expect(updated.code).toMatch(/actor_id\s+String\s*\n/);
+			expect(updated.code).toMatch(/detail\s+String\s+@db\.NVarChar\(Max\)/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+});

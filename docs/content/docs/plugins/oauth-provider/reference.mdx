@@ -181,7 +181,7 @@ Seconds of clock skew accepted on the `nbf`, `exp`, and `iat` of a `private_key_
 
 `assertionSigningAlgorithms` <span className="opacity-70">`string[]`</span>
 
-JWS algorithms accepted on `private_key_jwt` assertions and listed in discovery. Defaults to `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, and `EdDSA`. Startup fails for an empty list, a repeated value, or an unsupported algorithm. See [Signing algorithms](/docs/plugins/oauth-provider/clients#signing-algorithms).
+JWS algorithms accepted on `private_key_jwt` assertions and listed in discovery. Defaults to `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, and `Ed25519`. Startup fails for an empty list, a repeated value, or an unsupported algorithm. See [Signing algorithms](/docs/plugins/oauth-provider/clients#signing-algorithms).
 
 `allowClientKeyRotation` <span className="opacity-70">`boolean`</span>
 
@@ -261,7 +261,7 @@ Issues opaque access tokens and HS256 ID tokens. Defaults to `false`. See [Witho
 
 `dpop` <span className="opacity-70">`{ proofMaxAgeSeconds?, signingAlgorithms? }`</span>
 
-DPoP proof validation. `proofMaxAgeSeconds` defaults to `300`, and `signingAlgorithms` to `["EdDSA", "ES256", "ES512", "PS256", "RS256"]`. See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
+DPoP proof validation. `proofMaxAgeSeconds` defaults to `300`, and `signingAlgorithms` to `["EdDSA", "Ed25519", "ES256", "ES512", "PS256", "RS256"]`. See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
 
 `requestUriResolver` <span className="opacity-70">`(input) => Promise<Record<string, string> | null>`</span>
 
@@ -271,7 +271,7 @@ Resolves a `request_uri` at the authorize endpoint for pushed authorization requ
 
 `storeClientSecret` <span className="opacity-70">`"hashed" | "encrypted" | { hash, verify? } | { encrypt, decrypt }`</span>
 
-How client secrets are stored. Hashing requires the JWT plugin; encryption requires `disableJwtPlugin`. Defaults to `"hashed"`, or `"encrypted"` with `disableJwtPlugin`. See [Storage](/docs/plugins/oauth-provider/tokens#storage).
+How client secrets are stored. Hashing requires the JWT plugin, or `scopes` without `openid`; encryption requires `disableJwtPlugin`. Defaults to `"hashed"`, or `"encrypted"` with `disableJwtPlugin`. See [Storage](/docs/plugins/oauth-provider/tokens#storage).
 
 `storeTokens` <span className="opacity-70">`"hashed" | { hash }`</span>
 

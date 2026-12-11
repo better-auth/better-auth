@@ -254,6 +254,58 @@ export const caseInsensitiveTestSuite = createTestSuite(
 				expect(result.length).toBeGreaterThanOrEqual(1);
 				expect(result.some((u) => u.id === user.id)).toBe(true);
 			},
+			"findMany - LIKE operators with mode insensitive should treat wildcards as literals":
+				async ({ skip }) => {
+					if (adapter.options?.adapterConfig.adapterId === "prisma") {
+						skip(
+							"Skipping test: Prisma's SQL string filters do not guarantee literal LIKE wildcard escaping across dialects",
+						);
+						return;
+					}
+					const names = [
+						"A_B",
+						"AxB",
+						"A%C",
+						"AbC",
+						"A!B",
+						"A\\B",
+						"[X]Y",
+						"XY",
+					] as const;
+					const created: Record<(typeof names)[number], User> = {} as never;
+					for (const name of names) {
+						created[name] = await adapter.create<User>({
+							model: "user",
+							data: {
+								...(await generate("user")),
+								name,
+							},
+							forceAllowId: true,
+						});
+					}
+
+					for (const [operator, value, expectedName] of [
+						["starts_with", "a_", "A_B"],
+						["ends_with", "_b", "A_B"],
+						["contains", "a%c", "A%C"],
+						["starts_with", "a!", "A!B"],
+						["contains", "a\\b", "A\\B"],
+						["starts_with", "[x]", "[X]Y"],
+					] as const) {
+						const result = await adapter.findMany<User>({
+							model: "user",
+							where: [
+								{
+									field: "name",
+									value,
+									operator,
+									mode: "insensitive",
+								},
+							],
+						});
+						expect(result.map((u) => u.id)).toEqual([created[expectedName].id]);
+					}
+				},
 			"count - with mode insensitive": async () => {
 				await adapter.create<User>({
 					model: "user",

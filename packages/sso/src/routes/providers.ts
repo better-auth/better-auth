@@ -3,6 +3,7 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBFieldAttribute } from "@better-auth/core/db";
+import { chunkArray, findAllPages } from "@better-auth/core/db/internal";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import type { AuthContext } from "better-auth";
 import {
@@ -451,19 +452,18 @@ async function batchCheckOrgAdmin(
 		context: AuthContext;
 	},
 	userId: string,
-	organizationIds: string[],
 ): Promise<Set<string>> {
-	if (organizationIds.length === 0) {
-		return new Set();
-	}
-
-	const members = await ctx.context.adapter.findMany<Member>({
-		model: "member",
-		where: [
-			{ field: "userId", value: userId },
-			{ field: "organizationId", value: organizationIds, operator: "in" },
-		],
-	});
+	const members = await findAllPages<Member>(
+		ctx.context.adapter,
+		{
+			model: "member",
+			where: [{ field: "userId", value: userId }],
+		},
+		{
+			defaultPageSize:
+				ctx.context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
 
 	const adminOrgIds = new Set<string>();
 	for (const member of members) {
@@ -572,52 +572,53 @@ export const listSSOProviders = (options?: SSOOptions) => {
 		async (ctx) => {
 			const userId = ctx.context.session.user.id;
 
-			const allProviders =
-				await ctx.context.adapter.findMany<SSOProviderRecord>({
-					model: "ssoProvider",
-				});
+			const defaultPageSize =
+				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const userProviders = (
+				await findAllPages<SSOProviderRecord>(
+					ctx.context.adapter,
+					{
+						model: "ssoProvider",
+						where: [{ field: "userId", value: userId }],
+					},
+					{ defaultPageSize },
+				)
+			).filter((p) => p.userId === userId);
 
-			const userOwnedProviders = allProviders.filter(
-				(p) => p.userId === userId && !p.organizationId,
-			);
+			let accessibleProviders = userProviders;
 
-			const orgProviders = allProviders.filter(
-				(p) => p.organizationId !== null && p.organizationId !== undefined,
-			);
+			if (ctx.context.hasPlugin("organization")) {
+				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId);
 
-			const orgPluginEnabled = ctx.context.hasPlugin("organization");
-
-			let accessibleProviders: typeof userOwnedProviders = [
-				...userOwnedProviders,
-			];
-
-			if (orgPluginEnabled && orgProviders.length > 0) {
-				const orgIds = [
-					...new Set(
-						orgProviders
-							.map((p) => p.organizationId)
-							.filter((id): id is string => id !== null && id !== undefined),
-					),
-				];
-
-				const adminOrgIds = await batchCheckOrgAdmin(ctx, userId, orgIds);
-
-				const orgAccessibleProviders = orgProviders.filter(
-					(provider) =>
-						provider.organizationId && adminOrgIds.has(provider.organizationId),
-				);
+				const orgAccessibleProviders: SSOProviderRecord[] = [];
+				for (const organizationIds of chunkArray([...adminOrgIds])) {
+					const chunk = await findAllPages<SSOProviderRecord>(
+						ctx.context.adapter,
+						{
+							model: "ssoProvider",
+							where: [
+								{
+									field: "organizationId",
+									value: organizationIds,
+									operator: "in",
+								},
+							],
+						},
+						{ defaultPageSize },
+					);
+					for (const provider of chunk) {
+						if (
+							provider.organizationId &&
+							adminOrgIds.has(provider.organizationId)
+						) {
+							orgAccessibleProviders.push(provider);
+						}
+					}
+				}
 
 				accessibleProviders = [
-					...accessibleProviders,
+					...userProviders.filter((p) => !p.organizationId),
 					...orgAccessibleProviders,
-				];
-			} else if (!orgPluginEnabled) {
-				const userOwnedOrgProviders = orgProviders.filter(
-					(p) => p.userId === userId,
-				);
-				accessibleProviders = [
-					...accessibleProviders,
-					...userOwnedOrgProviders,
 				];
 			}
 

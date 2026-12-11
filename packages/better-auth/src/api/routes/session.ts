@@ -7,6 +7,7 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { mapConcurrent } from "@better-auth/core/utils/async";
 
 import * as z from "zod";
 import { hasServerSessionStore } from "../../context/store-capabilities";
@@ -16,6 +17,8 @@ import {
 	deleteSessionCookie,
 	expireCookie,
 	getChunkedCookie,
+	readSignedCookie,
+	renewRotatedSessionCookies,
 	setCookieCache,
 	setSessionCookie,
 } from "../../cookies";
@@ -91,10 +94,12 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			try {
 				const cookieCacheEnabled =
 					ctx.context.options.session?.cookieCache?.enabled === true;
-				const sessionCookieToken = await ctx.getSignedCookie(
+				const sessionTokenCookie = await readSignedCookie(
+					ctx,
 					ctx.context.authCookies.sessionToken.name,
-					ctx.context.secret,
 				);
+				const sessionCookieToken =
+					sessionTokenCookie && sessionTokenCookie.value;
 
 				if (!sessionCookieToken && cookieCacheEnabled) {
 					return null;
@@ -112,7 +117,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					);
 					sessionStore.setCookies(sessionStore.clean());
 				}
-				if (!sessionCookieToken) {
+				if (!sessionTokenCookie || !sessionCookieToken) {
 					return null;
 				}
 
@@ -126,10 +131,19 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					expireCookie(ctx, ctx.context.authCookies.sessionData);
 				}
 
-				const dontRememberMe = await ctx.getSignedCookie(
+				const dontRememberMeCookie = await readSignedCookie(
+					ctx,
 					ctx.context.authCookies.dontRememberToken.name,
-					ctx.context.secret,
 				);
+				const dontRememberMe =
+					dontRememberMeCookie && dontRememberMeCookie.value;
+				const renewRotatedCookies = (expiresAt: Date | string | number) =>
+					renewRotatedSessionCookies(ctx, {
+						sessionToken: sessionTokenCookie,
+						dontRememberMe: dontRememberMeCookie,
+						cookieCache: sessionDataPayload,
+						expiresAt,
+					});
 
 				/**
 				 * If session data is present in the cookie, check if it should be used or refreshed
@@ -197,6 +211,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 								createdAt: new Date(session.user.createdAt),
 								updatedAt: new Date(session.user.updatedAt),
 							});
+							await renewRotatedCookies(session.session.expiresAt);
 							return ctx.json({
 								session: parsedSession,
 								user: parsedUser,
@@ -221,7 +236,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							};
 
 							// Set the refreshed cookie cache
-							await setCookieCache(ctx, refreshedSession, false);
+							await setCookieCache(ctx, refreshedSession, !!dontRememberMe);
 
 							// Also refresh the session_token cookie expiry
 							const sessionTokenOptions =
@@ -260,6 +275,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 								user: parsedRefreshedUser,
 							};
 							await recordSessionSource(session.session.token, cookieSource);
+							await renewRotatedCookies(session.session.expiresAt);
 							return ctx.json({
 								session: parsedRefreshedSession,
 								user: parsedRefreshedUser,
@@ -286,6 +302,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							user: parsedUser,
 						};
 						await recordSessionSource(session.session.token, cookieSource);
+						await renewRotatedCookies(session.session.expiresAt);
 						return ctx.json({
 							session: parsedSession,
 							user: parsedUser,
@@ -326,6 +343,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						session.session,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
+					await renewRotatedCookies(session.session.expiresAt);
 					return ctx.json({
 						session: parsedSession,
 						user: parsedUser,
@@ -367,6 +385,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						session.session,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
+					await renewRotatedCookies(session.session.expiresAt);
 					return ctx.json({
 						session: parsedSession,
 						user: parsedUser,
@@ -415,6 +434,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						updatedSession,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
+					await renewRotatedCookies(updatedSession.expiresAt);
 					return ctx.json({
 						session: parsedUpdatedSession,
 						user: parsedUser,
@@ -430,6 +450,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					session.session,
 				);
 				const parsedUser = parseUserOutput(ctx.context.options, session.user);
+				await renewRotatedCookies(session.session.expiresAt);
 				return ctx.json({
 					session: parsedSession,
 					user: parsedUser,
@@ -922,18 +943,57 @@ export const revokeOtherSessions = createAuthEndpoint(
 		}
 		const sessions = await ctx.context.internalAdapter.listSessions(
 			session.user.id,
+			{ onlyActiveSessions: true },
 		);
-		const activeSessions = sessions.filter((session) => {
-			return session.expiresAt > new Date();
+		const now = new Date();
+		const activeSessions = sessions.filter((s) => {
+			return s.expiresAt > now;
 		});
 		const otherSessions = activeSessions.filter(
-			(session) => session.token !== ctx.context.session.session.token,
+			(s) => s.token !== ctx.context.session.session.token,
 		);
-		await Promise.all(
-			otherSessions.map((session) =>
-				ctx.context.internalAdapter.deleteSession(session.token),
-			),
+		const deleteErrors: unknown[] = [];
+		// Serialize when secondary storage is enabled so active-session index
+		// updates do not race; otherwise bound concurrency for large session sets.
+		const concurrency = ctx.context.options.secondaryStorage ? 1 : 8;
+		await mapConcurrent(
+			otherSessions,
+			async (otherSession) => {
+				try {
+					await ctx.context.internalAdapter.deleteSession(otherSession.token);
+				} catch (error) {
+					deleteErrors.push(error);
+				}
+			},
+			{ concurrency },
 		);
+		if (deleteErrors.length === 1) {
+			throw deleteErrors[0];
+		}
+		if (deleteErrors.length > 1) {
+			throw new AggregateError(
+				deleteErrors,
+				`Failed to revoke ${deleteErrors.length} sessions`,
+			);
+		}
+		if (otherSessions.length > 0) {
+			const remainingSessions = await ctx.context.internalAdapter.listSessions(
+				session.user.id,
+				{
+					onlyActiveSessions: true,
+				},
+			);
+			const checkTime = new Date();
+			const targetedTokens = new Set(otherSessions.map((s) => s.token));
+			const stillActive = remainingSessions.some(
+				(s) => s.expiresAt > checkTime && targetedTokens.has(s.token),
+			);
+			if (stillActive) {
+				return ctx.json({
+					status: false,
+				});
+			}
+		}
 		return ctx.json({
 			status: true,
 		});

@@ -33,6 +33,7 @@ import type {
 import { authorizationQuerySchema, RedirectUriSyntaxSchema } from "./types/zod";
 
 import {
+	canSignIdTokens,
 	clientAllowsGrant,
 	findConsent,
 	getClient,
@@ -657,14 +658,17 @@ export async function authorizeEndpoint(
 			getErrorURL(ctx, "invalid_redirect", "invalid redirect uri"),
 		);
 	}
+	const allowedScopes = (client.scopes ?? opts.scopes ?? []).filter(
+		(scope) => canSignIdTokens(opts) || scope !== "openid",
+	);
 	// Check for invalid scopes if requested from query
 	let requestedScopes = query.scope?.split(" ").filter(Boolean);
 	if (requestedScopes) {
 		requestedScopes = Array.from(new Set(requestedScopes));
 		query.scope = requestedScopes.join(" ");
-		const validScopes = new Set(client.scopes ?? opts.scopes);
+		const validScopes = new Set(allowedScopes);
 		const invalidScopes = requestedScopes.filter((scope) => {
-			return !validScopes?.has(scope);
+			return !validScopes.has(scope);
 		});
 		if (invalidScopes.length) {
 			return handleRedirect(
@@ -693,7 +697,7 @@ export async function authorizeEndpoint(
 	}
 	// Always set default scopes if not originally sent
 	if (!requestedScopes) {
-		requestedScopes = Array.from(new Set(client.scopes ?? opts.scopes ?? []));
+		requestedScopes = Array.from(new Set(allowedScopes));
 		query.scope = requestedScopes.join(" ");
 	}
 	const openidRequested = requestedScopes.includes("openid");

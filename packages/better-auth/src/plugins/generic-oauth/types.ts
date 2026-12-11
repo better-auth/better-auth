@@ -241,6 +241,13 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 */
 	disableSignUp?: boolean | undefined;
 	/**
+	 * Reject client-submitted `idToken` sign-in and account linking for this
+	 * provider with `ID_TOKEN_NOT_SUPPORTED`, while keeping redirect flows
+	 * working.
+	 * @default false
+	 */
+	disableIdTokenSignIn?: boolean | undefined;
+	/**
 	 * Authentication method for token requests.
 	 * "basic" requires clientSecret.
 	 * @default "post"

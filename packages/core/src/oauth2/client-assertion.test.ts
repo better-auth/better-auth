@@ -73,6 +73,85 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 		expect(payload.sub).toBe(clientId);
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11348
+	 */
+	describe("Ed25519 (RFC 9864)", () => {
+		it("signs a valid JWT with Ed25519 JWK and explicit algorithm", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const privateJwk = await exportJWK(privateKey);
+			const publicJwk = await exportJWK(publicKey);
+
+			const assertion = await signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk: privateJwk,
+				algorithm: "Ed25519",
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("Ed25519");
+			const jwks = createLocalJWKSet({ keys: [publicJwk] });
+			const { payload } = await jwtVerify(assertion, jwks, {
+				algorithms: ["Ed25519"],
+			});
+
+			expect(payload.iss).toBe(clientId);
+			expect(payload.sub).toBe(clientId);
+		});
+
+		it("auto-extracts Ed25519 alg from the JWK", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const privateJwk = { ...(await exportJWK(privateKey)), alg: "Ed25519" };
+			const publicJwk = { ...(await exportJWK(publicKey)), alg: "Ed25519" };
+
+			const assertion = await signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk: privateJwk,
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("Ed25519");
+			const jwks = createLocalJWKSet({ keys: [publicJwk] });
+			const { payload } = await jwtVerify(assertion, jwks, {
+				algorithms: ["Ed25519"],
+			});
+			expect(payload.iss).toBe(clientId);
+		});
+
+		it("rejects EdDSA/Ed25519 mismatch between JWK alg and explicit algorithm", async () => {
+			const { privateKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const rawJwk = await exportJWK(privateKey);
+
+			await expect(
+				signPrivateKeyJwtClientAssertion({
+					clientId,
+					tokenEndpoint,
+					privateKeyJwk: { ...rawJwk, alg: "EdDSA" },
+					algorithm: "Ed25519",
+				}),
+			).rejects.toThrow(
+				/JWK alg "EdDSA" does not match configured algorithm "Ed25519"/,
+			);
+
+			await expect(
+				signPrivateKeyJwtClientAssertion({
+					clientId,
+					tokenEndpoint,
+					privateKeyJwk: { ...rawJwk, alg: "Ed25519" },
+					algorithm: "EdDSA",
+				}),
+			).rejects.toThrow(
+				/JWK alg "Ed25519" does not match configured algorithm "EdDSA"/,
+			);
+		});
+	});
+
 	it("includes kid in JWT header when provided", async () => {
 		const { privateKey } = await generateKeyPair("RS256", {
 			extractable: true,

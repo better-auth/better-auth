@@ -2783,3 +2783,76 @@ describe("oauth2 - account-linking logs use the configured logger", async () => 
 		);
 	});
 });
+
+describe("oauth2 - account.create.before veto aborts new-user registration", () => {
+	it("rolls back user creation and redirects with unable_to_create_user without logging an error", async () => {
+		const log = vi.fn();
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				logger: { log },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+						enabled: true,
+					},
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "oauth-account-veto@example.com";
+		server.use(
+			http.post("https://oauth2.googleapis.com/token", async () => {
+				const profile = {
+					sub: "google_account_veto_sub",
+					email,
+					email_verified: true,
+					name: "Vetoed OAuth Account",
+				} as GoogleProfile;
+				return HttpResponse.json({
+					access_token: "test_token",
+					id_token: await signJWT(profile, DEFAULT_SECRET),
+				});
+			}),
+		);
+
+		const headers = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/",
+			fetchOptions: { onSuccess: cookieSetter(headers) },
+		});
+		const state = new URL(signInRes.data!.url!).searchParams.get("state") || "";
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			query: { state, code: "test_code" },
+			method: "GET",
+			headers,
+			onError(context) {
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(redirectLocation).toContain("error=unable_to_create_user");
+		expect(log).not.toHaveBeenCalledWith(
+			"error",
+			"Unable to create OAuth user",
+			expect.anything(),
+		);
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+	});
+});

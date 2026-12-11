@@ -1,11 +1,14 @@
 import { is, Param, SQL, StringChunk, sql } from "drizzle-orm";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
 import {
 	boolean,
 	integer,
+	PgDialect,
 	pgTable,
 	text,
 	timestamp,
 } from "drizzle-orm/pg-core";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { describe, expect, it, vi } from "vitest";
 import type { DB } from "./drizzle-adapter";
 import { drizzleAdapter } from "./drizzle-adapter";
@@ -1166,6 +1169,165 @@ describe("drizzle-adapter", () => {
 			);
 
 			await expect(adapter.update(guardedUpdate)).resolves.toEqual(updated);
+		});
+	});
+
+	describe.each([
+		{ relations: "Relations v1", adapterFactory: drizzleAdapter },
+		{ relations: "Relations v2", adapterFactory: drizzleRelationsV2Adapter },
+	])("LIKE wildcard escaping ($relations)", ({ adapterFactory }) => {
+		const defaultSecret = "test-secret-that-is-at-least-32-chars-long!!";
+		const userTable = pgTable("user", {
+			id: text("id"),
+			name: text("name"),
+			email: text("email"),
+			emailVerified: boolean("emailVerified"),
+			image: text("image"),
+			createdAt: timestamp("createdAt"),
+			updatedAt: timestamp("updatedAt"),
+		});
+
+		const dialectByProvider = {
+			sqlite: new SQLiteSyncDialect(),
+			pg: new PgDialect(),
+			mysql: new MySqlDialect(),
+		};
+
+		function compileWhere(provider: "sqlite" | "pg" | "mysql", expr: SQL) {
+			return dialectByProvider[provider].sqlToQuery(expr);
+		}
+
+		function createSelectDb(provider: "sqlite" | "pg" | "mysql") {
+			const capturedWhere: SQL[] = [];
+			const builder: Record<string, unknown> = {};
+			builder.limit = vi.fn(() => builder);
+			builder.offset = vi.fn(() => builder);
+			builder.orderBy = vi.fn(() => builder);
+			builder.where = vi.fn((...clauses: SQL[]) => {
+				capturedWhere.push(...clauses);
+				return Promise.resolve([]);
+			});
+			const db: DB = {
+				_: { fullSchema: { user: userTable } },
+				select: vi.fn().mockReturnValue({
+					from: vi.fn().mockReturnValue(builder),
+				}),
+			};
+			const adapter = adapterFactory(db, { provider })({
+				secret: defaultSecret,
+			});
+			return { adapter, capturedWhere };
+		}
+
+		it.each([
+			{ provider: "sqlite" as const, insensitiveUsesIlike: false },
+			{ provider: "pg" as const, insensitiveUsesIlike: true },
+			{ provider: "mysql" as const, insensitiveUsesIlike: false },
+		])(
+			"emits ESCAPE '!' and escapes !, %, _ in single, AND, and OR filters on $provider",
+			async ({ provider, insensitiveUsesIlike }) => {
+				const { adapter, capturedWhere } = createSelectDb(provider);
+				const raw = "a!%_\\b";
+				const escaped = "a!!!%!_\\b";
+
+				// Single condition — sensitive and insensitive
+				for (const operator of [
+					"contains",
+					"starts_with",
+					"ends_with",
+				] as const) {
+					const expectedPattern =
+						operator === "contains"
+							? `%${escaped}%`
+							: operator === "starts_with"
+								? `${escaped}%`
+								: `%${escaped}`;
+
+					capturedWhere.length = 0;
+					await adapter.findMany({
+						model: "user",
+						where: [{ field: "name", operator, value: raw }],
+					});
+					expect(capturedWhere).toHaveLength(1);
+					const sensitive = compileWhere(provider, capturedWhere[0]!);
+					expect(sensitive.sql).toContain("LIKE");
+					expect(sensitive.sql).toContain("ESCAPE '!'");
+					expect(sensitive.params).toEqual([expectedPattern]);
+
+					capturedWhere.length = 0;
+					await adapter.findMany({
+						model: "user",
+						where: [
+							{ field: "name", operator, value: raw, mode: "insensitive" },
+						],
+					});
+					expect(capturedWhere).toHaveLength(1);
+					const insensitive = compileWhere(provider, capturedWhere[0]!);
+					expect(insensitive.sql).toContain("ESCAPE '!'");
+					if (insensitiveUsesIlike) {
+						expect(insensitive.sql).toContain("ILIKE");
+					} else {
+						expect(insensitive.sql).toContain("LOWER(");
+						expect(insensitive.sql).toContain("LIKE LOWER(");
+					}
+					expect(insensitive.params).toEqual([expectedPattern]);
+				}
+
+				// Compound AND + OR filters
+				capturedWhere.length = 0;
+				await adapter.findMany({
+					model: "user",
+					where: [
+						{ field: "name", operator: "contains", value: "a_b" },
+						{
+							field: "email",
+							operator: "starts_with",
+							value: "100%",
+							connector: "AND",
+						},
+						{
+							field: "name",
+							operator: "ends_with",
+							value: "c!d",
+							connector: "OR",
+							mode: "insensitive",
+						},
+					],
+				});
+				expect(capturedWhere).toHaveLength(1);
+				const compound = compileWhere(provider, capturedWhere[0]!);
+				expect(compound.sql.match(/ESCAPE '!'/g)).toHaveLength(3);
+				expect(compound.params).toEqual(["%a!_b%", "100!%%", "%c!!d"]);
+			},
+		);
+
+		it("coerces numbers and booleans and rejects nullish or object LIKE operands", async () => {
+			const { adapter, capturedWhere } = createSelectDb("sqlite");
+
+			await adapter.findMany({
+				model: "user",
+				where: [{ field: "name", operator: "contains", value: 42 }],
+			});
+			await adapter.findMany({
+				model: "user",
+				where: [{ field: "name", operator: "starts_with", value: true }],
+			});
+			expect(
+				capturedWhere.map((clause) => compileWhere("sqlite", clause).params),
+			).toEqual([["%42%"], ["true%"]]);
+
+			for (const invalid of [null, undefined, { nested: 1 }, ["a"]]) {
+				await expect(
+					adapter.findMany({
+						model: "user",
+						where: [
+							{ field: "name", operator: "contains", value: invalid as never },
+						],
+					}),
+				).rejects.toThrow(
+					'The value for the field "name" must be a string, number, or boolean when using the "contains" operator.',
+				);
+			}
 		});
 	});
 });

@@ -317,7 +317,7 @@ Each code verifies only once, as [RFC 6238](https://www.rfc-editor.org/rfc/rfc62
 
 #### Importing Existing TOTP Secrets
 
-To import TOTP secrets from another provider, prefix each Base32 secret with `base32:`, encrypt it with your auth secret, and store it in the `twoFactor` table. Then set `twoFactorEnabled: true` on the user.
+To import TOTP secrets from another provider, prefix each Base32 secret with `base32:`, encrypt it with your auth secret, and store it in the `twoFactor` table. Then set `twoFactorEnabled: true` on the user. If you set [`storeSecret`](#options), encrypt the prefixed secret with your own `encrypt` function instead.
 
 ```ts
 import { symmetricEncrypt } from "better-auth/crypto";
@@ -594,12 +594,61 @@ export const twoFactorTotpOptionsType = {
     type: '"SHA-1" | "SHA-256" | "SHA-512"',
     default: '"SHA-1"',
   },
+  storeSecret: {
+    description:
+      "How the TOTP secret is encrypted in the database: with the built-in cipher, or with your own `encrypt` and `decrypt` functions. There is no plain or hashed mode, because the secret must stay readable to verify codes.",
+    type: '"encrypted" | { encrypt: (secret: string) => Promise<string>, decrypt: (storedSecret: string) => Promise<string> }',
+    default: "encrypted",
+  },
 }
 
 <TypeTable type={twoFactorTotpOptionsType} />
 
 <Callout type="warn">
-  Some authenticator apps ignore `algorithm` and always generate SHA-1 codes. In 2025 tests, these included Microsoft Authenticator, Authy, Duo Mobile, and 1Password. With those apps, enrollment fails because the first code does not verify; with `skipVerificationOnEnable`, the user is enrolled but their codes never verify, so they can sign in only with a backup code. Check the apps your users rely on before choosing `"SHA-256"` or `"SHA-512"`.
+  Some authenticator apps ignore `algorithm` and always generate SHA-1 codes. In 2025 tests, these included Microsoft Authenticator, Authy, Duo Mobile, and 1Password. With those apps, the first code fails to verify during enrollment. If that code is a valid SHA-1 code, `verifyTOTP` fails with `TOTP_ALGORITHM_MISMATCH` instead of `INVALID_CODE`, so you can tell the user to set up a different authenticator app. The enrollment stays pending, and the user can verify a code from another app without enabling 2FA again.
+
+  With `skipVerificationOnEnable`, there is no enrollment check. The user is enrolled, but their codes never verify, so they can sign in only with a backup code. Check the apps your users rely on before choosing `"SHA-256"` or `"SHA-512"`.
+</Callout>
+
+**Storing the TOTP secret with your own encryption**
+
+By default, the TOTP secret is encrypted with Better Auth's built-in cipher (XChaCha20-Poly1305) and your auth secret. To use your own encryption instead, such as a KMS or a [FIPS 140-3](https://csrc.nist.gov/pubs/fips/140-3/final) validated module, pass `encrypt` and `decrypt` functions to `storeSecret`. Passing only one of them is a startup error.
+
+Secrets that users enrolled before you set `storeSecret` are not re-encrypted, so `decrypt` must also read values the built-in cipher wrote. Mark your own ciphertext with a prefix and send everything else to the built-in cipher. Don't rely on your cipher failing on values it didn't write, because a cipher without authentication can return garbage instead of an error.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { symmetricDecrypt } from "better-auth/crypto";
+import { twoFactor } from "better-auth/plugins";
+
+export const auth = betterAuth({
+    plugins: [
+        twoFactor({
+            totpOptions: {
+                storeSecret: {
+                    encrypt: async (secret) => `kms:${await kmsEncrypt(secret)}`,
+                    // The return type lets TypeScript infer `auth`, which this function reads.
+                    decrypt: async (storedSecret): Promise<string> => {
+                        if (storedSecret.startsWith("kms:")) {
+                            return kmsDecrypt(storedSecret.slice("kms:".length));
+                        }
+                        // Written by the built-in cipher before `storeSecret` was set.
+                        const { secretConfig } = await auth.$context;
+                        return symmetricDecrypt({ key: secretConfig, data: storedSecret });
+                    },
+                },
+            },
+        }),
+    ],
+});
+```
+
+`secretConfig` includes every version in [`secrets`](/docs/reference/security#secret-rotation), so the fallback also reads values written before a secret rotation. Keep it until every user has enrolled again. If your requirements forbid the built-in cipher entirely, remove the fallback and have affected users disable and re-enable two-factor authentication.
+
+<Callout type="warn">
+  The stored value must fit the `secret` column, which Better Auth's migrations create as `varchar(255)` on MySQL. Check that your ciphertext fits before you roll this out.
+
+  `storeSecret` covers only the TOTP secret. Backup codes and OTP codes have their own `storeBackupCodes` and `storeOTP` options, and other values Better Auth encrypts, such as OAuth tokens, still use the built-in cipher.
 </Callout>
 
 **OTP options**

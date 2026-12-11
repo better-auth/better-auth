@@ -439,3 +439,143 @@ describe("validateConfigAlgorithms", () => {
 		});
 	});
 });
+
+describe("validateSAMLXmlSignatureAlgorithms", () => {
+	const buildSignatureXml = (
+		sigAlg: string,
+		digestAlgs: string[] = [alg.DigestAlgorithm.SHA256],
+		useDefaultNs = false,
+	) => {
+		const prefix = useDefaultNs ? "" : "ds:";
+		const xmlns = useDefaultNs
+			? 'xmlns="http://www.w3.org/2000/09/xmldsig#"'
+			: 'xmlns:ds="http://www.w3.org/2000/09/xmldsig#"';
+		const references = digestAlgs
+			.map(
+				(digestAlg) =>
+					`<${prefix}Reference URI="#_ref"><${prefix}DigestMethod Algorithm="${digestAlg}"/><${prefix}DigestValue>abc</${prefix}DigestValue></${prefix}Reference>`,
+			)
+			.join("");
+		return `<${prefix}Signature ${xmlns}><${prefix}SignedInfo><${prefix}SignatureMethod Algorithm="${sigAlg}"/>${references}</${prefix}SignedInfo></${prefix}Signature>`;
+	};
+
+	const wrapResponse = (opts: {
+		responseSig?: string;
+		assertionSig?: string;
+		extraXml?: string;
+	}) => `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+		${opts.responseSig ?? ""}
+		<saml:Assertion ID="_a1">
+			${opts.assertionSig ?? ""}
+			<saml:Subject>test</saml:Subject>
+		</saml:Assertion>
+		${opts.extraXml ?? ""}
+	</samlp:Response>`;
+
+	it("accepts RSA-SHA256, RSA-SHA384, RSA-SHA512, RSA-PSS, and ECDSA-SHA256/384/512 signatures", () => {
+		const secureAlgs = [
+			alg.SignatureAlgorithm.RSA_SHA256,
+			alg.SignatureAlgorithm.RSA_SHA384,
+			alg.SignatureAlgorithm.RSA_SHA512,
+			alg.SignatureAlgorithm.RSA_SHA256_MGF1,
+			alg.SignatureAlgorithm.ECDSA_SHA256,
+			alg.SignatureAlgorithm.ECDSA_SHA384,
+			alg.SignatureAlgorithm.ECDSA_SHA512,
+		];
+		for (const sigAlg of secureAlgs) {
+			const xml = wrapResponse({ responseSig: buildSignatureXml(sigAlg) });
+			expect(() =>
+				alg.validateSAMLXmlSignatureAlgorithms(xml, { onDeprecated: "reject" }),
+			).not.toThrow();
+		}
+	});
+
+	it("validates both prefixed and default-namespace Signature elements on Response and Assertion", () => {
+		const xml = wrapResponse({
+			responseSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA256,
+				[alg.DigestAlgorithm.SHA256],
+				true,
+			),
+			assertionSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA1,
+				[alg.DigestAlgorithm.SHA1],
+				false,
+			),
+		});
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, { onDeprecated: "reject" }),
+		).toThrow(/deprecated signature algorithm/i);
+	});
+
+	it("validates a deprecated default-namespace Response signature next to a secure prefixed Assertion signature", () => {
+		const xml = wrapResponse({
+			responseSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA1,
+				[alg.DigestAlgorithm.SHA256],
+				true,
+			),
+			assertionSig: buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA256,
+				[alg.DigestAlgorithm.SHA256],
+				false,
+			),
+		});
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, { onDeprecated: "reject" }),
+		).toThrow(/deprecated signature algorithm/i);
+	});
+
+	it("validates every Reference DigestMethod in SignedInfo", () => {
+		const xml = wrapResponse({
+			assertionSig: buildSignatureXml(alg.SignatureAlgorithm.RSA_SHA256, [
+				alg.DigestAlgorithm.SHA256,
+				alg.DigestAlgorithm.SHA1,
+			]),
+		});
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, {
+				allowedDigestAlgorithms: [alg.DigestAlgorithm.SHA256],
+			}),
+		).toThrow(/digest algorithm not in allow-list/i);
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, { onDeprecated: "reject" }),
+		).toThrow(/deprecated digest algorithm/i);
+	});
+
+	it("does not scan Signature elements inside arbitrary descendants", () => {
+		const xml = wrapResponse({
+			responseSig: buildSignatureXml(alg.SignatureAlgorithm.RSA_SHA256, [
+				alg.DigestAlgorithm.SHA256,
+			]),
+			extraXml: `<samlp:Extensions>${buildSignatureXml(
+				alg.SignatureAlgorithm.RSA_SHA1,
+				[alg.DigestAlgorithm.SHA1],
+			)}</samlp:Extensions>`,
+		});
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms(xml, {
+				onDeprecated: "reject",
+				allowedSignatureAlgorithms: [alg.SignatureAlgorithm.RSA_SHA256],
+				allowedDigestAlgorithms: [alg.DigestAlgorithm.SHA256],
+			}),
+		).not.toThrow();
+	});
+
+	it("rejects unknown digest algorithms", () => {
+		const xml = wrapResponse({
+			responseSig: buildSignatureXml(alg.SignatureAlgorithm.RSA_SHA256, [
+				"http://example.com/unknown-digest",
+			]),
+		});
+		expect(() => alg.validateSAMLXmlSignatureAlgorithms(xml)).toThrow(
+			/digest algorithm not recognized/i,
+		);
+	});
+
+	it("rejects malformed XML with SAML_INVALID_XML", () => {
+		expect(() =>
+			alg.validateSAMLXmlSignatureAlgorithms("<not-valid-xml"),
+		).toThrow(/Failed to parse SAML response XML/i);
+	});
+});
