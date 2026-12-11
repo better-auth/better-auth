@@ -954,28 +954,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							);
 						} catch {}
 					}
-					if (createdMemberId) {
-						try {
-							const currentAdapter = await getCurrentAdapter(
-								ctx.context.adapter,
-							);
-							await deleteMemberById(currentAdapter, {
-								memberId: createdMemberId,
-								organizationId: acceptedI.organizationId,
-								userId: session.user.id,
-							});
-						} catch (cleanupError) {
-							ctx.context.logger.error(
-								"Failed to clean up created member after acceptInvitation failure",
-								{
-									memberId: createdMemberId,
-									organizationId: acceptedI.organizationId,
-									userId: session.user.id,
-									error: cleanupError,
-								},
-							);
-						}
-					}
+					// Release team grants before the member can be admitted again.
 					if (acquiredTeams.length > 0) {
 						try {
 							const currentAdapter = await getCurrentAdapter(
@@ -1004,6 +983,28 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							ctx.context.logger.error(
 								"Failed to resolve adapter for team seat cleanup after acceptInvitation failure",
 								{
+									userId: session.user.id,
+									error: cleanupError,
+								},
+							);
+						}
+					}
+					if (createdMemberId) {
+						try {
+							const currentAdapter = await getCurrentAdapter(
+								ctx.context.adapter,
+							);
+							await deleteMemberById(currentAdapter, {
+								memberId: createdMemberId,
+								organizationId: acceptedI.organizationId,
+								userId: session.user.id,
+							});
+						} catch (cleanupError) {
+							ctx.context.logger.error(
+								"Failed to clean up created member after acceptInvitation failure",
+								{
+									memberId: createdMemberId,
+									organizationId: acceptedI.organizationId,
 									userId: session.user.id,
 									error: cleanupError,
 								},

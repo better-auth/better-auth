@@ -500,6 +500,22 @@ describe("organization membership logical uniqueness", () => {
 			ctx.internalAdapter,
 		);
 		let sawRealActiveTeamWrite = false;
+		let teamGrantsAtMemberCleanup: number | undefined;
+		const deleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
+		const deleteSpy = vi
+			.spyOn(ctx.adapter, "deleteMany")
+			.mockImplementation(async (args) => {
+				if (args.model === "member") {
+					teamGrantsAtMemberCleanup = await db.count({
+						model: "teamMember",
+						where: [
+							{ field: "userId", value: user2.id },
+							{ field: "teamId", value: team.id },
+						],
+					});
+				}
+				return deleteMany(args);
+			});
 		const updateSessionSpy = vi
 			.spyOn(ctx.internalAdapter, "updateSession")
 			.mockImplementation(async (token, data) => {
@@ -521,9 +537,11 @@ describe("organization membership logical uniqueness", () => {
 			).rejects.toThrow("simulated session update failure");
 		} finally {
 			updateSessionSpy.mockRestore();
+			deleteSpy.mockRestore();
 		}
 
 		expect(sawRealActiveTeamWrite).toBe(true);
+		expect(teamGrantsAtMemberCleanup).toBe(0);
 		const user2Session = await db.findOne<{
 			activeTeamId?: string | null;
 			activeOrganizationId?: string | null;
