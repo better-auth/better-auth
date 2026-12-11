@@ -1801,6 +1801,9 @@ describe("opaque sign-up database hook vetoes", () => {
 			}),
 		);
 		expect(res.status).toBe(400);
+		expect(await res.json()).toMatchObject({
+			code: BASE_ERROR_CODES.FAILED_TO_CREATE_USER.code,
+		});
 
 		expect(userCreateAfter).not.toHaveBeenCalled();
 		expect(await ctx.internalAdapter.findUserByEmail(throwingEmail)).toBeNull();
