@@ -139,17 +139,24 @@ describe("fetchRefusingRedirects", () => {
 		vi.useFakeTimers();
 		try {
 			let aborted = false;
+			let resolveFetch!: (value: Response) => void;
 			mockedFetch.mockImplementationOnce((_url, init) => {
 				init?.signal?.addEventListener("abort", () => {
 					aborted = true;
 				});
-				return Promise.resolve(new Response(null, { status: 200 }));
+				return new Promise<Response>((resolve) => {
+					resolveFetch = resolve;
+				});
 			});
 
-			await fetchRefusingRedirects(endpoint, {
+			const pending = fetchRefusingRedirects(endpoint, {
 				timeout: Number.POSITIVE_INFINITY,
 			});
 			await vi.advanceTimersByTimeAsync(1_000);
+			expect(aborted).toBe(false);
+
+			resolveFetch(new Response(null, { status: 200 }));
+			await pending;
 			expect(aborted).toBe(false);
 		} finally {
 			vi.useRealTimers();
