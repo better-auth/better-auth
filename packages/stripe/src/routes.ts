@@ -1846,6 +1846,31 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
+			if (
+				subscription.stripeSubscriptionId &&
+				subscription.stripeSubscriptionId !== stripeSubscription.id
+			) {
+				const boundSubscription = await client.subscriptions
+					.retrieve(subscription.stripeSubscriptionId)
+					.catch((error) => {
+						if (error?.code === "resource_missing") {
+							return null;
+						}
+						ctx.context.logger.error(
+							"Error fetching bound subscription from Stripe",
+							error,
+						);
+						throw ctx.redirect(getUrl(ctx, callbackURL));
+					});
+				const canRebind =
+					boundSubscription === null ||
+					isTerminalSubscriptionStatus(boundSubscription.status) ||
+					boundSubscription.status === "incomplete";
+				if (!canRebind) {
+					throw ctx.redirect(getUrl(ctx, callbackURL));
+				}
+			}
+
 			const resolved = await resolvePlanItem(
 				options,
 				stripeSubscription.items.data,

@@ -701,8 +701,8 @@ export async function onSubscriptionCreated(
 			});
 			if (
 				byMetadataId &&
-				(!byMetadataId.stripeCustomerId ||
-					byMetadataId.stripeCustomerId === stripeCustomerId)
+				byMetadataId.stripeCustomerId &&
+				byMetadataId.stripeCustomerId === stripeCustomerId
 			) {
 				existingSubscription = byMetadataId;
 			}

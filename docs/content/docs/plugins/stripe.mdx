@@ -591,7 +591,7 @@ The plugin automatically handles common webhook events:
 
 * `checkout.session.completed`: Activates the subscription after checkout completes with payment (`payment_status` other than `unpaid`)
 * `checkout.session.async_payment_succeeded` *(for delayed-notification payment methods)*: Activates a delayed-payment checkout subscription and runs `onSubscriptionComplete` once payment clears
-* `checkout.session.async_payment_failed` *(optional)*: Syncs a pending subscription row when a delayed checkout payment fails, keeping the row intact
+* `checkout.session.async_payment_failed` *(optional)*: Syncs a pending subscription row's status (such as `incomplete_expired`) when a delayed checkout payment fails, keeping the row rather than deleting it
 * `customer.subscription.created`: Creates a subscription when created outside the checkout flow
 * `customer.subscription.updated`: Syncs the matched subscription from Stripe's current subscription state
 * `customer.subscription.deleted`: Marks the matched subscription as canceled

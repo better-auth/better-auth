@@ -3618,6 +3618,71 @@ describe("stripe subscription", () => {
 			});
 			expect(after?.status).toBe("incomplete");
 			expect(after?.stripeSubscriptionId).toBeUndefined();
+
+			// Bound to a different live (past_due) Stripe subscription — must not overwrite
+			const boundRow = await ctx.adapter.create<
+				Omit<Subscription, "id">,
+				Subscription
+			>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					stripeSubscriptionId: "sub_bound_live",
+					status: "past_due",
+					seats: 1,
+				},
+			});
+			stripeMock.checkout.sessions.retrieve.mockResolvedValueOnce({
+				id: "cs_conflicting_live",
+				status: "complete",
+				payment_status: "paid",
+				customer: "cus_mock123",
+				subscription: "sub_new_attempt",
+				metadata: { subscriptionId: boundRow.id, referenceId: userId },
+			});
+			stripeMock.subscriptions.retrieve
+				.mockResolvedValueOnce({
+					id: "sub_new_attempt",
+					customer: "cus_mock123",
+					status: "active",
+					cancel_at_period_end: false,
+					items: {
+						data: [
+							{
+								id: "si_new",
+								price: {
+									id: TEST_PRICES.premium,
+									recurring: { interval: "month" },
+								},
+								quantity: 1,
+								current_period_start: 1_700_000_000,
+								current_period_end: 1_702_000_000,
+							},
+						],
+					},
+				})
+				.mockResolvedValueOnce({
+					id: "sub_bound_live",
+					customer: "cus_mock123",
+					status: "past_due",
+				});
+
+			await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/subscription/success?callbackURL=%2F&checkoutSessionId=cs_conflicting_live",
+					{ method: "GET", headers },
+				),
+			);
+
+			const boundAfter = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: boundRow.id }],
+			});
+			expect(boundAfter?.stripeSubscriptionId).toBe("sub_bound_live");
+			expect(boundAfter?.status).toBe("past_due");
+			expect(boundAfter?.plan).toBe("starter");
 		});
 
 		test("upgrade rejects a returnUrl that is not a trusted origin", async ({
