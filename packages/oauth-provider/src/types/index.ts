@@ -888,7 +888,8 @@ export interface OAuthOptions<
 	 *
 	 * Each rotation assertion must be single-use, so the provider refuses to
 	 * start with this enabled on the memory adapter or with
-	 * `advanced.database.generateId: "serial"`, neither of which enforces it.
+	 * `advanced.database.generateId: "serial"` on SQL Server, neither of which
+	 * enforces it.
 	 *
 	 * @default false
 	 */

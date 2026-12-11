@@ -441,7 +441,7 @@ export const memoryAdapter = (
 					create: async ({ model, data }) => {
 						const useNumberId =
 							options.advanced?.database?.generateId === "serial";
-						if (useNumberId) {
+						if (useNumberId && typeof data.id !== "number") {
 							// @ts-expect-error
 							data.id = reserveSerialId(model, activeDb[model]);
 						}

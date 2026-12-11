@@ -1,6 +1,7 @@
 export {
 	encodeDeterministicId,
 	encodeDeterministicIdCandidates,
+	isIdentityOnlySerialAdapter,
 } from "./adapter/get-id-field";
 export {
 	type BoundedDatabaseIndexDialect,

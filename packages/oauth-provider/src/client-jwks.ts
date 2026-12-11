@@ -15,6 +15,36 @@ import type { OAuthClient } from "./types/oauth";
 /** A client's inline public JWK Set, as registration and key rotation accept it. */
 export type ClientJwks = NonNullable<OAuthClient["jwks"]>;
 
+export const MAX_CLIENT_JWKS_KEYS = 100;
+export const MAX_CLIENT_JWKS_BYTES = 64 * 1024;
+
+const utf8Encoder = new TextEncoder();
+
+/**
+ * Returns `true` when `serialized` exceeds {@link MAX_CLIENT_JWKS_BYTES} in
+ * UTF-8 bytes. Each UTF-16 code unit encodes to between 1 and 3 UTF-8 bytes
+ * (surrogate pairs: 2 units to 4 bytes), so `length <= bytes <= length * 3`.
+ */
+export function exceedsMaxClientJwksStringBytes(serialized: string): boolean {
+	if (serialized.length > MAX_CLIENT_JWKS_BYTES) return true;
+	if (serialized.length * 3 <= MAX_CLIENT_JWKS_BYTES) return false;
+	return utf8Encoder.encode(serialized).byteLength > MAX_CLIENT_JWKS_BYTES;
+}
+
+/** Returns `true` when `value` cannot serialize within {@link MAX_CLIENT_JWKS_BYTES} UTF-8 bytes. */
+export function exceedsMaxClientJwksBytes(value: unknown): boolean {
+	let serialized: string | undefined;
+	try {
+		serialized = JSON.stringify(value);
+	} catch {
+		return true;
+	}
+	return (
+		typeof serialized !== "string" ||
+		exceedsMaxClientJwksStringBytes(serialized)
+	);
+}
+
 const EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE = {
 	"P-256": "ES256",
 	"P-384": "ES384",
@@ -75,6 +105,8 @@ export type PublicClientJwksValidationResult =
 			valid: false;
 			error:
 				| "jwks must be an RFC 7517 JWK Set object with a non-empty keys array"
+				| "jwks must contain at most 100 keys"
+				| "jwks must not exceed 64 KiB"
 				| "jwks must contain only public asymmetric keys"
 				| "jwks keys must be supported public JWKs with required key parameters"
 				| "jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve";
@@ -190,6 +222,18 @@ export function validatePublicClientJwks(
 			valid: false,
 			error:
 				"jwks must be an RFC 7517 JWK Set object with a non-empty keys array",
+		};
+	}
+	if (keys.length > MAX_CLIENT_JWKS_KEYS) {
+		return {
+			valid: false,
+			error: "jwks must contain at most 100 keys",
+		};
+	}
+	if (exceedsMaxClientJwksBytes(input)) {
+		return {
+			valid: false,
+			error: "jwks must not exceed 64 KiB",
 		};
 	}
 

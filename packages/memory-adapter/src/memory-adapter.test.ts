@@ -618,3 +618,24 @@ it("returns the remaining row when cursor paging across mixed-case string ids", 
 		new Set(["a-provider", "Z-provider"]),
 	);
 });
+
+it('preserves explicit numeric ids passed with forceAllowId under generateId: "serial"', async () => {
+	const db: MemoryDB = { widget: [] };
+	const adapter = memoryAdapter(db)({
+		...options,
+		advanced: { database: { generateId: "serial" } },
+	});
+
+	const forced = (await adapter.create({
+		model: "widget",
+		data: { id: "-42", name: "forced" },
+		forceAllowId: true,
+	})) as { id: string };
+	const auto = (await adapter.create({
+		model: "widget",
+		data: { name: "auto" },
+	})) as { id: string };
+
+	expect(forced.id).toBe("-42");
+	expect(auto.id).toBe("1");
+});

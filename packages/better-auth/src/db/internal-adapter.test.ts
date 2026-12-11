@@ -4074,18 +4074,90 @@ describe("internal adapter test", async () => {
 				expect(await reserve()).toBe(false);
 			});
 
-			it("keeps reserving when ids are database-generated numbers", async () => {
+			it("yields exactly one winner and keeps auto-increment ids disjoint when ids are database-generated numbers", async () => {
 				const adapter = await makeAdapter({
 					advanced: { database: { generateId: "serial" } },
 				});
+				const before = await adapter.createVerificationValue({
+					identifier: "normal-before-serial-reserve",
+					value: "token-before",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				expect(before).not.toBeNull();
+				expect(Number(before!.id)).toBe(1);
 
-				await expect(
+				const reserve = () =>
 					adapter.reserveVerificationValue({
-						identifier: "reserve:serial",
+						identifier: "reserve:serial-race",
 						value: "jti-serial",
 						expiresAt: new Date(Date.now() + 60_000),
+					});
+
+				const results = await Promise.all([reserve(), reserve(), reserve()]);
+				expect(results.filter((r) => r === true)).toHaveLength(1);
+				expect(await reserve()).toBe(false);
+
+				// Negative deterministic ids leave the positive auto-increment sequence intact.
+				const after = await adapter.createVerificationValue({
+					identifier: "normal-after-serial-reserve",
+					value: "token-after",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+				expect(after).not.toBeNull();
+				expect(Number(after!.id)).toBe(2);
+
+				// Expired markers are reclaimed cleanly on reuse/collision.
+				expect(
+					await adapter.reserveVerificationValue({
+						identifier: "reserve:serial-expired",
+						value: "first",
+						expiresAt: new Date(Date.now() - 1_000),
 					}),
-				).resolves.toBe(true);
+				).toBe(true);
+				expect(
+					await adapter.reserveVerificationValue({
+						identifier: "reserve:serial-expired",
+						value: "second",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+			});
+
+			it("throws instead of returning false when a different active identifier occupies the same reservation id", async () => {
+				const opts = {
+					database: new DatabaseSync(":memory:"),
+					advanced: { database: { generateId: "serial" as const } },
+				} satisfies BetterAuthOptions;
+				await (await getMigrations(opts)).runMigrations();
+				const ctx = await init(opts);
+
+				// First reserve the target identifier to learn its deterministic serial id,
+				// then swap the row's identifier to simulate a live hash collision from
+				// another reservation purpose.
+				expect(
+					await ctx.internalAdapter.reserveVerificationValue({
+						identifier: "revoke-unproven-account-access:1",
+						value: "lock",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).toBe(true);
+				const marker = await ctx.internalAdapter.findVerificationValue(
+					"revoke-unproven-account-access:1",
+				);
+				expect(marker).not.toBeNull();
+				await ctx.adapter.update({
+					model: "verification",
+					where: [{ field: "id", value: marker!.id }],
+					update: { identifier: "other-purpose:colliding-key" },
+				});
+
+				await expect(
+					ctx.internalAdapter.reserveVerificationValue({
+						identifier: "revoke-unproven-account-access:1",
+						value: "lock",
+						expiresAt: new Date(Date.now() + 60_000),
+					}),
+				).rejects.toThrow();
 			});
 		});
 	});

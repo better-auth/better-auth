@@ -6,7 +6,22 @@ import { generateId as defaultGenerateId } from "../../utils/id";
 import type { BetterAuthDBSchema, DBFieldAttribute } from "../type";
 import { initGetDefaultModelName } from "./get-default-model-name";
 
-let warnedSerialDeterministicId = false;
+let warnedIdentityOnlySerialId = false;
+
+/**
+ * Reports whether an adapter uses SQL Server `IDENTITY` columns for
+ * `generateId: "serial"`, which reject explicit numeric primary keys unless
+ * `IDENTITY_INSERT` is enabled per table.
+ *
+ * @internal Shared by Better Auth packages; not a supported public API.
+ */
+export function isIdentityOnlySerialAdapter(
+	adapterOptions: Record<string, unknown> | undefined,
+): boolean {
+	return (
+		adapterOptions?.type === "mssql" || adapterOptions?.provider === "sqlserver"
+	);
+}
 
 /**
  * Encodes a digest as a primary key that the configured
@@ -18,13 +33,16 @@ let warnedSerialDeterministicId = false;
  * replaces a forced id that does not fit the strategy with a fresh one, which
  * would let every insert win. Under `"uuid"` the first 16 bytes are formatted
  * with version 5 and RFC 9562 variant bits, the shape the id field accepts.
- * Other string strategies get the base64url digest. Under `"serial"` the
- * base64url digest is still replaced by a database number, so the record is
- * not single use; this logs a warning once per process.
+ * Under `"serial"` the first 4 bytes are mapped to a negative signed 32-bit
+ * integer in `[-2147483647, -1]`, which stays disjoint from positive
+ * auto-increment sequences and avoids advancing them. On SQL Server `IDENTITY`
+ * columns (`mssql` / `sqlserver`), explicit numeric ids are rejected by the
+ * database, so this falls back to the base64url digest and logs a warning once
+ * per process. Other string strategies get the base64url digest.
  *
  * When the adapter reports an ObjectId id column for `model` (Prisma with
  * `@db.ObjectId`), the first 12 bytes become 24 hex characters, the only id
- * that column accepts. Every other column keeps the base64url digest.
+ * that column accepts. Every other column keeps the strategy's encoding.
  *
  * @internal Shared by Better Auth packages; not a supported public API.
  * @param digest - A hash of the guarded value, at least 16 bytes long.
@@ -39,20 +57,33 @@ export function encodeDeterministicId(
 		model: string;
 	},
 ): string {
-	const generateId = options.advanced?.database?.generateId;
-	if (generateId === "serial" && !warnedSerialDeterministicId) {
-		// FIXME(serial-derived-ids): a database-generated number cannot hold
-		// a derived id, so the id field replaces it and the insert no longer
-		// enforces single use. Reject "serial" here in a breaking release, or
-		// key these records by a unique column the id strategy does not own.
-		warnedSerialDeterministicId = true;
-		logger.warn(
-			'Single-use checks (such as SAML assertion IDs, DPoP proofs, and private_key_jwt assertions) need string ids and are not enforced with `advanced.database.generateId: "serial"`.',
+	if (digest.byteLength < 16) {
+		throw new RangeError(
+			"encodeDeterministicId requires at least 16 digest bytes",
 		);
 	}
 	const usesObjectIdKey = target?.adapter.options?.usesObjectIdKey;
 	if (typeof usesObjectIdKey === "function" && usesObjectIdKey(target?.model)) {
 		return hex.encode(digest.slice(0, 12));
+	}
+	const generateId = options.advanced?.database?.generateId;
+	if (generateId === "serial") {
+		if (isIdentityOnlySerialAdapter(target?.adapter.options)) {
+			if (!warnedIdentityOnlySerialId) {
+				warnedIdentityOnlySerialId = true;
+				logger.warn(
+					'Single-use checks (such as SAML assertion IDs, DPoP proofs, and private_key_jwt assertions) are not enforced with `advanced.database.generateId: "serial"` on SQL Server IDENTITY columns.',
+				);
+			}
+			return base64Url.encode(digest, { padding: false });
+		}
+		const view = new DataView(
+			digest.buffer,
+			digest.byteOffset,
+			digest.byteLength,
+		);
+		const magnitude = 1 + (view.getUint32(0, false) % 0x7fffffff);
+		return String(-magnitude);
 	}
 	if (generateId !== "uuid") {
 		return base64Url.encode(digest, { padding: false });
@@ -82,8 +113,8 @@ export function encodeDeterministicIdCandidates(
 	...args: Parameters<typeof encodeDeterministicId>
 ): [string] | [string, string] {
 	const id = encodeDeterministicId(...args);
-	// A serial id column never holds a derived id, and looking up a string
-	// prefix there fails on databases that type-check the integer.
+	// A serial integer column never holds a 36-character base64url prefix, and
+	// querying one fails on databases that type-check the integer.
 	return id.length > 36 && args[1].advanced?.database?.generateId !== "serial"
 		? [id, id.slice(0, 36)]
 		: [id];

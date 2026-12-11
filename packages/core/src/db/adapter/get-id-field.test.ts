@@ -310,23 +310,77 @@ describe("encodeDeterministicId", () => {
 		expect(id).toMatch(uuidRegex);
 	});
 
-	it("warns once and keeps the base64url id when ids are database-generated numbers", () => {
+	it("encodes a deterministic negative 32-bit integer when ids are database-generated numbers", () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const options = {
-			advanced: { database: { generateId: "serial" } },
-		} as const;
+		const options: BetterAuthOptions = {
+			database: {} as BetterAuthOptions["database"],
+			advanced: { database: { generateId: "serial" as const } },
+		};
 
-		const id = encodeDeterministicId(digest(1), options);
-		encodeDeterministicId(digest(2), options);
+		const id1 = encodeDeterministicId(digest(1), options);
+		const id2 = encodeDeterministicId(digest(2), options);
+		const field = getField(options, {}, { forceAllowId: true });
 
-		expect(id).toBe(encodeDeterministicId(digest(1), {}));
-		expect(warn).toHaveBeenCalledTimes(1);
-		expect(warn.mock.calls[0]?.[0]).toMatch(/serial/);
+		expect(encodeDeterministicId(digest(1), options)).toBe(id1);
+		expect(id2).not.toBe(id1);
+		const parsed = Number(id1);
+		expect(Number.isInteger(parsed)).toBe(true);
+		expect(parsed).toBeLessThanOrEqual(-1);
+		expect(parsed).toBeGreaterThanOrEqual(-0x7fffffff);
+		expect(field.transform.input(id1)).toBe(parsed);
+		expect(warn).not.toHaveBeenCalled();
 		warn.mockRestore();
 	});
 
-	it("lists only the full id when ids are database-generated numbers", () => {
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
+	it("falls back to base64url and warns once on SQL Server IDENTITY serial adapters", () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const options = {
+			advanced: { database: { generateId: "serial" as const } },
+		};
+
+		const mssqlId = encodeDeterministicId(digest(1), options, {
+			adapter: { options: { type: "mssql" } },
+			model: "verification",
+		});
+		const prismaSqlServerId = encodeDeterministicId(digest(2), options, {
+			adapter: { options: { provider: "sqlserver" } },
+			model: "verification",
+		});
+
+		expect(mssqlId).toBe(encodeDeterministicId(digest(1), {}));
+		expect(prismaSqlServerId).toBe(encodeDeterministicId(digest(2), {}));
+		expect(
+			encodeDeterministicIdCandidates(digest(1), options, {
+				adapter: { options: { type: "mssql" } },
+				model: "verification",
+			}),
+		).toEqual([mssqlId]);
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toMatch(/SQL Server IDENTITY/);
+		warn.mockRestore();
+	});
+
+	it("keeps ObjectId hex precedence over serial id encoding", () => {
+		const id = encodeDeterministicId(
+			digest(1),
+			{ advanced: { database: { generateId: "serial" } } },
+			{
+				adapter: {
+					options: { usesObjectIdKey: (m: string) => m === "verification" },
+				},
+				model: "verification",
+			},
+		);
+		expect(id).toBe("1f262d343b424950575e656c");
+	});
+
+	it("rejects digests shorter than 16 bytes", () => {
+		expect(() => encodeDeterministicId(new Uint8Array(15), {})).toThrow(
+			RangeError,
+		);
+	});
+
+	it("lists only the numeric id when ids are database-generated numbers", () => {
 		const serialOptions = {
 			advanced: { database: { generateId: "serial" as const } },
 		};

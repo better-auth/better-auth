@@ -423,10 +423,111 @@ describe("client key rotation without single-use assertions", () => {
 		).rejects.toThrow("single-use");
 	});
 
-	it('refuses to start with generateId: "serial"', async () => {
+	it('enforces single-use assertions with generateId: "serial"', async () => {
+		const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
+			{
+				baseURL,
+				advanced: { database: { generateId: "serial" } },
+				plugins: [jwt(), rotationEnabled],
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const signer = await createKey("serial-signer");
+		const added = await createKey("serial-added");
+		const client = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: ["http://localhost:5000/callback"],
+				application_type: "native",
+				skip_consent: true,
+				token_endpoint_auth_method: "private_key_jwt",
+				jwks: { keys: [signer.publicJwk] },
+			},
+		});
+		const assertion = await sign(client!.client_id, signer);
+		const sendRotate = (keys: TestKey[]) =>
+			customFetchImpl(rotateURL, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					client_assertion_type: CLIENT_ASSERTION_TYPE,
+					client_assertion: assertion,
+					jwks: { keys: keys.map((key) => key.publicJwk) },
+				}),
+			});
+
+		const first = await sendRotate([signer, added]);
+		const replay = await sendRotate([signer, await createKey("serial-replay")]);
+
+		expect(first.status).toBe(200);
+		expect(replay.status).toBe(400);
+		expect(await replay.json()).toMatchObject({
+			error: "invalid_client",
+			error_description: "client assertion jti has already been used",
+		});
+	});
+
+	it("rejects rotation key sets that exceed 100 keys or 64 KiB", async () => {
+		const env = await setup("sqlite");
+		const signer = await createKey("bounds-signer");
+		const clientId = await env.createClient([signer]);
+
+		const tooManyKeys = await env.rotate({
+			clientId,
+			signer,
+			next: [],
+			jwks: {
+				keys: Array.from({ length: 101 }, (_, i) => ({
+					...signer.publicJwk,
+					kid: `k-${i}`,
+				})),
+			},
+		});
+		expect(tooManyKeys.status).toBe(400);
+		expect(tooManyKeys.body).toMatchObject({
+			error: "invalid_client_metadata",
+			error_description: expect.stringContaining(
+				"jwks must contain at most 100 keys",
+			),
+		});
+
+		const tooLarge = await env.rotate({
+			clientId,
+			signer,
+			next: [],
+			jwks: {
+				keys: [{ ...signer.publicJwk, kid: "x".repeat(65 * 1024) }],
+			},
+		});
+		expect(tooLarge.status).toBe(400);
+		expect(tooLarge.body).toMatchObject({
+			error: "invalid_client_metadata",
+			error_description: expect.stringContaining("jwks must not exceed 64 KiB"),
+		});
+	});
+
+	it('refuses to start with generateId: "serial" on SQL Server IDENTITY adapters', async () => {
+		const sqlServerStubAdapter = (
+			options: Parameters<ReturnType<typeof memoryAdapter>>[0],
+		) => {
+			const adapter = memoryAdapter({
+				account: [],
+				jwks: [],
+				oauthClient: [],
+				session: [],
+				user: [],
+				verification: [],
+			})(options);
+			return {
+				...adapter,
+				id: "kysely",
+				options: { ...adapter.options!, type: "mssql" },
+			};
+		};
 		await expect(
 			getTestInstance({
 				baseURL,
+				database: sqlServerStubAdapter,
 				advanced: { database: { generateId: "serial" } },
 				plugins: [jwt(), rotationEnabled],
 			}),

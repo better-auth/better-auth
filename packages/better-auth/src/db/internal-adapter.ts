@@ -2044,9 +2044,32 @@ export const createInternalAdapter = (
 					forceAllowId: true,
 				});
 
+			const isExpiredMarker = (marker: Verification) =>
+				new Date(marker.expiresAt).getTime() <= Date.now();
+			const reclaimExpiredMarker = (markerId: string) =>
+				adapter
+					.deleteMany({
+						model: "verification",
+						where: [
+							{ field: "id", value: markerId },
+							{ field: "expiresAt", operator: "lte", value: new Date() },
+						],
+					})
+					.catch(() => 0);
+
 			// A column widened while short-id markers are still valid would
 			// otherwise accept the full id beside them.
-			if (shortId && (await findMarker(shortId))) return false;
+			if (shortId) {
+				const shortMarker = await findMarker(shortId);
+				if (shortMarker && !isExpiredMarker(shortMarker)) {
+					if (shortMarker.identifier !== storedIdentifier) {
+						throw new BetterAuthError(
+							"Verification reservation id collision with another active marker",
+						);
+					}
+					return false;
+				}
+			}
 
 			let reservationId = fullId;
 			const recordCreated = (
@@ -2061,25 +2084,42 @@ export const createInternalAdapter = (
 				}
 			};
 			// A create error is ambiguous across adapters: report "lost" only when
-			// one of `markerIds` exists. Holders may delete their markers between
-			// a key conflict and the lookup, so a unique violation with no marker
-			// left inserts again. The bound keeps a conflict on another unique
-			// index, which no lookup can explain, surfacing the original error.
+			// one of `markerIds` holds an unexpired marker for the same identifier.
+			// A live marker with a different identifier is a primary-key hash
+			// collision and must fail closed by throwing rather than reporting an
+			// already-taken reservation. Expired markers are reclaimed in place so
+			// bounded numeric ids do not wedge on old rows. Holders may also delete
+			// their markers between a key conflict and the lookup, so a unique
+			// violation with no marker left inserts again. The bound keeps a
+			// conflict on another unique index, which no lookup can explain,
+			// surfacing the original error.
 			const createAfterFailure = async (
 				id: string,
 				error: unknown,
 				markerIds: string[],
 			) => {
-				const isTaken = async () => {
+				const checkOrReclaim = async () => {
+					let reclaimedAny = false;
 					for (const markerId of markerIds) {
-						if (await findMarker(markerId).catch(() => null)) return true;
+						const marker = await findMarker(markerId).catch(() => null);
+						if (!marker) continue;
+						if (!isExpiredMarker(marker)) {
+							return marker.identifier === storedIdentifier
+								? ("taken" as const)
+								: ("collision" as const);
+						}
+						if ((await reclaimExpiredMarker(markerId)) > 0) {
+							reclaimedAny = true;
+						}
 					}
-					return false;
+					return reclaimedAny ? ("reclaimed" as const) : ("absent" as const);
 				};
 				let lastError = error;
 				for (let attempt = 0; attempt < 3; attempt++) {
-					if (await isTaken()) return false;
-					if (!isUniqueViolation(lastError)) throw error;
+					const state = await checkOrReclaim();
+					if (state === "taken") return false;
+					if (state === "collision") throw error;
+					if (state === "absent" && !isUniqueViolation(lastError)) throw error;
 					try {
 						recordCreated(await createMarker(id));
 						return true;
@@ -2087,7 +2127,7 @@ export const createInternalAdapter = (
 						lastError = retryError;
 					}
 				}
-				if (await isTaken()) return false;
+				if ((await checkOrReclaim()) === "taken") return false;
 				throw error;
 			};
 			try {
