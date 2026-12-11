@@ -2813,36 +2813,44 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		);
 	});
 
-	it("does not attribute a refreshed legacy session to a different literal ID", async () => {
+	it("keeps the other user's session when a refresh normalizes an ISO-shaped ID", async () => {
 		const store = new Map<string, string>();
-		const { auth, signInWithTestUser } = await getTestInstance({
-			secondaryStorage: createStringSecondaryStorage(store),
-		});
-		const { headers } = await signInWithTestUser();
-		const { session, user } = (await auth.api.getSession({ headers }))!;
 		const userId = "2025-01-02T03:04:05Z";
 		const otherId = "2025-01-02T03:04:05.000Z";
+		const ids = [userId, otherId];
+		const { auth } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			advanced: {
+				database: {
+					generateId: ({ model }) =>
+						model === "user" ? ids.shift()! : crypto.randomUUID(),
+				},
+			},
+		});
 		const { internalAdapter } = await auth.$context;
-		// A legacy refresh serialized the original ID as a Date.
-		store.set(
-			session.token,
-			JSON.stringify({
-				session: { ...session, userId: new Date(userId) },
-				user: { ...user, id: new Date(userId) },
-			}),
+		const other = await internalAdapter.createUser(
+			{ name: "Other", email: "other@example.com" },
+			{ method: "test" },
 		);
-		store.set(
-			`active-sessions-${userId}`,
-			store.get(`active-sessions-${user.id}`)!,
-		);
+		expect(other.id).toBe(otherId);
+		const session = await internalAdapter.createSession(userId);
+		const retained = await internalAdapter.createSession(other.id);
+		expect(JSON.parse(store.get(session.token)!).session.userId).toBe(userId);
+		await internalAdapter.updateSession(session.token, {
+			userAgent: "updated",
+		});
+		expect(JSON.parse(store.get(session.token)!)).toMatchObject({
+			session: { userId: otherId, userAgent: "updated" },
+		});
 
-		const cached = await internalAdapter.findSession(session.token);
-		expect(cached?.session.token).toBe(session.token);
-		expect(cached?.user.id).not.toBe(otherId);
-		expect(cached?.session.userId).not.toBe(otherId);
 		await internalAdapter.deleteUserSessions(userId);
+
 		expect(store.has(session.token)).toBe(false);
 		expect(await internalAdapter.findSession(session.token)).toBeNull();
+		expect(await internalAdapter.findSession(retained.token)).toMatchObject({
+			session: { token: retained.token },
+			user: { email: other.email },
+		});
 	});
 
 	it("preserves a replacement written while recording revocation", async () => {
