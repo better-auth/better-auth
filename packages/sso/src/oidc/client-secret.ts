@@ -174,3 +174,68 @@ export async function serializeOIDCConfig(
 		clientSecret: await protectClientSecret(context, options, clientSecret),
 	} satisfies StoredOIDCConfig);
 }
+
+/**
+ * Whether a stored client secret is already in the form `storeClientSecret`
+ * selects.
+ */
+function isStoredAsConfigured(
+	options: SSOOptions | undefined,
+	stored: unknown,
+): boolean {
+	const method = options?.storeClientSecret ?? "plain";
+	if (typeof stored === "string") return method === "plain";
+	if (!isStoredClientSecret(stored) || method === "plain") return false;
+	return (
+		stored.codec === (typeof method === "object" ? "custom" : "better-auth")
+	);
+}
+
+/**
+ * Stores the client secret of a stored `oidcConfig` again as
+ * `storeClientSecret` selects. Throws when the secret cannot be read or
+ * stored.
+ */
+export async function migrateOIDCConfig(
+	context: SecretContext,
+	options: SSOOptions | undefined,
+	stored: string | StoredOIDCConfig | null | undefined,
+	providerId: string,
+): Promise<
+	| { status: "unchanged" }
+	| { status: "invalid_config" }
+	| { status: "migrated"; oidcConfig: string }
+> {
+	if (!stored) return { status: "unchanged" };
+	let config: StoredOIDCConfig | null;
+	try {
+		config = safeJsonParse<StoredOIDCConfig>(stored);
+	} catch {
+		return { status: "invalid_config" };
+	}
+	if (!config || typeof config !== "object" || Array.isArray(config)) {
+		return { status: "invalid_config" };
+	}
+	const { clientSecret, ...rest } = config;
+	if (
+		clientSecret === undefined ||
+		clientSecret === null ||
+		clientSecret === "" ||
+		isStoredAsConfigured(options, clientSecret)
+	) {
+		return { status: "unchanged" };
+	}
+	const revealed = await revealClientSecret(
+		context,
+		options,
+		clientSecret,
+		providerId,
+	);
+	return {
+		status: "migrated",
+		oidcConfig: await serializeOIDCConfig(context, options, {
+			...rest,
+			clientSecret: revealed,
+		}),
+	};
+}

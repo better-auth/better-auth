@@ -19,7 +19,12 @@ import {
 	mapDiscoveryErrorToAPIError,
 	validateOIDCEndpointUrls,
 } from "../oidc";
-import { readOIDCConfig, serializeOIDCConfig } from "../oidc/client-secret";
+import {
+	migrateOIDCConfig,
+	readOIDCConfig,
+	serializeOIDCConfig,
+	UNREADABLE_CLIENT_SECRET,
+} from "../oidc/client-secret";
 import { computeSSOProviderReference } from "../provider-reference";
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
@@ -1175,3 +1180,128 @@ export const deleteSSOProvider = (options?: SSOOptions) => {
 		},
 	);
 };
+
+const DEFAULT_MIGRATION_BATCH_SIZE = 100;
+const MAX_MIGRATION_BATCH_SIZE = 1000;
+
+const migrateSSOClientSecretsBodySchema = z.object({
+	/**
+	 * Providers to scan in this call. Defaults to 100, at most 1000.
+	 */
+	limit: z.number().int().min(1).max(MAX_MIGRATION_BATCH_SIZE).optional(),
+	/**
+	 * `nextCursor` from the previous call.
+	 */
+	cursor: z.string().min(1).optional(),
+});
+
+type ClientSecretMigrationFailure = {
+	providerId: string;
+	reason: "client_secret_unreadable" | "invalid_config" | "error";
+};
+
+/**
+ * Stores every OIDC client secret the way `storeClientSecret` is currently
+ * set.
+ * Server only. Call it repeatedly with `nextCursor` until it returns `null`.
+ */
+export const migrateSSOClientSecrets = (options?: SSOOptions) => {
+	return createAuthEndpoint.serverOnly(
+		{
+			method: "POST",
+			body: migrateSSOClientSecretsBodySchema,
+		},
+		async (ctx) => {
+			const limit = ctx.body.limit ?? DEFAULT_MIGRATION_BATCH_SIZE;
+			// The row lock only holds inside a real transaction. Without one, a
+			// concurrent update could be overwritten by the migrated snapshot.
+			assertSSONativeTransactionSupport(ctx.context.adapter, {
+				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_NATIVE_TRANSACTIONS",
+				message:
+					"Migrating SSO client secrets requires a database adapter with native transaction support",
+			});
+			await assertSSOAsyncContextSupport({
+				code: "SSO_CLIENT_SECRET_MIGRATION_REQUIRES_ASYNC_CONTEXT",
+				message:
+					"Migrating SSO client secrets requires database transaction async context support",
+			});
+			const providers = await ctx.context.adapter.findMany<SSOProviderRecord>({
+				model: "ssoProvider",
+				// A providerId cursor, unlike an offset, neither skips nor repeats
+				// providers added or deleted between calls.
+				where: ctx.body.cursor
+					? [{ field: "providerId", operator: "gt", value: ctx.body.cursor }]
+					: [],
+				sortBy: { field: "providerId", direction: "asc" },
+				limit,
+			});
+
+			let migrated = 0;
+			let unchanged = 0;
+			const failed: ClientSecretMigrationFailure[] = [];
+			for (const provider of providers) {
+				let outcome:
+					| "migrated"
+					| "unchanged"
+					| ClientSecretMigrationFailure["reason"];
+				try {
+					outcome = await migrateProviderClientSecret(
+						ctx.context,
+						options,
+						provider,
+					);
+				} catch (error) {
+					outcome =
+						isAPIError(error) && error.body?.code === UNREADABLE_CLIENT_SECRET
+							? "client_secret_unreadable"
+							: "error";
+					if (outcome === "error") {
+						// The error may carry the secret, from a custom `encrypt` or a
+						// failed write, so only its name is logged.
+						ctx.context.logger.error(
+							`Failed to migrate the OIDC client secret of SSO provider ${JSON.stringify(provider.providerId)}: ${error instanceof Error ? error.name : typeof error}`,
+						);
+					}
+				}
+				if (outcome === "migrated") migrated++;
+				else if (outcome === "unchanged") unchanged++;
+				else failed.push({ providerId: provider.providerId, reason: outcome });
+			}
+
+			return ctx.json({
+				scanned: providers.length,
+				migrated,
+				unchanged,
+				failed,
+				nextCursor:
+					providers.length === limit ? providers.at(-1)!.providerId : null,
+			});
+		},
+	);
+};
+
+async function migrateProviderClientSecret(
+	context: AuthContext,
+	options: SSOOptions | undefined,
+	provider: SSOProviderRecord,
+): Promise<"migrated" | "unchanged" | "invalid_config"> {
+	return runWithTransaction(context.adapter, async () => {
+		// Re-read under the row lock so a concurrent update is not overwritten.
+		const locked = await lockSSOProviderRow(context, provider);
+		if (!locked) return "unchanged";
+		const result = await migrateOIDCConfig(
+			context,
+			options,
+			locked.oidcConfig as string | null | undefined,
+			locked.providerId,
+		);
+		if (result.status !== "migrated") return result.status;
+		const trx = await getCurrentAdapter(context.adapter);
+		await trx.update({
+			model: "ssoProvider",
+			where: [{ field: "id", value: locked.id }],
+			update: { oidcConfig: result.oidcConfig },
+		});
+		return "migrated";
+	});
+}

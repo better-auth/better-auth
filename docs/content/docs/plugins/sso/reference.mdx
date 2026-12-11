@@ -510,6 +510,8 @@ Paths are relative to your auth base path, `/api/auth` by default.
 | `POST`       | `/sso/request-domain-verification`   | Session              | Get a DNS verification token, with domain verification.      |
 | `POST`       | `/sso/verify-domain`                 | Session              | Check the DNS record, with domain verification.              |
 
+`auth.api.migrateSSOClientSecrets` has no HTTP route. Call it from the server to store existing OIDC client secrets as `storeClientSecret` is set. See [Migrate stored secrets](/docs/plugins/sso/oidc#migrate-stored-secrets).
+
 For error codes, see [Discovery errors](/docs/plugins/sso/oidc#discovery-errors) and [SAML security](/docs/plugins/sso/saml-security).
 
 ## Additional provider fields
