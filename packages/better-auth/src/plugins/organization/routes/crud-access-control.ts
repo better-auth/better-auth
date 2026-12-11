@@ -1266,6 +1266,32 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					}
 					return revert;
 				};
+				const buildScalarGuardWhere = (
+					fields: Record<string, unknown>,
+				): Where[] => {
+					const guards: Where[] = [];
+					for (const [field, value] of Object.entries(fields)) {
+						if (
+							typeof value === "string" ||
+							typeof value === "number" ||
+							typeof value === "boolean"
+						) {
+							guards.push({ field, value });
+						}
+					}
+					return guards;
+				};
+				const buildExpectedValuesGuard = (
+					snap: (typeof snapshots)[number],
+					appliedNonRename: boolean,
+				): Where[] => {
+					if (appliedNonRename) {
+						return buildScalarGuardWhere(nonRenameUpdate);
+					}
+					return snap.previousRawPermission !== undefined
+						? [{ field: "permission", value: snap.previousRawPermission }]
+						: [];
+				};
 				const revertSnapshots = async (
 					targetAdapter: Pick<DBAdapter, "updateMany">,
 					rowsToRevert: typeof snapshots,
@@ -1273,6 +1299,7 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 						snap: (typeof snapshots)[number],
 					) => Record<string, unknown>,
 					throwOnError: boolean,
+					getExtraWhere?: (snap: (typeof snapshots)[number]) => Where[],
 				) => {
 					let firstError: unknown;
 					let hasError = false;
@@ -1284,6 +1311,7 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 									{ field: "id", value: snap.id },
 									{ field: "organizationId", value: organizationId },
 									{ field: "role", value: targetName },
+									...(getExtraWhere ? getExtraWhere(snap) : []),
 								],
 								update: getRevertFields(snap),
 							});
@@ -1431,6 +1459,11 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 										? buildFullRevert(s)
 										: buildRenameRevert(s),
 								false,
+								(s) =>
+									buildExpectedValuesGuard(
+										s,
+										updatedNonRenameIds.has(String(s.id)),
+									),
 							);
 							throw updateError;
 						}
@@ -1454,6 +1487,11 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 												? buildFullRevert(s)
 												: buildRenameRevert(s),
 										false,
+										(s) =>
+											buildExpectedValuesGuard(
+												s,
+												updatedNonRenameIds.has(String(s.id)),
+											),
 									);
 								}
 								throw APIError.from(
@@ -1478,29 +1516,38 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 					);
 				}
 			} else {
-				// Scoped by organization + resolved role name so both roleName and
-				// roleId updates keep legacy duplicate definitions in sync.
-				await adapter.updateMany({
-					model: "organizationRole",
-					where: [
-						{
-							field: "organizationId",
-							value: organizationId,
-							operator: "eq",
-							connector: "AND",
+				// Scoped by snapshotted IDs + organization + resolved role name so both
+				// roleName and roleId updates keep legacy duplicates in sync without
+				// touching a role concurrently re-created under the old name.
+				for (const snap of snapshots) {
+					await adapter.updateMany({
+						model: "organizationRole",
+						where: [
+							{
+								field: "id",
+								value: snap.id,
+								operator: "eq",
+								connector: "AND",
+							},
+							{
+								field: "organizationId",
+								value: organizationId,
+								operator: "eq",
+								connector: "AND",
+							},
+							{
+								field: "role",
+								value: previousRoleName,
+								operator: "eq",
+								connector: "AND",
+							},
+						],
+						update: {
+							...nonRenameUpdate,
+							updatedAt: updateTimestamp,
 						},
-						{
-							field: "role",
-							value: previousRoleName,
-							operator: "eq",
-							connector: "AND",
-						},
-					],
-					update: {
-						...nonRenameUpdate,
-						updatedAt: updateTimestamp,
-					},
-				});
+					});
+				}
 			}
 
 			await invalidateOrganizationRoleCache(ctx, options, organizationId);

@@ -1857,7 +1857,8 @@ describe("organization dynamic role logical uniqueness", () => {
 			body: { name: "RoleId Dup Org", slug: "roleid-dup-org" },
 		});
 
-		// Case 1: Conflicting duplicates renamed by roleId without data.permission stay fail-closed.
+		// Case 1: Conflicting duplicates across multiple pages renamed by roleId
+		// without data.permission stay fail-closed.
 		const conflict1 = await db.create<{ id: string }>({
 			model: "organizationRole",
 			data: {
@@ -1874,6 +1875,15 @@ describe("organization dynamic role logical uniqueness", () => {
 				role: "conflicted-old",
 				permission: JSON.stringify({ project: ["delete"] }),
 				createdAt: new Date("2025-01-02T00:00:00.000Z"),
+			},
+		});
+		const conflict3 = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "conflicted-old",
+				permission: JSON.stringify({ project: ["update"] }),
+				createdAt: new Date("2025-01-03T00:00:00.000Z"),
 			},
 		});
 
@@ -1893,8 +1903,23 @@ describe("organization dynamic role logical uniqueness", () => {
 					{ field: "organizationId", value: org!.id },
 					{ field: "role", value: "conflicted-old" },
 				],
+				limit: 10,
 			}),
 		).toHaveLength(0);
+		expect(
+			(
+				await db.findMany<{ id: string }>({
+					model: "organizationRole",
+					where: [
+						{ field: "organizationId", value: org!.id },
+						{ field: "role", value: "conflicted-new" },
+					],
+					limit: 10,
+				})
+			)
+				.map((row) => row.id)
+				.sort(),
+		).toEqual([conflict1.id, conflict2.id, conflict3.id].sort());
 
 		const { user: memberUser } = await auth.api.signUpEmail({
 			body: {
