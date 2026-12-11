@@ -16,8 +16,8 @@ import {
 	verifyProviderIdToken,
 } from "@better-auth/core/oauth2";
 import { betterFetch } from "@better-fetch/fetch";
-import type { JWTPayload } from "jose";
-import { createRemoteJWKSet, decodeJwt } from "jose";
+import type { JWTPayload, JWTVerifyGetKey } from "jose";
+import { createRemoteJWKSet, decodeJwt, errors } from "jose";
 import { PACKAGE_VERSION } from "../../version";
 import { GENERIC_OAUTH_ERROR_CODES } from "./error-codes";
 import type {
@@ -92,6 +92,9 @@ function isClientSecretTokenEndpointAuth(
 /** A request waits on a discovery retry, so bound it (the SSO plugin uses 10s too). */
 const DISCOVERY_RETRY_TIMEOUT_MS = 10_000;
 const MAX_DISCOVERY_REDIRECTS = 5;
+
+/** How often an ID token with an unlisted `alg` may re-read discovery (jose's JWKS cooldown is 30s too). */
+const ID_TOKEN_ALGORITHMS_REFRESH_COOLDOWN_MS = 30_000;
 
 type PendingDiscovery = Map<string, GenericOAuthConfig>;
 
@@ -174,6 +177,58 @@ async function fetchDiscovery(
 		}
 		return result.data;
 	}
+}
+
+/**
+ * Resolves ID token keys from the provider's JWKS for the algorithms its discovery
+ * document lists. jose checks its `algorithms` option before it resolves a key, so a
+ * list fixed at init would refuse an algorithm the provider lists later until restart.
+ * This resolver checks the list itself and re-reads discovery for an unlisted `alg`, at
+ * most once per cooldown. Requests never wait on each other's refresh: on Workers, a
+ * fetch started by a request that has ended never settles.
+ */
+function createIdTokenKeyResolver(options: {
+	jwks: JWTVerifyGetKey;
+	algorithms: string[];
+	issuer: string;
+	discoveryUrl: string;
+	discoveryHeaders?: Record<string, string> | undefined;
+}): JWTVerifyGetKey {
+	let algorithms = options.algorithms;
+	let refreshedAt: number | undefined;
+	const refreshAlgorithms = async () => {
+		const discovered = await fetchDiscovery(
+			options.discoveryUrl,
+			options.discoveryHeaders,
+			DISCOVERY_RETRY_TIMEOUT_MS,
+		).catch(() => null);
+		const listed = discovered?.id_token_signing_alg_values_supported;
+		if (
+			discovered?.issuer === options.issuer &&
+			Array.isArray(listed) &&
+			listed.length > 0
+		) {
+			algorithms = listed;
+		}
+	};
+	return async (header, token) => {
+		const alg = header.alg;
+		if (
+			alg &&
+			!algorithms.includes(alg) &&
+			(refreshedAt === undefined ||
+				Date.now() - refreshedAt >= ID_TOKEN_ALGORITHMS_REFRESH_COOLDOWN_MS)
+		) {
+			refreshedAt = Date.now();
+			await refreshAlgorithms();
+		}
+		if (!alg || !algorithms.includes(alg)) {
+			throw new errors.JOSEAlgNotAllowed(
+				'"alg" (Algorithm) Header Parameter value not allowed',
+			);
+		}
+		return options.jwks(header, token);
+	};
 }
 
 async function fetchUserInfo(
@@ -311,14 +366,25 @@ export const genericOAuth = <const ID extends string>(
 							jwksUrl.origin === new URL(c.discoveryUrl).origin
 								? c.discoveryHeaders
 								: undefined;
+						const jwks = createRemoteJWKSet(
+							jwksUrl,
+							jwksHeaders && { headers: jwksHeaders },
+						);
 						idTokenConfig = {
-							jwks: createRemoteJWKSet(
-								jwksUrl,
-								jwksHeaders && { headers: jwksHeaders },
-							),
+							// The resolver enforces the discovery algorithms, so jose gets no
+							// `algorithms` option that would refuse a newly listed one first.
+							jwks:
+								isOidc && signingAlgs
+									? createIdTokenKeyResolver({
+											jwks,
+											algorithms: signingAlgs,
+											issuer: discovered.issuer,
+											discoveryUrl: c.discoveryUrl,
+											discoveryHeaders: c.discoveryHeaders,
+										})
+									: jwks,
 							issuer: discovered.issuer,
 							audience: c.clientId,
-							algorithms: isOidc ? signingAlgs : undefined,
 						};
 					}
 				}

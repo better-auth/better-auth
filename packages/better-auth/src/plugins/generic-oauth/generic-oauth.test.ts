@@ -6242,6 +6242,176 @@ describe("oauth2", async () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12277
+	 */
+	describe("ID token algorithms that change after startup", () => {
+		// Serves discovery for `${providerId}.test` listing `idp.algorithms`, and a JWKS
+		// that already holds every key, as a provider does ahead of a move. Set `gate`
+		// to hold the next discovery fetch until it resolves.
+		async function rotatingProvider(providerId: string) {
+			const origin = `https://${providerId}.test`;
+			const idp = {
+				algorithms: ["ES256"],
+				issuer: origin,
+				fetches: 0,
+				gate: undefined as Promise<void> | undefined,
+			};
+			const keys = await Promise.all(
+				["ES256", "RS256"].map(async (alg) => {
+					const { publicKey, privateKey } = await generateKeyPair(alg);
+					return {
+						alg,
+						privateKey,
+						jwk: { ...(await exportJWK(publicKey)), alg, kid: alg },
+					};
+				}),
+			);
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, async () => {
+					idp.fetches++;
+					const gate = idp.gate;
+					idp.gate = undefined;
+					await gate;
+					return HttpResponse.json({
+						issuer: idp.issuer,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+						jwks_uri: `${origin}/jwks`,
+						id_token_signing_alg_values_supported: idp.algorithms,
+					});
+				}),
+				http.get(`${origin}/jwks`, () =>
+					HttpResponse.json({ keys: keys.map((key) => key.jwk) }),
+				),
+			);
+			const { auth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId,
+									clientId,
+									clientSecret,
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const provider = (await auth.$context).socialProviders.find(
+				(p) => p.id === providerId,
+			);
+			assert(provider);
+			const issueIdToken = (alg: string) => {
+				const key = keys.find((k) => k.alg === alg)!;
+				return new SignJWT({
+					email: "rotating@test.com",
+					email_verified: true,
+					name: "Rotating",
+				})
+					.setProtectedHeader({ alg, kid: alg })
+					.setSubject("rotating-user")
+					.setIssuer(origin)
+					.setAudience(clientId)
+					.setIssuedAt()
+					.setExpirationTime("5m")
+					.sign(key.privateKey);
+			};
+			// The OAuth callback verifies the token response's ID token here.
+			const verify = (idToken: string) =>
+				provider.getUserInfo({ accessToken: "access-token", idToken });
+			const signInWith = async (alg: string) => verify(await issueIdToken(alg));
+			return { auth, idp, issueIdToken, verify, signInWith };
+		}
+
+		it("follows a provider that moves to a newly listed ID token algorithm", async () => {
+			const { idp, signInWith } = await rotatingProvider("rotating-idp");
+			expect((await signInWith("ES256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(1);
+
+			idp.algorithms = ["RS256"];
+			expect((await signInWith("RS256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(2);
+
+			// The provider no longer lists ES256, and discovery is not read again
+			// within the cooldown.
+			expect(await signInWith("ES256")).toBeNull();
+			expect(idp.fetches).toBe(2);
+
+			// After the cooldown, an unlisted algorithm reads discovery again.
+			idp.algorithms = ["ES256", "RS256"];
+			const now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now + 31_000);
+			onTestFinished(() => clock.mockRestore());
+			expect((await signInWith("ES256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(3);
+		});
+
+		it("accepts a client-submitted ID token signed with a newly listed algorithm", async () => {
+			const { auth, idp, issueIdToken } =
+				await rotatingProvider("submitted-idp");
+			idp.algorithms = ["RS256"];
+			const res = await auth.api.signInSocial({
+				body: {
+					provider: "submitted-idp",
+					idToken: { token: await issueIdToken("RS256") },
+				},
+			});
+			expect(res).toMatchObject({ redirect: false, token: expect.any(String) });
+			expect(idp.fetches).toBe(2);
+		});
+
+		it.each([
+			["names another issuer", "issuer-idp", { issuer: "https://other.test" }],
+			["lists no algorithms", "empty-idp", { algorithms: [] }],
+		])(
+			"keeps the algorithm list when refreshed discovery %s",
+			async (_, providerId, change) => {
+				const { idp, signInWith } = await rotatingProvider(providerId);
+				Object.assign(idp, { algorithms: ["RS256"] }, change);
+				expect(await signInWith("RS256")).toBeNull();
+				expect(idp.fetches).toBe(2);
+				expect((await signInWith("ES256"))?.user.email).toBe(
+					"rotating@test.com",
+				);
+			},
+		);
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/10315
+		 */
+		it("does not wait on another request's refresh", async () => {
+			const { idp, issueIdToken, verify } =
+				await rotatingProvider("concurrent-idp");
+			const [first, second, later] = await Promise.all([
+				issueIdToken("RS256"),
+				issueIdToken("RS256"),
+				issueIdToken("RS256"),
+			]);
+			idp.algorithms = ["RS256"];
+			const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+			idp.gate = gate;
+			let firstSettled = false;
+			const firstResult = verify(first).finally(() => {
+				firstSettled = true;
+			});
+			await vi.waitFor(() => expect(idp.fetches).toBe(2));
+
+			// The first request's refresh is still running; this one fails at once.
+			expect(await verify(second)).toBeNull();
+			expect(firstSettled).toBe(false);
+
+			release();
+			expect((await firstResult)?.user.email).toBe("rotating@test.com");
+			expect((await verify(later))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(2);
+		});
+	});
+
 	describe("string email_verified claims", () => {
 		const verifiedEmail = "owner@example.com";
 
