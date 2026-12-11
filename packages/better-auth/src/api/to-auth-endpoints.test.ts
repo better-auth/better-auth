@@ -1937,3 +1937,174 @@ describe("after hook APIError status propagation", () => {
 		expect(withStatus.response).toEqual({ created: true, extra: 1 });
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13263
+ */
+describe("before hook APIError routed through after hooks", () => {
+	it("routes a before-hook APIError through after hooks, skips the handler, and supports asResponse: true", async () => {
+		const endpointHandler = vi.fn(async () => ({ ok: true }));
+		const endpoints = {
+			guarded: createAuthEndpoint(
+				"/guarded",
+				{ method: "POST" },
+				endpointHandler,
+			),
+		};
+		const authContext = init({
+			hooks: {
+				before: createAuthMiddleware(async (c) => {
+					c.setCookie("from_before", "1");
+					throw c.error(
+						"BAD_REQUEST",
+						{
+							code: "NOT_ALLOWED_HERE",
+							message: "Not allowed here",
+						},
+						{ "x-reason": "policy" },
+					);
+				}),
+				after: createAuthMiddleware(async (c) => {
+					const returned = c.context.returned;
+					if (!isAPIError(returned)) {
+						return;
+					}
+					c.setCookie("from_after", "2");
+					throw new APIError(returned.status, {
+						code: (returned.body as { code?: string } | undefined)?.code,
+						message: "[de] Not allowed here",
+						originalMessage: returned.message,
+					});
+				}),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		const response = await api.guarded({ asResponse: true });
+		expect(response).toBeInstanceOf(Response);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toEqual({
+			code: "NOT_ALLOWED_HERE",
+			message: "[de] Not allowed here",
+			originalMessage: "Not allowed here",
+		});
+		expect(response.headers.get("x-reason")).toBe("policy");
+		expect(response.headers.getSetCookie()).toEqual([
+			"from_before=1",
+			"from_after=2",
+		]);
+		expect(endpointHandler).not.toHaveBeenCalled();
+
+		let caught: unknown;
+		try {
+			await api.guarded({});
+		} catch (e) {
+			caught = e;
+		}
+		expect(isAPIError(caught)).toBe(true);
+		const apiError = caught as APIError;
+		expect(apiError.statusCode).toBe(400);
+		expect(apiError.body).toEqual({
+			code: "NOT_ALLOWED_HERE",
+			message: "[de] Not allowed here",
+			originalMessage: "Not allowed here",
+		});
+		const attachedHeaders = (
+			apiError as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+		)[kAPIErrorHeaderSymbol];
+		expect(attachedHeaders?.get("x-reason")).toBe("policy");
+		expect(attachedHeaders?.getSetCookie()).toEqual([
+			"from_before=1",
+			"from_after=2",
+		]);
+		expect(endpointHandler).not.toHaveBeenCalled();
+	});
+
+	it("translates a before-hook APIError on auth.handler while keeping onAPIError.onError, no-store, and deduplicated cookies", async () => {
+		const onError = vi.fn();
+		const { auth } = await getTestInstance({
+			onAPIError: { onError },
+			hooks: {
+				before: createAuthMiddleware(async (c) => {
+					if (c.path === "/get-session") {
+						c.setCookie("from_before", "1");
+						throw c.error(
+							"FORBIDDEN",
+							{ code: "DENIED_BY_POLICY", message: "denied" },
+							{ "x-reason": "policy" },
+						);
+					}
+				}),
+				after: createAuthMiddleware(async (c) => {
+					const returned = c.context.returned;
+					if (!isAPIError(returned)) {
+						return;
+					}
+					if (c.headers?.get("x-mode") === "passthrough") {
+						return returned;
+					}
+					if (c.headers?.get("x-mode") === "rethrow") {
+						throw returned;
+					}
+					throw new APIError(returned.status, {
+						code: (returned.body as { code?: string } | undefined)?.code,
+						message: "[de] denied",
+						originalMessage: returned.message,
+					});
+				}),
+			},
+		});
+
+		const translated = await auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session"),
+		);
+		expect(translated.status).toBe(403);
+		expect(translated.headers.get("cache-control")).toBe("no-store");
+		expect(translated.headers.get("x-reason")).toBe("policy");
+		expect(translated.headers.getSetCookie()).toEqual(["from_before=1"]);
+		expect(await translated.json()).toEqual({
+			code: "DENIED_BY_POLICY",
+			message: "[de] denied",
+			originalMessage: "denied",
+		});
+		expect(onError).toHaveBeenCalledTimes(1);
+		const reported = onError.mock.calls[0]?.[0];
+		expect(isAPIError(reported)).toBe(true);
+		expect((reported as APIError).message).toBe("[de] denied");
+
+		for (const mode of ["passthrough", "rethrow"]) {
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					headers: { "x-mode": mode },
+				}),
+			);
+			expect(res.status).toBe(403);
+			expect(res.headers.get("cache-control")).toBe("no-store");
+			expect(res.headers.get("x-reason")).toBe("policy");
+			expect(res.headers.getSetCookie()).toEqual(["from_before=1"]);
+		}
+	});
+
+	it("does not run after hooks when a before hook throws a non-APIError", async () => {
+		const afterHook = vi.fn();
+		const endpoints = {
+			guarded: createAuthEndpoint("/guarded", { method: "GET" }, async () => ({
+				ok: true,
+			})),
+		};
+		const authContext = init({
+			hooks: {
+				before: createAuthMiddleware(async () => {
+					throw new Error("unexpected boom");
+				}),
+				after: createAuthMiddleware(afterHook),
+			},
+		});
+		const api = toAuthEndpoints(endpoints, authContext);
+
+		await expect(api.guarded({ asResponse: true })).rejects.toThrow(
+			"unexpected boom",
+		);
+		expect(afterHook).not.toHaveBeenCalled();
+	});
+});

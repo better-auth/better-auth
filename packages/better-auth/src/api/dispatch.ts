@@ -302,18 +302,6 @@ async function runBeforeHooks(
 					e.stack = e.errorStack;
 				}
 				mergeResponseHeaders(context.context, mergeAPIErrorHeaders(e));
-				if (
-					(endpoint.options as { metadata?: { noStore?: boolean } } | undefined)
-						?.metadata?.noStore === true
-				) {
-					context.context.responseHeaders ??= new Headers();
-					for (const [name, value] of Object.entries(NO_STORE_HEADERS)) {
-						context.context.responseHeaders.set(name, value);
-					}
-				}
-				if (context.context.responseHeaders) {
-					attachAPIErrorHeaders(e, context.context.responseHeaders);
-				}
 			}
 			throw e;
 		})) as { response?: unknown; headers?: Headers | null } | undefined;
@@ -542,12 +530,19 @@ export async function dispatchAuthEndpoint(
 		async () =>
 			runWithEndpointContext(internalContext, async () => {
 				const { beforeHooks, afterHooks } = getHooks(internalContext.context);
+				let beforeError: APIError | null = null;
 				const before = await runBeforeHooks(
 					internalContext,
 					beforeHooks,
 					endpoint,
 					operationId,
-				);
+				).catch((e: unknown): BeforeHooksResult => {
+					if (isAPIError(e)) {
+						beforeError = e;
+						return { shortCircuited: false };
+					}
+					throw e;
+				});
 				if (before.shortCircuited) {
 					// A before hook short-circuited. Serialize the response headers it
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
@@ -578,45 +573,80 @@ export async function dispatchAuthEndpoint(
 					ctxHeaders: new WeakSet<Headers>(),
 					explicitErrorHeaders: new WeakSet<APIError>(),
 				};
-				const result = (await runWithEndpointContext(internalContext, () =>
-					withSpan(
-						`handler ${route}`,
-						{
-							[ATTR_HTTP_ROUTE]: route,
-							[ATTR_OPERATION_ID]: operationId,
-						},
-						() => (endpoint as any)(internalContext as any),
-					),
-				).catch((e: unknown) => {
-					if (isAPIError(e)) {
-						const ctxHeaders = (
-							e as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
-						)[kAPIErrorHeaderSymbol];
-						if (ctxHeaders) {
-							mergedHeaderState.ctxHeaders.add(ctxHeaders);
-						}
-						if (e.headers && e.headers !== ctxHeaders) {
-							mergedHeaderState.explicitErrorHeaders.add(e);
-						}
-						return {
-							response: e,
-							status: e.statusCode,
-							headers: mergeAPIErrorHeaders(e),
-						};
-					}
-					throw e;
-				})) as
-					| Response
-					| { headers: Headers | null; response: any; status?: number };
 
-				// A raw Response skips after hooks and post-processing.
-				if (result instanceof Response) {
-					return result;
+				let result:
+					| Response
+					| { headers: Headers | null; response: unknown; status?: number };
+				if (beforeError !== null) {
+					const hookError: APIError = beforeError;
+					const ctxHeaders = (
+						hookError as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+					)[kAPIErrorHeaderSymbol];
+					if (ctxHeaders) {
+						mergedHeaderState.ctxHeaders.add(ctxHeaders);
+					}
+					if (hookError.headers && hookError.headers !== ctxHeaders) {
+						mergedHeaderState.explicitErrorHeaders.add(hookError);
+					}
+					if (
+						(
+							endpoint.options as
+								| { metadata?: { noStore?: boolean } }
+								| undefined
+						)?.metadata?.noStore === true
+					) {
+						internalContext.context.responseHeaders ??= new Headers();
+						for (const [name, value] of Object.entries(NO_STORE_HEADERS)) {
+							internalContext.context.responseHeaders.set(name, value);
+						}
+					}
+					result = {
+						response: hookError,
+						status: hookError.statusCode,
+						headers: internalContext.context.responseHeaders ?? null,
+					};
+				} else {
+					result = (await runWithEndpointContext(internalContext, () =>
+						withSpan(
+							`handler ${route}`,
+							{
+								[ATTR_HTTP_ROUTE]: route,
+								[ATTR_OPERATION_ID]: operationId,
+							},
+							() => (endpoint as any)(internalContext as any),
+						),
+					).catch((e: unknown) => {
+						if (isAPIError(e)) {
+							const ctxHeaders = (
+								e as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+							)[kAPIErrorHeaderSymbol];
+							if (ctxHeaders) {
+								mergedHeaderState.ctxHeaders.add(ctxHeaders);
+							}
+							if (e.headers && e.headers !== ctxHeaders) {
+								mergedHeaderState.explicitErrorHeaders.add(e);
+							}
+							return {
+								response: e,
+								status: e.statusCode,
+								headers: mergeAPIErrorHeaders(e),
+							};
+						}
+						throw e;
+					})) as
+						| Response
+						| { headers: Headers | null; response: unknown; status?: number };
+
+					// A raw Response skips after hooks and post-processing.
+					if (result instanceof Response) {
+						return result;
+					}
+
+					// Merge onto what the before hooks set, so the handler wins on overlap.
+					mergeResponseHeaders(internalContext.context, result.headers);
 				}
 
 				internalContext.context.returned = result.response;
-				// Merge onto what the before hooks set, so the handler wins on overlap.
-				mergeResponseHeaders(internalContext.context, result.headers);
 
 				const after = await runAfterHooks(
 					internalContext,
@@ -640,10 +670,15 @@ export async function dispatchAuthEndpoint(
 					result.response.stack = result.response.errorStack;
 				}
 
-				if (isAPIError(result.response) && !shouldReturnResponse) {
-					// Non-response path: re-throw the raw APIError to `auth.api.*`
-					// callers, attaching the merged headers so an outer pipeline sees
-					// the same set we would have written on a response.
+				const isRouterDispatch =
+					"_flag" in input && (input as { _flag?: unknown })._flag === "router";
+				if (
+					isAPIError(result.response) &&
+					(!shouldReturnResponse || (beforeError !== null && isRouterDispatch))
+				) {
+					// Non-response path, or router dispatch for a before-hook error so
+					// `onAPIError.onError` / `onAPIError.throw` still observe it:
+					// re-throw the APIError with the merged headers attached.
 					if (result.headers) {
 						attachAPIErrorHeaders(result.response, result.headers);
 					}
