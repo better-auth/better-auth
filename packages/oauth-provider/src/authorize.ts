@@ -42,6 +42,8 @@ import {
 	isPKCERequired,
 	isRedirectUriTransportAllowed,
 	parsePrompt,
+	removeMaxAgeFromQuery,
+	removePromptFromQuery,
 	storeToken,
 	toResourceList,
 } from "./utils";
@@ -51,13 +53,35 @@ import {
  * request: true when no more than `maxAge` seconds have elapsed since the user
  * last authenticated. The caller supplies `now`, keeping this pure.
  */
-export function isWithinMaxAge(
+function isWithinMaxAge(
 	sessionCreatedAt: Date,
 	maxAgeSeconds: number,
 	now: Date,
 ): boolean {
 	if (maxAgeSeconds === 0) return false;
 	return now.getTime() - sessionCreatedAt.getTime() <= maxAgeSeconds * 1000;
+}
+
+// A cookie write can select or refresh an existing session. Only creation in
+// this request is evidence that the login prompt was completed.
+export function getPostLoginQuery(
+	query: URLSearchParams,
+	createdSession: boolean,
+	sessionCreatedAt: Date,
+	now: Date,
+) {
+	if (createdSession) {
+		return removeMaxAgeFromQuery(removePromptFromQuery(query, "login"));
+	}
+	if (parsePrompt(query.get("prompt") ?? "").has("login")) return null;
+	const maxAge = query.get("max_age");
+	if (
+		maxAge !== null &&
+		!isWithinMaxAge(sessionCreatedAt, Number(maxAge), now)
+	) {
+		return null;
+	}
+	return query;
 }
 
 export type OAuthRedirectResult = {

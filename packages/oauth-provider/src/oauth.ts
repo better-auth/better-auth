@@ -21,7 +21,7 @@ import type { AuthorizeEndpointSettings } from "./authorize";
 import {
 	authorizeEndpoint,
 	authorizeRedirectOnError,
-	isWithinMaxAge,
+	getPostLoginQuery,
 } from "./authorize";
 import { claimsRequestParameterSchema } from "./claims-request";
 import { assertValidAssertionSigningAlgorithms } from "./client-jwks";
@@ -70,10 +70,7 @@ import { userInfoEndpoint } from "./userinfo";
 import {
 	getJwtPlugin,
 	getSignedQueryIssuedAt,
-	parsePrompt,
 	postLoginClearedParam,
-	removeMaxAgeFromQuery,
-	removePromptFromQuery,
 	searchParamsToQuery,
 	signedQueryIssuedAtParam,
 	verifyOAuthQueryParams,
@@ -129,27 +126,6 @@ const backchannelLogoutPlansByContext = new WeakMap<
 	GenericEndpointContext,
 	Map<string, BackchannelLogoutPlan>
 >();
-// A cookie write can select or refresh an existing session. Only creation in
-// this request is evidence that the login prompt was completed.
-export function getPostLoginQuery(
-	query: URLSearchParams,
-	createdSession: boolean,
-	sessionCreatedAt: Date,
-	now: Date,
-) {
-	if (createdSession) {
-		return removeMaxAgeFromQuery(removePromptFromQuery(query, "login"));
-	}
-	if (parsePrompt(query.get("prompt") ?? "").has("login")) return null;
-	const maxAge = query.get("max_age");
-	if (
-		maxAge !== null &&
-		!isWithinMaxAge(sessionCreatedAt, Number(maxAge), now)
-	) {
-		return null;
-	}
-	return query;
-}
 
 /**
  * oAuth 2.1 provider plugin for Better Auth.

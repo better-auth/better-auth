@@ -2,7 +2,8 @@ import type { BetterAuthOptions } from "@better-auth/core";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
-import { getPostLoginQuery, oauthProvider } from "./oauth";
+import { getPostLoginQuery } from "./authorize";
+import { oauthProvider } from "./oauth";
 
 describe("post-login authorization query", () => {
 	const now = new Date("2026-01-01T10:00:00Z");
