@@ -419,8 +419,6 @@ Most of the features of Better Auth will not work correctly.`,
 				? [{ source: "user", hooks: options.databaseHooks }]
 				: [],
 			generateId: generateIdFunc,
-			secret,
-			secretConfig,
 		}),
 		createAuthCookie: createCookieGetter(options),
 		async runMigrations() {

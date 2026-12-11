@@ -6,7 +6,6 @@ import {
 import { CLIENT_ASSERTION_TYPE } from "@better-auth/core/oauth2";
 import { isPublicRoutableHost } from "@better-auth/core/utils/host";
 import { createHash } from "@better-auth/utils/hash";
-import { createHMAC } from "@better-auth/utils/hmac";
 import { APIError } from "better-call";
 import type { JSONWebKeySet } from "jose";
 import {
@@ -846,182 +845,97 @@ export async function consumeClientAssertion(
 		});
 	}
 
-	// Consume the jti with an insert keyed by a digest of the namespaced
+	// Consume the jti with a single insert keyed by a digest of the namespaced
 	// identifier, encoded so the configured id strategy keeps it. The primary key
 	// is the atomic gate on every adapter (SQL primary key, MongoDB `_id`), so
 	// concurrent requests across workers cannot both pass. A duplicate-key
 	// failure means the jti was already used (replay); any other failure is
 	// surfaced unchanged.
-	const jtiInput = `${namespace}:${payload.jti}`;
-	const isSerialStrategy =
-		ctx.context.options.advanced?.database?.generateId === "serial";
-	const activeSecrets: string[] = [];
-	if (isSerialStrategy) {
-		const pushUnique = (value: string | undefined) => {
-			if (value && !activeSecrets.includes(value)) {
-				activeSecrets.push(value);
-			}
-		};
-		const secretConfig = ctx.context.secretConfig;
-		if (typeof secretConfig === "string") {
-			pushUnique(secretConfig);
-		} else if (secretConfig) {
-			pushUnique(secretConfig.keys.get(secretConfig.currentVersion));
-			for (const value of secretConfig.keys.values()) {
-				pushUnique(value);
-			}
-			pushUnique(secretConfig.legacySecret);
-		}
-		pushUnique(ctx.context.secret);
-	}
-
-	// Under "serial", the deterministic primary key is truncated to 31 bits.
-	// Keying it with HMAC-SHA256 under every active server secret prevents
-	// offline collision grinding while preserving atomic replay detection across
-	// secret rotation and rolling deployments.
-	let jtiIds: string[];
-	if (isSerialStrategy && activeSecrets.length > 0) {
-		const firstDigest = await createHMAC("SHA-256").sign(
-			activeSecrets[0]!,
-			jtiInput,
-		);
-		const firstId = encodeDeterministicId(
-			new Uint8Array(firstDigest).slice(0, 24),
-			ctx.context.options,
-			{ adapter: ctx.context.adapter, model: "oauthClientAssertion" },
-		);
-		if (/^-\d+$/.test(firstId)) {
-			const ids = [firstId];
-			for (const secret of activeSecrets.slice(1)) {
-				const digest = await createHMAC("SHA-256").sign(secret, jtiInput);
-				const derivedId = encodeDeterministicId(
-					new Uint8Array(digest).slice(0, 24),
-					ctx.context.options,
-					{ adapter: ctx.context.adapter, model: "oauthClientAssertion" },
-				);
-				if (!ids.includes(derivedId)) {
-					ids.push(derivedId);
-				}
-			}
-			if (ids.length > 1) {
-				// Canonical ascending order avoids lock-order deadlocks across workers
-				// during rolling secret rotation.
-				ids.sort((a, b) => Number(a) - Number(b));
-			}
-			jtiIds = ids;
-		} else {
-			jtiIds = [firstId];
-		}
-	} else {
-		const jtiDigest = await createHash("SHA-256").digest(
-			new TextEncoder().encode(jtiInput),
-		);
-		jtiIds = [
-			encodeDeterministicId(
-				new Uint8Array(jtiDigest).slice(0, 24),
-				ctx.context.options,
-				{ adapter: ctx.context.adapter, model: "oauthClientAssertion" },
-			),
-		];
-	}
-
+	const jtiDigest = await createHash("SHA-256").digest(
+		new TextEncoder().encode(`${namespace}:${payload.jti}`),
+	);
+	const jtiId = encodeDeterministicId(
+		new Uint8Array(jtiDigest).slice(0, 24),
+		ctx.context.options,
+		{
+			adapter: ctx.context.adapter,
+			model: "oauthClientAssertion",
+			allowSerialNumericId: true,
+		},
+	);
 	// Round up so a fractional `exp` cannot leave the tombstone expired while
 	// the floored second check above still accepts the assertion.
 	const expiresAt = new Date(Math.ceil(payload.exp + clockTolerance) * 1000);
-	const reserveJtiId = async (jtiId: string) => {
-		const isLiveHolder = () =>
-			ctx.context.adapter
-				.findOne<{ expiresAt: Date | string | number }>({
-					model: "oauthClientAssertion",
-					where: [{ field: "id", value: jtiId }],
-				})
-				.then(
-					(holder) =>
-						Boolean(holder) &&
-						new Date(holder!.expiresAt).getTime() > Date.now(),
-					() => null,
-				);
+	const isLiveHolder = () =>
+		ctx.context.adapter
+			.findOne<{ expiresAt: Date | string | number }>({
+				model: "oauthClientAssertion",
+				where: [{ field: "id", value: jtiId }],
+			})
+			.then(
+				(holder) =>
+					Boolean(holder) && new Date(holder!.expiresAt).getTime() > Date.now(),
+				() => null,
+			);
 
-		for (let attempt = 1; ; attempt++) {
-			let createErr: unknown;
-			try {
-				await ctx.context.adapter.create({
-					model: "oauthClientAssertion",
-					data: {
-						id: jtiId,
-						expiresAt,
-					},
-					forceAllowId: true,
-				});
-				break;
-			} catch (err) {
-				createErr = err;
-			}
+	for (let attempt = 1; ; attempt++) {
+		let createErr: unknown;
+		try {
+			await ctx.context.adapter.create({
+				model: "oauthClientAssertion",
+				data: {
+					id: jtiId,
+					expiresAt,
+				},
+				forceAllowId: true,
+			});
+			break;
+		} catch (err) {
+			createErr = err;
+		}
 
-			// Recheck expiry before reclaiming or retrying: if this assertion expired
-			// while waiting on a concurrent insert, it must not delete the winning
-			// tombstone and authenticate a second time.
-			if (Date.now() >= expiresAt.getTime()) {
+		// Recheck expiry before reclaiming or retrying: if this assertion expired
+		// while waiting on a concurrent insert, it must not delete the winning
+		// tombstone and authenticate a second time.
+		if (Date.now() >= expiresAt.getTime()) {
+			throw new APIError("BAD_REQUEST", {
+				error_description: "client assertion has expired",
+				error: "invalid_client",
+			});
+		}
+
+		if (attempt >= 3) {
+			if (await isLiveHolder()) {
 				throw new APIError("BAD_REQUEST", {
-					error_description: "client assertion has expired",
+					error_description: "client assertion jti has already been used",
 					error: "invalid_client",
 				});
 			}
+			throw createErr;
+		}
 
-			if (attempt >= 3) {
-				if (await isLiveHolder()) {
-					throw new APIError("BAD_REQUEST", {
-						error_description: "client assertion jti has already been used",
-						error: "invalid_client",
-					});
-				}
+		const reclaimed = await ctx.context.adapter
+			.deleteMany({
+				model: "oauthClientAssertion",
+				where: [
+					{ field: "id", value: jtiId },
+					{ field: "expiresAt", operator: "lte", value: new Date() },
+				],
+			})
+			.catch(() => 0);
+
+		if (reclaimed === 0) {
+			const held = await isLiveHolder();
+			if (held) {
+				throw new APIError("BAD_REQUEST", {
+					error_description: "client assertion jti has already been used",
+					error: "invalid_client",
+				});
+			}
+			if (held === null || !isUniqueViolation(createErr)) {
 				throw createErr;
 			}
-
-			const reclaimed = await ctx.context.adapter
-				.deleteMany({
-					model: "oauthClientAssertion",
-					where: [
-						{ field: "id", value: jtiId },
-						{ field: "expiresAt", operator: "lte", value: new Date() },
-					],
-				})
-				.catch(() => 0);
-
-			if (reclaimed === 0) {
-				const held = await isLiveHolder();
-				if (held) {
-					throw new APIError("BAD_REQUEST", {
-						error_description: "client assertion jti has already been used",
-						error: "invalid_client",
-					});
-				}
-				if (held === null || !isUniqueViolation(createErr)) {
-					throw createErr;
-				}
-			}
 		}
-	};
-
-	const createdIds: string[] = [];
-	try {
-		for (const jtiId of jtiIds) {
-			await reserveJtiId(jtiId);
-			createdIds.push(jtiId);
-		}
-	} catch (err) {
-		for (const createdId of createdIds) {
-			await ctx.context.adapter
-				.deleteMany({
-					model: "oauthClientAssertion",
-					where: [
-						{ field: "id", value: createdId },
-						{ field: "expiresAt", operator: "lte", value: expiresAt },
-					],
-				})
-				.catch(() => 0);
-		}
-		throw err;
 	}
 }
 

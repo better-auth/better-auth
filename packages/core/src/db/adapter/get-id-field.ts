@@ -6,6 +6,7 @@ import { generateId as defaultGenerateId } from "../../utils/id";
 import type { BetterAuthDBSchema, DBFieldAttribute } from "../type";
 import { initGetDefaultModelName } from "./get-default-model-name";
 
+let warnedSerialDeterministicId = false;
 let warnedIdentityOnlySerialId = false;
 
 /**
@@ -33,12 +34,17 @@ export function isIdentityOnlySerialAdapter(
  * replaces a forced id that does not fit the strategy with a fresh one, which
  * would let every insert win. Under `"uuid"` the first 16 bytes are formatted
  * with version 5 and RFC 9562 variant bits, the shape the id field accepts.
- * Under `"serial"` the first 4 bytes are mapped to a negative signed 32-bit
- * integer in `[-2147483647, -1]`, which stays disjoint from positive
- * auto-increment sequences and avoids advancing them. On SQL Server `IDENTITY`
- * columns (`mssql` / `sqlserver`), explicit numeric ids are rejected by the
- * database, so this falls back to the base64url digest and logs a warning once
- * per process. Other string strategies get the base64url digest.
+ * Other string strategies get the base64url digest.
+ *
+ * Under `"serial"`, callers that guard an isolated table whose inputs are not
+ * predictable across tenants (such as `oauthClientAssertion`) can pass
+ * `allowSerialNumericId: true` to map the first 4 bytes to a negative signed
+ * 32-bit integer in `[-2147483647, -1]`, staying disjoint from positive
+ * auto-increment sequences. On SQL Server `IDENTITY` columns (`mssql` /
+ * `sqlserver`), explicit numeric ids are rejected by the database, so this
+ * falls back to the base64url digest and logs a warning once per process.
+ * Callers that do not opt in keep the base64url fallback and warning so shared
+ * tables with predictable keys are not exposed to 31-bit primary-key collisions.
  *
  * When the adapter reports an ObjectId id column for `model` (Prisma with
  * `@db.ObjectId`), the first 12 bytes become 24 hex characters, the only id
@@ -55,6 +61,7 @@ export function encodeDeterministicId(
 	target?: {
 		adapter: { options?: Record<string, unknown> | undefined };
 		model: string;
+		allowSerialNumericId?: boolean | undefined;
 	},
 ): string {
 	if (digest.byteLength < 16) {
@@ -68,11 +75,20 @@ export function encodeDeterministicId(
 	}
 	const generateId = options.advanced?.database?.generateId;
 	if (generateId === "serial") {
-		if (isIdentityOnlySerialAdapter(target?.adapter.options)) {
+		if (!target?.allowSerialNumericId) {
+			if (!warnedSerialDeterministicId) {
+				warnedSerialDeterministicId = true;
+				logger.warn(
+					'Single-use checks (such as SAML assertion IDs and DPoP proofs) need string ids and are not enforced with `advanced.database.generateId: "serial"`.',
+				);
+			}
+			return base64Url.encode(digest, { padding: false });
+		}
+		if (isIdentityOnlySerialAdapter(target.adapter.options)) {
 			if (!warnedIdentityOnlySerialId) {
 				warnedIdentityOnlySerialId = true;
 				logger.warn(
-					'Single-use checks (such as SAML assertion IDs, DPoP proofs, and private_key_jwt assertions) are not enforced with `advanced.database.generateId: "serial"` on SQL Server IDENTITY columns.',
+					'Single-use checks for `private_key_jwt` assertions are not enforced with `advanced.database.generateId: "serial"` on SQL Server IDENTITY columns.',
 				);
 			}
 			return base64Url.encode(digest, { padding: false });

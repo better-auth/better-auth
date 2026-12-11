@@ -3,7 +3,6 @@ import type {
 	BetterAuthOptions,
 	GenericEndpointContext,
 	InternalAdapter,
-	SecretConfig,
 	UserProvisioningSource,
 	UserWriteOptions,
 	ValidateUserInfoSource,
@@ -34,8 +33,6 @@ import { generateId } from "@better-auth/core/utils/id";
 import { getIP } from "@better-auth/core/utils/ip";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { createHash } from "@better-auth/utils/hash";
-import { createHMAC } from "@better-auth/utils/hmac";
-import { getVerificationSecrets } from "../crypto/secrets";
 import type { Account, Session, User, Verification } from "../types";
 import { getDate } from "../utils/date";
 import {
@@ -126,8 +123,6 @@ export const createInternalAdapter = (
 		logger: InternalLogger;
 		hooks: DatabaseHooksEntry[];
 		generateId: AuthContext["generateId"];
-		secret?: string | undefined;
-		secretConfig?: string | SecretConfig | undefined;
 	},
 ): InternalAdapter => {
 	const findAccountsByUserId = async (userId: string) =>
@@ -159,31 +154,6 @@ export const createInternalAdapter = (
 		!!secondaryStorage &&
 		options.session?.storeSessionInDatabase === true &&
 		options.session?.preserveSessionInDatabase !== true;
-	const getSerialReservationSecrets = () => {
-		if (options.advanced?.database?.generateId !== "serial") {
-			return [];
-		}
-		const secrets: string[] = [];
-		const pushUnique = (value: string | undefined) => {
-			if (value && !secrets.includes(value)) {
-				secrets.push(value);
-			}
-		};
-		if (ctx.secretConfig) {
-			for (const value of getVerificationSecrets(ctx.secretConfig)) {
-				pushUnique(value);
-			}
-		} else {
-			if (options.secrets) {
-				for (const entry of options.secrets) {
-					pushUnique(entry.value);
-				}
-			}
-			pushUnique(ctx.secret);
-			pushUnique(options.secret);
-		}
-		return secrets;
-	};
 	const {
 		createWithHooks,
 		updateWithHooks,
@@ -1833,19 +1803,11 @@ export const createInternalAdapter = (
 			}
 
 			if (!secondaryStorage || options.verification?.storeInDatabase) {
-				if (getSerialReservationSecrets().length > 1) {
-					await deleteManyWithHooks(
-						[{ field: "identifier", value: storedIdentifier }],
-						"verification",
-						undefined,
-					);
-				} else {
-					await deleteWithHooks(
-						[{ field: "identifier", value: storedIdentifier }],
-						"verification",
-						undefined,
-					);
-				}
+				await deleteWithHooks(
+					[{ field: "identifier", value: storedIdentifier }],
+					"verification",
+					undefined,
+				);
 			}
 		},
 		/**
@@ -2045,7 +2007,15 @@ export const createInternalAdapter = (
 				);
 			}
 
-			const reservationInput = "reserve:" + data.identifier;
+			const [fullId, shortId] = encodeDeterministicIdCandidates(
+				new Uint8Array(
+					await createHash("SHA-256").digest(
+						new TextEncoder().encode("reserve:" + data.identifier),
+					),
+				),
+				options,
+				{ adapter, model: "verification" },
+			);
 			const storageOption = getStorageOption(
 				data.identifier,
 				options.verification?.storeIdentifier,
@@ -2074,94 +2044,14 @@ export const createInternalAdapter = (
 					forceAllowId: true,
 				});
 
-			const isExpiredMarker = (marker: Verification) =>
-				new Date(marker.expiresAt).getTime() <= Date.now();
-			const reclaimExpiredMarker = (markerId: string) =>
-				adapter
-					.deleteMany({
-						model: "verification",
-						where: [
-							{ field: "id", value: markerId },
-							{ field: "expiresAt", operator: "lte", value: new Date() },
-						],
-					})
-					.catch(() => 0);
-
-			const reservationSecrets = getSerialReservationSecrets();
-
-			// Under "serial", the deterministic primary key is truncated to 31 bits.
-			// Keying it with HMAC-SHA256 under every active server secret prevents
-			// offline collision grinding while preserving atomic single-use
-			// enforcement across secret rotation and rolling deployments.
-			let fullId: string;
-			let shortId: string | undefined;
-			let serialIds: string[] | null = null;
-			if (reservationSecrets.length > 0) {
-				const firstDigest = await createHMAC("SHA-256").sign(
-					reservationSecrets[0]!,
-					reservationInput,
-				);
-				[fullId, shortId] = encodeDeterministicIdCandidates(
-					new Uint8Array(firstDigest),
-					options,
-					{ adapter, model: "verification" },
-				);
-				if (/^-\d+$/.test(fullId)) {
-					const ids = [fullId];
-					for (const secret of reservationSecrets.slice(1)) {
-						const digest = await createHMAC("SHA-256").sign(
-							secret,
-							reservationInput,
-						);
-						const [derivedId] = encodeDeterministicIdCandidates(
-							new Uint8Array(digest),
-							options,
-							{ adapter, model: "verification" },
-						);
-						if (!ids.includes(derivedId)) {
-							ids.push(derivedId);
-						}
-					}
-					if (ids.length > 1) {
-						// Canonical ascending order avoids lock-order deadlocks across
-						// workers during rolling secret rotation.
-						ids.sort((a, b) => Number(a) - Number(b));
-						serialIds = ids;
-					}
-				}
-			} else {
-				const reservationDigest = await createHash("SHA-256").digest(
-					new TextEncoder().encode(reservationInput),
-				);
-				[fullId, shortId] = encodeDeterministicIdCandidates(
-					new Uint8Array(reservationDigest),
-					options,
-					{ adapter, model: "verification" },
-				);
-			}
-
 			// A column widened while short-id markers are still valid would
 			// otherwise accept the full id beside them.
-			if (shortId) {
-				const shortMarker = await findMarker(shortId);
-				if (shortMarker && !isExpiredMarker(shortMarker)) {
-					if (shortMarker.identifier !== storedIdentifier) {
-						throw new BetterAuthError(
-							"Verification reservation id collision with another active marker",
-						);
-					}
-					return false;
-				}
-			}
+			if (shortId && (await findMarker(shortId))) return false;
 
 			let reservationId = fullId;
 			const recordCreated = (
 				created: Awaited<ReturnType<typeof createMarker>> | null,
-				targetId: string,
 			) => {
-				if (targetId !== fullId) {
-					return;
-				}
 				if (created) {
 					reservationId = created.id;
 				} else if (shortId) {
@@ -2171,118 +2061,60 @@ export const createInternalAdapter = (
 				}
 			};
 			// A create error is ambiguous across adapters: report "lost" only when
-			// one of `markerIds` holds an unexpired marker for the same identifier.
-			// A live marker with a different identifier is a primary-key hash
-			// collision and must fail closed by throwing rather than reporting an
-			// already-taken reservation. Expired markers are reclaimed in place so
-			// bounded numeric ids do not wedge on old rows. Holders may also delete
-			// their markers between a key conflict and the lookup, so a unique
-			// violation with no marker left inserts again. The bound keeps a
-			// conflict on another unique index, which no lookup can explain,
-			// surfacing the original error.
+			// one of `markerIds` exists. Holders may delete their markers between
+			// a key conflict and the lookup, so a unique violation with no marker
+			// left inserts again. The bound keeps a conflict on another unique
+			// index, which no lookup can explain, surfacing the original error.
 			const createAfterFailure = async (
 				id: string,
 				error: unknown,
 				markerIds: string[],
 			) => {
-				const checkOrReclaim = async () => {
-					let reclaimedAny = false;
+				const isTaken = async () => {
 					for (const markerId of markerIds) {
-						const marker = await findMarker(markerId).catch(() => null);
-						if (!marker) continue;
-						if (!isExpiredMarker(marker)) {
-							return marker.identifier === storedIdentifier
-								? ("taken" as const)
-								: ("collision" as const);
-						}
-						if (data.expiresAt.getTime() <= Date.now()) {
-							return marker.identifier === storedIdentifier
-								? ("taken" as const)
-								: ("collision" as const);
-						}
-						if ((await reclaimExpiredMarker(markerId)) > 0) {
-							reclaimedAny = true;
-						}
+						if (await findMarker(markerId).catch(() => null)) return true;
 					}
-					return reclaimedAny ? ("reclaimed" as const) : ("absent" as const);
+					return false;
 				};
 				let lastError = error;
 				for (let attempt = 0; attempt < 3; attempt++) {
-					const state = await checkOrReclaim();
-					if (state === "taken") return false;
-					if (state === "collision") throw error;
-					if (state === "absent" && !isUniqueViolation(lastError)) throw error;
+					if (await isTaken()) return false;
+					if (!isUniqueViolation(lastError)) throw error;
 					try {
-						recordCreated(await createMarker(id), id);
+						recordCreated(await createMarker(id));
 						return true;
 					} catch (retryError) {
 						lastError = retryError;
 					}
 				}
-				if ((await checkOrReclaim()) === "taken") return false;
+				if (await isTaken()) return false;
 				throw error;
 			};
-
-			const rollbackCreated = async (createdIds: string[]) => {
-				for (const createdId of createdIds) {
-					await adapter
-						.deleteMany({
-							model: "verification",
-							where: [
-								{ field: "id", value: createdId },
-								{ field: "identifier", value: storedIdentifier },
-								{ field: "value", value: data.value },
-							],
-						})
-						.catch(() => 0);
-				}
-			};
-
-			if (serialIds) {
-				const createdIds: string[] = [];
-				try {
-					for (const id of serialIds) {
-						try {
-							recordCreated(await createMarker(id), id);
-						} catch (error) {
-							if (!(await createAfterFailure(id, error, [id]))) {
-								await rollbackCreated(createdIds);
-								return false;
-							}
+			try {
+				recordCreated(await createMarker(fullId));
+			} catch (error) {
+				// Only a column too narrow for the full id moves to the short id.
+				// No copy can have stored the full id there. After any other
+				// failure, such as a busy database, a concurrent copy may hold the
+				// full id, so reserving the short id could let both copies win.
+				if (shortId && isValueTooLong(error)) {
+					reservationId = shortId;
+					try {
+						await createMarker(shortId);
+					} catch (shortError) {
+						if (!(await createAfterFailure(shortId, shortError, [shortId]))) {
+							return false;
 						}
-						createdIds.push(id);
 					}
-				} catch (error) {
-					await rollbackCreated(createdIds);
-					throw error;
-				}
-			} else {
-				try {
-					recordCreated(await createMarker(fullId), fullId);
-				} catch (error) {
-					// Only a column too narrow for the full id moves to the short id.
-					// No copy can have stored the full id there. After any other
-					// failure, such as a busy database, a concurrent copy may hold the
-					// full id, so reserving the short id could let both copies win.
-					if (shortId && isValueTooLong(error)) {
-						reservationId = shortId;
-						try {
-							await createMarker(shortId);
-						} catch (shortError) {
-							if (!(await createAfterFailure(shortId, shortError, [shortId]))) {
-								return false;
-							}
-						}
-					} else if (
-						// MySQL without strict mode collides on the truncated short id.
-						!(await createAfterFailure(
-							fullId,
-							error,
-							shortId ? [fullId, shortId] : [fullId],
-						))
-					) {
-						return false;
-					}
+				} else if (
+					// MySQL without strict mode collides on the truncated short id.
+					!(await createAfterFailure(
+						fullId,
+						error,
+						shortId ? [fullId, shortId] : [fullId],
+					))
+				) {
+					return false;
 				}
 			}
 

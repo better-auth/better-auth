@@ -310,18 +310,44 @@ describe("encodeDeterministicId", () => {
 		expect(id).toMatch(uuidRegex);
 	});
 
-	it("encodes a deterministic negative 32-bit integer when ids are database-generated numbers", () => {
+	it("warns once and falls back to base64url when serial callers do not opt in", () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const options = {
+			advanced: { database: { generateId: "serial" as const } },
+		};
+
+		const id = encodeDeterministicId(digest(1), options, {
+			adapter: { options: { type: "sqlite" } },
+			model: "verification",
+		});
+		encodeDeterministicId(digest(2), options, {
+			adapter: { options: { type: "sqlite" } },
+			model: "verification",
+		});
+
+		expect(id).toBe(encodeDeterministicId(digest(1), {}));
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toMatch(/generateId: "serial"/);
+		warn.mockRestore();
+	});
+
+	it("encodes a deterministic negative 32-bit integer when serial callers opt in", () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const options: BetterAuthOptions = {
 			database: {} as BetterAuthOptions["database"],
 			advanced: { database: { generateId: "serial" as const } },
 		};
+		const target = {
+			adapter: { options: { type: "sqlite" } },
+			model: "oauthClientAssertion",
+			allowSerialNumericId: true,
+		};
 
-		const id1 = encodeDeterministicId(digest(1), options);
-		const id2 = encodeDeterministicId(digest(2), options);
+		const id1 = encodeDeterministicId(digest(1), options, target);
+		const id2 = encodeDeterministicId(digest(2), options, target);
 		const field = getField(options, {}, { forceAllowId: true });
 
-		expect(encodeDeterministicId(digest(1), options)).toBe(id1);
+		expect(encodeDeterministicId(digest(1), options, target)).toBe(id1);
 		expect(id2).not.toBe(id1);
 		const parsed = Number(id1);
 		expect(Number.isInteger(parsed)).toBe(true);
@@ -340,11 +366,13 @@ describe("encodeDeterministicId", () => {
 
 		const mssqlId = encodeDeterministicId(digest(1), options, {
 			adapter: { options: { type: "mssql" } },
-			model: "verification",
+			model: "oauthClientAssertion",
+			allowSerialNumericId: true,
 		});
 		const prismaSqlServerId = encodeDeterministicId(digest(2), options, {
 			adapter: { options: { provider: "sqlserver" } },
-			model: "verification",
+			model: "oauthClientAssertion",
+			allowSerialNumericId: true,
 		});
 
 		expect(mssqlId).toBe(encodeDeterministicId(digest(1), {}));
@@ -352,7 +380,8 @@ describe("encodeDeterministicId", () => {
 		expect(
 			encodeDeterministicIdCandidates(digest(1), options, {
 				adapter: { options: { type: "mssql" } },
-				model: "verification",
+				model: "oauthClientAssertion",
+				allowSerialNumericId: true,
 			}),
 		).toEqual([mssqlId]);
 		expect(warn).toHaveBeenCalledTimes(1);
@@ -369,6 +398,7 @@ describe("encodeDeterministicId", () => {
 					options: { usesObjectIdKey: (m: string) => m === "verification" },
 				},
 				model: "verification",
+				allowSerialNumericId: true,
 			},
 		);
 		expect(id).toBe("1f262d343b424950575e656c");
@@ -384,9 +414,14 @@ describe("encodeDeterministicId", () => {
 		const serialOptions = {
 			advanced: { database: { generateId: "serial" as const } },
 		};
-		expect(encodeDeterministicIdCandidates(digest(1), serialOptions)).toEqual([
-			encodeDeterministicId(digest(1), serialOptions),
-		]);
+		const target = {
+			adapter: { options: { type: "sqlite" } },
+			model: "oauthClientAssertion",
+			allowSerialNumericId: true,
+		};
+		expect(
+			encodeDeterministicIdCandidates(digest(1), serialOptions, target),
+		).toEqual([encodeDeterministicId(digest(1), serialOptions, target)]);
 	});
 });
 
