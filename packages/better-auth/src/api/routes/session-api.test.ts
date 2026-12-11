@@ -8,6 +8,7 @@ import {
 	runWithEndpointContext,
 	runWithRequestState,
 } from "@better-auth/core/context";
+import { APIError } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { base64Url } from "@better-auth/utils/base64";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
@@ -3560,9 +3561,192 @@ describe("revoke-other-sessions pagination and veto handling", () => {
 			fetchOptions: { headers },
 		});
 		expect(response.error).not.toBeNull();
+		expect(response.error?.status).toBe(500);
+		expect(response.error?.code).toBe("INTERNAL_SERVER_ERROR");
+		expect(response.error?.message).toBe("Internal Server Error");
+		expect(JSON.stringify(response.error)).not.toContain("delete hook failure");
 		// Even though the first session threw, the subsequent other session was still revoked.
 		expect(await internalAdapter.findSession(survivingToken)).toBeNull();
 		expect(await internalAdapter.findSession(failingToken)).not.toBeNull();
 		expect(await auth.api.getSession({ headers })).not.toBeNull();
+	});
+
+	it("redacts single and multiple adapter errors in revoke-other-sessions while logging them internally", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: {
+				level: "error",
+				log(level, message, ...args) {
+					if (level === "error") {
+						loggedErrors.push({ message, args });
+					}
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+
+		const future = new Date(Date.now() + 3_600_000);
+		for (const token of ["fail-other-1", "fail-other-2"]) {
+			await adapter.create({
+				model: "session",
+				data: {
+					userId: user.id,
+					token,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+		}
+
+		const originalDelete = adapter.delete.bind(adapter);
+		vi.spyOn(adapter, "delete").mockImplementation(async (input) => {
+			if (input.model === "session") {
+				throw new Error("FATAL: relation session_secret_idx corrupted");
+			}
+			return originalDelete(input);
+		});
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+		expect(res.status).toBe(500);
+		const bodyText = await res.text();
+		expect(JSON.parse(bodyText)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(bodyText).not.toContain("session_secret_idx");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(AggregateError);
+
+		loggedErrors.length = 0;
+		await expect(
+			auth.api.revokeOtherSessions({ headers }),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: {
+				code: "INTERNAL_SERVER_ERROR",
+				message: "Internal Server Error",
+			},
+			cause: expect.any(AggregateError),
+		});
+
+		const asResponse = await auth.api.revokeOtherSessions({
+			headers,
+			asResponse: true,
+		});
+		expect(asResponse.status).toBe(500);
+		expect(await asResponse.json()).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+
+		// revokeSession also redacts adapter failures raised during findSession
+		const originalFindOne = adapter.findOne.bind(adapter);
+		vi.spyOn(adapter, "findOne").mockImplementation(async (input) => {
+			if (
+				input.model === "session" &&
+				input.where.some(
+					(clause) =>
+						clause.field === "token" && clause.value === "lookup-fail",
+				)
+			) {
+				throw new Error("FATAL: relation session_lookup_idx corrupted");
+			}
+			return originalFindOne(input);
+		});
+
+		loggedErrors.length = 0;
+		const revokeRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-session", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ token: "lookup-fail" }),
+			}),
+		);
+		expect(revokeRes.status).toBe(500);
+		const revokeBody = await revokeRes.text();
+		expect(JSON.parse(revokeBody)).toEqual({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "Internal Server Error",
+		});
+		expect(revokeBody).not.toContain("session_lookup_idx");
+		expect(loggedErrors).toHaveLength(1);
+	});
+
+	it("preserves APIError status and body thrown by session delete hooks across revoke endpoints", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			databaseHooks: {
+				session: {
+					delete: {
+						before: async () => {
+							throw new APIError("FORBIDDEN", {
+								code: "REVOCATION_BLOCKED",
+								message: "Revocation blocked",
+							});
+						},
+					},
+				},
+			},
+		});
+		const { headers, user } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+		const future = new Date(Date.now() + 3_600_000);
+		await adapter.create({
+			model: "session",
+			data: {
+				userId: user.id,
+				token: "hook-blocked-other-session",
+				expiresAt: future,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const cookie = headers.get("cookie") || "";
+		const revokeOne = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-session", {
+				method: "POST",
+				headers: { "content-type": "application/json", cookie },
+				body: JSON.stringify({ token: "hook-blocked-other-session" }),
+			}),
+		);
+		expect(revokeOne.status).toBe(403);
+		expect(await revokeOne.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
+
+		const revokeAll = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-sessions", {
+				method: "POST",
+				headers: { cookie },
+			}),
+		);
+		expect(revokeAll.status).toBe(403);
+		expect(await revokeAll.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
+
+		const revokeOther = await auth.handler(
+			new Request("http://localhost:3000/api/auth/revoke-other-sessions", {
+				method: "POST",
+				headers: { cookie },
+			}),
+		);
+		expect(revokeOther.status).toBe(403);
+		expect(await revokeOther.json()).toEqual({
+			code: "REVOCATION_BLOCKED",
+			message: "Revocation blocked",
+		});
 	});
 });
