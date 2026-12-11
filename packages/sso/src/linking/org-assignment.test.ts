@@ -869,16 +869,32 @@ describe("assignOrganizationFromProvider", () => {
 
 	it("enforces membershipLimit across concurrent SSO assignments", async () => {
 		let enteredHook = 0;
+		let releaseAllEntered: (() => void) | undefined;
+		const allEntered = new Promise<void>((resolve) => {
+			releaseAllEntered = resolve;
+		});
+		let releaseFirstCommitted: (() => void) | undefined;
+		const firstCommitted = new Promise<void>((resolve) => {
+			releaseFirstCommitted = resolve;
+		});
 		const beforeAddMember = vi.fn(async () => {
 			const call = enteredHook++;
-			if (call > 0) {
-				await new Promise((resolve) => setTimeout(resolve, 25));
+			if (enteredHook === 3) {
+				releaseAllEntered?.();
 			}
+			await allEntered;
+			if (call > 0) {
+				await firstCommitted;
+			}
+		});
+		const afterAddMember = vi.fn(async () => {
+			releaseFirstCommitted?.();
 		});
 		const { data, createContext } = createTestContext(false, {
 			membershipLimit: 1,
 			organizationHooks: {
 				beforeAddMember,
+				afterAddMember,
 			},
 		});
 
@@ -915,6 +931,7 @@ describe("assignOrganizationFromProvider", () => {
 		);
 
 		expect(beforeAddMember).toHaveBeenCalledTimes(3);
+		expect(afterAddMember).toHaveBeenCalledTimes(1);
 		expect(data.member).toHaveLength(1);
 	});
 });
