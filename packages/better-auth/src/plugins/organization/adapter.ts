@@ -1062,9 +1062,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			userId: string,
 		): Promise<InferOrganization<O>[]> => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const result = await adapter.findMany<
+			const result = await findAll<
 				InferMember<O, false> & { organization: InferOrganization<O, false> }
-			>({
+			>(adapter, {
 				model: "member",
 				where: [
 					{
@@ -1219,7 +1219,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeams: async (organizationId: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const teams = await adapter.findMany<InferTeam<O, false>>({
+			const teams = await findAll<InferTeam<O, false>>(adapter, {
 				model: "team",
 				where: [
 					{
@@ -1289,7 +1289,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 		listTeamMembers: async (data: { teamId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const members = await adapter.findMany<StoredTeamMember>({
+			const members = await findAll<StoredTeamMember>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1319,7 +1319,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listTeamsByUser: async (data: { userId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const results = await adapter.findMany<TeamMember & { team: Team }>({
+			const results = await findAll<TeamMember & { team: Team }>(adapter, {
 				model: "teamMember",
 				where: [
 					{
@@ -1469,11 +1469,11 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listUserInvitations: async (email: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<
+			const invitations = await findAll<
 				InferInvitation<O, false> & {
 					organization: InferOrganization<O, false>;
 				}
-			>({
+			>(adapter, {
 				model: "invitation",
 				where: [{ field: "email", value: email.toLowerCase() }],
 				join: {
@@ -1545,7 +1545,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			organizationId: string;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitation = await adapter.findMany<InferInvitation<O, false>>({
+			const invitation = await findAll<InferInvitation<O, false>>(adapter, {
 				model: "invitation",
 				where: [
 					{
@@ -1587,7 +1587,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		},
 		listInvitations: async (data: { organizationId: string }) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const invitations = await adapter.findMany<InferInvitation<O, false>>({
+			const invitations = await findAll<InferInvitation<O, false>>(adapter, {
 				model: "invitation",
 				where: [
 					{

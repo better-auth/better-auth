@@ -1,5 +1,6 @@
 import { APIError } from "@better-auth/core/error";
 import { betterFetch } from "@better-fetch/fetch";
+import type { ClientAssertionGetter } from "better-auth";
 import { createAuthClient } from "better-auth/client";
 import { organization } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
@@ -9,7 +10,9 @@ import {
 	exportJWK,
 	exportPKCS8,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
+	SignJWT,
 } from "jose";
 import { OAuth2Server } from "oauth2-mock-server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -1904,6 +1907,11 @@ describe("OIDC SSO with private_key_jwt", async () => {
 		);
 		expect(tokenReq.client_id).toBe("private-key-jwt-client");
 		expect(tokenReq.client_secret).toBeUndefined();
+		expect(decodeProtectedHeader(tokenReq.client_assertion as string)).toEqual({
+			alg: "RS256",
+			typ: "JWT",
+			kid: "private-key-jwt-key",
+		});
 
 		const jwks = createLocalJWKSet({
 			keys: [
@@ -1930,6 +1938,146 @@ describe("OIDC SSO with private_key_jwt", async () => {
 			fetchOptions: { headers: sessionHeaders },
 		});
 		expect(session.data?.user.email).toBe("jwt-auth-user@private-key-jwt.com");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12141
+	 */
+	describe("custom clientAssertion from resolvePrivateKey", () => {
+		it("should send the client assertion returned by resolvePrivateKey", async () => {
+			capturedTokenRequest = undefined;
+			const clientAssertion = vi.fn<ClientAssertionGetter>(
+				async ({ clientId, tokenEndpoint }) => {
+					const now = Math.floor(Date.now() / 1000);
+					return new SignJWT({})
+						.setProtectedHeader({
+							alg: "RS256",
+							typ: "JWT",
+							"x5t#S256": "thumbprint",
+						})
+						.setIssuer(clientId)
+						.setSubject(clientId)
+						.setAudience(tokenEndpoint)
+						.setIssuedAt(now)
+						.setExpirationTime(now + 120)
+						.setJti(crypto.randomUUID())
+						.sign(await importJWK(privateJwk, "RS256"));
+				},
+			);
+			resolvePrivateKey.mockResolvedValueOnce({ clientAssertion });
+
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId: "private-key-jwt-provider",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: cookieSetter(signInHeaders),
+				},
+			});
+			const { callbackURL, headers: sessionHeaders } = await simulateOAuthFlow(
+				res.url,
+				signInHeaders,
+			);
+
+			expect(callbackURL).toContain("/dashboard");
+			expect(
+				new URL(callbackURL, "http://localhost:3000").searchParams.get("error"),
+			).toBeNull();
+			expect(clientAssertion).toHaveBeenCalledWith({
+				clientId: "private-key-jwt-client",
+				tokenEndpoint: `${server.issuer.url}/token`,
+				grantType: "authorization_code",
+			});
+			const tokenReq = capturedTokenRequest! as unknown as Record<
+				string,
+				unknown
+			>;
+			expect(tokenReq.client_assertion).toBe(
+				await clientAssertion.mock.results[0]!.value,
+			);
+			expect(tokenReq.client_assertion_type).toBe(
+				"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+			);
+			expect(tokenReq.client_secret).toBeUndefined();
+			expect(
+				decodeProtectedHeader(tokenReq.client_assertion as string),
+			).toEqual({
+				alg: "RS256",
+				typ: "JWT",
+				"x5t#S256": "thumbprint",
+			});
+
+			const session = await authClient.getSession({
+				fetchOptions: { headers: sessionHeaders },
+			});
+			expect(session.data?.user.email).toBe(
+				"jwt-auth-user@private-key-jwt.com",
+			);
+		});
+
+		it("should fail sign-in when resolvePrivateKey returns both clientAssertion and key material", async () => {
+			capturedTokenRequest = undefined;
+			const clientAssertion = vi.fn<ClientAssertionGetter>(
+				async () => "unused",
+			);
+			resolvePrivateKey.mockResolvedValueOnce(
+				// @ts-expect-error clientAssertion and key material are mutually exclusive
+				{ clientAssertion, privateKeyJwk: privateJwk },
+			);
+
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId: "private-key-jwt-provider",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: cookieSetter(signInHeaders),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
+
+			const errorParams = new URL(callbackURL, "http://localhost:3000")
+				.searchParams;
+			expect(errorParams.get("error")).toBe("invalid_provider");
+			expect(errorParams.get("error_description")).toBe(
+				"client_assertion_with_private_key",
+			);
+			expect(clientAssertion).not.toHaveBeenCalled();
+			expect(capturedTokenRequest).toBeUndefined();
+		});
+
+		it("should redirect with client_assertion_failed without leaking signer error details when clientAssertion throws", async () => {
+			capturedTokenRequest = undefined;
+			const clientAssertion = vi.fn<ClientAssertionGetter>(async () => {
+				throw new Error(
+					"KMS AccessDenied: arn:aws:kms:us-east-1:123456789012:key/secret",
+				);
+			});
+			resolvePrivateKey.mockResolvedValueOnce({ clientAssertion });
+
+			const signInHeaders = new Headers();
+			const res = await authClient.signIn.sso({
+				providerId: "private-key-jwt-provider",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					throw: true,
+					onSuccess: cookieSetter(signInHeaders),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
+
+			const errorParams = new URL(callbackURL, "http://localhost:3000")
+				.searchParams;
+			expect(errorParams.get("error")).toBe("invalid_provider");
+			expect(errorParams.get("error_description")).toBe(
+				"client_assertion_failed",
+			);
+			expect(callbackURL).not.toContain("AccessDenied");
+			expect(callbackURL).not.toContain("arn:aws:kms");
+			expect(clientAssertion).toHaveBeenCalledTimes(1);
+			expect(capturedTokenRequest).toBeUndefined();
+		});
 	});
 
 	it("should redirect with no_private_key_available when resolvePrivateKey returns no key material", async () => {

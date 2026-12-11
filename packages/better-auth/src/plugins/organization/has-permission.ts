@@ -117,7 +117,6 @@ export const hasPermission = async (
 				ctx.context.options.advanced?.database?.defaultFindManyLimit,
 		},
 	);
-
 	const seenDynamicSignatures = new Map<string, string>();
 	const conflictedRoles = new Set<string>();
 

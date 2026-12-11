@@ -579,7 +579,6 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			// Check if any members are assigned to this role
 			const roleToDelete = existingRoleInDB.role;
-
 			const defaultPageSize =
 				ctx.context.options.advanced?.database?.defaultFindManyLimit;
 			const matchingRoles = await findAllPages<OrganizationRole>(
@@ -749,19 +748,24 @@ export const listOrgRoles = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
-			let roles = await ctx.context.adapter.findMany<
-				OrganizationRole & ReturnAdditionalFields
-			>({
-				model: "organizationRole",
-				where: [
-					{
-						field: "organizationId",
-						value: organizationId,
-						operator: "eq",
-						connector: "AND",
-					},
-				],
-			});
+			let roles = await findAllPages<OrganizationRole & ReturnAdditionalFields>(
+				ctx.context.adapter,
+				{
+					model: "organizationRole",
+					where: [
+						{
+							field: "organizationId",
+							value: organizationId,
+							operator: "eq",
+							connector: "AND",
+						},
+					],
+				},
+				{
+					defaultPageSize:
+						ctx.context.options.advanced?.database?.defaultFindManyLimit,
+				},
+			);
 
 			roles = roles.map(
 				(x) =>

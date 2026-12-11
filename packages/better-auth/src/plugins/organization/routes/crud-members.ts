@@ -377,8 +377,9 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 			}
 			const defaultPageSize =
 				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
 			const targetMemberRows = await findAllPages<Member>(
-				ctx.context.adapter,
+				currentAdapter,
 				{
 					model: "member",
 					where: [
@@ -410,7 +411,7 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 					);
 				}
 				const candidateOwners = await findAllPages<Member>(
-					ctx.context.adapter,
+					currentAdapter,
 					{
 						model: "member",
 						where: [
@@ -671,7 +672,7 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 				const defaultPageSize =
 					ctx.context.options.advanced?.database?.defaultFindManyLimit;
 				const candidateOwners = await findAllPages<Member>(
-					ctx.context.adapter,
+					await getCurrentAdapter(ctx.context.adapter),
 					{
 						model: "member",
 						where: [
@@ -939,8 +940,9 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			}
 			const defaultPageSize =
 				ctx.context.options.advanced?.database?.defaultFindManyLimit;
+			const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
 			const targetMemberRows = await findAllPages<Member>(
-				ctx.context.adapter,
+				currentAdapter,
 				{
 					model: "member",
 					where: [
@@ -964,7 +966,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 			);
 			if (isOwnerLeaving) {
 				const candidateOwners = await findAllPages<Member>(
-					ctx.context.adapter,
+					currentAdapter,
 					{
 						model: "member",
 						where: [
