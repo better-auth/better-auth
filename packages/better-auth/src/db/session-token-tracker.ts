@@ -14,8 +14,11 @@ type TrackedSessionToken = SessionTokenState & { pendingUpdates: number };
 export function createSessionTokenTracker(capacity: number) {
 	const entries = new Map<string, TrackedSessionToken>();
 	const idle = new Set<string>();
+	// A deleted token stops providing session evidence while its updates settle.
+	let removedPendingEntries = 0;
 
 	function forget(token: string) {
+		if (entries.get(token)?.pendingUpdates) removedPendingEntries++;
 		idle.delete(token);
 		entries.delete(token);
 	}
@@ -26,7 +29,7 @@ export function createSessionTokenTracker(capacity: number) {
 		entries: () => entries.entries(),
 		track(token: string, state: SessionTokenState, updating = false) {
 			const existing = entries.get(token);
-			if (!existing && entries.size >= capacity) {
+			if (!existing && entries.size + removedPendingEntries >= capacity) {
 				const oldest = idle.values().next().value;
 				if (oldest === undefined) {
 					if (updating) {
@@ -48,8 +51,9 @@ export function createSessionTokenTracker(capacity: number) {
 		},
 		finishUpdate(token: string, entry: TrackedSessionToken) {
 			entry.pendingUpdates--;
-			if (!entry.pendingUpdates && entries.get(token) === entry)
-				idle.add(token);
+			if (entry.pendingUpdates) return;
+			if (entries.get(token) === entry) idle.add(token);
+			else removedPendingEntries--;
 		},
 	};
 }

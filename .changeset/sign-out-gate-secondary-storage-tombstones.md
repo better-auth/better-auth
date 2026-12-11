@@ -4,4 +4,6 @@
 
 Sign-out and multi-session logout now skip secondary-storage revocation writes for unknown session tokens.
 
-With secondary storage as the only session store, an instance with 10,000 distinct session updates already in flight returns HTTP 503 for an update to another session until capacity is available.
+When secondary storage is the only session store, each instance tracks its own pending session updates. Sign-out on another instance can miss an update if the session has expired or been evicted and the new write is not yet visible in shared storage.
+
+If one instance has updates pending for 10,000 distinct sessions, an update for another session on that instance returns HTTP 503 until a slot opens.

@@ -20,6 +20,22 @@ describe("session token tracking capacity", () => {
 		expect(tracker.get("updating")).toBeUndefined();
 	});
 
+	it("releases a deleted token's slot after its last update settles", () => {
+		const tracker = createSessionTokenTracker(1);
+		const session = tracker.track("active", state, true)!;
+		tracker.track("active", state, true);
+		tracker.delete("active");
+		tracker.delete("active");
+		expect(tracker.get("active")).toBeUndefined();
+
+		tracker.finishUpdate("active", session);
+		expect(() => tracker.track("next", state, true)).toThrow(
+			expect.objectContaining({ status: "SERVICE_UNAVAILABLE" }),
+		);
+		tracker.finishUpdate("active", session);
+		expect(tracker.track("next", state, true)?.pendingUpdates).toBe(1);
+	});
+
 	it("leaves pending updates intact when all slots are occupied", () => {
 		const tracker = createSessionTokenTracker(1);
 		const session = tracker.track("active", state, true)!;
