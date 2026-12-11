@@ -8,6 +8,7 @@ import {
 	requestDomainVerification,
 	verifyDomain,
 } from "./routes/domain-verification";
+import { findSAMLSessionRecord } from "./routes/helpers";
 import {
 	deleteSSOProvider,
 	getSSOProvider,
@@ -241,26 +242,6 @@ function assertNoAdditionalFieldCollisions(options?: SSOOptions) {
 				`ssoProvider additional field "${key}" maps to built-in field "${fieldName}"`,
 			);
 		}
-	}
-}
-
-const SAML_SESSION_RECORD_PAGE_SIZE = 100;
-
-async function findSAMLSessionRecord(
-	ctx: AuthContext,
-	identifier: string,
-	isOwnRecord: (record: Verification) => boolean,
-) {
-	for (let offset = 0; ; offset += SAML_SESSION_RECORD_PAGE_SIZE) {
-		const page = await ctx.adapter.findMany<Verification>({
-			model: "verification",
-			where: [{ field: "identifier", value: identifier }],
-			sortBy: { field: "createdAt", direction: "desc" },
-			limit: SAML_SESSION_RECORD_PAGE_SIZE,
-			offset,
-		});
-		const record = page.find(isOwnRecord);
-		if (record || page.length < SAML_SESSION_RECORD_PAGE_SIZE) return record;
 	}
 }
 

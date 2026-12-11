@@ -180,6 +180,234 @@ describe("validateSAMLAlgorithms", () => {
 	});
 });
 
+/**
+ * @see https://www.w3.org/TR/xmlenc-core1/ (§3.2, §5.4.1)
+ * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§2.3.4)
+ */
+describe("validateSAMLEncryptionAlgorithms namespace and structure enforcement", () => {
+	const strictOptions: alg.AlgorithmValidationOptions = {
+		onDeprecated: "reject",
+		allowedKeyEncryptionAlgorithms: [alg.KeyEncryptionAlgorithm.RSA_OAEP],
+		allowedDataEncryptionAlgorithms: [alg.DataEncryptionAlgorithm.AES_256_GCM],
+	};
+
+	it.each([
+		[
+			"foreign-namespace EncryptedAssertion",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<evil:EncryptedAssertion xmlns:evil="urn:example:evil">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey>
+								<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/>
+							</xenc:EncryptedKey>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</evil:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"foreign-namespace EncryptedData",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<evil:EncryptedData xmlns:evil="urn:example:evil">
+						<xenc:EncryptionMethod xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+								<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>
+							</xenc:EncryptedKey>
+						</ds:KeyInfo>
+					</evil:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"foreign-namespace EncryptedKey",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#aes256-gcm"/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<evil:EncryptedKey xmlns:evil="urn:example:evil">
+								<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/>
+							</evil:EncryptedKey>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"foreign-namespace data EncryptionMethod",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<evil:EncryptionMethod xmlns:evil="urn:example:evil" Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey>
+								<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>
+							</xenc:EncryptedKey>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"unnamespaced key EncryptionMethod",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#aes256-gcm"/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey>
+								<EncryptionMethod xmlns="" Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/>
+							</xenc:EncryptedKey>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"missing EncryptionMethod on EncryptedData",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey>
+								<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>
+							</xenc:EncryptedKey>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"missing EncryptionMethod on EncryptedKey",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#aes256-gcm"/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey/>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"duplicate EncryptionMethod elements",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#aes256-gcm"/>
+						<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#aes256-gcm"/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey>
+								<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>
+							</xenc:EncryptedKey>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"empty Algorithm attribute",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+					<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+						<xenc:EncryptionMethod Algorithm=""/>
+						<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+							<xenc:EncryptedKey>
+								<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>
+							</xenc:EncryptedKey>
+						</ds:KeyInfo>
+					</xenc:EncryptedData>
+				</saml:EncryptedAssertion>
+			</samlp:Response>`,
+		],
+		[
+			"EncryptedAssertion missing EncryptedData",
+			`<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+				<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"/>
+			</samlp:Response>`,
+		],
+	])("rejects %s with SAML_INVALID_ENCRYPTED_ASSERTION", (_label, xml) => {
+		expect(() =>
+			alg.validateSAMLEncryptionAlgorithms(xml, strictOptions),
+		).toThrow(
+			expect.objectContaining({
+				body: expect.objectContaining({
+					code: "SAML_INVALID_ENCRYPTED_ASSERTION",
+				}),
+			}),
+		);
+	});
+
+	it("validates sibling EncryptedKey referenced via RetrievalMethod", () => {
+		const siblingKeyXml = `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+			<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+				<xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+					<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#aes256-gcm"/>
+					<ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+						<ds:RetrievalMethod URI="#_ek1"/>
+					</ds:KeyInfo>
+				</xenc:EncryptedData>
+				<xenc:EncryptedKey xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" Id="_ek1">
+					<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/>
+				</xenc:EncryptedKey>
+			</saml:EncryptedAssertion>
+		</samlp:Response>`;
+
+		expect(() =>
+			alg.validateSAMLEncryptionAlgorithms(siblingKeyXml, {
+				onDeprecated: "reject",
+			}),
+		).toThrow(
+			expect.objectContaining({
+				body: expect.objectContaining({
+					code: "SAML_DEPRECATED_ALGORITHM",
+				}),
+			}),
+		);
+		expect(() =>
+			alg.validateSAMLEncryptionAlgorithms(siblingKeyXml, strictOptions),
+		).toThrow(
+			expect.objectContaining({
+				body: expect.objectContaining({
+					code: "SAML_ALGORITHM_NOT_ALLOWED",
+				}),
+			}),
+		);
+	});
+
+	it("rejects malformed XML in validateSAMLEncryptionAlgorithms with SAML_INVALID_XML", () => {
+		expect(() =>
+			alg.validateSAMLEncryptionAlgorithms("<samlp:Response><broken"),
+		).toThrow(
+			expect.objectContaining({
+				body: expect.objectContaining({
+					code: "SAML_INVALID_XML",
+				}),
+			}),
+		);
+	});
+
+	it("accepts valid responses containing Unicode replacement characters (U+FFFD)", () => {
+		const plainWithReplacementChar = `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+			<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+				<saml:AttributeValue>Garbled \uFFFD Name</saml:AttributeValue>
+			</saml:Assertion>
+		</samlp:Response>`;
+
+		expect(() =>
+			alg.validateSAMLEncryptionAlgorithms(
+				plainWithReplacementChar,
+				strictOptions,
+			),
+		).not.toThrow();
+	});
+});
+
 describe("algorithm constants", () => {
 	it("should export signature algorithm constants", () => {
 		expect(alg.SignatureAlgorithm.RSA_SHA256).toBe(

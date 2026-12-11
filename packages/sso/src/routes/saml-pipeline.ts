@@ -926,7 +926,10 @@ export async function processSAMLResponse(
 						typeof statement?.sessionIndex === "string" &&
 						statement.sessionIndex.length > 0,
 				)?.sessionIndex
-			: rawSessionIndex?.sessionIndex;
+			: typeof rawSessionIndex?.sessionIndex === "string" &&
+					rawSessionIndex.sessionIndex.length > 0
+				? rawSessionIndex.sessionIndex
+				: undefined;
 		const samlSessionKey = `${constants.SAML_SESSION_KEY_PREFIX}${providerId}:${extract.nameID}`;
 		const samlSessionData: SAMLSessionRecord = {
 			sessionId: session.id,

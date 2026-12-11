@@ -100,6 +100,7 @@ import {
 	createSAMLPostForm,
 	createSP,
 	findSAMLProvider,
+	findSAMLSessionRecord,
 } from "./helpers";
 import {
 	filterSSOProviderAdditionalFields,
@@ -1036,7 +1037,13 @@ export const signInSSO = (options?: SSOOptions) => {
 					message: "email, organizationSlug, domain or providerId is required",
 				});
 			}
-			domain = body.domain?.trim() || email?.split("@")[1]?.trim();
+			const rawEmailDomain = email?.split("@")[1];
+			const rawDomain = body.domain?.trim()
+				? body.domain
+				: rawEmailDomain?.trim()
+					? rawEmailDomain
+					: undefined;
+			domain = rawDomain?.trim();
 			let orgId = "";
 			if (organizationSlug) {
 				orgId = await ctx.context.adapter
@@ -1126,25 +1133,37 @@ export const signInSSO = (options?: SSOOptions) => {
 						}),
 					);
 				} else if (domain) {
-					// For domain lookup, support comma-separated domains
-					// First try exact match (fast path)
-					let exactMatch = await ctx.context.adapter.findOne<
-						SSOProvider<SSOOptions>
-					>({
-						model: "ssoProvider",
-						where: [{ field: "domain", value: domain }],
-					});
-					const lowerDomain = domain.toLowerCase();
-					if (!(exactMatch && isUsable(exactMatch)) && lowerDomain !== domain) {
-						const lowerExactMatch = await ctx.context.adapter.findOne<
+					// For domain lookup, support comma-separated domains.
+					// Check exact candidates in precedence order (raw first to preserve
+					// legacy padded rows, then lowercase raw, then trimmed and lowercase
+					// trimmed), stopping on the first usable match while remembering the
+					// earliest unusable match for unverified-domain reporting.
+					const exactDomainCandidates = [
+						...new Set(
+							[
+								rawDomain,
+								rawDomain?.toLowerCase(),
+								domain,
+								domain.toLowerCase(),
+							].filter((value): value is string => Boolean(value)),
+						),
+					];
+					let exactMatch: SSOProvider<SSOOptions> | null = null;
+					for (const candidateDomain of exactDomainCandidates) {
+						const candidateMatch = await ctx.context.adapter.findOne<
 							SSOProvider<SSOOptions>
 						>({
 							model: "ssoProvider",
-							where: [{ field: "domain", value: lowerDomain }],
+							where: [{ field: "domain", value: candidateDomain }],
 						});
-						if (lowerExactMatch && (isUsable(lowerExactMatch) || !exactMatch)) {
-							exactMatch = lowerExactMatch;
+						if (!candidateMatch) {
+							continue;
 						}
+						if (isUsable(candidateMatch)) {
+							exactMatch = candidateMatch;
+							break;
+						}
+						exactMatch ??= candidateMatch;
 					}
 					if (exactMatch && isUsable(exactMatch)) {
 						provider = await parseProvider(exactMatch);
@@ -2513,29 +2532,140 @@ async function handleLogoutRequest(
 		throw APIError.from("BAD_REQUEST", SAML_ERROR_CODES.INVALID_LOGOUT_REQUEST);
 	}
 
-	const { nameID } = parsed.extract;
-	// LogoutRequest SessionIndex is a plain string (unlike login response
-	// where samlify nests it as { sessionIndex: string } from AuthnStatement)
-	const sessionIndex = parsed.extract.sessionIndex as string | undefined;
+	const rawNameID: unknown = parsed.extract.nameID;
+	const nameID =
+		typeof rawNameID === "string" && rawNameID.length > 0
+			? rawNameID
+			: undefined;
+	// samlify returns null (absent), "" (empty element), string (single), or
+	// string[] (multiple <SessionIndex> elements, empty elements dropped).
+	const rawSessionIndex: unknown = parsed.extract.sessionIndex;
+	const hasRequestedSessionIndex =
+		rawSessionIndex !== null && rawSessionIndex !== undefined;
+	const requestedSessionIndices = Array.isArray(rawSessionIndex)
+		? rawSessionIndex.filter(
+				(value): value is string =>
+					typeof value === "string" && value.length > 0,
+			)
+		: typeof rawSessionIndex === "string" && rawSessionIndex.length > 0
+			? [rawSessionIndex]
+			: [];
+	const isEmptySessionIndex =
+		hasRequestedSessionIndex && requestedSessionIndices.length === 0;
 
-	const key = `${constants.SAML_SESSION_KEY_PREFIX}${providerId}:${nameID}`;
-	const stored = await ctx.context.internalAdapter.findVerificationValue(key);
+	const matchesRequestedSessionIndex = (
+		storedIndex: string | undefined,
+	): boolean => {
+		if (!hasRequestedSessionIndex) {
+			return true;
+		}
+		if (requestedSessionIndices.length === 0) {
+			return false;
+		}
+		const normalizedStored =
+			typeof storedIndex === "string" && storedIndex.length > 0
+				? storedIndex
+				: undefined;
+		return (
+			!normalizedStored || requestedSessionIndices.includes(normalizedStored)
+		);
+	};
 
-	if (stored) {
-		const data = safeJsonParse<SAMLSessionRecord>(stored.value);
-		if (data) {
-			if (
-				!sessionIndex ||
-				!data.sessionIndex ||
-				sessionIndex === data.sessionIndex
-			) {
-				await ctx.context.internalAdapter
-					.deleteSession(data.sessionToken)
-					.catch((e: unknown) =>
-						ctx.context.logger.warn("Failed to delete session during SLO", {
-							error: e,
-						}),
-					);
+	const parseValidSAMLSessionRecord = (
+		rawValue: string,
+	): SAMLSessionRecord | null | "parse-error" => {
+		let parsedRecord: SAMLSessionRecord | null;
+		try {
+			parsedRecord = safeJsonParse<SAMLSessionRecord>(rawValue);
+		} catch {
+			return "parse-error";
+		}
+		if (
+			parsedRecord !== null &&
+			typeof parsedRecord === "object" &&
+			typeof parsedRecord.sessionId === "string" &&
+			parsedRecord.sessionId.length > 0 &&
+			typeof parsedRecord.sessionToken === "string" &&
+			parsedRecord.sessionToken.length > 0 &&
+			(!parsedRecord.providerId || parsedRecord.providerId === providerId) &&
+			(!parsedRecord.nameID || parsedRecord.nameID === nameID)
+		) {
+			return parsedRecord;
+		}
+		return null;
+	};
+
+	const currentSession = await getSessionFromCtx(ctx);
+	const key = nameID
+		? `${constants.SAML_SESSION_KEY_PREFIX}${providerId}:${nameID}`
+		: undefined;
+	const stored = key
+		? await ctx.context.internalAdapter.findVerificationValue(key)
+		: null;
+	const secondaryStorageOnly =
+		ctx.context.options.secondaryStorage &&
+		!ctx.context.options.verification?.storeInDatabase;
+
+	// Resolve the browser session's own SAML record before deleting `key` so a
+	// multi-session principal can still match or protect an older session.
+	const currentLookupKey = currentSession?.session
+		? `${constants.SAML_SESSION_BY_ID_PREFIX}${currentSession.session.id}`
+		: undefined;
+	let currentBelongsToKey = false;
+	let currentOwnRecord: { id: string; data: SAMLSessionRecord } | undefined;
+	if (currentSession?.session && key && currentLookupKey) {
+		const currentLookup =
+			await ctx.context.internalAdapter.findVerificationValue(currentLookupKey);
+		if (currentLookup?.value === key) {
+			currentBelongsToKey = true;
+			if (stored && !secondaryStorageOnly) {
+				const row = await findSAMLSessionRecord(
+					ctx.context,
+					stored.identifier,
+					(candidate) => {
+						const parsedCandidate = parseValidSAMLSessionRecord(
+							candidate.value,
+						);
+						return (
+							parsedCandidate !== null &&
+							parsedCandidate !== "parse-error" &&
+							parsedCandidate.sessionId === currentSession.session.id
+						);
+					},
+				);
+				if (row) {
+					const parsedRow = parseValidSAMLSessionRecord(row.value);
+					if (parsedRow && parsedRow !== "parse-error") {
+						currentOwnRecord = { id: row.id, data: parsedRow };
+					}
+				}
+			}
+		}
+	}
+
+	let storedSessionMismatch = false;
+	let storedSessionToken: string | undefined;
+	let storedSessionDeleted = false;
+
+	if (key && stored) {
+		const data = parseValidSAMLSessionRecord(stored.value);
+		if (data === "parse-error") {
+			ctx.context.logger.warn(
+				"Failed to parse SAML session record during SLO",
+				{ providerId },
+			);
+		} else if (data) {
+			storedSessionToken = data.sessionToken;
+			if (matchesRequestedSessionIndex(data.sessionIndex)) {
+				try {
+					await ctx.context.internalAdapter.deleteSession(data.sessionToken);
+				} catch (e: unknown) {
+					ctx.context.logger.error("Failed to delete session during SLO", {
+						error: e,
+					});
+					throw e;
+				}
+				storedSessionDeleted = true;
 				await ctx.context.internalAdapter
 					.deleteVerificationByIdentifier(
 						`${constants.SAML_SESSION_BY_ID_PREFIX}${data.sessionId}`,
@@ -2546,35 +2676,83 @@ async function handleLogoutRequest(
 							e,
 						),
 					);
+				await ctx.context.internalAdapter
+					.deleteVerificationByIdentifier(key)
+					.catch((e: unknown) =>
+						ctx.context.logger.warn(
+							"Failed to delete SAML session key during SLO",
+							e,
+						),
+					);
 			} else {
+				storedSessionMismatch = true;
 				ctx.context.logger.warn(
 					"SessionIndex mismatch in LogoutRequest - skipping session deletion",
 					{
 						providerId,
-						requestedSessionIndex: sessionIndex,
+						requestedSessionIndex: rawSessionIndex,
 						storedSessionIndex: data.sessionIndex,
 					},
 				);
 			}
-		}
-		await ctx.context.internalAdapter
-			.deleteVerificationByIdentifier(key)
-			.catch((e: unknown) =>
-				ctx.context.logger.warn(
-					"Failed to delete SAML session key during SLO",
-					e,
-				),
+		} else {
+			ctx.context.logger.warn(
+				"Invalid SAML session record during SLO - skipping session deletion",
+				{ providerId },
 			);
+		}
 	}
 
-	const currentSession = await getSessionFromCtx(ctx);
-	if (currentSession?.session) {
-		await ctx.context.internalAdapter.deleteSession(
-			currentSession.session.token,
-		);
+	if (!isEmptySessionIndex) {
+		if (currentSession?.session) {
+			const isStoredCurrentSession =
+				storedSessionToken !== undefined &&
+				currentSession.session.token === storedSessionToken;
+			if (isStoredCurrentSession) {
+				if (storedSessionDeleted) {
+					deleteSessionCookie(ctx);
+				}
+			} else if (currentBelongsToKey && currentLookupKey) {
+				if (
+					!currentOwnRecord ||
+					matchesRequestedSessionIndex(currentOwnRecord.data.sessionIndex)
+				) {
+					await ctx.context.internalAdapter.deleteSession(
+						currentSession.session.token,
+					);
+					await ctx.context.internalAdapter
+						.deleteVerificationByIdentifier(currentLookupKey)
+						.catch((e: unknown) =>
+							ctx.context.logger.warn(
+								"Failed to delete SAML session lookup during SLO",
+								e,
+							),
+						);
+					if (currentOwnRecord && !storedSessionDeleted) {
+						await ctx.context.adapter
+							.delete({
+								model: "verification",
+								where: [{ field: "id", value: currentOwnRecord.id }],
+							})
+							.catch((e: unknown) =>
+								ctx.context.logger.warn(
+									"Failed to delete SAML session record during SLO",
+									e,
+								),
+							);
+					}
+					deleteSessionCookie(ctx);
+				}
+			} else if (!storedSessionMismatch) {
+				await ctx.context.internalAdapter.deleteSession(
+					currentSession.session.token,
+				);
+				deleteSessionCookie(ctx);
+			}
+		} else if (!storedSessionMismatch) {
+			deleteSessionCookie(ctx);
+		}
 	}
-
-	deleteSessionCookie(ctx);
 
 	// Pass the parsed request so samlify links `InResponseTo` and fills the
 	// response template (ID, Issuer, IssueInstant, Destination, StatusCode).

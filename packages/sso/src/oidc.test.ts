@@ -1592,6 +1592,167 @@ describe("SSO sign-in domain lookup normalization", () => {
 			"https://idp.example.com/mixed-idp/authorize",
 		);
 	});
+
+	it("preserves a usable raw exact domain match before falling back to trimmed lookup", async () => {
+		const { client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 1,
+					},
+				},
+				plugins: [sso()],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const makeOidcConfig = (id: string) => ({
+			clientId: `client-${id}`,
+			clientSecret: `secret-${id}`,
+			authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+			tokenEndpoint: `https://idp.example.com/${id}/token`,
+			jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+			discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+			skipDiscovery: true,
+		});
+
+		await client.sso.register({
+			providerId: "filler-idp",
+			issuer: "https://idp.example.com/filler-idp",
+			domain: "filler.example.com",
+			oidcConfig: makeOidcConfig("filler-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		await client.sso.register({
+			providerId: "legacy-padded-idp",
+			issuer: "https://idp.example.com/legacy-padded-idp",
+			domain: "  acme.example.com  ",
+			oidcConfig: makeOidcConfig("legacy-padded-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		await client.sso.register({
+			providerId: "unpadded-idp",
+			issuer: "https://idp.example.com/unpadded-idp",
+			domain: "acme.example.com",
+			oidcConfig: makeOidcConfig("unpadded-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+
+		const paddedRes = await client.signIn.sso({
+			domain: "  acme.example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const paddedAuthUrl = new URL(paddedRes.url);
+		expect(`${paddedAuthUrl.origin}${paddedAuthUrl.pathname}`).toBe(
+			"https://idp.example.com/legacy-padded-idp/authorize",
+		);
+
+		const paddedMixedCaseRes = await client.signIn.sso({
+			domain: "  Acme.Example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const paddedMixedCaseUrl = new URL(paddedMixedCaseRes.url);
+		expect(`${paddedMixedCaseUrl.origin}${paddedMixedCaseUrl.pathname}`).toBe(
+			"https://idp.example.com/legacy-padded-idp/authorize",
+		);
+
+		const unpaddedRes = await client.signIn.sso({
+			domain: "acme.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const unpaddedAuthUrl = new URL(unpaddedRes.url);
+		expect(`${unpaddedAuthUrl.origin}${unpaddedAuthUrl.pathname}`).toBe(
+			"https://idp.example.com/unpadded-idp/authorize",
+		);
+	});
+
+	it("prefers a verified trimmed match over an unverified raw padded match when domainVerification is enabled", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 1,
+					},
+				},
+				plugins: [
+					sso({
+						domainVerification: {
+							enabled: true,
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const makeOidcConfig = (id: string) => ({
+			clientId: `client-${id}`,
+			clientSecret: `secret-${id}`,
+			authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+			tokenEndpoint: `https://idp.example.com/${id}/token`,
+			jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+			discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+			skipDiscovery: true,
+		});
+
+		await client.sso.register({
+			providerId: "unverified-padded-idp",
+			issuer: "https://idp.example.com/unverified-padded-idp",
+			domain: "  verified.example.com  ",
+			oidcConfig: makeOidcConfig("unverified-padded-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		await client.sso.register({
+			providerId: "verified-unpadded-idp",
+			issuer: "https://idp.example.com/verified-unpadded-idp",
+			domain: "verified.example.com",
+			oidcConfig: makeOidcConfig("verified-unpadded-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		const ctx = await auth.$context;
+		await ctx.adapter.update({
+			model: "ssoProvider",
+			where: [{ field: "providerId", value: "verified-unpadded-idp" }],
+			update: { domainVerified: true },
+		});
+
+		const verifiedTrimmedRes = await client.signIn.sso({
+			domain: "  verified.example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const verifiedTrimmedUrl = new URL(verifiedTrimmedRes.url);
+		expect(`${verifiedTrimmedUrl.origin}${verifiedTrimmedUrl.pathname}`).toBe(
+			"https://idp.example.com/verified-unpadded-idp/authorize",
+		);
+
+		await ctx.adapter.update({
+			model: "ssoProvider",
+			where: [{ field: "providerId", value: "unverified-padded-idp" }],
+			update: { domainVerified: true },
+		});
+
+		const verifiedRawRes = await client.signIn.sso({
+			domain: "  verified.example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const verifiedRawUrl = new URL(verifiedRawRes.url);
+		expect(`${verifiedRawUrl.origin}${verifiedRawUrl.pathname}`).toBe(
+			"https://idp.example.com/unverified-padded-idp/authorize",
+		);
+	});
 });
 
 describe("OIDC SSO with defaultSSO array", async () => {
