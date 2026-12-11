@@ -174,8 +174,8 @@ export const electronToken = (_opts: ElectronOptions) =>
 			}
 
 			const maxAge = Math.max(
-				1,
-				Math.ceil((new Date(session.expiresAt).getTime() - Date.now()) / 1000),
+				0,
+				Math.floor((new Date(session.expiresAt).getTime() - Date.now()) / 1000),
 			);
 			await setSessionCookie(
 				ctx,

@@ -203,29 +203,49 @@ export function isAuthEndpointPath(
 	}
 	const basePath = parsedBase ? parsedBase.pathname.replace(/\/+$/, "") : "";
 
+	const normalizedInput =
+		rawUrl instanceof URL
+			? rawUrl.toString()
+			: rawUrl.replace(METHOD_MODIFIER_RE, "/");
+	const isProtocolRelative =
+		!(rawUrl instanceof URL) && normalizedInput.startsWith("//");
+	const isAbsoluteInput =
+		rawUrl instanceof URL ||
+		isProtocolRelative ||
+		ABSOLUTE_URL_SCHEME_RE.test(normalizedInput);
+
 	let parsedUrl: URL;
 	try {
 		if (rawUrl instanceof URL) {
 			parsedUrl = rawUrl;
+		} else if (isProtocolRelative) {
+			parsedUrl = new URL(
+				normalizedInput,
+				hasBaseOrigin && parsedBase ? parsedBase.origin : DUMMY_ORIGIN,
+			);
+		} else if (ABSOLUTE_URL_SCHEME_RE.test(normalizedInput)) {
+			parsedUrl = new URL(normalizedInput);
 		} else {
-			const normalized = rawUrl.replace(METHOD_MODIFIER_RE, "/");
-			if (ABSOLUTE_URL_SCHEME_RE.test(normalized)) {
-				parsedUrl = new URL(normalized);
-			} else {
-				parsedUrl = new URL(
-					normalized.startsWith("/") ? normalized : `/${normalized}`,
-					DUMMY_ORIGIN,
-				);
-			}
+			parsedUrl = new URL(
+				normalizedInput.startsWith("/")
+					? normalizedInput
+					: `/${normalizedInput}`,
+				DUMMY_ORIGIN,
+			);
 		}
 	} catch {
 		return false;
 	}
 
-	const isAbsoluteInput =
-		rawUrl instanceof URL ||
-		ABSOLUTE_URL_SCHEME_RE.test(rawUrl.replace(METHOD_MODIFIER_RE, "/"));
-	if (
+	if (isProtocolRelative) {
+		if (
+			!hasBaseOrigin ||
+			!parsedBase ||
+			parsedUrl.origin !== parsedBase.origin
+		) {
+			return false;
+		}
+	} else if (
 		isAbsoluteInput &&
 		hasBaseOrigin &&
 		parsedBase &&
@@ -245,7 +265,7 @@ export function isAuthEndpointPath(
 		return false;
 	}
 
-	return pathname === endpointPath || pathname.endsWith(endpointPath);
+	return pathname === endpointPath;
 }
 
 /**

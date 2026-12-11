@@ -1032,6 +1032,20 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			).toBe(false);
 			expect(
 				isAuthEndpointPath(
+					"//evil.example/custom/auth/sign-out",
+					"http://localhost:3000/custom/auth",
+					"/sign-out",
+				),
+			).toBe(false);
+			expect(
+				isAuthEndpointPath(
+					"http://localhost:3000/admin/sign-out",
+					"http://localhost:3000",
+					"/sign-out",
+				),
+			).toBe(false);
+			expect(
+				isAuthEndpointPath(
 					"/sign-out?foo=bar",
 					"http://localhost:3000/custom/auth",
 					"/sign-out",
