@@ -248,7 +248,7 @@ export function mergeAPIErrorHeaders(error: APIError): Headers | null {
 }
 
 type BeforeHooksResult =
-	| { shortCircuited: false }
+	| { shortCircuited: false; error?: APIError }
 	| { shortCircuited: true; response: unknown };
 
 async function runBeforeHooks(
@@ -530,7 +530,6 @@ export async function dispatchAuthEndpoint(
 		async () =>
 			runWithEndpointContext(internalContext, async () => {
 				const { beforeHooks, afterHooks } = getHooks(internalContext.context);
-				let beforeError: APIError | null = null;
 				const before = await runBeforeHooks(
 					internalContext,
 					beforeHooks,
@@ -538,8 +537,7 @@ export async function dispatchAuthEndpoint(
 					operationId,
 				).catch((e: unknown): BeforeHooksResult => {
 					if (isAPIError(e)) {
-						beforeError = e;
-						return { shortCircuited: false };
+						return { shortCircuited: false, error: e };
 					}
 					throw e;
 				});
@@ -566,6 +564,7 @@ export async function dispatchAuthEndpoint(
 							: before.response;
 				}
 
+				const beforeError = before.error;
 				internalContext.asResponse = false;
 				internalContext.returnHeaders = true;
 				internalContext.returnStatus = true;
@@ -577,16 +576,15 @@ export async function dispatchAuthEndpoint(
 				let result:
 					| Response
 					| { headers: Headers | null; response: unknown; status?: number };
-				if (beforeError !== null) {
-					const hookError: APIError = beforeError;
+				if (beforeError) {
 					const ctxHeaders = (
-						hookError as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+						beforeError as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
 					)[kAPIErrorHeaderSymbol];
 					if (ctxHeaders) {
 						mergedHeaderState.ctxHeaders.add(ctxHeaders);
 					}
-					if (hookError.headers && hookError.headers !== ctxHeaders) {
-						mergedHeaderState.explicitErrorHeaders.add(hookError);
+					if (beforeError.headers && beforeError.headers !== ctxHeaders) {
+						mergedHeaderState.explicitErrorHeaders.add(beforeError);
 					}
 					if (
 						(
@@ -601,8 +599,8 @@ export async function dispatchAuthEndpoint(
 						}
 					}
 					result = {
-						response: hookError,
-						status: hookError.statusCode,
+						response: beforeError,
+						status: beforeError.statusCode,
 						headers: internalContext.context.responseHeaders ?? null,
 					};
 				} else {
@@ -674,7 +672,8 @@ export async function dispatchAuthEndpoint(
 					"_flag" in input && (input as { _flag?: unknown })._flag === "router";
 				if (
 					isAPIError(result.response) &&
-					(!shouldReturnResponse || (beforeError !== null && isRouterDispatch))
+					(!shouldReturnResponse ||
+						(beforeError !== undefined && isRouterDispatch))
 				) {
 					// Non-response path, or router dispatch for a before-hook error so
 					// `onAPIError.onError` / `onAPIError.throw` still observe it:
