@@ -9,6 +9,7 @@ import {
 } from "../claims-request";
 import {
 	exceedsMaxClientJwksBytes,
+	MAX_CLIENT_JWKS_BYTES,
 	MAX_CLIENT_JWKS_KEYS,
 } from "../client-jwks";
 
@@ -104,7 +105,7 @@ export const clientJwksSchema = z
 	})
 	.refine(
 		(value) => !exceedsMaxClientJwksBytes(value),
-		"jwks must not exceed 64 KiB",
+		`jwks must not exceed ${MAX_CLIENT_JWKS_BYTES / 1024} KiB`,
 	);
 
 const maxAgeSchema = z
