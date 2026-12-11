@@ -1582,6 +1582,10 @@ describe("Access-Control-Expose-Headers on APIError", async () => {
 	});
 });
 
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+ * @see https://github.com/better-auth/better-auth/issues/8576
+ */
 describe("before hook context propagation and error short-circuit", () => {
 	it("propagates context patches from earlier before hooks to later matchers and handlers", async () => {
 		const observedBySecondMatcher: (string | null)[] = [];
@@ -1694,15 +1698,50 @@ describe("before hook context propagation and error short-circuit", () => {
 		expect(headers?.get("x-reason")).toBe("policy");
 	});
 
-	it("treats a before hook returning { context: null } as a no-op", async () => {
+	it("treats a before hook returning { context: null } as a no-op and deep-merges nested context patches", async () => {
 		const endpoints = {
 			nullContext: createAuthEndpoint(
 				"/null-context",
 				{ method: "GET" },
-				async () => ({ handler: true }),
+				async (c) => ({
+					handler: true,
+					custom: (c.context as Record<string, unknown>).custom,
+				}),
 			),
 		};
 		const authContext = init({
+			plugins: [
+				{
+					id: "nested-1",
+					hooks: {
+						before: [
+							{
+								matcher: () => true,
+								handler: createAuthMiddleware(async () => ({
+									context: {
+										context: { custom: { first: 1 } },
+									},
+								})),
+							},
+						],
+					},
+				},
+				{
+					id: "nested-2",
+					hooks: {
+						before: [
+							{
+								matcher: () => true,
+								handler: createAuthMiddleware(async () => ({
+									context: {
+										context: { custom: { second: 2 } },
+									},
+								})),
+							},
+						],
+					},
+				},
+			],
 			hooks: {
 				before: createAuthMiddleware(async () => ({ context: null })),
 			},
@@ -1710,10 +1749,17 @@ describe("before hook context propagation and error short-circuit", () => {
 		const api = toAuthEndpoints(endpoints, authContext);
 
 		const res = await api.nullContext({});
-		expect(res).toEqual({ handler: true });
+		expect(res).toEqual({
+			handler: true,
+			custom: { first: 1, second: 2 },
+		});
 	});
 });
 
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc9110#section-15.3.5
+ * @see https://datatracker.ietf.org/doc/html/rfc9110#section-15.5
+ */
 describe("after hook APIError status propagation", () => {
 	const endpoints = {
 		created: createAuthEndpoint("/created", { method: "POST" }, async (c) => {
@@ -1824,10 +1870,18 @@ describe("after hook APIError status propagation", () => {
 		expect(await response.json()).toMatchObject({ message: "escalated" });
 	});
 
-	it("does not duplicate Set-Cookie when an after hook passes through the handler APIError", async () => {
+	it("does not duplicate Set-Cookie when an after hook passes through or rethrows the handler APIError", async () => {
 		const passThroughEndpoints = {
 			cookieError: createAuthEndpoint(
 				"/cookie-error",
+				{ method: "POST" },
+				async (c) => {
+					c.setCookie("from_handler", "1");
+					throw c.error("UNAUTHORIZED", { message: "unauthenticated" });
+				},
+			),
+			rethrowCookieError: createAuthEndpoint(
+				"/rethrow-cookie-error",
 				{ method: "POST" },
 				async (c) => {
 					c.setCookie("from_handler", "1");
@@ -1838,8 +1892,14 @@ describe("after hook APIError status propagation", () => {
 		const authContext = init({
 			hooks: {
 				after: createAuthMiddleware(async (c) => {
-					c.setCookie("from_after", "2");
-					return c.context.returned;
+					if (c.path === "/cookie-error") {
+						c.setCookie("from_after", "2");
+						return c.context.returned;
+					}
+					if (c.path === "/rethrow-cookie-error") {
+						c.setCookie("from_rethrow_after", "3");
+						throw c.context.returned;
+					}
 				}),
 			},
 		});
@@ -1850,6 +1910,13 @@ describe("after hook APIError status propagation", () => {
 		expect(response.headers.getSetCookie()).toEqual([
 			"from_handler=1",
 			"from_after=2",
+		]);
+
+		const rethrown = await api.rethrowCookieError({ asResponse: true });
+		expect(rethrown.status).toBe(401);
+		expect(rethrown.headers.getSetCookie()).toEqual([
+			"from_handler=1",
+			"from_rethrow_after=3",
 		]);
 	});
 

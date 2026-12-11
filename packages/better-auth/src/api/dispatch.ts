@@ -81,6 +81,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return proto === Object.prototype || proto === null;
 }
 
+function mergePlainPropertiesInPlace(
+	target: Record<string, unknown>,
+	patch: Record<string, unknown>,
+) {
+	for (const [key, value] of Object.entries(patch)) {
+		if (value === undefined || value === target[key]) {
+			continue;
+		}
+		const existing = target[key];
+		if (isPlainObject(existing) && isPlainObject(value)) {
+			target[key] = defuReplaceArrays(value, existing);
+		} else {
+			target[key] = value;
+		}
+	}
+}
+
 function applyBeforeHookContext(
 	target: InternalContext,
 	patch: Partial<InternalContext>,
@@ -99,7 +116,10 @@ function applyBeforeHookContext(
 			continue;
 		}
 		if (key === "context" && isPlainObject(value) && target.context) {
-			Object.assign(target.context, value);
+			mergePlainPropertiesInPlace(
+				target.context as Record<string, unknown>,
+				value,
+			);
 			continue;
 		}
 		const existing = targetRecord[key];
@@ -329,12 +349,39 @@ async function runBeforeHooks(
 	return { shortCircuited: false };
 }
 
+type MergedAPIErrorHeaderState = {
+	ctxHeaders: WeakSet<Headers>;
+	explicitErrorHeaders: WeakSet<APIError>;
+};
+
+function mergeUnseenAPIErrorHeaders(
+	target: InternalContext["context"],
+	error: APIError,
+	state: MergedAPIErrorHeaderState,
+) {
+	const ctxHeaders = (
+		error as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+	)[kAPIErrorHeaderSymbol];
+	if (ctxHeaders && !state.ctxHeaders.has(ctxHeaders)) {
+		state.ctxHeaders.add(ctxHeaders);
+		mergeResponseHeaders(target, ctxHeaders);
+	}
+	if (
+		error.headers &&
+		error.headers !== ctxHeaders &&
+		!state.explicitErrorHeaders.has(error)
+	) {
+		state.explicitErrorHeaders.add(error);
+		mergeResponseHeaders(target, new Headers(error.headers));
+	}
+}
+
 async function runAfterHooks(
 	context: InternalContext,
 	hooks: Hook[],
 	endpoint: Endpoint,
 	operationId: string,
-	mergedErrors: WeakSet<object>,
+	mergedHeaderState: MergedAPIErrorHeaderState,
 ) {
 	const withSpan = createWithSpan(context.context.options);
 	for (const hook of hooks) {
@@ -367,16 +414,19 @@ async function runAfterHooks(
 			headers?: Headers | null;
 		};
 		if (isAPIError(result.response)) {
-			if (result.headers && result.response.headers !== result.headers) {
+			if (
+				result.headers &&
+				result.response.headers !== result.headers &&
+				!mergedHeaderState.ctxHeaders.has(result.headers)
+			) {
+				mergedHeaderState.ctxHeaders.add(result.headers);
 				mergeResponseHeaders(context.context, result.headers);
 			}
-			if (!mergedErrors.has(result.response)) {
-				mergedErrors.add(result.response);
-				mergeResponseHeaders(
-					context.context,
-					mergeAPIErrorHeaders(result.response),
-				);
-			}
+			mergeUnseenAPIErrorHeaders(
+				context.context,
+				result.response,
+				mergedHeaderState,
+			);
 			context.context.returned = result.response;
 			continue;
 		}
@@ -524,7 +574,10 @@ export async function dispatchAuthEndpoint(
 				internalContext.asResponse = false;
 				internalContext.returnHeaders = true;
 				internalContext.returnStatus = true;
-				const mergedErrors = new WeakSet<object>();
+				const mergedHeaderState: MergedAPIErrorHeaderState = {
+					ctxHeaders: new WeakSet<Headers>(),
+					explicitErrorHeaders: new WeakSet<APIError>(),
+				};
 				const result = (await runWithEndpointContext(internalContext, () =>
 					withSpan(
 						`handler ${route}`,
@@ -536,7 +589,15 @@ export async function dispatchAuthEndpoint(
 					),
 				).catch((e: unknown) => {
 					if (isAPIError(e)) {
-						mergedErrors.add(e);
+						const ctxHeaders = (
+							e as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+						)[kAPIErrorHeaderSymbol];
+						if (ctxHeaders) {
+							mergedHeaderState.ctxHeaders.add(ctxHeaders);
+						}
+						if (e.headers && e.headers !== ctxHeaders) {
+							mergedHeaderState.explicitErrorHeaders.add(e);
+						}
 						return {
 							response: e,
 							status: e.statusCode,
@@ -562,7 +623,7 @@ export async function dispatchAuthEndpoint(
 					afterHooks,
 					endpoint,
 					operationId,
-					mergedErrors,
+					mergedHeaderState,
 				);
 				if (after.response !== undefined) {
 					result.response = after.response;
