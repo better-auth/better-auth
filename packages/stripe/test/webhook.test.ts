@@ -3702,6 +3702,127 @@ describe("stripe webhook", () => {
 			expect(activeAfter?.plan).toBe("premium");
 			expect(canceledAfter?.status).toBe("canceled");
 		});
+
+		test("does not overwrite a row that becomes canceled while subscriptions.retrieve is in flight", async ({
+			memory,
+			stripeOptions,
+		}) => {
+			const onSubscriptionUpdate = vi.fn();
+			const constructEventAsync = vi.fn();
+			let resolveRetrieve!: (sub: Stripe.Subscription) => void;
+			const retrieve = vi.fn(
+				() =>
+					new Promise<Stripe.Subscription>((resolve) => {
+						resolveRetrieve = resolve;
+					}),
+			);
+
+			const { auth: testAuth } = await getTestInstance(
+				{
+					database: memory,
+					plugins: [
+						stripe({
+							...stripeOptions,
+							stripeClient: {
+								...stripeOptions.stripeClient,
+								subscriptions: {
+									...stripeOptions.stripeClient.subscriptions,
+									retrieve,
+								},
+								webhooks: { constructEventAsync },
+							} as unknown as Stripe,
+							subscription: {
+								...stripeOptions.subscription,
+								onSubscriptionUpdate,
+							},
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+
+			const ctx = await testAuth.$context;
+			const { id: userId } = await ctx.adapter.create({
+				model: "user",
+				data: { email: "concurrent-delete@email.com" },
+			});
+			const { id: rowId } = await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userId,
+					stripeCustomerId: "cus_race",
+					stripeSubscriptionId: "sub_race",
+					status: "active",
+					plan: "starter",
+					seats: 1,
+				},
+			});
+
+			const updateEvent = createSubscriptionEvent(
+				"customer.subscription.updated",
+				{
+					id: "sub_race",
+					customer: "cus_race",
+					status: "active",
+					items: {
+						object: "list",
+						data: [
+							createSubscriptionItem({
+								price: createPrice({ id: TEST_PRICES.premium }),
+							}),
+						],
+						has_more: false,
+						url: "/v1/subscription_items",
+					},
+				},
+			);
+			const deleteEvent = createSubscriptionEvent(
+				"customer.subscription.deleted",
+				{
+					id: "sub_race",
+					customer: "cus_race",
+					status: "canceled",
+				},
+			);
+
+			constructEventAsync.mockResolvedValueOnce(updateEvent);
+			const updatePromise = testAuth.handler(
+				new Request("http://localhost:3000/api/auth/stripe/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": "test_signature" },
+					body: JSON.stringify(updateEvent),
+				}),
+			);
+
+			// Wait until subscriptions.retrieve has been called and is paused
+			await vi.waitFor(() => {
+				expect(retrieve).toHaveBeenCalledTimes(1);
+			});
+
+			// Concurrent deletion webhook commits status: "canceled" while retrieve is in flight
+			constructEventAsync.mockResolvedValueOnce(deleteEvent);
+			const deleteRes = await testAuth.handler(
+				new Request("http://localhost:3000/api/auth/stripe/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": "test_signature" },
+					body: JSON.stringify(deleteEvent),
+				}),
+			);
+			expect(deleteRes.status).toBe(200);
+
+			// Now resolve the earlier retrieve with pre-cancellation active state
+			resolveRetrieve(updateEvent.data.object as Stripe.Subscription);
+			const updateRes = await updatePromise;
+			expect(updateRes.status).toBe(200);
+			expect(onSubscriptionUpdate).not.toHaveBeenCalled();
+
+			const saved = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: rowId }],
+			});
+			expect(saved?.status).toBe("canceled");
+			expect(saved?.plan).toBe("starter");
+		});
 	});
 
 	/**
@@ -4439,6 +4560,143 @@ describe("stripe webhook", () => {
 			expect(liveRowAfter?.stripeSubscriptionId).toBe("sub_live_past_due");
 			expect(liveRowAfter?.status).toBe("past_due");
 			expect(liveRowAfter?.plan).toBe("starter");
+
+			// 4) Reused row marked incomplete_expired by expired attempt A still rebinds when attempt B completes paid
+			const { id: expiredAttemptRowId } = await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userId,
+					stripeCustomerId: "cus_rebind",
+					stripeSubscriptionId: "sub_attempt_a_expired",
+					status: "incomplete_expired",
+					plan: "starter",
+					seats: 1,
+				},
+			});
+			const attemptBPaidEvent = {
+				id: "evt_attempt_b_paid",
+				type: "checkout.session.completed",
+				data: {
+					object: {
+						id: "cs_attempt_b",
+						mode: "subscription",
+						payment_status: "paid",
+						customer: "cus_rebind",
+						subscription: "sub_attempt_b_paid",
+						client_reference_id: userId,
+						metadata: {
+							referenceId: userId,
+							subscriptionId: expiredAttemptRowId,
+						},
+					},
+				},
+			};
+			constructEventAsync.mockResolvedValueOnce(attemptBPaidEvent);
+			retrieve
+				.mockResolvedValueOnce(
+					createSubscription({
+						id: "sub_attempt_b_paid",
+						customer: "cus_rebind",
+						status: "active",
+						items: {
+							object: "list",
+							data: [
+								createSubscriptionItem({
+									price: createPrice({ id: TEST_PRICES.premium }),
+								}),
+							],
+							has_more: false,
+							url: "/v1/subscription_items",
+						},
+					}),
+				)
+				.mockResolvedValueOnce(
+					createSubscription({
+						id: "sub_attempt_a_expired",
+						customer: "cus_rebind",
+						status: "incomplete_expired",
+					}),
+				);
+			const resAttemptB = await testAuth.handler(
+				new Request("http://localhost:3000/api/auth/stripe/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": "test_signature" },
+					body: JSON.stringify(attemptBPaidEvent),
+				}),
+			);
+			expect(resAttemptB.status).toBe(200);
+			expect(onSubscriptionComplete).toHaveBeenCalledTimes(2);
+
+			const attemptBRow = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: expiredAttemptRowId }],
+			});
+			expect(attemptBRow?.stripeSubscriptionId).toBe("sub_attempt_b_paid");
+			expect(attemptBRow?.status).toBe("active");
+			expect(attemptBRow?.plan).toBe("premium");
+
+			// 5) Locally canceled row is never overwritten by a checkout for another subscription
+			const { id: canceledRowId } = await ctx.adapter.create({
+				model: "subscription",
+				data: {
+					referenceId: userId,
+					stripeCustomerId: "cus_rebind",
+					stripeSubscriptionId: "sub_previously_canceled",
+					status: "canceled",
+					plan: "starter",
+					seats: 1,
+				},
+			});
+			const reviveCanceledEvent = {
+				id: "evt_revive_canceled",
+				type: "checkout.session.completed",
+				data: {
+					object: {
+						id: "cs_revive_canceled",
+						mode: "subscription",
+						payment_status: "paid",
+						customer: "cus_rebind",
+						subscription: "sub_attempt_c",
+						client_reference_id: userId,
+						metadata: { referenceId: userId, subscriptionId: canceledRowId },
+					},
+				},
+			};
+			constructEventAsync.mockResolvedValueOnce(reviveCanceledEvent);
+			retrieve.mockResolvedValueOnce(
+				createSubscription({
+					id: "sub_attempt_c",
+					customer: "cus_rebind",
+					status: "active",
+					items: {
+						object: "list",
+						data: [
+							createSubscriptionItem({
+								price: createPrice({ id: TEST_PRICES.premium }),
+							}),
+						],
+						has_more: false,
+						url: "/v1/subscription_items",
+					},
+				}),
+			);
+			await testAuth.handler(
+				new Request("http://localhost:3000/api/auth/stripe/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": "test_signature" },
+					body: JSON.stringify(reviveCanceledEvent),
+				}),
+			);
+			expect(onSubscriptionComplete).toHaveBeenCalledTimes(2);
+
+			const canceledRowAfter = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: canceledRowId }],
+			});
+			expect(canceledRowAfter?.status).toBe("canceled");
+			expect(canceledRowAfter?.stripeSubscriptionId).toBe(
+				"sub_previously_canceled",
+			);
 		});
 	});
 });

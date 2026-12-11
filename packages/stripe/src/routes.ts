@@ -1781,10 +1781,10 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
-			// Already active, trialing, or terminal — do not overwrite
+			// Already active, trialing, or canceled — do not overwrite
 			if (
 				isActiveOrTrialing(subscription) ||
-				isTerminalSubscriptionStatus(subscription.status)
+				subscription.status === "canceled"
 			) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
@@ -1804,7 +1804,9 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 			const stripeSubscriptionId = getStripeId(checkoutSession.subscription);
 			if (
 				!stripeSubscriptionId ||
-				checkoutSession.payment_status === "unpaid"
+				checkoutSession.payment_status === "unpaid" ||
+				(subscription.stripeSubscriptionId === stripeSubscriptionId &&
+					isTerminalSubscriptionStatus(subscription.status))
 			) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}

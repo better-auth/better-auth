@@ -344,7 +344,11 @@ export async function onCheckoutSessionCompleted(
 			return;
 		}
 
-		if (isTerminalSubscriptionStatus(row.status)) {
+		if (
+			row.status === "canceled" ||
+			(row.stripeSubscriptionId === subscription.id &&
+				isTerminalSubscriptionStatus(row.status))
+		) {
 			return;
 		}
 
@@ -887,45 +891,83 @@ export async function onSubscriptionUpdated(
 					}
 				: {};
 
-		const subscriptionUpdated = await ctx.context.adapter.update<Subscription>({
-			model: "subscription",
-			update: {
-				...trial,
-				...(plan
-					? {
-							plan: plan.name.toLowerCase(),
-							limits: plan.limits,
-						}
-					: {}),
-				updatedAt: new Date(),
-				status: stripeSubscriptionUpdated.status,
-				periodStart: new Date(subscriptionItem.current_period_start * 1000),
-				periodEnd: new Date(subscriptionItem.current_period_end * 1000),
-				cancelAtPeriodEnd: stripeSubscriptionUpdated.cancel_at_period_end,
-				cancelAt: stripeSubscriptionUpdated.cancel_at
-					? new Date(stripeSubscriptionUpdated.cancel_at * 1000)
-					: null,
-				canceledAt: stripeSubscriptionUpdated.canceled_at
-					? new Date(stripeSubscriptionUpdated.canceled_at * 1000)
-					: null,
-				endedAt: stripeSubscriptionUpdated.ended_at
-					? new Date(stripeSubscriptionUpdated.ended_at * 1000)
-					: null,
-				seats,
-				stripeSubscriptionId: stripeSubscriptionUpdated.id,
-				billingInterval: subscriptionItem.price.recurring?.interval,
-				stripeScheduleId:
-					stripeSubscriptionUpdated.status === "canceled"
-						? null
-						: (getStripeId(stripeSubscriptionUpdated.schedule) ?? null),
-			},
-			where: [
-				{
-					field: "id",
-					value: subscription.id,
-				},
-			],
-		});
+		const updateData = {
+			...trial,
+			...(plan
+				? {
+						plan: plan.name.toLowerCase(),
+						limits: plan.limits,
+					}
+				: {}),
+			updatedAt: new Date(),
+			status: stripeSubscriptionUpdated.status,
+			periodStart: new Date(subscriptionItem.current_period_start * 1000),
+			periodEnd: new Date(subscriptionItem.current_period_end * 1000),
+			cancelAtPeriodEnd: stripeSubscriptionUpdated.cancel_at_period_end,
+			cancelAt: stripeSubscriptionUpdated.cancel_at
+				? new Date(stripeSubscriptionUpdated.cancel_at * 1000)
+				: null,
+			canceledAt: stripeSubscriptionUpdated.canceled_at
+				? new Date(stripeSubscriptionUpdated.canceled_at * 1000)
+				: null,
+			endedAt: stripeSubscriptionUpdated.ended_at
+				? new Date(stripeSubscriptionUpdated.ended_at * 1000)
+				: null,
+			seats,
+			stripeSubscriptionId: stripeSubscriptionUpdated.id,
+			billingInterval: subscriptionItem.price.recurring?.interval,
+			stripeScheduleId:
+				stripeSubscriptionUpdated.status === "canceled"
+					? null
+					: (getStripeId(stripeSubscriptionUpdated.schedule) ?? null),
+		};
+
+		let subscriptionUpdated: Subscription | null;
+		if (!isTerminalSubscriptionStatus(stripeSubscriptionUpdated.status)) {
+			// Guard the write atomically so a concurrent deletion webhook cannot be
+			// overwritten back to a non-terminal status.
+			const updatedCount = await ctx.context.adapter.updateMany({
+				model: "subscription",
+				update: updateData,
+				where: [
+					{
+						field: "id",
+						value: subscription.id,
+					},
+					{
+						field: "status",
+						operator: "not_in",
+						value: ["canceled", "incomplete_expired"],
+					},
+				],
+			});
+			if (updatedCount === 0) {
+				ctx.context.logger.warn(
+					`Stripe webhook warning: Subscription ${subscription.id} was deleted or became terminal concurrently, skipping callbacks`,
+				);
+				return;
+			}
+			subscriptionUpdated = await ctx.context.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [
+					{
+						field: "id",
+						value: subscription.id,
+					},
+				],
+			});
+		} else {
+			subscriptionUpdated = await ctx.context.adapter.update<Subscription>({
+				model: "subscription",
+				update: updateData,
+				where: [
+					{
+						field: "id",
+						value: subscription.id,
+					},
+				],
+			});
+		}
 		// Practically unreachable. A null here means the row was deleted between the read above and this update.
 		if (!subscriptionUpdated) {
 			ctx.context.logger.warn(
