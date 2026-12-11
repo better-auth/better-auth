@@ -371,6 +371,44 @@ describe("client key rotation", async () => {
 		});
 		expect(accepted.status).toBe(200);
 	});
+
+	it("rejects rotation key sets that exceed 100 keys or 64 KiB", async () => {
+		const signer = await createKey("bounds-signer");
+		const clientId = await createClient([signer]);
+
+		const tooManyKeys = await rotate({
+			clientId,
+			signer,
+			next: [],
+			jwks: {
+				keys: Array.from({ length: 101 }, (_, i) => ({
+					...signer.publicJwk,
+					kid: `k-${i}`,
+				})),
+			},
+		});
+		expect(tooManyKeys.status).toBe(400);
+		expect(tooManyKeys.body).toMatchObject({
+			error: "invalid_client_metadata",
+			error_description: expect.stringContaining(
+				"jwks must contain at most 100 keys",
+			),
+		});
+
+		const tooLarge = await rotate({
+			clientId,
+			signer,
+			next: [],
+			jwks: {
+				keys: [{ ...signer.publicJwk, kid: "x".repeat(65 * 1024) }],
+			},
+		});
+		expect(tooLarge.status).toBe(400);
+		expect(tooLarge.body).toMatchObject({
+			error: "invalid_client_metadata",
+			error_description: expect.stringContaining("jwks must not exceed 64 KiB"),
+		});
+	});
 });
 
 /**
