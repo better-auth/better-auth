@@ -994,4 +994,53 @@ describe("operator-configured origins", () => {
 		expect(ctx.isTrustedOrigin("https://plugin-configured.example")).toBe(true);
 		expect(ctx.isTrustedOrigin("https://dynamic.example")).toBe(true);
 	});
+
+	it("rejects lone UTF-16 surrogates in trusted origin checks while allowing valid surrogate pairs", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example",
+			trustedOrigins: ["https://app.example"],
+			advanced: {
+				disableOriginCheck: false,
+			},
+			emailAndPassword: {
+				enabled: true,
+				async sendResetPassword() {},
+			},
+		});
+		const ctx = await auth.$context;
+
+		expect(
+			ctx.isTrustedOrigin("/reset?\uD800", { allowRelativePaths: true }),
+		).toBe(false);
+		expect(ctx.isTrustedOrigin("https://app.example/\uDFFF")).toBe(false);
+		expect(
+			ctx.isTrustedOrigin("/reset?q=🚀", { allowRelativePaths: true }),
+		).toBe(true);
+
+		const existingRes = await auth.handler(
+			new Request("https://app.example/api/auth/request-password-reset", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin: "https://app.example",
+				},
+				body: `{"email":${JSON.stringify(testUser.email)},"redirectTo":"/reset?\\ud800"}`,
+			}),
+		);
+		const missingRes = await auth.handler(
+			new Request("https://app.example/api/auth/request-password-reset", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin: "https://app.example",
+				},
+				body: `{"email":"missing-http-surrogate@example.com","redirectTo":"/reset?\\ud800"}`,
+			}),
+		);
+
+		expect(existingRes.status).toBe(403);
+		expect(missingRes.status).toBe(403);
+		expect((await existingRes.json()).code).toBe("INVALID_REDIRECT_URL");
+		expect((await missingRes.json()).code).toBe("INVALID_REDIRECT_URL");
+	});
 });

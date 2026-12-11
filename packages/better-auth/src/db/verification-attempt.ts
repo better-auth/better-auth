@@ -104,11 +104,11 @@ async function verifyInSecondaryStorage(
 		if (stored) break;
 	}
 	if (!stored || !key) return { status: "missing" };
-	if (isExpired(stored)) return { status: "expired" };
+	const expiredAtStart = isExpired(stored);
 
 	const [code, attemptsInValue] = splitVerificationAttempts(stored.value);
 	const keys = await attemptKeys(key, stored);
-	const ttl = attemptCountTtl(stored);
+	const ttl = expiredAtStart ? 60 : attemptCountTtl(stored);
 	const readCount = async (key: string) =>
 		Number((await storage.get(key)) ?? 0) || 0;
 	// Read returned before claiming so a concurrent refund cannot admit an
@@ -121,7 +121,7 @@ async function verifyInSecondaryStorage(
 		attemptsInValue + (await readCount(keys.counted)) - returned >=
 		allowedAttempts
 	) {
-		return { status: "exhausted" };
+		return { status: expiredAtStart ? "invalid" : "exhausted" };
 	}
 	// The claim itself is the bound. A refused claim returns the attempt it
 	// took, so a request that passed the read above alongside a check that
@@ -129,12 +129,13 @@ async function verifyInSecondaryStorage(
 	const counted = Number(await storage.increment(keys.counted, ttl));
 	if (attemptsInValue + counted - returned > allowedAttempts) {
 		await storage.increment(keys.returned, ttl);
-		return { status: "exhausted" };
+		return { status: expiredAtStart ? "invalid" : "exhausted" };
 	}
 
 	if (!(await matches(code))) return { status: "invalid" };
-	// A slow comparison can outlast the code.
-	if (isExpired(stored)) return { status: "expired" };
+	// Require a matching code before reporting expiry so wrong guesses against
+	// expired records do not diverge from missing records.
+	if (expiredAtStart || isExpired(stored)) return { status: "expired" };
 
 	if (keep) {
 		const current = hydrateVerification(await storage.get(key));
@@ -178,11 +179,12 @@ async function verifyInDatabase(
 			model: "verification",
 			where: [{ field: "id", value: id }],
 		});
-	// Re-reads a row after a guarded write missed. The write is retried only
-	// when another request changed the attempt count of the same code.
+	// Re-reads a row after a guarded write missed, continuing only while the
+	// same code still lives under this id. Equal-value rereads are preserved so
+	// a caller can retry fresh state after expiry flips or check-only refunds.
 	const reread = async (row: Verification, code: string) => {
 		const current = await findById(row.id);
-		if (!current || current.value === row.value) return null;
+		if (!current) return null;
 		return splitVerificationAttempts(current.value)[0] === code
 			? current
 			: null;
@@ -193,6 +195,7 @@ async function verifyInDatabase(
 		row: Verification,
 		code: string,
 		attempts: number,
+		allowExpired = false,
 	) => {
 		let vetoed = true;
 		const written = await hooks.updateWithHooks<Verification>(
@@ -202,13 +205,24 @@ async function verifyInDatabase(
 			{
 				fn: (set) => {
 					vetoed = false;
+					const where: Array<{
+						field: string;
+						operator?: "gt";
+						value: string | Date;
+					}> = [
+						{ field: "id", value: row.id },
+						{ field: "value", value: row.value },
+					];
+					if (!allowExpired) {
+						where.push({
+							field: "expiresAt",
+							operator: "gt",
+							value: new Date(),
+						});
+					}
 					return db.incrementOne<Verification>({
 						model: "verification",
-						where: [
-							{ field: "id", value: row.id },
-							{ field: "value", value: row.value },
-							{ field: "expiresAt", operator: "gt", value: new Date() },
-						],
+						where,
 						increment: {},
 						set,
 					});
@@ -256,6 +270,7 @@ async function verifyInDatabase(
 				return taken;
 			}
 			current = await reread(target, code);
+			if (current && isExpired(current)) return null;
 		}
 		return null;
 	};
@@ -274,33 +289,41 @@ async function verifyInDatabase(
 
 	let row: Verification = latest;
 	const [code] = splitVerificationAttempts(row.value);
-	let claimed: Verification;
-	for (let retry = 0; ; retry++) {
-		if (isExpired(row)) return { status: "expired" };
-		const [, attempts] = splitVerificationAttempts(row.value);
-		// The code stays stored, since a request holding the last attempt may
-		// still be comparing a correct guess.
-		if (attempts >= allowedAttempts) return { status: "exhausted" };
-		const result = await writeAttempts(row, code, attempts + 1);
-		if (result === false) return { status: "vetoed" };
-		if (result) {
-			claimed = result;
-			break;
-		}
-		const current = retry < retries ? await reread(row, code) : null;
-		if (!current) {
-			return { status: isExpired(row) ? "expired" : "superseded" };
-		}
-		row = current;
-	}
-	await invalidateCache();
 	// Some adapters read a write back by id alone, so a code sent under the
 	// same id since the write can come back in its place.
 	const holdsCode = (verification: Verification) =>
 		splitVerificationAttempts(verification.value)[0] === code;
+	let claimed: Verification;
+	let claimedExpired = false;
+	for (let retry = 0; ; retry++) {
+		const expired = isExpired(row);
+		const [, attempts] = splitVerificationAttempts(row.value);
+		// The code stays stored, since a request holding the last attempt may
+		// still be comparing a correct guess.
+		if (attempts >= allowedAttempts) {
+			return { status: expired ? "invalid" : "exhausted" };
+		}
+		const result = await writeAttempts(row, code, attempts + 1, expired);
+		if (result === false) return { status: "vetoed" };
+		if (result) {
+			claimed = result;
+			claimedExpired = expired && isExpired(result);
+			break;
+		}
+		if (retry >= retries) {
+			return { status: "superseded" };
+		}
+		const current = await reread(row, code);
+		if (!current) {
+			return { status: "superseded" };
+		}
+		row = current;
+	}
+	await invalidateCache();
 	if (!holdsCode(claimed)) return { status: "superseded" };
 
 	if (!(await matches(code))) return { status: "invalid" };
+	if (claimedExpired) return { status: "expired" };
 
 	if (!keep) {
 		const taken = await consume(claimed, code);
@@ -326,6 +349,7 @@ async function verifyInDatabase(
 		}
 		const previous: Verification = current;
 		current = await reread(previous, code);
+		if (current && isExpired(current)) return { status: "expired" };
 		if (!current && isExpired(previous)) return { status: "expired" };
 	}
 	return { status: "superseded" };

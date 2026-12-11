@@ -1,6 +1,11 @@
 import { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import { describe, expect, it } from "vitest";
-import { validatePublicClientJwks } from "./client-jwks";
+import {
+	MAX_CLIENT_JWKS_BYTES,
+	MAX_CLIENT_JWKS_KEYS,
+	validatePublicClientJwks,
+} from "./client-jwks";
+import { clientJwksSchema } from "./types/zod";
 
 describe("validatePublicClientJwks", () => {
 	it.each([
@@ -340,6 +345,103 @@ describe("validatePublicClientJwks", () => {
 			expect(
 				validatePublicClientJwks({ keys: [okpEdDsa] }, ["Ed25519"]),
 			).toMatchObject({ valid: false });
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc7517#section-5
+	 */
+	describe("size and key-count bounds", () => {
+		const makeOkpKey = (index: number) => ({
+			kty: "OKP",
+			crv: "Ed25519",
+			x: "public-x",
+			kid: `k-${index}`,
+		});
+
+		it("accepts up to 100 keys and rejects 101 keys", () => {
+			const atLimit = {
+				keys: Array.from({ length: MAX_CLIENT_JWKS_KEYS }, (_, i) =>
+					makeOkpKey(i),
+				),
+			};
+			expect(clientJwksSchema.safeParse(atLimit).success).toBe(true);
+			expect(validatePublicClientJwks(atLimit)).toMatchObject({ valid: true });
+
+			const overLimit = {
+				keys: Array.from({ length: MAX_CLIENT_JWKS_KEYS + 1 }, (_, i) =>
+					makeOkpKey(i),
+				),
+			};
+			expect(clientJwksSchema.safeParse(overLimit).success).toBe(false);
+			expect(validatePublicClientJwks(overLimit)).toEqual({
+				valid: false,
+				error: "jwks must contain at most 100 keys",
+			});
+		});
+
+		it("accepts a 64 KiB serialized set and rejects one over 64 KiB", () => {
+			const base = {
+				keys: [{ kty: "OKP", crv: "Ed25519", x: "public-x", kid: "" }],
+			};
+			const overhead = new TextEncoder().encode(
+				JSON.stringify(base),
+			).byteLength;
+			const exact = {
+				keys: [
+					{
+						kty: "OKP",
+						crv: "Ed25519",
+						x: "public-x",
+						kid: "a".repeat(MAX_CLIENT_JWKS_BYTES - overhead),
+					},
+				],
+			};
+			expect(new TextEncoder().encode(JSON.stringify(exact)).byteLength).toBe(
+				MAX_CLIENT_JWKS_BYTES,
+			);
+			expect(clientJwksSchema.safeParse(exact).success).toBe(true);
+			expect(validatePublicClientJwks(exact)).toMatchObject({ valid: true });
+
+			const over = {
+				keys: [
+					{
+						kty: "OKP",
+						crv: "Ed25519",
+						x: "public-x",
+						kid: "a".repeat(MAX_CLIENT_JWKS_BYTES - overhead + 1),
+					},
+				],
+			};
+			expect(clientJwksSchema.safeParse(over).success).toBe(false);
+			expect(validatePublicClientJwks(over)).toEqual({
+				valid: false,
+				error: "jwks must not exceed 64 KiB",
+			});
+		});
+
+		it("measures the 64 KiB cap in UTF-8 bytes rather than UTF-16 code units", () => {
+			// Each "€" is 1 UTF-16 code unit but 3 UTF-8 bytes: 25,000 units = 75,000 bytes.
+			const multibyte = {
+				keys: [
+					{
+						kty: "OKP",
+						crv: "Ed25519",
+						x: "public-x",
+						kid: "€".repeat(25_000),
+					},
+				],
+			};
+			const serialized = JSON.stringify(multibyte);
+			expect(serialized.length).toBeLessThan(MAX_CLIENT_JWKS_BYTES);
+			expect(new TextEncoder().encode(serialized).byteLength).toBeGreaterThan(
+				MAX_CLIENT_JWKS_BYTES,
+			);
+			expect(clientJwksSchema.safeParse(multibyte).success).toBe(false);
+			expect(validatePublicClientJwks(multibyte)).toEqual({
+				valid: false,
+				error: "jwks must not exceed 64 KiB",
+			});
 		});
 	});
 });
