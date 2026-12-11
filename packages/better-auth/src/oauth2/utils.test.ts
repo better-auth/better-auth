@@ -78,6 +78,9 @@ describe("decryptOAuthToken", () => {
 		expect(result).toBe(oddLengthToken);
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/6018
+	 */
 	it.each([
 		["32-char lowercase hex", "a".repeat(32)],
 		["40-char lowercase hex", "0123456789abcdef0123456789abcdef01234567"],
@@ -95,6 +98,9 @@ describe("decryptOAuthToken", () => {
 		},
 	);
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/6018
+	 */
 	it("should decrypt a 1-byte encrypted token (82 hex chars)", async () => {
 		const ctx = createMockContext(true);
 		const encrypted = (await setTokenUtil("x", ctx)) as string;
@@ -102,6 +108,9 @@ describe("decryptOAuthToken", () => {
 		expect(await decryptOAuthToken(encrypted, ctx)).toBe("x");
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/6018
+	 */
 	it("should fail closed when a valid ciphertext or versioned envelope cannot be decrypted", async () => {
 		const ctx = createMockContext(true);
 		const corruptedBareHex = "a".repeat(82);

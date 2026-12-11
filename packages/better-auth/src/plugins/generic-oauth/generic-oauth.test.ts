@@ -5716,32 +5716,29 @@ describe("oauth2", async () => {
 				name: "Mismatch No Discovery",
 				email_verified: true,
 			});
-			const { customFetchImpl, cookieSetter, auth } = await getTestInstance({
-				plugins: [
-					genericOAuth({
-						config: [
-							{
-								providerId: "no-disc-sub-mismatch",
-								authorizationUrl: `http://localhost:${port}/authorize`,
-								tokenUrl: `http://localhost:${port}/token`,
-								userInfoUrl: `http://localhost:${port}/userinfo`,
-								clientId,
-								clientSecret,
-								pkce: true,
-								getToken: async () => ({
-									accessToken: "opaque-access-token",
-									idToken: idTokenWithoutEmail,
-									tokenType: "bearer",
-								}),
-							},
-						],
-					}),
-				],
-			});
-			const client = createAuthClient({
-				baseURL: "http://localhost:3000",
-				fetchOptions: { customFetchImpl },
-			});
+			const { customFetchImpl, cookieSetter, auth, client } =
+				await getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "no-disc-sub-mismatch",
+									authorizationUrl: `http://localhost:${port}/authorize`,
+									tokenUrl: `http://localhost:${port}/token`,
+									userInfoUrl: `http://localhost:${port}/userinfo`,
+									clientId,
+									clientSecret,
+									pkce: true,
+									getToken: async () => ({
+										accessToken: "opaque-access-token",
+										idToken: idTokenWithoutEmail,
+										tokenType: "bearer",
+									}),
+								},
+							],
+						}),
+					],
+				});
 			const headers = new Headers();
 			const res = await client.signIn.social({
 				provider: "no-disc-sub-mismatch",
@@ -5763,6 +5760,9 @@ describe("oauth2", async () => {
 			).toBe(0);
 		});
 
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation
+		 */
 		it("keeps manual-endpoint setups signing in under the ID token sub when the ID token carries email", async () => {
 			const idToken = await forgeIdToken({
 				sub: "manual-oidc-sub",
@@ -5774,32 +5774,29 @@ describe("oauth2", async () => {
 				name: "Manual OIDC",
 				email_verified: true,
 			});
-			const { customFetchImpl, cookieSetter, auth } = await getTestInstance({
-				plugins: [
-					genericOAuth({
-						config: [
-							{
-								providerId: "manual-with-userinfo-sub-only",
-								authorizationUrl: `http://localhost:${port}/authorize`,
-								tokenUrl: `http://localhost:${port}/token`,
-								userInfoUrl: `http://localhost:${port}/userinfo`,
-								clientId,
-								clientSecret,
-								pkce: true,
-								getToken: async () => ({
-									accessToken: "opaque-access-token",
-									idToken,
-									tokenType: "bearer",
-								}),
-							},
-						],
-					}),
-				],
-			});
-			const client = createAuthClient({
-				baseURL: "http://localhost:3000",
-				fetchOptions: { customFetchImpl },
-			});
+			const { customFetchImpl, cookieSetter, auth, client } =
+				await getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "manual-with-userinfo-sub-only",
+									authorizationUrl: `http://localhost:${port}/authorize`,
+									tokenUrl: `http://localhost:${port}/token`,
+									userInfoUrl: `http://localhost:${port}/userinfo`,
+									clientId,
+									clientSecret,
+									pkce: true,
+									getToken: async () => ({
+										accessToken: "opaque-access-token",
+										idToken,
+										tokenType: "bearer",
+									}),
+								},
+							],
+						}),
+					],
+				});
 			const headers = new Headers();
 			const res = await client.signIn.social({
 				provider: "manual-with-userinfo-sub-only",
@@ -5846,25 +5843,22 @@ describe("oauth2", async () => {
 				email_verified: true,
 			});
 			try {
-				const { customFetchImpl, cookieSetter, auth } = await getTestInstance({
-					plugins: [
-						genericOAuth({
-							config: [
-								{
-									providerId: "refresh-jwks-check",
-									discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
-									clientId,
-									clientSecret,
-									pkce: true,
-								},
-							],
-						}),
-					],
-				});
-				const client = createAuthClient({
-					baseURL: "http://localhost:3000",
-					fetchOptions: { customFetchImpl },
-				});
+				const { customFetchImpl, cookieSetter, auth, client } =
+					await getTestInstance({
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "refresh-jwks-check",
+										discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+										clientId,
+										clientSecret,
+										pkce: true,
+									},
+								],
+							}),
+						],
+					});
 				const headers = new Headers();
 				const signInRes = await client.signIn.social({
 					provider: "refresh-jwks-check",

@@ -4438,6 +4438,9 @@ describe("ID token encryption", async () => {
 		},
 	);
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDToken
+	 */
 	it("does not persist a client-submitted refreshToken on ID-token link and preserves an existing redirect refreshToken on re-link", async () => {
 		const { headers, user } = await signInWithTestUser();
 		const newLinkIdToken = await createIdToken(

@@ -31,6 +31,9 @@ describe("secret rotation", () => {
 			expect(parseEnvelope("$ba$-1$abcdef")).toBeNull();
 		});
 
+		/**
+		 * @see https://tc39.es/ecma262/#sec-number.issafeinteger
+		 */
 		it("parseEnvelope rejects non-integer version", () => {
 			expect(parseEnvelope("$ba$abc$abcdef")).toBeNull();
 			expect(parseEnvelope("$ba$1abc$abcdef")).toBeNull();
