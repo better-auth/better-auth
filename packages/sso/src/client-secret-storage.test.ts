@@ -1,0 +1,532 @@
+import { betterFetch } from "@better-fetch/fetch";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { getTestInstance } from "better-auth/test";
+import { exportJWK, generateKeyPair } from "jose";
+import { OAuth2Server } from "oauth2-mock-server";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { sso } from ".";
+import { ssoClient } from "./client";
+import type { SSOOptions } from "./types";
+
+const PORT = 8096;
+const server = new OAuth2Server();
+const issuer = `http://localhost:${PORT}`;
+let tokenRequestSecrets: string[] = [];
+// The mock IdP signs an access token and an ID token per token request.
+const seenTokenRequests = new WeakSet<object>();
+
+server.service.on("beforeTokenSigning", (token, req) => {
+	token.payload.sub = "client-secret-storage";
+	token.payload.email = "storage-user@client-secret.test";
+	token.payload.email_verified = true;
+	token.payload.name = "Storage User";
+	const authorization = req.headers.authorization;
+	if (!seenTokenRequests.has(req) && authorization?.startsWith("Basic ")) {
+		seenTokenRequests.add(req);
+		const decoded = atob(authorization.slice("Basic ".length));
+		const secret = decoded.slice(decoded.indexOf(":") + 1);
+		tokenRequestSecrets.push(decodeURIComponent(secret));
+	}
+});
+
+server.service.on("beforeUserinfo", (userInfoResponse) => {
+	userInfoResponse.body = {
+		sub: "client-secret-storage",
+		email: "storage-user@client-secret.test",
+		email_verified: true,
+		name: "Storage User",
+	};
+	userInfoResponse.statusCode = 200;
+});
+
+beforeAll(async () => {
+	await server.issuer.keys.generate("RS256");
+	await server.start(PORT, "localhost");
+});
+
+afterAll(async () => {
+	await server.stop().catch(() => {});
+});
+
+function oidcConfig(clientSecret: string) {
+	return {
+		clientId: "storage-client",
+		clientSecret,
+		authorizationEndpoint: `${issuer}/authorize`,
+		tokenEndpoint: `${issuer}/token`,
+		jwksEndpoint: `${issuer}/jwks`,
+		discoveryEndpoint: `${issuer}/.well-known/openid-configuration`,
+		mapping: {
+			email: "email",
+			emailVerified: "email_verified",
+			name: "name",
+		},
+	};
+}
+
+function createDatabase() {
+	return {
+		user: [],
+		session: [],
+		account: [],
+		verification: [],
+		ssoProvider: [],
+	} as Record<string, Record<string, unknown>[]>;
+}
+
+async function createInstance(
+	db: Record<string, Record<string, unknown>[]>,
+	options: SSOOptions,
+	config: {
+		disableTestUser?: boolean;
+		log?: (level: string, message: string, ...args: unknown[]) => void;
+		secrets?: Array<{ version: number; value: string }>;
+	} = {},
+) {
+	return getTestInstance(
+		{
+			database: memoryAdapter(db),
+			trustedOrigins: [issuer],
+			plugins: [sso(options)],
+			...(config.log && { logger: { log: config.log } }),
+			...(config.secrets && { secrets: config.secrets }),
+		},
+		{
+			disableTestUser: config.disableTestUser,
+			clientOptions: { plugins: [ssoClient()] },
+		},
+	);
+}
+
+function storedOIDCConfig(
+	db: Record<string, Record<string, unknown>[]>,
+	providerId: string,
+) {
+	const row = db.ssoProvider!.find((p) => p.providerId === providerId);
+	return row?.oidcConfig as string;
+}
+
+async function signInThroughProvider(
+	instance: Awaited<ReturnType<typeof createInstance>>,
+	providerId: string,
+) {
+	const headers = new Headers();
+	const res = await instance.client.signIn.sso({
+		providerId,
+		callbackURL: "/dashboard",
+		fetchOptions: { throw: true, onSuccess: instance.cookieSetter(headers) },
+	});
+	let location: string | null = null;
+	await betterFetch(res.url, {
+		method: "GET",
+		redirect: "manual",
+		onError(context) {
+			location = context.response.headers.get("location");
+		},
+	});
+	if (!location) throw new Error("No redirect location from the IdP");
+	let callbackURL = "";
+	await betterFetch(location, {
+		method: "GET",
+		customFetchImpl: instance.customFetchImpl,
+		headers,
+		onError(context) {
+			callbackURL = context.response.headers.get("location") || "";
+		},
+	});
+	return callbackURL;
+}
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/4291
+ */
+describe("storeClientSecret", () => {
+	it("stores an encrypted secret and sends the original one to the token endpoint", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		const instance = await createInstance(db, {
+			storeClientSecret: "encrypted",
+		});
+		const { headers } = await instance.signInWithTestUser();
+		const registered = await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "encrypted-provider",
+				oidcConfig: oidcConfig("plaintext-client-secret"),
+			},
+			headers,
+		});
+
+		expect(registered.oidcConfig?.clientSecret).toBe("plaintext-client-secret");
+		const stored = storedOIDCConfig(db, "encrypted-provider");
+		expect(stored).not.toContain("plaintext-client-secret");
+		expect(JSON.parse(stored).clientSecret).toEqual({
+			v: 1,
+			codec: "better-auth",
+			value: expect.any(String),
+		});
+
+		const callbackURL = await signInThroughProvider(
+			instance,
+			"encrypted-provider",
+		);
+		expect(callbackURL).toContain("/dashboard");
+		expect(tokenRequestSecrets).toEqual(["plaintext-client-secret"]);
+	});
+
+	it("reads a plaintext secret stored before encryption was enabled and encrypts it on the next update", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		const plain = await createInstance(db, {});
+		const { headers } = await plain.signInWithTestUser();
+		// A plaintext secret that looks like a Better Auth ciphertext is still plaintext.
+		const legacySecret = "$ba$1$legacy-plaintext-secret";
+		await plain.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "legacy-provider",
+				oidcConfig: oidcConfig(legacySecret),
+			},
+			headers,
+		});
+		expect(
+			JSON.parse(storedOIDCConfig(db, "legacy-provider")).clientSecret,
+		).toBe(legacySecret);
+
+		const encrypted = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+		expect(await signInThroughProvider(encrypted, "legacy-provider")).toContain(
+			"/dashboard",
+		);
+		expect(
+			JSON.parse(storedOIDCConfig(db, "legacy-provider")).clientSecret,
+		).toBe(legacySecret);
+
+		await encrypted.auth.api.updateSSOProvider({
+			body: {
+				providerId: "legacy-provider",
+				oidcConfig: { scopes: ["openid", "email", "profile"] },
+			},
+			headers,
+		});
+		const stored = storedOIDCConfig(db, "legacy-provider");
+		expect(stored).not.toContain("legacy-plaintext-secret");
+		expect(JSON.parse(stored).clientSecret).toMatchObject({
+			v: 1,
+			codec: "better-auth",
+		});
+
+		expect(await signInThroughProvider(encrypted, "legacy-provider")).toContain(
+			"/dashboard",
+		);
+		expect(tokenRequestSecrets).toEqual([legacySecret, legacySecret]);
+	});
+
+	it("uses custom encrypt and decrypt functions and keeps their output apart from built-in ciphertext", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		let decryptCalls = 0;
+		const custom: SSOOptions["storeClientSecret"] = {
+			encrypt: (secret) => `kms:${[...secret].reverse().join("")}`,
+			decrypt: (stored) => {
+				decryptCalls++;
+				return [...stored.slice("kms:".length)].reverse().join("");
+			},
+		};
+		const instance = await createInstance(db, { storeClientSecret: custom });
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "custom-provider",
+				oidcConfig: oidcConfig("custom-client-secret"),
+			},
+			headers,
+		});
+		expect(
+			JSON.parse(storedOIDCConfig(db, "custom-provider")).clientSecret,
+		).toEqual({ v: 1, codec: "custom", value: "kms:terces-tneilc-motsuc" });
+
+		expect(await signInThroughProvider(instance, "custom-provider")).toContain(
+			"/dashboard",
+		);
+		expect(tokenRequestSecrets).toEqual(["custom-client-secret"]);
+		// Only the token exchange in the callback needs the secret.
+		expect(decryptCalls).toBe(1);
+
+		// Without the custom decryptor, the old secret cannot be read, but it can
+		// still be replaced with a new one.
+		const withoutDecryptor = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ disableTestUser: true },
+		);
+		expect(
+			await signInThroughProvider(withoutDecryptor, "custom-provider"),
+		).toContain(
+			"error=server_error&error_description=client_secret_unreadable",
+		);
+		await expect(
+			withoutDecryptor.auth.api.updateSSOProvider({
+				body: {
+					providerId: "custom-provider",
+					oidcConfig: { scopes: ["openid", "email"] },
+				},
+				headers,
+			}),
+		).rejects.toThrow("could not be read");
+		await withoutDecryptor.auth.api.updateSSOProvider({
+			body: {
+				providerId: "custom-provider",
+				oidcConfig: { clientSecret: "rotated-client-secret" },
+			},
+			headers,
+		});
+		expect(
+			JSON.parse(storedOIDCConfig(db, "custom-provider")).clientSecret,
+		).toMatchObject({ v: 1, codec: "better-auth" });
+		expect(
+			await signInThroughProvider(withoutDecryptor, "custom-provider"),
+		).toContain("/dashboard");
+		expect(tokenRequestSecrets).toEqual([
+			"custom-client-secret",
+			"rotated-client-secret",
+		]);
+	});
+
+	it("logs only the name of an error thrown by a custom decryptor", async () => {
+		const db = createDatabase();
+		const encrypt = (secret: string) => `kms:${secret}`;
+		const instance = await createInstance(db, {
+			storeClientSecret: { encrypt, decrypt: (stored) => stored },
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "failing-decrypt-provider",
+				oidcConfig: oidcConfig("failing-decrypt-secret"),
+			},
+			headers,
+		});
+
+		const logged: unknown[][] = [];
+		const failing = await createInstance(
+			db,
+			{
+				storeClientSecret: {
+					encrypt,
+					decrypt: (stored) => {
+						throw new TypeError(`KMS rejected ${stored}`);
+					},
+				},
+			},
+			{
+				disableTestUser: true,
+				log: (_level, message, ...args) => logged.push([message, ...args]),
+			},
+		);
+		expect(
+			await signInThroughProvider(failing, "failing-decrypt-provider"),
+		).toContain("error_description=client_secret_unreadable");
+
+		const unreadable = logged.find(([message]) =>
+			String(message).includes("Failed to read the OIDC client secret"),
+		);
+		expect(unreadable?.[0]).toContain('"failing-decrypt-provider"');
+		expect(unreadable?.[0]).toContain("(TypeError)");
+		const loggedText = logged
+			.flat()
+			.map((value) =>
+				value instanceof Error
+					? `${value.message} ${value.stack}`
+					: String(value),
+			)
+			.join("\n");
+		expect(loggedText).not.toContain("KMS rejected");
+		expect(loggedText).not.toContain("failing-decrypt-secret");
+	});
+
+	it("logs the built-in decryption error message, not only its name", async () => {
+		const db = createDatabase();
+		const instance = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{ secrets: [{ version: 1, value: "a".repeat(32) }] },
+		);
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "retired-key-provider",
+				oidcConfig: oidcConfig("retired-key-secret"),
+			},
+			headers,
+		});
+
+		const logged: unknown[][] = [];
+		const rotated = await createInstance(
+			db,
+			{ storeClientSecret: "encrypted" },
+			{
+				disableTestUser: true,
+				secrets: [{ version: 2, value: "b".repeat(32) }],
+				log: (_level, message, ...args) => logged.push([message, ...args]),
+			},
+		);
+		expect(
+			await signInThroughProvider(rotated, "retired-key-provider"),
+		).toContain("error_description=client_secret_unreadable");
+
+		const unreadable = logged.find(([message]) =>
+			String(message).includes("Failed to read the OIDC client secret"),
+		);
+		expect(unreadable?.[0]).toContain('"retired-key-provider"');
+		// An error name has no spaces; the logged cause must be the message.
+		expect(unreadable?.[0]).toMatch(/\(\S+ .+\)$/);
+	});
+
+	it("keeps a secret left from client_secret_basic stored but unread at private_key_jwt sign-in", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		const { privateKey } = await generateKeyPair("RS256", {
+			extractable: true,
+		});
+		const privateKeyJwk = await exportJWK(privateKey);
+		let resolvedKeys = 0;
+		const resolvePrivateKey: SSOOptions["resolvePrivateKey"] = async ({
+			keyId,
+		}) => {
+			resolvedKeys++;
+			return { privateKeyJwk, kid: keyId, algorithm: "RS256" };
+		};
+		const encrypt = (secret: string) => `kms:${secret}`;
+		const instance = await createInstance(db, {
+			storeClientSecret: {
+				encrypt,
+				decrypt: (stored) => stored.slice("kms:".length),
+			},
+			resolvePrivateKey,
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "switched-provider",
+				oidcConfig: oidcConfig("unused-client-secret"),
+			},
+			headers,
+		});
+		await instance.auth.api.updateSSOProvider({
+			body: {
+				providerId: "switched-provider",
+				oidcConfig: {
+					tokenEndpointAuthentication: "private_key_jwt",
+					privateKeyId: "switched-key",
+					privateKeyAlgorithm: "RS256",
+				},
+			},
+			headers,
+		});
+		expect(
+			JSON.parse(storedOIDCConfig(db, "switched-provider")).clientSecret,
+		).toMatchObject({ codec: "custom" });
+
+		const failing = await createInstance(
+			db,
+			{
+				storeClientSecret: {
+					encrypt,
+					decrypt: () => {
+						throw new Error("KMS key removed");
+					},
+				},
+				resolvePrivateKey,
+			},
+			{ disableTestUser: true },
+		);
+		expect(await signInThroughProvider(failing, "switched-provider")).toContain(
+			"/dashboard",
+		);
+		expect(resolvedKeys).toBe(1);
+		expect(tokenRequestSecrets).toEqual([]);
+
+		await instance.auth.api.updateSSOProvider({
+			body: {
+				providerId: "switched-provider",
+				oidcConfig: { scopes: ["openid", "email"] },
+			},
+			headers,
+		});
+		expect(
+			JSON.parse(storedOIDCConfig(db, "switched-provider")).clientSecret,
+		).toEqual({ v: 1, codec: "custom", value: "kms:unused-client-secret" });
+	});
+
+	it("keeps encrypted secrets readable after encryption is turned off", async () => {
+		tokenRequestSecrets = [];
+		const db = createDatabase();
+		const encrypted = await createInstance(db, {
+			storeClientSecret: "encrypted",
+		});
+		const { headers } = await encrypted.signInWithTestUser();
+		await encrypted.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "disabled-provider",
+				oidcConfig: oidcConfig("still-readable-secret"),
+			},
+			headers,
+		});
+
+		const plain = await createInstance(
+			db,
+			{ storeClientSecret: "plain" },
+			{ disableTestUser: true },
+		);
+		expect(await signInThroughProvider(plain, "disabled-provider")).toContain(
+			"/dashboard",
+		);
+		expect(tokenRequestSecrets).toEqual(["still-readable-secret"]);
+	});
+	it("keeps rejecting updates of a malformed stored OIDC config with a client error", async () => {
+		const db = createDatabase();
+		const instance = await createInstance(db, {
+			storeClientSecret: "encrypted",
+		});
+		const { headers } = await instance.signInWithTestUser();
+		await instance.auth.api.registerSSOProvider({
+			body: {
+				issuer,
+				domain: "client-secret.test",
+				providerId: "malformed-provider",
+				oidcConfig: oidcConfig("malformed-client-secret"),
+			},
+			headers,
+		});
+		const row = db.ssoProvider!.find(
+			(p) => p.providerId === "malformed-provider",
+		)!;
+		row.oidcConfig = "{not json";
+
+		await expect(
+			instance.auth.api.updateSSOProvider({
+				body: {
+					providerId: "malformed-provider",
+					oidcConfig: { scopes: ["openid"] },
+				},
+				headers,
+			}),
+		).rejects.toMatchObject({ status: "BAD_REQUEST" });
+	});
+});
