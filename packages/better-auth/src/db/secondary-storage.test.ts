@@ -729,7 +729,8 @@ describe("secondary storage - session cached while the user read missed", () => 
 				findOne: async <T>(data: Parameters<typeof adapter.findOne>[0]) => {
 					const readsUserById =
 						data.model === "user" &&
-						data.where.some((condition) => condition.field === "id");
+						"where" in data &&
+						Boolean(data.where?.some((condition) => condition.field === "id"));
 					if (readsUserById && userReadsFail) {
 						throw new Error("database read timed out");
 					}

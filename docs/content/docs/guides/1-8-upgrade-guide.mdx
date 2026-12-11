@@ -24,7 +24,8 @@ Some areas change behavior or types. Use this table to choose the sections that 
 | Verifies access tokens as a resource server  | [Resource servers](#resource-servers)                                                     |
 | Uses the device authorization plugin         | [Device authorization](#device-authorization)                                             |
 | Uses SAML SSO                                | [Enterprise SSO](#enterprise-sso)                                                         |
-| Uses passkeys, Electron, or Drizzle          | [Other plugins and adapters](#other-plugins-and-adapters)                                 |
+| Maintains a custom database adapter          | [Custom adapters](#custom-adapters)                                                       |
+| Uses passkeys, Electron, Kysely, or Drizzle  | [Other plugins and adapters](#other-plugins-and-adapters)                                 |
 
 ## Schema changes
 
@@ -717,7 +718,23 @@ A Better Auth 1.8 authorization server accepts only its issuer as the audience b
 
 ***
 
+## Custom adapters
+
+### Nested `whereExpr` reads are opt-in
+
+`findOne`, `findMany`, and `count` can take a nested `whereExpr` boolean tree. The factory never sends it unless your adapter sets `supportsCompoundWhere: true`. Existing adapters that leave the flag unset keep receiving only flat `where` lists.
+
+**What to do:** nothing unless you need nested boolean reads. To opt in, walk `AND`, `OR`, `NOT`, and leaf predicates as one predicate, set `supportsCompoundWhere: true`, and run `compoundWhereTestSuite`. In-memory adapters should use `matchWhereExpr` from `better-auth/adapters` for that walk. See [Create a Database Adapter](/docs/guides/create-a-db-adapter#supportscompoundwhere).
+
+***
+
 ## Other plugins and adapters
+
+### `contains` treats `%` and `_` as literals on Kysely and Drizzle
+
+Kysely and Drizzle now escape `%` and `_` in `contains`, `starts_with`, and `ends_with`, so those characters match literally instead of acting as SQL wildcards. Prisma SQL still uses Prisma's LIKE wildcards; the Prisma client API has no `ESCAPE` clause.
+
+**What to do:** if you passed `%` or `_` on Kysely or Drizzle expecting wildcard matching, split the filter into `OR` predicates or use a raw query. To match a literal `%` or `_`, keep the current values.
 
 ### Passkeys enforce the user verification policy on sign-in
 

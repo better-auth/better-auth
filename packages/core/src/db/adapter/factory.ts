@@ -16,12 +16,19 @@ import { initGetFieldName } from "./get-field-name";
 import { initGetIdField } from "./get-id-field";
 import { initGetModelName } from "./get-model-name";
 import type {
+	AdapterFindOneWhere,
+	AdapterListReadWhere,
 	CleanedWhere,
+	CleanedWhereExpr,
+	CleanedWherePredicate,
+	CustomAdapterFindOneWhere,
+	CustomAdapterListReadWhere,
 	DBAdapter,
 	DBTransactionAdapter,
 	JoinConfig,
 	JoinOption,
 	Where,
+	WhereExpr,
 } from "./index";
 import type {
 	AdapterFactoryConfig,
@@ -29,6 +36,7 @@ import type {
 	AdapterTestDebugLogs,
 } from "./types";
 import { withApplyDefault } from "./utils";
+import { MAX_WHERE_EXPR_DEPTH } from "./where-expr";
 
 export * from "./types";
 export {
@@ -68,6 +76,7 @@ export const createAdapterFactory =
 			supportsBooleans: cfg.supportsBooleans ?? true,
 			supportsDates: cfg.supportsDates ?? true,
 			supportsJSON: cfg.supportsJSON ?? false,
+			supportsCompoundWhere: cfg.supportsCompoundWhere ?? false,
 			adapterName: cfg.adapterName ?? cfg.adapterId,
 			supportsNumericIds: cfg.supportsNumericIds ?? true,
 			supportsUUIDs: cfg.supportsUUIDs ?? false,
@@ -485,6 +494,149 @@ export const createAdapterFactory =
 			return transformedData as any;
 		};
 
+		const transformWherePredicate = ({
+			model,
+			clause,
+			action,
+		}: {
+			model: string;
+			clause: Where;
+			action:
+				| "create"
+				| "update"
+				| "findOne"
+				| "findMany"
+				| "updateMany"
+				| "delete"
+				| "deleteMany"
+				| "consumeOne"
+				| "incrementOne"
+				| "count";
+		}): CleanedWherePredicate => {
+			const newMappedKeys = config.mapKeysTransformInput ?? {};
+			const {
+				field: unsafe_field,
+				value,
+				operator = "eq",
+				mode = "sensitive",
+			} = clause;
+			if (operator === "in") {
+				if (!Array.isArray(value)) {
+					throw new BetterAuthError("Value must be an array");
+				}
+			}
+
+			let newValue = value;
+
+			const defaultModelName = getDefaultModelName(model);
+			const defaultFieldName = getDefaultFieldName({
+				field: unsafe_field,
+				model,
+			});
+			const fieldName: string =
+				newMappedKeys[defaultFieldName] ||
+				getFieldName({
+					field: defaultFieldName,
+					model: defaultModelName,
+				});
+
+			const fieldAttr = getFieldAttributes({
+				field: defaultFieldName,
+				model: defaultModelName,
+			});
+
+			const useNumberId = options.advanced?.database?.generateId === "serial";
+
+			if (defaultFieldName === "id" || fieldAttr.references?.field === "id") {
+				if (useNumberId) {
+					if (Array.isArray(value)) {
+						newValue = value.map(Number);
+					} else if (value !== null) {
+						// `Number(null)` is 0, which would turn `eq null` and `ne null`
+						// into comparisons with 0.
+						newValue = Number(value);
+					}
+				}
+			}
+
+			if (
+				fieldAttr.type === "date" &&
+				value instanceof Date &&
+				!config.supportsDates
+			) {
+				newValue = value.toISOString();
+			}
+
+			if (fieldAttr.type === "boolean" && typeof newValue === "string") {
+				newValue = newValue === "true";
+			}
+
+			if (fieldAttr.type === "number") {
+				if (typeof newValue === "string" && newValue.trim() !== "") {
+					const parsed = Number(newValue);
+					if (!Number.isNaN(parsed)) {
+						newValue = parsed;
+					}
+				} else if (Array.isArray(newValue)) {
+					const parsed = newValue.map((v) =>
+						typeof v === "string" && v.trim() !== "" ? Number(v) : NaN,
+					);
+					if (parsed.every((n) => !Number.isNaN(n))) {
+						newValue = parsed;
+					}
+				}
+			}
+
+			if (
+				fieldAttr.type === "boolean" &&
+				typeof newValue === "boolean" &&
+				!config.supportsBooleans
+			) {
+				newValue = newValue ? 1 : 0;
+			}
+
+			if (
+				fieldAttr.type === "json" &&
+				typeof value === "object" &&
+				!config.supportsJSON
+			) {
+				try {
+					const stringifiedJSON = JSON.stringify(value);
+					newValue = stringifiedJSON;
+				} catch (error) {
+					throw new Error(
+						`Failed to stringify JSON value for field ${fieldName}`,
+						{ cause: error },
+					);
+				}
+			}
+
+			if (config.customTransformInput) {
+				newValue = config.customTransformInput({
+					data: newValue,
+					fieldAttributes: fieldAttr,
+					field: fieldName,
+					model: getModelName(model),
+					schema,
+					options,
+					action,
+				});
+			}
+
+			// Query-string filters often send a single `not_in` value as a scalar.
+			if (operator === "not_in" && !Array.isArray(newValue)) {
+				newValue =
+					typeof newValue === "number" ? [newValue] : [String(newValue)];
+			}
+
+			return {
+				operator,
+				field: fieldName,
+				value: newValue,
+				mode,
+			} satisfies CleanedWherePredicate;
+		};
+
 		const transformWhereClause = <W extends Where[] | undefined>({
 			model,
 			where,
@@ -505,127 +657,178 @@ export const createAdapterFactory =
 				| "count";
 		}): W extends undefined ? undefined : CleanedWhere[] => {
 			if (!where) return undefined as any;
-			const newMappedKeys = config.mapKeysTransformInput ?? {};
 
 			return where.map((w) => {
-				const {
-					field: unsafe_field,
-					value,
-					operator = "eq",
-					connector = "AND",
-					mode = "sensitive",
-				} = w;
-				if (operator === "in") {
-					if (!Array.isArray(value)) {
-						throw new BetterAuthError("Value must be an array");
-					}
-				}
-
-				let newValue = value;
-
-				const defaultModelName = getDefaultModelName(model);
-				const defaultFieldName = getDefaultFieldName({
-					field: unsafe_field,
-					model,
-				});
-				const fieldName: string =
-					newMappedKeys[defaultFieldName] ||
-					getFieldName({
-						field: defaultFieldName,
-						model: defaultModelName,
-					});
-
-				const fieldAttr = getFieldAttributes({
-					field: defaultFieldName,
-					model: defaultModelName,
-				});
-
-				const useNumberId = options.advanced?.database?.generateId === "serial";
-
-				if (defaultFieldName === "id" || fieldAttr.references?.field === "id") {
-					if (useNumberId) {
-						if (Array.isArray(value)) {
-							newValue = value.map(Number);
-						} else if (value !== null) {
-							// `Number(null)` is 0, which would turn `eq null` and `ne null`
-							// into comparisons with 0.
-							newValue = Number(value);
-						}
-					}
-				}
-
-				if (
-					fieldAttr.type === "date" &&
-					value instanceof Date &&
-					!config.supportsDates
-				) {
-					newValue = value.toISOString();
-				}
-
-				if (fieldAttr.type === "boolean" && typeof newValue === "string") {
-					newValue = newValue === "true";
-				}
-
-				if (fieldAttr.type === "number") {
-					if (typeof newValue === "string" && newValue.trim() !== "") {
-						const parsed = Number(newValue);
-						if (!Number.isNaN(parsed)) {
-							newValue = parsed;
-						}
-					} else if (Array.isArray(newValue)) {
-						const parsed = newValue.map((v) =>
-							typeof v === "string" && v.trim() !== "" ? Number(v) : NaN,
-						);
-						if (parsed.every((n) => !Number.isNaN(n))) {
-							newValue = parsed;
-						}
-					}
-				}
-
-				if (
-					fieldAttr.type === "boolean" &&
-					typeof newValue === "boolean" &&
-					!config.supportsBooleans
-				) {
-					newValue = newValue ? 1 : 0;
-				}
-
-				if (
-					fieldAttr.type === "json" &&
-					typeof value === "object" &&
-					!config.supportsJSON
-				) {
-					try {
-						const stringifiedJSON = JSON.stringify(value);
-						newValue = stringifiedJSON;
-					} catch (error) {
-						throw new Error(
-							`Failed to stringify JSON value for field ${fieldName}`,
-							{ cause: error },
-						);
-					}
-				}
-
-				if (config.customTransformInput) {
-					newValue = config.customTransformInput({
-						data: newValue,
-						fieldAttributes: fieldAttr,
-						field: fieldName,
-						model: getModelName(model),
-						schema,
-						options,
-						action,
-					});
-				}
-
 				return {
-					operator,
-					connector,
-					field: fieldName,
-					value: newValue,
-					mode,
+					...transformWherePredicate({
+						model,
+						clause: w,
+						action,
+					}),
+					connector: w.connector ?? "AND",
 				} satisfies CleanedWhere;
 			}) as any;
+		};
+
+		const transformWhereExpr = ({
+			model,
+			expr,
+			action,
+			depth = 0,
+		}: {
+			model: string;
+			expr: WhereExpr;
+			action: "findOne" | "findMany" | "count";
+			depth?: number;
+		}): CleanedWhereExpr => {
+			if (depth > MAX_WHERE_EXPR_DEPTH) {
+				throw new BetterAuthError(
+					`whereExpr exceeds max depth of ${MAX_WHERE_EXPR_DEPTH}`,
+				);
+			}
+			if (expr === null || typeof expr !== "object" || Array.isArray(expr)) {
+				throw new BetterAuthError("whereExpr must be an object");
+			}
+			if ("kind" in expr) {
+				if (
+					"field" in expr ||
+					"value" in expr ||
+					"operator" in expr ||
+					"mode" in expr ||
+					"connector" in expr
+				) {
+					throw new BetterAuthError(
+						"whereExpr groups cannot include leaf keys",
+					);
+				}
+				if (expr.kind === "AND" || expr.kind === "OR") {
+					if ("condition" in expr) {
+						throw new BetterAuthError(
+							`${expr.kind} groups use conditions, not condition`,
+						);
+					}
+					if (!Array.isArray(expr.conditions) || expr.conditions.length === 0) {
+						throw new BetterAuthError(
+							`${expr.kind} groups require a non-empty conditions array`,
+						);
+					}
+					const conditions = expr.conditions.map((condition) =>
+						transformWhereExpr({
+							model,
+							expr: condition,
+							action,
+							depth: depth + 1,
+						}),
+					);
+					if (conditions.length === 1) {
+						return conditions[0]!;
+					}
+					return { kind: expr.kind, conditions };
+				}
+				if (expr.kind === "NOT") {
+					if ("conditions" in expr) {
+						throw new BetterAuthError(
+							"NOT groups use condition, not conditions",
+						);
+					}
+					if (!("condition" in expr)) {
+						throw new BetterAuthError("NOT groups require a condition");
+					}
+					return {
+						kind: "NOT",
+						condition: transformWhereExpr({
+							model,
+							expr: expr.condition,
+							action,
+							depth: depth + 1,
+						}),
+					};
+				}
+				throw new BetterAuthError(
+					`Unknown whereExpr kind: ${String((expr as { kind: unknown }).kind)}`,
+				);
+			}
+			if ("conditions" in expr || "condition" in expr) {
+				throw new BetterAuthError("whereExpr leaves cannot include group keys");
+			}
+			if ("connector" in expr) {
+				throw new BetterAuthError("whereExpr leaves cannot include connector");
+			}
+			return transformWherePredicate({
+				model,
+				clause: expr,
+				action,
+			});
+		};
+
+		type ResolvedReadWhere =
+			| { type: "list"; where: CleanedWhere[] | undefined }
+			| { type: "tree"; whereExpr: CleanedWhereExpr };
+
+		const resolveReadWhere = ({
+			model,
+			where,
+			whereExpr,
+			action,
+			requireSelector,
+		}: {
+			model: string;
+			where?: Where[] | undefined;
+			whereExpr?: WhereExpr | undefined;
+			action: "findOne" | "findMany" | "count";
+			requireSelector: boolean;
+		}): ResolvedReadWhere => {
+			const hasWhere = where !== undefined;
+			const hasExpr = whereExpr !== undefined;
+			if (hasWhere && hasExpr) {
+				throw new BetterAuthError(
+					`${action} accepts where or whereExpr, not both`,
+				);
+			}
+			if (hasExpr) {
+				if (!config.supportsCompoundWhere) {
+					throw new BetterAuthError(
+						`${action} received whereExpr but this adapter does not set supportsCompoundWhere`,
+					);
+				}
+				return {
+					type: "tree",
+					whereExpr: transformWhereExpr({
+						model,
+						expr: whereExpr,
+						action,
+					}),
+				};
+			}
+			if (requireSelector && !hasWhere) {
+				throw new BetterAuthError(`${action} requires where or whereExpr`);
+			}
+			return {
+				type: "list",
+				where: transformWhereClause({
+					model,
+					where,
+					action,
+				}),
+			};
+		};
+
+		const customListReadWhere = (
+			resolved: ResolvedReadWhere,
+		): CustomAdapterListReadWhere => {
+			if (resolved.type === "tree") {
+				return { whereExpr: resolved.whereExpr };
+			}
+			return { where: resolved.where };
+		};
+
+		const customFindOneWhere = (
+			resolved: ResolvedReadWhere,
+		): CustomAdapterFindOneWhere => {
+			if (resolved.type === "tree") {
+				return { whereExpr: resolved.whereExpr };
+			}
+			return { where: resolved.where ?? [] };
 		};
 
 		const transformJoinClause = (
@@ -1112,25 +1315,28 @@ export const createAdapterFactory =
 				);
 				return updatedCount;
 			},
-			findOne: async <T extends Record<string, any>>({
-				model: inputModel,
-				where: unsafeWhere,
-				select,
-				join: unsafeJoin,
-			}: {
-				model: string;
-				where: Where[];
-				select?: string[] | undefined;
-				join?: JoinOption | undefined;
-			}) => {
+			findOne: async <T extends Record<string, any>>(
+				data: {
+					model: string;
+					select?: string[] | undefined;
+					join?: JoinOption | undefined;
+				} & AdapterFindOneWhere,
+			) => {
+				const { model: inputModel, join: unsafeJoin } = data;
+				let select = data.select;
+				const unsafeWhere = "where" in data ? data.where : undefined;
+				const unsafeWhereExpr =
+					"whereExpr" in data ? data.whereExpr : undefined;
 				transactionId++;
 				const thisTransactionId = transactionId;
 				const modelKey = getDefaultModelName(inputModel);
 				const model = getModelName(modelKey);
-				const where = transformWhereClause({
+				const readWhere = resolveReadWhere({
 					model: modelKey,
 					where: unsafeWhere,
+					whereExpr: unsafeWhereExpr,
 					action: "findOne",
+					requireSelector: true,
 				});
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
@@ -1156,7 +1362,7 @@ export const createAdapterFactory =
 					{ method: "findOne" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 3)}`,
 					`${formatMethod("findOne")}:`,
-					{ model, where, select, join },
+					{ model, ...readWhere, select, join },
 				);
 
 				const res = await withSpan(
@@ -1169,7 +1375,7 @@ export const createAdapterFactory =
 						adapterInstance.findOne<T>({
 							model,
 							modelKey,
-							where,
+							...customFindOneWhere(readWhere),
 							select,
 							join: passJoinToAdapter ? join : undefined,
 						}),
@@ -1194,23 +1400,27 @@ export const createAdapterFactory =
 				);
 				return transformed;
 			},
-			findMany: async <T extends Record<string, any>>({
-				model: inputModel,
-				where: unsafeWhere,
-				limit: unsafeLimit,
-				select,
-				sortBy,
-				offset,
-				join: unsafeJoin,
-			}: {
-				model: string;
-				where?: Where[] | undefined;
-				limit?: number | undefined;
-				select?: string[] | undefined;
-				sortBy?: { field: string; direction: "asc" | "desc" } | undefined;
-				offset?: number | undefined;
-				join?: JoinOption | undefined;
-			}) => {
+			findMany: async <T extends Record<string, any>>(
+				data: {
+					model: string;
+					limit?: number | undefined;
+					select?: string[] | undefined;
+					sortBy?: { field: string; direction: "asc" | "desc" } | undefined;
+					offset?: number | undefined;
+					join?: JoinOption | undefined;
+				} & AdapterListReadWhere,
+			) => {
+				const {
+					model: inputModel,
+					limit: unsafeLimit,
+					sortBy,
+					offset,
+					join: unsafeJoin,
+				} = data;
+				let select = data.select;
+				const unsafeWhere = "where" in data ? data.where : undefined;
+				const unsafeWhereExpr =
+					"whereExpr" in data ? data.whereExpr : undefined;
 				transactionId++;
 				const thisTransactionId = transactionId;
 				const limit =
@@ -1219,10 +1429,12 @@ export const createAdapterFactory =
 					100;
 				const modelKey = getDefaultModelName(inputModel);
 				const model = getModelName(modelKey);
-				const where = transformWhereClause({
+				const readWhere = resolveReadWhere({
 					model: modelKey,
 					where: unsafeWhere,
+					whereExpr: unsafeWhereExpr,
 					action: "findMany",
+					requireSelector: false,
 				});
 				let join: JoinConfig | undefined;
 				let passJoinToAdapter = true;
@@ -1248,7 +1460,7 @@ export const createAdapterFactory =
 					{ method: "findMany" },
 					`${formatTransactionId(thisTransactionId)} ${formatStep(1, 3)}`,
 					`${formatMethod("findMany")}:`,
-					{ model, where, limit, sortBy, offset, join },
+					{ model, ...readWhere, limit, sortBy, offset, join },
 				);
 				const res = await withSpan(
 					`db findMany ${model}`,
@@ -1260,7 +1472,7 @@ export const createAdapterFactory =
 						adapterInstance.findMany<T>({
 							model,
 							modelKey,
-							where,
+							...customListReadWhere(readWhere),
 							limit: limit,
 							select,
 							sortBy,
@@ -1548,21 +1760,25 @@ export const createAdapterFactory =
 				);
 				return transformed as T | null;
 			},
-			count: async ({
-				model: inputModel,
-				where: unsafeWhere,
-			}: {
-				model: string;
-				where?: Where[] | undefined;
-			}) => {
+			count: async (
+				data: {
+					model: string;
+				} & AdapterListReadWhere,
+			) => {
+				const { model: inputModel } = data;
+				const unsafeWhere = "where" in data ? data.where : undefined;
+				const unsafeWhereExpr =
+					"whereExpr" in data ? data.whereExpr : undefined;
 				transactionId++;
 				const thisTransactionId = transactionId;
 				const modelKey = getDefaultModelName(inputModel);
 				const model = getModelName(modelKey);
-				const where = transformWhereClause({
+				const readWhere = resolveReadWhere({
 					model: modelKey,
 					where: unsafeWhere,
+					whereExpr: unsafeWhereExpr,
 					action: "count",
+					requireSelector: false,
 				});
 				debugLog(
 					{ method: "count" },
@@ -1570,7 +1786,7 @@ export const createAdapterFactory =
 					`${formatMethod("count")}:`,
 					{
 						model,
-						where,
+						...readWhere,
 					},
 				);
 				const res = await withSpan(
@@ -1583,7 +1799,7 @@ export const createAdapterFactory =
 						adapterInstance.count({
 							model,
 							modelKey,
-							where,
+							...customListReadWhere(readWhere),
 						}),
 				);
 				debugLog(

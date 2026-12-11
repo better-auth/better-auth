@@ -395,6 +395,133 @@ describe("prisma-adapter", () => {
 		});
 	});
 
+	it("does not treat NOT of a tautology as match-all", async () => {
+		const findMany = vi.fn().mockResolvedValue([]);
+		const tautology = {
+			kind: "NOT" as const,
+			condition: { field: "email", operator: "ne" as const, value: null },
+		};
+		const createAdapter = (
+			options: BetterAuthOptions = {} as BetterAuthOptions,
+		) =>
+			prismaAdapter({ $transaction: vi.fn(), user: { findMany } } as never, {
+				provider: "postgresql",
+			})(options);
+
+		await createAdapter().findMany({
+			model: "user",
+			whereExpr: tautology,
+		});
+		expect(findMany.mock.calls[0]![0].where).toEqual({ id: { in: [] } });
+
+		await createAdapter({
+			advanced: { database: { generateId: "serial" } },
+		} as BetterAuthOptions).findMany({
+			model: "user",
+			whereExpr: tautology,
+		});
+		expect(findMany.mock.calls[1]![0].where).toEqual({ id: { in: [] } });
+	});
+
+	it("compiles empty in on id without a string sentinel", async () => {
+		const findMany = vi.fn().mockResolvedValue([]);
+		const adapter = prismaAdapter(
+			{ $transaction: vi.fn(), user: { findMany } } as never,
+			{ provider: "postgresql" },
+		)({
+			advanced: { database: { generateId: "serial" } },
+		} as BetterAuthOptions);
+		await adapter.findMany({
+			model: "user",
+			whereExpr: { field: "id", operator: "in", value: [] },
+		});
+		expect(findMany.mock.calls[0]![0].where).toEqual({ id: { in: [] } });
+	});
+
+	it("compiles MongoDB whereExpr trees, empty in, and NOT tautologies", async () => {
+		const findMany = vi.fn().mockResolvedValue([]);
+		const adapter = prismaAdapter(
+			{ $transaction: vi.fn(), user: { findMany } } as never,
+			{ provider: "mongodb" },
+		)({} as BetterAuthOptions);
+
+		await adapter.findMany({
+			model: "user",
+			whereExpr: {
+				kind: "NOT",
+				condition: { field: "email", operator: "ne", value: null },
+			},
+		});
+		expect(findMany.mock.calls[0]![0].where).toEqual({ id: { in: [] } });
+
+		await adapter.findMany({
+			model: "user",
+			whereExpr: { field: "id", operator: "in", value: [] },
+		});
+		expect(findMany.mock.calls[1]![0].where).toEqual({ id: { in: [] } });
+
+		await adapter.findMany({
+			model: "user",
+			whereExpr: {
+				kind: "AND",
+				conditions: [
+					{ field: "name", value: "active" },
+					{
+						kind: "OR",
+						conditions: [
+							{ field: "email", value: "admin@example.com" },
+							{ field: "email", value: "editor@example.com" },
+						],
+					},
+				],
+			},
+		});
+		expect(findMany.mock.calls[2]![0].where).toEqual({
+			AND: [
+				{ name: { equals: "active" } },
+				{
+					OR: [
+						{ email: { equals: "admin@example.com" } },
+						{ email: { equals: "editor@example.com" } },
+					],
+				},
+			],
+		});
+
+		await adapter.findMany({
+			model: "user",
+			whereExpr: {
+				kind: "OR",
+				conditions: [
+					{ field: "name", operator: "contains", value: "a.c" },
+					{ field: "name", operator: "contains", value: "a+b" },
+				],
+			},
+		});
+		expect(findMany.mock.calls[3]![0].where).toEqual({
+			OR: [{ name: { contains: "a\\.c" } }, { name: { contains: "a\\+b" } }],
+		});
+
+		await adapter.findMany({
+			model: "user",
+			whereExpr: {
+				kind: "NOT",
+				condition: { field: "image", value: "x" },
+			},
+		});
+		expect(findMany.mock.calls[4]![0].where).toEqual({
+			NOT: { image: { equals: "x" } },
+		});
+
+		await adapter.findMany({
+			model: "user",
+			whereExpr: { field: "image", value: null },
+		});
+		expect(findMany.mock.calls[5]![0].where).toEqual({
+			OR: [{ image: null }, { image: { isSet: false } }],
+		});
+	});
+
 	/**
 	 * @see https://www.prisma.io/docs/orm/overview/databases/mongodb#filtering-for-null-and-missing-fields
 	 */

@@ -2,6 +2,7 @@ import type { Awaitable, BetterAuthOptions } from "@better-auth/core";
 import type {
 	AdapterFactoryCustomizeAdapterCreator,
 	AdapterFactoryOptions,
+	CleanedWhereExpr,
 	DBAdapter,
 	DBAdapterDebugLogOption,
 	JoinConfig,
@@ -320,12 +321,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 						const filtered = w.value.filter((v) => v != null);
 						if (filtered.length === 0) {
 							if (w.operator === "in") {
-								return {
-									AND: [
-										{ [fieldName]: { equals: "__never__" } },
-										{ [fieldName]: { not: "__never__" } },
-									],
-								};
+								return { [fieldName]: { in: [] } };
 							} else {
 								return {};
 							}
@@ -449,6 +445,71 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 				};
 			};
 
+			const prismaNeverMatch = (model: string) => {
+				const idField = getFieldName({ model, field: "id" });
+				// Empty `in` is match-none for string, number, and ObjectId ids.
+				return { [idField]: { in: [] } };
+			};
+
+			const convertWhereExpr = (
+				expr: CleanedWhereExpr,
+				model: string,
+			): Record<string, unknown> => {
+				if ("kind" in expr) {
+					if (expr.kind === "AND") {
+						return {
+							AND: expr.conditions.map((condition) =>
+								convertWhereExpr(condition, model),
+							),
+						};
+					}
+					if (expr.kind === "OR") {
+						return {
+							OR: expr.conditions.map((condition) =>
+								convertWhereExpr(condition, model),
+							),
+						};
+					}
+					const inner = convertWhereExpr(expr.condition, model);
+					if (Object.keys(inner).length === 0) {
+						return prismaNeverMatch(model);
+					}
+					return { NOT: inner };
+				}
+				return (
+					convertWhereClause({
+						action: "findMany",
+						model,
+						where: [expr],
+					}) ?? {}
+				);
+			};
+
+			const toPrismaWhere = ({
+				action,
+				model,
+				where,
+				whereExpr,
+			}: {
+				model: string;
+				where?: Where[] | undefined;
+				whereExpr?: CleanedWhereExpr | undefined;
+				action:
+					| "create"
+					| "update"
+					| "delete"
+					| "findOne"
+					| "findMany"
+					| "count"
+					| "updateMany"
+					| "deleteMany";
+			}) => {
+				if (whereExpr) {
+					return convertWhereExpr(whereExpr, model);
+				}
+				return convertWhereClause({ action, model, where });
+			};
+
 			return {
 				async create({ model, modelKey = model, data: values, select }) {
 					if (!db[model]) {
@@ -462,11 +523,19 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					});
 					return result;
 				},
-				async findOne({ model, modelKey = model, where, select, join }) {
+				async findOne({
+					model,
+					modelKey = model,
+					where,
+					whereExpr,
+					select,
+					join,
+				}) {
 					// this is just "JoinOption" type because we disabled join transformation in adapter config
-					const whereClause = convertWhereClause({
+					const whereClause = toPrismaWhere({
 						model: modelKey,
 						where,
+						whereExpr,
 						action: "findOne",
 					});
 					if (!db[model]) {
@@ -509,6 +578,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					model,
 					modelKey = model,
 					where,
+					whereExpr,
 					limit,
 					select,
 					offset,
@@ -516,9 +586,10 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					join,
 				}) {
 					// this is just "JoinOption" type because we disabled join transformation in adapter config
-					const whereClause = convertWhereClause({
+					const whereClause = toPrismaWhere({
 						model: modelKey,
 						where,
+						whereExpr,
 						action: "findMany",
 					});
 					if (!db[model]) {
@@ -571,10 +642,11 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 
 					return result;
 				},
-				async count({ model, modelKey = model, where }) {
-					const whereClause = convertWhereClause({
+				async count({ model, modelKey = model, where, whereExpr }) {
+					const whereClause = toPrismaWhere({
 						model: modelKey,
 						where,
+						whereExpr,
 						action: "count",
 					});
 					if (!db[model]) {
@@ -887,6 +959,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 			adapterId: "prisma",
 			adapterName: "Prisma Adapter",
 			usePlural: config.usePlural ?? false,
+			supportsCompoundWhere: true,
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "postgresql" ? true : false,
 			supportsArrays:

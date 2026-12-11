@@ -6,6 +6,7 @@ import { Kysely, PostgresDialect } from "kysely";
 import { Pool } from "pg";
 import {
 	authFlowTestSuite,
+	compoundWhereTestSuite,
 	joinsTestSuite,
 	normalTestSuite,
 	numberIdTestSuite,
@@ -96,6 +97,7 @@ const { execute } = await testAdapter({
 	tests: [
 		normalTestSuite(),
 		transactionsTestSuite(),
+		compoundWhereTestSuite(),
 		authFlowTestSuite(),
 		numberIdTestSuite(),
 		uuidTestSuite(),

@@ -2,6 +2,7 @@ import type { BetterAuthOptions } from "@better-auth/core";
 import type {
 	AdapterFactoryCustomizeAdapterCreator,
 	AdapterFactoryOptions,
+	CleanedWhereExpr,
 	DBAdapter,
 	DBAdapterDebugLogOption,
 	JoinConfig,
@@ -25,8 +26,9 @@ import type {
 } from "kysely";
 import { sql } from "kysely";
 import {
+	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
-	insensitiveIlike,
 	insensitiveIn,
 	insensitiveNe,
 	insensitiveNotIn,
@@ -385,24 +387,27 @@ export const kyselyAdapter = (
 						}
 
 						if (operator === "contains") {
+							const pattern = `%${escapeLikePattern(value, config?.type)}%`;
 							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}%`, config?.type);
+								return escapedLike(f, pattern, config?.type, "insensitive");
 							}
-							return eb(f, "like", `%${value}%`);
+							return escapedLike(f, pattern, config?.type);
 						}
 
 						if (operator === "starts_with") {
+							const pattern = `${escapeLikePattern(value, config?.type)}%`;
 							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `${value}%`, config?.type);
+								return escapedLike(f, pattern, config?.type, "insensitive");
 							}
-							return eb(f, "like", `${value}%`);
+							return escapedLike(f, pattern, config?.type);
 						}
 
 						if (operator === "ends_with") {
+							const pattern = `%${escapeLikePattern(value, config?.type)}`;
 							if (isInsensitive && typeof value === "string") {
-								return insensitiveIlike(f, `%${value}`, config?.type);
+								return escapedLike(f, pattern, config?.type, "insensitive");
 							}
-							return eb(f, "like", `%${value}`);
+							return escapedLike(f, pattern, config?.type);
 						}
 
 						if (operator === "eq") {
@@ -457,6 +462,58 @@ export const kyselyAdapter = (
 					and: conditions.and.length ? conditions.and : null,
 					or: conditions.or.length ? conditions.or : null,
 				};
+			}
+			function convertWhereExpr(
+				model: string,
+				modelKey: string,
+				expr: CleanedWhereExpr,
+			) {
+				if ("kind" in expr) {
+					if (expr.kind === "AND") {
+						return (eb: any) =>
+							eb.and(
+								expr.conditions.map((condition) =>
+									convertWhereExpr(model, modelKey, condition)(eb),
+								),
+							);
+					}
+					if (expr.kind === "OR") {
+						return (eb: any) =>
+							eb.or(
+								expr.conditions.map((condition) =>
+									convertWhereExpr(model, modelKey, condition)(eb),
+								),
+							);
+					}
+					return (eb: any) =>
+						eb.not(convertWhereExpr(model, modelKey, expr.condition)(eb));
+				}
+				const { and } = convertWhereClause(model, modelKey, [expr]);
+				return and![0]!;
+			}
+			function applyReadWhere(
+				query: any,
+				model: string,
+				modelKey: string,
+				where?: Where[] | undefined,
+				whereExpr?: CleanedWhereExpr | undefined,
+			) {
+				if (whereExpr) {
+					const expr = convertWhereExpr(model, modelKey, whereExpr);
+					return query.where((eb: any) => expr(eb));
+				}
+				const { and, or } = convertWhereClause(model, modelKey, where);
+				if (and) {
+					query = query.where((eb: any) =>
+						eb.and(and.map((leaf: any) => leaf(eb))),
+					);
+				}
+				if (or) {
+					query = query.where((eb: any) =>
+						eb.or(or.map((leaf: any) => leaf(eb))),
+					);
+				}
+				return query;
 			}
 
 			function processJoinedResults(
@@ -621,21 +678,18 @@ export const kyselyAdapter = (
 					);
 					return returned;
 				},
-				async findOne({ model, modelKey = model, where, select, join }) {
-					const { and, or } = convertWhereClause(model, modelKey, where);
+				async findOne({
+					model,
+					modelKey = model,
+					where,
+					whereExpr,
+					select,
+					join,
+				}) {
 					let query: any = db
 						.selectFrom((eb) => {
 							let b = eb.selectFrom(model);
-							if (and) {
-								b = b.where((eb: any) =>
-									eb.and(and.map((expr: any) => expr(eb))),
-								);
-							}
-							if (or) {
-								b = b.where((eb: any) =>
-									eb.or(or.map((expr: any) => expr(eb))),
-								);
-							}
+							b = applyReadWhere(b, model, modelKey, where, whereExpr);
 							if (select?.length && select.length > 0) {
 								b = b.select(
 									select.map((field) =>
@@ -692,13 +746,13 @@ export const kyselyAdapter = (
 					model,
 					modelKey = model,
 					where,
+					whereExpr,
 					limit,
 					select,
 					offset,
 					sortBy,
 					join,
 				}) {
-					const { and, or } = convertWhereClause(model, modelKey, where);
 					let query: any = db
 						.selectFrom((eb) => {
 							let b = eb.selectFrom(model);
@@ -730,17 +784,7 @@ export const kyselyAdapter = (
 								);
 							}
 
-							if (and) {
-								b = b.where((eb: any) =>
-									eb.and(and.map((expr: any) => expr(eb))),
-								);
-							}
-
-							if (or) {
-								b = b.where((eb: any) =>
-									eb.or(or.map((expr: any) => expr(eb))),
-								);
-							}
+							b = applyReadWhere(b, model, modelKey, where, whereExpr);
 
 							if (select?.length && select.length > 0) {
 								b = b.select(
@@ -836,18 +880,12 @@ export const kyselyAdapter = (
 						? Number.MAX_SAFE_INTEGER
 						: Number(res);
 				},
-				async count({ model, modelKey = model, where }) {
-					const { and, or } = convertWhereClause(model, modelKey, where);
+				async count({ model, modelKey = model, where, whereExpr }) {
 					let query = db
 						.selectFrom(model)
 						// a temporal solution for counting other than "*" - see more - https://www.sqlite.org/quirks.html#double_quoted_string_literals_are_accepted
 						.select(db.fn.count("id").as("count"));
-					if (and) {
-						query = query.where((eb) => eb.and(and.map((expr) => expr(eb))));
-					}
-					if (or) {
-						query = query.where((eb) => eb.or(or.map((expr) => expr(eb))));
-					}
+					query = applyReadWhere(query, model, modelKey, where, whereExpr);
 					const res = await query.execute();
 					if (typeof res[0]!.count === "number") {
 						return res[0]!.count;
@@ -1059,6 +1097,7 @@ export const kyselyAdapter = (
 			adapterId: "kysely",
 			adapterName: "Kysely Adapter",
 			usePlural: config?.usePlural,
+			supportsCompoundWhere: true,
 			debugLogs: config?.debugLogs,
 			supportsBooleans:
 				config?.type === "sqlite" ||

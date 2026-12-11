@@ -1,6 +1,7 @@
 export {
 	authFlowTestSuite,
 	caseInsensitiveTestSuite,
+	compoundWhereTestSuite,
 	getNormalTestSuiteTests,
 	joinsTestSuite,
 	normalTestSuite,

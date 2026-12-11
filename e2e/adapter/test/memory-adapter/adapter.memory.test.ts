@@ -4,6 +4,7 @@ import { getAuthTables } from "better-auth/db";
 import {
 	authFlowTestSuite,
 	caseInsensitiveTestSuite,
+	compoundWhereTestSuite,
 	joinsTestSuite,
 	normalTestSuite,
 	numberIdTestSuite,
@@ -32,6 +33,7 @@ const { execute } = await testAdapter({
 		// cannot observe an in-memory transaction's isolation: rollback and commit
 		// semantics for this adapter are covered directly in memory-adapter.test.ts.
 		transactionsTestSuite({ disableTests: { ALL: true } }),
+		compoundWhereTestSuite(),
 		authFlowTestSuite(),
 		numberIdTestSuite(),
 		joinsTestSuite(),

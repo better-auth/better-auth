@@ -2,7 +2,7 @@ import type {
 	BetterAuthOptions,
 	GenericEndpointContext,
 } from "@better-auth/core";
-import type { DBAdapter } from "@better-auth/core/db/adapter";
+import type { CustomAdapter, DBAdapter } from "@better-auth/core/db/adapter";
 import { createAdapterFactory } from "@better-auth/core/db/adapter";
 import { createOTP } from "@better-auth/utils/otp";
 import { describe, expect, it } from "vitest";
@@ -38,24 +38,12 @@ function createDbWithoutAtomicMethods() {
 			adapter: () => ({
 				create: ({ model, data }) =>
 					native.create({ model, data, forceAllowId: true }),
-				findOne: ({ model, where, select }) =>
-					native.findOne({ model, where, select }),
-				findMany: async <T>({
-					model,
-					where,
-					limit,
-					offset,
-					sortBy,
-					select,
-				}: Parameters<DBAdapter["findMany"]>[0]) =>
-					(await native.findMany({
-						model,
-						where,
-						limit,
-						offset,
-						sortBy,
-						select,
-					})) as T[],
+				findOne: (data) =>
+					native.findOne(data as Parameters<DBAdapter["findOne"]>[0]),
+				findMany: async <T>(data: Parameters<CustomAdapter["findMany"]>[0]) =>
+					(await native.findMany(
+						data as Parameters<DBAdapter["findMany"]>[0],
+					)) as T[],
 				update: ({ model, where, update }) =>
 					native.update({
 						model,
@@ -65,7 +53,8 @@ function createDbWithoutAtomicMethods() {
 				updateMany: native.updateMany,
 				delete: native.delete,
 				deleteMany: native.deleteMany,
-				count: native.count,
+				count: (data) =>
+					native.count(data as Parameters<DBAdapter["count"]>[0]),
 			}),
 		})(options);
 	};

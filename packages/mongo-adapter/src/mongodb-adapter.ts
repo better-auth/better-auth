@@ -2,6 +2,7 @@ import type { BetterAuthOptions } from "@better-auth/core";
 import type {
 	AdapterFactoryCustomizeAdapterCreator,
 	AdapterFactoryOptions,
+	CleanedWhereExpr,
 	DBAdapter,
 	DBAdapterDebugLogOption,
 	Where,
@@ -683,6 +684,53 @@ export const mongodbAdapter = (
 				return clause;
 			}
 
+			function convertWhereExpr({
+				expr,
+				modelKey,
+			}: {
+				expr: CleanedWhereExpr;
+				modelKey: string;
+			}): Record<string, unknown> {
+				if ("kind" in expr) {
+					if (expr.kind === "AND") {
+						return {
+							$and: expr.conditions.map((condition) =>
+								convertWhereExpr({ expr: condition, modelKey }),
+							),
+						};
+					}
+					if (expr.kind === "OR") {
+						return {
+							$or: expr.conditions.map((condition) =>
+								convertWhereExpr({ expr: condition, modelKey }),
+							),
+						};
+					}
+					return {
+						$nor: [convertWhereExpr({ expr: expr.condition, modelKey })],
+					};
+				}
+				return convertWhereClause({ where: [expr], modelKey });
+			}
+
+			function toMongoWhere({
+				where,
+				whereExpr,
+				modelKey,
+			}: {
+				where?: Where[] | undefined;
+				whereExpr?: CleanedWhereExpr | undefined;
+				modelKey: string;
+			}) {
+				if (whereExpr) {
+					return convertWhereExpr({ expr: whereExpr, modelKey });
+				}
+				if (where) {
+					return convertWhereClause({ where, modelKey });
+				}
+				return {};
+			}
+
 			return {
 				async create({ model, modelKey = model, data: values }) {
 					retryFieldIndexSetup();
@@ -691,11 +739,18 @@ export const mongodbAdapter = (
 					const insertedData = { _id: res.insertedId.toString(), ...values };
 					return insertedData as any;
 				},
-				async findOne({ model, modelKey = model, where, select, join }) {
+				async findOne({
+					model,
+					modelKey = model,
+					where,
+					whereExpr,
+					select,
+					join,
+				}) {
 					retryFieldIndexSetup();
-					const matchStage = where
-						? { $match: convertWhereClause({ where, modelKey }) }
-						: { $match: {} };
+					const matchStage = {
+						$match: toMongoWhere({ where, whereExpr, modelKey }),
+					};
 					const pipeline: any[] = [matchStage];
 
 					if (join) {
@@ -803,6 +858,7 @@ export const mongodbAdapter = (
 					model,
 					modelKey = model,
 					where,
+					whereExpr,
 					limit,
 					select,
 					offset,
@@ -810,9 +866,9 @@ export const mongodbAdapter = (
 					join,
 				}) {
 					retryFieldIndexSetup();
-					const matchStage = where
-						? { $match: convertWhereClause({ where, modelKey }) }
-						: { $match: {} };
+					const matchStage = {
+						$match: toMongoWhere({ where, whereExpr, modelKey }),
+					};
 					const pipeline: any[] = [matchStage];
 
 					if (join) {
@@ -937,11 +993,11 @@ export const mongodbAdapter = (
 
 					return res as any;
 				},
-				async count({ model, modelKey = model, where }) {
+				async count({ model, modelKey = model, where, whereExpr }) {
 					retryFieldIndexSetup();
-					const matchStage = where
-						? { $match: convertWhereClause({ where, modelKey }) }
-						: { $match: {} };
+					const matchStage = {
+						$match: toMongoWhere({ where, whereExpr, modelKey }),
+					};
 					const pipeline: any[] = [matchStage, { $count: "total" }];
 
 					const res = await db
@@ -1047,6 +1103,7 @@ export const mongodbAdapter = (
 			adapterId: "mongodb-adapter",
 			adapterName: "MongoDB Adapter",
 			usePlural: config?.usePlural ?? false,
+			supportsCompoundWhere: true,
 			debugLogs: config?.debugLogs ?? false,
 			mapKeysTransformInput: {
 				id: "_id",

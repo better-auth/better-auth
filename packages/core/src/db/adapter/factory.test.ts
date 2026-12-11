@@ -1,8 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import type { BetterAuthOptions } from "../../types";
 import { createAdapterFactory } from "./factory";
-import type { CleanedWhere, CustomAdapter, Where } from "./index";
+import type {
+	CleanedWhere,
+	CleanedWhereExpr,
+	CustomAdapter,
+	Where,
+	WhereExpr,
+} from "./index";
+import { MAX_WHERE_EXPR_DEPTH } from "./where-expr";
 
 function createCustomAdapter(
 	overrides: Partial<CustomAdapter> = {},
@@ -25,15 +32,18 @@ function createCustomAdapter(
 function createTestAdapter({
 	adapter,
 	options = {},
+	config = {},
 }: {
 	adapter: CustomAdapter;
 	options?: BetterAuthOptions;
+	config?: { supportsCompoundWhere?: boolean | undefined };
 }) {
 	return createAdapterFactory<BetterAuthOptions>({
 		config: {
 			adapterId: "test-adapter",
 			adapterName: "Test Adapter",
 			usePlural: true,
+			supportsCompoundWhere: config.supportsCompoundWhere,
 			customTransformInput({ action, data, field }) {
 				if (field === "identifier_text" && typeof data === "string") {
 					return `${data}:${action}`;
@@ -460,12 +470,14 @@ describe("legacy adapter atomic fallbacks", () => {
 			...createCustomAdapter(),
 			consumeOne: undefined,
 			incrementOne: undefined,
-			findOne: async <T>({ where }: { where: CleanedWhere[] }) =>
+			findOne: async <T>({
+				where = [],
+			}: Parameters<CustomAdapter["findOne"]>[0]) =>
 				(db
 					.prepare(
-						`SELECT * FROM verification WHERE ${condition(where)} LIMIT 1`,
+						`SELECT * FROM verification WHERE ${condition(where ?? [])} LIMIT 1`,
 					)
-					.get(...values(where)) ?? null) as T | null,
+					.get(...values(where ?? [])) ?? null) as T | null,
 			deleteMany: async ({ where }: { where: CleanedWhere[] }) =>
 				Number(
 					db
@@ -695,7 +707,7 @@ describe("legacy adapter atomic fallbacks", () => {
 	}) => {
 		const { raw, first, db } = setup(onTestFinished);
 		const read = raw.findOne;
-		raw.findOne = async <T>(args: { where: CleanedWhere[] }) =>
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) =>
 			({
 				...(await read<Record<string, unknown>>(args)),
 				counter: 9007199254740993n,
@@ -722,7 +734,7 @@ describe("legacy adapter atomic fallbacks", () => {
 	}) => {
 		const { raw, first, second, db } = setup(onTestFinished);
 		const find = raw.findOne;
-		raw.findOne = async <T>(args: { where: CleanedWhere[] }) => {
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) => {
 			const row = await find<Record<string, unknown>>(args);
 			if (row?.counter === null) {
 				const { counter: _counter, ...withoutCounter } = row;
@@ -776,7 +788,7 @@ describe("legacy adapter atomic fallbacks", () => {
 		const { raw, first } = setup(onTestFinished);
 		const find = raw.findOne;
 		const time = new Date("2026-01-01T00:00:00Z");
-		raw.findOne = async <T>(args: { where: CleanedWhere[] }) => {
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) => {
 			const row = await find<Record<string, unknown>>(args);
 			return row ? ({ ...row, updatedAt: new Date(time) } as T) : null;
 		};
@@ -808,7 +820,7 @@ describe("legacy adapter atomic fallbacks", () => {
 	}) => {
 		const { raw, first, db } = setup(onTestFinished);
 		const find = raw.findOne;
-		raw.findOne = async <T>(args: { where: CleanedWhere[] }) => {
+		raw.findOne = async <T>(args: Parameters<CustomAdapter["findOne"]>[0]) => {
 			const row = await find<Record<string, unknown>>(args);
 			return row
 				? ({ ...row, metadata: { locale: "en" }, tags: ["test"] } as T)
@@ -955,5 +967,341 @@ describe("legacy adapter atomic fallbacks", () => {
 		expect(
 			await first.incrementOne({ ...missing, increment: { attempts: 1 } }),
 		).toBeNull();
+	});
+});
+
+describe("createAdapterFactory whereExpr", () => {
+	const leaf: WhereExpr = { field: "identifier", value: "token" };
+
+	function nestNot(depth: number, inner: WhereExpr = leaf): WhereExpr {
+		let expr = inner;
+		for (let i = 0; i < depth; i++) {
+			expr = { kind: "NOT", condition: expr };
+		}
+		return expr;
+	}
+
+	it("throws when whereExpr is used without supportsCompoundWhere", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: leaf,
+			}),
+		).rejects.toThrow("supportsCompoundWhere");
+		expect(findMany).not.toHaveBeenCalled();
+	});
+
+	it("throws when both where and whereExpr are passed", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				where: [leaf],
+				whereExpr: leaf,
+			} as never),
+		).rejects.toThrow("not both");
+		expect(findMany).not.toHaveBeenCalled();
+	});
+
+	it("throws when findOne is called without where or whereExpr", async () => {
+		const findOne = vi.fn(async () => null);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findOne }),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findOne({
+				model: "verification",
+			} as never),
+		).rejects.toThrow("requires where or whereExpr");
+		expect(findOne).not.toHaveBeenCalled();
+	});
+
+	it("omits whereExpr on the list path", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+			config: { supportsCompoundWhere: true },
+		});
+		await adapter.findMany({
+			model: "verification",
+			where: [leaf],
+		});
+		expect(findMany).toHaveBeenCalledOnce();
+		const listPayload = findMany.mock.calls[0]?.[0] as
+			| Parameters<CustomAdapter["findMany"]>[0]
+			| undefined;
+		expect(listPayload).toBeDefined();
+		expect(listPayload).not.toHaveProperty("whereExpr");
+		expect(listPayload).toHaveProperty("where");
+	});
+
+	it("omits where on the tree path and rewrites leaves", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+			config: { supportsCompoundWhere: true },
+		});
+		await adapter.findMany({
+			model: "verification",
+			whereExpr: {
+				kind: "AND",
+				conditions: [
+					leaf,
+					{
+						kind: "OR",
+						conditions: [
+							{ field: "identifier", value: "a" },
+							{ field: "identifier", value: "b" },
+						],
+					},
+				],
+			},
+		});
+		expect(findMany).toHaveBeenCalledOnce();
+		const payload = findMany.mock.calls[0]?.[0] as
+			| Parameters<CustomAdapter["findMany"]>[0]
+			| undefined;
+		expect(payload).toBeDefined();
+		expect(payload).not.toHaveProperty("where");
+		expect(payload).toMatchObject({
+			whereExpr: {
+				kind: "AND",
+				conditions: [
+					{
+						field: "identifier_text",
+						value: "token:findMany",
+						operator: "eq",
+						mode: "sensitive",
+					},
+					{
+						kind: "OR",
+						conditions: [
+							{
+								field: "identifier_text",
+								value: "a:findMany",
+								operator: "eq",
+								mode: "sensitive",
+							},
+							{
+								field: "identifier_text",
+								value: "b:findMany",
+								operator: "eq",
+								mode: "sensitive",
+							},
+						],
+					},
+				],
+			},
+		});
+	});
+
+	it("flattens a single-child AND or OR group", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+			config: { supportsCompoundWhere: true },
+		});
+		await adapter.findMany({
+			model: "verification",
+			whereExpr: { kind: "AND", conditions: [leaf] },
+		});
+		const flattened = findMany.mock.calls[0]?.[0] as
+			| Parameters<CustomAdapter["findMany"]>[0]
+			| undefined;
+		expect(flattened?.whereExpr).toEqual({
+			field: "identifier_text",
+			value: "token:findMany",
+			operator: "eq",
+			mode: "sensitive",
+		});
+	});
+
+	it("throws on an empty AND or OR group", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter(),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.count({
+				model: "verification",
+				whereExpr: { kind: "OR", conditions: [] },
+			}),
+		).rejects.toThrow("non-empty conditions");
+	});
+
+	it("throws when depth exceeds the maximum", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: nestNot(MAX_WHERE_EXPR_DEPTH),
+			}),
+		).resolves.toEqual([]);
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: nestNot(MAX_WHERE_EXPR_DEPTH + 1),
+			}),
+		).rejects.toThrow("max depth");
+	});
+
+	it("throws when a leaf includes connector", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter(),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					field: "identifier",
+					value: "token",
+					connector: "AND",
+				} as WhereExpr,
+			}),
+		).rejects.toThrow("connector");
+	});
+
+	it("throws when a group mixes leaf keys", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter(),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					kind: "AND",
+					field: "identifier",
+					value: "token",
+					conditions: [leaf],
+				} as WhereExpr,
+			}),
+		).rejects.toThrow("leaf keys");
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					kind: "OR",
+					value: "token",
+					conditions: [leaf],
+				} as WhereExpr,
+			}),
+		).rejects.toThrow("leaf keys");
+	});
+
+	it("throws when in is not an array", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter(),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					field: "identifier",
+					operator: "in",
+					value: "token",
+				},
+			}),
+		).rejects.toThrow("array");
+	});
+
+	it("wraps a scalar not_in value as a one-element array", async () => {
+		const findMany = vi.fn(
+			async (_args: Parameters<CustomAdapter["findMany"]>[0]) => [],
+		);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ findMany }),
+			config: { supportsCompoundWhere: true },
+		});
+		await adapter.findMany({
+			model: "verification",
+			where: [{ field: "identifier", operator: "not_in", value: "token" }],
+		});
+		const listPayload = findMany.mock.calls[0]?.[0];
+		expect(listPayload?.where?.[0]?.value).toEqual(["token:findMany"]);
+		await adapter.findMany({
+			model: "verification",
+			whereExpr: {
+				field: "identifier",
+				operator: "not_in",
+				value: "token",
+			},
+		});
+		const treePayload = findMany.mock.calls[1]?.[0];
+		expect(
+			treePayload && "whereExpr" in treePayload
+				? treePayload.whereExpr
+				: undefined,
+		).toMatchObject({
+			operator: "not_in",
+			value: ["token:findMany"],
+		});
+	});
+
+	it("throws on an unknown kind", async () => {
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter(),
+			config: { supportsCompoundWhere: true },
+		});
+		await expect(
+			adapter.findMany({
+				model: "verification",
+				whereExpr: {
+					kind: "XOR",
+					conditions: [leaf],
+				} as unknown as WhereExpr,
+			}),
+		).rejects.toThrow("Unknown whereExpr kind");
+	});
+
+	it("types CustomAdapter reads as where or whereExpr, not both", () => {
+		type FindOneArgs = Parameters<CustomAdapter["findOne"]>[0];
+		type ListArgs = Parameters<CustomAdapter["findMany"]>[0];
+		expectTypeOf<{
+			model: string;
+			where: CleanedWhere[];
+			whereExpr: CleanedWhereExpr;
+		}>().not.toMatchTypeOf<FindOneArgs>();
+		expectTypeOf<{
+			model: string;
+			where: CleanedWhere[];
+			whereExpr: CleanedWhereExpr;
+			limit: number;
+		}>().not.toMatchTypeOf<ListArgs>();
+		expectTypeOf<{
+			model: string;
+			whereExpr: CleanedWhereExpr;
+		}>().toMatchTypeOf<FindOneArgs>();
+		expectTypeOf<{
+			model: string;
+			where: CleanedWhere[];
+		}>().toMatchTypeOf<FindOneArgs>();
 	});
 });

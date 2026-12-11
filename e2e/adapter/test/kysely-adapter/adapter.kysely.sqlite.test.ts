@@ -8,6 +8,7 @@ import { Kysely, SqliteDialect } from "kysely";
 import {
 	authFlowTestSuite,
 	caseInsensitiveTestSuite,
+	compoundWhereTestSuite,
 	joinsTestSuite,
 	normalTestSuite,
 	numberIdTestSuite,
@@ -48,6 +49,7 @@ const { execute } = await testAdapter({
 	tests: [
 		normalTestSuite(),
 		transactionsTestSuite(),
+		compoundWhereTestSuite(),
 		authFlowTestSuite(),
 		emailLookupTestSuite(),
 		numberIdTestSuite(),

@@ -7,6 +7,7 @@ import { expect, vi } from "vitest";
 import {
 	authFlowTestSuite,
 	caseInsensitiveTestSuite,
+	compoundWhereTestSuite,
 	joinsTestSuite,
 	normalTestSuite,
 	transactionsTestSuite,
@@ -253,6 +254,7 @@ const { execute } = await testAdapter({
 		normalTestSuite(),
 		authFlowTestSuite(),
 		transactionsTestSuite(),
+		compoundWhereTestSuite(),
 		joinsTestSuite(),
 		caseInsensitiveTestSuite(),
 		updateObjectIdTestSuite(),

@@ -7,6 +7,7 @@ import { drizzle } from "drizzle-orm/better-sqlite3";
 import {
 	authFlowTestSuite,
 	caseInsensitiveTestSuite,
+	compoundWhereTestSuite,
 	joinsTestSuite,
 	normalTestSuite,
 	numberIdTestSuite,
@@ -64,6 +65,7 @@ const { execute } = await testAdapter({
 	tests: [
 		normalTestSuite(),
 		transactionsTestSuite({ disableTests: { ALL: true } }),
+		compoundWhereTestSuite(),
 		authFlowTestSuite(),
 		numberIdTestSuite(),
 		joinsTestSuite(),

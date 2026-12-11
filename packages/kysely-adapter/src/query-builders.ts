@@ -2,17 +2,44 @@ import { sql } from "kysely";
 import type { KyselyDatabaseType } from "./types";
 
 /**
- * Case-insensitive ILIKE/LIKE for pattern matching.
- * Uses ILIKE on PostgreSQL, LOWER()+LIKE on MySQL/SQLite/MSSQL.
+ * Escape `\`, `%`, and `_` so they are literals under `ESCAPE '\'`.
+ * On MSSQL, `[` is also a LIKE wildcard and is escaped the same way.
  */
-export function insensitiveIlike(
+export function escapeLikePattern(
+	value: string | number | boolean | string[] | number[] | Date | null,
+	dbType?: KyselyDatabaseType,
+): string {
+	let escaped = String(value)
+		.replace(/\\/g, "\\\\")
+		.replace(/%/g, "\\%")
+		.replace(/_/g, "\\_");
+	if (dbType === "mssql") {
+		escaped = escaped.replace(/\[/g, "\\[");
+	}
+	return escaped;
+}
+
+/**
+ * LIKE/ILIKE with an explicit backslash escape character so callers can match a
+ * literal `%` or `_`. SQLite has no default LIKE escape, so the ESCAPE clause is
+ * always supplied. The escape character is passed as a bound parameter.
+ *
+ * This does not support MySQL's `NO_BACKSLASH_ESCAPES` sql_mode, under which the
+ * bound backslash is rejected as a two-character ESCAPE argument.
+ */
+export function escapedLike(
 	columnRef: string,
 	pattern: string,
 	dbType?: KyselyDatabaseType,
+	mode: "sensitive" | "insensitive" = "sensitive",
 ) {
-	return dbType === "postgres"
-		? sql`${sql.ref(columnRef)} ILIKE ${pattern}`
-		: sql`LOWER(${sql.ref(columnRef)}) LIKE LOWER(${pattern})`;
+	const escape = "\\";
+	if (mode === "insensitive") {
+		return dbType === "postgres"
+			? sql`${sql.ref(columnRef)} ILIKE ${pattern} ESCAPE ${escape}`
+			: sql`LOWER(${sql.ref(columnRef)}) LIKE LOWER(${pattern}) ESCAPE ${escape}`;
+	}
+	return sql`${sql.ref(columnRef)} LIKE ${pattern} ESCAPE ${escape}`;
 }
 
 /**
