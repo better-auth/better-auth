@@ -176,8 +176,11 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	options,
 	file,
 }) => {
-	const provider: "sqlite" | "postgresql" | "mysql" | "mongodb" =
+	const provider: "sqlite" | "mysql" | "postgresql" | "sqlserver" | "mongodb" =
 		adapter.options?.provider || "postgresql";
+	// These providers store lists and JSON as JSON text in a String column.
+	const storesListAsText =
+		provider === "sqlite" || provider === "mysql" || provider === "sqlserver";
 	const tables = getAuthTables(options);
 	const filePath = file || "./prisma/schema.prisma";
 	// `generate` may pass an absolute path resolved against `--cwd`. Do not
@@ -359,24 +362,20 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					return isOptional ? "DateTime?" : "DateTime";
 				}
 				if (type === "json") {
-					if (provider === "sqlite" || provider === "mysql") {
+					if (storesListAsText) {
 						return isOptional ? "String?" : "String";
 					}
 					return isOptional ? "Json?" : "Json";
 				}
 				if (type === "string[]") {
-					// SQLite and MySQL don't support array of strings, so we use string instead
-					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (provider === "sqlite" || provider === "mysql") {
+					if (storesListAsText) {
 						return isOptional ? "String?" : "String";
 					}
 					return "String[]";
 				}
 				if (type === "number[]") {
-					// SQLite and MySQL don't support array of numbers, so we use int instead
-					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (provider === "sqlite" || provider === "mysql") {
-						return "String";
+					if (storesListAsText) {
+						return isOptional ? "String?" : "String";
 					}
 					return "Int[]";
 				}
@@ -473,6 +472,51 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 								isAlreadyExist.array = fieldTypeParts.isArray || undefined;
 							}
 						}
+						// Earlier versions emitted list and Json fields that SQL Server
+						// rejects, and list literal defaults that text columns reject.
+						// Neither schema validated, so rewriting them loses nothing.
+						if (
+							storesListAsText &&
+							fieldType &&
+							(attr.type === "string[]" ||
+								attr.type === "number[]" ||
+								attr.type === "json")
+						) {
+							if (
+								provider === "sqlserver" &&
+								(isAlreadyExist.array || isAlreadyExist.fieldType === "Json")
+							) {
+								isAlreadyExist.fieldType = "String";
+								isAlreadyExist.array = false;
+								isAlreadyExist.optional =
+									getFieldTypeParts(fieldType).isOptional;
+							}
+							const listLiteralDefault = isAlreadyExist.attributes?.find(
+								(attribute) =>
+									attribute.name === "default" &&
+									attribute.args?.[0]?.value instanceof Object &&
+									"type" in attribute.args[0].value &&
+									attribute.args[0].value.type === "array",
+							);
+							if (
+								listLiteralDefault &&
+								!isAlreadyExist.array &&
+								isAlreadyExist.fieldType === "String" &&
+								Array.isArray(attr.defaultValue)
+							) {
+								isAlreadyExist.attributes = isAlreadyExist.attributes?.filter(
+									(attribute) => attribute !== listLiteralDefault,
+								);
+								if (provider !== "mysql") {
+									builder
+										.model(modelName)
+										.field(fieldName)
+										.attribute(
+											`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+										);
+								}
+							}
+						}
 						if (
 							provider === "mysql" &&
 							(attr.type === "string" || Array.isArray(attr.type)) &&
@@ -538,6 +582,21 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 							fieldBuilder.attribute(
 								`default("${JSON.stringify(jsonArray).replace(/"/g, '\\"')}")`,
 							);
+							continue;
+						}
+
+						// List fields stored as JSON text need a JSON string default.
+						// On MySQL they get none, like plain strings, because MySQL
+						// rejects defaults on TEXT. Better Auth applies it on create.
+						if (
+							(attr.type === "string[]" || attr.type === "number[]") &&
+							storesListAsText
+						) {
+							if (provider !== "mysql") {
+								fieldBuilder.attribute(
+									`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+								);
+							}
 							continue;
 						}
 
