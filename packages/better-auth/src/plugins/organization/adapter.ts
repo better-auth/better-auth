@@ -16,6 +16,7 @@ import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
 import { parseJSON } from "../../client/parser";
+import { getSignedCookie, setCookieCache } from "../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../db";
 import type { Session, User } from "../../types";
 import { getDate } from "../../utils/date";
@@ -686,6 +687,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			data: Omit<MemberInput, "id"> &
 				// Additional fields from the plugin options
 				Record<string, any>,
+			constraints?: {
+				maxMembers?: number | undefined;
+			},
 		) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
 			const inputUserId =
@@ -717,7 +721,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					model: "member",
 					data: {
 						...data,
-						createdAt: new Date(),
+						createdAt: data.createdAt ?? new Date(),
 					},
 				});
 			} catch (error) {
@@ -742,8 +746,13 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				{ field: "organizationId", value: member.organizationId },
 				{ field: "userId", value: member.userId },
 			];
+			const maxMembers =
+				constraints?.maxMembers !== undefined &&
+				Number.isFinite(constraints.maxMembers)
+					? Math.max(0, constraints.maxMembers)
+					: undefined;
 			const reconcile = async (
-				targetAdapter: Pick<DBAdapter, "findMany" | "deleteMany">,
+				targetAdapter: Pick<DBAdapter, "findMany" | "deleteMany" | "count">,
 			) => {
 				if (
 					await hasOtherRow(targetAdapter, {
@@ -761,6 +770,23 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 						"BAD_REQUEST",
 						ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
 					);
+				}
+				if (maxMembers !== undefined) {
+					const count = await targetAdapter.count({
+						model: "member",
+						where: [{ field: "organizationId", value: member.organizationId }],
+					});
+					if (count > maxMembers) {
+						await deleteMemberById(targetAdapter, {
+							memberId: member.id,
+							organizationId: member.organizationId,
+							userId: member.userId,
+						});
+						throw APIError.from(
+							"FORBIDDEN",
+							ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED,
+						);
+					}
 				}
 			};
 			await reconcile(adapter);
@@ -922,6 +948,162 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				},
 			);
 			return session as Session;
+		},
+		clearActiveOrganizationFromSessions: async (
+			userIds: readonly string[],
+			organizationId: string,
+			ctx?: GenericEndpointContext,
+			currentSession?: {
+				session: Session & {
+					activeOrganizationId?: string | null | undefined;
+					activeTeamId?: string | null | undefined;
+				};
+				user: User;
+			} | null,
+			clearAllDatabaseSessions?: boolean,
+		) => {
+			const activeCurrentSession = currentSession ?? ctx?.context.session;
+			const currentToken = activeCurrentSession?.session.token;
+			const currentUser = activeCurrentSession?.user;
+			const clearTeams = Boolean(options?.teams?.enabled);
+			const patch = {
+				activeOrganizationId: null,
+				...(clearTeams ? { activeTeamId: null } : {}),
+			};
+			let refreshedCurrentSession = false;
+
+			const refreshCurrentCookieCache = async (
+				updatedSession: Session & Record<string, unknown>,
+			) => {
+				if (!ctx || !currentUser) {
+					return;
+				}
+				const dontRememberMe = Boolean(
+					await getSignedCookie(
+						ctx,
+						ctx.context.authCookies.dontRememberToken.name,
+					),
+				);
+				await setCookieCache(
+					ctx,
+					{
+						session: updatedSession,
+						user: currentUser,
+					},
+					dontRememberMe,
+				);
+			};
+
+			const clearSessionsSequentially = async (
+				sessions: readonly Session[],
+			) => {
+				// Update sequentially so secondaryStorage active-session index
+				// read-modify-writes cannot race each other.
+				for (const session of sessions) {
+					const orgSession = session as Session & {
+						activeOrganizationId?: string | null | undefined;
+						activeTeamId?: string | null | undefined;
+					};
+					if (orgSession.activeOrganizationId !== organizationId) {
+						continue;
+					}
+					try {
+						const updated = await context.internalAdapter.updateSession(
+							session.token,
+							patch,
+						);
+						if (
+							updated &&
+							ctx &&
+							currentToken &&
+							session.token === currentToken
+						) {
+							refreshedCurrentSession = true;
+							await refreshCurrentCookieCache(updated);
+						}
+					} catch (error) {
+						context.logger.error(
+							"Failed to clear activeOrganizationId on session",
+							{ userId: session.userId, organizationId, error },
+						);
+					}
+				}
+			};
+
+			const uniqueUserIds = [...new Set(userIds)];
+
+			if (
+				clearAllDatabaseSessions &&
+				(!context.options.secondaryStorage ||
+					context.options.session?.storeSessionInDatabase)
+			) {
+				try {
+					const adapter = await getCurrentAdapter(baseAdapter);
+					const matchingSessions = await findAll<Session>(adapter, {
+						model: "session",
+						where: [
+							{ field: "activeOrganizationId", value: organizationId },
+							{ field: "expiresAt", value: new Date(), operator: "gt" },
+						],
+					});
+					await clearSessionsSequentially(matchingSessions);
+				} catch (error) {
+					context.logger.error(
+						"Failed to list organization sessions while clearing activeOrganizationId",
+						{ organizationId, error },
+					);
+				}
+			} else {
+				for (const userId of uniqueUserIds) {
+					let sessions: Session[];
+					try {
+						sessions = await context.internalAdapter.listSessions(userId, {
+							onlyActiveSessions: true,
+						});
+					} catch (error) {
+						context.logger.error(
+							"Failed to list sessions while clearing activeOrganizationId",
+							{ userId, organizationId, error },
+						);
+						continue;
+					}
+					await clearSessionsSequentially(sessions);
+				}
+			}
+
+			if (!refreshedCurrentSession && ctx && activeCurrentSession) {
+				const currentOrgSession = activeCurrentSession.session as Session & {
+					activeOrganizationId?: string | null | undefined;
+					activeTeamId?: string | null | undefined;
+				};
+				if (
+					(clearAllDatabaseSessions ||
+						uniqueUserIds.includes(activeCurrentSession.user.id)) &&
+					currentOrgSession.activeOrganizationId === organizationId
+				) {
+					try {
+						const updated = await context.internalAdapter.updateSession(
+							currentOrgSession.token,
+							patch,
+						);
+						await refreshCurrentCookieCache(
+							updated ?? {
+								...currentOrgSession,
+								...patch,
+							},
+						);
+					} catch (error) {
+						context.logger.error(
+							"Failed to clear activeOrganizationId on current session",
+							{
+								userId: activeCurrentSession.user.id,
+								organizationId,
+								error,
+							},
+						);
+					}
+				}
+			}
 		},
 		findOrganizationById: async (
 			organizationId: string,

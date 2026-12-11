@@ -1,4 +1,6 @@
 import type { GenericEndpointContext, OAuth2Tokens, User } from "better-auth";
+import { isAPIError } from "better-auth/api";
+import type {} from "better-auth/plugins/organization";
 import type { SSOOptions, SSOProvider } from "../types";
 import { domainMatches, parseProviderDomains } from "../utils";
 import type { NormalizedSSOProfile } from "./types";
@@ -44,8 +46,10 @@ type OrganizationAssignmentResult =
 	| "ambiguous-target"
 	| "ineligible-source"
 	| "invitation-pending"
+	| "membership-limit-reached"
 	| "no-target"
 	| "provisioning-disabled"
+	| "rejected"
 	| "unverified-identity";
 
 const VERIFIED_PROVIDER_PAGE_SIZE = 100;
@@ -99,7 +103,8 @@ async function assignOrganization(
 	if (options.provisioningOptions?.disabled) {
 		return "provisioning-disabled";
 	}
-	if (!ctx.context.hasPlugin("organization")) {
+	const organizationPlugin = ctx.context.getPlugin("organization");
+	if (!organizationPlugin) {
 		return "ineligible-source";
 	}
 
@@ -188,15 +193,17 @@ async function assignOrganization(
 		return "already-member";
 	}
 
-	const pendingInvitation = await ctx.context.adapter.findOne({
-		model: "invitation",
-		where: [
-			{ field: "organizationId", value: organizationId },
-			{ field: "email", value: user.email.toLowerCase() },
-			{ field: "status", value: "pending" },
-			{ field: "expiresAt", value: new Date(), operator: "gt" },
-		],
-	});
+	const pendingInvitation = user.email
+		? await ctx.context.adapter.findOne({
+				model: "invitation",
+				where: [
+					{ field: "organizationId", value: organizationId },
+					{ field: "email", value: user.email.toLowerCase() },
+					{ field: "status", value: "pending" },
+					{ field: "expiresAt", value: new Date(), operator: "gt" },
+				],
+			})
+		: null;
 	if (pendingInvitation) {
 		return "invitation-pending";
 	}
@@ -210,18 +217,62 @@ async function assignOrganization(
 			})
 		: options.provisioningOptions?.defaultRole || "member";
 
-	// FIXME(sso-membership-policy): route automatic SSO membership through the
-	// organization plugin's limits, hooks, additional fields, and atomic guard.
-	await ctx.context.adapter.create({
-		model: "member",
-		data: {
-			organizationId,
-			userId: user.id,
-			role,
-			createdAt: new Date(),
-		},
-	});
-	return "assigned";
+	try {
+		await organizationPlugin.endpoints.addMember({
+			context: ctx.context,
+			body: {
+				organizationId,
+				userId: user.id,
+				// addMember accepts custom/dynamic role strings at runtime even when
+				// the default plugin type narrows role to built-in role literals.
+				role: role as "member",
+			},
+		});
+		return "assigned";
+	} catch (error) {
+		if (!isAPIError(error)) {
+			throw error;
+		}
+		const code = error.body?.code;
+		const orgErrors = organizationPlugin.$ERROR_CODES;
+		if (code === orgErrors.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION.code) {
+			return "already-member";
+		}
+		if (code === orgErrors.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED.code) {
+			ctx.context.logger.warn(
+				"Skipped SSO organization provisioning because the organization membership limit was reached",
+				{ organizationId, userId: user.id },
+			);
+			return "membership-limit-reached";
+		}
+		if (code === orgErrors.ORGANIZATION_NOT_FOUND.code) {
+			ctx.context.logger.warn(
+				"Skipped SSO organization provisioning because the target organization was not found",
+				{ organizationId, userId: user.id },
+			);
+			return "no-target";
+		}
+		if (code === "USER_NOT_FOUND") {
+			ctx.context.logger.error(
+				"Skipped SSO organization provisioning because the user was not found",
+				{ organizationId, userId: user.id },
+			);
+			return "ineligible-source";
+		}
+		if (error.statusCode >= 400 && error.statusCode < 500) {
+			ctx.context.logger.warn(
+				"Skipped SSO organization provisioning because member admission was rejected",
+				{
+					organizationId,
+					userId: user.id,
+					code,
+					status: error.status,
+				},
+			);
+			return "rejected";
+		}
+		throw error;
+	}
 }
 
 /**

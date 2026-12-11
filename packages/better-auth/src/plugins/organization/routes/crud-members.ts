@@ -54,12 +54,15 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 		fields: option?.schema?.member?.additionalFields || {},
 		isClientSide: true,
 	});
+	const bodyAdditionalFieldsSchema = option?.organizationHooks?.beforeAddMember
+		? additionalFieldsSchema.partial()
+		: additionalFieldsSchema;
 	return createAuthEndpoint(
 		{
 			method: "POST",
 			body: z.object({
 				...baseMemberSchema.shape,
-				...additionalFieldsSchema.shape,
+				...bodyAdditionalFieldsSchema.shape,
 			}),
 			use: [orgMiddleware],
 			metadata: {
@@ -142,7 +145,7 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				}
 			}
 
-			const membershipLimit = ctx.context.orgOptions?.membershipLimit || 100;
+			const membershipLimit = ctx.context.orgOptions?.membershipLimit ?? 100;
 			const count = await adapter.countMembers({ organizationId: orgId });
 
 			const organization = await adapter.findOrganizationById(orgId);
@@ -169,13 +172,18 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				role: _,
 				userId: __,
 				organizationId: ___,
-				...additionalFields
+				...restBody
 			} = ctx.body;
+			const { teamId: ____, ...additionalFields } =
+				restBody as typeof restBody & {
+					teamId?: string | undefined;
+				};
 
+			const normalizedRole = parseRoles(ctx.body.role);
 			let memberData = {
 				organizationId: orgId,
 				userId: user.id,
-				role: parseRoles(ctx.body.role),
+				role: normalizedRole,
 				createdAt: new Date(),
 				...(additionalFields ? additionalFields : {}),
 			};
@@ -186,21 +194,47 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 					member: {
 						userId: user.id,
 						organizationId: orgId,
-						role: parseRoles(ctx.body.role as string | string[]),
+						role: normalizedRole,
 						...additionalFields,
 					},
 					user,
 					organization,
 				});
 				if (response && typeof response === "object" && "data" in response) {
+					const hookData = response.data as Record<string, unknown> | undefined;
+					const hasHookRole =
+						hookData !== undefined &&
+						"role" in hookData &&
+						hookData.role !== undefined;
 					memberData = {
 						...memberData,
-						...response.data,
+						...hookData,
+						organizationId: orgId,
+						userId: user.id,
+						...(hasHookRole
+							? { role: parseRoles(hookData.role as string | string[]) }
+							: {}),
 					};
 				}
+				const parsedAdditionalFields =
+					additionalFieldsSchema.safeParse(memberData);
+				if (!parsedAdditionalFields.success) {
+					throw APIError.fromStatus("BAD_REQUEST", {
+						code: "VALIDATION_ERROR",
+						message:
+							parsedAdditionalFields.error.issues[0]?.message ??
+							"Invalid member data",
+					});
+				}
+				memberData = {
+					...memberData,
+					...parsedAdditionalFields.data,
+				};
 			}
 
-			const createdMember = await adapter.createMember(memberData);
+			const createdMember = await adapter.createMember(memberData, {
+				maxMembers: limit,
+			});
 
 			if (teamId) {
 				try {
@@ -482,13 +516,12 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 				organizationId,
 				userId: toBeRemovedMember.userId,
 			});
-			if (
-				session.user.id === toBeRemovedMember.userId &&
-				session.session.activeOrganizationId ===
-					toBeRemovedMember.organizationId
-			) {
-				await adapter.setActiveOrganization(session.session.token, null, ctx);
-			}
+			await adapter.clearActiveOrganizationFromSessions(
+				[toBeRemovedMember.userId],
+				organizationId,
+				ctx,
+				session,
+			);
 
 			// Run afterRemoveMember hook
 			if (options?.organizationHooks?.afterRemoveMember) {
@@ -993,9 +1026,12 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 				organizationId: ctx.body.organizationId,
 				userId: session.user.id,
 			});
-			if (session.session.activeOrganizationId === ctx.body.organizationId) {
-				await adapter.setActiveOrganization(session.session.token, null, ctx);
-			}
+			await adapter.clearActiveOrganizationFromSessions(
+				[session.user.id],
+				ctx.body.organizationId,
+				ctx,
+				session,
+			);
 			return ctx.json(member);
 		},
 	);
