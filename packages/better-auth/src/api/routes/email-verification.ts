@@ -12,6 +12,10 @@ import { verifyWithSecrets } from "../../crypto/secrets";
 import { parseUserOutput } from "../../db/schema";
 import type { User } from "../../types";
 import { assertCredentialLinkAuthority } from "../../utils/credential-link";
+import {
+	applyGenericResponseFloor,
+	encodeCallbackURL,
+} from "../../utils/generic-response";
 import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { safeCloneRequest } from "../../utils/request";
 import { originCheck } from "../middlewares";
@@ -60,6 +64,11 @@ export async function sendVerificationEmailFn(
 		);
 	}
 	assertCredentialLinkAuthority(ctx.context);
+	const callbackURL = encodeCallbackURL(
+		ctx.body.callbackURL,
+		"/",
+		BASE_ERROR_CODES.INVALID_CALLBACK_URL,
+	);
 	const token = await createEmailVerificationToken(
 		ctx.context.secret,
 		user.email,
@@ -67,9 +76,6 @@ export async function sendVerificationEmailFn(
 		ctx.context.options.emailVerification?.expiresIn,
 		{ userId: user.id },
 	);
-	const callbackURL = ctx.body.callbackURL
-		? encodeURIComponent(ctx.body.callbackURL)
-		: encodeURIComponent("/");
 	const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
 	// Await directly: `runInBackgroundOrAwait` may defer work or swallow errors (see #8757).
 	// This path only runs once a real unverified user is known, so timing here does not weaken the unauthenticated anti-enumeration behavior above.
@@ -176,6 +182,11 @@ export const sendVerificationEmail = createAuthEndpoint(
 			);
 		}
 		assertCredentialLinkAuthority(ctx.context);
+		encodeCallbackURL(
+			ctx.body.callbackURL,
+			"/",
+			BASE_ERROR_CODES.INVALID_CALLBACK_URL,
+		);
 		const { email } = ctx.body;
 		const session = await getSessionFromCtx(ctx);
 		if (!session) {
@@ -185,31 +196,21 @@ export const sendVerificationEmail = createAuthEndpoint(
 			 * "email found and unverified" (slow external email-send) by
 			 * comparing response times.
 			 */
-			const MINIMUM_MS = 500;
-			const start = Date.now();
-			const user = await ctx.context.internalAdapter.findUserByEmail(email);
-			let error: unknown;
-			if (!user || user.user.emailVerified) {
-				await createEmailVerificationToken(
-					ctx.context.secret,
-					email,
-					undefined,
-					ctx.context.options.emailVerification?.expiresIn,
-				);
-			} else {
-				try {
+			return applyGenericResponseFloor(async () => {
+				const user = await ctx.context.internalAdapter.findUserByEmail(email);
+				if (!user || user.user.emailVerified) {
+					await createEmailVerificationToken(
+						ctx.context.secret,
+						email,
+						undefined,
+						ctx.context.options.emailVerification?.expiresIn,
+					);
+				} else {
 					await sendVerificationEmailFn(ctx, user.user);
-				} catch (e) {
-					error = e;
 				}
-			}
-			const remaining = MINIMUM_MS - (Date.now() - start);
-			if (remaining > 0) {
-				await new Promise((resolve) => setTimeout(resolve, remaining));
-			}
-			if (error) throw error;
-			return ctx.json({
-				status: true,
+				return ctx.json({
+					status: true,
+				});
 			});
 		}
 		if (session?.user.email.toLowerCase() !== email.toLowerCase()) {

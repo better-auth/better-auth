@@ -1566,6 +1566,58 @@ describe("phone number at user creation", () => {
 			phoneNumberVerified: true,
 		});
 	});
+
+	it("rejects phoneNumber identically for new and existing emails in generic sign-up mode", async () => {
+		const { client, testUser } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				plugins: [phoneNumber()],
+			},
+			{
+				clientOptions: {
+					plugins: [phoneNumberClient()],
+				},
+			},
+		);
+
+		const existingRes = await client.signUp.email({
+			email: testUser.email,
+			password: "password123",
+			name: "Existing",
+			phoneNumber: phoneNumberValue,
+		} as any);
+		const newRes = await client.signUp.email({
+			email: "new-phone-generic@test.com",
+			password: "password123",
+			name: "New",
+			phoneNumber: phoneNumberValue,
+		} as any);
+
+		expect(existingRes.error?.code).toBe("PHONE_NUMBER_CANNOT_BE_SET");
+		expect(newRes.error?.code).toBe("PHONE_NUMBER_CANNOT_BE_SET");
+
+		// Empty string phoneNumber normalizes identically across both branches.
+		const newEmpty = await client.signUp.email({
+			email: "empty-phone-generic@test.com",
+			password: "password123",
+			name: "Empty",
+			phoneNumber: "",
+		} as any);
+		const existingEmpty = await client.signUp.email({
+			email: "empty-phone-generic@test.com",
+			password: "password123",
+			name: "Empty",
+			phoneNumber: "",
+		} as any);
+
+		expect(newEmpty.error).toBeNull();
+		expect(existingEmpty.error).toBeNull();
+		expect((newEmpty.data?.user as any)?.phoneNumber).toBeNull();
+		expect((existingEmpty.data?.user as any)?.phoneNumber).toBeNull();
+	});
 });
 
 /**

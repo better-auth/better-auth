@@ -1514,3 +1514,229 @@ describe("sign-up reserved placeholder email guard", async () => {
 		).toBeNull();
 	});
 });
+
+describe("sign-up generic response timing, validation, and normalization", async () => {
+	it("enforces the timing floor across generic sign-up persistence and after-transaction delivery", async () => {
+		const sendVerificationEmail = vi.fn(async () => {});
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "floor-signup@example.com";
+		const startNew = Date.now();
+		await auth.api.signUpEmail({
+			body: { email, password: "password123", name: "Floor User" },
+		});
+		const elapsedNew = Date.now() - startNew;
+
+		const startDuplicate = Date.now();
+		await auth.api.signUpEmail({
+			body: { email, password: "password123", name: "Floor User" },
+		});
+		const elapsedDuplicate = Date.now() - startDuplicate;
+
+		expect(elapsedNew).toBeGreaterThanOrEqual(450);
+		expect(elapsedDuplicate).toBeGreaterThanOrEqual(450);
+		expect(sendVerificationEmail).toHaveBeenCalledTimes(1);
+	});
+
+	it("rejects malformed callbackURL identically for new and existing emails", async () => {
+		const sendVerificationEmail = vi.fn(async () => {});
+		const { auth, testUser } = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				requireEmailVerification: true,
+			},
+			emailVerification: {
+				sendOnSignUp: true,
+				sendVerificationEmail,
+			},
+		});
+		sendVerificationEmail.mockClear();
+		const malformedCallback = "/welcome?\uD800";
+
+		const existingErr = await auth.api
+			.signUpEmail({
+				body: {
+					email: testUser.email,
+					password: "password123",
+					name: "Existing",
+					callbackURL: malformedCallback,
+				},
+			})
+			.catch((e) => e);
+		const newErr = await auth.api
+			.signUpEmail({
+				body: {
+					email: "new-surrogate@example.com",
+					password: "password123",
+					name: "New",
+					callbackURL: malformedCallback,
+				},
+			})
+			.catch((e) => e);
+
+		expect(existingErr?.statusCode).toBe(400);
+		expect(newErr?.statusCode).toBe(400);
+		expect(existingErr?.body?.code).toBe("INVALID_CALLBACK_URL");
+		expect(newErr?.body?.code).toBe("INVALID_CALLBACK_URL");
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail("new-surrogate@example.com"),
+		).toBeNull();
+	});
+
+	it("returns generic response when user.create.before vetoes in generic mode", async () => {
+		const { auth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							async before(user) {
+								if (user.email === "vetoed-generic@example.com") {
+									return false;
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const created = await auth.api.signUpEmail({
+			body: {
+				email: "allowed-generic@example.com",
+				password: "password123",
+				name: "Allowed",
+			},
+		});
+		const vetoed = await auth.api.signUpEmail({
+			body: {
+				email: "vetoed-generic@example.com",
+				password: "password123",
+				name: "Vetoed",
+			},
+		});
+
+		expect(vetoed.token).toBeNull();
+		expect(Object.keys(vetoed.user)).toEqual(Object.keys(created.user));
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail("vetoed-generic@example.com"),
+		).toBeNull();
+	});
+
+	it("recovers from concurrent duplicate-email unique violations in both generic and standard modes", async () => {
+		const onExistingUserSignUp = vi.fn(async () => {});
+		const { auth: genericAuth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: true,
+					onExistingUserSignUp,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const genericCtx = await genericAuth.$context;
+		const genericEmail = "race-generic@example.com";
+		const firstGeneric = await genericAuth.api.signUpEmail({
+			body: {
+				email: genericEmail,
+				password: "password123",
+				name: "Race A",
+			},
+		});
+
+		// Force the second sign-up past the pre-check so SQLite raises a real
+		// unique-constraint violation on createUser, while letting the catch
+		// block's recovery lookup find the committed user.
+		const genericFindSpy = vi
+			.spyOn(genericCtx.internalAdapter, "findUserByEmail")
+			.mockResolvedValueOnce(null);
+		const genericCreateSpy = vi.spyOn(genericCtx.internalAdapter, "createUser");
+		const racedGeneric = await genericAuth.api.signUpEmail({
+			body: {
+				email: genericEmail,
+				password: "password456",
+				name: "Race B",
+			},
+		});
+		genericFindSpy.mockRestore();
+
+		expect(genericCreateSpy).toHaveBeenCalledTimes(1);
+		expect(firstGeneric.token).toBeNull();
+		expect(racedGeneric.token).toBeNull();
+		expect(Object.keys(firstGeneric.user)).toEqual(
+			Object.keys(racedGeneric.user),
+		);
+		expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
+
+		const { auth: standardAuth } = await getTestInstance(
+			{
+				emailAndPassword: {
+					enabled: true,
+					requireEmailVerification: false,
+					autoSignIn: true,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const standardCtx = await standardAuth.$context;
+		const standardEmail = "race-standard@example.com";
+		await standardAuth.api.signUpEmail({
+			body: {
+				email: standardEmail,
+				password: "password123",
+				name: "Race A",
+			},
+		});
+
+		const standardFindSpy = vi
+			.spyOn(standardCtx.internalAdapter, "findUserByEmail")
+			.mockResolvedValueOnce(null);
+		const standardCreateSpy = vi.spyOn(
+			standardCtx.internalAdapter,
+			"createUser",
+		);
+		let racedError: unknown;
+		try {
+			await standardAuth.api.signUpEmail({
+				body: {
+					email: standardEmail,
+					password: "password456",
+					name: "Race B",
+				},
+			});
+		} catch (error) {
+			racedError = error;
+		}
+		standardFindSpy.mockRestore();
+
+		expect(standardCreateSpy).toHaveBeenCalledTimes(1);
+		expect(racedError).toMatchObject({
+			statusCode: 422,
+			body: {
+				code: BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL.code,
+			},
+		});
+	});
+});
