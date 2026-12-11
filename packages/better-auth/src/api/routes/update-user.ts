@@ -56,37 +56,57 @@ const updateUserSessionMiddleware = createAuthMiddleware(async (ctx) => {
 	};
 });
 
+const SUPPRESSED_USER_UPDATE = Symbol("SUPPRESSED_USER_UPDATE");
+
+type UpdatePersistedUserResult =
+	| { status: "vetoed" }
+	| { status: "updated"; user: User };
+
 /**
  * Persists a user update and resolves the committed user row for session-cookie
- * refresh. Rejects hook vetoes and missing rows so unpersisted input is never
- * signed into the cookie cache, re-reads the row on an idempotent 0-row update,
- * and falls back to the post-hook patch only in DB-less stateless mode.
+ * refresh. Distinguishes hook vetoes (and caller-suppressed post-hook patches)
+ * from genuine persistence failures, re-reads the row on an idempotent 0-row
+ * update, and falls back to the post-hook patch only in DB-less stateless mode.
  */
-async function updatePersistedUser(
+async function tryUpdatePersistedUser(
 	ctx: GenericEndpointContext,
 	sessionUser: User,
 	updateData: Record<string, unknown>,
-): Promise<User> {
+	options?: {
+		shouldSuppressWrite?: (data: Record<string, unknown>) => boolean;
+	},
+): Promise<UpdatePersistedUserResult> {
 	let hookPassed = false;
 	let transformedPatch: Record<string, unknown> = updateData;
-	// `updateWithHooks` runs `validateWrite` only after all `update.before` hooks
-	// pass without returning `false`, letting us distinguish a veto from a null
-	// adapter return without altering the `internalAdapter` contract.
-	const user = await ctx.context.internalAdapter.updateUser(
-		sessionUser.id,
-		updateData,
-		{
-			validateWrite(data) {
-				hookPassed = true;
-				transformedPatch = data;
+	let user: User | null;
+	try {
+		// `updateWithHooks` runs `validateWrite` only after all `update.before` hooks
+		// pass without returning `false`, letting us distinguish a veto from a null
+		// adapter return without altering the `internalAdapter` contract.
+		user = await ctx.context.internalAdapter.updateUser(
+			sessionUser.id,
+			updateData,
+			{
+				validateWrite(data) {
+					if (options?.shouldSuppressWrite?.(data)) {
+						throw SUPPRESSED_USER_UPDATE;
+					}
+					hookPassed = true;
+					transformedPatch = data;
+				},
 			},
-		},
-	);
+		);
+	} catch (error) {
+		if (error === SUPPRESSED_USER_UPDATE) {
+			return { status: "vetoed" };
+		}
+		throw error;
+	}
 	if (!hookPassed) {
-		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.FAILED_TO_UPDATE_USER);
+		return { status: "vetoed" };
 	}
 	if (user) {
-		return user;
+		return { status: "updated", user };
 	}
 	if (ctx.context.options.database) {
 		const persistedUser = await ctx.context.internalAdapter.findUserById(
@@ -98,7 +118,7 @@ async function updatePersistedUser(
 				BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
 			);
 		}
-		return persistedUser;
+		return { status: "updated", user: persistedUser };
 	}
 	const sanitizedPatch = Object.fromEntries(
 		Object.entries(transformedPatch).filter(
@@ -106,9 +126,28 @@ async function updatePersistedUser(
 		),
 	);
 	return {
-		...sessionUser,
-		...sanitizedPatch,
+		status: "updated",
+		user: {
+			...sessionUser,
+			...sanitizedPatch,
+		},
 	};
+}
+
+/**
+ * Persists a user update and rejects hook vetoes with `FAILED_TO_UPDATE_USER`
+ * so unpersisted input is never signed into the cookie cache.
+ */
+async function updatePersistedUser(
+	ctx: GenericEndpointContext,
+	sessionUser: User,
+	updateData: Record<string, unknown>,
+): Promise<User> {
+	const result = await tryUpdatePersistedUser(ctx, sessionUser, updateData);
+	if (result.status === "vetoed") {
+		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.FAILED_TO_UPDATE_USER);
+	}
+	return result.user;
 }
 
 export const updateUser = <O extends BetterAuthOptions>() =>
@@ -894,15 +933,36 @@ export const changeEmail = createAuthEndpoint(
 		 * If the email is not verified, we can update the email if the option is enabled
 		 */
 		if (canUpdateWithoutVerification) {
-			const updatedUser = await updatePersistedUser(
+			const currentEmail = ctx.context.session.user.email.toLowerCase();
+			const updateResult = await tryUpdatePersistedUser(
 				ctx,
 				ctx.context.session.user,
 				{ email: newEmail },
+				{
+					shouldSuppressWrite(data) {
+						return (
+							typeof data.email !== "string" ||
+							data.email.toLowerCase() === currentEmail
+						);
+					},
+				},
 			);
-			if (
-				updatedUser.email.toLowerCase() ===
-				ctx.context.session.user.email.toLowerCase()
-			) {
+			if (updateResult.status === "vetoed") {
+				// Simulate token generation to match the existing-email branch
+				await createEmailVerificationToken(
+					ctx.context.secret,
+					ctx.context.session.user.email,
+					newEmail,
+					ctx.context.options.emailVerification?.expiresIn,
+					{ userId: ctx.context.session.user.id },
+				);
+				ctx.context.logger.info("Change email suppressed by database hook");
+				return ctx.json({
+					status: true,
+				});
+			}
+			const updatedUser = updateResult.user;
+			if (updatedUser.email.toLowerCase() === currentEmail) {
 				throw APIError.from(
 					"BAD_REQUEST",
 					BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
