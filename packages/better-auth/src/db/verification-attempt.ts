@@ -179,11 +179,12 @@ async function verifyInDatabase(
 			model: "verification",
 			where: [{ field: "id", value: id }],
 		});
-	// Re-reads a row after a guarded write missed. The write is retried only
-	// when another request changed the attempt count of the same code.
+	// Re-reads a row after a guarded write missed, continuing only while the
+	// same code still lives under this id. Equal-value rereads are preserved so
+	// a caller can retry fresh state after expiry flips or check-only refunds.
 	const reread = async (row: Verification, code: string) => {
 		const current = await findById(row.id);
-		if (!current || current.value === row.value) return null;
+		if (!current) return null;
 		return splitVerificationAttempts(current.value)[0] === code
 			? current
 			: null;
@@ -269,6 +270,7 @@ async function verifyInDatabase(
 				return taken;
 			}
 			current = await reread(target, code);
+			if (current && isExpired(current)) return null;
 		}
 		return null;
 	};
@@ -292,6 +294,7 @@ async function verifyInDatabase(
 	const holdsCode = (verification: Verification) =>
 		splitVerificationAttempts(verification.value)[0] === code;
 	let claimed: Verification;
+	let claimedExpired = false;
 	for (let retry = 0; ; retry++) {
 		const expired = isExpired(row);
 		const [, attempts] = splitVerificationAttempts(row.value);
@@ -300,47 +303,18 @@ async function verifyInDatabase(
 		if (attempts >= allowedAttempts) {
 			return { status: expired ? "invalid" : "exhausted" };
 		}
-		if (expired) {
-			const result = await writeAttempts(row, code, attempts + 1, true);
-			if (result === false) return { status: "vetoed" };
-			if (result) {
-				await invalidateCache();
-				if (!holdsCode(result)) return { status: "superseded" };
-				// A concurrent resend may have extended `expiresAt` on the same code
-				// before this write landed; treat the live row as a normal claim.
-				if (!isExpired(result)) {
-					claimed = result;
-					break;
-				}
-				return (await matches(code))
-					? { status: "expired" }
-					: { status: "invalid" };
-			}
-			const current = retry < retries ? await reread(row, code) : null;
-			if (!current) {
-				return (await matches(code))
-					? { status: "expired" }
-					: { status: "invalid" };
-			}
-			row = current;
-			continue;
-		}
-		const result = await writeAttempts(row, code, attempts + 1);
+		const result = await writeAttempts(row, code, attempts + 1, expired);
 		if (result === false) return { status: "vetoed" };
 		if (result) {
 			claimed = result;
+			claimedExpired = expired && isExpired(result);
 			break;
 		}
-		const current = retry < retries ? await reread(row, code) : null;
+		if (retry >= retries) {
+			return { status: "superseded" };
+		}
+		const current = await reread(row, code);
 		if (!current) {
-			if (isExpired(row)) {
-				if (retry < retries) {
-					continue;
-				}
-				return (await matches(code))
-					? { status: "expired" }
-					: { status: "invalid" };
-			}
 			return { status: "superseded" };
 		}
 		row = current;
@@ -349,6 +323,7 @@ async function verifyInDatabase(
 	if (!holdsCode(claimed)) return { status: "superseded" };
 
 	if (!(await matches(code))) return { status: "invalid" };
+	if (claimedExpired) return { status: "expired" };
 
 	if (!keep) {
 		const taken = await consume(claimed, code);
@@ -374,6 +349,7 @@ async function verifyInDatabase(
 		}
 		const previous: Verification = current;
 		current = await reread(previous, code);
+		if (current && isExpired(current)) return { status: "expired" };
 		if (!current && isExpired(previous)) return { status: "expired" };
 	}
 	return { status: "superseded" };

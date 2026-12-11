@@ -3417,7 +3417,7 @@ describe("email-otp verification rows", () => {
 		});
 
 		expect(codes).toHaveLength(0);
-		expect(stale.error?.code).toBe("OTP_EXPIRED");
+		expect(stale.error?.code).toBe("INVALID_OTP");
 		const latest = await client.signIn.emailOtp({
 			email: body.email,
 			otp: "222222",
