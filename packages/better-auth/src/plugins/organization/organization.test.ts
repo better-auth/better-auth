@@ -2247,6 +2247,128 @@ describe("owner checks past the default findMany limit", () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12053
+ */
+it("lists members and loads full organization in statements of at most 100 bound parameters", async () => {
+	// Cloudflare D1 rejects a statement with more than 100 bound parameters.
+	let trackParameters = false;
+	let maxParameters = 0;
+	const db = new Kysely({
+		dialect: new NodeSqliteDialect({
+			database: new DatabaseSync(":memory:"),
+		}),
+		log(event) {
+			if (!trackParameters) return;
+			maxParameters = Math.max(maxParameters, event.query.parameters.length);
+		},
+	});
+	const options = {
+		baseURL: "http://localhost:3000",
+		secret: "better-auth-secret-that-is-long-enough-for-validation-test",
+		database: { db, type: "sqlite" as const },
+		emailAndPassword: { enabled: true },
+		plugins: [bearer(), organization()],
+	};
+	const { runMigrations } = await getMigrations(options);
+	await runMigrations();
+	const auth = betterAuth(options);
+	const { adapter } = await auth.$context;
+
+	const signedUp = await auth.api.signUpEmail({
+		body: { email: "owner@example.com", password: "password", name: "Owner" },
+	});
+	const headers = new Headers({ authorization: `Bearer ${signedUp.token}` });
+	const org = await auth.api.createOrganization({
+		headers,
+		body: { name: "Organization", slug: "organization" },
+	});
+	const expectedUserIds = [signedUp.user.id];
+	const expectedUsers = new Map<string, { email: string; name: string }>([
+		[signedUp.user.id, { email: "owner@example.com", name: "Owner" }],
+	]);
+	for (let i = 0; i < 104; i++) {
+		const email = `member-${i}@example.com`;
+		const name = `Member ${i}`;
+		const user = await adapter.create<{ id: string }>({
+			model: "user",
+			data: { email, name },
+		});
+		expectedUserIds.push(user.id);
+		expectedUsers.set(user.id, { email, name });
+		await adapter.create({
+			model: "member",
+			data: {
+				organizationId: org.id,
+				userId: user.id,
+				role: "member",
+				createdAt: new Date(Date.UTC(2030, 0, 1, 0, 0, i + 1)),
+			},
+		});
+	}
+
+	maxParameters = 0;
+	trackParameters = true;
+	const listed = await auth.api.listMembers({
+		headers,
+		query: {
+			organizationId: org.id,
+			sortBy: "createdAt",
+			sortDirection: "asc",
+		},
+	});
+	trackParameters = false;
+
+	expect(listed.total).toBe(105);
+	expect(listed.members.map((member) => member.userId)).toEqual(
+		expectedUserIds.slice(0, 100),
+	);
+	for (const member of listed.members) {
+		expect(member.user).toMatchObject({
+			id: member.userId,
+			...expectedUsers.get(member.userId),
+		});
+	}
+	expect(maxParameters).toBeGreaterThan(0);
+	expect(maxParameters).toBeLessThanOrEqual(100);
+
+	maxParameters = 0;
+	trackParameters = true;
+	const defaultFullOrg = await auth.api.getFullOrganization({
+		headers,
+		query: { organizationId: org.id },
+	});
+	trackParameters = false;
+
+	expect(defaultFullOrg?.members).toHaveLength(100);
+	for (const member of defaultFullOrg?.members ?? []) {
+		expect(member.user).toMatchObject({
+			id: member.userId,
+			...expectedUsers.get(member.userId),
+		});
+	}
+	expect(maxParameters).toBeGreaterThan(0);
+	expect(maxParameters).toBeLessThanOrEqual(100);
+
+	maxParameters = 0;
+	trackParameters = true;
+	const expandedFullOrg = await auth.api.getFullOrganization({
+		headers,
+		query: { organizationId: org.id, membersLimit: 105 },
+	});
+	trackParameters = false;
+
+	expect(expandedFullOrg?.members).toHaveLength(105);
+	for (const member of expandedFullOrg?.members ?? []) {
+		expect(member.user).toMatchObject({
+			id: member.userId,
+			...expectedUsers.get(member.userId),
+		});
+	}
+	expect(maxParameters).toBeGreaterThan(0);
+	expect(maxParameters).toBeLessThanOrEqual(100);
+});
+
 describe("cancel pending invitations on re-invite", async () => {
 	const { customFetchImpl, signInWithTestUser } = await getTestInstance({
 		plugins: [
