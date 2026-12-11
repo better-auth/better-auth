@@ -93,7 +93,7 @@ await authClient.signIn.social({
 
 The ID token must include `email` unless a custom `getUserInfo` provides it. An `accessToken` or `refreshToken` sent with it is ignored.
 
-Providers configured with explicit endpoints instead of `discoveryUrl` do not support this path and return `ID_TOKEN_NOT_SUPPORTED`.
+Providers configured with explicit endpoints instead of `discoveryUrl`, or configured with [`idTokenSignedResponseAlg`](#other-provider-configurations), do not support this path and return `ID_TOKEN_NOT_SUPPORTED`.
 
 Set [`disableIdTokenSignIn`](#other-provider-configurations) to `true` on a discovery provider to reject client-submitted ID tokens with `ID_TOKEN_NOT_SUPPORTED` while keeping redirect sign-in and account linking.
 
@@ -223,6 +223,7 @@ interface GenericOAuthConfig {
   ) => string | number | Promise<string | number>;
   discoveryUrl?: string;
   requireIdTokenVerification?: boolean;
+  idTokenSignedResponseAlg?: "HS256" | "HS384" | "HS512";
   authorizationUrl?: string;
   tokenUrl?: string;
   userInfoUrl?: string;
@@ -254,6 +255,28 @@ interface GenericOAuthConfig {
 **discoveryUrl**: (Optional) URL to fetch the provider's OAuth 2.0/OIDC configuration. If provided, endpoints like `authorizationUrl`, `tokenUrl`, and `userInfoUrl` will be auto-discovered at server startup. When the discovery document publishes a `jwks_uri`, `id_token`s returned by the provider are verified against it (signature, issuer, audience, and advertised signing algorithms) before their claims are used; a token that fails verification rejects the sign-in. When an `id_token` uses an algorithm the discovery document did not list, Better Auth reads the document again, at most once every 30 seconds. A provider can therefore move to a newly listed algorithm without an app restart. Discovery providers also bind the `id_token` to the authorization request with a server-generated OIDC `nonce` and reject a callback whose `id_token` does not echo it. Better Auth skips a provider when discovery returns invalid verification metadata, or when discovery leaves no usable authorization endpoint or token exchange after applying explicit endpoints and `getToken`, while keeping other authentication features available. A skipped provider is retried on the next sign-in, callback, or account-linking request that names it, and works again once discovery succeeds. Until then, sign-in and account linking return `PROVIDER_NOT_FOUND`, and callbacks redirect with `error=oauth_provider_not_found`. Explicit endpoints act as a fallback while discovery is temporarily unavailable.
 
 **requireIdTokenVerification**: (Optional) Require discovery to provide a usable issuer and `jwks_uri` before registering the provider. Enable this when `accountSubject` or `getUserInfo` derives identity from ID-token claims. If configured discovery is unavailable or incomplete, Better Auth skips the provider instead of falling back to unverified token decoding. Without `discoveryUrl`, missing verification metadata remains an invalid static configuration and initialization fails. The `microsoftEntraId` helper enables this automatically.
+
+**idTokenSignedResponseAlg**: (Optional) The algorithm (`"HS256"`, `"HS384"`, or `"HS512"`) the provider signs this client's ID tokens with when it uses the client secret as the key. Set it to the client's registered `id_token_signed_response_alg`. Better Auth then verifies ID tokens with `clientSecret`, and every callback must return an ID token.
+
+This option requires `discoveryUrl` and a `clientSecret` of at least 32, 48, or 64 bytes for `HS256`, `HS384`, or `HS512`. Otherwise, initialization fails.
+
+```ts
+genericOAuth({
+  config: [
+    {
+      providerId: "internal-idp",
+      clientId: process.env.IDP_CLIENT_ID!,
+      clientSecret: process.env.IDP_CLIENT_SECRET!,
+      discoveryUrl: "https://idp.example.com/.well-known/openid-configuration",
+      idTokenSignedResponseAlg: "HS256",
+    },
+  ],
+})
+```
+
+<Callout type="warn">
+  Anyone who holds `clientSecret` can create valid ID tokens for this provider. Use this option only for a confidential client registered with that algorithm, and keep `clientSecret` on the server.
+</Callout>
 
 **disableIdTokenNonceBinding**: (Optional) Turn off OIDC `nonce` binding for a discovery provider's `id_token`. Binding is on by default and rejects an `id_token` that does not echo the server-generated `nonce` (OIDC Core 1.0 §3.1.3.7). Set this to `true` only for providers that do not return the `nonce` claim in the authorization-code flow; it removes `id_token` replay protection for the provider.
 
