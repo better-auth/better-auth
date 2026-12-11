@@ -704,6 +704,41 @@ describe("OIDC Discovery", () => {
 	describe("fetchDiscoveryDocument", () => {
 		const mockBetterFetch = betterFetch as ReturnType<typeof vi.fn>;
 
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12691
+		 */
+		it("stops before fetching when the DNS lookup limit is reached", async () => {
+			mockBetterFetch.mockResolvedValueOnce({
+				data: createMockDiscoveryDocument(),
+				error: null,
+			});
+			const pending = Promise.withResolvers<[]>();
+			lookupMock.mockReturnValue(pending.promise);
+			const lookups = Array.from({ length: 16 }, (_, i) =>
+				assertEndpointResolvesPublic(
+					"tokenEndpoint",
+					`https://idp-${i}.example.com/token`,
+					() => false,
+				),
+			);
+
+			try {
+				await vi.waitFor(() => expect(lookupMock).toHaveBeenCalledTimes(16));
+				await expect(
+					fetchDiscoveryDocument(
+						"https://idp.example.com/.well-known/openid-configuration",
+					),
+				).rejects.toMatchObject({
+					code: "discovery_unexpected_error",
+					message: expect.stringContaining("Try again"),
+				});
+				expect(betterFetch).not.toHaveBeenCalled();
+			} finally {
+				pending.resolve([]);
+				await Promise.all(lookups);
+			}
+		});
+
 		it("should fetch and parse valid discovery document", async () => {
 			const expectedDoc = createMockDiscoveryDocument();
 			mockBetterFetch.mockResolvedValueOnce({
