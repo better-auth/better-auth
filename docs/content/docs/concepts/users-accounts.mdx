@@ -556,7 +556,6 @@ Users already signed in can manually link their account to additional social pro
           token: "id_token_from_provider",
           nonce: "nonce_used_for_token", // Optional
           accessToken: "access_token", // Optional, may be required by some providers
-          refreshToken: "refresh_token" // Optional
       }
   });
   ```
@@ -567,7 +566,7 @@ Users already signed in can manually link their account to additional social pro
   * When using a mobile app that handles authentication
   * When implementing custom OAuth flows
 
-  The ID token must be valid and the provider must support ID token verification.
+  The ID token must be valid and the provider must support ID token verification. Client-submitted `refreshToken` values are not stored from ID-token linking, and `accessToken` values are not stored for providers that resolve user info from the ID token alone (such as Generic OAuth and Kakao); use the OAuth redirect flow when Better Auth needs to store provider tokens.
 
   If you want your users to be able to link a social account with a different email address than the user, or if you want to use a provider that does not return email addresses, you will need to enable this in the account linking settings.
 

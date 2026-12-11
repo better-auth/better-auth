@@ -4,10 +4,41 @@ import { findAllPages } from "@better-auth/core/db/internal";
 import * as z from "zod";
 import { APIError } from "../../api";
 import { defaultRoles } from "./access";
-import type { HasPermissionBaseInput } from "./permission";
-import { hasPermissionFn } from "./permission";
+import { ORGANIZATION_ERROR_CODES } from "./error-codes";
+import type {
+	HasPermissionBaseInput,
+	PreparedPermissionCheck,
+} from "./permission";
+import {
+	evaluatePreparedPermission,
+	preparePermissionCheck,
+} from "./permission";
 import { parseRoleList } from "./roles";
 import type { OrganizationRole } from "./schema";
+
+export function throwPermissionCheckError(
+	reason: Exclude<
+		Extract<PreparedPermissionCheck, { ok: false }>["reason"],
+		"missing_permissions"
+	>,
+): never {
+	if (reason === "too_many_roles") {
+		throw APIError.from(
+			"BAD_REQUEST",
+			ORGANIZATION_ERROR_CODES.TOO_MANY_MEMBER_ROLES,
+		);
+	}
+	if (reason === "invalid_permissions") {
+		throw APIError.from(
+			"BAD_REQUEST",
+			ORGANIZATION_ERROR_CODES.INVALID_PERMISSION_REQUEST,
+		);
+	}
+	throw APIError.from(
+		"BAD_REQUEST",
+		ORGANIZATION_ERROR_CODES.PERMISSION_CHECK_LIMIT_EXCEEDED,
+	);
+}
 
 const rolePermissionsSchema = z.record(z.string(), z.array(z.string()));
 
@@ -27,7 +58,10 @@ function canonicalizePermissions(
 	return JSON.stringify(normalized);
 }
 
-type ResolvedRoles = Map<string, Parameters<typeof hasPermissionFn>[1]>;
+type ResolvedRoles = Map<
+	string,
+	Parameters<typeof evaluatePreparedPermission>[2]
+>;
 
 /**
  * Request-scoped role cache, isolated by adapter and organization options before
@@ -76,11 +110,31 @@ export const hasPermission = async (
 	} & HasPermissionBaseInput,
 	ctx: GenericEndpointContext,
 ) => {
-	const staticRoles: Parameters<typeof hasPermissionFn>[1] =
+	const prepared = preparePermissionCheck(input);
+	if (!prepared.ok) {
+		if (prepared.reason === "missing_permissions") {
+			return false;
+		}
+		throwPermissionCheckError(prepared.reason);
+	}
+	if (prepared.roles.length === 0) {
+		return false;
+	}
+	const creatorRole = input.options.creatorRole || "owner";
+	if (
+		input.allowCreatorAllPermissions &&
+		prepared.roles.includes(creatorRole)
+	) {
+		return true;
+	}
+	if (prepared.resourceCount === 0) {
+		return false;
+	}
+
+	const staticRoles: Parameters<typeof evaluatePreparedPermission>[2] =
 		input.options.roles || defaultRoles;
-	const acRoles: Parameters<typeof hasPermissionFn>[1] = {
-		...staticRoles,
-	};
+	const acRoles: Parameters<typeof evaluatePreparedPermission>[2] =
+		Object.assign(Object.create(null), staticRoles);
 	const ac = input.options.ac;
 	if (
 		!ctx ||
@@ -88,7 +142,7 @@ export const hasPermission = async (
 		!input.options.dynamicAccessControl?.enabled ||
 		!ac
 	) {
-		return hasPermissionFn(input, acRoles);
+		return evaluatePreparedPermission(prepared, input, acRoles);
 	}
 
 	const cache = await getRequestScopedRolesCache(ctx, input.options);
@@ -96,7 +150,7 @@ export const hasPermission = async (
 		? cache?.get(input.organizationId)
 		: undefined;
 	if (cached) {
-		return hasPermissionFn(input, cached);
+		return evaluatePreparedPermission(prepared, input, cached);
 	}
 
 	const roles = await findAllPages<
@@ -154,7 +208,7 @@ export const hasPermission = async (
 					role,
 				},
 			);
-			if (staticRoles[role]) {
+			if (Object.hasOwn(staticRoles, role) && staticRoles[role]) {
 				acRoles[role] = staticRoles[role];
 			} else {
 				delete acRoles[role];
@@ -163,17 +217,22 @@ export const hasPermission = async (
 		}
 
 		seenDynamicSignatures.set(role, signature);
-		const merged: Record<string, readonly string[]> = {
-			...staticRoles[role]?.statements,
-		};
+		const staticStatements = Object.hasOwn(staticRoles, role)
+			? staticRoles[role]?.statements
+			: undefined;
+		const merged: Record<string, readonly string[]> = Object.assign(
+			Object.create(null),
+			staticStatements,
+		);
 		for (const [key, actions] of Object.entries(result.data)) {
-			merged[key] = [...new Set([...(merged[key] ?? []), ...actions])];
+			const existing = Object.hasOwn(merged, key) ? merged[key] : undefined;
+			merged[key] = [...new Set([...(existing ?? []), ...actions])];
 		}
 		acRoles[role] = ac.newRole(merged);
 	}
 
 	cache?.set(input.organizationId, acRoles);
-	return hasPermissionFn(input, acRoles);
+	return evaluatePreparedPermission(prepared, input, acRoles);
 };
 
 /**

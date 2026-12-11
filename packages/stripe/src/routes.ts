@@ -9,6 +9,7 @@ import type { Stripe as StripeType } from "stripe";
 import * as z from "zod";
 import { STRIPE_ERROR_CODES } from "./error-codes";
 import {
+	onCheckoutSessionAsyncPaymentFailed,
 	onCheckoutSessionCompleted,
 	onSubscriptionCreated,
 	onSubscriptionDeleted,
@@ -29,9 +30,11 @@ import {
 	findActiveOrTrialingSubscription,
 	getPlanByName,
 	getPlans,
+	getStripeId,
 	hasReferenceEverTrialed,
 	isActiveOrTrialing,
 	isPendingCancel,
+	isTerminalSubscriptionStatus,
 	resolvePlanItem,
 	resolveQuantity,
 } from "./utils";
@@ -499,6 +502,7 @@ export const upgradeSubscription = (options: StripeOptions) => {
 							}
 						}
 
+						let createdNewCustomer = false;
 						if (!stripeCustomer) {
 							stripeCustomer = await client.customers.create({
 								email: user.email,
@@ -511,23 +515,48 @@ export const upgradeSubscription = (options: StripeOptions) => {
 									ctx.body.metadata,
 								),
 							});
+							createdNewCustomer = true;
 						}
 
-						// Update local DB with Stripe customer ID
-						await ctx.context.adapter.update({
+						// Conditionally link so a concurrent background sign-up customer
+						// creation and upgrade do not overwrite each other's customer ID.
+						const linked = await ctx.context.adapter.updateMany({
 							model: "user",
-							update: {
-								stripeCustomerId: stripeCustomer.id,
-							},
 							where: [
 								{
 									field: "id",
 									value: user.id,
 								},
+								{
+									field: "stripeCustomerId",
+									value: null,
+								},
 							],
+							update: {
+								stripeCustomerId: stripeCustomer.id,
+							},
 						});
-
-						customerId = stripeCustomer.id;
+						if (linked === 0) {
+							const latestUser =
+								(await ctx.context.internalAdapter.findUserById(user.id)) as
+									| (User & WithStripeCustomerId)
+									| null;
+							if (
+								latestUser?.stripeCustomerId &&
+								latestUser.stripeCustomerId !== stripeCustomer.id
+							) {
+								if (createdNewCustomer) {
+									await client.customers
+										.del?.(stripeCustomer.id)
+										.catch(() => {});
+								}
+								customerId = latestUser.stripeCustomerId;
+							} else {
+								customerId = stripeCustomer.id;
+							}
+						} else {
+							customerId = stripeCustomer.id;
+						}
 					} catch (e: any) {
 						ctx.context.logger.error(e);
 						throw APIError.from(
@@ -1747,9 +1776,10 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
-			const { subscriptionId } = subscriptionMetadata.get(
-				checkoutSession.metadata,
-			);
+			const checkoutMeta = subscriptionMetadata.get(checkoutSession.metadata);
+			const { subscriptionId } = checkoutMeta;
+			const referenceId =
+				checkoutSession.client_reference_id || checkoutMeta.referenceId;
 			if (!subscriptionId) {
 				ctx.context.logger.warn(
 					`No subscriptionId in checkout session metadata: ${checkoutSession.id}`,
@@ -1773,21 +1803,36 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
-			// Already active or trialing, no need to update
-			if (isActiveOrTrialing(subscription)) {
+			if (referenceId && subscription.referenceId !== referenceId) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			// Already active, trialing, or canceled — do not overwrite
+			if (
+				isActiveOrTrialing(subscription) ||
+				subscription.status === "canceled"
+			) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			const sessionCustomerId = getStripeId(checkoutSession.customer);
+			if (
+				sessionCustomerId &&
+				subscription.stripeCustomerId &&
+				subscription.stripeCustomerId !== sessionCustomerId
+			) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
 
 			// Activate from the subscription this checkout session created, not from
 			// whichever active subscription the customer happens to have.
 			// `subscription` is an expandable field, so it can be an id or an object.
-			const stripeSubscriptionId =
-				typeof checkoutSession.subscription === "string"
-					? checkoutSession.subscription
-					: checkoutSession.subscription?.id;
+			const stripeSubscriptionId = getStripeId(checkoutSession.subscription);
 			if (
 				!stripeSubscriptionId ||
-				checkoutSession.payment_status === "unpaid"
+				checkoutSession.payment_status === "unpaid" ||
+				(subscription.stripeSubscriptionId === stripeSubscriptionId &&
+					isTerminalSubscriptionStatus(subscription.status))
 			) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
 			}
@@ -1803,6 +1848,55 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 				});
 			if (!stripeSubscription) {
 				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			const subCustomerId = getStripeId(stripeSubscription.customer);
+			if (
+				sessionCustomerId &&
+				subCustomerId &&
+				sessionCustomerId !== subCustomerId
+			) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+			const effectiveCustomerId = sessionCustomerId ?? subCustomerId;
+			if (
+				effectiveCustomerId &&
+				subscription.stripeCustomerId &&
+				subscription.stripeCustomerId !== effectiveCustomerId
+			) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			if (
+				stripeSubscription.status === "incomplete" ||
+				isTerminalSubscriptionStatus(stripeSubscription.status)
+			) {
+				throw ctx.redirect(getUrl(ctx, callbackURL));
+			}
+
+			if (
+				subscription.stripeSubscriptionId &&
+				subscription.stripeSubscriptionId !== stripeSubscription.id
+			) {
+				const boundSubscription = await client.subscriptions
+					.retrieve(subscription.stripeSubscriptionId)
+					.catch((error) => {
+						if (error?.code === "resource_missing") {
+							return null;
+						}
+						ctx.context.logger.error(
+							"Error fetching bound subscription from Stripe",
+							error,
+						);
+						throw ctx.redirect(getUrl(ctx, callbackURL));
+					});
+				const canRebind =
+					boundSubscription === null ||
+					isTerminalSubscriptionStatus(boundSubscription.status) ||
+					boundSubscription.status === "incomplete";
+				if (!canRebind) {
+					throw ctx.redirect(getUrl(ctx, callbackURL));
+				}
 			}
 
 			const resolved = await resolvePlanItem(
@@ -1847,12 +1941,16 @@ export const subscriptionSuccess = (options: StripeOptions) => {
 					periodEnd: new Date(subscriptionItem.current_period_end * 1000),
 					periodStart: new Date(subscriptionItem.current_period_start * 1000),
 					stripeSubscriptionId: stripeSubscription.id,
+					updatedAt: new Date(),
 					cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end,
 					cancelAt: stripeSubscription.cancel_at
 						? new Date(stripeSubscription.cancel_at * 1000)
 						: null,
 					canceledAt: stripeSubscription.canceled_at
 						? new Date(stripeSubscription.canceled_at * 1000)
+						: null,
+					endedAt: stripeSubscription.ended_at
+						? new Date(stripeSubscription.ended_at * 1000)
 						: null,
 				},
 				where: [
@@ -2063,7 +2161,12 @@ export const stripeWebhook = (options: StripeOptions) => {
 			try {
 				switch (event.type) {
 					case "checkout.session.completed":
+					case "checkout.session.async_payment_succeeded":
 						await onCheckoutSessionCompleted(ctx, options, event);
+						await options.onEvent?.(event);
+						break;
+					case "checkout.session.async_payment_failed":
+						await onCheckoutSessionAsyncPaymentFailed(ctx, options, event);
 						await options.onEvent?.(event);
 						break;
 					case "customer.subscription.created":

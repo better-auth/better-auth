@@ -86,7 +86,7 @@ export function chunkArray<T>(items: readonly T[]): T[][] {
  *
  * Uses sorted offset pagination rather than generic `id > lastId` keyset
  * cursors because string sort collation and `>` comparison can disagree across
- * adapters (for example `localeCompare` vs UTF-16 `>` in the memory adapter).
+ * adapters.
  * Deduplicates rows shifted forward across page boundaries by concurrent
  * inserts, stops when a page size differs from `pageSize` (treating both short
  * final pages and adapters that ignore `limit` as complete), and throws a

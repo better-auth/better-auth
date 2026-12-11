@@ -227,33 +227,33 @@ describe("Electron", () => {
 	});
 
 	it("/electron/init-oauth-proxy should forward each Set-Cookie from the inner sign-in response as a separate header", async () => {
-		const innerHeaders = new Headers();
-		innerHeaders.append("set-cookie", "first.cookie=one; Path=/; HttpOnly");
-		innerHeaders.append("set-cookie", "second.cookie=two; Path=/; HttpOnly");
-		vi.spyOn(globalThis, "fetch").mockResolvedValue(
-			new Response(
-				JSON.stringify({
-					url: "https://provider.example/oauth/authorize",
-					redirect: true,
-				}),
-				{ status: 200, headers: innerHeaders },
-			),
-		);
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		try {
+			const res = (await (auth.api as any).electronInitOAuthProxy({
+				query: {
+					provider: "google",
+					state: "x",
+					code_challenge: "y",
+					code_challenge_method: "S256",
+				},
+				asResponse: true,
+			})) as Response;
 
-		const res = (await (auth.api as any).electronInitOAuthProxy({
-			query: {
-				provider: "google",
-				state: "x",
-				code_challenge: "y",
-				code_challenge_method: "S256",
-			},
-			asResponse: true,
-		})) as Response;
-
-		const setCookies = res.headers.getSetCookie();
-		expect(setCookies).toHaveLength(2);
-		expect(setCookies[0]).toMatch(/^first\.cookie=one/);
-		expect(setCookies[1]).toMatch(/^second\.cookie=two/);
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(res.status).toBe(302);
+			const setCookies = res.headers.getSetCookie();
+			expect(setCookies.length).toBeGreaterThanOrEqual(2);
+			expect(
+				setCookies.some((cookie) => cookie.startsWith("better-auth.state=")),
+			).toBe(true);
+			expect(
+				setCookies.some((cookie) =>
+					cookie.startsWith("better-auth.transfer_token="),
+				),
+			).toBe(true);
+		} finally {
+			fetchSpy.mockRestore();
+		}
 	});
 
 	it("should exchange token", async ({ setProcessType }) => {
@@ -1550,42 +1550,38 @@ describe("Electron", () => {
 		});
 
 		it("should forward the challenge to sign-in/social without a method param", async () => {
+			let capturedQuery: Record<string, unknown> | undefined;
 			const { auth: proxyAuth } = testUtils({
 				plugins: [electron()],
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						if (ctx.path === "/sign-in/social") {
+							capturedQuery = ctx.query;
+						}
+					}),
+				},
 			});
 			const { runMigrations } = await getMigrations(proxyAuth.options);
 			await runMigrations();
 
-			let capturedUrl: string | null = null;
-			const originalFetch = globalThis.fetch;
-
-			//@ts-expect-error - intentionally mocking fetch
-			globalThis.fetch = async (input: any, init?: any) => {
-				const url =
-					typeof input === "string"
-						? input
-						: input instanceof URL
-							? input.toString()
-							: input.url;
-				if (url.includes("/sign-in/social")) {
-					capturedUrl = url;
-				}
-				return proxyAuth.handler(new Request(url, init));
-			};
+			const fetchSpy = vi.spyOn(globalThis, "fetch");
 			try {
 				const codeChallenge = await s256Challenge("test-verifier");
-				await proxyAuth.handler(
+				const res = await proxyAuth.handler(
 					new Request(
 						`http://localhost:3000/api/auth/electron/init-oauth-proxy?provider=google&state=abc&code_challenge=${encodeURIComponent(codeChallenge)}`,
 						{ method: "GET" },
 					),
 				);
-				expect(capturedUrl).not.toBeNull();
-				const params = new URLSearchParams(new URL(capturedUrl!).search);
-				expect(params.get("code_challenge")).toBe(codeChallenge);
-				expect(params.get("code_challenge_method")).toBeNull();
+				expect(res.status).toBe(302);
+				expect(fetchSpy).not.toHaveBeenCalled();
+				expect(capturedQuery).toEqual({
+					client_id: "electron",
+					code_challenge: codeChallenge,
+					state: "abc",
+				});
 			} finally {
-				globalThis.fetch = originalFetch;
+				fetchSpy.mockRestore();
 			}
 		});
 	});

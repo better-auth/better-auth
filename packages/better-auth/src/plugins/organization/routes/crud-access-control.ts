@@ -1467,8 +1467,8 @@ async function checkIfMemberHasPermission({
 		hasPermission: boolean;
 	}[] = [];
 	const permissionEntries = Object.entries(permission);
-	for await (const [resource, permissions] of permissionEntries) {
-		for await (const perm of permissions) {
+	for (const [resource, permissions] of permissionEntries) {
+		for (const perm of new Set(permissions)) {
 			hasNecessaryPermissions.push({
 				resource: { [resource]: [perm] },
 				hasPermission: await hasPermission(

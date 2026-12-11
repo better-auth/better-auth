@@ -1,7 +1,16 @@
 import { Kysely, MysqlDialect } from "kysely";
 import { createPool } from "mysql2";
 import { createPool as createPromisePool } from "mysql2/promise";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import { verifyOneCodeConcurrently } from "./totp-single-use-suite";
 
 // Its own database, so suites that recreate `better_auth` cannot drop it mid-run.
@@ -33,6 +42,16 @@ describe.for([
 	{ name: "strict", sqlMode: "STRICT_TRANS_TABLES" },
 	{ name: "non-strict", sqlMode: "" },
 ])("TOTP single use on $name MySQL", ({ sqlMode }) => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		// Start of a TOTP step, so both codes the suite sends stay in the window.
+		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	it("accepts a code from only one of several concurrent sign-ins", {
 		timeout: 60_000,
 	}, async () => {

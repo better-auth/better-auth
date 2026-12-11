@@ -69,6 +69,45 @@ import { PACKAGE_VERSION } from "./version";
 
 const SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
 
+function isSCIMRoutePath(path: string | undefined): path is string {
+	return path === "/scim/v2" || path?.startsWith("/scim/v2/") === true;
+}
+
+function resolveSCIMBasePath(ctx: {
+	baseURL?: string;
+	options?: { basePath?: string };
+}): string {
+	if (ctx.baseURL) {
+		try {
+			return new URL(ctx.baseURL).pathname.replace(/\/+$/, "");
+		} catch {
+			// Fall back to options.basePath when ctx.baseURL is not an absolute URL.
+		}
+	}
+	const configured = ctx.options?.basePath ?? "/api/auth";
+	const prefixed = configured.startsWith("/") ? configured : `/${configured}`;
+	return prefixed.replace(/\/+$/, "");
+}
+
+function resolveSCIMRelativeRequestPath(
+	requestUrl: string,
+	ctx: { baseURL?: string; options?: { basePath?: string } },
+): string | undefined {
+	let pathname: string;
+	try {
+		pathname = new URL(requestUrl).pathname;
+	} catch {
+		return undefined;
+	}
+	const basePath = resolveSCIMBasePath(ctx);
+	if (basePath === "") return pathname;
+	if (pathname === basePath) return "/";
+	if (pathname.startsWith(`${basePath}/`)) {
+		return pathname.slice(basePath.length);
+	}
+	return undefined;
+}
+
 const SCIM_PUBLIC_DISCOVERY_PATHS = new Set([
 	"/scim/v2/ServiceProviderConfig",
 	"/scim/v2/Schemas",
@@ -318,8 +357,9 @@ function createSCIMPlugin(options: SCIMOptions) {
 			);
 		},
 		async onRequest(request, ctx) {
-			const path = new URL(request.url).pathname;
-			if (!path.includes("/scim/v2/")) return;
+			if (!isSCIMRoutePath(resolveSCIMRelativeRequestPath(request.url, ctx))) {
+				return;
+			}
 			if (!supportsNativeSCIMTransactions(ctx.adapter)) {
 				return {
 					response: createSCIMErrorResponse(
@@ -404,7 +444,7 @@ function createSCIMPlugin(options: SCIMOptions) {
 		hooks: {
 			before: [
 				{
-					matcher: (context) => context.path?.startsWith("/scim/v2") === true,
+					matcher: (context) => isSCIMRoutePath(context.path),
 					handler: createAuthMiddleware(async (ctx) => {
 						if (!supportsNativeSCIMTransactions(ctx.context.adapter)) {
 							throw createSCIMError("NOT_IMPLEMENTED", {
@@ -544,7 +584,7 @@ function createSCIMPlugin(options: SCIMOptions) {
 			],
 			after: [
 				{
-					matcher: (context) => context.path?.startsWith("/scim/v2") === true,
+					matcher: (context) => isSCIMRoutePath(context.path),
 					handler: createAuthMiddleware(async (ctx) => {
 						ctx.setHeader(SCIM_RESPONSE_MARKER, "1");
 						const returned: unknown = ctx.context.returned;

@@ -420,6 +420,41 @@ const formatMessage = (
 	return `${timestamp} ${level.toUpperCase()} [Better Auth]: ${message}`;
 };
 
+const buildConsoleArgs = (
+	formattedMessage: string,
+	safeArgs: unknown[],
+): [string, ...unknown[]] => {
+	if (safeArgs.length === 0) {
+		return [formattedMessage];
+	}
+
+	// WHATWG/Node console formatters treat argument 0 as a format string when
+	// more arguments follow; Bun also treats any subsequent string followed by
+	// another argument as a format string. The final argument can never consume
+	// another argument.
+	let lastFormatCandidateIndex = -1;
+	for (let i = safeArgs.length - 2; i >= 0; i--) {
+		const arg = safeArgs[i];
+		if (typeof arg === "string" && arg.includes("%")) {
+			lastFormatCandidateIndex = i + 1;
+			break;
+		}
+	}
+	if (lastFormatCandidateIndex === -1 && formattedMessage.includes("%")) {
+		lastFormatCandidateIndex = 0;
+	}
+	if (lastFormatCandidateIndex === -1) {
+		return [formattedMessage, ...safeArgs];
+	}
+
+	const allArgs: [string, ...unknown[]] = [formattedMessage, ...safeArgs];
+	const specifiers: string[] = [];
+	for (let i = 0; i <= lastFormatCandidateIndex; i++) {
+		specifiers.push(typeof allArgs[i] === "string" ? "%s" : "%O");
+	}
+	return [specifiers.join(" "), ...allArgs];
+};
+
 export type InternalLogger = {
 	[K in LogLevel]: (...params: LogHandlerParams) => void;
 } & {
@@ -455,13 +490,14 @@ export const createLogger = (options?: Logger | undefined): InternalLogger => {
 			colorsEnabled,
 		);
 		const safeArgs = args.map(sanitizeLogArgument);
+		const consoleArgs = buildConsoleArgs(formattedMessage, safeArgs);
 
 		if (level === "error") {
-			console.error(formattedMessage, ...safeArgs);
+			console.error(...consoleArgs);
 		} else if (level === "warn") {
-			console.warn(formattedMessage, ...safeArgs);
+			console.warn(...consoleArgs);
 		} else {
-			console.log(formattedMessage, ...safeArgs);
+			console.log(...consoleArgs);
 		}
 	};
 
