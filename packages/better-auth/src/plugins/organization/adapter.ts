@@ -1161,6 +1161,17 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			membersLimit?: number | undefined;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
+			// An explicit `membersLimit` wins, including 0. Otherwise a numeric
+			// `membershipLimit` is the documented default. A function limit is
+			// resolved per user at write time, so the read falls through to the
+			// adapter page size unless the caller passes `membersLimit`.
+			const memberReadLimit =
+				typeof membersLimit === "number" && Number.isFinite(membersLimit)
+					? membersLimit
+					: typeof options?.membershipLimit === "number" &&
+							Number.isFinite(options.membershipLimit)
+						? options.membershipLimit
+						: undefined;
 			const result = await adapter.findOne<
 				InferOrganization<O, false> & {
 					invitation: InferInvitation<O>[];
@@ -1172,7 +1183,8 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				where: [{ field: isSlug ? "slug" : "id", value: organizationId }],
 				join: {
 					invitation: true,
-					member: membersLimit ? { limit: membersLimit } : true,
+					member:
+						memberReadLimit !== undefined ? { limit: memberReadLimit } : true,
 					...(includeTeams ? { team: true } : {}),
 				},
 			});
