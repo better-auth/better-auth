@@ -224,7 +224,10 @@ const createHasPermission = <O extends OrganizationOptions>(options: O) => {
 											description: "The permission to check",
 										},
 									},
-									required: ["permissions"],
+									oneOf: [
+										{ required: ["permissions"] },
+										{ required: ["permission"] },
+									],
 								},
 							},
 						},

@@ -108,8 +108,10 @@ type GetRequired<
 > = F extends { required: false }
 	? z.ZodOptional<z.ZodNullable<Schema>>
 	: IsClientSide extends true
-		? F extends { defaultValue: unknown }
-			? z.ZodOptional<Schema>
+		? F extends { defaultValue: infer D }
+			? undefined extends D
+				? Schema
+				: z.ZodOptional<Schema>
 			: Schema
 		: Schema;
 

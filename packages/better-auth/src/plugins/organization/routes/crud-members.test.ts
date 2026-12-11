@@ -1287,12 +1287,24 @@ describe("membership lifecycle session cleanup and addMember bounds", () => {
 		});
 
 		const results = await Promise.allSettled([firstAdd, secondAdd]);
-		expect(results.some((result) => result.status === "rejected")).toBe(true);
+		const fulfilled = results.filter((result) => result.status === "fulfilled");
+		const rejected = results.filter(
+			(result): result is PromiseRejectedResult => result.status === "rejected",
+		);
+		expect(fulfilled).toHaveLength(1);
+		expect(rejected).toHaveLength(1);
+		expect(rejected[0]?.reason).toMatchObject({
+			status: "FORBIDDEN",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED
+					.code,
+			},
+		});
 
 		const listed = await auth.api.listMembers({
 			query: { organizationId: org!.id },
 			headers,
 		});
-		expect(listed.total).toBeLessThanOrEqual(2);
+		expect(listed.total).toBe(2);
 	});
 });

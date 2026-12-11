@@ -16,7 +16,7 @@ import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
 import { parseJSON } from "../../client/parser";
-import { setSessionCookie } from "../../cookies";
+import { getSignedCookie, setCookieCache } from "../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../db";
 import type { Session, User } from "../../types";
 import { getDate } from "../../utils/date";
@@ -970,61 +970,34 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				activeOrganizationId: null,
 				...(clearTeams ? { activeTeamId: null } : {}),
 			};
-
-			if (
-				clearAllDatabaseSessions &&
-				!context.options.secondaryStorage &&
-				!context.options.databaseHooks?.session?.update
-			) {
-				try {
-					const adapter = await getCurrentAdapter(baseAdapter);
-					await adapter.updateMany({
-						model: "session",
-						where: [{ field: "activeOrganizationId", value: organizationId }],
-						update: patch,
-					});
-				} catch (error) {
-					context.logger.error(
-						"Failed to clear activeOrganizationId on organization sessions",
-						{ organizationId, error },
-					);
-				}
-				if (ctx && activeCurrentSession) {
-					const currentOrgSession = activeCurrentSession.session as Session & {
-						activeOrganizationId?: string | null | undefined;
-						activeTeamId?: string | null | undefined;
-					};
-					if (currentOrgSession.activeOrganizationId === organizationId) {
-						await setSessionCookie(ctx, {
-							session: {
-								...currentOrgSession,
-								...patch,
-							},
-							user: activeCurrentSession.user,
-						});
-					}
-				}
-				return;
-			}
-
-			const uniqueUserIds = [...new Set(userIds)];
 			let refreshedCurrentSession = false;
 
-			for (const userId of uniqueUserIds) {
-				let sessions: Session[];
-				try {
-					sessions = await context.internalAdapter.listSessions(userId, {
-						onlyActiveSessions: true,
-					});
-				} catch (error) {
-					context.logger.error(
-						"Failed to list sessions while clearing activeOrganizationId",
-						{ userId, organizationId, error },
-					);
-					continue;
+			const refreshCurrentCookieCache = async (
+				updatedSession: Session & Record<string, unknown>,
+			) => {
+				if (!ctx || !currentUser) {
+					return;
 				}
+				const dontRememberMe = Boolean(
+					await getSignedCookie(
+						ctx,
+						ctx.context.authCookies.dontRememberToken.name,
+					),
+				);
+				await setCookieCache(
+					ctx,
+					{
+						session: updatedSession,
+						user: currentUser,
+					},
+					dontRememberMe,
+				);
+			};
 
-				// Update sequentially per user so secondaryStorage active-session index
+			const clearSessionsSequentially = async (
+				sessions: readonly Session[],
+			) => {
+				// Update sequentially so secondaryStorage active-session index
 				// read-modify-writes cannot race each other.
 				for (const session of sessions) {
 					const orgSession = session as Session & {
@@ -1043,21 +1016,58 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 							updated &&
 							ctx &&
 							currentToken &&
-							currentUser &&
 							session.token === currentToken
 						) {
 							refreshedCurrentSession = true;
-							await setSessionCookie(ctx, {
-								session: updated,
-								user: currentUser,
-							});
+							await refreshCurrentCookieCache(updated);
 						}
 					} catch (error) {
 						context.logger.error(
 							"Failed to clear activeOrganizationId on session",
-							{ userId, organizationId, error },
+							{ userId: session.userId, organizationId, error },
 						);
 					}
+				}
+			};
+
+			const uniqueUserIds = [...new Set(userIds)];
+
+			if (
+				clearAllDatabaseSessions &&
+				(!context.options.secondaryStorage ||
+					context.options.session?.storeSessionInDatabase)
+			) {
+				try {
+					const adapter = await getCurrentAdapter(baseAdapter);
+					const matchingSessions = await findAll<Session>(adapter, {
+						model: "session",
+						where: [
+							{ field: "activeOrganizationId", value: organizationId },
+							{ field: "expiresAt", value: new Date(), operator: "gt" },
+						],
+					});
+					await clearSessionsSequentially(matchingSessions);
+				} catch (error) {
+					context.logger.error(
+						"Failed to list organization sessions while clearing activeOrganizationId",
+						{ organizationId, error },
+					);
+				}
+			} else {
+				for (const userId of uniqueUserIds) {
+					let sessions: Session[];
+					try {
+						sessions = await context.internalAdapter.listSessions(userId, {
+							onlyActiveSessions: true,
+						});
+					} catch (error) {
+						context.logger.error(
+							"Failed to list sessions while clearing activeOrganizationId",
+							{ userId, organizationId, error },
+						);
+						continue;
+					}
+					await clearSessionsSequentially(sessions);
 				}
 			}
 
@@ -1067,7 +1077,8 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					activeTeamId?: string | null | undefined;
 				};
 				if (
-					uniqueUserIds.includes(activeCurrentSession.user.id) &&
+					(clearAllDatabaseSessions ||
+						uniqueUserIds.includes(activeCurrentSession.user.id)) &&
 					currentOrgSession.activeOrganizationId === organizationId
 				) {
 					try {
@@ -1075,13 +1086,12 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 							currentOrgSession.token,
 							patch,
 						);
-						await setSessionCookie(ctx, {
-							session: updated ?? {
+						await refreshCurrentCookieCache(
+							updated ?? {
 								...currentOrgSession,
 								...patch,
 							},
-							user: activeCurrentSession.user,
-						});
+						);
 					} catch (error) {
 						context.logger.error(
 							"Failed to clear activeOrganizationId on current session",

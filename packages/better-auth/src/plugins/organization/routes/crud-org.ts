@@ -618,8 +618,8 @@ export const deleteOrganization = <O extends OrganizationOptions>(
 				);
 			}
 			const needsPerUserSessionCleanup = Boolean(
-				ctx.context.options.secondaryStorage ||
-					ctx.context.options.databaseHooks?.session?.update,
+				ctx.context.options.secondaryStorage &&
+					!ctx.context.options.session?.storeSessionInDatabase,
 			);
 			let affectedUserIds: string[] = [session.user.id];
 			if (needsPerUserSessionCleanup) {

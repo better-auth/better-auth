@@ -2,9 +2,9 @@ import type { Role, RoleAuthorizeRequest, Statements } from "../access";
 import { parseBoundedRoleList } from "./roles";
 import type { OrganizationOptions } from "./types";
 
-export const MAX_ROLES_PER_CHECK = 64;
-export const MAX_RESOURCES_PER_CHECK = 64;
-export const MAX_ACTIONS_PER_CHECK = 256;
+const MAX_ROLES_PER_CHECK = 64;
+const MAX_RESOURCES_PER_CHECK = 64;
+const MAX_ACTIONS_PER_CHECK = 256;
 
 export type CanonicalPermissionActions =
 	| unknown[]

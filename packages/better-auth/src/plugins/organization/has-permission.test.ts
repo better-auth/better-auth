@@ -8,12 +8,7 @@ import { clientSideHasPermission, organizationClient } from "./client";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
 import { hasPermission } from "./has-permission";
 import { organization } from "./organization";
-import {
-	hasPermissionFn,
-	MAX_ACTIONS_PER_CHECK,
-	MAX_RESOURCES_PER_CHECK,
-	MAX_ROLES_PER_CHECK,
-} from "./permission";
+import { hasPermissionFn } from "./permission";
 import type { OrganizationRole } from "./schema";
 import type { OrganizationOptions } from "./types";
 
@@ -341,10 +336,7 @@ describe("hasPermission canonicalization and bounds", () => {
 
 		const tooManyRoles = [
 			"owner",
-			...Array.from(
-				{ length: MAX_ROLES_PER_CHECK },
-				(_, index) => `role-${index}`,
-			),
+			...Array.from({ length: 64 }, (_, index) => `role-${index}`),
 		].join(",");
 
 		await expect(
@@ -376,7 +368,7 @@ describe("hasPermission canonicalization and bounds", () => {
 		const findManySpy = vi.spyOn(context.adapter, "findMany");
 
 		const tooManyActions = Array.from(
-			{ length: MAX_ACTIONS_PER_CHECK + 1 },
+			{ length: 257 },
 			(_, index) => `action-${index}`,
 		);
 		await expect(
@@ -397,10 +389,7 @@ describe("hasPermission canonicalization and bounds", () => {
 		});
 
 		const tooManyResources = Object.fromEntries(
-			Array.from({ length: MAX_RESOURCES_PER_CHECK + 1 }, (_, index) => [
-				`resource-${index}`,
-				["read"],
-			]),
+			Array.from({ length: 65 }, (_, index) => [`resource-${index}`, ["read"]]),
 		);
 		await expect(
 			hasPermission(
@@ -423,11 +412,11 @@ describe("hasPermission canonicalization and bounds", () => {
 
 	it("fails closed in sync and client-side permission helpers on overflow", () => {
 		const tooManyRoles = Array.from(
-			{ length: MAX_ROLES_PER_CHECK + 1 },
+			{ length: 65 },
 			(_, index) => `role-${index}`,
 		).join(",");
 		const tooManyActions = Array.from(
-			{ length: MAX_ACTIONS_PER_CHECK + 1 },
+			{ length: 257 },
 			(_, index) => `action-${index}`,
 		);
 
@@ -474,7 +463,7 @@ describe("hasPermission canonicalization and bounds", () => {
 		const findOneSpy = vi.spyOn(context.adapter, "findOne");
 
 		const tooManyActions = Array.from(
-			{ length: MAX_ACTIONS_PER_CHECK + 1 },
+			{ length: 257 },
 			(_, index) => `action-${index}`,
 		);
 		const overflowRes = await client.organization.hasPermission({

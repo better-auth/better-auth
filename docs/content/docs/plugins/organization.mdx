@@ -1469,6 +1469,8 @@ const canCreateProjectAndCreateSale =
   Please use the [hasPermission](#access-control-usage) APIs to include checks for any dynamic roles & permissions.
 </Callout>
 
+Each permission check deduplicates the member's roles and requested actions and enforces per-check bounds of up to 64 distinct roles per member, 64 resources, and 256 distinct actions. Server checks that exceed these limits return `400` with `TOO_MANY_MEMBER_ROLES` or `PERMISSION_CHECK_LIMIT_EXCEEDED`, while `checkRolePermission` returns `false`.
+
 ***
 
 ## Dynamic Access Control
