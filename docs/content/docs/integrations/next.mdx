@@ -122,6 +122,8 @@ export const signOut = async () => {
 }
 ```
 
+<Callout type="warn">Rate limiting doesn't apply to `auth.api` calls. If a server action calls an endpoint such as `signInEmail`, `signUpEmail` or `requestPasswordReset`, the built-in limits for that route won't run. Call it from the client instead, or add your own limit in the action. See [Rate Limit](/docs/concepts/rate-limit).</Callout>
+
 ## Auth Protection
 
 In Next.js proxy/middleware, it's recommended to only check for the existence of a session cookie to handle redirection to avoid blocking requests by making API or database calls.
