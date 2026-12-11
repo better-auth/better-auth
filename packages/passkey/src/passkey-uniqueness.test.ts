@@ -322,6 +322,72 @@ describe("passkey credentialID logical uniqueness", () => {
 		expect(sessionsAfterB).toBe(sessionsBeforeB);
 	});
 
+	it("does not map a unique violation from createSession to PREVIOUSLY_REGISTERED", async () => {
+		const store: Record<string, Record<string, unknown>[]> = {
+			user: [],
+			session: [],
+			account: [],
+			verification: [],
+			passkey: [],
+		};
+
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance({
+				database: memoryAdapter(store, { debugLogs: false }),
+				plugins: [
+					passkey({
+						origin: ORIGIN,
+						rpID: RP_ID,
+					}),
+				],
+			});
+
+		const authenticator = await createAuthenticator(RP_ID);
+		const { headers } = await signInWithTestUser();
+		headers.set("origin", ORIGIN);
+
+		const challenge = await registerChallenge(client, cookieSetter, headers);
+		const ctx = await auth.$context;
+
+		// Simulate a non-transactional adapter so the inserted passkey remains
+		// visible when createSession throws an unrelated unique violation.
+		const txSpy = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation(async (cb) => cb(ctx.adapter));
+		const sessionSpy = vi
+			.spyOn(ctx.internalAdapter, "createSession")
+			.mockRejectedValueOnce(
+				Object.assign(
+					new Error("duplicate key value violates unique constraint"),
+					{
+						code: "23505",
+					},
+				),
+			);
+
+		try {
+			const res = await client.$fetch<Passkey, FetchErrorBody>(
+				"/passkey/verify-registration",
+				{
+					method: "POST",
+					headers,
+					body: {
+						createSession: true,
+						response: authenticator.register(challenge, {
+							origin: ORIGIN,
+							userVerified: true,
+						}),
+					},
+				},
+			);
+			expect(res.error?.status).toBe(500);
+			expect(res.error?.code).toBe("FAILED_TO_VERIFY_REGISTRATION");
+		} finally {
+			sessionSpy.mockRestore();
+			txSpy.mockRestore();
+		}
+	});
+
 	it("rejects authentication and step-up when duplicate credentialID rows exist and recovers after deleting one", async () => {
 		const { auth, client, signInWithTestUser, cookieSetter } =
 			await getTestInstance({

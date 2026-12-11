@@ -1304,8 +1304,9 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 				await reconcileRename(adapter, renameRevert);
 
 				if (Object.keys(nonRenameUpdate).length > 0) {
+					let nonRenameUpdated: number;
 					try {
-						await adapter.updateMany({
+						nonRenameUpdated = await adapter.updateMany({
 							model: "organizationRole",
 							where: [
 								{ field: "id", value: role.id },
@@ -1327,6 +1328,22 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 							});
 						} catch {}
 						throw updateError;
+					}
+					if (nonRenameUpdated === 0) {
+						const stillAtTarget = await adapter.findOne<OrganizationRole>({
+							model: "organizationRole",
+							where: [
+								{ field: "id", value: role.id },
+								{ field: "organizationId", value: organizationId },
+								{ field: "role", value: newRoleName },
+							],
+						});
+						if (!stillAtTarget) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+							);
+						}
 					}
 				}
 				if (adapter !== baseAdapter) {

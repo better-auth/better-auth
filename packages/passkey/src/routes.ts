@@ -1361,7 +1361,9 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					}
 				};
 
+				let passkeyInsertUniqueViolation = false;
 				const persistRegistration = async () => {
+					passkeyInsertUniqueViolation = false;
 					const resolvedUser: PasskeyRegistrationUser = {
 						id: userData.id,
 						name: userData.name || userData.id,
@@ -1445,21 +1447,29 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						);
 					}
 					const pubKey = base64.encode(credential.publicKey);
-					const passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
-						model: "passkey",
-						data: {
-							name: resolvedName,
-							userId: targetUserId,
-							credentialID: credential.id,
-							publicKey: pubKey,
-							counter: credential.counter,
-							deviceType: credentialDeviceType,
-							transports: resp.response.transports?.join(",") ?? "",
-							backedUp: credentialBackedUp,
-							createdAt: new Date(),
-							aaguid,
-						},
-					});
+					let passkey: Passkey;
+					try {
+						passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
+							model: "passkey",
+							data: {
+								name: resolvedName,
+								userId: targetUserId,
+								credentialID: credential.id,
+								publicKey: pubKey,
+								counter: credential.counter,
+								deviceType: credentialDeviceType,
+								transports: resp.response.transports?.join(",") ?? "",
+								backedUp: credentialBackedUp,
+								createdAt: new Date(),
+								aaguid,
+							},
+						});
+					} catch (error) {
+						if (isUniqueViolation(error)) {
+							passkeyInsertUniqueViolation = true;
+						}
+						throw error;
+					}
 					if (!passkey) {
 						throw APIError.from(
 							"INTERNAL_SERVER_ERROR",
@@ -1521,7 +1531,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						? await runWithTransaction(ctx.context.adapter, persistRegistration)
 						: await persistRegistration();
 				} catch (error) {
-					if (isUniqueViolation(error)) {
+					if (passkeyInsertUniqueViolation && isUniqueViolation(error)) {
 						// Run the conflict lookup after any transaction opened here has
 						// rolled back and released its connection; if still inside a
 						// caller's outer transaction, query that transaction adapter only.

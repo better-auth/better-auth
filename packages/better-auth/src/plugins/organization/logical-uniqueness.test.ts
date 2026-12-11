@@ -953,6 +953,88 @@ describe("organization dynamic role logical uniqueness", () => {
 		});
 	});
 
+	it("fails updateOrgRole when the renamed row moves before permission updates apply", async () => {
+		const { auth, signInWithTestUser, db } = await getTestInstance({
+			plugins: [
+				organization({
+					ac,
+					roles: acRoles,
+					dynamicAccessControl: { enabled: true },
+				}),
+			],
+		});
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Rename Move Org", slug: "rename-move-org" },
+		});
+
+		const legacyRole = await db.create<{ id: string }>({
+			model: "organizationRole",
+			data: {
+				organizationId: org!.id,
+				role: "legacy",
+				permission: JSON.stringify({ project: ["read"] }),
+				createdAt: new Date("2025-01-01T00:00:00.000Z"),
+			},
+		});
+
+		const ctx = await auth.$context;
+		const originalUpdateMany = ctx.adapter.updateMany.bind(ctx.adapter);
+		let movedConcurrently = false;
+		const spy = vi
+			.spyOn(ctx.adapter, "updateMany")
+			.mockImplementation(async (query) => {
+				if (
+					query.model === "organizationRole" &&
+					"permission" in (query.update as Record<string, unknown>) &&
+					!movedConcurrently
+				) {
+					movedConcurrently = true;
+					await originalUpdateMany({
+						model: "organizationRole",
+						where: [
+							{ field: "id", value: legacyRole.id },
+							{ field: "organizationId", value: org!.id },
+						],
+						update: { role: "moved-elsewhere" },
+					});
+				}
+				return originalUpdateMany(query);
+			});
+
+		try {
+			await expect(
+				auth.api.updateOrgRole({
+					headers,
+					body: {
+						organizationId: org!.id,
+						roleId: legacyRole.id,
+						data: {
+							roleName: "target",
+							permission: { project: ["update"] },
+						},
+					},
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: {
+					code: ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND.code,
+				},
+			});
+		} finally {
+			spy.mockRestore();
+		}
+
+		const stored = await db.findOne<{ role: string; permission: string }>({
+			model: "organizationRole",
+			where: [{ field: "id", value: legacyRole.id }],
+		});
+		expect(stored?.role).toBe("moved-elsewhere");
+		expect(JSON.parse(stored!.permission)).toEqual({ project: ["read"] });
+	});
+
 	it("deletes all pre-existing duplicate role rows on deleteOrgRole by roleId without deleting a concurrently re-created role", async () => {
 		const { auth, signInWithTestUser, db } = await getTestInstance({
 			advanced: { database: { defaultFindManyLimit: 2 } },
