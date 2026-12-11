@@ -502,6 +502,7 @@ export const upgradeSubscription = (options: StripeOptions) => {
 							}
 						}
 
+						let createdNewCustomer = false;
 						if (!stripeCustomer) {
 							stripeCustomer = await client.customers.create({
 								email: user.email,
@@ -514,6 +515,7 @@ export const upgradeSubscription = (options: StripeOptions) => {
 									ctx.body.metadata,
 								),
 							});
+							createdNewCustomer = true;
 						}
 
 						// Conditionally link so a concurrent background sign-up customer
@@ -539,7 +541,19 @@ export const upgradeSubscription = (options: StripeOptions) => {
 								(await ctx.context.internalAdapter.findUserById(user.id)) as
 									| (User & WithStripeCustomerId)
 									| null;
-							customerId = latestUser?.stripeCustomerId || stripeCustomer.id;
+							if (
+								latestUser?.stripeCustomerId &&
+								latestUser.stripeCustomerId !== stripeCustomer.id
+							) {
+								if (createdNewCustomer) {
+									await client.customers
+										.del?.(stripeCustomer.id)
+										.catch(() => {});
+								}
+								customerId = latestUser.stripeCustomerId;
+							} else {
+								customerId = stripeCustomer.id;
+							}
 						} else {
 							customerId = stripeCustomer.id;
 						}

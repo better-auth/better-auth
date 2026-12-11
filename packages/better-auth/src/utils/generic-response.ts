@@ -1,5 +1,3 @@
-import type { AsyncLocalStorage } from "@better-auth/core/async_hooks";
-import { getAsyncLocalStorage } from "@better-auth/core/async_hooks";
 import { APIError } from "@better-auth/core/error";
 
 // Capture timer and monotonic clock references at module load (without invoking
@@ -24,50 +22,28 @@ const defaultClock: GenericResponseFloorClock = {
 		}),
 };
 
-let floorStoragePromise:
-	| Promise<AsyncLocalStorage<boolean> | undefined>
-	| undefined;
-
-function getFloorStorage(): Promise<AsyncLocalStorage<boolean> | undefined> {
-	if (!floorStoragePromise) {
-		floorStoragePromise = getAsyncLocalStorage()
-			.then((ALS) => new ALS<boolean>())
-			.catch(() => {
-				floorStoragePromise = undefined;
-				return undefined;
-			});
-	}
-	return floorStoragePromise;
-}
-
 /**
  * Enforces a minimum response duration across both normal returns and thrown
  * errors so callers cannot distinguish fast and slow branches by wall time.
- * Nested calls within the same async context inherit the outer floor instead
- * of sleeping twice.
  */
 export async function applyGenericResponseFloor<T>(
 	fn: () => Promise<T>,
 	options?: {
-		minimumMs?: number | undefined;
 		clock?: GenericResponseFloorClock | undefined;
 	},
 ): Promise<T> {
-	const storage = await getFloorStorage();
-	if (storage?.getStore() === true) {
-		return fn();
-	}
-	const minimumMs = options?.minimumMs ?? GENERIC_RESPONSE_FLOOR_MS;
 	const clock = options?.clock ?? defaultClock;
 	const start = clock.now();
 	let result!: T;
 	let caught: { error: unknown } | undefined;
 	try {
-		result = storage ? await storage.run(true, fn) : await fn();
+		result = await fn();
 	} catch (error) {
 		caught = { error };
 	}
-	const remaining = Math.ceil(minimumMs - (clock.now() - start));
+	const remaining = Math.ceil(
+		GENERIC_RESPONSE_FLOOR_MS - (clock.now() - start),
+	);
 	if (remaining > 0) {
 		await clock.sleep(remaining);
 	}

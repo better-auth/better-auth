@@ -168,15 +168,17 @@ export async function issueDummyOTP(
 				(await countVerificationAttempts(ctx, existing)) < allowedAttempts
 			) {
 				if (
-					!ctx.context.secondaryStorage ||
-					ctx.context.options.verification?.storeInDatabase
+					ctx.context.secondaryStorage &&
+					!ctx.context.options.verification?.storeInDatabase
 				) {
+					return;
+				}
+				const extended =
 					await ctx.context.internalAdapter.updateVerificationByIdentifier(
 						identifier,
 						{ expiresAt: getDate(opts.expiresIn, "sec") },
 					);
-				}
-				return;
+				if (extended) return;
 			}
 		}
 	}

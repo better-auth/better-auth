@@ -67,20 +67,29 @@ describe("generic-response helpers", () => {
 		expect(fake.sleeps).toEqual([FLOOR_MS - 50]);
 	});
 
-	it("does not double-sleep on nested calls within the same async context", async () => {
-		const fake = createFakeClock(0);
-		const value = await applyGenericResponseFloor(
-			async () => {
-				fake.advance(40);
-				return applyGenericResponseFloor(async () => {
-					fake.advance(60);
-					return "nested";
-				});
-			},
-			{ clock: fake.clock },
-		);
-		expect(value).toBe("nested");
-		expect(fake.sleeps).toEqual([FLOOR_MS - 100]);
+	it("enforces the floor independently for overlapping concurrent requests", async () => {
+		const fakeA = createFakeClock(0);
+		const fakeB = createFakeClock(0);
+		const [resA, resB] = await Promise.all([
+			applyGenericResponseFloor(
+				async () => {
+					fakeA.advance(40);
+					return "a";
+				},
+				{ clock: fakeA.clock },
+			),
+			applyGenericResponseFloor(
+				async () => {
+					fakeB.advance(60);
+					return "b";
+				},
+				{ clock: fakeB.clock },
+			),
+		]);
+		expect(resA).toBe("a");
+		expect(resB).toBe("b");
+		expect(fakeA.sleeps).toEqual([FLOOR_MS - 40]);
+		expect(fakeB.sleeps).toEqual([FLOOR_MS - 60]);
 	});
 
 	it("validates well-formed Unicode including surrogate pairs and rejects lone surrogates", () => {

@@ -36,6 +36,7 @@ declare module "@better-auth/core" {
 
 export const stripe = <O extends StripeOptions>(options: O) => {
 	const client = options.stripeClient;
+	const internalCustomerLinkWrites = new Set<string>();
 
 	const subscriptionEndpoints = {
 		upgradeSubscription: upgradeSubscription(options),
@@ -364,7 +365,25 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 															stripeCustomerId: customerId,
 														},
 													});
-													return updated > 0;
+													if (updated === 0) {
+														return false;
+													}
+													// Refresh secondary-storage sessions and run other
+													// user.update hooks without re-triggering Stripe's
+													// own customers.retrieve sync for this write.
+													const linkKey = `${user.id}:${customerId}`;
+													internalCustomerLinkWrites.add(linkKey);
+													try {
+														await ctx.context.internalAdapter.updateUser(
+															user.id,
+															{
+																stripeCustomerId: customerId,
+															},
+														);
+													} finally {
+														internalCustomerLinkWrites.delete(linkKey);
+													}
+													return true;
 												};
 
 												// If user customer exists, link it to prevent duplicate creation
@@ -417,7 +436,12 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 												);
 												stripeCustomer = await client.customers.create(params);
 												const linked = await linkCustomerId(stripeCustomer.id);
-												if (!linked) return;
+												if (!linked) {
+													await client.customers
+														.del?.(stripeCustomer.id)
+														.catch(() => {});
+													return;
+												}
 												await options.onCustomerCreate?.(
 													{
 														stripeCustomer,
@@ -448,6 +472,14 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 										!user.stripeCustomerId // Only proceed if user has a Stripe customer ID
 									)
 										return;
+
+									if (
+										internalCustomerLinkWrites.has(
+											`${user.id}:${user.stripeCustomerId}`,
+										)
+									) {
+										return;
+									}
 
 									try {
 										// Get the user from the database to check if email actually changed

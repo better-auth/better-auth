@@ -838,7 +838,9 @@ describe("resetPassword when account.create.before vetoes credential creation", 
 			await ctx.internalAdapter.findCredentialAccount(user.id),
 		).not.toBeNull();
 	});
+});
 
+describe("requestPasswordReset generic response timing and validation", () => {
 	it("enforces the generic response timing floor for existing and missing emails", async () => {
 		const { auth, testUser } = await getTestInstance({
 			emailAndPassword: {
