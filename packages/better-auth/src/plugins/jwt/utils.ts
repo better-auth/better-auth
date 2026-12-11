@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { defineRequestState } from "@better-auth/core/context";
 import type { GenerateKeyPairOptions } from "jose";
 import { exportJWK, generateKeyPair } from "jose";
 import { symmetricEncrypt } from "../../crypto";
@@ -48,17 +49,61 @@ export async function generateExportedKeyPair(
 	return { publicWebKey, privateWebKey, alg, cfg };
 }
 
+const requestJwkMintLocks = defineRequestState<Map<string, Promise<void>>>(
+	() => new Map(),
+);
+
+async function withPromiseLock<T>(
+	locks: Map<string, Promise<void>>,
+	key: string,
+	fn: (waited: boolean) => Promise<T>,
+): Promise<T> {
+	const waited = locks.has(key);
+	const previous = locks.get(key) ?? Promise.resolve();
+	let release!: () => void;
+	const current = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const next = previous.catch(() => {}).then(() => current);
+	locks.set(key, next);
+	await previous.catch(() => {});
+	try {
+		return await fn(waited);
+	} finally {
+		release();
+		if (locks.get(key) === next) {
+			locks.delete(key);
+		}
+	}
+}
+
 /**
- * Creates a Jwk on the database
+ * Serializes JWK minting within the current request (e.g. parallel access and
+ * ID token issuance inside one `/oauth2/token` call) without ever awaiting a
+ * promise started by another request.
  *
- * @param ctx
- * @param options
- * @returns
+ * @internal
  */
-export async function createJwk(
+export async function withJwkMintLock<T>(
+	lockKey: string,
+	fn: (waited: boolean) => Promise<T>,
+): Promise<T> {
+	const requestLocks = await requestJwkMintLocks.get().catch(() => null);
+	if (requestLocks) {
+		return await withPromiseLock(requestLocks, lockKey, fn);
+	}
+	return await fn(false);
+}
+
+/**
+ * Generates and encrypts a JWK payload without persisting it.
+ *
+ * @internal
+ */
+export async function buildJwkPayload(
 	ctx: GenericEndpointContext,
 	options?: JwtOptions | undefined,
-) {
+): Promise<Omit<Jwk, "id">> {
 	const { publicWebKey, privateWebKey, alg, cfg } =
 		await generateExportedKeyPair(options);
 
@@ -103,6 +148,53 @@ export async function createJwk(
 			: {}),
 	};
 
+	return jwk;
+}
+
+/**
+ * Mints a new signing key only if no usable key was persisted concurrently.
+ *
+ * @internal
+ */
+export async function mintOrReuseJwk(
+	ctx: GenericEndpointContext,
+	options: JwtOptions | undefined,
+	lockKey: string,
+	findReusable: () => Promise<Jwk | undefined>,
+): Promise<Jwk> {
+	const canRecheck =
+		!options?.adapter?.createJwk || Boolean(options?.adapter?.getJwks);
+	return await withJwkMintLock(lockKey, async (waited) => {
+		if (waited && canRecheck) {
+			const existing = await findReusable();
+			if (existing) {
+				return existing;
+			}
+		}
+		const payload = await buildJwkPayload(ctx, options);
+		if (canRecheck) {
+			const existing = await findReusable();
+			if (existing) {
+				return existing;
+			}
+		}
+		const adapter = getJwksAdapter(ctx.context.adapter, options);
+		return await adapter.createJwk(ctx, payload as Jwk);
+	});
+}
+
+/**
+ * Creates a Jwk on the database
+ *
+ * @param ctx
+ * @param options
+ * @returns
+ */
+export async function createJwk(
+	ctx: GenericEndpointContext,
+	options?: JwtOptions | undefined,
+) {
+	const jwk = await buildJwkPayload(ctx, options);
 	const adapter = getJwksAdapter(ctx.context.adapter, options);
 	const key = await adapter.createJwk(ctx, jwk as Jwk);
 

@@ -1,5 +1,9 @@
 ---
+"@better-auth/core": patch
+"@better-auth/oauth-provider": patch
 "better-auth": patch
 ---
 
-Setting `rotationInterval` on a deployment that already has a signing key for an algorithm the plugin can create now rotates that key at the next signature once it is older than the interval, keeping the retired key published for the grace period. Previously, keys created without an expiry were reused indefinitely. With a custom `adapter`, keys without an expiry are not retired. Retired keys cannot sign during the grace period. Signing requests and OAuth resources that pin the old key with `signingKeyId` fail once it rotates until you update or clear the pin. If `rotationInterval` is already enabled, switch those OAuth resources to `signingAlgorithm` or clear `signingKeyId` before upgrading.
+Enabling `rotationInterval` now rotates existing signing keys when the plugin can create a replacement. Keys without an expiry previously stayed in use indefinitely.
+
+Rotation preserves a key without an expiry when an OAuth resource pins it through `signingKeyId`. Other signers move to a new key. Retired keys remain available for verification during the grace period, and direct `signJWT` requests that pin them can no longer sign. Custom adapters continue to manage their own keys without an expiry.

@@ -525,6 +525,13 @@ export async function dispatchAuthEndpoint(
 			...input.context,
 			returned: undefined,
 			responseHeaders: undefined,
+			newSession: null,
+			setNewSession(session) {
+				internalContext.context.newSession = session;
+				if (this && this !== internalContext.context) {
+					this.newSession = session;
+				}
+			},
 			// A fresh dispatch (shared context) has no session; a resumed dispatch
 			// carries the in-flight request's session through.
 			session: input.context.session ?? null,

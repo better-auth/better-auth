@@ -22,6 +22,11 @@ interface BetterAuthGlobal {
 	 * copy created.
 	 */
 	schemaRegistry?: SchemaRegistry;
+	/**
+	 * Signing-key pin checks keyed by plugin instance, shared across copies of
+	 * `@better-auth/core`. Created on first use by the pin registry.
+	 */
+	signingKeyPinChecks?: WeakMap<object, unknown>;
 }
 
 /**

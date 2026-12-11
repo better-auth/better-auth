@@ -23,6 +23,8 @@ const LEGACY_NULL_ALG_LIMIT = 100;
 
 const NEVER_EXPIRING_KEY_LIMIT = 100;
 
+const GRACE_PERIOD_KEY_LIMIT = 100;
+
 const PUBLISHABLE_KEY_FIELDS = [
 	"id",
 	"publicKey",
@@ -185,6 +187,40 @@ async function findLatestLiveKeyByAlg<T extends PublishableJwk>(
 	return legacyCandidates.find((row) => getKeyAlg(row, options) === alg);
 }
 
+async function findLatestGraceKeyByAlg<T extends PublishableJwk>(
+	adapter: Pick<DBAdapter<BetterAuthOptions>, "findMany">,
+	alg: NonNullable<Jwk["alg"]>,
+	cutoff: Date,
+	now: Date,
+	options: JwtOptions | undefined,
+	select?: string[],
+): Promise<T | undefined> {
+	const selectOption = select ? { select } : {};
+	const graceWhere: Where[] = [
+		{ field: "expiresAt", operator: "gt", value: cutoff },
+		{ field: "expiresAt", operator: "lte", value: now },
+	];
+	const sortBy = { field: "expiresAt", direction: "desc" as const };
+	const [explicit] = await adapter.findMany<T>({
+		model: "jwks",
+		where: [{ field: "alg", value: alg }, ...graceWhere],
+		sortBy,
+		limit: 1,
+		...selectOption,
+	});
+	if (explicit) {
+		return explicit;
+	}
+	const legacyCandidates = await adapter.findMany<T>({
+		model: "jwks",
+		where: [{ field: "alg", operator: "eq", value: null }, ...graceWhere],
+		sortBy,
+		limit: LEGACY_NULL_ALG_LIMIT,
+		...selectOption,
+	});
+	return legacyCandidates.find((row) => getKeyAlg(row, options) === alg);
+}
+
 export const getJwksAdapter = (
 	baseAdapter: DBAdapter<BetterAuthOptions>,
 	options?: JwtOptions,
@@ -213,7 +249,7 @@ export const getJwksAdapter = (
 			if (!warnedPublishedKeysCap) {
 				warnedPublishedKeysCap = true;
 				ctx.context.logger.warn(
-					`/jwks has at least ${MAX_PUBLISHED_KEYS} keys inside the grace period and publishes only the newest ${MAX_PUBLISHED_KEYS}, each configured algorithm's signing key, and the oldest ${NEVER_EXPIRING_KEY_LIMIT} keys without an expiry. To publish every key again, delete keys older than your longest token lifetime, except the newest key per algorithm and keys pinned through oauthResource.signingKeyId.`,
+					`/jwks has at least ${MAX_PUBLISHED_KEYS} keys inside the grace period and publishes only the newest ${MAX_PUBLISHED_KEYS}, each configured algorithm's signing key, active grace-period verification keys, and the oldest ${NEVER_EXPIRING_KEY_LIMIT} keys without an expiry. To publish every key again, delete keys older than your longest token lifetime, except the newest key per algorithm and keys pinned through oauthResource.signingKeyId.`,
 				);
 			}
 
@@ -223,15 +259,24 @@ export const getJwksAdapter = (
 				...(options?.jwks?.keyPairConfigs?.map((c) => c.alg) ?? []),
 			]);
 			const liveAlgsInPage = new Set<JWSAlgorithms>();
+			const graceAlgsInPage = new Set<JWSAlgorithms>();
 			for (const key of keys) {
+				const alg = getKeyAlg(key, options);
 				if (isLiveKey(key, now)) {
-					liveAlgsInPage.add(getKeyAlg(key, options));
+					liveAlgsInPage.add(alg);
+				} else if (key.expiresAt && key.expiresAt > cutoff) {
+					graceAlgsInPage.add(alg);
 				}
 			}
 			const missingAlgs = Array.from(configuredAlgs).filter(
 				(alg) => !liveAlgsInPage.has(alg),
 			);
-			const [algSigners, neverExpiring] = await Promise.all([
+			const graceWhere: Where[] = [
+				{ field: "expiresAt", operator: "gt", value: cutoff },
+				{ field: "expiresAt", operator: "lte", value: now },
+			];
+			const hasGraceWindow = cutoff.getTime() < now.getTime();
+			const [algSigners, neverExpiring, recentGraceKeys] = await Promise.all([
 				Promise.all(
 					missingAlgs.map((alg) =>
 						findLatestLiveKeyByAlg<PublishableJwk>(adapter, alg, now, options, {
@@ -252,10 +297,60 @@ export const getJwksAdapter = (
 					limit: NEVER_EXPIRING_KEY_LIMIT,
 					select,
 				}),
+				// A rotation burst of live keys can fill the main newest-first page
+				// and displace recently retired verification keys still inside the
+				// grace period.
+				hasGraceWindow
+					? adapter.findMany<PublishableJwk>({
+							model: "jwks",
+							where: graceWhere,
+							sortBy: { field: "expiresAt", direction: "desc" },
+							limit: GRACE_PERIOD_KEY_LIMIT,
+							select,
+						})
+					: Promise.resolve([] as PublishableJwk[]),
 			]);
+			let graceKeys = recentGraceKeys;
+			if (hasGraceWindow && recentGraceKeys.length === GRACE_PERIOD_KEY_LIMIT) {
+				for (const key of recentGraceKeys) {
+					graceAlgsInPage.add(getKeyAlg(key, options));
+				}
+				const missingGraceAlgs = Array.from(configuredAlgs).filter(
+					(alg) => !graceAlgsInPage.has(alg),
+				);
+				const [oldestGraceKeys, algGraceKeys] = await Promise.all([
+					adapter.findMany<PublishableJwk>({
+						model: "jwks",
+						where: graceWhere,
+						sortBy: { field: "expiresAt", direction: "asc" },
+						limit: GRACE_PERIOD_KEY_LIMIT,
+						select,
+					}),
+					Promise.all(
+						missingGraceAlgs.map((alg) =>
+							findLatestGraceKeyByAlg<PublishableJwk>(
+								adapter,
+								alg,
+								cutoff,
+								now,
+								options,
+								select,
+							),
+						),
+					),
+				]);
+				graceKeys = [
+					...recentGraceKeys,
+					...oldestGraceKeys,
+					...algGraceKeys.filter(
+						(key): key is PublishableJwk => key !== undefined,
+					),
+				];
+			}
 			const extraKeys = [
 				...algSigners.filter((key): key is PublishableJwk => key !== undefined),
 				...neverExpiring,
+				...graceKeys,
 			];
 			if (extraKeys.length === 0) {
 				return keys;
