@@ -148,6 +148,12 @@ export const memoryAdapter = (
 		lastSerialIds.set(model, max + 1);
 		return max + 1;
 	};
+	const advanceSerialId = (model: string, id: number) => {
+		const current = lastSerialIds.get(model) ?? 0;
+		if (id > current) {
+			lastSerialIds.set(model, id);
+		}
+	};
 
 	/**
 	 * Build an adapter factory whose operations read and write `activeDb`.
@@ -441,9 +447,13 @@ export const memoryAdapter = (
 					create: async ({ model, data }) => {
 						const useNumberId =
 							options.advanced?.database?.generateId === "serial";
-						if (useNumberId && typeof data.id !== "number") {
-							// @ts-expect-error
-							data.id = reserveSerialId(model, activeDb[model]);
+						if (useNumberId) {
+							if (typeof data.id === "number") {
+								advanceSerialId(model, data.id);
+							} else {
+								// @ts-expect-error
+								data.id = reserveSerialId(model, activeDb[model]);
+							}
 						}
 						if (!activeDb[model]) {
 							activeDb[model] = [];

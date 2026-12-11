@@ -889,6 +889,16 @@ export async function consumeClientAssertion(
 			createErr = err;
 		}
 
+		// Recheck expiry before reclaiming or retrying: if this assertion expired
+		// while waiting on a concurrent insert, it must not delete the winning
+		// tombstone and authenticate a second time.
+		if (Date.now() >= expiresAt.getTime()) {
+			throw new APIError("BAD_REQUEST", {
+				error_description: "client assertion has expired",
+				error: "invalid_client",
+			});
+		}
+
 		if (attempt >= 3) {
 			if (await isLiveHolder()) {
 				throw new APIError("BAD_REQUEST", {

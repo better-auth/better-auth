@@ -2347,6 +2347,56 @@ describe("private_key_jwt authentication", async () => {
 			}
 		});
 
+		it("does not reclaim an expired tombstone when the retrying assertion itself has expired", async () => {
+			const instance = await getTestInstance({
+				baseURL: authServerBaseUrl,
+				advanced: { database: { generateId: "serial" } },
+				plugins: [jwt(), oauthProvider(idStrategyOptions)],
+			});
+			const authCtx = await instance.auth.$context;
+			const ctx = { context: authCtx } as GenericEndpointContext;
+			const nowSeconds = Math.floor(Date.now() / 1000);
+			const assertion = {
+				namespace: "private_key_jwt:id-strategy-client",
+				payload: {
+					aud: tokenEndpoint,
+					exp: nowSeconds + 2,
+					jti: crypto.randomUUID(),
+				},
+				expectedAudience: tokenEndpoint,
+			};
+
+			await consumeClientAssertion(ctx, idStrategyOptions, assertion);
+
+			// Simulate a stalled concurrent copy whose initial expiry check ran
+			// before `exp`, then hit a conflict after `exp` had passed.
+			const realNow = Date.now;
+			const create = authCtx.adapter.create.bind(authCtx.adapter);
+			let expiredAfterConflict = false;
+			vi.spyOn(Date, "now").mockImplementation(() =>
+				expiredAfterConflict ? (nowSeconds + 5) * 1000 : realNow(),
+			);
+			vi.spyOn(authCtx.adapter, "create").mockImplementationOnce(
+				async (args) => {
+					try {
+						return await create(args);
+					} catch (err) {
+						expiredAfterConflict = true;
+						throw err;
+					}
+				},
+			);
+
+			await expect(
+				consumeClientAssertion(ctx, idStrategyOptions, assertion),
+			).rejects.toMatchObject({
+				body: {
+					error: "invalid_client",
+					error_description: "client assertion has expired",
+				},
+			});
+		});
+
 		/**
 		 * @see https://github.com/better-auth/better-auth/issues/12071
 		 */

@@ -2108,6 +2108,11 @@ export const createInternalAdapter = (
 								? ("taken" as const)
 								: ("collision" as const);
 						}
+						if (data.expiresAt.getTime() <= Date.now()) {
+							return marker.identifier === storedIdentifier
+								? ("taken" as const)
+								: ("collision" as const);
+						}
 						if ((await reclaimExpiredMarker(markerId)) > 0) {
 							reclaimedAny = true;
 						}

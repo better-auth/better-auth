@@ -639,3 +639,48 @@ it('preserves explicit numeric ids passed with forceAllowId under generateId: "s
 	expect(forced.id).toBe("-42");
 	expect(auto.id).toBe("1");
 });
+
+it("advances the shared serial counter for forced positive ids inside a transaction", async () => {
+	const db: MemoryDB = { widget: [] };
+	const adapter = memoryAdapter(db)({
+		...options,
+		advanced: { database: { generateId: "serial" } },
+	});
+
+	let releaseTx!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		releaseTx = resolve;
+	});
+	let txCreated!: () => void;
+	const createdInTx = new Promise<void>((resolve) => {
+		txCreated = resolve;
+	});
+
+	const txPromise = adapter.transaction(async (trx) => {
+		await trx.create({
+			model: "widget",
+			data: { id: "1", name: "forced-in-tx" },
+			forceAllowId: true,
+		});
+		txCreated();
+		await gate;
+	});
+
+	await createdInTx;
+	const concurrent = (await adapter.create({
+		model: "widget",
+		data: { name: "auto-live" },
+	})) as { id: string };
+	releaseTx();
+	await txPromise;
+
+	expect(concurrent.id).toBe("2");
+	const rows = await adapter.findMany<{ id: string; name: string }>({
+		model: "widget",
+		sortBy: { field: "id", direction: "asc" },
+	});
+	expect(rows.map((r) => ({ id: r.id, name: r.name }))).toEqual([
+		{ id: "1", name: "forced-in-tx" },
+		{ id: "2", name: "auto-live" },
+	]);
+});
