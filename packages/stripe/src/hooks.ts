@@ -947,15 +947,13 @@ export async function onSubscriptionUpdated(
 				);
 				return;
 			}
-			subscriptionUpdated = await ctx.context.adapter.findOne<Subscription>({
-				model: "subscription",
-				where: [
-					{
-						field: "id",
-						value: subscription.id,
-					},
-				],
-			});
+			// Build the callback row directly from what updateMany just committed so a
+			// subsequent concurrent deletion cannot mix a canceled row with an active
+			// stripeSubscription in callbacks.
+			subscriptionUpdated = {
+				...subscription,
+				...updateData,
+			} as Subscription;
 		} else {
 			subscriptionUpdated = await ctx.context.adapter.update<Subscription>({
 				model: "subscription",
