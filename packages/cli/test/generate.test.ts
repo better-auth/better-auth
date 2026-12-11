@@ -3286,9 +3286,13 @@ describe("Prisma scalar list fields by provider", () => {
 				options,
 			});
 
-			expect(schema.code).toMatch(/emptyTags\s+String\s+@default\("\[\]"\)/);
+			expect(schema.code).toMatch(
+				/emptyTags\s+String\s+(?:@db\.NVarChar\(Max\)\s+)?@default\("\[\]"\)/,
+			);
 			expect(schema.code).toContain('@default("[\\"a\\",\\"b\\\\\\"c\\"]")');
-			expect(schema.code).toMatch(/scores\s+String\s+@default\("\[1,2\]"\)/);
+			expect(schema.code).toMatch(
+				/scores\s+String\s+(?:@db\.NVarChar\(Max\)\s+)?@default\("\[1,2\]"\)/,
+			);
 		},
 	);
 
@@ -3358,20 +3362,17 @@ describe("Prisma list and JSON fields from earlier generated schemas", () => {
 	it("replaces sqlserver list and Json fields with String", async () => {
 		const updated = await regenerateFrom("sqlserver", (code) =>
 			code
-				.replace(
-					/(\btags\s+)String\s+@default\([^\n]*\)/,
-					'$1String[] @default(["a", "b"])',
-				)
-				.replace(/(\bscores\s+)String\?/, "$1Int[]")
-				.replace(/(\bsettings\s+)String\?/, "$1Json?"),
+				.replace(/(\btags\s+)String[^\n]*/, '$1String[] @default(["a", "b"])')
+				.replace(/(\bscores\s+)String\?[^\n]*/, "$1Int[]")
+				.replace(/(\bsettings\s+)String\?[^\n]*/, "$1Json?"),
 		);
 
 		expect(updated.overwrite).toBe(true);
 		expect(updated.code).toMatch(
-			/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+			/tags\s+String\s+@db\.NVarChar\(Max\)\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
 		);
-		expect(updated.code).toMatch(/scores\s+String\?/);
-		expect(updated.code).toMatch(/settings\s+String\?/);
+		expect(updated.code).toMatch(/scores\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(updated.code).toMatch(/settings\s+String\?\s+@db\.NVarChar\(Max\)/);
 		expect(updated.code).not.toMatch(/String\[\]|Int\[\]|\bJson\b/);
 	});
 
@@ -3396,5 +3397,140 @@ describe("Prisma list and JSON fields from earlier generated schemas", () => {
 
 		expect(updated.overwrite).toBe(true);
 		expect(updated.code).toMatch(/tags\s+String\s*\n/);
+	});
+});
+
+/**
+ * @see https://learn.microsoft.com/en-us/sql/t-sql/data-types/nchar-and-nvarchar-transact-sql
+ */
+describe("Prisma SQL Server string lengths", () => {
+	const generateSqlServerSchema = () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+			plugins: [compoundIndexPlugin()],
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", defaultValue: [] },
+					settings: { type: "json", required: false },
+				},
+			},
+		};
+		return generatePrismaSchema({
+			file: "sqlserver-lengths.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+	};
+
+	it("emits NVarChar(Max) for unindexed string, list, and JSON fields", async () => {
+		const { code } = await generateSqlServerSchema();
+
+		expect(code).toMatch(/accessToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/refreshToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/idToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/value\s+String\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(
+			/tags\s+String\s+@db\.NVarChar\(Max\)\s+@default\("\[\]"\)/,
+		);
+		expect(code).toMatch(/settings\s+String\?\s+@db\.NVarChar\(Max\)/);
+	});
+
+	it("keeps key, indexed, and sortable fields bounded", async () => {
+		const { code } = await generateSqlServerSchema();
+		const line = (name: string) =>
+			code!.split("\n").find((l) => new RegExp(`^\\s+${name}\\s`).test(l));
+
+		// SQL Server cannot index NVARCHAR(MAX) columns.
+		for (const name of [
+			"id",
+			"email",
+			"userId",
+			"identifier",
+			"name",
+			"connection_id",
+			"external_id",
+			"provisioning_status",
+		]) {
+			expect(line(name)).toBeDefined();
+			expect(line(name)).not.toContain("@db.");
+		}
+	});
+
+	it("leaves an existing bare token field unchanged", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-mssql-bare-"));
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+		};
+		const generate = () =>
+			generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		try {
+			const current = await generate();
+			const earlier = current.code!.replace(
+				/(\baccessToken\s+String\?)\s+@db\.NVarChar\(Max\)/,
+				"$1",
+			);
+			expect(earlier).not.toBe(current.code);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), earlier);
+
+			const updated = await generate();
+			// An empty result means the schema needs no changes.
+			expect(updated.code).toBe("");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
+	it("bounds an existing NVarChar(Max) field when a table index adds it", async () => {
+		const tmpDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "prisma-mssql-index-"),
+		);
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const generate = (indexed: boolean) => {
+			const options: BetterAuthOptions = {
+				database: prismaAdapter({}, { provider: "sqlserver" }),
+				plugins: [
+					{
+						id: "audit",
+						schema: {
+							auditEvent: {
+								fields: {
+									actorId: { type: "string", fieldName: "actor_id" },
+									detail: { type: "string" },
+								},
+								...(indexed ? { indexes: [{ fields: ["actorId"] }] } : {}),
+							},
+						},
+					},
+				],
+			};
+			return generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		};
+		try {
+			const first = await generate(false);
+			expect(first.code).toMatch(/actor_id\s+String\s+@db\.NVarChar\(Max\)/);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), first.code!);
+
+			const updated = await generate(true);
+			expect(updated.code).toMatch(/@@index\(\[actor_id\]/);
+			expect(updated.code).toMatch(/actor_id\s+String\s*\n/);
+			expect(updated.code).toMatch(/detail\s+String\s+@db\.NVarChar\(Max\)/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
 	});
 });
