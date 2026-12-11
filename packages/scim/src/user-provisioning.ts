@@ -1372,22 +1372,20 @@ export function patchSCIMUser(
 							trx,
 							sourceBeforeLock.userId,
 						);
-						if (!sameAsInitial) {
-							await assertSCIMUserReplacementPreconditions(trx, {
-								connectionId: connection.id,
-								source: sourceBeforeLock,
-								email: preLockPatch.primaryEmail,
-								userNameKey: createUserNameKey(
-									connection.id,
-									preLockPatch.userName.toLowerCase(),
-								),
-								externalIdKey: createExternalIdKey(
-									connection.id,
-									preLockPatch.externalId,
-								),
-								subject: subjectBeforeLock,
-							});
-						}
+						await assertSCIMUserReplacementPreconditions(trx, {
+							connectionId: connection.id,
+							source: sourceBeforeLock,
+							email: preLockPatch.primaryEmail,
+							userNameKey: createUserNameKey(
+								connection.id,
+								preLockPatch.userName.toLowerCase(),
+							),
+							externalIdKey: createExternalIdKey(
+								connection.id,
+								preLockPatch.externalId,
+							),
+							subject: subjectBeforeLock,
+						});
 						const updatedAt = new Date();
 						const subject = await identity.acquireSubjectRevision(
 							trx,

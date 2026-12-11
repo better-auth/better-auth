@@ -998,6 +998,48 @@ describe("SCIM User concurrency", () => {
 		expect(transactions).toBe(1);
 		expect(subjectIncrements).toBe(0);
 
+		// 6b. PATCH where a conflicting email commits right before trx starts also fails before locking scimSubject.
+		resetCounters();
+		onNextTransactionStart = () => {
+			const now = new Date();
+			data.user.push({
+				id: "raced-patch-user",
+				name: "Raced Patch User",
+				email: "raced-patch-email@example.com",
+				emailVerified: false,
+				image: null,
+				createdAt: now,
+				updatedAt: now,
+			});
+		};
+		await expect(
+			auth.api.patchSCIMUser({
+				params: { userId: grace.id },
+				body: {
+					schemas: [PATCH_SCHEMA],
+					Operations: [
+						{
+							op: "replace",
+							path: "emails",
+							value: [
+								{
+									value: "raced-patch-email@example.com",
+									type: "work",
+									primary: true,
+								},
+							],
+						},
+					],
+				},
+				headers: headersA,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(1);
+		expect(subjectIncrements).toBe(0);
+
 		// 7. Reprovisioning an inactive User with a colliding userName fails before opening a transaction.
 		await auth.api.patchSCIMUser({
 			params: { userId: grace.id },
