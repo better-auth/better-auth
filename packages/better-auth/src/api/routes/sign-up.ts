@@ -1,7 +1,7 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
-	getCurrentAdapter,
+	getCurrentDBAdapterAsyncLocalStorage,
 	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
@@ -11,6 +11,7 @@ import { generateId } from "@better-auth/core/utils/id";
 import * as z from "zod";
 import { setSessionCookie } from "../../cookies";
 import { parseUserInput } from "../../db";
+import { cleanupRecordWithoutTransaction } from "../../db/cleanup";
 import { buildSyntheticUserOutput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput, User } from "../../types";
 import { assertCredentialLinkAuthority } from "../../utils/credential-link";
@@ -192,6 +193,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 			},
 		},
 		async (ctx) => {
+			const inOuterTransaction = await getCurrentDBAdapterAsyncLocalStorage()
+				.then((storage) => Boolean(storage.getStore()?.isTransactionActive))
+				.catch(() => false);
 			let opaqueVetoResponse:
 				| (() => Promise<{
 						token: null;
@@ -363,6 +367,9 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				 * before the user is created.
 				 */
 				const hash = await ctx.context.password.hash(password);
+				const canReturnOpaqueVeto =
+					shouldReturnGenericDuplicateResponse && !inOuterTransaction;
+				let userHookPassed = false;
 				let createdUser: User | undefined;
 				try {
 					const user = await ctx.context.internalAdapter.createUser(
@@ -374,9 +381,14 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 							emailVerified: false,
 						},
 						{ method: "email-password" },
+						{
+							validateWrite() {
+								userHookPassed = true;
+							},
+						},
 					);
 					if (!user) {
-						if (shouldReturnGenericDuplicateResponse) {
+						if (!userHookPassed && canReturnOpaqueVeto) {
 							opaqueVetoResponse = buildGenericDuplicateResponse;
 							throw OPAQUE_SIGN_UP_VETOED;
 						}
@@ -393,7 +405,7 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						password: hash,
 					});
 					if (!createdAccount) {
-						if (shouldReturnGenericDuplicateResponse) {
+						if (canReturnOpaqueVeto) {
 							opaqueVetoResponse = buildGenericDuplicateResponse;
 							throw OPAQUE_SIGN_UP_VETOED;
 						}
@@ -404,12 +416,11 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 					}
 				} catch (e) {
 					if (createdUser) {
-						await (await getCurrentAdapter(ctx.context.adapter))
-							.delete({
-								model: "user",
-								where: [{ field: "id", value: createdUser.id }],
-							})
-							.catch(() => {});
+						await cleanupRecordWithoutTransaction(
+							ctx.context.adapter,
+							"user",
+							createdUser.id,
+						);
 					}
 					if (e === OPAQUE_SIGN_UP_VETOED) {
 						throw e;
@@ -418,10 +429,13 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						// Under generic-duplicate mode, a gate rejection (403) returns the
 						// same opaque success as an existing email to prevent account
 						// enumeration.
-						if (e.statusCode === 403 && shouldReturnGenericDuplicateResponse) {
+						if (e.statusCode === 403 && canReturnOpaqueVeto) {
 							opaqueVetoResponse = buildGenericDuplicateResponse;
 							throw OPAQUE_SIGN_UP_VETOED;
 						}
+						throw e;
+					}
+					if (createdUser) {
 						throw e;
 					}
 					if (isDevelopment()) {
