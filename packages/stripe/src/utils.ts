@@ -38,6 +38,28 @@ export function isActiveOrTrialing(
 }
 
 /**
+ * Checks if a subscription status is terminal in Stripe (`canceled` or `incomplete_expired`).
+ * @internal
+ */
+export function isTerminalSubscriptionStatus(status: string): boolean {
+	return status === "canceled" || status === "incomplete_expired";
+}
+
+/**
+ * Extract the string ID from a Stripe expandable resource field.
+ * @internal
+ */
+export function getStripeId(
+	value: string | { id: string } | null | undefined,
+): string | undefined {
+	if (!value) return undefined;
+	if (typeof value === "string") return value;
+	return typeof value.id === "string" && value.id.length > 0
+		? value.id
+		: undefined;
+}
+
+/**
  * Load the current active or trialing subscription for a reference without
  * scanning canceled history, which `findMany` would cap at
  * `advanced.database.defaultFindManyLimit`.
