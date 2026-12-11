@@ -1,9 +1,6 @@
 import type { GenerateIdFn, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import {
-	getCurrentAdapter,
-	runWithTransaction,
-} from "@better-auth/core/context";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
@@ -16,12 +13,7 @@ import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
 import { getDate } from "../../../utils/date";
 import { defaultRoles } from "../access/statement";
-import {
-	admitTeamMember,
-	deleteMemberById,
-	getOrgAdapter,
-	removeTeamMemberById,
-} from "../adapter";
+import { createMemberWithTeams, getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import {
@@ -863,8 +855,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					teamAdmissions.push({ teamId, maximumMembersPerTeam });
 				}
 
-				let acquiredTeams: Array<{ teamId: string; teamMemberId: string }> = [];
-				let createdMemberId: string | undefined;
+				let rollbackMembership: (() => Promise<void>) | undefined;
 				const previousActiveOrganizationId =
 					session.session.activeOrganizationId ?? null;
 				const previousActiveTeamId =
@@ -873,50 +864,18 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				let activeTeamUpdated = false;
 				let activeOrgUpdated = false;
 				try {
-					// Complete team admission before creating the organization member so
-					// concurrent requests never observe membership while team capacity can
-					// still reject the acceptance.
-					if (teamAdmissions.length > 0) {
-						await runWithTransaction(ctx.context.adapter, async () => {
-							acquiredTeams = [];
-							for (const { teamId, maximumMembersPerTeam } of teamAdmissions) {
-								const result = await admitTeamMember(ctx.context.adapter, {
-									teamId,
-									userId: session.user.id,
-									maximumMembersPerTeam,
-								});
-								if (result.status === "limitReached") {
-									throw APIError.from(
-										"FORBIDDEN",
-										ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
-									);
-								}
-								if (result.created) {
-									acquiredTeams.push({
-										teamId,
-										teamMemberId: result.member.id,
-									});
-								}
-							}
-						});
-					}
-
-					// Normalize again on accept so invitations stored before roles were trimmed
-					// on create cannot produce a padded member role. Keep createMember outside
-					// the team transaction so PostgreSQL unique-violation conflict lookups do
-					// not run on an aborted transaction.
-					const createdMember = await adapter.createMember(
+					const admission = await createMemberWithTeams<O>(
+						ctx.context,
 						{
 							organizationId: acceptedI.organizationId,
 							userId: session.user.id,
 							role: parseRoles(acceptedI.role),
 							createdAt: new Date(),
 						},
-						{
-							maxMembers: limit,
-						},
+						teamAdmissions,
+						limit,
 					);
-					createdMemberId = createdMember.id;
+					rollbackMembership = admission.rollback;
 
 					let updatedTeamSession:
 						| Awaited<ReturnType<typeof adapter.setActiveTeam>>
@@ -945,7 +904,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 						});
 					}
 
-					return createdMember;
+					return admission.member;
 				} catch (error) {
 					if (activeTeamUpdated) {
 						try {
@@ -965,56 +924,13 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							);
 						} catch {}
 					}
-					// Release team grants before the member can be admitted again.
-					if (acquiredTeams.length > 0) {
+					if (rollbackMembership) {
 						try {
-							const currentAdapter = await getCurrentAdapter(
-								ctx.context.adapter,
-							);
-							for (const { teamId, teamMemberId } of acquiredTeams) {
-								try {
-									await removeTeamMemberById(currentAdapter, {
-										teamMemberId,
-										teamId,
-										userId: session.user.id,
-									});
-								} catch (cleanupError) {
-									ctx.context.logger.error(
-										"Failed to clean up acquired team seat after acceptInvitation failure",
-										{
-											teamId,
-											teamMemberId,
-											userId: session.user.id,
-											error: cleanupError,
-										},
-									);
-								}
-							}
+							await rollbackMembership();
 						} catch (cleanupError) {
 							ctx.context.logger.error(
-								"Failed to resolve adapter for team seat cleanup after acceptInvitation failure",
+								"Failed to undo membership after invitation acceptance failed",
 								{
-									userId: session.user.id,
-									error: cleanupError,
-								},
-							);
-						}
-					}
-					if (createdMemberId) {
-						try {
-							const currentAdapter = await getCurrentAdapter(
-								ctx.context.adapter,
-							);
-							await deleteMemberById(currentAdapter, {
-								memberId: createdMemberId,
-								organizationId: acceptedI.organizationId,
-								userId: session.user.id,
-							});
-						} catch (cleanupError) {
-							ctx.context.logger.error(
-								"Failed to clean up created member after acceptInvitation failure",
-								{
-									memberId: createdMemberId,
 									organizationId: acceptedI.organizationId,
 									userId: session.user.id,
 									error: cleanupError,

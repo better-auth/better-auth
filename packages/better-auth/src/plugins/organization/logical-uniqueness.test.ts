@@ -1,7 +1,7 @@
 import { runWithTransaction } from "@better-auth/core/context";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { getTestInstance } from "better-auth/test";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createAccessControl } from "../access";
 import { defaultStatements } from "./access/statement";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
@@ -397,6 +397,10 @@ describe("organization membership logical uniqueness", () => {
 		);
 
 		const ctx = await auth.$context;
+		const transaction = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation((apply) => apply(ctx.adapter));
+		onTestFinished(() => transaction.mockRestore());
 		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
 		let competingId: string | undefined;
 		const createSpy = vi
@@ -1266,6 +1270,10 @@ describe("organization membership logical uniqueness", () => {
 		);
 
 		const ctx = await auth.$context;
+		const transaction = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation((apply) => apply(ctx.adapter));
+		onTestFinished(() => transaction.mockRestore());
 		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
 		let injectedCompetitor = false;
 		const spy = vi.spyOn(ctx.adapter, "create").mockImplementation((async (
@@ -1505,6 +1513,10 @@ describe("organization membership logical uniqueness", () => {
 		// Case 2: Unauthenticated server addMember with functional maximumMembersPerTeam
 		// rejects with UNAUTHORIZED before writing any member row.
 		const ctx = await auth.$context;
+		const transaction = vi
+			.spyOn(ctx.adapter, "transaction")
+			.mockImplementation((apply) => apply(ctx.adapter));
+		onTestFinished(() => transaction.mockRestore());
 		let sawMemberCreate = false;
 		const originalCreate = ctx.adapter.create.bind(ctx.adapter);
 		const createSpy = vi

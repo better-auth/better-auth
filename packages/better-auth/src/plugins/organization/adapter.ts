@@ -1,4 +1,8 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type {
+	AuthContext,
+	BetterAuthOptions,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import {
 	getCurrentAdapter,
 	queueAfterTransactionHook,
@@ -98,41 +102,48 @@ async function syncTeamMemberCount(
 	});
 }
 
+type TeamAdmission = {
+	teamId: string;
+	maximumMembersPerTeam?: number | undefined;
+};
+
+type TeamSeat = {
+	teamId: string;
+	userId: string;
+	membershipKey: string;
+	existing: StoredTeamMember | null;
+	reserved: boolean;
+	createdId?: string | undefined;
+};
+
 async function reserveTeamSeat(
 	adapter: DBTransactionAdapter,
-	data: {
-		teamId: string;
-		maximumMembersPerTeam: number;
-	},
-) {
+	data: TeamAdmission & { userId: string },
+): Promise<TeamSeat | null> {
+	const membershipKey = await computeTeamMembershipKey(data);
+	const key = { teamId: data.teamId, userId: data.userId, membershipKey };
+	const existing = await findTeamMemberByKeyOrPair(adapter, key);
+	if (existing) return { ...key, existing, reserved: false };
+
+	await syncTeamMemberCount(adapter, data.teamId);
+	const where: Where[] = [{ field: "id", value: data.teamId }];
+	if (data.maximumMembersPerTeam !== undefined) {
+		where.push({
+			field: "memberCount",
+			operator: "lt",
+			value: data.maximumMembersPerTeam,
+		});
+	}
 	const team = await adapter.incrementOne<Team>({
 		model: "team",
-		where: [
-			{ field: "id", value: data.teamId },
-			{
-				field: "memberCount",
-				operator: "lt",
-				value: data.maximumMembersPerTeam,
-			},
-		],
+		where,
 		increment: { memberCount: 1 },
 	});
-	return Boolean(team);
-}
-
-async function incrementTeamMemberCount(
-	adapter: DBTransactionAdapter,
-	teamId: string,
-) {
-	await adapter.incrementOne<Team>({
-		model: "team",
-		where: [{ field: "id", value: teamId }],
-		increment: { memberCount: 1 },
-	});
+	return team ? { ...key, existing: null, reserved: true } : null;
 }
 
 async function releaseTeamSeats(
-	adapter: DBTransactionAdapter,
+	adapter: Pick<DBTransactionAdapter, "incrementOne">,
 	teamId: string,
 	count: number,
 ) {
@@ -170,7 +181,13 @@ async function createTeamMemberWithKey(
 		});
 		return { status: "created" as const, member };
 	} catch (error) {
-		const existing = await findTeamMemberByKeyOrPair(adapter, data);
+		let existing: StoredTeamMember | null;
+		try {
+			existing = await findTeamMemberByKeyOrPair(adapter, data);
+		} catch {
+			// PostgreSQL cannot read a conflicting row until the transaction rolls back.
+			throw error;
+		}
 		if (existing) {
 			return { status: "existing" as const, member: existing };
 		}
@@ -269,106 +286,372 @@ export async function deleteRowsByIds(
 }
 
 export async function deleteMemberById(
-	adapter: Pick<DBAdapter, "deleteMany">,
+	adapter: Pick<DBAdapter, "deleteMany" | "findOne">,
 	data: {
 		memberId: string;
+		createdAt: Date;
 		organizationId: string;
 		userId: string;
 	},
 ): Promise<number> {
-	return adapter.deleteMany({
-		model: "member",
-		where: [
-			{ field: "id", value: data.memberId },
-			{ field: "organizationId", value: data.organizationId },
-			{ field: "userId", value: data.userId },
-		],
-	});
+	const where: Where[] = [
+		{ field: "id", value: data.memberId },
+		{ field: "organizationId", value: data.organizationId },
+		{ field: "userId", value: data.userId },
+	];
+	const time = parseTimestamp(data.createdAt);
+	if (time !== undefined) {
+		const capturedAt = new Date(time);
+		const guarded: Where[] = [
+			...where,
+			{ field: "createdAt", operator: "gte", value: capturedAt },
+			{ field: "createdAt", operator: "lte", value: capturedAt },
+		];
+		if (
+			await adapter.findOne({ model: "member", where: guarded, select: ["id"] })
+		) {
+			return adapter.deleteMany({ model: "member", where: guarded });
+		}
+	}
+	// Some legacy date columns read as Date but store a different text format or precision.
+	const current = await adapter.findOne<Member>({ model: "member", where });
+	if (
+		!current ||
+		!matchesCapturedMember(current, {
+			id: data.memberId,
+			createdAt: data.createdAt,
+		})
+	) {
+		return 0;
+	}
+	return adapter.deleteMany({ model: "member", where });
+}
+
+async function commitTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
+	if (seat.existing) return stripTeamMembershipKey(seat.existing);
+	const result = await createTeamMemberWithKey(adapter, seat);
+	if (result.status === "created") {
+		seat.createdId = result.member.id;
+	} else {
+		await releaseTeamSeats(adapter, seat.teamId, 1);
+	}
+	seat.reserved = false;
+	return stripTeamMembershipKey(result.member);
+}
+
+async function undoTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
+	if (seat.createdId) {
+		await removeTeamMemberById(adapter, {
+			teamId: seat.teamId,
+			userId: seat.userId,
+			teamMemberId: seat.createdId,
+		});
+		seat.createdId = undefined;
+	} else if (seat.reserved) {
+		await releaseTeamSeats(adapter, seat.teamId, 1);
+		seat.reserved = false;
+	}
 }
 
 export async function admitTeamMember(
 	baseAdapter: DBAdapter,
-	data: {
-		teamId: string;
-		userId: string;
-		maximumMembersPerTeam?: number | undefined;
-	},
+	data: TeamAdmission & { userId: string },
 ): Promise<
 	| { status: "added"; member: TeamMember; created: boolean }
 	| { status: "limitReached" }
 > {
 	return runWithTransaction(baseAdapter, async () => {
 		const adapter = await getCurrentAdapter(baseAdapter);
-		const membershipKey = await computeTeamMembershipKey(data);
-		const existing = await findTeamMemberByKeyOrPair(adapter, {
-			teamId: data.teamId,
-			userId: data.userId,
-			membershipKey,
-		});
-		if (existing) {
-			return {
-				status: "added",
-				member: stripTeamMembershipKey(existing),
-				created: false,
-			};
+		const seat = await reserveTeamSeat(adapter, data);
+		if (!seat) return { status: "limitReached" };
+		try {
+			const member = await commitTeamSeat(adapter, seat);
+			return { status: "added", member, created: !!seat.createdId };
+		} catch (error) {
+			if (
+				adapter === baseAdapter ||
+				baseAdapter.options?.adapterConfig.transaction === false
+			) {
+				await undoTeamSeat(adapter, seat);
+			}
+			throw error;
 		}
-		await syncTeamMemberCount(adapter, data.teamId);
-		if (typeof data.maximumMembersPerTeam !== "undefined") {
-			const reserved = await reserveTeamSeat(adapter, {
-				teamId: data.teamId,
-				maximumMembersPerTeam: data.maximumMembersPerTeam,
-			});
-			if (!reserved) {
-				return { status: "limitReached" };
-			}
-			let result: Awaited<ReturnType<typeof createTeamMemberWithKey>>;
-			try {
-				result = await createTeamMemberWithKey(adapter, {
-					teamId: data.teamId,
-					userId: data.userId,
-					membershipKey,
-				});
-			} catch (error) {
-				await releaseTeamSeats(adapter, data.teamId, 1);
-				throw error;
-			}
-			if (result.status === "existing") {
-				await releaseTeamSeats(adapter, data.teamId, 1);
-			}
-			return {
-				status: "added",
-				member: stripTeamMembershipKey(result.member),
-				created: result.status === "created",
-			};
-		}
-		const result = await createTeamMemberWithKey(adapter, {
-			teamId: data.teamId,
-			userId: data.userId,
-			membershipKey,
-		});
-		if (result.status === "created") {
-			try {
-				await incrementTeamMemberCount(adapter, data.teamId);
-			} catch (error) {
-				try {
-					await adapter.deleteMany({
-						model: "teamMember",
-						where: [
-							{ field: "id", value: result.member.id },
-							{ field: "teamId", value: data.teamId },
-							{ field: "userId", value: data.userId },
-						],
-					});
-				} catch {}
-				throw error;
-			}
-		}
-		return {
-			status: "added",
-			member: stripTeamMembershipKey(result.member),
-			created: result.status === "created",
-		};
 	});
+}
+
+type NewMember = Omit<MemberInput, "id"> & Record<string, unknown>;
+
+async function insertOrganizationMember<O extends OrganizationOptions>(
+	baseAdapter: DBAdapter,
+	data: NewMember,
+	limit: number | undefined,
+	beforeRollback?: (adapter: DBTransactionAdapter) => Promise<void>,
+) {
+	const adapter = await getCurrentAdapter(baseAdapter);
+	const inputUserId =
+		typeof data.userId === "string" || typeof data.userId === "number"
+			? data.userId
+			: String(data.userId);
+	const inputPairWhere: Where[] = [
+		{ field: "organizationId", value: data.organizationId },
+		{ field: "userId", value: inputUserId },
+	];
+	const existing = await adapter.findMany<InferMember<O, false>>({
+		model: "member",
+		where: inputPairWhere,
+		limit: 1,
+	});
+	if (existing.length > 0) {
+		throw APIError.from(
+			"BAD_REQUEST",
+			ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
+		);
+	}
+	let member: Member &
+		InferAdditionalFieldsFromPluginOptions<"member", O, false>;
+	try {
+		member = await adapter.create<
+			typeof data,
+			Member & InferAdditionalFieldsFromPluginOptions<"member", O, false>
+		>({
+			model: "member",
+			data: {
+				...data,
+				createdAt: data.createdAt ?? new Date(),
+			},
+		});
+	} catch (error) {
+		if (
+			isUniqueViolation(error) &&
+			(await hasConflictingRowAfterUniqueViolation(adapter, {
+				model: "member",
+				where: inputPairWhere,
+			}))
+		) {
+			throw APIError.from(
+				"BAD_REQUEST",
+				ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
+			);
+		}
+		throw error;
+	}
+	if (!member) {
+		return member;
+	}
+	const storedPairWhere: Where[] = [
+		{ field: "organizationId", value: member.organizationId },
+		{ field: "userId", value: member.userId },
+	];
+	const maxMembers =
+		limit !== undefined && Number.isFinite(limit)
+			? Math.max(0, limit)
+			: undefined;
+	const reconcile = async (targetAdapter: DBTransactionAdapter) => {
+		if (
+			await hasOtherRow(targetAdapter, {
+				model: "member",
+				where: storedPairWhere,
+				id: member.id,
+			})
+		) {
+			await beforeRollback?.(targetAdapter);
+			await deleteMemberById(targetAdapter, {
+				memberId: member.id,
+				createdAt: member.createdAt,
+				organizationId: member.organizationId,
+				userId: member.userId,
+			});
+			throw APIError.from(
+				"BAD_REQUEST",
+				ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
+			);
+		}
+		if (maxMembers !== undefined) {
+			const count = await targetAdapter.count({
+				model: "member",
+				where: [{ field: "organizationId", value: member.organizationId }],
+			});
+			if (count > maxMembers) {
+				await beforeRollback?.(targetAdapter);
+				await deleteMemberById(targetAdapter, {
+					memberId: member.id,
+					createdAt: member.createdAt,
+					organizationId: member.organizationId,
+					userId: member.userId,
+				});
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED,
+				);
+			}
+		}
+	};
+	await reconcile(adapter);
+	if (adapter !== baseAdapter) {
+		await queueAfterTransactionHook(
+			async () => {
+				await reconcile(baseAdapter);
+			},
+			{
+				onError: (error) => {
+					throw error;
+				},
+			},
+		);
+	}
+	return member;
+}
+
+export async function createMemberWithTeams<O extends OrganizationOptions>(
+	context: AuthContext,
+	input: NewMember & Pick<Member, "organizationId" | "userId">,
+	teams: TeamAdmission[],
+	limit: number,
+) {
+	const { organizationId, userId } = input;
+	const base = context.adapter;
+	const memberWhere: Where[] = [
+		{ field: "organizationId", value: organizationId },
+		{ field: "userId", value: userId },
+	];
+	const deleteAdmittedMember = (
+		adapter: DBTransactionAdapter,
+		member: Pick<Member, "id" | "createdAt">,
+	) =>
+		deleteMemberById(adapter, {
+			memberId: member.id,
+			createdAt: member.createdAt,
+			organizationId,
+			userId,
+		});
+	if (!teams.length) {
+		const member = await insertOrganizationMember<O>(base, input, limit);
+		return {
+			member,
+			rollback: async () => {
+				await deleteAdmittedMember(await getCurrentAdapter(base), member);
+			},
+		};
+	}
+	let memberInsertFailure: unknown;
+
+	try {
+		return await runWithTransaction(base, async () => {
+			const adapter = await getCurrentAdapter(base);
+			const immediate =
+				adapter === base || base.options?.adapterConfig.transaction === false;
+			const seats: TeamSeat[] = [];
+			let member:
+				| (Member & InferAdditionalFieldsFromPluginOptions<"member", O, false>)
+				| undefined;
+			const releaseSeats = async (target: DBTransactionAdapter) => {
+				for (const seat of seats) {
+					try {
+						await undoTeamSeat(target, seat);
+					} catch (error) {
+						context.logger.error(
+							"Failed to release team seat after member admission failed",
+							{ teamId: seat.teamId, userId, error },
+						);
+					}
+				}
+			};
+			const rollback = async (target: DBTransactionAdapter) => {
+				await releaseSeats(target);
+				if (member) await deleteAdmittedMember(target, member);
+			};
+
+			try {
+				// Reserve counts only. Until the member insert succeeds there is no
+				// team grant for another admission to reuse or lose on rollback.
+				for (const team of teams) {
+					const seat = await reserveTeamSeat(adapter, { ...team, userId });
+					if (!seat) {
+						throw APIError.from(
+							"FORBIDDEN",
+							ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
+						);
+					}
+					seats.push(seat);
+				}
+
+				try {
+					member = await insertOrganizationMember<O>(
+						base,
+						input,
+						limit,
+						releaseSeats,
+					);
+				} catch (error) {
+					memberInsertFailure = error;
+					throw error;
+				}
+				for (const seat of seats) {
+					if (seat.existing && immediate) {
+						const existing = await findTeamMemberByKeyOrPair(adapter, seat);
+						if (!existing) {
+							throw APIError.from(
+								"CONFLICT",
+								ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_TEAM,
+							);
+						}
+						seat.existing = existing;
+					}
+					await commitTeamSeat(adapter, seat);
+				}
+
+				if (immediate) {
+					const current = await adapter.findOne<Member>({
+						model: "member",
+						where: [...memberWhere, { field: "id", value: member.id }],
+					});
+					if (!current || !matchesCapturedMember(current, member)) {
+						member = undefined;
+						throw APIError.from(
+							"BAD_REQUEST",
+							ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
+						);
+					}
+				}
+
+				return {
+					member,
+					rollback: async () => {
+						await runWithTransaction(base, async () =>
+							rollback(await getCurrentAdapter(base)),
+						);
+					},
+				};
+			} catch (error) {
+				if (immediate) {
+					try {
+						await rollback(adapter);
+					} catch (cleanupError) {
+						context.logger.error(
+							"Failed to undo organization member admission",
+							{ organizationId, userId, error: cleanupError },
+						);
+					}
+				}
+				throw error;
+			}
+		});
+	} catch (error) {
+		if (
+			error === memberInsertFailure &&
+			isUniqueViolation(error) &&
+			(await hasConflictingRowAfterUniqueViolation(
+				await getCurrentAdapter(base),
+				{ model: "member", where: memberWhere },
+			))
+		) {
+			throw APIError.from(
+				"BAD_REQUEST",
+				ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
+			);
+		}
+		throw error;
+	}
 }
 
 export async function removeTeamMemberById(
@@ -393,6 +676,7 @@ export async function removeTeamMemberById(
 
 export type TeamMemberSnapshot = {
 	teamId: string;
+	membershipKey: string | null;
 	ids: string[];
 };
 
@@ -417,10 +701,7 @@ export function matchesCapturedMember(
 	}
 	const rowTime = parseTimestamp(row.createdAt);
 	const capturedTime = parseTimestamp(captured.createdAt);
-	if (rowTime !== undefined && capturedTime !== undefined) {
-		return rowTime === capturedTime;
-	}
-	return true;
+	return rowTime === capturedTime;
 }
 
 export async function captureOrgTeamMembers(
@@ -442,7 +723,7 @@ export async function captureOrgTeamMembers(
 	if (teams.length === 0) {
 		return [];
 	}
-	const idsByTeam = new Map<string, string[]>();
+	const snapshots = new Map<string, TeamMemberSnapshot>();
 	for (const teamChunk of chunkArray(teams)) {
 		const rows = await findAllPages<StoredTeamMember>(
 			adapter,
@@ -460,33 +741,35 @@ export async function captureOrgTeamMembers(
 			{ defaultPageSize },
 		);
 		for (const row of rows) {
-			const existing = idsByTeam.get(row.teamId);
-			if (existing) {
-				existing.push(row.id);
-			} else {
-				idsByTeam.set(row.teamId, [row.id]);
+			const membershipKey = row.membershipKey ?? null;
+			const key = JSON.stringify([row.teamId, membershipKey]);
+			let snapshot = snapshots.get(key);
+			if (!snapshot) {
+				snapshot = { teamId: row.teamId, membershipKey, ids: [] };
+				snapshots.set(key, snapshot);
 			}
+			snapshot.ids.push(row.id);
 		}
 	}
-	return Array.from(idsByTeam, ([teamId, ids]) => ({ teamId, ids }));
+	return Array.from(snapshots.values());
 }
 
 async function deleteCapturedMembersAndTeams(
-	adapter: DBTransactionAdapter,
+	adapter: Pick<
+		DBTransactionAdapter,
+		"findOne" | "findMany" | "deleteMany" | "incrementOne"
+	>,
 	options: OrganizationOptions | undefined,
 	defaultPageSize: number | undefined,
 	data: {
+		serialIds: boolean;
 		targetMembers: readonly Pick<Member, "id" | "createdAt">[];
 		preHookTeamMembers?: readonly TeamMemberSnapshot[] | undefined;
 		organizationId: string;
 		userId: string;
 	},
 ): Promise<void> {
-	// Capture team rows BEFORE reading live member rows. Because re-admission
-	// paths require the old member row to be gone before inserting a new team
-	// row, if any captured target member row is still present in `liveMembers`
-	// below, `liveTeamSnapshots` cannot contain team rows from a concurrent
-	// re-admission.
+	// Read grants first so a replacement observed below can use the pre-hook snapshot.
 	const liveTeamSnapshots = options?.teams?.enabled
 		? await captureOrgTeamMembers(adapter, defaultPageSize, {
 				organizationId: data.organizationId,
@@ -506,7 +789,7 @@ async function deleteCapturedMembersAndTeams(
 		{ defaultPageSize },
 	);
 
-	const survivingTargetMemberIds: string[] = [];
+	const survivingTargets: Member[] = [];
 	let hasConcurrentNewMember = false;
 	for (const row of liveMembers) {
 		if (
@@ -514,19 +797,17 @@ async function deleteCapturedMembersAndTeams(
 				matchesCapturedMember(row, captured),
 			)
 		) {
-			survivingTargetMemberIds.push(row.id);
+			survivingTargets.push(row);
 		} else {
 			hasConcurrentNewMember = true;
 		}
 	}
 
-	if (survivingTargetMemberIds.length === 0) {
+	if (survivingTargets.length === 0) {
 		return;
 	}
 
-	// Delete team rows and release seats BEFORE deleting the member rows so that
-	// once the member row disappears and re-admission becomes possible, old team
-	// grants are already gone and cannot be reused or retained.
+	// Release captured grants while the target member still occupies the organization seat.
 	if (options?.teams?.enabled) {
 		const snapshotsToDelete = hasConcurrentNewMember
 			? (data.preHookTeamMembers ?? liveTeamSnapshots)
@@ -540,20 +821,37 @@ async function deleteCapturedMembersAndTeams(
 				[
 					{ field: "userId", value: data.userId },
 					{ field: "teamId", value: snapshot.teamId },
+					{ field: "membershipKey", value: snapshot.membershipKey },
 				],
 			);
 			await releaseTeamSeats(adapter, snapshot.teamId, deleted);
 		}
 	}
 
-	await deleteRowsByIds(adapter, "member", survivingTargetMemberIds, [
-		{ field: "organizationId", value: data.organizationId },
-		{ field: "userId", value: data.userId },
-	]);
+	if (data.serialIds) {
+		for (const target of survivingTargets) {
+			await deleteMemberById(adapter, {
+				memberId: target.id,
+				createdAt: target.createdAt,
+				organizationId: data.organizationId,
+				userId: data.userId,
+			});
+		}
+		return;
+	}
+	await deleteRowsByIds(
+		adapter,
+		"member",
+		survivingTargets.map((row) => row.id),
+		[
+			{ field: "organizationId", value: data.organizationId },
+			{ field: "userId", value: data.userId },
+		],
+	);
 }
 
-export async function deleteMemberSnapshot(
-	context: AuthContext,
+export async function deleteMemberSnapshot<T extends BetterAuthOptions>(
+	context: Pick<AuthContext<T>, "adapter" | "options">,
 	options: OrganizationOptions | undefined,
 	data: {
 		targetMembers: readonly Pick<Member, "id" | "createdAt">[];
@@ -566,12 +864,10 @@ export async function deleteMemberSnapshot(
 		context.options.advanced?.database?.defaultFindManyLimit;
 	await runWithTransaction(context.adapter, async () => {
 		const adapter = await getCurrentAdapter(context.adapter);
-		await deleteCapturedMembersAndTeams(
-			adapter,
-			options,
-			defaultPageSize,
-			data,
-		);
+		await deleteCapturedMembersAndTeams(adapter, options, defaultPageSize, {
+			...data,
+			serialIds: context.options.advanced?.database?.generateId === "serial",
+		});
 	});
 }
 
@@ -889,118 +1185,11 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				maxMembers?: number | undefined;
 			},
 		) => {
-			const adapter = await getCurrentAdapter(baseAdapter);
-			const inputUserId =
-				typeof data.userId === "string" || typeof data.userId === "number"
-					? data.userId
-					: String(data.userId);
-			const inputPairWhere: Where[] = [
-				{ field: "organizationId", value: data.organizationId },
-				{ field: "userId", value: inputUserId },
-			];
-			const existing = await adapter.findMany<InferMember<O, false>>({
-				model: "member",
-				where: inputPairWhere,
-				limit: 1,
-			});
-			if (existing.length > 0) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
-				);
-			}
-			let member: Member &
-				InferAdditionalFieldsFromPluginOptions<"member", O, false>;
-			try {
-				member = await adapter.create<
-					typeof data,
-					Member & InferAdditionalFieldsFromPluginOptions<"member", O, false>
-				>({
-					model: "member",
-					data: {
-						...data,
-						createdAt: data.createdAt ?? new Date(),
-					},
-				});
-			} catch (error) {
-				if (
-					isUniqueViolation(error) &&
-					(await hasConflictingRowAfterUniqueViolation(adapter, {
-						model: "member",
-						where: inputPairWhere,
-					}))
-				) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
-					);
-				}
-				throw error;
-			}
-			if (!member) {
-				return member;
-			}
-			const storedPairWhere: Where[] = [
-				{ field: "organizationId", value: member.organizationId },
-				{ field: "userId", value: member.userId },
-			];
-			const maxMembers =
-				constraints?.maxMembers !== undefined &&
-				Number.isFinite(constraints.maxMembers)
-					? Math.max(0, constraints.maxMembers)
-					: undefined;
-			const reconcile = async (
-				targetAdapter: Pick<DBAdapter, "findMany" | "deleteMany" | "count">,
-			) => {
-				if (
-					await hasOtherRow(targetAdapter, {
-						model: "member",
-						where: storedPairWhere,
-						id: member.id,
-					})
-				) {
-					await deleteMemberById(targetAdapter, {
-						memberId: member.id,
-						organizationId: member.organizationId,
-						userId: member.userId,
-					});
-					throw APIError.from(
-						"BAD_REQUEST",
-						ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
-					);
-				}
-				if (maxMembers !== undefined) {
-					const count = await targetAdapter.count({
-						model: "member",
-						where: [{ field: "organizationId", value: member.organizationId }],
-					});
-					if (count > maxMembers) {
-						await deleteMemberById(targetAdapter, {
-							memberId: member.id,
-							organizationId: member.organizationId,
-							userId: member.userId,
-						});
-						throw APIError.from(
-							"FORBIDDEN",
-							ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED,
-						);
-					}
-				}
-			};
-			await reconcile(adapter);
-			if (adapter !== baseAdapter) {
-				await queueAfterTransactionHook(
-					async () => {
-						await reconcile(baseAdapter);
-					},
-					{
-						onError: (error) => {
-							throw error;
-						},
-					},
-				);
-			}
-			return member;
+			return insertOrganizationMember<O>(
+				baseAdapter,
+				data,
+				constraints?.maxMembers,
+			);
 		},
 		updateMember: async (memberId: string, role: string) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
@@ -1060,6 +1249,8 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					return;
 				}
 				await deleteCapturedMembersAndTeams(adapter, options, defaultPageSize, {
+					serialIds:
+						context.options.advanced?.database?.generateId === "serial",
 					targetMembers: existingMembers,
 					organizationId,
 					userId,

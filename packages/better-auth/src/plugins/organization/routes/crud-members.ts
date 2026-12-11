@@ -12,11 +12,10 @@ import { assertQueryableField } from "../../../db/query-field";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
 import {
-	admitTeamMember,
 	captureOrgTeamMembers,
+	createMemberWithTeams,
 	deleteMemberSnapshot,
 	getOrgAdapter,
-	removeTeamMemberById,
 } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
@@ -242,11 +241,10 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				};
 			}
 
-			let acquiredTeamMemberId: string | undefined;
+			let maximumMembersPerTeam: number | undefined;
 			if (teamId) {
 				const configuredMaximumMembersPerTeam =
 					ctx.context.orgOptions.teams?.maximumMembersPerTeam;
-				let maximumMembersPerTeam: number | undefined;
 				if (typeof configuredMaximumMembersPerTeam === "function") {
 					if (!session) {
 						throw APIError.fromStatus("UNAUTHORIZED");
@@ -262,51 +260,14 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				} else {
 					maximumMembersPerTeam = configuredMaximumMembersPerTeam;
 				}
-				const result = await admitTeamMember(ctx.context.adapter, {
-					userId: user.id,
-					teamId,
-					maximumMembersPerTeam,
-				});
-				if (result.status === "limitReached") {
-					throw APIError.from(
-						"FORBIDDEN",
-						ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
-					);
-				}
-				if (result.created) {
-					acquiredTeamMemberId = result.member.id;
-				}
 			}
 
-			const createdMember = await adapter
-				.createMember(memberData, {
-					maxMembers: limit,
-				})
-				.catch(async (error) => {
-					if (acquiredTeamMemberId && teamId) {
-						try {
-							const currentAdapter = await getCurrentAdapter(
-								ctx.context.adapter,
-							);
-							await removeTeamMemberById(currentAdapter, {
-								teamMemberId: acquiredTeamMemberId,
-								teamId,
-								userId: user.id,
-							});
-						} catch (cleanupError) {
-							ctx.context.logger.error(
-								"Failed to clean up acquired team seat after addMember failure",
-								{
-									teamId,
-									teamMemberId: acquiredTeamMemberId,
-									userId: user.id,
-									error: cleanupError,
-								},
-							);
-						}
-					}
-					throw error;
-				});
+			const { member: createdMember } = await createMemberWithTeams<O>(
+				ctx.context,
+				memberData,
+				teamId ? [{ teamId, maximumMembersPerTeam }] : [],
+				limit,
+			);
 
 			// Run afterAddMember hook
 			if (option?.organizationHooks?.afterAddMember) {
