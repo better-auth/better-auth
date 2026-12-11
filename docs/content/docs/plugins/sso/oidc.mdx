@@ -225,7 +225,7 @@ do {
 } while (cursor);
 ```
 
-Providers it cannot migrate are listed in `failed`. The reason `client_secret_unreadable` means the secret version or `decrypt` function that stored the secret is no longer configured. The method has no HTTP route.
+Providers it cannot migrate are listed in `failed`. The reason `client_secret_unreadable` means the secret version or `decrypt` function that stored the secret is no longer configured. If providers can be deleted while the migration runs, repeat the pass until a full pass reports `migrated: 0` before removing the old secret version or `decrypt` function. The method has no HTTP route.
 
 ## Shared redirect URI
 

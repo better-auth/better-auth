@@ -1190,9 +1190,13 @@ const migrateSSOClientSecretsBodySchema = z.object({
 	 */
 	limit: z.number().int().min(1).max(MAX_MIGRATION_BATCH_SIZE).optional(),
 	/**
-	 * `nextCursor` from the previous call.
+	 * Opaque `nextCursor` from the previous call.
 	 */
-	cursor: z.string().min(1).optional(),
+	cursor: z
+		.string()
+		.regex(/^[1-9]\d*$/, "Invalid cursor")
+		.refine((value) => Number.isSafeInteger(Number(value)), "Invalid cursor")
+		.optional(),
 });
 
 type ClientSecretMigrationFailure = {
@@ -1213,6 +1217,7 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 		},
 		async (ctx) => {
 			const limit = ctx.body.limit ?? DEFAULT_MIGRATION_BATCH_SIZE;
+			const offset = ctx.body.cursor ? Number(ctx.body.cursor) : 0;
 			// The row lock only holds inside a real transaction. Without one, a
 			// concurrent update could be overwritten by the migrated snapshot.
 			assertSSONativeTransactionSupport(ctx.context.adapter, {
@@ -1227,13 +1232,12 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 			});
 			const providers = await ctx.context.adapter.findMany<SSOProviderRecord>({
 				model: "ssoProvider",
-				// A providerId cursor, unlike an offset, neither skips nor repeats
-				// providers added or deleted between calls.
-				where: ctx.body.cursor
-					? [{ field: "providerId", operator: "gt", value: ctx.body.cursor }]
-					: [],
+				// Offset paging avoids collation mismatches between `ORDER BY` and
+				// `>` across adapters (for example SQL Server varchar columns with
+				// Unicode parameters).
 				sortBy: { field: "providerId", direction: "asc" },
 				limit,
+				offset,
 			});
 
 			let migrated = 0;
@@ -1274,7 +1278,7 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 				unchanged,
 				failed,
 				nextCursor:
-					providers.length === limit ? providers.at(-1)!.providerId : null,
+					providers.length === limit ? String(offset + providers.length) : null,
 			});
 		},
 	);
