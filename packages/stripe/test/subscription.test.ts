@@ -3530,6 +3530,9 @@ describe("stripe subscription", () => {
 			expect(after?.stripeSubscriptionId).toBe("sub_from_session");
 		});
 
+		/**
+		 * @see https://docs.stripe.com/payments/checkout/fulfill-orders#delayed-notification
+		 */
 		test("success does not activate when checkout session customer mismatches or Stripe subscription is still incomplete", async ({
 			stripeMock,
 			memory,
@@ -3545,7 +3548,10 @@ describe("stripe subscription", () => {
 			const ctx = await auth.$context;
 			const { userId, headers } = await signUpAndIn(client, sessionSetter);
 
-			const local = await ctx.adapter.create<Subscription>({
+			const local = await ctx.adapter.create<
+				Omit<Subscription, "id">,
+				Subscription
+			>({
 				model: "subscription",
 				data: {
 					plan: "starter",
@@ -3553,7 +3559,7 @@ describe("stripe subscription", () => {
 					stripeCustomerId: "cus_mock123",
 					status: "incomplete",
 					seats: 1,
-				} as any,
+				},
 			});
 
 			stripeMock.checkout.sessions.retrieve.mockResolvedValueOnce({
@@ -3562,7 +3568,7 @@ describe("stripe subscription", () => {
 				payment_status: "paid",
 				customer: "cus_other",
 				subscription: "sub_other",
-				metadata: { subscriptionId: (local as any).id, referenceId: userId },
+				metadata: { subscriptionId: local.id, referenceId: userId },
 			});
 			await auth.handler(
 				new Request(
@@ -3577,7 +3583,7 @@ describe("stripe subscription", () => {
 				payment_status: "paid",
 				customer: "cus_mock123",
 				subscription: "sub_still_incomplete",
-				metadata: { subscriptionId: (local as any).id, referenceId: userId },
+				metadata: { subscriptionId: local.id, referenceId: userId },
 			});
 			stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
 				id: "sub_still_incomplete",
@@ -3608,7 +3614,7 @@ describe("stripe subscription", () => {
 
 			const after = await ctx.adapter.findOne<Subscription>({
 				model: "subscription",
-				where: [{ field: "id", value: (local as any).id }],
+				where: [{ field: "id", value: local.id }],
 			});
 			expect(after?.status).toBe("incomplete");
 			expect(after?.stripeSubscriptionId).toBeUndefined();
