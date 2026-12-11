@@ -666,7 +666,7 @@ export const oauthConsentTableFields = [
 
 Table Name: `oauthClientAssertion`
 
-Records each `private_key_jwt` assertion `jti` so it can be used once while valid. A `jti` can be reused after its assertion expires; delete expired rows on a schedule. With `advanced.database.generateId: "serial"` on SQL Server, Better Auth logs a warning instead of enforcing single use.
+Records each `private_key_jwt` assertion `jti` so it can be used once while valid. A `jti` can be reused after its assertion expires; delete expired rows on a schedule. With `advanced.database.generateId: "serial"`, active rows share a 31-bit integer ID space, so clients should generate unpredictable `jti` values and live collisions fail closed as already used; use string or UUID IDs for a wider key space. On SQL Server with `generateId: "serial"`, Better Auth logs a warning instead of enforcing single use.
 
 export const oauthClientAssertionTableFields = [
   { name: "id", type: "string", description: "Digest of the client ID and assertion `jti`", isPrimaryKey: true },

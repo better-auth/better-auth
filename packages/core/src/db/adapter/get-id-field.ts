@@ -36,15 +36,18 @@ export function isIdentityOnlySerialAdapter(
  * with version 5 and RFC 9562 variant bits, the shape the id field accepts.
  * Other string strategies get the base64url digest.
  *
- * Under `"serial"`, callers that guard an isolated table whose inputs are not
- * predictable across tenants (such as `oauthClientAssertion`) can pass
- * `allowSerialNumericId: true` to map the first 4 bytes to a negative signed
- * 32-bit integer in `[-2147483647, -1]`, staying disjoint from positive
- * auto-increment sequences. On SQL Server `IDENTITY` columns (`mssql` /
- * `sqlserver`), explicit numeric ids are rejected by the database, so this
- * falls back to the base64url digest and logs a warning once per process.
- * Callers that do not opt in keep the base64url fallback and warning so shared
- * tables with predictable keys are not exposed to 31-bit primary-key collisions.
+ * Under `"serial"`, callers that guard an isolated table (such as
+ * `oauthClientAssertion`) can pass `allowSerialNumericId: true` to map the
+ * first 4 bytes to a negative signed 32-bit integer in `[-2147483647, -1]`,
+ * staying disjoint from positive auto-increment sequences and stable across
+ * secret rotation. Because this 31-bit key space is shared across live rows in
+ * that table, callers should use unpredictable per-request identifiers; any
+ * live-row collision fails closed as already used. On SQL Server `IDENTITY`
+ * columns (`mssql` / `sqlserver`), explicit numeric ids are rejected by the
+ * database, so this falls back to the base64url digest and logs a warning once
+ * per process. Callers that do not opt in keep the base64url fallback and
+ * warning so shared tables with predictable keys are not exposed to 31-bit
+ * primary-key collisions.
  *
  * When the adapter reports an ObjectId id column for `model` (Prisma with
  * `@db.ObjectId`), the first 12 bytes become 24 hex characters, the only id
