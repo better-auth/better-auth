@@ -7,6 +7,10 @@ import {
 	claimsRequestInputSchema,
 	claimsRequestParameterSchema,
 } from "../claims-request";
+import {
+	exceedsMaxClientJwksBytes,
+	MAX_CLIENT_JWKS_KEYS,
+} from "../client-jwks";
 
 /**
  * Re-exported from `@better-auth/core` so every OAuth provider plugin shares one
@@ -88,9 +92,20 @@ const authorizationPromptSchema = z.string().superRefine((value, ctx) => {
 });
 
 /** Canonical RFC 7517 JWK Set metadata for an OAuth client. */
-export const clientJwksSchema = z.object({
-	keys: z.array(z.record(z.string(), z.unknown())).min(1),
-});
+export const clientJwksSchema = z
+	.object({
+		keys: z
+			.array(z.record(z.string(), z.unknown()))
+			.min(1)
+			.max(
+				MAX_CLIENT_JWKS_KEYS,
+				`jwks must contain at most ${MAX_CLIENT_JWKS_KEYS} keys`,
+			),
+	})
+	.refine(
+		(value) => !exceedsMaxClientJwksBytes(value),
+		"jwks must not exceed 64 KiB",
+	);
 
 const maxAgeSchema = z
 	.union([z.number(), z.string().trim().min(1)])

@@ -13,7 +13,9 @@ import {
 } from "jose";
 import { getIssuer } from "../authorize";
 import {
+	exceedsMaxClientJwksStringBytes,
 	getAssertionSigningAlgorithms,
+	MAX_CLIENT_JWKS_BYTES,
 	validatePublicClientJwks,
 } from "../client-jwks";
 import { getClientDiscoveries } from "../extensions";
@@ -29,6 +31,7 @@ import {
 	challengeHeaders,
 	getAuthEndpointUrl,
 	getClient,
+	MAX_CLIENT_ID_LENGTH,
 } from "./index";
 import {
 	isLocalCapacityRefusal,
@@ -75,7 +78,7 @@ const JWKS_FETCH_TIMEOUT_MS = 5_000;
 // its classification of the timeout wins. The backstop settles one that ignores
 // the signal.
 const JWKS_FETCH_SETTLE_DEADLINE_MS = JWKS_FETCH_TIMEOUT_MS + 1_000;
-const MAX_JWKS_RESPONSE_BYTES = 64 * 1024;
+const MAX_JWKS_RESPONSE_BYTES = MAX_CLIENT_JWKS_BYTES;
 const JSON_CONTENT_TYPE = /^application\/(?:[-\w.]+\+)?json\s*(?:;|$)/i;
 const MAX_JWKS_STALE_IF_ERROR_SECONDS = 24 * 60 * 60;
 const JWKS_STALE_REFETCH_INTERVAL_MS = 60_000;
@@ -594,7 +597,25 @@ async function fetchClientJwks(
 	client: SchemaClient<Scope[]>,
 ): Promise<JSONWebKeySet> {
 	if (client.jwks) {
-		const result = validatePublicClientJwks(JSON.parse(client.jwks));
+		let parsedJwks: unknown = client.jwks;
+		if (typeof client.jwks === "string") {
+			if (exceedsMaxClientJwksStringBytes(client.jwks)) {
+				throw new APIError("BAD_REQUEST", {
+					error_description: "jwks must not exceed 64 KiB",
+					error: "invalid_client",
+				});
+			}
+			try {
+				parsedJwks = JSON.parse(client.jwks);
+			} catch {
+				throw new APIError("BAD_REQUEST", {
+					error_description:
+						"jwks must be an RFC 7517 JWK Set object with a non-empty keys array",
+					error: "invalid_client",
+				});
+			}
+		}
+		const result = validatePublicClientJwks(parsedJwks);
 		if (!result.valid) {
 			throw new APIError("BAD_REQUEST", {
 				error_description: result.error,
@@ -932,17 +953,26 @@ export async function verifyClientAssertion(
 			error: "invalid_client",
 		});
 	}
-	const clientId = (unverified.sub as string) ?? (unverified.iss as string);
-	if (!clientId) {
+	const { sub, iss } = unverified;
+	if (
+		typeof sub !== "string" ||
+		typeof iss !== "string" ||
+		sub.length === 0 ||
+		iss.length === 0 ||
+		sub.length > MAX_CLIENT_ID_LENGTH ||
+		iss.length > MAX_CLIENT_ID_LENGTH ||
+		sub !== iss
+	) {
 		throw new APIError("BAD_REQUEST", {
 			error_description:
-				"client assertion must contain sub or iss claim identifying the client",
+				"client assertion must contain matching non-empty sub and iss claims",
 			error: "invalid_client",
 		});
 	}
+	const clientId = sub;
 
 	// Validate consistency with body client_id if provided
-	if (clientIdHint && clientIdHint !== clientId) {
+	if (clientIdHint !== undefined && clientIdHint !== clientId) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: "client_id in body does not match assertion sub/iss",
 			error: "invalid_client",
