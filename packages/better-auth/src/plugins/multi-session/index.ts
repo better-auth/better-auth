@@ -5,6 +5,7 @@ import {
 } from "@better-auth/core/api";
 import * as z from "zod";
 import { APIError, sessionMiddleware } from "../../api";
+import { getSessionSource } from "../../api/state/session-source";
 import {
 	deleteSessionCookie,
 	expireCookie,
@@ -272,11 +273,13 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					// Revoke the session proven by the signed cookie value, not the
 					// request-named token, so possession of one valid multi-session
 					// cookie cannot revoke a different session.
+					const isActive = ctx.context.session?.session.token === sessionCookie;
 					if (
-						await prepareLogoutRevocation(
+						(isActive && (await getSessionSource(sessionCookie)) === "store") ||
+						(await prepareLogoutRevocation(
 							ctx.context.internalAdapter,
 							sessionCookie,
-						)
+						))
 					) {
 						await ctx.context.internalAdapter.deleteSession(sessionCookie);
 					}
@@ -284,7 +287,6 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 						name: multiSessionCookieName,
 						attributes: ctx.context.authCookies.sessionToken.attributes,
 					});
-					const isActive = ctx.context.session?.session.token === sessionCookie;
 					if (!isActive) return ctx.json({ status: true });
 
 					const cookieHeader = ctx.headers?.get("cookie");

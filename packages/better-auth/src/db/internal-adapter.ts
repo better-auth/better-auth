@@ -634,37 +634,50 @@ export const createInternalAdapter = (
 		if (!secondaryStorage) return true;
 		if (isReservedSessionStorageKey(token)) return false;
 
-		const cached = await getCachedSession(token);
-		if (
-			cached &&
-			getSessionTTLSeconds(new Date(cached.session.expiresAt)) > 0 &&
-			!(await isRevokedSession(cached))
-		) {
-			return true;
-		}
-		const tracked = getTrackedSessionToken(token);
-		if (tracked && (!cached || tracked.pendingUpdates > 0)) {
+		let cached: CachedSession | null;
+		try {
+			cached = await getCachedSession(token);
 			if (
-				await isRevokedSessionState(
+				cached &&
+				getSessionTTLSeconds(new Date(cached.session.expiresAt)) > 0 &&
+				!(await isRevokedSession(cached))
+			) {
+				return true;
+			}
+			const tracked = getTrackedSessionToken(token);
+			if (tracked && (!cached || tracked.pendingUpdates > 0)) {
+				if (
+					await isRevokedSessionState(
+						token,
+						tracked.userId,
+						tracked.createdAt,
+						tracked.revocation,
+					)
+				) {
+					trackedSessionTokens.delete(token);
+				} else {
+					return true;
+				}
+			}
+			if (!cached && !databaseSessionFallbackEnabled) {
+				const staged = await readCachedSession(
+					`pending-session-${token}`,
 					token,
-					tracked.userId,
-					tracked.createdAt,
-					tracked.revocation,
-				)
-			) {
-				trackedSessionTokens.delete(token);
-			} else {
-				return true;
+				);
+				if (
+					staged &&
+					getSessionTTLSeconds(new Date(staged.session.expiresAt)) > 0
+				) {
+					return true;
+				}
 			}
-		}
-		if (!cached && !databaseSessionFallbackEnabled) {
-			const staged = await readCachedSession(`pending-session-${token}`, token);
-			if (
-				staged &&
-				getSessionTTLSeconds(new Date(staged.session.expiresAt)) > 0
-			) {
-				return true;
-			}
+		} catch (error) {
+			if (!options.session?.storeSessionInDatabase) throw error;
+			logger.error(
+				"Failed to read secondary storage for session revocation",
+				error,
+			);
+			cached = null;
 		}
 
 		if (options.session?.storeSessionInDatabase) {

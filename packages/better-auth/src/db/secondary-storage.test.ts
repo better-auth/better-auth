@@ -3097,6 +3097,30 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		expect(store.has(`revoked-session-${token}`)).toBe(false);
 	});
 
+	it("ends a live database session when secondary storage reads fail during sign-out", async () => {
+		const store = new Map<string, string>();
+		const storage = createStringSecondaryStorage(store);
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: storage,
+			session: { storeSessionInDatabase: true },
+		});
+		const { headers } = await signInWithTestUser();
+		const { session } = (await auth.api.getSession({ headers }))!;
+		const readError = new Error("temporary cache read failure");
+		vi.spyOn(storage, "get")
+			.mockRejectedValueOnce(readError)
+			.mockRejectedValueOnce(readError);
+		expect((await auth.api.signOut({ headers })).success).toBe(true);
+		const { adapter } = await auth.$context;
+		expect(
+			await adapter.findOne({
+				model: "session",
+				where: [{ field: "token", value: session.token }],
+			}),
+		).toBeNull();
+		expect(store.has(session.token)).toBe(false);
+	});
+
 	it("preserves /sign-out revocation during transient DB failures while blocking forged tokens during outages", async () => {
 		const sharedDb = memoryAdapter({
 			user: [],
@@ -3267,6 +3291,44 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		expect(store.has(stagedToken)).toBe(false);
 		expect(await internalAdapter.findSession(stagedToken)).toBeNull();
 	});
+
+	it.each([true, false])(
+		"uses the request's server-side session evidence for device revocation (cookie cache: %s)",
+		async (cookieCache) => {
+			const store = new Map<string, string>();
+			const storage = createStringSecondaryStorage(store);
+			const options = {
+				secondaryStorage: storage,
+				session: { cookieCache: { enabled: cookieCache } },
+				plugins: [multiSession()],
+			};
+			const issuer = await getTestInstance(options);
+			const { auth } = await getTestInstance(options, {
+				disableTestUser: true,
+			});
+			const headers = new Headers();
+			const signedIn = await issuer.client.signIn.email(issuer.testUser, {
+				onSuccess: issuer.cookieSetter(headers),
+			});
+			const token = signedIn.data!.token;
+			const get = storage.get;
+			const reads = vi.spyOn(storage, "get").mockImplementation(async (key) => {
+				const value = await get(key);
+				if (key === token) store.delete(token);
+				return value;
+			});
+			if (cookieCache) store.delete(token);
+
+			expect(
+				await auth.api.revokeDeviceSession({
+					headers,
+					body: { sessionToken: token },
+				}),
+			).toEqual({ status: true });
+			expect(store.has(`revoked-session-${token}`)).toBe(!cookieCache);
+			expect(reads).toHaveBeenCalledWith(token);
+		},
+	);
 
 	it("does not re-allocate tombstones when replaying already-revoked multi-session cookies", async () => {
 		const store = new Map<string, string>();
