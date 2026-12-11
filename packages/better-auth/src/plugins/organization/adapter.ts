@@ -1240,7 +1240,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 
 			const invitation = await adapter.create<
 				InvitationInput,
-				InferInvitation<O>
+				InferInvitation<O, false>
 			>({
 				model: "invitation",
 				data: {
