@@ -1162,11 +1162,16 @@ describe("stripe customer", () => {
 			// If another flow already links stripeCustomerId while background creation
 			// is still running, the background hook does not overwrite it.
 			backgroundTasks.length = 0;
+			let markRaceEntered!: () => void;
+			const raceEntered = new Promise<void>((resolve) => {
+				markRaceEntered = resolve;
+			});
 			let releaseRace!: () => void;
 			const raceGate = new Promise<void>((resolve) => {
 				releaseRace = resolve;
 			});
 			stripeMock.customers.create.mockImplementationOnce(async () => {
+				markRaceEntered();
 				await raceGate;
 				return {
 					id: "cus_bg_stale",
@@ -1184,6 +1189,7 @@ describe("stripe customer", () => {
 					},
 					{ throw: true },
 				);
+				await raceEntered;
 				await ctx.adapter.update({
 					model: "user",
 					where: [{ field: "id", value: racedRes.user.id }],
@@ -1200,7 +1206,119 @@ describe("stripe customer", () => {
 				model: "user",
 				where: [{ field: "id", value: racedRes.user.id }],
 			});
+			expect(stripeMock.customers.create).toHaveBeenCalledTimes(2);
+			expect(stripeMock.customers.del).toHaveBeenCalledWith("cus_bg_stale");
 			expect(afterRace?.stripeCustomerId).toBe("cus_upgrade_winner");
+
+			// If another flow already linked the SAME customer ID created by the
+			// background task, the task must not delete that winning customer.
+			backgroundTasks.length = 0;
+			stripeMock.customers.del.mockClear();
+			let markSameIdEntered!: () => void;
+			const sameIdEntered = new Promise<void>((resolve) => {
+				markSameIdEntered = resolve;
+			});
+			let releaseSameIdRace!: () => void;
+			const sameIdGate = new Promise<void>((resolve) => {
+				releaseSameIdRace = resolve;
+			});
+			stripeMock.customers.create.mockImplementationOnce(async () => {
+				markSameIdEntered();
+				await sameIdGate;
+				return {
+					id: "cus_same_winner",
+					email: "bg-same-id@example.com",
+				};
+			});
+
+			let sameIdRes!: Awaited<ReturnType<typeof client.signUp.email>>;
+			try {
+				sameIdRes = await client.signUp.email(
+					{
+						email: "bg-same-id@example.com",
+						password: "password",
+						name: "Same ID User",
+					},
+					{ throw: true },
+				);
+				await sameIdEntered;
+				await ctx.adapter.update({
+					model: "user",
+					where: [{ field: "id", value: sameIdRes.user.id }],
+					update: { stripeCustomerId: "cus_same_winner" },
+				});
+			} finally {
+				releaseSameIdRace();
+			}
+			await Promise.all(backgroundTasks);
+
+			const afterSameId = await ctx.adapter.findOne<
+				User & { stripeCustomerId?: string }
+			>({
+				model: "user",
+				where: [{ field: "id", value: sameIdRes.user.id }],
+			});
+			expect(stripeMock.customers.create).toHaveBeenCalledTimes(3);
+			expect(stripeMock.customers.del).not.toHaveBeenCalled();
+			expect(afterSameId?.stripeCustomerId).toBe("cus_same_winner");
+		});
+
+		test("upgradeSubscription keeps an already-linked customer and deletes its orphan when conditional linking loses a race", async ({
+			stripeMock,
+			memory,
+			stripeOptions,
+		}) => {
+			const email = "upgrade-race@example.com";
+			const options = {
+				...stripeOptions,
+				createCustomerOnSignUp: false,
+			} satisfies StripeOptions;
+
+			const { client, auth, sessionSetter } = await getTestInstance(
+				{ database: memory, plugins: [stripe(options)] },
+				{
+					disableTestUser: true,
+					clientOptions: { plugins: [stripeClient({ subscription: true })] },
+				},
+			);
+
+			const signedUp = await client.signUp.email(
+				{ email, password: "password", name: "Race Upgrade" },
+				{ throw: true },
+			);
+			const headers = new Headers();
+			await client.signIn.email(
+				{ email, password: "password" },
+				{ throw: true, onSuccess: sessionSetter(headers) },
+			);
+
+			const ctx = await auth.$context;
+			stripeMock.customers.create.mockImplementationOnce(async () => {
+				// Simulate a concurrent sign-up background task winning the link
+				// while upgradeSubscription is creating its own Stripe customer.
+				await ctx.adapter.update({
+					model: "user",
+					where: [{ field: "id", value: signedUp.user.id }],
+					update: { stripeCustomerId: "cus_bg_winner" },
+				});
+				return { id: "cus_upgrade_orphan", email };
+			});
+			stripeMock.subscriptions.list.mockResolvedValue({ data: [] });
+
+			await client.subscription.upgrade({
+				plan: "starter",
+				fetchOptions: { headers },
+			});
+
+			expect(stripeMock.customers.del).toHaveBeenCalledWith(
+				"cus_upgrade_orphan",
+			);
+			expect(stripeMock.checkout.sessions.create).toHaveBeenCalledWith(
+				expect.objectContaining({
+					customer: "cus_bg_winner",
+				}),
+				undefined,
+			);
 		});
 	});
 });

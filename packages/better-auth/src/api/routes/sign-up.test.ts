@@ -1655,27 +1655,38 @@ describe("sign-up generic response timing, validation, and normalization", async
 			{ disableTestUser: true },
 		);
 
+		const genericCtx = await genericAuth.$context;
 		const genericEmail = "race-generic@example.com";
-		const [g1, g2] = await Promise.all([
-			genericAuth.api.signUpEmail({
-				body: {
-					email: genericEmail,
-					password: "password123",
-					name: "Race A",
-				},
-			}),
-			genericAuth.api.signUpEmail({
-				body: {
-					email: genericEmail,
-					password: "password456",
-					name: "Race B",
-				},
-			}),
-		]);
+		const firstGeneric = await genericAuth.api.signUpEmail({
+			body: {
+				email: genericEmail,
+				password: "password123",
+				name: "Race A",
+			},
+		});
 
-		expect(g1.token).toBeNull();
-		expect(g2.token).toBeNull();
-		expect(Object.keys(g1.user)).toEqual(Object.keys(g2.user));
+		// Force the second sign-up past the pre-check so SQLite raises a real
+		// unique-constraint violation on createUser, while letting the catch
+		// block's recovery lookup find the committed user.
+		const genericFindSpy = vi
+			.spyOn(genericCtx.internalAdapter, "findUserByEmail")
+			.mockResolvedValueOnce(null);
+		const genericCreateSpy = vi.spyOn(genericCtx.internalAdapter, "createUser");
+		const racedGeneric = await genericAuth.api.signUpEmail({
+			body: {
+				email: genericEmail,
+				password: "password456",
+				name: "Race B",
+			},
+		});
+		genericFindSpy.mockRestore();
+
+		expect(genericCreateSpy).toHaveBeenCalledTimes(1);
+		expect(firstGeneric.token).toBeNull();
+		expect(racedGeneric.token).toBeNull();
+		expect(Object.keys(firstGeneric.user)).toEqual(
+			Object.keys(racedGeneric.user),
+		);
 		expect(onExistingUserSignUp).toHaveBeenCalledTimes(1);
 
 		const { auth: standardAuth } = await getTestInstance(
@@ -1689,29 +1700,39 @@ describe("sign-up generic response timing, validation, and normalization", async
 			{ disableTestUser: true },
 		);
 
+		const standardCtx = await standardAuth.$context;
 		const standardEmail = "race-standard@example.com";
-		const results = await Promise.allSettled([
-			standardAuth.api.signUpEmail({
-				body: {
-					email: standardEmail,
-					password: "password123",
-					name: "Race A",
-				},
-			}),
-			standardAuth.api.signUpEmail({
+		await standardAuth.api.signUpEmail({
+			body: {
+				email: standardEmail,
+				password: "password123",
+				name: "Race A",
+			},
+		});
+
+		const standardFindSpy = vi
+			.spyOn(standardCtx.internalAdapter, "findUserByEmail")
+			.mockResolvedValueOnce(null);
+		const standardCreateSpy = vi.spyOn(
+			standardCtx.internalAdapter,
+			"createUser",
+		);
+		let racedError: unknown;
+		try {
+			await standardAuth.api.signUpEmail({
 				body: {
 					email: standardEmail,
 					password: "password456",
 					name: "Race B",
 				},
-			}),
-		]);
+			});
+		} catch (error) {
+			racedError = error;
+		}
+		standardFindSpy.mockRestore();
 
-		const fulfilled = results.filter((r) => r.status === "fulfilled");
-		const rejected = results.filter((r) => r.status === "rejected");
-		expect(fulfilled).toHaveLength(1);
-		expect(rejected).toHaveLength(1);
-		expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+		expect(standardCreateSpy).toHaveBeenCalledTimes(1);
+		expect(racedError).toMatchObject({
 			statusCode: 422,
 			body: {
 				code: BASE_ERROR_CODES.USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL.code,

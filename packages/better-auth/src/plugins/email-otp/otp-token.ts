@@ -193,6 +193,8 @@ export async function issueDummyOTP(
 	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
 	const stored = await createOrFindVerification(ctx, verification);
 	if (!stored || stored.value === verification.value) return;
+	const [storedOtpValue] = splitAtLastColon(stored.value);
+	if (!isDummyStoredOTP(storedOtpValue)) return;
 	await ctx.context.internalAdapter.updateVerificationByIdentifier(identifier, {
 		value: verification.value,
 		expiresAt: verification.expiresAt,

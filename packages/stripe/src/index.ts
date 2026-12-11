@@ -36,7 +36,7 @@ declare module "@better-auth/core" {
 
 export const stripe = <O extends StripeOptions>(options: O) => {
 	const client = options.stripeClient;
-	const internalCustomerLinkWrites = new Set<string>();
+	const internalCustomerLinkWrites = new Map<string, number>();
 
 	const subscriptionEndpoints = {
 		upgradeSubscription: upgradeSubscription(options),
@@ -354,7 +354,10 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 													return Boolean(latestUser?.stripeCustomerId);
 												};
 
-												const linkCustomerId = async (customerId: string) => {
+												const linkCustomerId = async (
+													customerId: string,
+													syncedEmail: string,
+												) => {
 													const updated = await ctx.context.adapter.updateMany({
 														model: "user",
 														where: [
@@ -370,9 +373,13 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 													}
 													// Refresh secondary-storage sessions and run other
 													// user.update hooks without re-triggering Stripe's
-													// own customers.retrieve sync for this write.
-													const linkKey = `${user.id}:${customerId}`;
-													internalCustomerLinkWrites.add(linkKey);
+													// own customers.retrieve sync when the email already
+													// matches the linked Stripe customer.
+													const linkKey = `${user.id}:${customerId}:${syncedEmail}`;
+													internalCustomerLinkWrites.set(
+														linkKey,
+														(internalCustomerLinkWrites.get(linkKey) ?? 0) + 1,
+													);
 													try {
 														await ctx.context.internalAdapter.updateUser(
 															user.id,
@@ -381,7 +388,17 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 															},
 														);
 													} finally {
-														internalCustomerLinkWrites.delete(linkKey);
+														const nextCount =
+															(internalCustomerLinkWrites.get(linkKey) ?? 1) -
+															1;
+														if (nextCount <= 0) {
+															internalCustomerLinkWrites.delete(linkKey);
+														} else {
+															internalCustomerLinkWrites.set(
+																linkKey,
+																nextCount,
+															);
+														}
 													}
 													return true;
 												};
@@ -390,6 +407,7 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 												if (stripeCustomer) {
 													const linked = await linkCustomerId(
 														stripeCustomer.id,
+														stripeCustomer.email ?? user.email,
 													);
 													if (!linked) return;
 													await options.onCustomerCreate?.(
@@ -435,11 +453,23 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 													extraCreateParams,
 												);
 												stripeCustomer = await client.customers.create(params);
-												const linked = await linkCustomerId(stripeCustomer.id);
+												const linked = await linkCustomerId(
+													stripeCustomer.id,
+													stripeCustomer.email ?? user.email,
+												);
 												if (!linked) {
-													await client.customers
-														.del?.(stripeCustomer.id)
-														.catch(() => {});
+													const latestUser =
+														(await ctx.context.internalAdapter.findUserById(
+															user.id,
+														)) as (User & WithStripeCustomerId) | null;
+													if (
+														latestUser?.stripeCustomerId &&
+														latestUser.stripeCustomerId !== stripeCustomer.id
+													) {
+														await client.customers
+															.del?.(stripeCustomer.id)
+															.catch(() => {});
+													}
 													return;
 												}
 												await options.onCustomerCreate?.(
@@ -474,9 +504,9 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 										return;
 
 									if (
-										internalCustomerLinkWrites.has(
-											`${user.id}:${user.stripeCustomerId}`,
-										)
+										(internalCustomerLinkWrites.get(
+											`${user.id}:${user.stripeCustomerId}:${user.email}`,
+										) ?? 0) > 0
 									) {
 										return;
 									}
