@@ -345,7 +345,21 @@ export async function admitTeamMember(
 			membershipKey,
 		});
 		if (result.status === "created") {
-			await incrementTeamMemberCount(adapter, data.teamId);
+			try {
+				await incrementTeamMemberCount(adapter, data.teamId);
+			} catch (error) {
+				try {
+					await adapter.deleteMany({
+						model: "teamMember",
+						where: [
+							{ field: "id", value: result.member.id },
+							{ field: "teamId", value: data.teamId },
+							{ field: "userId", value: data.userId },
+						],
+					});
+				} catch {}
+				throw error;
+			}
 		}
 		return {
 			status: "added",

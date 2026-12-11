@@ -953,9 +953,27 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 										teamId,
 										userId: session.user.id,
 									});
-								} catch {}
+								} catch (cleanupError) {
+									ctx.context.logger.error(
+										"Failed to clean up acquired team seat after acceptInvitation failure",
+										{
+											teamId,
+											teamMemberId,
+											userId: session.user.id,
+											error: cleanupError,
+										},
+									);
+								}
 							}
-						} catch {}
+						} catch (cleanupError) {
+							ctx.context.logger.error(
+								"Failed to resolve adapter for team seat cleanup after acceptInvitation failure",
+								{
+									userId: session.user.id,
+									error: cleanupError,
+								},
+							);
+						}
 					}
 					if (createdMemberId) {
 						try {

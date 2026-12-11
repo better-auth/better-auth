@@ -845,9 +845,8 @@ describe("organization membership logical uniqueness", () => {
 				)?.memberCount,
 			).toBe(0);
 
-			// Case 2: Concurrent seat created in openTeam before createTeamMemberWithKey
-			// and createMember loses uniqueness race -> pre-existing seat survives while
-			// newly acquired seat in secondOpenTeam is undone.
+			// Case 2: Pre-existing seat in openTeam survives when createMember loses a
+			// uniqueness race, while the newly acquired seat in secondOpenTeam is undone.
 			const secondOpenTeam = await auth.api.createTeam({
 				headers: ownerHeaders,
 				body: { name: "Second Open Team", organizationId: org!.id },

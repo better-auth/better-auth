@@ -528,7 +528,7 @@ describe("team", async () => {
  * @see https://github.com/better-auth/better-auth/issues/9237
  */
 describe("setActiveTeam org scoping", async () => {
-	const { auth, db, signInWithTestUser } = await getTestInstance({
+	const { auth, db, signInWithTestUser, cookieSetter } = await getTestInstance({
 		plugins: [
 			organization({
 				async sendInvitationEmail() {},
@@ -799,12 +799,7 @@ describe("setActiveTeam org scoping", async () => {
 			email: "stray-team-member@example.com",
 			password: "password123",
 			fetchOptions: {
-				onSuccess: (context) => {
-					const setCookie = context.response.headers.get("set-cookie");
-					if (setCookie) {
-						nonOrgHeaders.set("cookie", setCookie);
-					}
-				},
+				onSuccess: cookieSetter(nonOrgHeaders),
 			},
 		});
 		const nonOrgSession = await client.getSession({
