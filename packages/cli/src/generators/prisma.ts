@@ -464,6 +464,15 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					getFieldTypeParts(fieldType).fieldType === "String" &&
 					!isIndexKey &&
 					!attr.sortable;
+				// A bare String is VARCHAR(191) on MySQL, too short for lists and
+				// JSON. MySQL rejects defaults on TEXT, and Better Auth applies the
+				// default itself when it creates a row.
+				const usesMySqlText =
+					provider === "mysql" &&
+					(attr.type === "string[]" ||
+						attr.type === "number[]" ||
+						attr.type === "json") &&
+					!isIndexKey;
 
 				if (prismaModel) {
 					const isAlreadyExist = builder.findByType("field", {
@@ -596,12 +605,15 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 				if (usesNVarCharMax) {
 					fieldBuilder.attribute("db.NVarChar(Max)");
 				}
+				if (usesMySqlText) {
+					fieldBuilder.attribute("db.Text");
+				}
 
 				if (attr.unique) {
 					builder.model(modelName).blockAttribute(`unique([${fieldName}])`);
 				}
 
-				if (attr.defaultValue !== undefined) {
+				if (attr.defaultValue !== undefined && !usesMySqlText) {
 					if (Array.isArray(attr.defaultValue)) {
 						// for json objects and array of object
 
