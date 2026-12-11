@@ -2764,12 +2764,10 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		expect(store.get("revoked-session-missing")).toBe("1");
 	});
 
-	it.each([
-		["string", "2025-01-02T03:04:05Z"],
-		["parsed", "2025-01-02T03:04:05.000Z"],
-	])(
-		"revokes sessions for an ISO timestamp user ID in %s storage",
-		async (format, userId) => {
+	it.each(["string", "parsed"])(
+		"revokes indexed sessions with an ISO-shaped user ID in %s storage",
+		async (format) => {
+			const userId = "2025-01-02T03:04:05Z";
 			const secondaryStorage =
 				format === "string"
 					? createStringSecondaryStorage(new Map())
@@ -2789,12 +2787,12 @@ describe("secondary storage - reserved metadata key isolation", () => {
 
 			await internalAdapter.deleteUserSessions(userId);
 
-			expect(await internalAdapter.findSession(token)).toBeNull();
 			expect(await secondaryStorage.get(token)).toBeNull();
+			expect(await internalAdapter.findSession(token)).toBeNull();
 		},
 	);
 
-	it("keeps another user's session listed in a stale index", async () => {
+	it("keeps another user's session when a stale index names a distinct literal ID", async () => {
 		const store = new Map<string, string>();
 		const { auth, signInWithTestUser } = await getTestInstance({
 			secondaryStorage: createStringSecondaryStorage(store),
@@ -2813,6 +2811,38 @@ describe("secondary storage - reserved metadata key isolation", () => {
 		expect((await internalAdapter.findSession(session.token))?.user.id).toBe(
 			user.id,
 		);
+	});
+
+	it("does not attribute a refreshed legacy session to a different literal ID", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { headers } = await signInWithTestUser();
+		const { session, user } = (await auth.api.getSession({ headers }))!;
+		const userId = "2025-01-02T03:04:05Z";
+		const otherId = "2025-01-02T03:04:05.000Z";
+		const { internalAdapter } = await auth.$context;
+		// A legacy refresh serialized the original ID as a Date.
+		store.set(
+			session.token,
+			JSON.stringify({
+				session: { ...session, userId: new Date(userId) },
+				user: { ...user, id: new Date(userId) },
+			}),
+		);
+		store.set(
+			`active-sessions-${userId}`,
+			store.get(`active-sessions-${user.id}`)!,
+		);
+
+		const cached = await internalAdapter.findSession(session.token);
+		expect(cached?.session.token).toBe(session.token);
+		expect(cached?.user.id).not.toBe(otherId);
+		expect(cached?.session.userId).not.toBe(otherId);
+		await internalAdapter.deleteUserSessions(userId);
+		expect(store.has(session.token)).toBe(false);
+		expect(await internalAdapter.findSession(session.token)).toBeNull();
 	});
 
 	it("preserves a replacement written while recording revocation", async () => {

@@ -637,10 +637,12 @@ export const createInternalAdapter = (
 		)
 			return null;
 		const expiresAt = new Date(session.expiresAt).getTime();
-		const id: unknown = session.userId;
-		const userId = id instanceof Date ? id.toJSON() : id;
-		if (typeof userId !== "string" || !Number.isFinite(expiresAt)) return null;
-		return { userId, expiresAt };
+		const userId: unknown = session.userId;
+		if (!Number.isFinite(expiresAt)) return null;
+		if (typeof userId === "string") return { userId, expiresAt };
+		// A store that revived the ID as a Date has lost its literal spelling.
+		if (userId instanceof Date) return { userId: null, expiresAt };
+		return null;
 	}
 
 	async function deleteCachedSessions(tokens: string[]) {
@@ -660,6 +662,7 @@ export const createInternalAdapter = (
 				// The key may have changed while the tombstone was being written.
 				const current = await getCachedSessionForDeletion(token);
 				if (current?.userId === userId) await secondaryStorage.delete(token);
+				if (userId === null) continue;
 				const removed = byUser.get(userId) ?? new Set<string>();
 				removed.add(token);
 				byUser.set(userId, removed);
@@ -706,9 +709,20 @@ export const createInternalAdapter = (
 				.map((session) => session.token)
 				.filter((token) => !isReservedSessionStorageKey(token)),
 		);
+		// A refresh can serialize a revived ID back to canonical ISO text.
+		// Keep indexed eviction when the original spelling is ambiguous.
+		const revived = safeJSONParse<unknown>(JSON.stringify(userId));
+		const refreshedId = revived instanceof Date ? revived.toJSON() : userId;
 		for (const token of deletedTokens) {
 			const cached = await getCachedSessionForDeletion(token);
-			if (cached?.userId === userId) await secondaryStorage.delete(token);
+			if (!cached) continue;
+			if (
+				cached.userId !== null &&
+				cached.userId !== userId &&
+				cached.userId !== refreshedId
+			)
+				continue;
+			await secondaryStorage.delete(token);
 		}
 
 		await removeActiveSessionReferences(userId, deletedTokens);
