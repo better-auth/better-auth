@@ -502,7 +502,6 @@ export const upgradeSubscription = (options: StripeOptions) => {
 							}
 						}
 
-						let createdNewCustomer = false;
 						if (!stripeCustomer) {
 							stripeCustomer = await client.customers.create({
 								email: user.email,
@@ -515,48 +514,23 @@ export const upgradeSubscription = (options: StripeOptions) => {
 									ctx.body.metadata,
 								),
 							});
-							createdNewCustomer = true;
 						}
 
-						// Conditionally link so a concurrent background sign-up customer
-						// creation and upgrade do not overwrite each other's customer ID.
-						const linked = await ctx.context.adapter.updateMany({
+						// Update local DB with Stripe customer ID
+						await ctx.context.adapter.update({
 							model: "user",
+							update: {
+								stripeCustomerId: stripeCustomer.id,
+							},
 							where: [
 								{
 									field: "id",
 									value: user.id,
 								},
-								{
-									field: "stripeCustomerId",
-									value: null,
-								},
 							],
-							update: {
-								stripeCustomerId: stripeCustomer.id,
-							},
 						});
-						if (linked === 0) {
-							const latestUser =
-								(await ctx.context.internalAdapter.findUserById(user.id)) as
-									| (User & WithStripeCustomerId)
-									| null;
-							if (
-								latestUser?.stripeCustomerId &&
-								latestUser.stripeCustomerId !== stripeCustomer.id
-							) {
-								if (createdNewCustomer) {
-									await client.customers
-										.del?.(stripeCustomer.id)
-										.catch(() => {});
-								}
-								customerId = latestUser.stripeCustomerId;
-							} else {
-								customerId = stripeCustomer.id;
-							}
-						} else {
-							customerId = stripeCustomer.id;
-						}
+
+						customerId = stripeCustomer.id;
 					} catch (e: any) {
 						ctx.context.logger.error(e);
 						throw APIError.from(
