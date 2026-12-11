@@ -3683,6 +3683,80 @@ describe("stripe subscription", () => {
 			expect(boundAfter?.stripeSubscriptionId).toBe("sub_bound_live");
 			expect(boundAfter?.status).toBe("past_due");
 			expect(boundAfter?.plan).toBe("starter");
+
+			// Same-binding terminal (incomplete_expired) row must not be revived
+			const expiredSameRow = await ctx.adapter.create<
+				Omit<Subscription, "id">,
+				Subscription
+			>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					stripeSubscriptionId: "sub_expired_same",
+					status: "incomplete_expired",
+					seats: 1,
+				},
+			});
+			stripeMock.checkout.sessions.retrieve.mockResolvedValueOnce({
+				id: "cs_expired_same",
+				status: "complete",
+				payment_status: "paid",
+				customer: "cus_mock123",
+				subscription: "sub_expired_same",
+				metadata: { subscriptionId: expiredSameRow.id, referenceId: userId },
+			});
+			const expiredSameRes = await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/subscription/success?callbackURL=%2F&checkoutSessionId=cs_expired_same",
+					{ method: "GET", headers, redirect: "manual" },
+				),
+			);
+			expect(expiredSameRes.status).toBe(302);
+			const expiredSameAfter = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: expiredSameRow.id }],
+			});
+			expect(expiredSameAfter?.status).toBe("incomplete_expired");
+			expect(expiredSameAfter?.stripeSubscriptionId).toBe("sub_expired_same");
+
+			// Locally canceled row must not be overwritten
+			const canceledRow = await ctx.adapter.create<
+				Omit<Subscription, "id">,
+				Subscription
+			>({
+				model: "subscription",
+				data: {
+					plan: "starter",
+					referenceId: userId,
+					stripeCustomerId: "cus_mock123",
+					stripeSubscriptionId: "sub_canceled_local",
+					status: "canceled",
+					seats: 1,
+				},
+			});
+			stripeMock.checkout.sessions.retrieve.mockResolvedValueOnce({
+				id: "cs_canceled_local",
+				status: "complete",
+				payment_status: "paid",
+				customer: "cus_mock123",
+				subscription: "sub_new_after_cancel",
+				metadata: { subscriptionId: canceledRow.id, referenceId: userId },
+			});
+			const canceledRes = await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/subscription/success?callbackURL=%2F&checkoutSessionId=cs_canceled_local",
+					{ method: "GET", headers, redirect: "manual" },
+				),
+			);
+			expect(canceledRes.status).toBe(302);
+			const canceledAfter = await ctx.adapter.findOne<Subscription>({
+				model: "subscription",
+				where: [{ field: "id", value: canceledRow.id }],
+			});
+			expect(canceledAfter?.status).toBe("canceled");
+			expect(canceledAfter?.stripeSubscriptionId).toBe("sub_canceled_local");
 		});
 
 		test("upgrade rejects a returnUrl that is not a trusted origin", async ({

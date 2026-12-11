@@ -922,40 +922,39 @@ export async function onSubscriptionUpdated(
 					: (getStripeId(stripeSubscriptionUpdated.schedule) ?? null),
 		};
 
-		let subscriptionUpdated: Subscription | null;
-		if (!isTerminalSubscriptionStatus(stripeSubscriptionUpdated.status)) {
-			// Guard the write atomically so a concurrent deletion webhook cannot be
-			// overwritten back to a non-terminal status.
-			const updatedCount = await ctx.context.adapter.updateMany({
-				model: "subscription",
-				update: updateData,
-				where: [
-					{
-						field: "id",
-						value: subscription.id,
-					},
+		const statusGuardWhere = !isTerminalSubscriptionStatus(
+			stripeSubscriptionUpdated.status,
+		)
+			? [
 					{
 						field: "status",
-						operator: "not_in",
+						operator: "not_in" as const,
 						value: ["canceled", "incomplete_expired"],
 					},
-				],
-			});
-			if (updatedCount === 0) {
-				ctx.context.logger.warn(
-					`Stripe webhook warning: Subscription ${subscription.id} was deleted or became terminal concurrently, skipping callbacks`,
-				);
-				return;
-			}
-			// Build the callback row directly from what updateMany just committed so a
-			// subsequent concurrent deletion cannot mix a canceled row with an active
-			// stripeSubscription in callbacks.
-			subscriptionUpdated = {
-				...subscription,
-				...updateData,
-			} as Subscription;
-		} else {
-			subscriptionUpdated = await ctx.context.adapter.update<Subscription>({
+				]
+			: [];
+
+		// Guard the write atomically against both concurrent rebinding to another
+		// Stripe subscription and concurrent transitions into a terminal status.
+		let updatedCount = await ctx.context.adapter.updateMany({
+			model: "subscription",
+			update: updateData,
+			where: [
+				{
+					field: "id",
+					value: subscription.id,
+				},
+				{
+					field: "stripeSubscriptionId",
+					value: subscription.stripeSubscriptionId ?? null,
+				},
+				...statusGuardWhere,
+			],
+		});
+		// If the row was unbound when read and checkout concurrently bound it to
+		// this same Stripe subscription, apply the update against that binding.
+		if (updatedCount === 0 && !subscription.stripeSubscriptionId) {
+			updatedCount = await ctx.context.adapter.updateMany({
 				model: "subscription",
 				update: updateData,
 				where: [
@@ -963,16 +962,26 @@ export async function onSubscriptionUpdated(
 						field: "id",
 						value: subscription.id,
 					},
+					{
+						field: "stripeSubscriptionId",
+						value: stripeSubscriptionUpdated.id,
+					},
+					...statusGuardWhere,
 				],
 			});
 		}
-		// Practically unreachable. A null here means the row was deleted between the read above and this update.
-		if (!subscriptionUpdated) {
+		if (updatedCount === 0) {
 			ctx.context.logger.warn(
-				`Stripe webhook warning: Subscription ${subscription.id} update returned no row (likely deleted concurrently), skipping callbacks`,
+				`Stripe webhook warning: Subscription ${subscription.id} was deleted, rebound, or became terminal concurrently, skipping callbacks`,
 			);
 			return;
 		}
+		// Build the callback row directly from what updateMany just committed so a
+		// subsequent concurrent write cannot mix states in callbacks.
+		const subscriptionUpdated = {
+			...subscription,
+			...updateData,
+		} as Subscription;
 
 		const isNewCancellation =
 			stripeSubscriptionUpdated.status === "active" &&
