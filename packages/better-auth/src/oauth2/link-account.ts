@@ -18,6 +18,7 @@ import { symmetricDecrypt } from "../crypto";
 import { deriveEncryptionKey } from "../crypto/purpose";
 import { parseAdditionalUserInputFromProviderProfile } from "../db";
 import { cleanupRecordWithoutTransaction } from "../db/cleanup";
+import { runWithWriteFence } from "../db/write-fence";
 import type { StateData } from "../state";
 import type { Account, User } from "../types";
 import { assertCredentialLinkAuthority } from "../utils/credential-link";
@@ -384,12 +385,39 @@ async function verifyPersistenceFence(
 	return true;
 }
 
+async function runFencedWrite<T>(
+	c: GenericEndpointContext,
+	fence: PersistenceFence,
+	model: "account" | "session",
+	fn: () => Promise<T>,
+	observeUserId?: string,
+): Promise<{
+	result: T;
+	observedUserUpdate: User | undefined;
+}> {
+	const verify = async () => {
+		if (!(await verifyPersistenceFence(c, fence))) {
+			throw { [PERSISTENCE_FENCE_ABORTED]: true };
+		}
+	};
+	await verify();
+	const { result, observedUserUpdate } = await runWithWriteFence(
+		{ model, verify, observeUserId },
+		fn,
+	);
+	return {
+		result,
+		observedUserUpdate: observedUserUpdate as User | undefined,
+	};
+}
+
 async function refreshUserSnapshotAfterOwnWrite(
 	c: GenericEndpointContext,
 	fence: PersistenceFence,
 	userId: string,
 	opts: {
 		updatedUser?: User | null | undefined;
+		trustUpdatedUserIdentity?: boolean | undefined;
 		allowedEmails?: (string | null | undefined)[] | undefined;
 		allowedEmailVerified?: boolean[] | undefined;
 	} = {},
@@ -407,7 +435,7 @@ async function refreshUserSnapshotAfterOwnWrite(
 		for (const email of opts.allowedEmails ?? []) {
 			if (email !== undefined) allowedEmails.add(normalizeEmail(email));
 		}
-		if (opts.updatedUser) {
+		if (opts.trustUpdatedUserIdentity && opts.updatedUser) {
 			allowedEmails.add(normalizeEmail(opts.updatedUser.email));
 		}
 		if (!allowedEmails.has(normalizeEmail(current.email))) {
@@ -418,7 +446,7 @@ async function refreshUserSnapshotAfterOwnWrite(
 		for (const verified of opts.allowedEmailVerified ?? []) {
 			allowedVerified.add(verified);
 		}
-		if (opts.updatedUser) {
+		if (opts.trustUpdatedUserIdentity && opts.updatedUser) {
 			allowedVerified.add(
 				normalizeEmailVerified(opts.updatedUser.emailVerified),
 			);
@@ -496,6 +524,7 @@ export async function linkOAuthAccount(
 	const existingAccount =
 		await c.context.internalAdapter.findAccountByKey(account);
 
+	let observedUserUpdate: User | undefined;
 	if (existingAccount) {
 		if (existingAccount.userId.toString() !== link.userId.toString()) {
 			return linkOAuthAccountFailure(
@@ -515,15 +544,27 @@ export async function linkOAuthAccount(
 				scope: mergedScope || undefined,
 			}).filter(([_, value]) => value !== undefined),
 		);
-		if (!(await verifyPersistenceFence(c, fence))) {
-			return linkOAuthAccountFailure(
-				OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
+		try {
+			const write = await runFencedWrite(
+				c,
+				fence,
+				"account",
+				() =>
+					c.context.internalAdapter.updateAccount(
+						existingAccount.id,
+						updateData,
+					),
+				link.userId,
 			);
+			observedUserUpdate = write.observedUserUpdate;
+		} catch (e) {
+			if (isPersistenceFenceAborted(e)) {
+				return linkOAuthAccountFailure(
+					OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
+				);
+			}
+			throw e;
 		}
-		await c.context.internalAdapter.updateAccount(
-			existingAccount.id,
-			updateData,
-		);
 	} else {
 		const accountPayload = {
 			...accountFields,
@@ -534,13 +575,25 @@ export async function linkOAuthAccount(
 			idToken: await setTokenUtil(account.idToken, c.context),
 			scope: scopes?.join(",") ?? account.scope,
 		};
-		if (!(await verifyPersistenceFence(c, fence))) {
-			return linkOAuthAccountFailure(
-				OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
+		let newAccount: Account | null;
+		try {
+			const write = await runFencedWrite(
+				c,
+				fence,
+				"account",
+				() => c.context.internalAdapter.createAccount(accountPayload),
+				link.userId,
 			);
+			newAccount = write.result;
+			observedUserUpdate = write.observedUserUpdate;
+		} catch (e) {
+			if (isPersistenceFenceAborted(e)) {
+				return linkOAuthAccountFailure(
+					OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
+				);
+			}
+			throw e;
 		}
-		const newAccount =
-			await c.context.internalAdapter.createAccount(accountPayload);
 		if (!newAccount) {
 			return linkOAuthAccountFailure(
 				OAUTH_CALLBACK_ERROR_CODES.UNABLE_TO_LINK_ACCOUNT,
@@ -548,7 +601,18 @@ export async function linkOAuthAccount(
 		}
 	}
 
-	await applyUpdateUserInfoOnLink(c, link.userId, userInfo);
+	if (
+		c.context.options.account?.accountLinking?.updateUserInfoOnLink === true
+	) {
+		const snapshotOk = observedUserUpdate
+			? await refreshUserSnapshotAfterOwnWrite(c, fence, link.userId, {
+					updatedUser: observedUserUpdate,
+				})
+			: true;
+		if (snapshotOk && (await verifyPersistenceFence(c, fence))) {
+			await applyUpdateUserInfoOnLink(c, link.userId, userInfo);
+		}
+	}
 	return { linked: true };
 }
 
@@ -747,11 +811,14 @@ export async function handleOAuthUserInfo(
 					refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 					scope: account.scope,
 				};
-				if (!(await verifyPersistenceFence(c, fence))) {
-					return persistenceFenceFailure();
-				}
-				const createdAccount =
-					await c.context.internalAdapter.linkAccount(linkPayload);
+				const { result: createdAccount, observedUserUpdate } =
+					await runFencedWrite(
+						c,
+						fence,
+						"account",
+						() => c.context.internalAdapter.linkAccount(linkPayload),
+						dbUser.user.id,
+					);
 				if (!createdAccount) {
 					return {
 						error: "unable to link account",
@@ -772,14 +839,20 @@ export async function handleOAuthUserInfo(
 				if (c.context.options.account?.storeAccountCookie) {
 					pendingAccountCookie = createdAccount;
 				}
-				// Absorb benign `updatedAt` bumps from `account.create.after` hooks
-				// while still rejecting if `email` or `emailVerified` changed.
+				// Only refresh `updatedAt` when an in-flow `account.create.after` hook
+				// actually updated this user; external concurrent updates remain caught.
 				if (
-					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id))
+					observedUserUpdate &&
+					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
+						updatedUser: observedUserUpdate,
+					}))
 				) {
 					return persistenceFenceFailure();
 				}
 			} catch (e) {
+				if (isPersistenceFenceAborted(e)) {
+					return persistenceFenceFailure();
+				}
 				if (isAPIError(e)) {
 					throw e;
 				}
@@ -812,6 +885,7 @@ export async function handleOAuthUserInfo(
 				if (
 					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
 						updatedUser: promotedUser,
+						trustUpdatedUserIdentity: true,
 						allowedEmailVerified: [true],
 					}))
 				) {
@@ -834,6 +908,7 @@ export async function handleOAuthUserInfo(
 				if (
 					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
 						updatedUser: updatedProfileUser,
+						trustUpdatedUserIdentity: true,
 					}))
 				) {
 					return persistenceFenceFailure();
@@ -875,13 +950,28 @@ export async function handleOAuthUserInfo(
 				: freshTokens;
 
 			if (Object.keys(freshAccount).length > 0) {
-				if (!(await verifyPersistenceFence(c, fence))) {
-					return persistenceFenceFailure();
+				let updatedAccount: Account | null;
+				let observedUserUpdate: User | undefined;
+				try {
+					const write = await runFencedWrite(
+						c,
+						fence,
+						"account",
+						() =>
+							c.context.internalAdapter.updateAccount(
+								linkedAccount.id,
+								freshAccount,
+							),
+						dbUser.user.id,
+					);
+					updatedAccount = write.result;
+					observedUserUpdate = write.observedUserUpdate;
+				} catch (e) {
+					if (isPersistenceFenceAborted(e)) {
+						return persistenceFenceFailure();
+					}
+					throw e;
 				}
-				const updatedAccount = await c.context.internalAdapter.updateAccount(
-					linkedAccount.id,
-					freshAccount,
-				);
 				if (!updatedAccount) {
 					return {
 						error: "unable to update account",
@@ -902,10 +992,13 @@ export async function handleOAuthUserInfo(
 				if (c.context.options.account?.storeAccountCookie) {
 					pendingAccountCookie = updatedAccount;
 				}
-				// Absorb benign `updatedAt` bumps from `account.update.after` hooks
-				// while still rejecting if `email` or `emailVerified` changed.
+				// Only refresh `updatedAt` when an in-flow `account.update.after` hook
+				// actually updated this user; external concurrent updates remain caught.
 				if (
-					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id))
+					observedUserUpdate &&
+					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
+						updatedUser: observedUserUpdate,
+					}))
 				) {
 					return persistenceFenceFailure();
 				}
@@ -934,6 +1027,7 @@ export async function handleOAuthUserInfo(
 				if (
 					!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
 						updatedUser: promotedUser,
+						trustUpdatedUserIdentity: true,
 						allowedEmailVerified: [true],
 					}))
 				) {
@@ -996,6 +1090,7 @@ export async function handleOAuthUserInfo(
 			if (
 				!(await refreshUserSnapshotAfterOwnWrite(c, fence, dbUser.user.id, {
 					updatedUser,
+					trustUpdatedUserIdentity: true,
 					allowedEmails: [nextEmail],
 					allowedEmailVerified: [nextEmailVerified],
 				}))
@@ -1053,21 +1148,32 @@ export async function handleOAuthUserInfo(
 				);
 				// A `user.create.before` hook returning false aborts with null.
 				if (!createdUser) return null;
-				if (
-					fence.initiatingSession &&
-					!(await verifyPersistenceFence(c, fence))
-				) {
-					await cleanupRecordWithoutTransaction(
-						c.context.adapter,
-						"user",
-						createdUser.id,
-					);
-					throw { [PERSISTENCE_FENCE_ABORTED]: true };
+				let createdAccount: Account | null;
+				try {
+					if (fence.initiatingSession) {
+						const write = await runFencedWrite(c, fence, "account", () =>
+							c.context.internalAdapter.createAccount({
+								...accountData,
+								userId: createdUser.id,
+							}),
+						);
+						createdAccount = write.result;
+					} else {
+						createdAccount = await c.context.internalAdapter.createAccount({
+							...accountData,
+							userId: createdUser.id,
+						});
+					}
+				} catch (e) {
+					if (isPersistenceFenceAborted(e)) {
+						await cleanupRecordWithoutTransaction(
+							c.context.adapter,
+							"user",
+							createdUser.id,
+						);
+					}
+					throw e;
 				}
-				const createdAccount = await c.context.internalAdapter.createAccount({
-					...accountData,
-					userId: createdUser.id,
-				});
 				if (!createdAccount) {
 					await cleanupRecordWithoutTransaction(
 						c.context.adapter,
@@ -1180,17 +1286,26 @@ export async function handleOAuthUserInfo(
 		};
 	}
 
-	if (!(await verifyPersistenceFence(c, fence))) {
-		return persistenceFenceFailure();
+	let session: Awaited<
+		ReturnType<typeof c.context.internalAdapter.createSession>
+	>;
+	try {
+		const write = await runFencedWrite(c, fence, "session", () =>
+			c.context.internalAdapter.createSession(
+				user.id,
+				undefined,
+				undefined,
+				undefined,
+				{ deferSecondaryStorageWrites: opts.deferNonDatabaseWrites === true },
+			),
+		);
+		session = write.result;
+	} catch (e) {
+		if (isPersistenceFenceAborted(e)) {
+			return persistenceFenceFailure();
+		}
+		throw e;
 	}
-
-	const session = await c.context.internalAdapter.createSession(
-		user.id,
-		undefined,
-		undefined,
-		undefined,
-		{ deferSecondaryStorageWrites: opts.deferNonDatabaseWrites === true },
-	);
 	if (!session) {
 		return {
 			error: "unable to create session",

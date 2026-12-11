@@ -4122,4 +4122,414 @@ describe("oauth2 - persistence fence on live session and user snapshot", () => {
 			await ctxRef.internalAdapter.listSessions(created!.user.id),
 		).toHaveLength(0);
 	});
+
+	it("aborts account and session writes when database before-hooks revoke the initiating session", async () => {
+		let onAccountCreateBefore: (() => Promise<void>) | undefined;
+		let onAccountUpdateBefore: (() => Promise<void>) | undefined;
+		let onSessionCreateBefore: (() => Promise<void>) | undefined;
+		let hookCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							before: async (account) => {
+								if (account.providerId === "google" && onAccountCreateBefore) {
+									hookCalls++;
+									await onAccountCreateBefore();
+								}
+								return { data: account };
+							},
+						},
+						update: {
+							before: async (account) => {
+								if (onAccountUpdateBefore) {
+									hookCalls++;
+									await onAccountUpdateBefore();
+								}
+								return { data: account };
+							},
+						},
+					},
+					session: {
+						create: {
+							before: async (session) => {
+								if (onSessionCreateBefore) {
+									hookCalls++;
+									await onSessionCreateBefore();
+								}
+								return { data: session };
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		// 1. account.create.before revokes initiating session during linkSocial
+		{
+			hookCalls = 0;
+			const sessionHeaders = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: "before-hook-create@example.com",
+					password: "password123",
+					name: "Before Hook Create",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUp.data!.user.id;
+			const token = signUp.data!.token!;
+			const stateHeaders = new Headers();
+			const linkRes = await client.linkSocial(
+				{ provider: "google", callbackURL: "/linked" },
+				{ headers: sessionHeaders, onSuccess: cookieSetter(stateHeaders) },
+			);
+			const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+			mockGoogleToken({
+				sub: "google_before_create",
+				email: "before-hook-create@example.com",
+				email_verified: true,
+			});
+			onAccountCreateBefore = async () => {
+				await ctx.internalAdapter.deleteSession(token);
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: stateHeaders,
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+			onAccountCreateBefore = undefined;
+
+			expect(hookCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			expect(
+				await ctx.internalAdapter.findAccountByKey({
+					providerId: "google",
+					accountId: "google_before_create",
+				}),
+			).toBeNull();
+			expect(
+				(await ctx.internalAdapter.findAccounts(userId)).find(
+					(a) => a.providerId === "google",
+				),
+			).toBeUndefined();
+		}
+
+		// 2. account.update.before revokes initiating session during relink
+		{
+			hookCalls = 0;
+			const sessionHeaders = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: "before-hook-update@example.com",
+					password: "password123",
+					name: "Before Hook Update",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUp.data!.user.id;
+			const token = signUp.data!.token!;
+			await ctx.internalAdapter.createAccount({
+				userId,
+				providerId: "google",
+				accountId: "google_before_update",
+				accessToken: "keep_original_token",
+			});
+			const stateHeaders = new Headers();
+			const linkRes = await client.linkSocial(
+				{ provider: "google", callbackURL: "/linked" },
+				{ headers: sessionHeaders, onSuccess: cookieSetter(stateHeaders) },
+			);
+			const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+			mockGoogleToken({
+				sub: "google_before_update",
+				email: "before-hook-update@example.com",
+				email_verified: true,
+			});
+			onAccountUpdateBefore = async () => {
+				await ctx.internalAdapter.deleteSession(token);
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: stateHeaders,
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+			onAccountUpdateBefore = undefined;
+
+			expect(hookCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			const acc = await ctx.internalAdapter.findAccountByKey({
+				providerId: "google",
+				accountId: "google_before_update",
+			});
+			expect(acc?.accessToken).toBe("keep_original_token");
+		}
+
+		// 3. session.create.before revokes initiating session during OAuth sign-in
+		{
+			hookCalls = 0;
+			const sessionHeaders = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: "before-hook-session@example.com",
+					password: "password123",
+					name: "Before Hook Session",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUp.data!.user.id;
+			const token = signUp.data!.token!;
+			await ctx.internalAdapter.createAccount({
+				userId,
+				providerId: "google",
+				accountId: "google_before_session",
+				accessToken: "old_token",
+			});
+			mockGoogleToken({
+				sub: "google_before_session",
+				email: "before-hook-session@example.com",
+				email_verified: true,
+			});
+			const stateHeaders = new Headers();
+			const signInRes = await client.signIn.social({
+				provider: "google",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					headers: sessionHeaders,
+					onSuccess: cookieSetter(stateHeaders),
+				},
+			});
+			const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+			onSessionCreateBefore = async () => {
+				await ctx.internalAdapter.deleteSession(token);
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: {
+					cookie: mergeCookieHeaders(
+						sessionHeaders.get("cookie"),
+						stateHeaders.get("cookie"),
+					),
+				},
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+			onSessionCreateBefore = undefined;
+
+			expect(hookCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			expect(await ctx.internalAdapter.listSessions(userId)).toHaveLength(0);
+		}
+	});
+
+	it("rejects concurrent external user updatedAt changes during account update without absorbing them", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const email = "concurrent-external-update@example.com";
+		const signUp = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "External Race User",
+		});
+		const userId = signUp.data!.user.id;
+		await ctx.internalAdapter.deleteSession(signUp.data!.token!);
+		await ctx.internalAdapter.createAccount({
+			userId,
+			providerId: "google",
+			accountId: "google_external_race",
+			accessToken: "old_token",
+		});
+
+		const originalUpdate = ctx.adapter.update.bind(ctx.adapter);
+		let concurrentMutationRan = false;
+		const updateSpy = vi
+			.spyOn(ctx.adapter, "update")
+			.mockImplementation(async (payload) => {
+				const result = await originalUpdate(payload);
+				if (payload.model === "account" && !concurrentMutationRan) {
+					concurrentMutationRan = true;
+					// Simulate an external request updating the user while account write
+					// is in flight (outside this request's after-hook flow).
+					const existing = await ctx.internalAdapter.findUserById(userId);
+					await originalUpdate({
+						model: "user",
+						where: [{ field: "id", value: userId }],
+						update: {
+							updatedAt: new Date(
+								new Date(existing!.updatedAt).getTime() + 10_000,
+							),
+						},
+					});
+				}
+				return result;
+			});
+
+		try {
+			mockGoogleToken({
+				sub: "google_external_race",
+				email,
+				email_verified: true,
+			});
+
+			const stateHeaders = new Headers();
+			const signInRes = await client.signIn.social({
+				provider: "google",
+				callbackURL: "/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
+			});
+			const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: stateHeaders,
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+
+			expect(concurrentMutationRan).toBe(true);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			expect(await ctx.internalAdapter.listSessions(userId)).toHaveLength(0);
+		} finally {
+			updateSpy.mockRestore();
+		}
+	});
+
+	it("skips updateUserInfoOnLink in linkOAuthAccount if the initiating session is revoked after account creation", async () => {
+		let onAccountCreateAfter: (() => Promise<void>) | undefined;
+		let afterCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+						updateUserInfoOnLink: true,
+					},
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							after: async (account) => {
+								if (account.providerId === "google" && onAccountCreateAfter) {
+									afterCalls++;
+									await onAccountCreateAfter();
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const sessionHeaders = new Headers();
+		const signUp = await client.signUp.email(
+			{
+				email: "skip-profile-sync@example.com",
+				password: "password123",
+				name: "Original Name",
+			},
+			{ onSuccess: cookieSetter(sessionHeaders) },
+		);
+		const userId = signUp.data!.user.id;
+		const token = signUp.data!.token!;
+
+		const stateHeaders = new Headers();
+		const linkRes = await client.linkSocial(
+			{ provider: "google", callbackURL: "/linked" },
+			{ headers: sessionHeaders, onSuccess: cookieSetter(stateHeaders) },
+		);
+		const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+		mockGoogleToken({
+			sub: "google_skip_profile_sync",
+			email: "skip-profile-sync@example.com",
+			email_verified: true,
+			name: "Provider Name",
+		});
+
+		onAccountCreateAfter = async () => {
+			await ctx.internalAdapter.deleteSession(token);
+		};
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: stateHeaders,
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(afterCalls).toBe(1);
+		expect(redirectLocation).toBe("/linked");
+		const user = await ctx.internalAdapter.findUserById(userId);
+		expect(user?.name).toBe("Original Name");
+		expect(
+			await ctx.internalAdapter.findAccountByKey({
+				providerId: "google",
+				accountId: "google_skip_profile_sync",
+			}),
+		).not.toBeNull();
+	});
 });
