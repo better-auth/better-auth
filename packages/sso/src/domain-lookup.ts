@@ -2,24 +2,18 @@ import { chunkArray, findAllPages } from "@better-auth/core/db/internal";
 import type { DBAdapter } from "better-auth";
 import { assertDomainClaimsMigrated, domainKey } from "./domain-claims";
 import type { SSOOptions, SSOProvider } from "./types";
-import { domainMatches, parseProviderDomains } from "./utils";
+import { domainSuffixes, parseProviderDomains } from "./utils";
 
 type Provider = SSOProvider<SSOOptions>;
-type RoutingFields = Pick<Provider, "providerId" | "domain"> & {
+type RoutingFields = Pick<Provider, "domain"> & {
 	id: string;
 	domainVerified?: boolean | null;
 };
 
-function lookupDomains(domain: string) {
-	const domains = [domain];
-	// Keep the full exact key for legacy values. A DNS hostname suffix can
-	// contain at most 253 characters, even when the input has a longer prefix.
-	let dot = domain.indexOf(".", Math.max(0, domain.length - 254));
-	while (dot !== -1 && dot < domain.length - 1) {
-		domains.push(domain.slice(dot + 1));
-		dot = domain.indexOf(".", dot + 1);
-	}
-	return domains;
+function matchingRank(domain: string, suffixes: string[]) {
+	if (domain.trim().toLowerCase() === suffixes[0]) return 0;
+	const aliases = parseProviderDomains(domain) ?? [];
+	return suffixes.findIndex((suffix) => aliases.includes(suffix));
 }
 
 export async function findProviderByDomain(
@@ -29,7 +23,8 @@ export async function findProviderByDomain(
 ): Promise<Provider | null> {
 	await assertDomainClaimsMigrated(adapter);
 	const normalized = domain.trim().toLowerCase();
-	const keys = await Promise.all(lookupDomains(normalized).map(domainKey));
+	const suffixes = domainSuffixes(normalized);
+	const keys = await Promise.all(suffixes.map(domainKey));
 	const ids = new Set<string>();
 	for (const values of chunkArray(keys)) {
 		const claims = await findAllPages<{ id: string; providerId: string }>(
@@ -49,15 +44,13 @@ export async function findProviderByDomain(
 			model: "ssoProvider",
 			where: [{ field: "id", value: providerIds[0]! }],
 		});
-		return provider &&
-			(provider.domain.trim().toLowerCase() === normalized ||
-				domainMatches(normalized, provider.domain))
+		return provider && matchingRank(provider.domain, suffixes) >= 0
 			? provider
 			: null;
 	}
 
 	const rows: RoutingFields[] = [];
-	const select = ["id", "providerId", "domain"];
+	const select = ["id", "domain"];
 	if (requireVerified) select.push("domainVerified");
 	for (const values of chunkArray(providerIds)) {
 		rows.push(
@@ -69,51 +62,35 @@ export async function findProviderByDomain(
 			})),
 		);
 	}
-	rows.sort((a, b) =>
-		a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : 0,
+	const candidates = rows.flatMap((provider) => {
+		const rank = matchingRank(provider.domain, suffixes);
+		return rank < 0 ? [] : [{ provider, rank }];
+	});
+	const eligible = candidates.filter(
+		({ provider }) => !requireVerified || provider.domainVerified === true,
 	);
-	const matches = rows
-		.map((provider) => {
-			const stored = provider.domain.trim().toLowerCase();
-			const aliases = (parseProviderDomains(provider.domain) ?? []).filter(
-				(alias) => normalized === alias || normalized.endsWith(`.${alias}`),
-			);
-			return {
-				provider,
-				stored,
-				aliases,
-				eligible: !requireVerified || provider.domainVerified === true,
-			};
-		})
-		.filter((row) => row.stored === normalized || row.aliases.length > 0);
-	const match =
-		matches.find((row) => row.eligible && row.stored === normalized) ??
-		matches.find((row) => row.eligible) ??
-		matches.find((row) => row.stored === normalized) ??
-		matches[0];
-	if (!match) return null;
-	if (
-		match.eligible &&
-		matches.some(
-			(row) =>
-				row !== match &&
-				row.eligible &&
-				(row.stored === match.stored ||
-					row.aliases.some((alias) => match.aliases.includes(alias))),
-		)
-	) {
-		return null;
+	// An unverified match lets the endpoint return its verification error.
+	let match = candidates[0]?.provider;
+	if (eligible.length) {
+		const bestRank = eligible.reduce(
+			(best, candidate) => Math.min(best, candidate.rank),
+			Infinity,
+		);
+		const closest = eligible.filter((candidate) => candidate.rank === bestRank);
+		if (closest.length !== 1) return null;
+		match = closest[0]!.provider;
 	}
+	if (!match) return null;
 	return adapter.findOne<Provider>({
 		model: "ssoProvider",
 		where: [
-			{ field: "id", value: match.provider.id },
-			{ field: "domain", value: match.provider.domain },
+			{ field: "id", value: match.id },
+			{ field: "domain", value: match.domain },
 			...(requireVerified
 				? [
 						{
 							field: "domainVerified",
-							value: match.provider.domainVerified ?? null,
+							value: match.domainVerified ?? null,
 						},
 					]
 				: []),

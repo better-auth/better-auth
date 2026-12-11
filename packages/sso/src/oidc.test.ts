@@ -1555,16 +1555,23 @@ describe("SSO sign-in domain lookup normalization", () => {
 		});
 		expect(firstPage.map((p) => p.providerId)).toEqual(["other-idp"]);
 		const reads = vi.spyOn(context.adapter, "findMany");
+		const singleReads = vi.spyOn(context.adapter, "findOne");
 
 		const emailRes = await client.signIn.sso({
 			email: "Alice@Acme.Example.com",
 			callbackURL: "/dashboard",
 			fetchOptions: { throw: true },
 		});
-		const providerReads = reads.mock.calls
+		const providerReads = [...reads.mock.calls, ...singleReads.mock.calls]
 			.map(([query]) => query)
 			.filter((query) => query.model === "ssoProvider");
 		reads.mockRestore();
+		singleReads.mockRestore();
+		expect(
+			providerReads.some((query) =>
+				query.where?.some(({ field }) => field === "id"),
+			),
+		).toBe(true);
 		expect(providerReads.every((query) => query.where?.length)).toBe(true);
 		expect(emailRes.redirect).toBe(true);
 		const emailAuthUrl = new URL(emailRes.url);
@@ -1709,6 +1716,56 @@ describe("SSO sign-in domain lookup normalization", () => {
 		}
 		await register("new", "unused.example.com");
 	});
+
+	it("preserves established domain routes when providers register or update nested claims", async () => {
+		const { auth, client, headers, register } = await setupDomainClaims();
+		await register("team", "team.example.com");
+		await register("general", "example.com");
+		await expect(
+			register("nested", "unrelated.test, app.team.example.com"),
+		).rejects.toMatchObject({ status: "CONFLICT" });
+		await expect(
+			auth.api.updateSSOProvider({
+				headers,
+				body: {
+					providerId: "general",
+					domain: "example.com, app.team.example.com",
+				},
+			}),
+		).rejects.toMatchObject({ status: "CONFLICT" });
+		for (const [domain, expected] of [
+			["app.team.example.com", "team"],
+			["sales.example.com", "general"],
+		] as const) {
+			const { url } = await client.signIn.sso({
+				domain,
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe(`/${expected}/authorize`);
+		}
+	});
+
+	it.each(["co.uk", "github.io"])(
+		"keeps claims under the shared suffix %s independent",
+		async (suffix) => {
+			const { client, register } = await setupDomainClaims();
+			await register("single", suffix);
+			const domain = `tenant.${suffix}`;
+			const before = await client.signIn.sso({
+				domain,
+				callbackURL: "/dashboard",
+			});
+			expect(before.error?.status).toBe(404);
+			await register("tenant", domain);
+			const { url } = await client.signIn.sso({
+				domain,
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe("/tenant/authorize");
+		},
+	);
 
 	it("releases domain claims when a provider changes domains or is deleted", async () => {
 		const { auth, client, headers, register } = await setupDomainClaims();
@@ -2538,7 +2595,7 @@ describe("OIDC SSO with private_key_jwt", async () => {
 				headers,
 				body: {
 					issuer: server.issuer.url!,
-					domain: "ml-dsa.private-key-jwt.com",
+					domain: "ml-dsa-jwt.example.org",
 					providerId: "private-key-jwt-ml-dsa-provider",
 					oidcConfig: {
 						clientId: "private-key-jwt-ml-dsa-client",
@@ -3717,7 +3774,7 @@ describe("SSO domain lookup with domain verification", () => {
 		);
 	});
 
-	it("keeps the first matching provider on the first page when domain verification is disabled", async () => {
+	it("matches the closest legacy parent domain including aliases", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(
 			{
 				trustedOrigins: ["https://idp.example.com"],
@@ -3747,7 +3804,7 @@ describe("SSO domain lookup with domain verification", () => {
 			data: {
 				providerId: "second-subdomain",
 				issuer: "https://idp.example.com/second-subdomain",
-				domain: "team.example.com",
+				domain: "other.example.org, Team.Example.com",
 				userId: user.id,
 				oidcConfig: JSON.stringify(makeOidcConfig("second-subdomain")),
 			},
@@ -3763,10 +3820,10 @@ describe("SSO domain lookup with domain verification", () => {
 		});
 
 		expect(res.redirect).toBe(true);
-		expect(res.url).toContain("https://idp.example.com/first-parent/authorize");
+		expect(new URL(res.url).pathname).toBe("/second-subdomain/authorize");
 		expect(res.url).toContain(
 			encodeURIComponent(
-				"http://localhost:3000/api/auth/sso/callback/first-parent",
+				"http://localhost:3000/api/auth/sso/callback/second-subdomain",
 			),
 		);
 	});

@@ -1,5 +1,5 @@
 import { X509Certificate } from "node:crypto";
-import { getHostname } from "tldts";
+import { getHostname, parse } from "tldts";
 
 const unsafeSAMLRedirectPathPrefix = /^\/(?:\/|\\|%2f|%5c)/i;
 
@@ -35,6 +35,25 @@ export function safeJsonParse<T>(
 	}
 
 	return null;
+}
+
+export function domainSuffixes(domain: string) {
+	const domains = [domain];
+	// A shared suffix cannot speak for the independently registered domains below it.
+	const parsed = parse(domain, { allowPrivateDomains: true });
+	if (parsed.isIp) return domains;
+	/* cspell:ignore Icann */
+	const boundary =
+		parsed.isIcann || parsed.isPrivate ? parsed.publicSuffix : null;
+	const end = boundary
+		? domain.length - boundary.length - 1
+		: domain.length - 1;
+	let dot = domain.indexOf(".", Math.max(0, domain.length - 254));
+	while (dot !== -1 && dot < end) {
+		domains.push(domain.slice(dot + 1));
+		dot = domain.indexOf(".", dot + 1);
+	}
+	return domains;
 }
 
 /**

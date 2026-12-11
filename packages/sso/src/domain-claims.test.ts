@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
 import { betterAuth } from "better-auth";
@@ -61,9 +62,14 @@ it("upgrades a populated provider table and backfills normalized aliases with cu
 		done: true,
 	});
 	const rows = database
-		.prepare("SELECT owner,reservation FROM tenantClaim")
+		.prepare("SELECT owner,domainKey FROM tenantClaim")
 		.all();
-	expect(rows).toHaveLength(3);
+	const expectedKeys = [
+		"one.example.org , two.example.org",
+		"one.example.org",
+		"two.example.org",
+	].map((domain) => createHash("sha256").update(domain).digest("hex"));
+	expect(rows.map((row) => row.domainKey).sort()).toEqual(expectedKeys.sort());
 	expect(rows.every((row) => row.owner === "record")).toBe(true);
 	expect(database.prepare("SELECT domain FROM tenantIdp").get()?.domain).toBe(
 		" ONE.example.org , TWO.example.org ",

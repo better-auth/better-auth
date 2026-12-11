@@ -2,13 +2,17 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
+import {
+	chunkArray,
+	findAllPages,
+	isUniqueViolation,
+} from "@better-auth/core/db/internal";
 import { createHash } from "@better-auth/utils/hash";
 import type { DBTransactionAdapter } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import * as z from "zod";
-import { parseProviderDomains } from "./utils";
+import { domainSuffixes, parseProviderDomains } from "./utils";
 
 export function domainKey(value: string) {
 	return createHash("SHA-256", "hex").digest(value);
@@ -73,6 +77,47 @@ function changedProvider() {
 	});
 }
 
+async function isCurrentClaim(db: DBTransactionAdapter, claim: Claim) {
+	const owner = await db.findOne<DomainRecord>({
+		model: providerModel,
+		where: byId(claim.providerId),
+		select: ["id", "domain", "domainClaimVersion"],
+	});
+	return (
+		owner &&
+		((owner.domainClaimVersion ?? null) === (claim.sourceVersion ?? null) ||
+			(await domainKeys(owner.domain)).includes(claim.domainKey))
+	);
+}
+
+async function assertParentClaimsAvailable(
+	db: DBTransactionAdapter,
+	providerId: string,
+	domain: string,
+	previousDomain: string,
+) {
+	const previous = new Set(parseProviderDomains(previousDomain) ?? []);
+	const parents = new Set<string>();
+	for (const alias of parseProviderDomains(domain) ?? []) {
+		if (previous.has(alias)) continue;
+		for (const parent of domainSuffixes(alias).slice(1)) parents.add(parent);
+	}
+	for (const values of chunkArray(
+		await Promise.all([...parents].map(domainKey)),
+	)) {
+		const claims = await findAllPages<Claim>(db, {
+			model: claimModel,
+			where: [
+				{ field: "domainKey", operator: "in", value: values },
+				{ field: "providerId", operator: "ne", value: providerId },
+			],
+		});
+		for (const claim of claims) {
+			if (await isCurrentClaim(db, claim)) throw conflict();
+		}
+	}
+}
+
 async function reserveClaim(
 	db: DBTransactionAdapter,
 	providerId: string,
@@ -90,16 +135,7 @@ async function reserveClaim(
 		: [{ field: "domainKey", value: key }];
 	let claim = await db.findOne<Claim>({ model: claimModel, where });
 	while (claim) {
-		const owner = await db.findOne<DomainRecord>({
-			model: providerModel,
-			where: byId(claim.providerId),
-			select: ["id", "domain", "domainClaimVersion"],
-		});
-		if (
-			owner &&
-			((owner.domainClaimVersion ?? null) === (claim.sourceVersion ?? null) ||
-				(await domainKeys(owner.domain)).includes(key))
-		) {
+		if (await isCurrentClaim(db, claim)) {
 			throw conflict();
 		}
 		// Its writer can no longer publish this row, and the current domain
@@ -141,6 +177,7 @@ export async function initializeProviderDomains(
 	config: Record<string, unknown>,
 	shared: boolean,
 ) {
+	if (!shared) await assertParentClaimsAvailable(db, id, domain, "");
 	for (const key of (await domainKeys(domain)).sort()) {
 		await reserveClaim(db, id, key, version, shared);
 	}
@@ -176,6 +213,9 @@ export async function writeProviderDomains(
 		}))
 	) {
 		throw changedProvider();
+	}
+	if (!shared) {
+		await assertParentClaimsAvailable(db, provider.id, domain, provider.domain);
 	}
 	const existing = await findAllPages<Claim>(db, {
 		model: claimModel,
