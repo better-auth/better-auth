@@ -798,3 +798,31 @@ describe("CIMD - origin binding of metadata URIs", async () => {
 		expect(storedClient).toBeNull();
 	});
 });
+
+describe("CIMD - plugin reuse across instances", () => {
+	it("initializes a second betterAuth built from the same plugin objects", async () => {
+		const plugins = [
+			jwt(),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				scopes: ["openid"],
+			}),
+			cimd({
+				fetchClientMetadataResource: async () => Response.json({}),
+			}),
+		];
+		await getTestInstance({ baseURL: "http://localhost:3192", plugins });
+		const second = await getTestInstance({
+			baseURL: "http://localhost:3192",
+			plugins,
+		});
+
+		const provider = (await second.auth.$context).getPlugin("oauth-provider");
+		const discoveryIds = (provider?.options.extensions ?? []).flatMap(
+			(extension) =>
+				[extension.clientDiscovery ?? []].flat().map(({ id }) => id),
+		);
+		expect(discoveryIds).toEqual(["cimd"]);
+	});
+});

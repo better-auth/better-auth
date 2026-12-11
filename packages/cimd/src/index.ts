@@ -55,13 +55,15 @@ export function createCimdClientDiscovery(
  * and {@link https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration#client-id-metadata-documents | the MCP authorization spec}.
  */
 export const cimd = (options: CimdOptions) => {
-	const discovery = createCimdClientDiscovery(options);
+	// Created once so a repeated `init` (e.g. another `betterAuth` built from
+	// the same plugins) is recognized by `extendOAuthProvider` as a no-op.
+	const extension = { clientDiscovery: createCimdClientDiscovery(options) };
 
 	return {
 		id: "cimd",
 		version: PACKAGE_VERSION,
 		init(ctx) {
-			extendOAuthProvider(ctx, { clientDiscovery: discovery });
+			extendOAuthProvider(ctx, extension);
 		},
 	} satisfies BetterAuthPlugin;
 };
