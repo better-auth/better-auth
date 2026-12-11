@@ -241,9 +241,11 @@ A good description:
   changeset for each.
 
 If you're not sure whether your change needs one, a maintainer will handle
-it before merge. Docs-only, test-only, and internal chore PRs do not need a
-changeset; when a follow-up PR adjusts an unreleased feature on `next`, fold it
-into that feature's existing changeset when appropriate.
+it before merge. Docs-only PRs do not need a changeset. Test-only and internal
+chore PRs under `packages/**` also omit a changeset, but require a maintainer
+to apply the `skip-changeset` label so `Verify Changesets` passes; when a
+follow-up PR adjusts an unreleased feature on `next`, fold it into that
+feature's existing changeset when appropriate.
 
 ### Submitting a PR
 

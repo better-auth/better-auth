@@ -17,6 +17,6 @@ Prioritize correctness and security in authentication, session, token, and cooki
 
 - Flag user documentation and public JSDoc that narrate internal helper names, cache invalidation steps, or control flow instead of caller-observable behavior, defaults, and safety caveats.
 - Flag duplicate documentation pages or per-framework matrices that restate an existing canonical page.
-- Flag standalone `createAuthClient()` calls in tests (use `getTestInstance()`).
+- Flag standalone `createAuthClient()` calls in server or integration tests (use `getTestInstance()`); isolated client unit tests may construct a client directly.
 - Flag `@see` comments in tests that reference pull requests, review comments, or Better Auth's own docs instead of GitHub issues, security advisories, or external specifications.
 - Flag regression tests that do not exercise the behavior or stage they claim to test.
