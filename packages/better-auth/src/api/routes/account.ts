@@ -311,6 +311,10 @@ export const linkSocialAccount = createAuthEndpoint(
 			const persistedAccessToken = provider.getUserInfoFromIdToken
 				? undefined
 				: c.body.idToken.accessToken;
+			const persistedTokens = {
+				idToken: token,
+				accessToken: persistedAccessToken,
+			};
 			const linkingUserInfo = provider.getUserInfoFromIdToken
 				? await provider.getUserInfoFromIdToken(token)
 				: await provider.getUserInfo(oauthTokens);
@@ -359,7 +363,7 @@ export const linkSocialAccount = createAuthEndpoint(
 				const accountFields = await resolveOAuthAccountFields(
 					c,
 					provider,
-					oauthTokens,
+					persistedTokens,
 					linkingUserInfo.user,
 				);
 				const updateData = Object.fromEntries(
@@ -421,7 +425,7 @@ export const linkSocialAccount = createAuthEndpoint(
 			const accountFields = await resolveOAuthAccountFields(
 				c,
 				provider,
-				oauthTokens,
+				persistedTokens,
 				linkingUserInfo.user,
 			);
 			let createdAccount: Account | null;
@@ -685,13 +689,13 @@ async function assertRefreshedIdTokenSubject(
 	const storedIdToken = await decryptOAuthToken(account.idToken, ctx.context);
 	if (hasMismatchedRefreshedIdTokenSubject(storedIdToken, refreshedIdToken)) {
 		ctx.context.logger.error(
-			"Refusing refreshed OAuth tokens because the returned ID token subject does not match the linked account",
+			"Refusing refreshed OAuth tokens because the returned ID token identity claims (sub, iss, oid, tid) do not match the stored ID token",
 			{
 				providerId: account.providerId,
 				accountId: account.id,
 			},
 		);
-		throw new Error("Refreshed ID token subject mismatch");
+		throw new Error("Refreshed ID token identity mismatch");
 	}
 }
 

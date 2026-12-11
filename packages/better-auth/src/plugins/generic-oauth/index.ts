@@ -599,21 +599,15 @@ export const genericOAuth = <const ID extends string>(
 					if (accountSubject) {
 						return accountSubject({ tokens, profile: genericProfile });
 					}
-					if (isOidc) {
-						// getUserInfo or the id_token sign-in route verified this token,
-						// so it names the subject; the profile only describes it.
-						if (callbackIdTokenConfig && tokens.idToken) {
-							return readIdTokenClaims(tokens.idToken)?.sub ?? "";
-						}
-						return genericProfile.sub ?? "";
+					if (!isOidc) {
+						return genericProfile.id ?? "";
 					}
-					if (genericProfile.id !== undefined && genericProfile.id !== null) {
-						return genericProfile.id;
-					}
+					// getUserInfo or the id_token sign-in route verified this token,
+					// so it names the subject; the profile only describes it.
 					if (callbackIdTokenConfig && tokens.idToken) {
 						return readIdTokenClaims(tokens.idToken)?.sub ?? "";
 					}
-					return "";
+					return genericProfile.sub ?? "";
 				},
 				// HMAC-pinned providers omit `provider.idToken` so client-submitted ID
 				// token paths (`signIn.social` and `linkSocial`) refuse them; the

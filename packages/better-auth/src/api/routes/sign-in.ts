@@ -311,6 +311,10 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 				const persistedAccessToken = provider.getUserInfoFromIdToken
 					? undefined
 					: c.body.idToken.accessToken;
+				const persistedTokens = {
+					idToken: token,
+					accessToken: persistedAccessToken,
+				};
 				const userInfo = provider.getUserInfoFromIdToken
 					? await provider.getUserInfoFromIdToken(token)
 					: await provider.getUserInfo(oauthTokens);
@@ -348,7 +352,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 				const accountFields = await resolveOAuthAccountFields(
 					c,
 					provider,
-					oauthTokens,
+					persistedTokens,
 					userInfo.user,
 				);
 				const data = await handleOAuthUserInfo(c, {

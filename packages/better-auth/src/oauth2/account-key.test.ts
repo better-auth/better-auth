@@ -138,6 +138,34 @@ describe("resolveOAuthAccountKey", () => {
 		}
 	});
 
+	it("preserves subject rejection when the configured logger throws", async () => {
+		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {
+			throw new Error("logger sink failure");
+		});
+		try {
+			await expect(
+				resolveOAuthAccountKey(
+					createProvider({ accountSubject: () => Number.MAX_SAFE_INTEGER + 1 }),
+					tokens,
+					result.data,
+				),
+			).rejects.toThrow("OAUTH_ACCOUNT_SUBJECT_INVALID");
+
+			await expect(
+				resolveOAuthAccountKeyForAPI(
+					createProvider({ accountSubject: () => Number.MAX_SAFE_INTEGER + 1 }),
+					tokens,
+					result.data,
+				),
+			).rejects.toMatchObject({
+				status: "UNAUTHORIZED",
+				body: { code: "FAILED_TO_GET_USER_INFO" },
+			});
+		} finally {
+			errorSpy.mockRestore();
+		}
+	});
+
 	it("does not expose mapped local-user fields to account-key resolvers", async () => {
 		const accountSubject = vi.fn(({ profile }) => String(profile.subject));
 

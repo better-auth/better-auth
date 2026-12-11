@@ -8,7 +8,22 @@ import {
 import type { OAuth2Tokens, OAuthProvider } from "@better-auth/core/oauth2";
 
 const UNSAFE_NUMERIC_SUBJECT_REASON =
-	"OAuth provider returned an unsafe numeric account subject. Distinct large JSON numbers round to the same JavaScript number and can collide across accounts; configure `accountSubject` to return a string subject field instead.";
+	"OAuth provider returned an invalid numeric account subject. Numeric subjects must be safe integers (not NaN, Infinity, fractional, or outside Number.isSafeInteger, where large JSON numbers round and can collide across accounts); configure `accountSubject` to return a string subject field instead.";
+
+function safeLogError(message: string, meta: Record<string, unknown>) {
+	try {
+		logger.error(message, meta);
+	} catch {
+		// Logging failures must not mask account subject rejection.
+	}
+}
+
+export function isLoggedAccountSubjectError(error: unknown): boolean {
+	return (
+		error instanceof BetterAuthError &&
+		error.cause === UNSAFE_NUMERIC_SUBJECT_REASON
+	);
+}
 
 /**
  * Exposes a provider-declared profile as the raw claim record used by
@@ -32,7 +47,7 @@ export async function resolveOAuthAccountKey<Profile extends object>(
 	const resolvedSubject: unknown = await accountSubject(accountKeyContext);
 	if (typeof resolvedSubject === "number") {
 		if (!Number.isSafeInteger(resolvedSubject)) {
-			logger.error(UNSAFE_NUMERIC_SUBJECT_REASON, { providerId: provider.id });
+			safeLogError(UNSAFE_NUMERIC_SUBJECT_REASON, { providerId: provider.id });
 			throw new BetterAuthError("OAUTH_ACCOUNT_SUBJECT_INVALID", {
 				cause: UNSAFE_NUMERIC_SUBJECT_REASON,
 			});
@@ -70,13 +85,8 @@ export async function resolveOAuthAccountKeyForAPI<Profile extends object>(
 	try {
 		return await resolveOAuthAccountKey(provider, tokens, profile);
 	} catch (error) {
-		if (
-			!(
-				error instanceof BetterAuthError &&
-				error.cause === UNSAFE_NUMERIC_SUBJECT_REASON
-			)
-		) {
-			logger.error("Unable to derive provider account identity", {
+		if (!isLoggedAccountSubjectError(error)) {
+			safeLogError("Unable to derive provider account identity", {
 				providerId: provider.id,
 				error,
 			});

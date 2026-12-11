@@ -3872,13 +3872,16 @@ describe("provider getAccountFields", async () => {
 		});
 
 		it("cannot be replaced when an ID token is linked", async () => {
+			const observedGetAccountFields = vi.fn<GetAccountFields>(
+				async (...args) => hookWithReservedKeys(...args),
+			);
 			const {
 				client,
 				signInWithTestUser,
 				googleAccounts,
 				ctx,
 				mockGoogleIdTokenProfile,
-			} = await createInstance({ getAccountFields: hookWithReservedKeys });
+			} = await createInstance({ getAccountFields: observedGetAccountFields });
 			mockGoogleIdTokenProfile({ sub: "1234567890", email: "link@test.com" });
 
 			const { runWithUser } = await signInWithTestUser();
@@ -3894,6 +3897,13 @@ describe("provider getAccountFields", async () => {
 				});
 			});
 
+			expect(observedGetAccountFields).toHaveBeenCalledWith(
+				{ idToken: "id-token", accessToken: "test" },
+				expect.objectContaining({ email: "link@test.com" }),
+			);
+			expect(observedGetAccountFields.mock.calls[0]?.[0]).not.toHaveProperty(
+				"refreshToken",
+			);
 			const accounts = await googleAccounts();
 			const user = await ctx.internalAdapter.findUserByEmail("test@test.com");
 			expect(accounts).toMatchObject([

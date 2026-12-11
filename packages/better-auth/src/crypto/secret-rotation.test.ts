@@ -356,6 +356,21 @@ describe("secret rotation", () => {
 				);
 			});
 
+			/**
+			 * @see https://tc39.es/ecma262/#sec-number.issafeinteger
+			 */
+			it("rejects unsafe integer and malformed versions", () => {
+				expect(() =>
+					parseSecretsEnv(`${Number.MAX_SAFE_INTEGER + 1}:secret`),
+				).toThrow("non-negative integer");
+				expect(() => parseSecretsEnv("1abc:secret")).toThrow(
+					"non-negative integer",
+				);
+				expect(() => parseSecretsEnv("01:secret")).toThrow(
+					"non-negative integer",
+				);
+			});
+
 			it("rejects empty value", () => {
 				expect(() => parseSecretsEnv("1:")).toThrow("Empty secret value");
 			});
@@ -459,6 +474,23 @@ describe("secret rotation", () => {
 						[
 							{
 								version: "1e2" as any,
+								value: "secret-a-at-least-32-chars-long!!",
+							},
+						],
+						mockLogger,
+					),
+				).toThrow("non-negative integer");
+			});
+
+			/**
+			 * @see https://tc39.es/ecma262/#sec-number.issafeinteger
+			 */
+			it("rejects unsafe integer versions", () => {
+				expect(() =>
+					validateSecretsArray(
+						[
+							{
+								version: Number.MAX_SAFE_INTEGER + 1,
 								value: "secret-a-at-least-32-chars-long!!",
 							},
 						],

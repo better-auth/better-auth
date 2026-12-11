@@ -38,9 +38,20 @@ export function hasMismatchedIdTokenSubject(token: string, profile: unknown) {
 	return true;
 }
 
+function normalizeJwtSubject(value: unknown): string | null {
+	if (typeof value === "string") {
+		return value.trim().length > 0 ? value : null;
+	}
+	if (typeof value === "number" && Number.isSafeInteger(value)) {
+		return String(value);
+	}
+	return null;
+}
+
 /**
  * Checks whether a refreshed ID token contradicts the previously stored ID
- * token's subject or issuer claims (OIDC Core 1.0 §12.2).
+ * token's subject, issuer, or Entra ID `oid`/`tid` claims (`sub` and `iss` per
+ * OIDC Core 1.0 §12.2).
  */
 export function hasMismatchedRefreshedIdTokenSubject(
 	previousIdToken: string | null | undefined,
@@ -50,27 +61,28 @@ export function hasMismatchedRefreshedIdTokenSubject(
 		return false;
 	}
 	const previous = tryDecodeJwt(previousIdToken);
-	const next = tryDecodeJwt(refreshedIdToken);
-	if (!previous || !next) {
+	if (!previous) {
 		return false;
 	}
-	if (typeof previous.sub === "string" && previous.sub.trim().length > 0) {
-		if (
-			typeof next.sub !== "string" ||
-			next.sub.trim().length === 0 ||
-			next.sub !== previous.sub
-		) {
+	const next = tryDecodeJwt(refreshedIdToken);
+	if (!next) {
+		return true;
+	}
+	const previousSub = normalizeJwtSubject(previous.sub);
+	if (previousSub !== null) {
+		const nextSub = normalizeJwtSubject(next.sub);
+		if (nextSub === null || nextSub !== previousSub) {
 			return true;
 		}
 	}
-	if (
-		typeof previous.iss === "string" &&
-		previous.iss.length > 0 &&
-		typeof next.iss === "string" &&
-		next.iss.length > 0 &&
-		previous.iss !== next.iss
-	) {
-		return true;
+	if (typeof previous.iss === "string" && previous.iss.trim().length > 0) {
+		if (
+			typeof next.iss !== "string" ||
+			next.iss.trim().length === 0 ||
+			next.iss !== previous.iss
+		) {
+			return true;
+		}
 	}
 	if (
 		typeof previous.oid === "string" &&
