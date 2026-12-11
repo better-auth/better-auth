@@ -10,7 +10,11 @@ import type {
 	Where,
 	WhereOperator,
 } from "@better-auth/core/db/adapter";
-import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
+import {
+	chunkArray,
+	findAllPages,
+	isUniqueViolation,
+} from "@better-auth/core/db/internal";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
@@ -582,22 +586,29 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					total: members[1],
 				};
 			}
-			// Prisma/Drizzle default findMany to ~100 when limit is omitted.
-			// Bound by the members result so every joined user row is fetched.
-			const users = await adapter.findMany<User>({
-				model: "user",
-				where: [
-					{
-						field: "id",
-						value: members[0].map((member) => member.userId),
-						operator: "in",
-					},
-				],
-				limit: members[0].length,
-			});
+			// Bound each chunk query to its size so low defaultFindManyLimit values
+			// cannot truncate a chunk while staying within D1's 100 bound parameters.
+			const userMap = new Map<string, User>();
+			const userIds = [...new Set(members[0].map((member) => member.userId))];
+			for (const userIdChunk of chunkArray(userIds)) {
+				const users = await adapter.findMany<User>({
+					model: "user",
+					where: [
+						{
+							field: "id",
+							value: userIdChunk,
+							operator: "in",
+						},
+					],
+					limit: userIdChunk.length,
+				});
+				for (const user of users) {
+					userMap.set(user.id, user);
+				}
+			}
 			return {
 				members: members[0].map((member) => {
-					const user = users.find((user) => user.id === member.userId);
+					const user = userMap.get(member.userId);
 					if (!user) {
 						throw new BetterAuthError(
 							"Unexpected error: User not found for member",
@@ -1186,20 +1197,18 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				team: teams,
 				...org
 			} = result;
-			const userIds = members.map((member) => member.userId);
-			const users =
-				userIds.length > 0
-					? await adapter.findMany<User>({
-							model: "user",
-							where: [{ field: "id", value: userIds, operator: "in" }],
-							limit:
-								(typeof options?.membershipLimit === "number"
-									? options.membershipLimit
-									: 100) || 100,
-						})
-					: [];
-
-			const userMap = new Map(users.map((user) => [user.id, user]));
+			const userIds = [...new Set(members.map((member) => member.userId))];
+			const userMap = new Map<string, User>();
+			for (const userIdChunk of chunkArray(userIds)) {
+				const users = await adapter.findMany<User>({
+					model: "user",
+					where: [{ field: "id", value: userIdChunk, operator: "in" }],
+					limit: userIdChunk.length,
+				});
+				for (const user of users) {
+					userMap.set(user.id, user);
+				}
+			}
 			const membersWithUsers = members.map((member) => {
 				const user = userMap.get(member.userId);
 				if (!user) {
