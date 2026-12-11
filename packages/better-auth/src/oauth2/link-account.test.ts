@@ -2463,6 +2463,7 @@ describe("oauth2 - per-provider requireEmailVerification gate", async () => {
 		sendOnSignUp?: boolean | undefined;
 		sendOnSignIn?: boolean | undefined;
 		withoutSendVerificationEmail?: boolean | undefined;
+		requireLocalEmailVerified?: boolean | undefined;
 	}) {
 		const sendVerificationEmail = vi.fn(async () => {});
 		const { auth, client, cookieSetter } = await getTestInstance(
@@ -2486,6 +2487,11 @@ describe("oauth2 - per-provider requireEmailVerification gate", async () => {
 					sendVerificationEmail: config.withoutSendVerificationEmail
 						? undefined
 						: sendVerificationEmail,
+				},
+				account: {
+					accountLinking: {
+						requireLocalEmailVerified: config.requireLocalEmailVerified,
+					},
 				},
 			},
 			{ disableTestUser: true },
@@ -2543,7 +2549,7 @@ describe("oauth2 - per-provider requireEmailVerification gate", async () => {
 			return { redirectLocation, setCookie };
 		}
 
-		return { ctx, signInViaCallback, sendVerificationEmail };
+		return { ctx, client, signInViaCallback, sendVerificationEmail };
 	}
 
 	function sessionToken(setCookie: string) {
@@ -2656,6 +2662,65 @@ describe("oauth2 - per-provider requireEmailVerification gate", async () => {
 		expect(redirectLocation).not.toContain("error");
 		expect(sessionToken(setCookie)).toBeDefined();
 		expect(sendVerificationEmail).not.toHaveBeenCalled();
+	});
+
+	it("creates a session for a returning unverified user once the provider verifies the email", async () => {
+		const { ctx, signInViaCallback } = await setup({
+			requireEmailVerification: true,
+		});
+		const email = "gate-returning-now-verified@example.com";
+		const sub = "gate_returning_now_verified";
+
+		// The first sign-in creates the user and account, then blocks the session.
+		await signInViaCallback({ email, email_verified: false, sub });
+
+		// The provider now reports the email as verified. The local row is
+		// promoted, so this same sign-in must pass the gate.
+		const { redirectLocation, setCookie } = await signInViaCallback({
+			email,
+			email_verified: true,
+			sub,
+		});
+
+		expect(redirectLocation).toContain("/dashboard");
+		expect(redirectLocation).not.toContain("error");
+		expect(sessionToken(setCookie)).toBeDefined();
+
+		const user = await ctx.adapter.findOne<User>({
+			model: "user",
+			where: [{ field: "email", value: email }],
+		});
+		expect(user?.emailVerified).toBe(true);
+	});
+
+	it("creates a session when an implicit link promotes an unverified local user", async () => {
+		const { ctx, client, signInViaCallback } = await setup({
+			requireEmailVerification: true,
+			requireLocalEmailVerified: false,
+		});
+		const email = "gate-link-now-verified@example.com";
+
+		await client.signUp.email({
+			email,
+			password: "password123",
+			name: "Local User",
+		});
+
+		const { redirectLocation, setCookie } = await signInViaCallback({
+			email,
+			email_verified: true,
+			sub: "gate_link_now_verified",
+		});
+
+		expect(redirectLocation).toContain("/dashboard");
+		expect(redirectLocation).not.toContain("error");
+		expect(sessionToken(setCookie)).toBeDefined();
+
+		const user = await ctx.adapter.findOne<User>({
+			model: "user",
+			where: [{ field: "email", value: email }],
+		});
+		expect(user?.emailVerified).toBe(true);
 	});
 
 	it("blocks a returning unverified user without re-sending when sendOnSignIn is unset", async () => {
