@@ -291,6 +291,502 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		});
 	});
 
+	describe("/electron/init-oauth-proxy social sign-in rate limits", () => {
+		let rateLimitIpOctet = 20;
+		const nextRateLimitIp = () => `198.51.100.${++rateLimitIpOctet}`;
+
+		const makeDirectSocialRequest = (
+			auth: { handler: (req: Request) => Promise<Response> },
+			ip: string,
+		) =>
+			auth.handler(
+				new Request("http://localhost:3000/api/auth/sign-in/social", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						origin: "http://localhost:3000",
+						"x-forwarded-for": ip,
+					},
+					body: JSON.stringify({
+						provider: "google",
+						disableRedirect: true,
+					}),
+				}),
+			);
+
+		const makeProxyRequest = (
+			auth: { handler: (req: Request) => Promise<Response> },
+			ip: string,
+			extraHeaders?: Record<string, string>,
+			baseURL = "http://localhost:3000/api/auth",
+		) =>
+			auth.handler(
+				new Request(
+					`${baseURL}/electron/init-oauth-proxy?provider=google&state=rl-state&code_challenge=rl-challenge`,
+					{
+						method: "GET",
+						headers: {
+							"x-forwarded-for": ip,
+							...extraHeaders,
+						},
+					},
+				),
+			);
+
+		it("enforces exact custom /sign-in/social rate limit before dispatch and skips OAuth state writes on 429", async () => {
+			const ip = nextRateLimitIp();
+			const { auth } = await getTestInstance({
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/social": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			const ctx = await auth.$context;
+
+			expect((await makeProxyRequest(auth, ip)).status).toBe(302);
+			const verificationsAfterFirst = await ctx.adapter.findMany({
+				model: "verification",
+			});
+
+			const secondRes = await makeProxyRequest(auth, ip);
+			expect(secondRes.status).toBe(429);
+			expect(secondRes.headers.get("content-type")).toContain(
+				"application/json",
+			);
+			expect(Number(secondRes.headers.get("x-retry-after"))).toBeGreaterThan(
+				10,
+			);
+			const verificationsAfterSecond = await ctx.adapter.findMany({
+				model: "verification",
+			});
+			expect(verificationsAfterSecond).toHaveLength(
+				verificationsAfterFirst.length,
+			);
+		});
+
+		it("enforces wildcard and dynamic /sign-in/social custom rules with canonical request metadata", async () => {
+			const wildcardIp = nextRateLimitIp();
+			const { auth: wildcardAuth } = await getTestInstance({
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/*": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect((await makeProxyRequest(wildcardAuth, wildcardIp)).status).toBe(
+				302,
+			);
+			const wildcardSecond = await makeProxyRequest(wildcardAuth, wildcardIp);
+			expect(wildcardSecond.status).toBe(429);
+			expect(
+				Number(wildcardSecond.headers.get("x-retry-after")),
+			).toBeGreaterThan(10);
+
+			const dynamicIp = nextRateLimitIp();
+			let observedRuleReq: {
+				pathname: string;
+				method: string;
+				ip: string | null;
+				provider: unknown;
+			} | null = null;
+			const { auth: dynamicAuth } = await getTestInstance({
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/social": async (req) => {
+							const body = await req.clone().json();
+							observedRuleReq = {
+								pathname: new URL(req.url).pathname,
+								method: req.method,
+								ip: req.headers.get("x-forwarded-for"),
+								provider: body?.provider,
+							};
+							return { window: 60, max: 1 };
+						},
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect((await makeProxyRequest(dynamicAuth, dynamicIp)).status).toBe(302);
+			expect(observedRuleReq).toEqual({
+				pathname: "/api/auth/sign-in/social",
+				method: "POST",
+				ip: dynamicIp,
+				provider: "google",
+			});
+			expect((await makeProxyRequest(dynamicAuth, dynamicIp)).status).toBe(429);
+		});
+
+		it.each(["memory", "database"] as const)(
+			"shares the /sign-in/social bucket with direct social sign-in in %s storage",
+			async (storage) => {
+				const ipA = nextRateLimitIp();
+				const ipB = nextRateLimitIp();
+				const { auth } = await getTestInstance({
+					rateLimit: {
+						enabled: true,
+						storage,
+						customRules: {
+							"/sign-in/social": { window: 60, max: 1 },
+						},
+					},
+					socialProviders: {
+						google: {
+							clientId: "test-client",
+							clientSecret: "test-secret",
+						},
+					},
+					plugins: [electron()],
+				});
+
+				// Direct -> proxy shares bucket
+				expect((await makeDirectSocialRequest(auth, ipA)).status).toBe(200);
+				expect((await makeProxyRequest(auth, ipA)).status).toBe(429);
+
+				// Proxy -> direct shares bucket, isolated from ipA
+				expect((await makeProxyRequest(auth, ipB)).status).toBe(302);
+				expect((await makeDirectSocialRequest(auth, ipB)).status).toBe(429);
+			},
+		);
+
+		it("shares the /sign-in/social bucket across secondary-storage and customStorage with single consumption", async () => {
+			const secondaryIp = nextRateLimitIp();
+			const secondaryCounts = new Map<string, number>();
+			const { auth: secondaryAuth } = await getTestInstance({
+				secondaryStorage: {
+					get: async () => null,
+					set: async () => {},
+					delete: async () => {},
+					increment: async (key) => {
+						const next = (secondaryCounts.get(key) ?? 0) + 1;
+						secondaryCounts.set(key, next);
+						return next;
+					},
+				},
+				rateLimit: {
+					enabled: true,
+					storage: "secondary-storage",
+					customRules: {
+						"/sign-in/social": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect((await makeProxyRequest(secondaryAuth, secondaryIp)).status).toBe(
+				302,
+			);
+			expect(
+				(await makeDirectSocialRequest(secondaryAuth, secondaryIp)).status,
+			).toBe(429);
+			expect(secondaryCounts.get(`${secondaryIp}|/sign-in/social`)).toBe(2);
+
+			const customIp = nextRateLimitIp();
+			const consumedKeys: string[] = [];
+			const customCounts = new Map<string, number>();
+			const { auth: customAuth } = await getTestInstance({
+				rateLimit: {
+					enabled: true,
+					customStorage: {
+						consume: async (key, rule) => {
+							consumedKeys.push(key);
+							const count = (customCounts.get(key) ?? 0) + 1;
+							customCounts.set(key, count);
+							return {
+								allowed: count <= rule.max,
+								retryAfter: count <= rule.max ? null : rule.window,
+							};
+						},
+					},
+					customRules: {
+						"/sign-in/social": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect((await makeProxyRequest(customAuth, customIp)).status).toBe(302);
+			expect(consumedKeys).toEqual([
+				`${customIp}|/electron/init-oauth-proxy`,
+				`${customIp}|/sign-in/social`,
+			]);
+			expect((await makeProxyRequest(customAuth, customIp)).status).toBe(429);
+		});
+
+		it("preserves trusted client IP identity without leaking IP headers downstream", async () => {
+			const cfIp = nextRateLimitIp();
+			const observedDownstreamHeaders: Record<string, string | null> = {};
+			const { auth: customIpAuth } = await getTestInstance({
+				advanced: {
+					ipAddress: {
+						ipAddressHeaders: ["cf-connecting-ip"],
+					},
+				},
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/social": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						if (ctx.path === "/sign-in/social") {
+							const h = ctx.headers ?? ctx.request?.headers;
+							observedDownstreamHeaders["cf-connecting-ip"] =
+								h?.get("cf-connecting-ip") ?? null;
+							observedDownstreamHeaders["x-forwarded-for"] =
+								h?.get("x-forwarded-for") ?? null;
+						}
+					}),
+				},
+			});
+
+			const firstCf = await makeProxyRequest(customIpAuth, "203.0.113.1", {
+				"cf-connecting-ip": cfIp,
+			});
+			expect(firstCf.status).toBe(302);
+			expect(observedDownstreamHeaders).toEqual({
+				"cf-connecting-ip": null,
+				"x-forwarded-for": null,
+			});
+
+			const secondCf = await makeProxyRequest(customIpAuth, "203.0.113.2", {
+				"cf-connecting-ip": cfIp,
+			});
+			expect(secondCf.status).toBe(429);
+
+			// trustedProxies chain stripping prevents left-most spoofed hop escape
+			const trustedClientIp = nextRateLimitIp();
+			const { auth: trustedProxyAuth } = await getTestInstance({
+				advanced: {
+					ipAddress: {
+						trustedProxies: ["10.0.0.0/8"],
+					},
+				},
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/social": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect(
+				(
+					await makeProxyRequest(
+						trustedProxyAuth,
+						`203.0.113.10, ${trustedClientIp}, 10.0.0.5`,
+					)
+				).status,
+			).toBe(302);
+			expect(
+				(
+					await makeProxyRequest(
+						trustedProxyAuth,
+						`203.0.113.11, ${trustedClientIp}, 10.0.0.5`,
+					)
+				).status,
+			).toBe(429);
+		});
+
+		it("honors independent proxy and /sign-in/social custom rule opt-outs", async () => {
+			// Disabling proxy rule still enforces default /sign-in/social rule (max 3)
+			const proxyOffIp = nextRateLimitIp();
+			const { auth: proxyOffAuth } = await getTestInstance({
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/electron/init-oauth-proxy": false,
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect((await makeProxyRequest(proxyOffAuth, proxyOffIp)).status).toBe(
+				302,
+			);
+			expect((await makeProxyRequest(proxyOffAuth, proxyOffIp)).status).toBe(
+				302,
+			);
+			expect((await makeProxyRequest(proxyOffAuth, proxyOffIp)).status).toBe(
+				302,
+			);
+			expect((await makeProxyRequest(proxyOffAuth, proxyOffIp)).status).toBe(
+				429,
+			);
+
+			// Disabling /sign-in/social rule via function invokes it and still enforces proxy wrapper limit
+			const socialOffIp = nextRateLimitIp();
+			const socialRuleSpy = vi.fn(() => false as const);
+			const { auth: socialOffAuth } = await getTestInstance({
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/social": socialRuleSpy,
+						"/electron/init-oauth-proxy": { window: 10, max: 2 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect((await makeProxyRequest(socialOffAuth, socialOffIp)).status).toBe(
+				302,
+			);
+			expect((await makeProxyRequest(socialOffAuth, socialOffIp)).status).toBe(
+				302,
+			);
+			expect(socialRuleSpy).toHaveBeenCalledTimes(2);
+			expect((await makeProxyRequest(socialOffAuth, socialOffIp)).status).toBe(
+				429,
+			);
+			expect(socialRuleSpy).toHaveBeenCalledTimes(2);
+		});
+
+		it("enforces /sign-in/social rate limit before CAPTCHA onRequest and handles trailing-slash baseURL", async () => {
+			const captchaIp = nextRateLimitIp();
+			const { auth: captchaAuth } = await getTestInstance({
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/social": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [
+					electron(),
+					captcha({
+						provider: "cloudflare-turnstile",
+						secretKey: "test-turnstile-secret",
+						endpoints: ["/sign-in/social"],
+					}),
+				],
+			});
+
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(
+					async () =>
+						new Response(JSON.stringify({ success: true }), { status: 200 }),
+				);
+			expect(
+				(
+					await makeProxyRequest(captchaAuth, captchaIp, {
+						"x-captcha-response": "valid-turnstile-token",
+					})
+				).status,
+			).toBe(302);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(
+				(
+					await makeProxyRequest(captchaAuth, captchaIp, {
+						"x-captcha-response": "valid-turnstile-token",
+					})
+				).status,
+			).toBe(429);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+			// Trailing-slash baseURL still resolves /sign-in/social rate limit
+			const trailingIp = nextRateLimitIp();
+			const { auth: trailingSlashAuth } = await getTestInstance({
+				baseURL: "http://localhost:3000/custom/auth/",
+				rateLimit: {
+					enabled: true,
+					customRules: {
+						"/sign-in/social": { window: 60, max: 1 },
+					},
+				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
+			});
+			expect(
+				(
+					await makeProxyRequest(
+						trailingSlashAuth,
+						trailingIp,
+						undefined,
+						"http://localhost:3000/custom/auth",
+					)
+				).status,
+			).toBe(302);
+			expect(
+				(
+					await makeProxyRequest(
+						trailingSlashAuth,
+						trailingIp,
+						undefined,
+						"http://localhost:3000/custom/auth",
+					)
+				).status,
+			).toBe(429);
+		});
+	});
+
 	describe("direct request precedence and transfer cookie expiry", () => {
 		it("prefers direct sign-in query parameters over a stale transfer cookie and clears the cookie", async () => {
 			const { auth, testUser } = await getTestInstance({
