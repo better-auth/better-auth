@@ -264,4 +264,36 @@ describe("createMcpProtectedRequestHandler", () => {
 			),
 		).not.toThrow();
 	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-7.1
+	 */
+	it("forwards dpop.required and answers an unbound token rejection with a DPoP challenge", async () => {
+		verifyAccessTokenRequest.mockRejectedValue(
+			new APIError("UNAUTHORIZED", {
+				error: "invalid_token",
+				error_description: "DPoP-bound access token is required",
+				message: "DPoP-bound access token is required",
+			}),
+		);
+
+		const response = await createMcpProtectedRequestHandler(
+			{
+				...protectedRequestOptions,
+				dpop: { required: true },
+			},
+			async () => new Response("unreachable"),
+		)(request());
+
+		expect(verifyAccessTokenRequest).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({
+				dpop: expect.objectContaining({ required: true }),
+			}),
+		);
+		expect(response.status).toBe(401);
+		expect(response.headers.get("WWW-Authenticate")).toContain(
+			'DPoP error="invalid_token"',
+		);
+	});
 });

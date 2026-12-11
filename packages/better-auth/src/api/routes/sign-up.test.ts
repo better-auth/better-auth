@@ -1475,3 +1475,42 @@ describe("sign-up side effects run after the commit", async () => {
 		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
 	});
 });
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc2606.html#section-2
+ * @see https://www.rfc-editor.org/rfc/rfc6761.html#section-6.4
+ */
+describe("sign-up reserved placeholder email guard", async () => {
+	const { auth, client } = await getTestInstance(
+		{
+			emailAndPassword: {
+				enabled: true,
+				requireEmailVerification: true,
+			},
+		},
+		{ disableTestUser: true },
+	);
+
+	it.each([
+		"user@placeholder.invalid",
+		"123@roblox.placeholder.invalid",
+		"0xabc@SIWE.PLACEHOLDER.INVALID",
+		"nested@a.b.placeholder.invalid",
+	])("rejects sign-up for reserved placeholder email %s", async (email) => {
+		const res = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "Reserved Domain User",
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.INVALID_EMAIL.code,
+		});
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail(email.toLowerCase()),
+		).toBeNull();
+	});
+});

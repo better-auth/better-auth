@@ -12,6 +12,7 @@ import { verifyWithSecrets } from "../../crypto/secrets";
 import { parseUserOutput } from "../../db/schema";
 import type { User } from "../../types";
 import { assertCredentialLinkAuthority } from "../../utils/credential-link";
+import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { safeCloneRequest } from "../../utils/request";
 import { originCheck } from "../middlewares";
 import { getSessionFromCtx } from "./session";
@@ -342,6 +343,9 @@ export const verifyEmail = createAuthEndpoint(
 		});
 		const parsed = schema.parse(jwt.payload);
 		if (parsed.updateTo) {
+			if (isPlaceholderEmail(parsed.updateTo)) {
+				return redirectOnError(BASE_ERROR_CODES.INVALID_EMAIL);
+			}
 			// A released address must not transfer links to its next owner.
 			if (!parsed.userId) {
 				return redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN);

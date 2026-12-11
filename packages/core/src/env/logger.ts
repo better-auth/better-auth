@@ -70,6 +70,338 @@ const levelColors: Record<LogLevel, string> = {
 	debug: TTY_COLORS.fg.magenta,
 };
 
+const CONTROL_CHAR_TEST_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+const STACK_FRAME_LINE_RE = /^[ \t]+at /;
+const CUSTOM_INSPECT_SYMBOL = Symbol.for("nodejs.util.inspect.custom");
+const MAX_LOG_DEPTH = 8;
+const MAX_LOG_NODES = 1_000;
+
+const escapeLogString = (value: string): string => {
+	if (!CONTROL_CHAR_TEST_RE.test(value)) {
+		return value;
+	}
+	return value.replace(CONTROL_CHAR_GLOBAL_RE, (char) => {
+		const code = char.charCodeAt(0);
+		switch (code) {
+			case 0x09:
+				return "\\t";
+			case 0x0a:
+				return "\\n";
+			case 0x0d:
+				return "\\r";
+			case 0x2028:
+				return "\\u2028";
+			case 0x2029:
+				return "\\u2029";
+			default:
+				return `\\x${code.toString(16).padStart(2, "0")}`;
+		}
+	});
+};
+
+const formatLogMessageText = (message: unknown): string => {
+	if (typeof message === "string") {
+		return escapeLogString(message);
+	}
+	try {
+		return escapeLogString(String(message));
+	} catch {
+		return "[Unserializable]";
+	}
+};
+
+const isErrorLike = (value: object): value is Error => {
+	if (value instanceof Error) {
+		return true;
+	}
+	const tag = Object.prototype.toString.call(value);
+	return tag === "[object Error]" || tag === "[object DOMException]";
+};
+
+const readSafeProperty = (
+	target: object,
+	key: string,
+): { ok: true; value: unknown } | { ok: false } => {
+	try {
+		return {
+			ok: true,
+			value: (target as Record<string, unknown>)[key],
+		};
+	} catch {
+		return { ok: false };
+	}
+};
+
+const defineProp = (
+	target: object,
+	key: string,
+	value: unknown,
+	enumerable = true,
+): void => {
+	Object.defineProperty(target, key, {
+		value,
+		enumerable,
+		writable: true,
+		configurable: true,
+	});
+};
+
+const sanitizeErrorStack = (
+	rawName: string,
+	rawMessage: string,
+	rawStack: string,
+): string => {
+	const safeName = escapeLogString(rawName);
+	const safeMessage = escapeLogString(rawMessage);
+	const header = safeMessage ? `${safeName}: ${safeMessage}` : safeName;
+	const rawHeader = rawMessage ? `${rawName}: ${rawMessage}` : rawName;
+
+	let remainder: string;
+	if (rawStack.startsWith(rawHeader)) {
+		remainder = rawStack.slice(rawHeader.length);
+		if (remainder.startsWith("\r\n")) {
+			remainder = remainder.slice(2);
+		} else if (remainder.startsWith("\n") || remainder.startsWith("\r")) {
+			remainder = remainder.slice(1);
+		} else if (remainder.length > 0) {
+			return escapeLogString(rawStack);
+		}
+	} else {
+		const frameIdx = rawStack.search(/(?:^|\r?\n)[ \t]+at /);
+		if (frameIdx === -1) {
+			return escapeLogString(rawStack);
+		}
+		const prefix = rawStack.slice(0, frameIdx);
+		const lines = rawStack
+			.slice(frameIdx)
+			.replace(/^\r?\n/, "")
+			.split(/\r?\n/);
+		let out = prefix ? escapeLogString(prefix) : header;
+		for (const line of lines) {
+			out += STACK_FRAME_LINE_RE.test(line)
+				? `\n    ${escapeLogString(line.trim())}`
+				: `\\n${escapeLogString(line)}`;
+		}
+		return out;
+	}
+
+	if (!remainder) {
+		return header;
+	}
+	const lines = remainder.split(/\r?\n/);
+	let out = header;
+	for (const line of lines) {
+		out += STACK_FRAME_LINE_RE.test(line)
+			? `\n    ${escapeLogString(line.trim())}`
+			: `\\n${escapeLogString(line)}`;
+	}
+	return out;
+};
+
+const sanitizeLogError = (
+	error: Error,
+	depth: number,
+	ancestors: WeakSet<object>,
+	budget: { remaining: number },
+): Error => {
+	const proto = Object.getPrototypeOf(error);
+	const safeProto =
+		proto && typeof proto === "object" && !(CUSTOM_INSPECT_SYMBOL in proto)
+			? proto
+			: Error.prototype;
+	const snapshot = Object.create(safeProto) as Error;
+
+	const nameProp = readSafeProperty(error, "name");
+	const rawName =
+		nameProp.ok && typeof nameProp.value === "string"
+			? nameProp.value
+			: "Error";
+	const messageProp = readSafeProperty(error, "message");
+	const rawMessage =
+		messageProp.ok && typeof messageProp.value === "string"
+			? messageProp.value
+			: "";
+
+	defineProp(snapshot, "name", escapeLogString(rawName), false);
+	defineProp(snapshot, "message", escapeLogString(rawMessage), false);
+
+	const stackProp = readSafeProperty(error, "stack");
+	if (stackProp.ok && typeof stackProp.value === "string") {
+		defineProp(
+			snapshot,
+			"stack",
+			sanitizeErrorStack(rawName, rawMessage, stackProp.value),
+			false,
+		);
+	}
+
+	if ("cause" in error) {
+		const causeProp = readSafeProperty(error, "cause");
+		if (causeProp.ok && causeProp.value !== undefined) {
+			defineProp(
+				snapshot,
+				"cause",
+				sanitizeLogValue(causeProp.value, depth + 1, ancestors, budget),
+				false,
+			);
+		} else if (!causeProp.ok) {
+			defineProp(snapshot, "cause", "[Unserializable]", false);
+		}
+	}
+
+	if ("errors" in error) {
+		const errorsProp = readSafeProperty(error, "errors");
+		if (errorsProp.ok && Array.isArray(errorsProp.value)) {
+			defineProp(
+				snapshot,
+				"errors",
+				sanitizeLogValue(errorsProp.value, depth + 1, ancestors, budget),
+				false,
+			);
+		}
+	}
+
+	for (const key of Object.keys(error)) {
+		if (
+			key === "name" ||
+			key === "message" ||
+			key === "stack" ||
+			key === "cause" ||
+			key === "errors"
+		) {
+			continue;
+		}
+		const prop = readSafeProperty(error, key);
+		defineProp(
+			snapshot,
+			escapeLogString(key),
+			prop.ok
+				? sanitizeLogValue(prop.value, depth + 1, ancestors, budget)
+				: "[Unserializable]",
+		);
+	}
+
+	return snapshot;
+};
+
+const sanitizeLogValue = (
+	value: unknown,
+	depth: number,
+	ancestors: WeakSet<object>,
+	budget: { remaining: number },
+): unknown => {
+	if (typeof value === "string") {
+		return escapeLogString(value);
+	}
+	if (typeof value === "symbol") {
+		return value.description && CONTROL_CHAR_TEST_RE.test(value.description)
+			? Symbol(escapeLogString(value.description))
+			: value;
+	}
+	if (value === null || typeof value !== "object") {
+		return value;
+	}
+	if (value instanceof String) {
+		return escapeLogString(value.valueOf());
+	}
+	if (ancestors.has(value)) {
+		return "[Circular]";
+	}
+	if (--budget.remaining < 0) {
+		return "[Truncated]";
+	}
+	if (depth >= MAX_LOG_DEPTH) {
+		if (isErrorLike(value)) {
+			const nameProp = readSafeProperty(value, "name");
+			const msgProp = readSafeProperty(value, "message");
+			const name = escapeLogString(
+				nameProp.ok && typeof nameProp.value === "string"
+					? nameProp.value
+					: "Error",
+			);
+			const msg =
+				msgProp.ok && typeof msgProp.value === "string"
+					? escapeLogString(msgProp.value)
+					: "";
+			return msg ? `${name}: ${msg}` : name;
+		}
+		return Array.isArray(value) ? "[Array]" : "[Object]";
+	}
+
+	if (value instanceof RegExp) {
+		return CONTROL_CHAR_TEST_RE.test(value.source)
+			? escapeLogString(String(value))
+			: value;
+	}
+
+	ancestors.add(value);
+	try {
+		if (isErrorLike(value)) {
+			return sanitizeLogError(value, depth, ancestors, budget);
+		}
+		if (Array.isArray(value)) {
+			return value.map((item) =>
+				sanitizeLogValue(item, depth + 1, ancestors, budget),
+			);
+		}
+		if (value instanceof Map) {
+			const out = new Map<unknown, unknown>();
+			for (const [k, v] of value.entries()) {
+				out.set(
+					sanitizeLogValue(k, depth + 1, ancestors, budget),
+					sanitizeLogValue(v, depth + 1, ancestors, budget),
+				);
+			}
+			return out;
+		}
+		if (value instanceof Set) {
+			const out = new Set<unknown>();
+			for (const item of value.values()) {
+				out.add(sanitizeLogValue(item, depth + 1, ancestors, budget));
+			}
+			return out;
+		}
+		if (typeof Headers !== "undefined" && value instanceof Headers) {
+			const out: Record<string, unknown> = {};
+			value.forEach((headerVal, headerKey) => {
+				defineProp(out, escapeLogString(headerKey), escapeLogString(headerVal));
+			});
+			return out;
+		}
+
+		const proto = Object.getPrototypeOf(value);
+		if (proto !== Object.prototype && proto !== null) {
+			return value;
+		}
+
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(value)) {
+			const prop = readSafeProperty(value, key);
+			defineProp(
+				out,
+				escapeLogString(key),
+				prop.ok
+					? sanitizeLogValue(prop.value, depth + 1, ancestors, budget)
+					: "[Unserializable]",
+			);
+		}
+		return out;
+	} finally {
+		ancestors.delete(value);
+	}
+};
+
+const sanitizeLogArgument = (arg: unknown): unknown => {
+	try {
+		return sanitizeLogValue(arg, 0, new WeakSet<object>(), {
+			remaining: MAX_LOG_NODES,
+		});
+	} catch {
+		return "[Unserializable]";
+	}
+};
+
 const formatMessage = (
 	level: LogLevel,
 	message: string,
@@ -112,20 +444,25 @@ export const createLogger = (options?: Logger | undefined): InternalLogger => {
 			return;
 		}
 
-		const formattedMessage = formatMessage(level, message, colorsEnabled);
-
-		if (!options || typeof options.log !== "function") {
-			if (level === "error") {
-				console.error(formattedMessage, ...args);
-			} else if (level === "warn") {
-				console.warn(formattedMessage, ...args);
-			} else {
-				console.log(formattedMessage, ...args);
-			}
+		if (options && typeof options.log === "function") {
+			options.log(level === "success" ? "info" : level, message, ...args);
 			return;
 		}
 
-		options.log(level === "success" ? "info" : level, message, ...args);
+		const formattedMessage = formatMessage(
+			level,
+			formatLogMessageText(message),
+			colorsEnabled,
+		);
+		const safeArgs = args.map(sanitizeLogArgument);
+
+		if (level === "error") {
+			console.error(formattedMessage, ...safeArgs);
+		} else if (level === "warn") {
+			console.warn(formattedMessage, ...safeArgs);
+		} else {
+			console.log(formattedMessage, ...safeArgs);
+		}
 	};
 
 	const logger = Object.fromEntries(

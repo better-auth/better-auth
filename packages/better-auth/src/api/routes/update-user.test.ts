@@ -5,6 +5,7 @@ import { createAuthClient } from "../../client";
 import { inferAdditionalFields } from "../../client/plugins";
 import { getTestInstance } from "../../test-utils/test-instance";
 import type { Account, BetterAuthOptions, Session } from "../../types";
+import { createEmailVerificationToken } from "./email-verification";
 
 describe("updateUser", () => {
 	it("should update the user's name", async () => {
@@ -2270,5 +2271,156 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 			headers: new Headers({ cookie: buildCookieHeader() }),
 		});
 		expect(sessionAfterVeto?.user.name).toBe("Stateless:Updated");
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc2606.html#section-2
+ * @see https://www.rfc-editor.org/rfc/rfc6761.html#section-6.4
+ */
+describe("change-email reserved placeholder email guard", async () => {
+	it("rejects changing email to a reserved placeholder domain without updating user or sending mail", async () => {
+		const sendVerificationEmail = vi.fn();
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+				emailVerification: {
+					sendVerificationEmail,
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		const originalEmail = "real-user@example.com";
+		await client.signUp.email(
+			{
+				email: originalEmail,
+				password: "password123",
+				name: "Real User",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const res = await client.changeEmail({
+			newEmail: "user@discord.placeholder.invalid",
+			fetchOptions: { headers },
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: BASE_ERROR_CODES.INVALID_EMAIL.code,
+		});
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail(
+				"user@discord.placeholder.invalid",
+			),
+		).toBeNull();
+		const session = await client.getSession({ fetchOptions: { headers } });
+		expect(session.data?.user.email).toBe(originalEmail);
+	});
+
+	it("allows a user with an internal placeholder email to change to a normal email", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const passwordHash = await ctx.password.hash("password123");
+		const placeholderEmail = "roblox-user-1@roblox.placeholder.invalid";
+		const user = await ctx.internalAdapter.createUser(
+			{
+				email: placeholderEmail,
+				name: "Roblox User",
+				emailVerified: false,
+			},
+			{ method: "test" },
+		);
+		await ctx.internalAdapter.linkAccount({
+			userId: user.id,
+			providerId: "credential",
+			accountId: user.id,
+			password: passwordHash,
+		});
+
+		const headers = new Headers();
+		await client.signIn.email(
+			{
+				email: placeholderEmail,
+				password: "password123",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const res = await client.changeEmail({
+			newEmail: "upgraded@example.com",
+			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+		});
+
+		expect(res.error).toBeNull();
+		expect(res.data?.status).toBe(true);
+		const updated = await ctx.internalAdapter.findUserById(user.id);
+		expect(updated?.email).toBe("upgraded@example.com");
+	});
+
+	it("rejects redeeming a change-email verification token targeting a reserved placeholder email", async () => {
+		const { auth, client } = await getTestInstance(
+			{
+				user: {
+					changeEmail: { enabled: true },
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				email: "existing@example.com",
+				name: "Existing User",
+				emailVerified: true,
+			},
+			{ method: "test" },
+		);
+
+		const token = await createEmailVerificationToken(
+			ctx.secret,
+			user.email,
+			"user@roblox.placeholder.invalid",
+			60,
+			{
+				requestType: "change-email-verification",
+				userId: user.id,
+			},
+		);
+
+		const res = await client.verifyEmail({
+			query: { token },
+		});
+
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 401,
+			code: BASE_ERROR_CODES.INVALID_EMAIL.code,
+		});
+		const persisted = await ctx.internalAdapter.findUserById(user.id);
+		expect(persisted?.email).toBe("existing@example.com");
 	});
 });

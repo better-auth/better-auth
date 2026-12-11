@@ -1,5 +1,6 @@
 import type { AuthContext, HookEndpointContext } from "@better-auth/core";
 import type { AuthMiddleware } from "@better-auth/core/api";
+import { NO_STORE_HEADERS } from "@better-auth/core/api";
 import { runWithEndpointContext } from "@better-auth/core/context";
 import { shouldPublishLog } from "@better-auth/core/env";
 import { APIError } from "@better-auth/core/error";
@@ -213,9 +214,18 @@ async function runBeforeHooks(
 			throw e;
 		})) as { response?: unknown; headers?: Headers | null } | undefined;
 
+		const hookReturn = result?.response;
+		if (isAPIError(hookReturn)) {
+			// `ctx.redirect()` reuses `ctx.responseHeaders` as `error.headers`.
+			// Avoid copying the same Headers instance twice so Set-Cookie is not duplicated.
+			if (result?.headers && hookReturn.headers !== result.headers) {
+				mergeResponseHeaders(context.context, result.headers);
+			}
+			mergeResponseHeaders(context.context, mergeAPIErrorHeaders(hookReturn));
+			return hookReturn;
+		}
 		mergeResponseHeaders(context.context, result?.headers);
 
-		const hookReturn = result?.response;
 		if (hookReturn && typeof hookReturn === "object") {
 			if (
 				"context" in hookReturn &&
@@ -408,7 +418,19 @@ export async function dispatchAuthEndpoint(
 				} else if (before) {
 					// A before hook short-circuited. Serialize the response headers it
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
-					const responseHeaders = internalContext.context.responseHeaders;
+					let responseHeaders = internalContext.context.responseHeaders;
+					if (
+						(
+							endpoint.options as
+								| { metadata?: { noStore?: boolean } }
+								| undefined
+						)?.metadata?.noStore === true
+					) {
+						responseHeaders ??= new Headers();
+						for (const [name, value] of Object.entries(NO_STORE_HEADERS)) {
+							responseHeaders.set(name, value);
+						}
+					}
 					return shouldReturnResponse
 						? toResponse(before, { headers: responseHeaders })
 						: input.returnHeaders
