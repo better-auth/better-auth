@@ -114,7 +114,7 @@ type TeamSeat = {
 	membershipKey: string;
 	existing: StoredTeamMember | null;
 	reserved: boolean;
-	createdId?: string | undefined;
+	createdGrant?: Pick<TeamMember, "id" | "createdAt"> | undefined;
 };
 
 async function reserveTeamSeat(
@@ -300,7 +300,22 @@ async function deleteMemberById(
 		{ field: "organizationId", value: data.organizationId },
 		{ field: "userId", value: data.userId },
 	];
-	const time = parseTimestamp(data.createdAt);
+	return deleteCapturedRow(adapter, "member", where, data.createdAt);
+}
+
+async function deleteCapturedRow(
+	adapter: Pick<DBAdapter, "deleteMany" | "findOne">,
+	model: "member" | "teamMember",
+	where: Where[],
+	createdAt: Date | null,
+): Promise<number> {
+	if (createdAt == null) {
+		return adapter.deleteMany({
+			model,
+			where: [...where, { field: "createdAt", value: null }],
+		});
+	}
+	const time = parseTimestamp(createdAt);
 	if (time !== undefined) {
 		const capturedAt = new Date(time);
 		const guarded: Where[] = [
@@ -308,25 +323,18 @@ async function deleteMemberById(
 			{ field: "createdAt", operator: "gte", value: capturedAt },
 			{ field: "createdAt", operator: "lte", value: capturedAt },
 		];
-		if (
-			await adapter.findOne({ model: "member", where: guarded, select: ["id"] })
-		) {
-			return adapter.deleteMany({ model: "member", where: guarded });
+		if (await adapter.findOne({ model, where: guarded, select: ["id"] })) {
+			return adapter.deleteMany({ model, where: guarded });
 		}
 	}
 	// Re-read legacy text at its stored precision before binding the delete predicate.
-	const { row: current, storedDateText } = await findOneWithStoredDate<Member>(
-		adapter,
-		{ model: "member", where },
-		"createdAt",
-	);
+	const { row: current, storedDateText } = await findOneWithStoredDate<
+		Pick<Member, "id" | "createdAt">
+	>(adapter, { model, where }, "createdAt");
 	if (
 		time === undefined ||
 		!current ||
-		!matchesCapturedMember(current, {
-			id: data.memberId,
-			createdAt: data.createdAt,
-		})
+		parseTimestamp(current.createdAt) !== time
 	) {
 		return 0;
 	}
@@ -345,11 +353,14 @@ async function deleteMemberById(
 					{ field: "createdAt", operator: "lt", value: new Date(time + 1) },
 				];
 	const removed = await adapter.deleteMany({
-		model: "member",
+		model,
 		where: [...where, ...timeWhere],
 	});
 	if (!removed) {
-		const remaining = await adapter.findOne<Member>({ model: "member", where });
+		const remaining = await adapter.findOne<Pick<Member, "id" | "createdAt">>({
+			model,
+			where,
+		});
 		if (remaining && matchesCapturedMember(remaining, current)) {
 			throw APIError.fromStatus("CONFLICT", {
 				message:
@@ -364,7 +375,7 @@ async function commitTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
 	if (seat.existing) return stripTeamMembershipKey(seat.existing);
 	const result = await createTeamMemberWithKey(adapter, seat);
 	if (result.status === "created") {
-		seat.createdId = result.member.id;
+		seat.createdGrant = result.member;
 	} else {
 		await releaseTeamSeats(adapter, seat.teamId, 1);
 	}
@@ -373,13 +384,14 @@ async function commitTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
 }
 
 async function undoTeamSeat(adapter: DBTransactionAdapter, seat: TeamSeat) {
-	if (seat.createdId) {
+	if (seat.createdGrant) {
 		await removeTeamMemberById(adapter, {
 			teamId: seat.teamId,
 			userId: seat.userId,
-			teamMemberId: seat.createdId,
+			teamMemberId: seat.createdGrant.id,
+			createdAt: seat.createdGrant.createdAt,
 		});
-		seat.createdId = undefined;
+		seat.createdGrant = undefined;
 	} else if (seat.reserved) {
 		await releaseTeamSeats(adapter, seat.teamId, 1);
 		seat.reserved = false;
@@ -399,7 +411,7 @@ export async function admitTeamMember(
 		if (!seat) return { status: "limitReached" };
 		try {
 			const member = await commitTeamSeat(adapter, seat);
-			return { status: "added", member, created: !!seat.createdId };
+			return { status: "added", member, created: !!seat.createdGrant };
 		} catch (error) {
 			if (
 				adapter === baseAdapter ||
@@ -691,18 +703,21 @@ export async function removeTeamMemberById(
 	adapter: DBTransactionAdapter,
 	data: {
 		teamMemberId: string;
+		createdAt: Date;
 		teamId: string;
 		userId: string;
 	},
 ): Promise<number> {
-	const deleted = await adapter.deleteMany({
-		model: "teamMember",
-		where: [
+	const deleted = await deleteCapturedRow(
+		adapter,
+		"teamMember",
+		[
 			{ field: "id", value: data.teamMemberId },
 			{ field: "teamId", value: data.teamId },
 			{ field: "userId", value: data.userId },
 		],
-	});
+		data.createdAt,
+	);
 	await releaseTeamSeats(adapter, data.teamId, deleted);
 	return deleted;
 }
@@ -710,7 +725,7 @@ export async function removeTeamMemberById(
 export type TeamMemberSnapshot = {
 	teamId: string;
 	membershipKey: string | null;
-	ids: string[];
+	grants: { id: string; createdAt: Date | null }[];
 };
 
 function parseTimestamp(value: unknown): number | undefined {
@@ -778,10 +793,10 @@ export async function captureOrgTeamMembers(
 			const key = JSON.stringify([row.teamId, membershipKey]);
 			let snapshot = snapshots.get(key);
 			if (!snapshot) {
-				snapshot = { teamId: row.teamId, membershipKey, ids: [] };
+				snapshot = { teamId: row.teamId, membershipKey, grants: [] };
 				snapshots.set(key, snapshot);
 			}
-			snapshot.ids.push(row.id);
+			snapshot.grants.push({ id: row.id, createdAt: row.createdAt ?? null });
 		}
 	}
 	return Array.from(snapshots.values());
@@ -846,16 +861,28 @@ async function deleteCapturedMembersAndTeams(
 			? (data.preHookTeamMembers ?? liveTeamSnapshots)
 			: liveTeamSnapshots;
 		for (const snapshot of snapshotsToDelete) {
-			if (snapshot.ids.length === 0) continue;
+			const where: Where[] = [
+				{ field: "userId", value: data.userId },
+				{ field: "teamId", value: snapshot.teamId },
+				{ field: "membershipKey", value: snapshot.membershipKey },
+			];
+			if (data.serialIds) {
+				for (const grant of snapshot.grants) {
+					const deleted = await deleteCapturedRow(
+						adapter,
+						"teamMember",
+						[...where, { field: "id", value: grant.id }],
+						grant.createdAt,
+					);
+					await releaseTeamSeats(adapter, snapshot.teamId, deleted);
+				}
+				continue;
+			}
 			const deleted = await deleteRowsByIds(
 				adapter,
 				"teamMember",
-				snapshot.ids,
-				[
-					{ field: "userId", value: data.userId },
-					{ field: "teamId", value: snapshot.teamId },
-					{ field: "membershipKey", value: snapshot.membershipKey },
-				],
+				snapshot.grants.map((grant) => grant.id),
+				where,
 			);
 			await releaseTeamSeats(adapter, snapshot.teamId, deleted);
 		}

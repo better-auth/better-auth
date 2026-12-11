@@ -7,85 +7,99 @@ import { captureOrgTeamMembers, deleteMemberSnapshot } from "./adapter";
 import { organization } from "./organization";
 import type { Member } from "./schema";
 
-it("preserves a keyed team grant that reused a captured legacy grant's serial ID", async () => {
-	const options = { teams: { enabled: true } } as const;
-	const { auth, db, signInWithTestUser } = await getTestInstance({
-		advanced: { database: { generateId: "serial" } },
-		plugins: [organization(options)],
-	});
-	const { headers, user } = await signInWithTestUser();
-	const org = await auth.api.createOrganization({
-		headers,
-		body: { name: "Snapshot", slug: "snapshot" },
-	});
-	const organizationId = org!.id;
-	const team = await auth.api.createTeam({
-		headers,
-		body: { name: "Support", organizationId },
-	});
-	const teamGrantWhere = [
-		{ field: "userId", value: user.id },
-		{ field: "teamId", value: team.id },
-	];
-	const memberWhere = [
-		{ field: "userId", value: user.id },
-		{ field: "organizationId", value: organizationId },
-	];
-	const targetMembers = await db.findMany<Member>({
-		model: "member",
-		where: memberWhere,
-	});
-	expect(targetMembers).toHaveLength(1);
-	const legacy = await db.create<{ id: string }>({
-		model: "teamMember",
-		data: { teamId: team.id, userId: user.id, createdAt: new Date() },
-	});
-	const preHookTeamMembers = await captureOrgTeamMembers(db, undefined, {
-		organizationId,
-		userId: user.id,
-	});
-	await db.deleteMany({ model: "teamMember", where: teamGrantWhere });
-	const replacementMember = await db.create<{ id: string }>({
-		model: "member",
-		data: {
+it.each(["legacy", "keyed"])(
+	"preserves a new grant that reused a captured %s grant's serial ID",
+	async (format) => {
+		const options = { teams: { enabled: true } } as const;
+		const { auth, db, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { generateId: "serial" } },
+			plugins: [organization(options)],
+		});
+		const { headers, user } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Snapshot", slug: "snapshot" },
+		});
+		const organizationId = org!.id;
+		const team = await auth.api.createTeam({
+			headers,
+			body: { name: "Support", organizationId },
+		});
+		const teamGrantWhere = [
+			{ field: "userId", value: user.id },
+			{ field: "teamId", value: team.id },
+		];
+		const memberWhere = [
+			{ field: "userId", value: user.id },
+			{ field: "organizationId", value: organizationId },
+		];
+		const targetMembers = await db.findMany<Member>({
+			model: "member",
+			where: memberWhere,
+		});
+		expect(targetMembers).toHaveLength(1);
+		const grant = await auth.api.addTeamMember({
+			headers,
+			body: { teamId: team.id, userId: user.id, organizationId },
+		});
+		await db.update({
+			model: "teamMember",
+			where: teamGrantWhere,
+			update: {
+				createdAt: new Date("2020-01-01T00:00:00Z"),
+				...(format === "legacy" ? { membershipKey: null } : {}),
+			},
+		});
+		const preHookTeamMembers = await captureOrgTeamMembers(db, undefined, {
 			organizationId,
 			userId: user.id,
-			role: "member",
-			createdAt: new Date(),
-		},
-	});
-	const replacementGrant = await auth.api.addTeamMember({
-		headers,
-		body: { teamId: team.id, userId: user.id, organizationId },
-	});
-	expect(replacementGrant.id).toBe(legacy.id);
-	await deleteMemberSnapshot(await auth.$context, options, {
-		targetMembers,
-		preHookTeamMembers,
-		organizationId,
-		userId: user.id,
-	});
+		});
+		await auth.api.removeTeamMember({
+			headers,
+			body: { teamId: team.id, userId: user.id, organizationId },
+		});
+		const replacementMember = await db.create<{ id: string }>({
+			model: "member",
+			data: {
+				organizationId,
+				userId: user.id,
+				role: "member",
+				createdAt: new Date(),
+			},
+		});
+		const replacementGrant = await auth.api.addTeamMember({
+			headers,
+			body: { teamId: team.id, userId: user.id, organizationId },
+		});
+		expect(replacementGrant.id).toBe(grant.id);
+		await deleteMemberSnapshot(await auth.$context, options, {
+			targetMembers,
+			preHookTeamMembers,
+			organizationId,
+			userId: user.id,
+		});
 
-	const survivingMembers = await db.findMany<Member>({
-		model: "member",
-		where: memberWhere,
-	});
-	expect(survivingMembers.map((member) => member.id)).toEqual([
-		replacementMember.id,
-	]);
-	expect(
-		await db.findOne({ model: "teamMember", where: teamGrantWhere }),
-	).toMatchObject({
-		id: replacementGrant.id,
-		membershipKey: expect.any(String),
-	});
-	expect(
-		await db.findOne({
-			model: "team",
-			where: [{ field: "id", value: team.id }],
-		}),
-	).toMatchObject({ memberCount: 1 });
-});
+		const survivingMembers = await db.findMany<Member>({
+			model: "member",
+			where: memberWhere,
+		});
+		expect(survivingMembers.map((member) => member.id)).toEqual([
+			replacementMember.id,
+		]);
+		expect(
+			await db.findOne({ model: "teamMember", where: teamGrantWhere }),
+		).toMatchObject({
+			id: replacementGrant.id,
+			membershipKey: expect.any(String),
+		});
+		expect(
+			await db.findOne({
+				model: "team",
+				where: [{ field: "id", value: team.id }],
+			}),
+		).toMatchObject({ memberCount: 1 });
+	},
+);
 
 it.each(["canonical", "legacy"])(
 	"matches the captured creation time for %s SQLite dates",

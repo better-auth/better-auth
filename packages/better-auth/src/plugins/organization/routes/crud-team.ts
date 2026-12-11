@@ -1351,6 +1351,7 @@ export const addTeamMember = <O extends OrganizationOptions>(options: O) =>
 					try {
 						await removeTeamMemberById(currentAdapter, {
 							teamMemberId: result.member.id,
+							createdAt: result.member.createdAt,
 							teamId: ctx.body.teamId,
 							userId: ctx.body.userId,
 						});
