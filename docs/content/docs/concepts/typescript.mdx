@@ -145,3 +145,23 @@ export const authClient = createAuthClient({
   })],
 });
 ```
+
+## Missing `bun:sqlite` types in a Node.js project
+
+With `skipLibCheck: false`, TypeScript checks Better Auth's published
+declarations, which reference Bun's SQLite types even if your project runs only
+on Node.js. If you see `TS2307: Cannot find module 'bun:sqlite'`, you can set
+`skipLibCheck` to `true` in your existing `tsconfig.json` as a workaround:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "skipLibCheck": true
+  }
+}
+```
+
+TypeScript will still check your application code. This setting skips checking
+all declaration files, so it can also hide type errors in other dependencies. Follow [issue #11143](https://github.com/better-auth/better-auth/issues/11143)
+for progress on checking Better Auth's declarations without types for unused
+runtimes.
