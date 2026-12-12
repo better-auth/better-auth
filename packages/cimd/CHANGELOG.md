@@ -1,5 +1,13 @@
 # @better-auth/cimd
 
+## 1.8.0-beta.13
+
+### Patch Changes
+
+- [#13128](https://github.com/better-auth/better-auth/pull/13128) [`bb6468d`](https://github.com/better-auth/better-auth/commit/bb6468dfca2df2c459afa80be2f9fba0be9d7c01) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - OpenID Connect clients can choose the algorithm that signs their ID tokens and back-channel logout tokens with `id_token_signed_response_alg`. The value must be one of the algorithms in `id_token_signing_alg_values_supported`: the JWT plugin's primary algorithm or one listed in `jwks.keyPairConfigs`. Clients that omit it keep the primary signing key. Run `npx auth@latest migrate`, or `npx auth@latest generate` for an ORM, to add the optional `idTokenSignedResponseAlg` column to `oauthClient`.
+
+## 1.8.0-beta.12
+
 ## 1.8.0-beta.11
 
 ### Minor Changes
@@ -54,6 +62,14 @@
   - better-auth@1.8.0-beta.0
   - @better-auth/oauth-provider@1.8.0-beta.0
   - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+### Patch Changes
+
+- [#13092](https://github.com/better-auth/better-auth/pull/13092) [`0128aea`](https://github.com/better-auth/better-auth/commit/0128aea45543a5f19189aaa131ac1aacb4c7d860) Thanks [@bytaesu](https://github.com/bytaesu)! - The Node metadata transport now rejects the fetch when the connection to the metadata host fails at once, for example when the server has no route to the host's address family. On some Node releases this failure previously raised an uncaught exception that ended the process.
+
+## 1.7.29
 
 ## 1.7.28
 

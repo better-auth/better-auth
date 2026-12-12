@@ -876,6 +876,7 @@ export const oauthClientTableFields = [
   { name: "skipConsent", type: "boolean", description: "Whether the consent screen is skipped", isOptional: true },
   { name: "enableEndSession", type: "boolean", description: "Whether the client can use `/oauth2/end-session`", isOptional: true },
   { name: "subjectType", type: "string", description: "`public` or `pairwise`", isOptional: true },
+  { name: "idTokenSignedResponseAlg", type: "string", description: "Algorithm for the client's ID tokens and logout tokens. Empty uses the primary signing key.", isOptional: true },
   { name: "sectorIdentifier", type: "string", description: "Pairwise sector the server assigns when the client is created. Empty for clients created before sectors were stored, which use the host of their first redirect URI.", isOptional: true },
   { name: "scopes", type: "string[]", description: "Scopes the client may request for users", isOptional: true },
   { name: "clientCredentialsScopes", type: "string[]", description: "Scopes allowed for `client_credentials`. Empty denies the grant.", isOptional: true },

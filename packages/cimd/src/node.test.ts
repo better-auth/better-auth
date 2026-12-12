@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import type { IncomingMessage } from "node:http";
+import type { RequestOptions } from "node:https";
+import type { LookupFunction } from "node:net";
 import { Readable } from "node:stream";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { jwt } from "better-auth/plugins/jwt";
@@ -577,6 +580,77 @@ describe("Node CIMD metadata transport", () => {
 		expect(await response.text()).toBe("ok");
 		expect(lookupResult).toEqual(addresses);
 		expect(mocks.lookup).toHaveBeenCalledTimes(1);
+	});
+
+	describe("the socket's lookup callback", () => {
+		it.for([
+			{
+				lookupOptions: { all: true },
+				expected: [null, [{ address: "93.184.216.34", family: 4 }]],
+			},
+			{ lookupOptions: {}, expected: [null, "93.184.216.34", 4] },
+		])(
+			"answers on a later tick for lookup options $lookupOptions",
+			async ({ lookupOptions, expected }) => {
+				mocks.lookup.mockResolvedValue([
+					{ address: "93.184.216.34", family: 4 },
+				]);
+				mocks.request.mockImplementation(() => {
+					const request = new EventEmitter() as EventEmitter & {
+						end: () => void;
+					};
+					request.end = () => {
+						setImmediate(() => request.emit("close"));
+					};
+					return request;
+				});
+				await expect(
+					fetchClientMetadataResource("https://client.example.com/client.json"),
+				).rejects.toThrow("closed before a response");
+				const options = mocks.request.mock.calls[0]?.[1] as {
+					lookup: LookupFunction;
+				};
+
+				const callback = vi.fn();
+				options.lookup("client.example.com", lookupOptions, callback);
+				expect(callback).not.toHaveBeenCalled();
+				await new Promise((resolve) => process.nextTick(resolve));
+				expect(callback).toHaveBeenCalledWith(...expected);
+			},
+		);
+
+		it("rejects the fetch when the connection fails at once", async () => {
+			mocks.lookup.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
+			const https =
+				await vi.importActual<typeof import("node:https")>("node:https");
+			mocks.request.mockImplementation(
+				(
+					url: URL,
+					options: RequestOptions & { lookup: LookupFunction },
+					onResponse: (response: IncomingMessage) => void,
+				) =>
+					https.request(
+						url,
+						{
+							...options,
+							// The OS refuses TCP to a multicast address inside connect(),
+							// before any packet leaves the host. The answer keeps the
+							// transport's callback timing.
+							lookup: (hostname, lookupOptions, callback) =>
+								options.lookup(hostname, lookupOptions, (error) =>
+									lookupOptions.all
+										? callback(error, [{ address: "224.0.0.1", family: 4 }])
+										: callback(error, "224.0.0.1", 4),
+								),
+						},
+						onResponse,
+					),
+			);
+
+			await expect(
+				fetchClientMetadataResource("https://client.example.com/client.json"),
+			).rejects.toMatchObject({ syscall: "connect", address: "224.0.0.1" });
+		});
 	});
 
 	it("rejects a hostname that resolves to an IPv4-translated loopback address", async () => {

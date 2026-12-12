@@ -28,6 +28,7 @@ import {
 	isExtensionTokenEndpointAuthMethod,
 	validateExtensionClientMetadata,
 } from "./extensions";
+import { getIdTokenSigningAlgorithms } from "./metadata";
 import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
@@ -51,6 +52,7 @@ import { clientRegistrationRequestSchema } from "./types/zod";
 import {
 	challengeHeaders,
 	deriveSectorIdentifier,
+	getJwtPlugin,
 	isInsecureRedirectUriAllowed,
 	isRedirectUriTransportAllowed,
 	parseClientMetadata,
@@ -171,6 +173,7 @@ const METADATA_DOCUMENT_CLIENT_FIELDS = [
 	"requirePushedAuthorizationRequests",
 	"responseTypes",
 	"dpopBoundAccessTokens",
+	"idTokenSignedResponseAlg",
 ] as const satisfies readonly (keyof SchemaClient<Scope[]>)[];
 
 /**
@@ -876,6 +879,22 @@ export async function checkOAuthClient(
 						"pairwise clients with redirect_uris on different hosts require a sector_identifier_uri, which is not yet supported. All redirect_uris must share the same host.",
 				});
 			}
+		}
+	}
+
+	const idTokenSigningAlg = clientWithDefaults.id_token_signed_response_alg;
+	if (idTokenSigningAlg !== undefined) {
+		const supported: string[] = getIdTokenSigningAlgorithms(
+			opts,
+			opts.disableJwtPlugin || !settings?.ctx
+				? undefined
+				: getJwtPlugin(settings.ctx.context).options,
+		);
+		if (!supported.includes(idTokenSigningAlg)) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_client_metadata",
+				error_description: `id_token_signed_response_alg must be one of ${supported.join(", ")}`,
+			});
 		}
 	}
 
@@ -1837,6 +1856,7 @@ export function oauthToSchema(
 		dpop_bound_access_tokens: dpopBoundAccessTokens,
 		require_pushed_authorization_requests: requirePushedAuthorizationRequests,
 		subject_type: subjectType,
+		id_token_signed_response_alg: idTokenSignedResponseAlg,
 		reference_id: referenceId,
 		metadata: inputMetadata,
 	} = input;
@@ -1909,6 +1929,9 @@ export function oauthToSchema(
 		dpopBoundAccessTokens,
 		requirePushedAuthorizationRequests,
 		subjectType,
+		idTokenSignedResponseAlg: idTokenSignedResponseAlg as
+			| SchemaClient<Scope[]>["idTokenSignedResponseAlg"]
+			| undefined,
 		referenceId,
 		metadata,
 	};
@@ -1964,6 +1987,7 @@ export function schemaToOAuth(input: SchemaClient<Scope[]>): OAuthClient {
 		dpopBoundAccessTokens,
 		requirePushedAuthorizationRequests,
 		subjectType,
+		idTokenSignedResponseAlg,
 		referenceId,
 		metadata, // in JSON format
 	} = input;
@@ -2029,6 +2053,7 @@ export function schemaToOAuth(input: SchemaClient<Scope[]>): OAuthClient {
 		require_pushed_authorization_requests:
 			requirePushedAuthorizationRequests ?? undefined,
 		subject_type: subjectType ?? undefined,
+		id_token_signed_response_alg: idTokenSignedResponseAlg ?? undefined,
 		reference_id: referenceId ?? undefined,
 	};
 }

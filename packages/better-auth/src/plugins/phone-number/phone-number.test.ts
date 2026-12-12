@@ -9,6 +9,7 @@ import {
 	it,
 	vi,
 } from "vitest";
+import { prismaAdapter } from "../../adapters/prisma-adapter";
 import { parseSetCookieHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { bearer } from "../bearer";
@@ -3053,6 +3054,60 @@ describe("phone-number verification rows", () => {
 	});
 
 	/**
+	 * Secondary-only verification is omitted from the adapter schema and must
+	 * not derive an id that looks that model up. Prisma is used here because
+	 * it currently performs that lookup.
+	 */
+	it("sends otp when the adapter schema omits secondary-only verification", async () => {
+		const number = "+15550000007";
+		const values = new Map<string, string>();
+		let otp = "";
+		const secondaryStorage: SecondaryStorage = {
+			get: (key) => values.get(key) ?? null,
+			getAndDelete: (key) => {
+				const value = values.get(key) ?? null;
+				values.delete(key);
+				return value;
+			},
+			increment: (key) => {
+				const value = Number(values.get(key) ?? 0) + 1;
+				values.set(key, String(value));
+				return value;
+			},
+			set: (key, value) => {
+				values.set(key, value);
+			},
+			delete: (key) => {
+				values.delete(key);
+			},
+		};
+		const { auth } = await getTestInstance(
+			{
+				database: prismaAdapter({ $transaction: vi.fn() } as never, {
+					provider: "sqlite",
+				}),
+				secondaryStorage,
+				plugins: [
+					phoneNumber({
+						async sendOTP({ code }) {
+							otp = code;
+						},
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+
+		const res = await auth.api.sendPhoneNumberOTP({
+			body: { phoneNumber: number },
+		});
+
+		expect(res.message).toBe("code sent");
+		expect(otp).toHaveLength(6);
+		expect(values.has(`verification:phone-number-otp-${number}`)).toBe(true);
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11105
 	 */
 	it("keeps a code sent while an exhausted code is checked", async () => {
@@ -3198,6 +3253,44 @@ describe("phone number OTP issuance vetoed by a verification hook", () => {
 
 	it("refuses to send a verification code that was not stored", async () => {
 		const { auth, sendOTP } = await setup();
+
+		const res = await auth.api.sendPhoneNumberOTP({
+			body: { phoneNumber: phoneNumberValue },
+			asResponse: true,
+		});
+
+		expect(res.status).toBe(500);
+		expect((await res.json()).code).toBe("FAILED_TO_CREATE_VERIFICATION");
+		expect(sendOTP).not.toHaveBeenCalled();
+	});
+
+	it("refuses to send a replacement code that was not stored after a colliding send", async () => {
+		const sendOTP = vi.fn();
+		let collide = true;
+		const { auth } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					create: {
+						// Store a used-up code under the same id before this send's create.
+						async before(verification) {
+							if (!collide) return;
+							collide = false;
+							const ctx = await auth.$context;
+							await ctx.internalAdapter.createVerificationValue({
+								...verification,
+								value: "000000:3",
+							});
+						},
+					},
+					update: {
+						async before() {
+							return false;
+						},
+					},
+				},
+			},
+			plugins: [phoneNumber({ sendOTP })],
+		});
 
 		const res = await auth.api.sendPhoneNumberOTP({
 			body: { phoneNumber: phoneNumberValue },

@@ -386,7 +386,13 @@ export async function updateClientEndpoint(
 	// document and dynamic clients were validated under their own rules, which
 	// a re-check under the managed rules here could reject.
 	if (!isCrossOwnerServerConfiguration) {
-		await checkOAuthClient(updatedMetadata, opts, {
+		// A stored ID token algorithm was checked when it was set, so one the
+		// operator later withdraws does not block unrelated edits.
+		const checkedMetadata =
+			updates.id_token_signed_response_alg === undefined
+				? { ...updatedMetadata, id_token_signed_response_alg: undefined }
+				: updatedMetadata;
+		await checkOAuthClient(checkedMetadata, opts, {
 			ctx,
 			registrationSource: client.clientDiscoveryId
 				? "clientMetadataDocument"

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
@@ -15,7 +16,15 @@ import {
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { BetterAuthPlugin } from "better-auth/types";
-import { base64url, createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
+import {
+	base64url,
+	createLocalJWKSet,
+	decodeJwt,
+	decodeProtectedHeader,
+	generateKeyPair,
+	jwtVerify,
+	SignJWT,
+} from "jose";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
@@ -6057,6 +6066,343 @@ describe("oauth token - omitted scope with empty registration defaults", async (
 	});
 });
 
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
+
+/**
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
+ */
+describe.skipIf(!mlDsaSupported)("at_hash for ML-DSA id tokens", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: { keyPairConfig: { alg: "ML-DSA-65" } },
+				jwt: { issuer: authServerBaseUrl },
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	it("hashes the access token with SHAKE256", async () => {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<{
+			access_token: string;
+			id_token: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+
+		const idToken = tokens.data!.id_token;
+		expect(decodeProtectedHeader(idToken).alg).toBe("ML-DSA-65");
+		const digest = createHash("shake256", { outputLength: 64 })
+			.update(tokens.data!.access_token, "ascii")
+			.digest();
+		expect(decodeJwt(idToken).at_hash).toBe(
+			base64url.encode(digest.subarray(0, 32)),
+		);
+	});
+});
+
+/**
+ * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
+ */
+describe("id_token_signed_response_alg", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: { keyPairConfigs: [{ alg: "ES256" }] },
+				jwt: { issuer: authServerBaseUrl },
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	async function issueTokens(idTokenSigningAlg?: "ES256") {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+				id_token_signed_response_alg: idTokenSigningAlg,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<{
+			access_token: string;
+			id_token: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+		return { oauthClient, tokens: tokens.data! };
+	}
+
+	it("signs the client's ID tokens with its registered algorithm", async () => {
+		const { oauthClient, tokens } = await issueTokens("ES256");
+		expect(oauthClient.id_token_signed_response_alg).toBe("ES256");
+
+		const header = decodeProtectedHeader(tokens.id_token);
+		expect(header.alg).toBe("ES256");
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys.find((key) => key.kid === header.kid)?.alg).toBe("ES256");
+		const digest = createHash("sha256")
+			.update(tokens.access_token, "ascii")
+			.digest();
+		expect(decodeJwt(tokens.id_token).at_hash).toBe(
+			base64url.encode(digest.subarray(0, 16)),
+		);
+	});
+
+	it("uses the primary key for clients that omit it", async () => {
+		const { tokens } = await issueTokens();
+		expect(decodeProtectedHeader(tokens.id_token).alg).toBe("EdDSA");
+	});
+
+	it("applies an algorithm set by a client update", async () => {
+		const { oauthClient } = await issueTokens();
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: oauthClient.client_id,
+				update: { id_token_signed_response_alg: "ES256" },
+			},
+		});
+		expect(updated.id_token_signed_response_alg).toBe("ES256");
+		await expect(
+			auth.api.adminUpdateOAuthClient({
+				headers,
+				body: {
+					client_id: oauthClient.client_id,
+					update: { id_token_signed_response_alg: "RS256" },
+				},
+			}),
+		).rejects.toMatchObject({
+			body: { error: "invalid_client_metadata" },
+		});
+	});
+
+	it("keeps unrelated edits working after an algorithm is withdrawn", async () => {
+		const { oauthClient } = await issueTokens("ES256");
+		const ctx = await auth.$context;
+		// Simulates an operator removing the algorithm from keyPairConfigs.
+		await ctx.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: oauthClient.client_id }],
+			update: { idTokenSignedResponseAlg: "RS256" },
+		});
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: oauthClient.client_id,
+				update: { client_name: "Renamed" },
+			},
+		});
+		expect(updated.client_name).toBe("Renamed");
+		expect(updated.id_token_signed_response_alg).toBe("RS256");
+	});
+
+	it("rejects an algorithm the provider does not advertise", async () => {
+		await expect(
+			auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					id_token_signed_response_alg: "RS256",
+				},
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client_metadata",
+				error_description:
+					"id_token_signed_response_alg must be one of EdDSA, ES256",
+			},
+		});
+	});
+});
+
+describe("id_token_signed_response_alg with a custom signer", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { privateKey, publicKey } = await generateKeyPair("EdDSA", {
+		extractable: true,
+	});
+	const signingConfigs: unknown[] = [];
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: {
+					remoteUrl: "https://example.com/.well-known/jwks.json",
+					keyPairConfig: { alg: "EdDSA" },
+				},
+				jwt: {
+					issuer: authServerBaseUrl,
+					sign: async (payload, header, signingConfig) => {
+						signingConfigs.push(signingConfig);
+						return new SignJWT(payload)
+							.setProtectedHeader({ ...header, alg: "EdDSA" })
+							.sign(privateKey);
+					},
+				},
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	it("passes no algorithm for clients that omit it", async () => {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		signingConfigs.length = 0;
+		const tokens = await client.$fetch<{ id_token: string }>("/oauth2/token", {
+			method: "POST",
+			body,
+			headers: tokenHeaders,
+		});
+		const { payload } = await jwtVerify(tokens.data!.id_token, publicKey, {
+			audience: oauthClient.client_id,
+		});
+		expect(payload.aud).toBe(oauthClient.client_id);
+		expect(signingConfigs).toContainEqual({
+			signingKeyId: undefined,
+			signingAlgorithm: undefined,
+		});
+		expect(
+			signingConfigs.some(
+				(config) =>
+					(config as { signingAlgorithm?: unknown }).signingAlgorithm === null,
+			),
+		).toBe(false);
+	});
+});
+
 describe("at_hash in id tokens", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const rpBaseUrl = "http://localhost:5000";
@@ -7082,6 +7428,7 @@ describe("oauth token - DPoP", async () => {
 		},
 	} satisfies BetterAuthPlugin;
 
+	const onTokenRevoked = vi.fn();
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: `${authServerBaseUrl}/api/auth/`,
 		advanced: { skipTrailingSlashes: true },
@@ -7101,6 +7448,7 @@ describe("oauth token - DPoP", async () => {
 					},
 				],
 				enforcePerClientResources: false,
+				onTokenRevoked,
 			}),
 		],
 	});
@@ -7914,6 +8262,134 @@ describe("oauth token - DPoP", async () => {
 				spy.mockRestore();
 				releaseCas.resolve();
 			}
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9449#section-5
+	 */
+	describe("rotated DPoP-bound refresh token after the reuse interval", () => {
+		async function refreshWithDpop(refreshToken: string, dpopProof?: string) {
+			const { body, headers: reqHeaders } = await refreshAccessTokenRequest({
+				refreshToken,
+				options: {
+					clientId: oauthClient!.client_id,
+					clientSecret: oauthClient!.client_secret!,
+					redirectURI: redirectUri,
+				},
+			});
+			const refreshHeaders = new Headers(reqHeaders);
+			if (dpopProof) refreshHeaders.set("DPoP", dpopProof);
+			return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+				method: "POST",
+				body,
+				headers: refreshHeaders,
+			});
+		}
+
+		async function createProof(
+			dpopKey: Awaited<ReturnType<typeof createDpopKey>>,
+		) {
+			return createDpopProof(dpopKey, {
+				method: "POST",
+				url: tokenEndpoint,
+				jti: generateRandomString(16),
+			});
+		}
+
+		async function rotateOnce() {
+			const dpopKey = await createDpopKey();
+			const { code, codeVerifier } = await authorizeForCode(
+				dpopKey.jkt,
+				jwtResource,
+			);
+			const tokens = await exchangeCode(
+				code,
+				codeVerifier,
+				jwtResource,
+				await createProof(dpopKey),
+			);
+			const rotated = tokens.data!.refresh_token!;
+			const firstRefresh = await refreshWithDpop(
+				rotated,
+				await createProof(dpopKey),
+			);
+			expect(firstRefresh.error).toBeNull();
+			const context = await auth.$context;
+			await context.adapter.update({
+				model: "oauthRefreshToken",
+				where: [
+					{
+						field: "token",
+						value: await storeToken("hashed", rotated, "refresh_token"),
+					},
+				],
+				update: { rotationReplayExpiresAt: new Date(0) },
+			});
+			const stored = await context.adapter.findOne<{ grantId?: string }>({
+				model: "oauthRefreshToken",
+				where: [
+					{
+						field: "token",
+						value: await storeToken("hashed", rotated, "refresh_token"),
+					},
+				],
+			});
+			expect(stored?.grantId).toBeDefined();
+			onTokenRevoked.mockClear();
+			return {
+				dpopKey,
+				rotated,
+				current: firstRefresh.data!.refresh_token!,
+				grantId: stored!.grantId,
+			};
+		}
+
+		it.for([
+			{ name: "without a proof", withOtherKey: false },
+			{ name: "with a proof from another key", withOtherKey: true },
+		])(
+			"keeps the grant when the token arrives $name",
+			async ({ withOtherKey }) => {
+				const { dpopKey, rotated, current } = await rotateOnce();
+				const otherProof = withOtherKey
+					? await createProof(await createDpopKey())
+					: undefined;
+
+				const reuse = await refreshWithDpop(rotated, otherProof);
+				expect((reuse.error as { error?: string } | null)?.error).toBe(
+					"invalid_dpop_proof",
+				);
+				expect(onTokenRevoked).not.toHaveBeenCalled();
+
+				const next = await refreshWithDpop(current, await createProof(dpopKey));
+				expect(next.error).toBeNull();
+				expect(next.data?.token_type).toBe("DPoP");
+				expect(next.data?.refresh_token).toBeDefined();
+				expect(next.data?.refresh_token).not.toBe(current);
+			},
+		);
+
+		it("revokes the family when the token arrives with a proof from its key", async () => {
+			const { dpopKey, rotated, current, grantId } = await rotateOnce();
+
+			const reuse = await refreshWithDpop(rotated, await createProof(dpopKey));
+			expect((reuse.error as { error?: string } | null)?.error).toBe(
+				"invalid_grant",
+			);
+			expect(onTokenRevoked).toHaveBeenCalledTimes(1);
+			expect(onTokenRevoked).toHaveBeenCalledWith(
+				expect.objectContaining({
+					type: "refresh_token",
+					reason: "reuse_detected",
+					grantId,
+				}),
+			);
+
+			const next = await refreshWithDpop(current, await createProof(dpopKey));
+			expect((next.error as { error?: string } | null)?.error).toBe(
+				"invalid_grant",
+			);
 		});
 	});
 

@@ -507,6 +507,14 @@ export interface OAuthClient {
 	 * @see https://openid.net/specs/openid-connect-core-1_0.html#SubjectIDTypes
 	 */
 	subject_type?: "public" | "pairwise";
+	/**
+	 * Algorithm for signing this client's ID tokens and back-channel logout
+	 * tokens. Must be one of `id_token_signing_alg_values_supported`. Omitted
+	 * clients use the provider's primary signing key.
+	 *
+	 * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
+	 */
+	id_token_signed_response_alg?: string;
 	//---- Server Metadata ----//
 	reference_id?: string;
 }

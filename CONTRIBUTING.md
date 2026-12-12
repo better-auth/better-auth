@@ -32,16 +32,11 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 3. Install [pnpm](https://pnpm.io/)
 
-   > **Note:** This project is configured to manage [pnpm](https://pnpm.io/) via
-   > [corepack](https://github.com/nodejs/corepack).
-   > Once installed, upon usage you’ll be prompted to install the correct pnpm
-   > version
-
-   Alternatively, use `npm` to install it:
-
    ```bash
    npm install -g pnpm
    ```
+
+   pnpm switches to the version pinned in `packageManager` automatically.
 
 4. Install project dependencies:
 

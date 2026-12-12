@@ -73,6 +73,20 @@ By default, ID tokens carry `acr: "0"`, meaning the authentication did not meet 
 
 With `disableJwtPlugin: true`, ID tokens are signed with `HS256` using the client secret, so public clients get no ID token. See [Without the JWT plugin](/docs/plugins/oauth-provider/tokens#without-the-jwt-plugin). The OpenID configuration then omits `jwks_uri`, because there are no keys to publish, and lists `["HS256"]` in `id_token_signing_alg_values_supported`. [OIDC Discovery §3](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata) marks `jwks_uri` as required.
 
+## ID token signing algorithm
+
+ID tokens are signed with the JWT plugin's primary key, set by `jwks.keyPairConfig.alg` (EdDSA by default). A client can choose another algorithm with `id_token_signed_response_alg` ([OIDC Registration §2](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata)) through dynamic registration, `adminCreateOAuthClient`, or a client update. The value must appear in `id_token_signing_alg_values_supported`, which lists the primary algorithm and every algorithm in `jwks.keyPairConfigs`. Other values return `invalid_client_metadata`.
+
+```ts title="auth.ts"
+jwt({
+  jwks: {
+    keyPairConfigs: [{ alg: "RS256" }], // [!code highlight]
+  },
+})
+```
+
+The provider creates a key for an additional algorithm the first time it signs with it. A client's registered algorithm signs its ID tokens and back-channel logout tokens, and `at_hash` uses the digest for that algorithm. A custom `jwt.sign` callback receives the algorithm as `signingAlgorithm` in its third argument and must sign with it. Clients that omit the field keep the primary key.
+
 ## Authentication context
 
 To assert a stronger authentication class in `acr`, or the methods the user signed in with in `amr`, set `authenticationContext` with both fields:

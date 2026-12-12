@@ -1,6 +1,6 @@
 {
   "name": "@better-auth/oauth-provider",
-  "version": "1.8.0-beta.11",
+  "version": "1.8.0-beta.13",
   "description": "An oauth provider plugin for Better Auth",
   "type": "module",
   "license": "MIT",
@@ -74,6 +74,7 @@
     }
   },
   "dependencies": {
+    "@noble/hashes": "^2.2.0",
     "jose": "^6.2.3",
     "zod": "catalog:"
   },

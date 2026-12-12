@@ -1,6 +1,6 @@
 {
   "name": "@better-auth/passkey",
-  "version": "1.8.0-beta.11",
+  "version": "1.8.0-beta.13",
   "description": "Passkey plugin for Better Auth",
   "type": "module",
   "license": "MIT",
@@ -18,6 +18,9 @@
   ],
   "publishConfig": {
     "access": "public"
+  },
+  "engines": {
+    "node": ">=22.0.0"
   },
   "sideEffects": false,
   "scripts": {
@@ -58,8 +61,8 @@
     }
   },
   "dependencies": {
-    "@simplewebauthn/browser": "^13.3.0",
-    "@simplewebauthn/server": "^13.3.2",
+    "@simplewebauthn/browser": "^14.0.0",
+    "@simplewebauthn/server": "^14.1.0",
     "zod": "catalog:"
   },
   "devDependencies": {
