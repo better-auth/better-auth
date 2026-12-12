@@ -189,7 +189,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
       "apiKeyCookie": {
         "description": "API Key authentication via cookie",
         "in": "cookie",
-        "name": "apiKeyCookie",
+        "name": "better-auth.session_token",
         "type": "apiKey",
       },
       "bearerAuth": {
@@ -375,6 +375,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -544,11 +547,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -746,11 +745,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -915,6 +910,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           },
         },
         "security": [
+          {
+            "apiKeyCookie": [],
+          },
           {
             "bearerAuth": [],
           },
@@ -1123,6 +1121,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -1287,6 +1288,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -1444,6 +1448,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -1566,11 +1573,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -1736,6 +1739,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -1891,8 +1897,12 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
+          {},
         ],
         "tags": [
           "Default",
@@ -2054,8 +2064,12 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
+          {},
         ],
         "tags": [
           "Default",
@@ -2319,6 +2333,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -2482,6 +2499,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -2607,6 +2627,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           },
         },
         "security": [
+          {
+            "apiKeyCookie": [],
+          },
           {
             "bearerAuth": [],
           },
@@ -2738,11 +2761,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -2915,6 +2934,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -3067,11 +3089,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -3226,11 +3244,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -3373,11 +3387,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -3516,6 +3526,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           },
         },
         "security": [
+          {
+            "apiKeyCookie": [],
+          },
           {
             "bearerAuth": [],
           },
@@ -3667,6 +3680,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -3808,6 +3824,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           },
         },
         "security": [
+          {
+            "apiKeyCookie": [],
+          },
           {
             "bearerAuth": [],
           },
@@ -3961,11 +3980,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -4142,11 +4157,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -4442,11 +4453,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -4604,8 +4611,12 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
+          {},
         ],
         "tags": [
           "Default",
@@ -4843,11 +4854,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -4992,6 +4999,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -5135,6 +5145,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
           },
         },
         "security": [
+          {
+            "apiKeyCookie": [],
+          },
           {
             "bearerAuth": [],
           },
@@ -5292,6 +5305,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -5446,11 +5462,7 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
             "description": "Internal Server Error. This is a problem with the server that you cannot fix.",
           },
         },
-        "security": [
-          {
-            "bearerAuth": [],
-          },
-        ],
+        "security": [],
         "tags": [
           "Default",
         ],
@@ -5595,6 +5607,9 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
         },
         "security": [
           {
+            "apiKeyCookie": [],
+          },
+          {
             "bearerAuth": [],
           },
         ],
@@ -5607,6 +5622,8 @@ exports[`open-api > should generate OpenAPI schema > openAPISchema 1`] = `
   "security": [
     {
       "apiKeyCookie": [],
+    },
+    {
       "bearerAuth": [],
     },
   ],

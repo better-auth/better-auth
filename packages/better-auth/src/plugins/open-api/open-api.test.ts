@@ -2,7 +2,9 @@ import type { BetterAuthPlugin } from "@better-auth/core";
 import { describe, expect, it } from "vitest";
 import * as z from "zod";
 import { createAuthEndpoint } from "../../api";
+import { betterAuth } from "../../auth/full";
 import { getTestInstance } from "../../test-utils/test-instance";
+import { bearer } from "../bearer";
 import { emailOTP } from "../email-otp";
 import { phoneNumber } from "../phone-number";
 import { username } from "../username";
@@ -1199,6 +1201,289 @@ describe("open-api", async () => {
 		).toBeDefined();
 		expect(requestBodySchema.required).not.toContain("caughtOptional");
 		expect(requestBodySchema.required).not.toContain("preprocessedOptional");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13058
+	 */
+	describe("security and session cookie scheme", () => {
+		it("should use the resolved session cookie name in apiKeyCookie scheme", async () => {
+			const defaultSchema = await auth.api.generateOpenAPISchema();
+			expect(
+				defaultSchema.components.securitySchemes.apiKeyCookie,
+			).toMatchObject({
+				type: "apiKey",
+				in: "cookie",
+				name: "better-auth.session_token",
+			});
+
+			const { auth: authWithPrefix } = await getTestInstance(
+				{
+					plugins: [openAPI()],
+					advanced: {
+						cookiePrefix: "my-app",
+					},
+				},
+				{ disableTestUser: true },
+			);
+			const prefixSchema = await authWithPrefix.api.generateOpenAPISchema();
+			expect(prefixSchema.components.securitySchemes.apiKeyCookie.name).toBe(
+				"my-app.session_token",
+			);
+
+			const { auth: authWithSecureCookies } = await getTestInstance(
+				{
+					plugins: [openAPI()],
+					advanced: {
+						cookiePrefix: "my-app",
+						useSecureCookies: true,
+					},
+				},
+				{ disableTestUser: true },
+			);
+			const secureSchema =
+				await authWithSecureCookies.api.generateOpenAPISchema();
+			expect(secureSchema.components.securitySchemes.apiKeyCookie.name).toBe(
+				"__Secure-my-app.session_token",
+			);
+
+			const { auth: authWithCustomCookie } = await getTestInstance(
+				{
+					plugins: [openAPI()],
+					advanced: {
+						cookies: {
+							session_token: {
+								name: "custom_session",
+							},
+						},
+					},
+				},
+				{ disableTestUser: true },
+			);
+			const customCookieSchema =
+				await authWithCustomCookie.api.generateOpenAPISchema();
+			expect(
+				customCookieSchema.components.securitySchemes.apiKeyCookie.name,
+			).toBe("custom_session");
+		});
+
+		it("should emit cookie-only security and empty security for email sign-in/sign-up when bearer plugin is not enabled", async () => {
+			const cookieOnlyAuth = betterAuth({
+				baseURL: "http://localhost:3000",
+				secret: "better-auth-secret-that-is-long-enough-for-validation-test",
+				emailAndPassword: {
+					enabled: true,
+				},
+				plugins: [openAPI()],
+			});
+			const schema = await cookieOnlyAuth.api.generateOpenAPISchema();
+			const paths = schema.paths as Record<string, Path>;
+
+			expect(schema.components.securitySchemes.bearerAuth).toBeUndefined();
+			expect(schema.components.securitySchemes.OAuth2).toBeUndefined();
+			expect(schema.security).toEqual([{ apiKeyCookie: [] }]);
+
+			expect(paths["/sign-in/email"]?.post?.security).toEqual([]);
+			expect(paths["/sign-up/email"]?.post?.security).toEqual([]);
+
+			expect(paths["/get-session"]?.get?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{},
+			]);
+			expect(paths["/get-session"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{},
+			]);
+			expect(paths["/get-session"]?.get?.security).not.toBe(
+				paths["/get-session"]?.post?.security,
+			);
+			expect(paths["/sign-out"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{},
+			]);
+
+			expect(paths["/list-sessions"]?.get?.security).toEqual([
+				{ apiKeyCookie: [] },
+			]);
+			expect(paths["/update-user"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+			]);
+		});
+
+		it("should emit cookie-OR-bearer security when bearer plugin is enabled while keeping email sign-in/sign-up unauthenticated", async () => {
+			const bearerAuthInstance = betterAuth({
+				baseURL: "http://localhost:3000",
+				secret: "better-auth-secret-that-is-long-enough-for-validation-test",
+				emailAndPassword: {
+					enabled: true,
+				},
+				plugins: [openAPI(), bearer()],
+			});
+			const schema = await bearerAuthInstance.api.generateOpenAPISchema();
+			const paths = schema.paths as Record<string, Path>;
+
+			expect(schema.components.securitySchemes.bearerAuth).toMatchObject({
+				type: "http",
+				scheme: "bearer",
+			});
+			expect(schema.security).toEqual([
+				{ apiKeyCookie: [] },
+				{ bearerAuth: [] },
+			]);
+
+			expect(paths["/sign-in/email"]?.post?.security).toEqual([]);
+			expect(paths["/sign-up/email"]?.post?.security).toEqual([]);
+
+			expect(paths["/get-session"]?.get?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{ bearerAuth: [] },
+				{},
+			]);
+			expect(paths["/get-session"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{ bearerAuth: [] },
+				{},
+			]);
+			expect(paths["/sign-out"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{ bearerAuth: [] },
+				{},
+			]);
+
+			expect(paths["/list-sessions"]?.get?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{ bearerAuth: [] },
+			]);
+			expect(paths["/update-user"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{ bearerAuth: [] },
+			]);
+		});
+
+		it("should preserve explicit endpoint openapi security metadata", async () => {
+			const customSecurityPlugin = {
+				id: "custom-security-test",
+				endpoints: {
+					publicEndpoint: createAuthEndpoint(
+						"/test/public",
+						{
+							method: "GET",
+							metadata: {
+								openapi: {
+									// better-call's OpenAPI metadata type does not yet model `security`.
+									security: [],
+								} as Record<string, unknown>,
+							},
+						},
+						async () => ({ ok: true }),
+					),
+					bearerEndpoint: createAuthEndpoint(
+						"/test/bearer-only",
+						{
+							method: "GET",
+							metadata: {
+								openapi: {
+									security: [{ bearerAuth: [] }],
+								} as Record<string, unknown>,
+							},
+						},
+						async () => ({ ok: true }),
+					),
+					oauth2Endpoint: createAuthEndpoint(
+						"/test/oauth2-userinfo",
+						{
+							method: "GET",
+							metadata: {
+								openapi: {
+									security: [
+										{ bearerAuth: [] },
+										{ OAuth2: ["openid", "profile", "email"] },
+									],
+								} as Record<string, unknown>,
+							},
+						},
+						async () => ({ ok: true }),
+					),
+				},
+			} satisfies BetterAuthPlugin;
+
+			const authWithCustomSecurity = betterAuth({
+				baseURL: "http://localhost:3000",
+				secret: "better-auth-secret-that-is-long-enough-for-validation-test",
+				plugins: [openAPI(), customSecurityPlugin],
+			});
+			const schema = await authWithCustomSecurity.api.generateOpenAPISchema();
+			const paths = schema.paths as Record<string, Path>;
+
+			expect(paths["/test/public"]?.get?.security).toEqual([]);
+			expect(paths["/test/bearer-only"]?.get?.security).toEqual([
+				{ bearerAuth: [] },
+			]);
+			expect(paths["/test/oauth2-userinfo"]?.get?.security).toEqual([
+				{ bearerAuth: [] },
+				{ OAuth2: ["openid", "profile", "email"] },
+			]);
+			expect(schema.components.securitySchemes.bearerAuth).toMatchObject({
+				type: "http",
+				scheme: "bearer",
+			});
+			expect(schema.components.securitySchemes.OAuth2).toEqual({
+				type: "oauth2",
+				description: "OAuth 2.0 authentication",
+				flows: {
+					authorizationCode: {
+						authorizationUrl: "http://localhost:3000/api/auth/oauth2/authorize",
+						tokenUrl: "http://localhost:3000/api/auth/oauth2/token",
+						scopes: {
+							openid: "OpenID Connect scope",
+							profile: "Access to user profile information",
+							email: "Access to user email address",
+						},
+					},
+				},
+			});
+			expect(schema.security).toEqual([{ apiKeyCookie: [] }]);
+		});
+
+		it("should emit empty or optional security for unauthenticated built-in plugin endpoints while keeping authenticated plugin routes protected", async () => {
+			const pluginAuth = betterAuth({
+				baseURL: "http://localhost:3000",
+				secret: "better-auth-secret-that-is-long-enough-for-validation-test",
+				plugins: [
+					openAPI(),
+					emailOTP({
+						sendVerificationOTP: async () => {},
+					}),
+					phoneNumber({
+						sendOTP: async () => {},
+					}),
+					username(),
+				],
+			});
+			const schema = await pluginAuth.api.generateOpenAPISchema();
+			const paths = schema.paths as Record<string, Path>;
+
+			expect(paths["/email-otp/send-verification-otp"]?.post?.security).toEqual(
+				[],
+			);
+			expect(paths["/sign-in/email-otp"]?.post?.security).toEqual([]);
+			expect(paths["/email-otp/change-email"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+			]);
+			expect(paths["/email-otp/request-email-change"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+			]);
+
+			expect(paths["/sign-in/phone-number"]?.post?.security).toEqual([]);
+			expect(paths["/phone-number/send-otp"]?.post?.security).toEqual([]);
+			expect(paths["/phone-number/verify"]?.post?.security).toEqual([
+				{ apiKeyCookie: [] },
+				{},
+			]);
+
+			expect(paths["/sign-in/username"]?.post?.security).toEqual([]);
+			expect(paths["/is-username-available"]?.post?.security).toEqual([]);
+		});
 	});
 });
 
