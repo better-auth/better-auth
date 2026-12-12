@@ -277,6 +277,48 @@ describe("refresh() on an auth query", () => {
 		dispose();
 	});
 
+	it("shows a newer answer while its own request is still running", async () => {
+		let store: ReturnType<typeof createQuery>["store"] | undefined;
+		const slowRequest = Promise.withResolvers<void>();
+		const refetch = vi.fn<Refetch>(() => {
+			store?.set({ ...store.get(), isRefetching: true });
+			return slowRequest.promise;
+		});
+		const created = createQuery(
+			{ data: { id: "1" }, isPending: false },
+			refetch,
+		);
+		store = created.store;
+		const { query, dispose } = created;
+		expect(query()).toEqual({ id: "1" });
+		void refresh(query);
+		// `refresh()` re-runs the memo asynchronously; wait for its request.
+		await vi.waitFor(() => expect(refetch).toHaveBeenCalledTimes(1));
+		// A newer request (an organization switch) answers first.
+		store.set({ ...store.get(), data: { id: "3" }, isRefetching: false });
+		await expect.poll(() => query()).toEqual({ id: "3" });
+		slowRequest.resolve();
+		dispose();
+	});
+
+	// Defensive: the built-in refetch never rejects. Vitest also fails the run
+	// on an unhandled rejection, so this covers that the hold handles it too.
+	it("keeps following the atom when its refetch rejects", async () => {
+		const refetch = vi.fn<Refetch>(async () => {
+			throw new Error("network down");
+		});
+		const { store, query, dispose } = createQuery(
+			{ data: { id: "1" }, isPending: false },
+			refetch,
+		);
+		expect(query()).toEqual({ id: "1" });
+		await expect(refresh(query)).resolves.toEqual({ id: "1" });
+		store.set({ ...store.get(), data: { id: "2" } });
+		await settle();
+		expect(query()).toEqual({ id: "2" });
+		dispose();
+	});
+
 	it("sends no request when the query is first read", async () => {
 		const refetch = vi.fn<Refetch>(async () => {});
 		const { query, dispose } = createQuery(

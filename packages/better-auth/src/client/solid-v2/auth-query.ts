@@ -95,9 +95,11 @@ function authQuerySource<T>(
 ): FromSource<T | null> {
 	return (next, error) => {
 		// `refresh()`, or an `<Errored>` reset while the query is failed:
-		// re-request, and answer once that request settles instead of with the
-		// cached state.
+		// re-request, and hold back the cached state until the first settled
+		// answer after a request starts, even one a newer request (an
+		// organization switch) wrote.
 		let isHeld = isRefresh() || toOutcome(store.get()).kind === "error";
+		let hasRequestStarted = false;
 		let isClosed = false;
 		// Once the query has answered (data or `null`), a later failed request
 		// keeps showing that answer: only a failure before any answer reaches
@@ -124,21 +126,32 @@ function authQuerySource<T>(
 			}
 		};
 		if (isHeld) {
-			// `refetch()` always resolves, after the atom holds the result.
-			void store
-				.get()
-				.refetch()
-				.then(() => {
-					isHeld = false;
-					if (!isClosed) {
-						emit(store.get());
-					}
-				});
+			// Fallback for a request that never reports itself in flight. Also
+			// release on a rejection, so a misbehaving refetch cannot freeze the
+			// source.
+			const release = () => {
+				if (!isHeld) {
+					return;
+				}
+				isHeld = false;
+				if (!isClosed) {
+					emit(store.get());
+				}
+			};
+			void store.get().refetch().then(release, release);
 		}
 		const unsubscribe = store.subscribe((state) => {
-			if (!isHeld) {
-				emit(state);
+			if (isHeld) {
+				if (state.isRefetching) {
+					hasRequestStarted = true;
+					return;
+				}
+				if (!hasRequestStarted) {
+					return;
+				}
+				isHeld = false;
 			}
+			emit(state);
 		});
 		return () => {
 			isClosed = true;
