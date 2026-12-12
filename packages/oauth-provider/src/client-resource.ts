@@ -1,4 +1,9 @@
 import { BetterAuthError } from "@better-auth/core/error";
+import {
+	createJwksCache,
+	verifyAccessTokenRequestWithCache,
+	verifyBearerTokenWithCache,
+} from "@better-auth/core/oauth2/internal";
 import type {
 	ResourceRequestInput,
 	VerifyAccessTokenRequestOptions,
@@ -6,8 +11,6 @@ import type {
 import {
 	DPOP_SIGNING_ALGORITHMS,
 	requestToResourceInput,
-	verifyAccessTokenRequest,
-	verifyBearerToken,
 } from "better-auth/oauth2";
 import type {
 	BetterAuthClientPlugin,
@@ -35,6 +38,7 @@ export const oauthProviderResourceClient = <
 >(
 	auth?: T,
 ) => {
+	const jwksCache = createJwksCache();
 	let oauthProviderPlugin:
 		| ReturnType<typeof getOAuthProviderPlugin>
 		| undefined;
@@ -219,7 +223,11 @@ export const oauthProviderResourceClient = <
 								message: "missing authorization header",
 							});
 						}
-						return await verifyBearerToken(token, verifyOptions);
+						return await verifyBearerTokenWithCache(
+							token,
+							verifyOptions,
+							jwksCache,
+						);
 					} catch (error) {
 						const challenge = createResourceServerChallenge(
 							error,
@@ -255,9 +263,10 @@ export const oauthProviderResourceClient = <
 				): Promise<JWTPayload> => {
 					const verifyOptions = await resolveVerifyAccessTokenOptions(opts);
 					try {
-						return await verifyAccessTokenRequest(
+						return await verifyAccessTokenRequestWithCache(
 							toResourceRequestInput(request),
 							{ ...verifyOptions, dpop: await resolveDpopOptions(opts?.dpop) },
+							jwksCache,
 						);
 					} catch (error) {
 						const challenge = createResourceServerChallenge(

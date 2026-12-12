@@ -1,7 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { getJwksWithCache } from "@better-auth/core/oauth2/internal";
 import { createHash } from "@better-auth/utils/hash";
 import { isAPIError } from "better-auth/api";
-import { getJwks } from "better-auth/oauth2";
 import type { JWTPayload } from "jose";
 import {
 	createLocalJWKSet,
@@ -19,6 +19,7 @@ import type {
 } from "./types";
 import {
 	getJwksSource,
+	getOAuthProviderJwksCache,
 	getStoredToken,
 	JWT_ACCESS_TOKEN_TYPE,
 	tokenError,
@@ -69,7 +70,11 @@ async function verifyJwtAccessToken(
 	} catch {
 		return null;
 	}
-	const jwks = await getJwks(token, getJwksSource(ctx));
+	const jwks = await getJwksWithCache(
+		token,
+		getJwksSource(ctx),
+		getOAuthProviderJwksCache(ctx),
+	);
 	let payload: JWTPayload;
 	try {
 		// Do not pass jose's `audience` option: access-token audiences are

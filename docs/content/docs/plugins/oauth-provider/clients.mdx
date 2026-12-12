@@ -371,7 +371,7 @@ Each provider instance caches a `jwks_uri` key set for 5 minutes. If a refresh f
 
 A client discovery can extend the fallback for eligible transient failures with `jwksStaleIfError`. Values below 600 seconds keep the default 10-minute window. CIMD takes this setting from [`metadataStaleIfError`](/docs/plugins/cimd#transient-refresh-failures).
 
-Concurrent assertions can share a key-set fetch that started after they arrived. An assertion that names a missing key can trigger one extra fetch, subject to the [unknown-key cooldown](#rotating-jwks_uri-keys). If the refetch fails and the key is still missing, verification fails even when older keys can still verify other assertions.
+Each request that needs a key-set fetch performs it independently without sharing in-flight promises across requests, and overlapping fetches publish in start order so an older response cannot overwrite a newer set. An assertion that names a missing key can trigger one extra fetch, subject to the [unknown-key cooldown](#rotating-jwks_uri-keys). If the refetch fails and the key is still missing, verification fails even when older keys can still verify other assertions.
 
 The client sends `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and the signed `client_assertion` instead of a secret. The assertion is signed with `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, or `EdDSA`, and must contain:
 
@@ -405,7 +405,7 @@ Any key left out of the new set stops working at once. To roll a key without dow
 
 Better Auth caches a client's `jwks_uri` key set for 5 minutes. When an assertion names a key the cached set lacks, such as a `kid` the client published after the set was cached, Better Auth fetches the `jwks_uri` again and verifies against the new set ([OIDC Core §10.1.1](https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys)). It does this at most once every 60 seconds per cache entry, whether or not the fetch succeeds, so assertions that name keys the client never published add at most one fetch a minute on top of the regular cache refresh. Each provider instance has a cache of up to 500 key sets. Its entries are separate for managed clients and for each discovery. Evicting an entry also drops its cooldown.
 
-An assertion signed with a key missing from the cached key set, such as a newly published key, fails with `401 invalid_client` when another unknown-key fetch of the same `jwks_uri` started in the last 60 seconds, even if that fetch failed, unless a request has already cached a set that holds the key. The client can retry after the 60 seconds.
+An assertion signed with a key missing from the cached key set, such as a newly published key, fails with `401 invalid_client` when a fetch of the same `jwks_uri` started in the last 60 seconds, even if that fetch failed, unless a request has already cached a set that holds the key. The client can retry after the 60 seconds.
 
 To rotate without failed authentications, keep the `jwks_uri` reachable throughout, give every key a unique `kid`, and follow this order:
 

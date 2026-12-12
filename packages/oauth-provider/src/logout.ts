@@ -4,12 +4,12 @@ import {
 	getCurrentAdapter,
 	hasRequestState,
 } from "@better-auth/core/context";
+import { getJwksWithCache } from "@better-auth/core/oauth2/internal";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
 import { createHash } from "@better-auth/utils/hash";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
-import { getJwks } from "better-auth/oauth2";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import { resolveSigningKey, signJWT } from "better-auth/plugins";
 import type { Session } from "better-auth/types";
@@ -25,6 +25,7 @@ import {
 	getClient,
 	getJwksSource,
 	getJwtPlugin,
+	getOAuthProviderJwksCache,
 	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
@@ -907,7 +908,11 @@ async function verifyLogoutHint(
 				new TextDecoder().decode(verifiedPayload),
 			) as JWTPayload;
 		} else {
-			const jwks = await getJwks(hint, getJwksSource(ctx));
+			const jwks = await getJwksWithCache(
+				hint,
+				getJwksSource(ctx),
+				getOAuthProviderJwksCache(ctx),
+			);
 			const { payload: verifiedPayload } = await compactVerify(
 				hint,
 				createLocalJWKSet(jwks),

@@ -1,5 +1,7 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
+import type { JwksCache } from "@better-auth/core/oauth2/internal";
+import { createJwksCache } from "@better-auth/core/oauth2/internal";
 import { isLoopbackHost } from "@better-auth/core/utils/host";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
@@ -135,6 +137,17 @@ function readJwksInProcess(
 		jwksCacheKey: context.adapter,
 	};
 }
+
+/**
+ * Returns the bounded remote JWKS cache owned by the `oauthProvider` plugin's
+ * `init` context so `jwks.remoteUrl` lookups do not fall back to the process
+ * default cache.
+ */
+export const getOAuthProviderJwksCache = (
+	ctx: GenericEndpointContext,
+): JwksCache =>
+	(ctx.context as { oauthProviderJwksCache?: JwksCache })
+		.oauthProviderJwksCache ?? createJwksCache({ maxEntries: 1 });
 
 /**
  * Source of this server's signing keys, for verifying tokens it issued in an

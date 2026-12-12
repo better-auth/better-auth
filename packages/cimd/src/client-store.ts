@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { readBoundedResponseBody } from "@better-auth/core/oauth2/internal";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type {
 	OAuthClientMetadata,
@@ -126,61 +127,6 @@ function tooLargeError(): APIError {
 	);
 }
 
-async function readBodyWithLimit(
-	response: Response,
-	maximumBytes: number,
-	signal: AbortSignal,
-): Promise<string> {
-	const reader = response.body?.getReader();
-	if (!reader) {
-		const text = await response.text();
-		if (new TextEncoder().encode(text).byteLength > maximumBytes) {
-			throw tooLargeError();
-		}
-		return text;
-	}
-
-	const chunks: Uint8Array[] = [];
-	let byteLength = 0;
-	let rejectOnAbort: ((reason: Error) => void) | undefined;
-	const aborted = new Promise<never>((_resolve, reject) => {
-		rejectOnAbort = reject;
-	});
-	const abortRead = () => {
-		rejectOnAbort?.(new Error("Metadata document body read aborted"));
-		void reader.cancel().catch(() => {});
-	};
-	if (signal.aborted) {
-		abortRead();
-	} else {
-		signal.addEventListener("abort", abortRead, { once: true });
-	}
-
-	try {
-		while (true) {
-			const { done, value } = await Promise.race([reader.read(), aborted]);
-			if (done) break;
-			byteLength += value.byteLength;
-			if (byteLength > maximumBytes) {
-				await reader.cancel();
-				throw tooLargeError();
-			}
-			chunks.push(value);
-		}
-	} finally {
-		signal.removeEventListener("abort", abortRead);
-		reader.releaseLock();
-	}
-
-	const body = new Uint8Array(byteLength);
-	let offset = 0;
-	for (const chunk of chunks) {
-		body.set(chunk, offset);
-		offset += chunk.byteLength;
-	}
-	return new TextDecoder().decode(body);
-}
-
 function readResponseCacheHeaders(
 	headers: Headers,
 ): MetadataDocumentResponseCacheHeaders {
@@ -301,23 +247,14 @@ export async function fetchClientMetadataDocument(
 
 		let bodyText: string;
 		try {
-			const contentLength = response.headers.get("content-length");
-			if (contentLength) {
-				const declaredBytes = Number.parseInt(contentLength, 10);
-				if (
-					Number.isFinite(declaredBytes) &&
-					declaredBytes > MAX_RESPONSE_BYTES
-				) {
-					await response.body?.cancel();
-					throw tooLargeError();
-				}
-			}
-
-			bodyText = await readBodyWithLimit(
-				response,
-				MAX_RESPONSE_BYTES,
-				controller.signal,
-			);
+			bodyText = await readBoundedResponseBody(response, {
+				maxBytes: MAX_RESPONSE_BYTES,
+				signal: controller.signal,
+				createLimitError: tooLargeError,
+				abortMessage: "Metadata document body read aborted",
+				// Propagate cancellation failures so CIMD maps them to its fetch-failure error.
+				ignoreCancelError: false,
+			});
 		} catch (error) {
 			if (didTimeOut) {
 				const description = `Metadata document fetch timed out after ${FETCH_TIMEOUT_MS}ms`;

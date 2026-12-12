@@ -183,4 +183,155 @@ describe("resource client defaults with an origin-only baseURL", async () => {
 		const metadata = await actions.getProtectedResourceMetadata({ resource });
 		expect(metadata.authorization_servers).toEqual([issuer]);
 	});
+
+	it("isolates cached remote JWKS across resource client instances", async () => {
+		const { privateKey, publicKey } = await generateKeyPair("RS256", {
+			extractable: true,
+		});
+		const publicJwk = await exportJWK(publicKey);
+		const jwksUrl =
+			"https://isolated-resource-client.example.com/.well-known/jwks.json";
+		const tokenIssuer = "https://isolated-resource-client.example.com";
+		const fetchMock = vi.fn(async () =>
+			Response.json({
+				keys: [{ ...publicJwk, kid: "rc-key", alg: "RS256" }],
+			}),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const token = await new SignJWT({ scope: "read:posts" })
+			.setProtectedHeader({ alg: "RS256", kid: "rc-key" })
+			.setIssuer(tokenIssuer)
+			.setAudience(resource)
+			.setIssuedAt()
+			.setExpirationTime("2m")
+			.sign(privateKey);
+
+		const clientA = oauthProviderResourceClient().getActions();
+		const clientB = oauthProviderResourceClient().getActions();
+		const verifyOpts = {
+			jwksUrl,
+			verifyOptions: { audience: resource, issuer: tokenIssuer },
+		};
+
+		await expect(
+			clientA.verifyBearerToken(token, verifyOpts),
+		).resolves.toMatchObject({
+			iss: tokenIssuer,
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await expect(
+			clientA.verifyBearerToken(token, verifyOpts),
+		).resolves.toMatchObject({
+			iss: tokenIssuer,
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		await expect(
+			clientB.verifyBearerToken(token, verifyOpts),
+		).resolves.toMatchObject({
+			iss: tokenIssuer,
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("isolates plugin init-owned remoteUrl JWKS caches across oauthProvider instances", async () => {
+		const { privateKey, publicKey } = await generateKeyPair("RS256", {
+			extractable: true,
+		});
+		const publicJwk = await exportJWK(publicKey);
+		const remoteUrl =
+			"https://isolated-provider-jwks.example.com/.well-known/jwks.json";
+		const providerBase = "http://localhost:4125";
+		const providerIssuer = `${providerBase}/api/auth`;
+
+		const makeProviderInstance = () =>
+			getTestInstance({
+				baseURL: providerBase,
+				plugins: [
+					jwt({ jwks: { remoteUrl, keyPairConfig: { alg: "RS256" } } }),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						resources: [resource],
+						enforcePerClientResources: false,
+						scopes: ["read:posts"],
+						clientPrivileges: () => true,
+					}),
+				],
+			});
+
+		const instA = await makeProviderInstance();
+		const instB = await makeProviderInstance();
+
+		const setupClient = async (inst: typeof instA) => {
+			const { headers } = await inst.signInWithTestUser();
+			return inst.auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					token_endpoint_auth_method: "client_secret_post",
+					grant_types: ["client_credentials"],
+					client_credentials_scopes: ["read:posts"],
+				},
+			});
+		};
+		const clientA = await setupClient(instA);
+		const clientB = await setupClient(instB);
+
+		const fetchMock = vi.fn(async () =>
+			Response.json({
+				keys: [{ ...publicJwk, kid: "provider-key", alg: "RS256" }],
+			}),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const signAccessToken = (clientId: string) =>
+			new SignJWT({ azp: clientId, scope: "read:posts" })
+				.setProtectedHeader({
+					alg: "RS256",
+					kid: "provider-key",
+					typ: "at+jwt",
+				})
+				.setIssuer(providerIssuer)
+				.setAudience(resource)
+				.setIssuedAt()
+				.setExpirationTime("2m")
+				.sign(privateKey);
+
+		const tokenA = await signAccessToken(clientA.client_id);
+		const tokenB = await signAccessToken(clientB.client_id);
+
+		// First introspection on instance A populates instance A's init-owned cache.
+		const resA1 = await instA.auth.api.oauth2Introspect({
+			body: {
+				token: tokenA,
+				client_id: clientA.client_id,
+				client_secret: clientA.client_secret,
+			},
+		});
+		expect(resA1.active).toBe(true);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		// Second introspection on instance A hits instance A's cache.
+		const resA2 = await instA.auth.api.oauth2Introspect({
+			body: {
+				token: tokenA,
+				client_id: clientA.client_id,
+				client_secret: clientA.client_secret,
+			},
+		});
+		expect(resA2.active).toBe(true);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		// Instance B has its own init-owned cache and does not reuse instance A's or a process default cache.
+		const resB = await instB.auth.api.oauth2Introspect({
+			body: {
+				token: tokenB,
+				client_id: clientB.client_id,
+				client_secret: clientB.client_secret,
+			},
+		});
+		expect(resB.active).toBe(true);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
 });
