@@ -153,6 +153,9 @@ const RESERVED_SESSION_STORAGE_PREFIXES = [
 	"revoked-session-",
 	"pending-session-",
 	"verification:",
+	"verification-attempts:",
+	"verification-attempts-returned:",
+	"totp-used:",
 	"dpop-proof:",
 	"api-key:",
 ] as const;
@@ -612,23 +615,70 @@ export const createInternalAdapter = (
 		);
 	}
 
+	async function getCachedSessionForDeletion(token: string) {
+		// Keep IDs literal. safeJSONParse revives ISO-shaped IDs as dates.
+		const raw = await secondaryStorage?.get(token);
+		let cached: unknown = raw;
+		if (typeof raw === "string") {
+			try {
+				cached = JSON.parse(raw);
+			} catch {
+				return null;
+			}
+		}
+		const stored = cached as StoredSession | null;
+		const session = stored?.session;
+		if (
+			!session ||
+			readStoredToken(session.token, stored.tokenKey) !== token ||
+			!(
+				typeof session.expiresAt === "string" ||
+				typeof session.expiresAt === "number" ||
+				session.expiresAt instanceof Date
+			)
+		)
+			return null;
+		const expiresAt = new Date(session.expiresAt).getTime();
+		const userId: unknown = session.userId;
+		if (!Number.isFinite(expiresAt)) return null;
+		const { ownerKey } = stored;
+		if (
+			typeof ownerKey === "string" &&
+			ownerKey.startsWith(CACHED_OWNER_PREFIX)
+		) {
+			const parsed = await parseCachedSession(cached, token);
+			if (
+				!parsed ||
+				typeof parsed.session.userId !== "string" ||
+				ownerKey !== CACHED_OWNER_PREFIX + parsed.session.userId
+			)
+				return null;
+			return { userId: parsed.session.userId, expiresAt, exact: true };
+		}
+		if (typeof userId === "string") return { userId, expiresAt };
+		// Older records may have lost the literal ID before the read.
+		if (userId instanceof Date) return { userId: null, expiresAt };
+		return null;
+	}
+
 	async function deleteCachedSessions(tokens: string[]) {
 		if (!secondaryStorage) return;
 		const byUser = new Map<string, Set<string>>();
 		for (const token of new Set(tokens)) {
 			if (isReservedSessionStorageKey(token)) continue;
-			const cached = await getCachedSession(token);
-			const ttl = cached
-				? getSessionTTLSeconds(new Date(cached.session.expiresAt))
-				: 0;
+			const cached = await getCachedSessionForDeletion(token);
+			const ttl = cached ? getSessionTTLSeconds(cached.expiresAt) : 0;
 			await secondaryStorage.set(
 				tombstoneKey(token),
 				"1",
 				Math.max(revokedBeforeTTL, ttl),
 			);
-			await secondaryStorage.delete(token);
 			if (cached) {
-				const { userId } = cached.session;
+				const { userId } = cached;
+				// The key may have changed while the tombstone was being written.
+				const current = await getCachedSessionForDeletion(token);
+				if (current?.userId === userId) await secondaryStorage.delete(token);
+				if (userId === null) continue;
 				const removed = byUser.get(userId) ?? new Set<string>();
 				removed.add(token);
 				byUser.set(userId, removed);
@@ -675,7 +725,19 @@ export const createInternalAdapter = (
 				.map((session) => session.token)
 				.filter((token) => !isReservedSessionStorageKey(token)),
 		);
+		// Older refreshes could rewrite an ID as canonical ISO text. Keep
+		// indexed eviction only when the original spelling is ambiguous.
+		const revived = safeJSONParse<unknown>(JSON.stringify(userId));
+		const refreshedId = revived instanceof Date ? revived.toJSON() : userId;
 		for (const token of deletedTokens) {
+			const cached = await getCachedSessionForDeletion(token);
+			if (!cached) continue;
+			if (
+				cached.userId !== null &&
+				cached.userId !== userId &&
+				(cached.exact || cached.userId !== refreshedId)
+			)
+				continue;
 			await secondaryStorage.delete(token);
 		}
 
