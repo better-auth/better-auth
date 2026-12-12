@@ -4,6 +4,7 @@ export {
 } from "./adapter/get-id-field";
 export {
 	type BoundedDatabaseIndexDialect,
+	type DatabaseIdStrategy,
 	type DBTableIndexSource,
 	getDatabaseFieldIndexName,
 	getDatabaseIndexName,
@@ -12,6 +13,7 @@ export {
 	type ResolvedDBTableIndex,
 	resolveDatabaseSchemaIndexes,
 	resolveDatabaseTableIndexes,
+	withImplicitIdField,
 } from "./database-index";
 export { isUniqueViolation, isValueTooLong } from "./errors";
 export { getAuthTablesWithResolvedIndexes } from "./get-tables";
