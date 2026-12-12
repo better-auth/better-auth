@@ -85,6 +85,21 @@ type CachedSession = {
 	revocation?: RevocationGeneration | null;
 };
 
+const CACHED_OWNER_PREFIX = "user:";
+
+function serializeCachedSession(cached: CachedSession) {
+	const { userId } = cached.session;
+	if (!/^\d{4}-\d{2}-\d{2}T/.test(userId)) return JSON.stringify(cached);
+
+	// Some stores revive dates before returning the record. Keep the exact
+	// spelling outside the fields they convert, including during staging.
+	return JSON.stringify({
+		...cached,
+		user: cached.user?.id === userId ? cached.user : null,
+		ownerKey: CACHED_OWNER_PREFIX + userId,
+	});
+}
+
 type RevocationGeneration = { epoch: string; seq: number };
 type StoredRevocationGeneration = RevocationGeneration & { expiresAt: number };
 
@@ -237,11 +252,58 @@ export const createInternalAdapter = (
 		);
 	}
 
-	async function readCachedSession(key: string) {
-		const cached = safeJSONParse<CachedSession>(
-			await secondaryStorage?.get(key),
-		);
-		return cached?.session ? cached : null;
+	async function parseCachedSession(
+		raw: unknown,
+		token: string,
+	): Promise<CachedSession | null> {
+		const cached = safeJSONParse<CachedSession & { ownerKey?: unknown }>(raw);
+		if (cached?.session?.token !== token) return null;
+		const id: unknown = cached.session.userId;
+		if (!(id instanceof Date)) return cached;
+
+		const stored = (
+			typeof raw === "string" ? JSON.parse(raw) : raw
+		) as CachedSession;
+		const literal: unknown = stored.session.userId;
+		let userId: string;
+		if (
+			typeof cached.ownerKey === "string" &&
+			cached.ownerKey.startsWith(CACHED_OWNER_PREFIX)
+		) {
+			userId = cached.ownerKey.slice(CACHED_OWNER_PREFIX.length);
+		} else if (typeof literal === "string" && literal !== id.toJSON()) {
+			userId = literal;
+		} else {
+			// An older refresh may have rewritten a different ID as this exact
+			// ISO string. Only the session row can establish the original owner.
+			if (!options.session?.storeSessionInDatabase) return null;
+			const row = await (await getCurrentAdapter(adapter)).findOne<Session>({
+				model: "session",
+				where: [{ field: "token", value: token }],
+			});
+			if (
+				!rowMatchesExactly(row, { token }) ||
+				!getSessionTTLSeconds(new Date(row.expiresAt))
+			)
+				return null;
+			cached.session.userId = row.userId;
+			cached.user = null;
+			return cached;
+		}
+
+		const matches = (value: unknown) =>
+			value instanceof Date
+				? value.getTime() === Date.parse(userId)
+				: value === userId;
+		if (!matches(literal) || (stored.user && !matches(stored.user.id)))
+			return null;
+		cached.session.userId = userId;
+		if (cached.user) cached.user.id = userId;
+		return cached;
+	}
+
+	async function readCachedSession(key: string, token = key) {
+		return parseCachedSession(await secondaryStorage?.get(key), token);
 	}
 
 	async function getCachedSession(token: string) {
@@ -259,7 +321,11 @@ export const createInternalAdapter = (
 		const ttl = getSessionTTLSeconds(expiresAt, now);
 		if (!ttl) return false;
 
-		await secondaryStorage.set(session.token, JSON.stringify(cached), ttl);
+		await secondaryStorage.set(
+			session.token,
+			serializeCachedSession(cached),
+			ttl,
+		);
 		if (index) {
 			const references = await getActiveSessionReferences(session.userId);
 			await setActiveSessionReferences(
@@ -827,12 +893,9 @@ export const createInternalAdapter = (
 						continue;
 					seenTokens.add(token);
 
-					const data = await secondaryStorage.get(token);
-					if (!data) continue;
-
-					const cached = safeJSONParse<CachedSession>(data);
+					const cached = await readCachedSession(token);
 					if (
-						!cached?.session ||
+						cached?.session.userId !== userId ||
 						!getSessionTTLSeconds(new Date(cached.session.expiresAt), now) ||
 						(await isRevokedSession(cached))
 					) {
@@ -1065,7 +1128,7 @@ export const createInternalAdapter = (
 											)
 												return;
 											const cached = stage
-												? await readCachedSession(stageKey)
+												? await readCachedSession(stageKey, session.token)
 												: { session, user };
 											if (!cached) return;
 											await writeCachedSession(
@@ -1093,7 +1156,7 @@ export const createInternalAdapter = (
 								if (stage) {
 									await secondaryStorage.set(
 										stageKey,
-										JSON.stringify({ session, user }),
+										serializeCachedSession({ session, user }),
 										ttl,
 									);
 								}
@@ -1125,8 +1188,8 @@ export const createInternalAdapter = (
 					return null;
 				}
 				if (sessionStringified) {
-					const s = safeJSONParse<CachedSession>(sessionStringified);
-					if (s?.session?.token !== token) return null;
+					const s = await parseCachedSession(sessionStringified, token);
+					if (!s) return null;
 					const expiresAt = new Date(s.session.expiresAt);
 					const active = getSessionTTLSeconds(expiresAt) > 0;
 					if (
@@ -1222,8 +1285,8 @@ export const createInternalAdapter = (
 						}
 						continue;
 					}
-					const cached = safeJSONParse<CachedSession>(raw);
-					if (cached?.session?.token !== token) continue;
+					const cached = await parseCachedSession(raw, token);
+					if (!cached) continue;
 					const expiresAt = new Date(cached.session.expiresAt);
 					const active = getSessionTTLSeconds(expiresAt) > 0;
 					if (
