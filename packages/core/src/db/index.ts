@@ -11,6 +11,7 @@ export {
 	type RateLimit,
 	rateLimitSchema,
 } from "./schema/rate-limit";
+export { reservationTable } from "./schema/reservation";
 export {
 	type BaseSession,
 	type Session,

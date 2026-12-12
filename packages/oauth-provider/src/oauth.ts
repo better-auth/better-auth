@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
+import { reservationTable } from "@better-auth/core/db";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { DispatchContext } from "better-auth/api";
 import {
@@ -639,25 +640,6 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				throw new BetterAuthError(
 					"OAuth Provider requires `session.storeSessionInDatabase: true` when using secondaryStorage",
 				);
-			}
-
-			// A replayed rotation assertion would hand over a client's keys, so
-			// rotation needs the jti tombstone to be single-use. The memory adapter
-			// does not enforce primary keys, and "serial" ids replace the derived id.
-			// shortcut: lists the known built-in gaps only; replace with a core check
-			// when the FIXME(serial-derived-ids) in get-id-field.ts is resolved.
-			if (opts.allowClientKeyRotation) {
-				const gap =
-					ctx.adapter.id === "memory"
-						? "the memory adapter"
-						: ctx.options.advanced?.database?.generateId === "serial"
-							? '`advanced.database.generateId: "serial"`'
-							: undefined;
-				if (gap) {
-					throw new BetterAuthError(
-						`\`allowClientKeyRotation\` requires single-use client assertions, which ${gap} does not enforce`,
-					);
-				}
 			}
 
 			// Seed `oauthResource` rows from plugin config. A failure must not
@@ -1980,7 +1962,10 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		// `mergeSchema` applies overrides in place. Clone the package schema so
 		// one auth instance's custom model/field names cannot leak into another
 		// instance created in the same process.
-		schema: mergeSchema(structuredClone(schema), opts?.schema),
+		schema: {
+			...mergeSchema(structuredClone(schema), opts?.schema),
+			...reservationTable,
+		},
 		rateLimit: [
 			// Token endpoint - critical for preventing credential stuffing
 			...(opts.rateLimit?.token !== false

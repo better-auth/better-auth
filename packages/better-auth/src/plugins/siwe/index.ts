@@ -4,6 +4,7 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import { reservationTable } from "@better-auth/core/db";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { createPlaceholderEmail } from "@better-auth/core/utils/email";
 import * as z from "zod";
@@ -101,7 +102,10 @@ export const siwe = (options: SIWEPluginOptions) => {
 	return {
 		id: "siwe",
 		version: PACKAGE_VERSION,
-		schema: mergeSchema(schema, options?.schema) as WalletAddressSchema,
+		schema: {
+			...(mergeSchema(schema, options?.schema) as WalletAddressSchema),
+			...reservationTable,
+		},
 		endpoints: {
 			getSiweNonce: createSiweNonceEndpoint("/siwe/nonce"),
 			getNonce: createSiweNonceEndpoint("/siwe/get-nonce"),
@@ -319,14 +323,19 @@ export const siwe = (options: SIWEPluginOptions) => {
 							// separate authenticated link flow. Land on `next` after main->next sync.
 							let userEmail = walletEmail;
 							let emailClaimIdentifier: string | undefined;
+							const releaseEmailClaim = async () => {
+								if (!emailClaimIdentifier) return;
+								await ctx.context.internalAdapter
+									.releaseReservation(emailClaimIdentifier)
+									.catch(() => {});
+							};
 							if (!isAnon && normalizedEmail) {
 								const identifier = `siwe-email-claim-${normalizedEmail}`;
 								let reserved = false;
 								try {
 									reserved =
-										await ctx.context.internalAdapter.reserveVerificationValue({
-											identifier,
-											value: walletAddress,
+										await ctx.context.internalAdapter.acquireReservation({
+											key: identifier,
 											expiresAt: new Date(Date.now() + 60_000),
 										});
 								} catch {
@@ -337,17 +346,24 @@ export const siwe = (options: SIWEPluginOptions) => {
 								}
 								if (reserved) {
 									emailClaimIdentifier = identifier;
-									const existingUser =
-										await ctx.context.internalAdapter.findUserByEmail(
-											normalizedEmail,
-										);
+									const existingUser = await ctx.context.internalAdapter
+										.findUserByEmail(normalizedEmail)
+										.catch(async (error: unknown) => {
+											await releaseEmailClaim();
+											throw error;
+										});
 									if (!existingUser) {
 										userEmail = normalizedEmail;
 									}
 								}
 							}
 							const { name, avatar } =
-								(await options.ensLookup?.({ walletAddress })) ?? {};
+								(await options
+									.ensLookup?.({ walletAddress })
+									.catch(async (error: unknown) => {
+										await releaseEmailClaim();
+										throw error;
+									})) ?? {};
 							const createSIWEUser = (email: string) =>
 								runWithTransaction(ctx.context.adapter, async () => {
 									const createdUser =
@@ -408,11 +424,7 @@ export const siwe = (options: SIWEPluginOptions) => {
 								userEmail = walletEmail;
 								user = await createSIWEUser(userEmail);
 							} finally {
-								if (emailClaimIdentifier) {
-									await ctx.context.internalAdapter
-										.consumeVerificationValue(emailClaimIdentifier)
-										.catch(() => {});
-								}
+								await releaseEmailClaim();
 							}
 						} else {
 							// User exists, but check if this specific address/chain combo exists

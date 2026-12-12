@@ -43,14 +43,32 @@ function sign(clientId: string, key: TestKey, audience = rotateURL) {
 }
 
 async function setup(
-	testWith: "sqlite" | "postgres" = "sqlite",
+	testWith: "sqlite" | "postgres" | "memory" = "sqlite",
 	authBaseURL = baseURL,
+	generateId?: "serial" | "uuid",
 ) {
 	const trustedClients = new Set<string>();
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
 		{
+			...(testWith === "memory" && {
+				database: memoryAdapter({
+					account: [],
+					jwks: [],
+					oauthAccessToken: [],
+					oauthClient: [],
+					oauthClientResource: [],
+					oauthConsent: [],
+					oauthRefreshToken: [],
+					oauthResource: [],
+					reservation: [],
+					session: [],
+					user: [],
+					verification: [],
+				}),
+			}),
 			baseURL: authBaseURL,
 			trustedOrigins: ["https://trusted.example.com"],
+			advanced: generateId ? { database: { generateId } } : undefined,
 			plugins: [
 				jwt(),
 				oauthProvider({
@@ -61,7 +79,7 @@ async function setup(
 				}),
 			],
 		},
-		{ testWith },
+		{ testWith: testWith === "memory" ? "sqlite" : testWith },
 	);
 	const { headers } = await signInWithTestUser();
 	// The issuer is the audience every other client-authentication endpoint
@@ -380,42 +398,10 @@ describe("client key rotation with a trailing-slash baseURL", async () => {
 /**
  * A rotation assertion must be single-use: replaying a captured one while its
  * signing key is still current would hand the client's keys to whoever holds
- * it. The memory adapter does not enforce the primary key the jti tombstone
- * relies on, and `generateId: "serial"` replaces the tombstone's derived id.
+ * it. Database-generated ids once replaced the key that made it single-use.
  */
-describe("client key rotation without single-use assertions", () => {
-	const rotationEnabled = oauthProvider({
-		loginPage: "/login",
-		consentPage: "/consent",
-		allowClientKeyRotation: true,
-	});
-
-	it("refuses to start on the memory adapter", async () => {
-		await expect(
-			getTestInstance({
-				baseURL,
-				database: memoryAdapter({
-					account: [],
-					jwks: [],
-					oauthClient: [],
-					session: [],
-					user: [],
-					verification: [],
-				}),
-				plugins: [jwt(), rotationEnabled],
-			}),
-		).rejects.toThrow("single-use");
-	});
-
-	it('refuses to start with generateId: "serial"', async () => {
-		await expect(
-			getTestInstance({
-				baseURL,
-				advanced: { database: { generateId: "serial" } },
-				plugins: [jwt(), rotationEnabled],
-			}),
-		).rejects.toThrow("single-use");
-	});
+describe('client key rotation storage (generateId: "serial")', async () => {
+	storageCases(await setup("sqlite", baseURL, "serial"));
 });
 
 /** Cases that depend on how the database enforces keys and guarded writes. */
@@ -481,6 +467,10 @@ function storageCases(env: Awaited<ReturnType<typeof setup>>) {
 		expect(await authenticate(clientId, oldKey)).toBe(401);
 	});
 }
+
+describe("client key rotation storage (memory adapter)", async () => {
+	storageCases(await setup("memory"));
+});
 
 describe("client key rotation storage (postgres)", async () => {
 	storageCases(await setup("postgres"));

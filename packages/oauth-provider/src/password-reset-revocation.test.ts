@@ -28,7 +28,7 @@ function memoryTables() {
 			"jwks",
 			"oauthAccessToken",
 			"oauthClient",
-			"oauthClientAssertion",
+			"reservation",
 			"oauthClientResource",
 			"oauthConsent",
 			"oauthRefreshToken",

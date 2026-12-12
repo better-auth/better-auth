@@ -21,7 +21,7 @@ const createDatabase = () => ({
 	jwks: [] as Row[],
 	oauthAccessToken: [] as Row[],
 	oauthClient: [] as Row[],
-	oauthClientAssertion: [] as Row[],
+	reservation: [] as Row[],
 	oauthClientResource: [] as Row[],
 	oauthConsent: [] as Row[],
 	oauthRefreshToken: [] as Row[],

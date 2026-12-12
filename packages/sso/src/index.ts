@@ -1,3 +1,4 @@
+import { reservationTable } from "@better-auth/core/db";
 import type { AuthContext, BetterAuthPlugin, Verification } from "better-auth";
 import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { XMLValidator } from "fast-xml-parser";
@@ -469,6 +470,7 @@ export function sso<O extends SSOOptions>(
 			],
 		},
 		schema: {
+			...reservationTable,
 			ssoProvider: {
 				modelName:
 					options?.modelName ??

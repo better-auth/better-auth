@@ -2484,8 +2484,7 @@ describe("authenticateClient with an expected client", async () => {
 	it("rejects an assertion that names another client before consuming its jti", async () => {
 		const context = await auth.$context;
 		const countAssertions = async () =>
-			(await context.adapter.findMany({ model: "oauthClientAssertion" }))
-				.length;
+			(await context.adapter.findMany({ model: "reservation" })).length;
 		const before = await countAssertions();
 
 		const assertion = await new SignJWT({})

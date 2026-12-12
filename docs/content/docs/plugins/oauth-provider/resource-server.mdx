@@ -128,7 +128,7 @@ Signing keys are cached for five minutes. If a refetch after that fails or times
   For DPoP-bound tokens:
 
   * The proof is checked against `request.url`. A proxy in front of the API must forward the external scheme, host, and path.
-  * The replay store rejects a proof that was already used. The default store is in memory. It is safe only for a single instance. If your API runs on several instances or on serverless, pass a shared store, as below. The shared store records each proof where your auth instance keeps verification values: in [secondary storage](/docs/concepts/database#secondary-storage) when you configure it without `verification.storeInDatabase`, and otherwise in the database.
+  * The replay store rejects a proof that was already used. The default store is in memory. It is safe only for a single instance. If your API runs on several instances or on serverless, pass a shared store, as below. The shared store records each proof where your auth instance keeps verification values: in [secondary storage](/docs/concepts/database#secondary-storage) when you configure it without `verification.storeInDatabase`, and otherwise in the [`reservation` table](/docs/concepts/database#reservation). `oauthProvider()` adds that table; an auth instance without it must add `reservationTable` from `better-auth/db` to a plugin's `schema`.
 </Callout>
 
 ```ts title="api/posts.ts"

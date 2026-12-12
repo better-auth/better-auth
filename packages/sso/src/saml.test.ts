@@ -5212,83 +5212,141 @@ describe("SAML SSO - Size Limit Validation", () => {
 	});
 });
 
+function createSecondaryStorage() {
+	const entries = new Map<string, { value: string; expiresAt?: number }>();
+	const read = (key: string) => {
+		const entry = entries.get(key);
+		if (entry?.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+			entries.delete(key);
+			return undefined;
+		}
+		return entry;
+	};
+	return {
+		get: (key: string) => read(key)?.value ?? null,
+		set: (key: string, value: string, ttl?: number) => {
+			entries.set(key, {
+				value,
+				expiresAt: ttl ? Date.now() + ttl * 1000 : undefined,
+			});
+		},
+		delete: (key: string) => {
+			entries.delete(key);
+		},
+		getAndDelete: (key: string) => {
+			const value = read(key)?.value ?? null;
+			entries.delete(key);
+			return value;
+		},
+		increment: (key: string, ttl: number) => {
+			const entry = read(key);
+			const count = Number(entry?.value ?? 0) + 1;
+			entries.set(key, {
+				value: String(count),
+				expiresAt: entry?.expiresAt ?? Date.now() + ttl * 1000,
+			});
+			return count;
+		},
+		keys: () => [...entries.keys()],
+	};
+}
+
 describe("SAML SSO - Assertion Replay Protection", () => {
-	it("should reject replayed SAML assertion (same assertion submitted twice)", async () => {
-		const { auth, signInWithTestUser } = await getTestInstance({
-			plugins: [sso({ saml: { enableInResponseToValidation: false } })],
-		});
+	// Database-generated ids once replaced the key that recorded the assertion.
+	it.each([
+		{ name: "default ids", generateId: undefined, storage: undefined },
+		{ name: "serial ids", generateId: "serial" as const, storage: undefined },
+		{
+			name: "secondary storage",
+			generateId: undefined,
+			storage: createSecondaryStorage(),
+		},
+	])(
+		"should reject replayed SAML assertion (same assertion submitted twice) with $name",
+		async ({ generateId, storage }) => {
+			const { auth, signInWithTestUser } = await getTestInstance({
+				advanced: { database: { generateId } },
+				...(storage && { secondaryStorage: storage }),
+				plugins: [sso({ saml: { enableInResponseToValidation: false } })],
+			});
 
-		const { headers } = await signInWithTestUser();
+			const { headers } = await signInWithTestUser();
 
-		await auth.api.registerSSOProvider({
-			body: {
-				providerId: "replay-test-provider",
-				issuer: "http://localhost:8081",
-				domain: "http://localhost:8081",
-				samlConfig: {
-					entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
-					cert: certificate,
-					wantAssertionsSigned: false,
-					signatureAlgorithm: "sha256",
-					digestAlgorithm: "sha256",
-					idpMetadata: {
-						metadata: idpMetadata,
+			await auth.api.registerSSOProvider({
+				body: {
+					providerId: "replay-test-provider",
+					issuer: "http://localhost:8081",
+					domain: "http://localhost:8081",
+					samlConfig: {
+						entryPoint: "http://localhost:8081/api/sso/saml2/idp/post",
+						cert: certificate,
+						wantAssertionsSigned: false,
+						signatureAlgorithm: "sha256",
+						digestAlgorithm: "sha256",
+						idpMetadata: {
+							metadata: idpMetadata,
+						},
+						spMetadata: {
+							metadata: spMetadata,
+						},
+						identifierFormat:
+							"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
 					},
-					spMetadata: {
-						metadata: spMetadata,
-					},
-					identifierFormat:
-						"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
 				},
-			},
-			headers,
-		});
+				headers,
+			});
 
-		let samlResponse: any;
-		await betterFetch("http://localhost:8081/api/sso/saml2/idp/post", {
-			onSuccess: async (context) => {
-				samlResponse = await context.data;
-			},
-		});
-
-		const firstResponse = await auth.handler(
-			new Request(
-				"http://localhost:3000/api/auth/sso/saml2/sp/acs/replay-test-provider",
-				{
-					method: "POST",
-					headers: {
-						"Content-Type": "application/x-www-form-urlencoded",
-					},
-					body: new URLSearchParams({
-						SAMLResponse: samlResponse.samlResponse,
-					}),
+			let samlResponse: any;
+			await betterFetch("http://localhost:8081/api/sso/saml2/idp/post", {
+				onSuccess: async (context) => {
+					samlResponse = await context.data;
 				},
-			),
-		);
+			});
 
-		expect(firstResponse.status).toBe(302);
-		const firstLocation = firstResponse.headers.get("location") || "";
-		expect(firstLocation).not.toContain("error");
-
-		const replayResponse = await auth.handler(
-			new Request(
-				"http://localhost:3000/api/auth/sso/saml2/sp/acs/replay-test-provider",
-				{
-					method: "POST",
-					headers: {
-						"Content-Type": "application/x-www-form-urlencoded",
+			const firstResponse = await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/sso/saml2/sp/acs/replay-test-provider",
+					{
+						method: "POST",
+						headers: {
+							"Content-Type": "application/x-www-form-urlencoded",
+						},
+						body: new URLSearchParams({
+							SAMLResponse: samlResponse.samlResponse,
+						}),
 					},
-					body: new URLSearchParams({
-						SAMLResponse: samlResponse.samlResponse,
-					}),
-				},
-			),
-		);
+				),
+			);
 
-		expect(replayResponse.status).toBe(302);
-		const replayLocation = replayResponse.headers.get("location") || "";
-		expect(replayLocation).toContain("error=replay_detected");
-	});
+			expect(firstResponse.status).toBe(302);
+			const firstLocation = firstResponse.headers.get("location") || "";
+			expect(firstLocation).not.toContain("error");
+
+			const replayResponse = await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/sso/saml2/sp/acs/replay-test-provider",
+					{
+						method: "POST",
+						headers: {
+							"Content-Type": "application/x-www-form-urlencoded",
+						},
+						body: new URLSearchParams({
+							SAMLResponse: samlResponse.samlResponse,
+						}),
+					},
+				),
+			);
+
+			expect(replayResponse.status).toBe(302);
+			const replayLocation = replayResponse.headers.get("location") || "";
+			expect(replayLocation).toContain("error=replay_detected");
+			if (storage) {
+				expect(
+					storage.keys().filter((key) => key.startsWith("reservation:")),
+				).toHaveLength(1);
+			}
+		},
+	);
 
 	/**
 	 * A character reference spells the same attribute value, so the signature

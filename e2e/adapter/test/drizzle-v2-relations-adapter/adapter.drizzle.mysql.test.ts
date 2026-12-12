@@ -1,5 +1,8 @@
 import { drizzleAdapter } from "@better-auth/drizzle-adapter/relations-v2";
-import { testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import { drizzle } from "drizzle-orm/mysql2";
 import { createPool } from "mysql2/promise";
 import { assert } from "vitest";
@@ -69,6 +72,7 @@ const { execute } = await testAdapter({
 	prefixTests: "mysql",
 	tests: [
 		normalTestSuite(),
+		reservationTestSuite(),
 		transactionsTestSuite(),
 		authFlowTestSuite(),
 		numberIdTestSuite(),

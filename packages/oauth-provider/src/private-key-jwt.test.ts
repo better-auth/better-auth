@@ -1535,6 +1535,45 @@ describe("private_key_jwt authentication", async () => {
 	 * @see https://github.com/better-auth/better-auth/issues/12005
 	 * @see https://datatracker.ietf.org/doc/html/rfc7523#section-3
 	 */
+	/**
+	 * `exp` is a NumericDate, which may be fractional. The expiry check floors
+	 * the current time, so the jti must stay reserved until the next second.
+	 * @see https://datatracker.ietf.org/doc/html/rfc7519#section-2
+	 */
+	it("rejects a replayed jti whose fractional exp has passed but is still accepted", async () => {
+		const opts = {
+			loginPage: "/login",
+			consentPage: "/consent",
+		} satisfies OAuthOptions<Scope[]>;
+		const instance = await getTestInstance({
+			baseURL: authServerBaseUrl,
+			plugins: [jwt(), oauthProvider(opts)],
+		});
+		const ctx = {
+			context: await instance.auth.$context,
+		} as GenericEndpointContext;
+		const issuer = ctx.context.baseURL;
+		const second = Math.floor(Date.now() / 1000) + 10;
+		const consume = () =>
+			consumeClientAssertion(ctx, opts, {
+				namespace: "private_key_jwt:fractional-exp-client",
+				payload: { aud: issuer, exp: second + 0.5, jti: "fractional-exp-jti" },
+				acceptedAudiences: [issuer],
+			});
+
+		vi.useFakeTimers({ toFake: ["Date"], now: second * 1000 + 750 });
+		try {
+			await consume();
+			await expect(consume()).rejects.toMatchObject({
+				body: {
+					error_description: "client assertion jti has already been used",
+				},
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("keeps the jti tombstone until exp plus assertionClockTolerance", async () => {
 		const assertionClockTolerance = 30;
 		const opts = {
@@ -1563,7 +1602,7 @@ describe("private_key_jwt authentication", async () => {
 			acceptedAudiences: [issuer],
 		});
 		const rows = await ctx.context.adapter.findMany<{ expiresAt: Date }>({
-			model: "oauthClientAssertion",
+			model: "reservation",
 		});
 		expect(rows).toHaveLength(1);
 		expect(new Date(rows[0]!.expiresAt).getTime()).toBe(

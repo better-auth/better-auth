@@ -1,6 +1,10 @@
 import type { BetterAuthOptions, BetterAuthPlugin } from "@better-auth/core";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
-import { createTestSuite, testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	createTestSuite,
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import { getMigrations } from "better-auth/db/migration";
 import { Kysely, MysqlDialect } from "kysely";
 import { createPool } from "mysql2/promise";
@@ -141,6 +145,7 @@ const { execute } = await testAdapter({
 	prefixTests: "mysql",
 	tests: [
 		normalTestSuite(),
+		reservationTestSuite(),
 		transactionsTestSuite({ disableTests: { ALL: true } }),
 		authFlowTestSuite(),
 		emailLookupTestSuite(),

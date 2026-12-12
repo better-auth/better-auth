@@ -5,6 +5,7 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { SecondaryStorage } from "@better-auth/core/db";
+import { reservationTable } from "@better-auth/core/db";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
 import { NodeSqliteDialect } from "@better-auth/kysely-adapter/node-sqlite-dialect";
@@ -19,7 +20,6 @@ import {
 	onTestFinished,
 	vi,
 } from "vitest";
-import { prismaAdapter } from "../adapters/prisma-adapter";
 import { betterAuth } from "../auth/full";
 import { init } from "../context/init";
 import { getTestInstance } from "../test-utils/test-instance";
@@ -3020,242 +3020,336 @@ describe("internal adapter test", async () => {
 		});
 	});
 
-	describe("reserveVerificationValue", () => {
-		async function makeAdapter(overrides?: Partial<BetterAuthOptions>) {
+	describe("reservations", () => {
+		const reservingPlugin = {
+			id: "reserving-plugin",
+			schema: reservationTable,
+		} satisfies BetterAuthPlugin;
+
+		async function makeContext(overrides?: Partial<BetterAuthOptions>) {
+			const database = new DatabaseSync(":memory:");
 			const opts = {
-				database: new DatabaseSync(":memory:"),
+				database,
+				plugins: [reservingPlugin],
 				...overrides,
 			} satisfies BetterAuthOptions;
 			await (await getMigrations(opts)).runMigrations();
 			const ctx = await init(opts);
-			return ctx.internalAdapter;
+			return { ctx, database, adapter: ctx.internalAdapter };
 		}
 
-		it("returns true the first time and the row is findable", async () => {
-			const adapter = await makeAdapter();
+		const inOneMinute = () => new Date(Date.now() + 60_000);
 
-			const reserved = await adapter.reserveVerificationValue({
-				identifier: "reserve:fresh",
-				value: "jti-1",
-				expiresAt: new Date(Date.now() + 60_000),
-			});
-			expect(reserved).toBe(true);
+		it("stores a digest of the key, not the key or a verification row", async () => {
+			const { ctx, adapter } = await makeContext();
 
-			const found = await adapter.findVerificationValue("reserve:fresh");
-			expect(found).not.toBeNull();
-			expect(found!.value).toBe("jti-1");
-		});
-
-		it("returns false the second time for the same identifier", async () => {
-			const adapter = await makeAdapter();
-
-			const first = await adapter.reserveVerificationValue({
-				identifier: "reserve:once",
-				value: "jti-2",
-				expiresAt: new Date(Date.now() + 60_000),
-			});
-			expect(first).toBe(true);
-
-			const second = await adapter.reserveVerificationValue({
-				identifier: "reserve:once",
-				value: "jti-2-replay",
-				expiresAt: new Date(Date.now() + 60_000),
-			});
-			expect(second).toBe(false);
-		});
-
-		it("yields exactly one winner under concurrent reserve", async () => {
-			const adapter = await makeAdapter();
-
-			const results = await Promise.all([
-				adapter.reserveVerificationValue({
-					identifier: "reserve:race",
-					value: "jti-3",
-					expiresAt: new Date(Date.now() + 60_000),
+			expect(
+				await adapter.acquireReservation({
+					key: "dpop-proof:jti-1",
+					expiresAt: inOneMinute(),
 				}),
-				adapter.reserveVerificationValue({
-					identifier: "reserve:race",
-					value: "jti-3",
-					expiresAt: new Date(Date.now() + 60_000),
+			).toBe(true);
+
+			const rows = await ctx.adapter.findMany<{ key: string }>({
+				model: "reservation",
+			});
+			expect(rows).toHaveLength(1);
+			expect(rows[0]!.key).toMatch(/^[0-9a-f]{64}$/);
+			expect(
+				await ctx.adapter.findMany({ model: "verification" }),
+			).toHaveLength(0);
+		});
+
+		it("returns false for a held key and true for a different one", async () => {
+			const { adapter } = await makeContext();
+			const reserve = (key: string) =>
+				adapter.acquireReservation({ key, expiresAt: inOneMinute() });
+
+			expect(await reserve("reserve:once")).toBe(true);
+			expect(await reserve("reserve:once")).toBe(false);
+			expect(await reserve("reserve:other")).toBe(true);
+		});
+
+		it("keeps keys that differ only in case distinct", async () => {
+			const { adapter } = await makeContext();
+			const reserve = (key: string) =>
+				adapter.acquireReservation({ key, expiresAt: inOneMinute() });
+
+			expect(await reserve("saml-used-assertion:ID_abc")).toBe(true);
+			expect(await reserve("saml-used-assertion:ID_ABC")).toBe(true);
+		});
+
+		it("lets a new caller take a key whose reservation expired", async () => {
+			const { ctx, adapter } = await makeContext();
+
+			// The first acquire runs the throttled sweep, so the expired row below
+			// survives until the race reclaims it.
+			await adapter.acquireReservation({
+				key: "reserve:live",
+				expiresAt: inOneMinute(),
+			});
+			expect(
+				await adapter.acquireReservation({
+					key: "reserve:expired",
+					expiresAt: new Date(Date.now() - 1000),
 				}),
-			]);
+			).toBe(true);
+			expect(await adapter.hasReservation("reserve:expired")).toBe(false);
+			expect(await ctx.adapter.count({ model: "reservation" })).toBe(2);
 
-			expect(results.filter((r) => r === true)).toHaveLength(1);
-			expect(results.filter((r) => r === false)).toHaveLength(1);
+			const results = await Promise.all(
+				Array.from({ length: 5 }, () =>
+					adapter.acquireReservation({
+						key: "reserve:expired",
+						expiresAt: inOneMinute(),
+					}),
+				),
+			);
+			expect(results.filter(Boolean)).toHaveLength(1);
+			expect(await adapter.hasReservation("reserve:expired")).toBe(true);
 		});
 
-		it("reserves independently across different identifiers", async () => {
-			const adapter = await makeAdapter();
-
-			const first = await adapter.reserveVerificationValue({
-				identifier: "reserve:independent-a",
-				value: "jti-a",
-				expiresAt: new Date(Date.now() + 60_000),
+		it("lets a caller that finds an expired row already reclaimed retry", async () => {
+			const { ctx, adapter } = await makeContext();
+			await adapter.acquireReservation({
+				key: "reserve:live",
+				expiresAt: inOneMinute(),
 			});
-			const second = await adapter.reserveVerificationValue({
-				identifier: "reserve:independent-b",
-				value: "jti-b",
-				expiresAt: new Date(Date.now() + 60_000),
+			await adapter.acquireReservation({
+				key: "reserve:handoff",
+				expiresAt: new Date(Date.now() - 1000),
 			});
+			// Both inserts hit the expired row first. Then the caller that reclaims
+			// it waits until the other has found nothing to reclaim and no holder.
+			const create = ctx.adapter.create.bind(ctx.adapter);
+			const deleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
+			let failedInserts = 0;
+			let bothInsertsFailed!: () => void;
+			const insertsFailed = new Promise<void>((resolve) => {
+				bothInsertsFailed = resolve;
+			});
+			let releaseReclaimer!: () => void;
+			const reclaimerHeld = new Promise<void>((resolve) => {
+				releaseReclaimer = resolve;
+			});
+			const createSpy = vi
+				.spyOn(ctx.adapter, "create")
+				.mockImplementation(async (args) => {
+					try {
+						return await create(args);
+					} catch (error) {
+						if (++failedInserts === 2) bothInsertsFailed();
+						throw error;
+					}
+				});
+			const deleteSpy = vi
+				.spyOn(ctx.adapter, "deleteMany")
+				.mockImplementation(async (args) => {
+					await insertsFailed;
+					const deleted = await deleteMany(args);
+					if (deleted > 0) await reclaimerHeld;
+					else setTimeout(releaseReclaimer, 20);
+					return deleted;
+				});
 
-			expect(first).toBe(true);
-			expect(second).toBe(true);
+			const results = await Promise.all(
+				Array.from({ length: 2 }, () =>
+					adapter.acquireReservation({
+						key: "reserve:handoff",
+						expiresAt: inOneMinute(),
+					}),
+				),
+			);
+			createSpy.mockRestore();
+			deleteSpy.mockRestore();
+
+			expect(results.filter(Boolean)).toHaveLength(1);
+			expect(await adapter.hasReservation("reserve:handoff")).toBe(true);
 		});
 
-		it("fails closed when verification reservation is secondary-storage-only", async () => {
-			const adapter = await makeAdapter({
-				verification: { storeInDatabase: false },
-				secondaryStorage: createStringSecondaryStorage(new Map()),
+		it("surfaces a failed reclaim instead of treating the expired row as held", async () => {
+			const { ctx, adapter } = await makeContext();
+			await adapter.acquireReservation({
+				key: "reserve:live",
+				expiresAt: inOneMinute(),
 			});
+			await adapter.acquireReservation({
+				key: "reserve:stuck",
+				expiresAt: new Date(Date.now() - 1000),
+			});
+			const deleteSpy = vi
+				.spyOn(ctx.adapter, "deleteMany")
+				.mockRejectedValue(new Error("storage unavailable"));
+
+			const attempt = adapter.acquireReservation({
+				key: "reserve:stuck",
+				expiresAt: inOneMinute(),
+			});
+			await expect(attempt).rejects.toThrow();
+			expect(deleteSpy).toHaveBeenCalledTimes(2);
+			deleteSpy.mockRestore();
+		});
+
+		it("throws the insert error when the holder lookup also fails", async () => {
+			const { ctx, adapter } = await makeContext();
+			const insertError = new Error("reservation insert failed");
+			const createSpy = vi
+				.spyOn(ctx.adapter, "create")
+				.mockRejectedValue(insertError);
+			const findSpy = vi
+				.spyOn(ctx.adapter, "findOne")
+				.mockRejectedValue(new Error("reservation lookup failed"));
+			const deleteSpy = vi.spyOn(ctx.adapter, "deleteMany");
+
+			const attempt = adapter.acquireReservation({
+				key: "reserve:broken",
+				expiresAt: inOneMinute(),
+			});
+			await expect(attempt).rejects.toBe(insertError);
+			expect(createSpy).toHaveBeenCalledTimes(1);
+			expect(deleteSpy).toHaveBeenCalledTimes(1);
+			createSpy.mockRestore();
+			findSpy.mockRestore();
+			deleteSpy.mockRestore();
+		});
+
+		it("releases a reservation so the key can be reserved again", async () => {
+			const { adapter } = await makeContext();
+			const reserve = () =>
+				adapter.acquireReservation({
+					key: "lock:user-1",
+					expiresAt: inOneMinute(),
+				});
+
+			expect(await reserve()).toBe(true);
+			expect(await adapter.hasReservation("lock:user-1")).toBe(true);
+			await adapter.releaseReservation("lock:user-1");
+			expect(await adapter.hasReservation("lock:user-1")).toBe(false);
+			expect(await reserve()).toBe(true);
+		});
+
+		it("removes expired reservations when a new one is made", async () => {
+			const { ctx, adapter } = await makeContext();
+			await ctx.adapter.create({
+				model: "reservation",
+				data: {
+					key: "0".repeat(64),
+					expiresAt: new Date(Date.now() - 1000),
+				},
+			});
+
+			await adapter.acquireReservation({
+				key: "reserve:sweep",
+				expiresAt: inOneMinute(),
+			});
+
+			const rows = await ctx.adapter.findMany<{ key: string }>({
+				model: "reservation",
+			});
+			expect(rows.map((row) => row.key)).not.toContain("0".repeat(64));
+			expect(rows).toHaveLength(1);
+		});
+
+		it("propagates a storage failure instead of reporting the key as held", async () => {
+			const { adapter, database } = await makeContext();
+			database.exec("DROP TABLE reservation");
 
 			await expect(
-				adapter.reserveVerificationValue({
-					identifier: "reserve:secondary-only",
-					value: "jti-secondary",
-					expiresAt: new Date(Date.now() + 60_000),
+				adapter.acquireReservation({
+					key: "reserve:no-table",
+					expiresAt: inOneMinute(),
 				}),
-			).rejects.toThrow(/requires database-backed verification storage/);
+			).rejects.toThrow();
 		});
 
 		/**
-		 * Secondary-only verification is omitted from the adapter schema.
-		 * Encoding the reservation id looks that model up on adapters that
-		 * resolve it from the logical schema, so the refuse must run first
-		 * or the documented error is replaced.
-		 */
-		it("fails closed with the documented error when the adapter schema omits secondary-only verification", async () => {
-			const ctx = await init({
-				database: prismaAdapter({ $transaction: vi.fn() } as never, {
-					provider: "sqlite",
-				}),
-				secondaryStorage: createStringSecondaryStorage(new Map()),
-			});
-
-			await expect(
-				ctx.internalAdapter.reserveVerificationValue({
-					identifier: "reserve:schema-omits-verification",
-					value: "jti-secondary",
-					expiresAt: new Date(Date.now() + 60_000),
-				}),
-			).rejects.toThrow(/requires database-backed verification storage/);
-		});
-
-		/**
+		 * The database-generated, custom, and uuid id strategies each replaced or
+		 * reshaped the id a reservation was once keyed by.
+		 *
 		 * @see https://github.com/better-auth/better-auth/issues/10624
 		 */
-		describe("with configured id strategies", () => {
-			it("yields exactly one winner when ids are uuids", async () => {
-				const adapter = await makeAdapter({
-					advanced: { database: { generateId: "uuid" } },
-				});
-				const reserve = () =>
-					adapter.reserveVerificationValue({
-						identifier: "reserve:uuid-race",
-						value: "jti-uuid",
-						expiresAt: new Date(Date.now() + 60_000),
-					});
-
-				const results = await Promise.all([reserve(), reserve(), reserve()]);
-				expect(results.filter((r) => r === true)).toHaveLength(1);
-				expect(await reserve()).toBe(false);
+		it.each([
+			["the default ids", undefined],
+			['generateId: "uuid"', "uuid" as const],
+			['generateId: "serial"', "serial" as const],
+			["a custom generateId", () => crypto.randomUUID()],
+		])("yields exactly one winner with %s", async (_, generateId) => {
+			const { ctx, adapter } = await makeContext({
+				advanced: { database: { generateId } },
 			});
-
-			it("keeps reserving when ids are database-generated numbers", async () => {
-				const adapter = await makeAdapter({
-					advanced: { database: { generateId: "serial" } },
+			const reserve = () =>
+				adapter.acquireReservation({
+					key: "reserve:race",
+					expiresAt: inOneMinute(),
 				});
 
-				await expect(
-					adapter.reserveVerificationValue({
-						identifier: "reserve:serial",
-						value: "jti-serial",
-						expiresAt: new Date(Date.now() + 60_000),
-					}),
-				).resolves.toBe(true);
-			});
+			const results = await Promise.all(Array.from({ length: 5 }, reserve));
+
+			expect(results.filter(Boolean)).toHaveLength(1);
+			expect(await reserve()).toBe(false);
+			expect(await ctx.adapter.findMany({ model: "reservation" })).toHaveLength(
+				1,
+			);
 		});
-	});
 
-	describe("reserveVerificationValue", () => {
-		async function makeAdapter(overrides?: Partial<BetterAuthOptions>) {
-			const opts = {
+		it("adds the table only when a plugin declares it", async () => {
+			const withoutPlugin = await getMigrations({
 				database: new DatabaseSync(":memory:"),
-				...overrides,
-			} satisfies BetterAuthOptions;
-			await (await getMigrations(opts)).runMigrations();
-			const ctx = await init(opts);
-			return ctx.internalAdapter;
-		}
-
-		it("returns true the first time and the row is findable", async () => {
-			const adapter = await makeAdapter();
-
-			const reserved = await adapter.reserveVerificationValue({
-				identifier: "reserve:fresh",
-				value: "jti-1",
-				expiresAt: new Date(Date.now() + 60_000),
 			});
-			expect(reserved).toBe(true);
+			const withPlugin = await getMigrations({
+				database: new DatabaseSync(":memory:"),
+				plugins: [reservingPlugin],
+				reservation: { modelName: "auth_reservation" },
+			});
 
-			const found = await adapter.findVerificationValue("reserve:fresh");
-			expect(found).not.toBeNull();
-			expect(found!.value).toBe("jti-1");
+			expect(
+				withoutPlugin.toBeCreated.map((table) => table.table),
+			).not.toContain("reservation");
+			expect(withPlugin.toBeCreated.map((table) => table.table)).toContain(
+				"auth_reservation",
+			);
 		});
 
-		it("returns false the second time for the same identifier", async () => {
-			const adapter = await makeAdapter();
-
-			const first = await adapter.reserveVerificationValue({
-				identifier: "reserve:once",
-				value: "jti-2",
-				expiresAt: new Date(Date.now() + 60_000),
+		it("yields exactly one winner on the memory adapter", async () => {
+			const ctx = await init({
+				database: memoryAdapter({}),
+				plugins: [reservingPlugin],
 			});
-			expect(first).toBe(true);
+			const reserve = () =>
+				ctx.internalAdapter.acquireReservation({
+					key: "reserve:memory",
+					expiresAt: inOneMinute(),
+				});
 
-			const second = await adapter.reserveVerificationValue({
-				identifier: "reserve:once",
-				value: "jti-2-replay",
-				expiresAt: new Date(Date.now() + 60_000),
-			});
-			expect(second).toBe(false);
+			const results = await Promise.all(Array.from({ length: 5 }, reserve));
+
+			expect(results.filter(Boolean)).toHaveLength(1);
 		});
 
-		it("yields exactly one winner under concurrent reserve", async () => {
-			const adapter = await makeAdapter();
-
-			const results = await Promise.all([
-				adapter.reserveVerificationValue({
-					identifier: "reserve:race",
-					value: "jti-3",
-					expiresAt: new Date(Date.now() + 60_000),
-				}),
-				adapter.reserveVerificationValue({
-					identifier: "reserve:race",
-					value: "jti-3",
-					expiresAt: new Date(Date.now() + 60_000),
-				}),
-			]);
-
-			expect(results.filter((r) => r === true)).toHaveLength(1);
-			expect(results.filter((r) => r === false)).toHaveLength(1);
-		});
-
-		it("reserves independently across different identifiers", async () => {
-			const adapter = await makeAdapter();
-
-			const first = await adapter.reserveVerificationValue({
-				identifier: "reserve:independent-a",
-				value: "jti-a",
-				expiresAt: new Date(Date.now() + 60_000),
+		it("uses secondary storage when verification values live there", async () => {
+			const store = new Map<string, string>();
+			const ttls = new Map<string, number>();
+			const ctx = await init({
+				database: memoryAdapter({}),
+				secondaryStorage: createStringSecondaryStorage(store, ttls),
 			});
-			const second = await adapter.reserveVerificationValue({
-				identifier: "reserve:independent-b",
-				value: "jti-b",
-				expiresAt: new Date(Date.now() + 60_000),
-			});
+			const adapter = ctx.internalAdapter;
+			const reserve = () =>
+				adapter.acquireReservation({
+					key: "lock:secondary",
+					expiresAt: new Date(Date.now() + 30_000),
+				});
 
-			expect(first).toBe(true);
-			expect(second).toBe(true);
+			expect(await reserve()).toBe(true);
+			expect(await reserve()).toBe(false);
+			const [storedKey] = [...store.keys()];
+			expect(storedKey).toMatch(/^reservation:[0-9a-f]{64}$/);
+			expect(ttls.get(storedKey!)).toBe(30);
+			expect(await adapter.hasReservation("lock:secondary")).toBe(true);
+
+			await adapter.releaseReservation("lock:secondary");
+			expect(await adapter.hasReservation("lock:secondary")).toBe(false);
+			expect(await reserve()).toBe(true);
 		});
 	});
 });

@@ -20,6 +20,7 @@ Some areas change behavior or types. Use this table to choose the sections that 
 | Uses Better Auth at all                      | [Core](#core)                                                                             |
 | Uses social login, generic OAuth, or One Tap | [Social and generic OAuth sign-in](#social-and-generic-oauth-sign-in)                     |
 | Uses the phone number plugin                 | [Phone number](#phone-number)                                                             |
+| Uses magic link, email OTP, SIWE, or SSO     | [Schema changes](#schema-changes)                                                         |
 | Runs its own OAuth or OpenID provider        | [Schema changes](#schema-changes) and [As an identity provider](#as-an-identity-provider) |
 | Verifies access tokens as a resource server  | [Resource servers](#resource-servers)                                                     |
 | Uses the device authorization plugin         | [Device authorization](#device-authorization)                                             |
@@ -28,8 +29,10 @@ Some areas change behavior or types. Use this table to choose the sections that 
 
 ## Schema changes
 
-Only the OAuth provider plugins add columns in 1.8. Every `oauthProvider()` setup needs them, even when the feature that uses a column is off. Every new column is optional, so no data step is needed. Other projects can skip this section.
+Some plugins add a table or columns in 1.8. Every setup with one of these plugins needs them, even when the feature that uses a column is off. The new columns are optional and the new table starts empty, so no data step is needed. Other projects can skip this section.
 
+* `magicLink()`, `emailOTP()`, `siwe()`, `sso()`, `oauthProvider()`, and `mcp()` add the `reservation` table. With `secondaryStorage` and without `verification.storeInDatabase: true`, reservations live in secondary storage and the table is not created. See [Single-use checks use the `reservation` table](#single-use-checks-use-the-reservation-table).
+* `oauthProvider()` no longer uses the `oauthClientAssertion` table.
 * `oauthProvider()` adds:
   * `acr`, `amr`, and `grantId` on `oauthRefreshToken`
   * `act`, `grantId`, and `accessTokenClaims` on `oauthAccessToken`
@@ -40,7 +43,7 @@ Only the OAuth provider plugins add columns in 1.8. Every `oauthProvider()` setu
 Apply the schema, then deploy the 1.8 packages. With the built-in Kysely adapter, run `npx auth@latest migrate`. With Drizzle, Prisma, or a custom schema workflow, run `npx auth@latest generate`, review the output, and apply it with your migration tooling. MongoDB needs no migration.
 
 <Callout type="warn">
-  With the Kysely, Prisma, or Drizzle adapter, the default schema check fails every request until the new columns exist. With Prisma or Drizzle, a regenerated client or schema deployed before the migration fails every request that reads an OAuth client, token, or device code.
+  With the Kysely, Prisma, or Drizzle adapter, the default schema check fails every request until the new table and columns exist. With Prisma or Drizzle, a regenerated client or schema deployed before the migration fails every request that reads an OAuth client, token, or device code.
 </Callout>
 
 ***
@@ -98,6 +101,61 @@ A session created from an API key with `enableSessionForAPIKeys` is refused on t
 ### Expired verification rows are cleaned up on use
 
 Expired verification rows are now also deleted when a single-use value, such as a magic link, an OTP, or an issued nonce, is used. Before, cleanup ran only when a value was looked up. A lookup that finds an expired row deletes the expired rows for that identifier. Deleting every expired row runs at most once a minute per server instance, after a lookup or a consumed single-use value. `verification.disableCleanup` turns off every one of these deletes.
+
+### Single-use checks use the `reservation` table
+
+Some values must be accepted only once, even when several server instances receive them at the same moment. These include DPoP proofs, `private_key_jwt` client assertions, and SAML assertions. Better Auth now records each one in a `reservation` table. A unique index on its `key` column lets only the first request record a value. The table also holds short locks, such as the one SIWE takes while it creates a user for an email address.
+
+The table has three columns: `id`, a unique `key`, and an indexed `expiresAt`. Better Auth deletes expired rows at most once a minute per server instance. `verification.disableCleanup` does not affect these deletes. `magicLink()`, `emailOTP()`, `siwe()`, `sso()`, `oauthProvider()`, and `mcp()` add the table to your schema. Without one of these plugins, Better Auth creates no `reservation` table.
+
+When `secondaryStorage` holds verification values, reservations are kept there too, under `reservation:` keys, and the table is not used. Set `verification.storeInDatabase: true` to keep them in the database instead.
+
+**What to do:**
+
+1. If your app already has a table named `reservation`, give Better Auth's table another name with the new `reservation` option before you generate or migrate the schema:
+
+   ```ts title="auth.ts"
+   export const auth = betterAuth({
+     reservation: {
+       modelName: "auth_reservation",
+     },
+   });
+   ```
+
+2. Apply the schema before you deploy 1.8, as [Schema changes](#schema-changes) describes.
+
+3. Plan the switch between versions. A 1.7 instance and a 1.8 instance record used values in different places. A value that one of them accepted can then be accepted once more by the other until the value expires. To avoid this, stop every 1.7 instance, wait out these windows from the moment the last one stopped, and only then let a 1.8 instance take traffic:
+
+   * DPoP proofs: `proofMaxAgeSeconds` plus 6 seconds, which covers a proof dated up to 5 seconds ahead. That is 5 minutes and 6 seconds by default.
+   * `private_key_jwt` client assertions: `assertionMaxLifetime` plus twice `assertionClockTolerance`, rounded up to the next second. That is 5 minutes by default.
+   * SAML assertions: the longest assertion lifetime your IdPs issue, up to `NotOnOrAfter`, plus `saml.clockSkew` (default 5 minutes). Check your IdP's settings, because Better Auth does not cap `NotOnOrAfter`. An assertion without `NotOnOrAfter` is remembered for 15 minutes in either version, so no drain covers it. InResponseTo validation, which is on by default, still rejects a second use of a response to a sign-in that your app started.
+
+   If you run both versions side by side instead, these values can be accepted twice while both run and for these windows after. Locks are not shared between the versions either, so while both run, two requests can hold the same lock at once, such as the SIWE email claim. The same applies if you roll back from 1.8 to 1.7.
+
+4. After every instance runs 1.8, and once you no longer need to roll back to 1.7, you can drop the `oauthClientAssertion` table. 1.8 no longer reads it.
+
+If you call the internal adapter directly, `reserveVerificationValue` is replaced by three methods:
+
+* `acquireReservation({ key, expiresAt })` records a key and returns `true`, or returns `false` while an unexpired record for that key exists.
+* `releaseReservation(key)` deletes the record, so the key can be recorded again.
+* `hasReservation(key)` returns whether an unexpired record exists.
+
+Prefix each key with your plugin's name, because every plugin shares the table. A plugin that calls these methods must also add `reservationTable` from `better-auth/db` to its `schema`, so that `migrate` and `generate` create the table:
+
+```ts title="my-plugin.ts"
+import type { BetterAuthPlugin } from "better-auth";
+import { reservationTable } from "better-auth/db";
+
+export const myPlugin = () =>
+  ({
+    id: "my-plugin",
+    schema: reservationTable,
+  }) satisfies BetterAuthPlugin;
+```
+
+In `@better-auth/core/oauth2`, `DpopReplayReservations` and `DpopReplayAuthContext` now describe a source with `acquireReservation`. `createDpopReplayStore(await auth.$context)` works as before, but it now records proofs in the `reservation` table. If that auth instance has none of the plugins listed above, add `reservationTable` to a plugin's `schema` and migrate, or every DPoP request fails.
+
+If you set `verification.storeInDatabase: true` only so SAML sign-in would work with `secondaryStorage`, you can remove it. Reservations now work in secondary storage.
 
 ***
 
@@ -733,10 +791,10 @@ The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come 
 
 **What to do:**
 
-- Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
-- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
-- To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
-- Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
+* Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+* To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
+* To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
+* Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification
 

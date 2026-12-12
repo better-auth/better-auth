@@ -558,16 +558,15 @@ export const ssoProviderTableFields = [
 
 ### Verification records
 
-The plugin also writes short-lived records to the verification table, or to secondary storage when one is configured. `saml-used-assertion:` records always need the database; see [Assertion replay protection](/docs/plugins/sso/saml-security#assertion-replay-protection).
+The plugin also writes short-lived records to the verification table, or to secondary storage when one is configured. Used assertion IDs are reservations instead, kept in the [`reservation` table](/docs/concepts/database#reservation), or in secondary storage when verification values are kept there; see [Assertion replay protection](/docs/plugins/sso/saml-security#assertion-replay-protection).
 
-| Identifier prefix             | Stores                                                |
-| ----------------------------- | ----------------------------------------------------- |
-| `saml-authn-request:`         | AuthnRequest IDs for InResponseTo validation          |
-| `saml-used-assertion:`        | Assertion IDs already consumed, for replay protection |
-| `saml-session:`               | NameID and SessionIndex for Single Logout             |
-| `saml-session-by-id:`         | Lookup from a session ID to its SAML session record   |
-| `saml-logout-request:`        | LogoutRequest IDs for SP-initiated Single Logout      |
-| `_{tokenPrefix}-{providerId}` | Domain verification tokens                            |
+| Identifier prefix             | Stores                                              |
+| ----------------------------- | --------------------------------------------------- |
+| `saml-authn-request:`         | AuthnRequest IDs for InResponseTo validation        |
+| `saml-session:`               | NameID and SessionIndex for Single Logout           |
+| `saml-session-by-id:`         | Lookup from a session ID to its SAML session record |
+| `saml-logout-request:`        | LogoutRequest IDs for SP-initiated Single Logout    |
+| `_{tokenPrefix}-{providerId}` | Domain verification tokens                          |
 
 Expired rows can be deleted.
 

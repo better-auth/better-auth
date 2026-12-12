@@ -19,7 +19,7 @@ vi.mock("better-auth/oauth2", async (importOriginal) => {
 // These tests mock `verifyAccessTokenRequest`, so the replay store is never
 // exercised; the stub only needs to satisfy the context type.
 const internalAdapterStub = {
-	reserveVerificationValue: async () => true,
+	acquireReservation: async () => true,
 };
 
 const authWith = (baseURL: string, resolvedBaseURL: string) => ({

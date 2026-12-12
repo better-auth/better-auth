@@ -6,21 +6,18 @@ import { generateId as defaultGenerateId } from "../../utils/id";
 import type { BetterAuthDBSchema, DBFieldAttribute } from "../type";
 import { initGetDefaultModelName } from "./get-default-model-name";
 
-let warnedSerialDeterministicId = false;
-
 /**
  * Encodes a digest as a primary key that the configured
  * `advanced.database.generateId` strategy keeps when the record is created
  * with `forceAllowId`.
  *
- * Single-use records key their row by an id derived from the value they
- * guard, so a duplicate insert is the first-writer-wins gate. The id field
- * replaces a forced id that does not fit the strategy with a fresh one, which
- * would let every insert win. Under `"uuid"` the first 16 bytes are formatted
- * with version 5 and RFC 9562 variant bits, the shape the id field accepts.
- * Other string strategies get the base64url digest. Under `"serial"` the
- * base64url digest is still replaced by a database number, so the record is
- * not single use; this logs a warning once per process.
+ * A record keyed by an id derived from the value it holds makes a duplicate
+ * insert collide. The id field replaces a forced id that does not fit the
+ * strategy with a fresh one, which would let every insert succeed. Under
+ * `"uuid"` the first 16 bytes are formatted with version 5 and RFC 9562
+ * variant bits, the shape the id field accepts. Other string strategies get
+ * the base64url digest. A `"serial"` strategy cannot hold a derived id, so
+ * callers must not use one there.
  *
  * When the adapter reports an ObjectId id column for `model` (Prisma with
  * `@db.ObjectId`), the first 12 bytes become 24 hex characters, the only id
@@ -40,16 +37,6 @@ export function encodeDeterministicId(
 	},
 ): string {
 	const generateId = options.advanced?.database?.generateId;
-	if (generateId === "serial" && !warnedSerialDeterministicId) {
-		// FIXME(serial-derived-ids): a database-generated number cannot hold
-		// a derived id, so the id field replaces it and the insert no longer
-		// enforces single use. Reject "serial" here in a breaking release, or
-		// key these records by a unique column the id strategy does not own.
-		warnedSerialDeterministicId = true;
-		logger.warn(
-			'Single-use checks (such as SAML assertion IDs, DPoP proofs, and private_key_jwt assertions) need string ids and are not enforced with `advanced.database.generateId: "serial"`.',
-		);
-	}
 	const usesObjectIdKey = target?.adapter.options?.usesObjectIdKey;
 	if (typeof usesObjectIdKey === "function" && usesObjectIdKey(target?.model)) {
 		return hex.encode(digest.slice(0, 12));

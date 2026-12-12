@@ -523,66 +523,107 @@ describe("siwe", async () => {
 		);
 	});
 
-	it.each([
-		new Error(
-			"reserveVerificationValue requires database-backed verification storage. Set verification.storeInDatabase to true for flows that reserve verification values.",
-		),
-		new Error("reservation adapter unavailable"),
-	])(
-		"should keep wallet email fallback when email reservation fails with %s",
-		async (reservationError) => {
-			const { client, auth, sessionSetter } = await getTestInstance(
-				{
-					plugins: [
-						siwe({
-							domain,
-							anonymous: false,
-							async getNonce() {
-								return "A1b2C3d4E5f6G7h8J";
-							},
-							async verifyMessage({ signature }) {
-								return signature === "valid_signature";
-							},
-						}),
-					],
+	it("should keep wallet email fallback when email reservation fails", async () => {
+		const reservationError = new Error("reservation adapter unavailable");
+		const { client, auth, sessionSetter } = await getTestInstance(
+			{
+				plugins: [
+					siwe({
+						domain,
+						anonymous: false,
+						async getNonce() {
+							return "A1b2C3d4E5f6G7h8J";
+						},
+						async verifyMessage({ signature }) {
+							return signature === "valid_signature";
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [siweClient()],
 				},
-				{
-					clientOptions: {
-						plugins: [siweClient()],
-					},
-				},
+			},
+		);
+		const context = await auth.$context;
+		const acquireReservation = context.internalAdapter.acquireReservation;
+		context.internalAdapter.acquireReservation = async () => {
+			throw reservationError;
+		};
+		const headers = new Headers();
+
+		try {
+			await client.siwe.nonce();
+			const { data, error } = await client.siwe.verify({
+				message: siweMessage(),
+				signature: "valid_signature",
+				email: "user@example.com",
+				fetchOptions: { onSuccess: sessionSetter(headers) },
+			});
+
+			expect(error).toBeNull();
+			expect(data?.success).toBe(true);
+
+			const session = await client.getSession({ fetchOptions: { headers } });
+			expect(session.data?.user.email).not.toBe("user@example.com");
+			expect(session.data?.user.email).toBe(
+				`${walletAddress.toLowerCase()}@siwe.placeholder.invalid`,
 			);
-			const context = await auth.$context;
-			const reserveVerificationValue =
-				context.internalAdapter.reserveVerificationValue;
-			context.internalAdapter.reserveVerificationValue = async () => {
-				throw reservationError;
-			};
-			const headers = new Headers();
+		} finally {
+			context.internalAdapter.acquireReservation = acquireReservation;
+		}
+	});
 
-			try {
-				await client.siwe.nonce();
-				const { data, error } = await client.siwe.verify({
-					message: siweMessage(),
-					signature: "valid_signature",
-					email: "user@example.com",
-					fetchOptions: { onSuccess: sessionSetter(headers) },
-				});
+	it("should release the email claim when the ENS lookup fails", async () => {
+		const claimedEmail = "ens-failure@example.com";
+		const otherWallet = "0x0000000000000000000000000000000000000001";
+		const { client, db } = await getTestInstance(
+			{
+				plugins: [
+					siwe({
+						domain,
+						anonymous: false,
+						async getNonce() {
+							return NONCE;
+						},
+						async verifyMessage({ signature }) {
+							return signature === "valid_signature";
+						},
+						async ensLookup({ walletAddress: address }) {
+							if (address === walletAddress) {
+								throw new Error("ENS resolver unavailable");
+							}
+							return { name: "", avatar: "" };
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: { plugins: [siweClient()] },
+				disableTestUser: true,
+			},
+		);
 
-				expect(error).toBeNull();
-				expect(data?.success).toBe(true);
+		await client.siwe.nonce();
+		const failed = await client.siwe.verify({
+			message: siweMessage(),
+			signature: "valid_signature",
+			email: claimedEmail,
+		});
+		expect(failed.error).not.toBeNull();
 
-				const session = await client.getSession({ fetchOptions: { headers } });
-				expect(session.data?.user.email).not.toBe("user@example.com");
-				expect(session.data?.user.email).toBe(
-					`${walletAddress.toLowerCase()}@siwe.placeholder.invalid`,
-				);
-			} finally {
-				context.internalAdapter.reserveVerificationValue =
-					reserveVerificationValue;
-			}
-		},
-	);
+		// A held claim would push this sign-up onto its wallet email.
+		await client.siwe.nonce();
+		const { error } = await client.siwe.verify({
+			message: siweMessage({ address: otherWallet }),
+			signature: "valid_signature",
+			email: claimedEmail,
+		});
+		expect(error).toBeNull();
+		const users = await db.findMany<{ email: string }>({ model: "user" });
+		expect(users.map((user) => user.email)).toEqual([claimedEmail]);
+	});
 
 	it("should not leave a user behind when creating the SIWE account fails", async () => {
 		const { client, db } = await getTestInstance(

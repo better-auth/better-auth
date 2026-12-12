@@ -544,10 +544,10 @@ export async function processSAMLResponse(
 	});
 
 	// 14. Replay protection
-	// Reserve the assertion id atomically: the first caller writes the tombstone
-	// and proceeds, every later caller (including a concurrent submission) finds
-	// the row already present and is rejected. The deterministic primary key is
-	// the gate, so no separate find/expiry check is needed.
+	// Reserve the assertion id atomically: the first caller proceeds, and every
+	// later caller (including a concurrent submission) is rejected until
+	// NotOnOrAfter plus the clock skew, or for DEFAULT_ASSERTION_TTL_MS when the
+	// assertion has no NotOnOrAfter.
 	const issuer = idp.entityMeta.getEntityID();
 	const assertionId = extractAssertionId(samlBindingContent);
 
@@ -561,19 +561,10 @@ export async function processSAMLResponse(
 			? new Date(conditions.notOnOrAfter).getTime() + clockSkew
 			: Date.now() + constants.DEFAULT_ASSERTION_TTL_MS;
 
-		const reserved = await ctx.context.internalAdapter.reserveVerificationValue(
-			{
-				identifier: `${constants.USED_ASSERTION_KEY_PREFIX}${assertionId}`,
-				value: JSON.stringify({
-					assertionId,
-					issuer,
-					providerId,
-					usedAt: Date.now(),
-					expiresAt,
-				}),
-				expiresAt: new Date(expiresAt),
-			},
-		);
+		const reserved = await ctx.context.internalAdapter.acquireReservation({
+			key: `${constants.USED_ASSERTION_KEY_PREFIX}${assertionId}`,
+			expiresAt: new Date(expiresAt),
+		});
 
 		if (!reserved) {
 			ctx.context.logger.error(

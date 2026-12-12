@@ -1,6 +1,9 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
-import { testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import { getMigrations } from "better-auth/db/migration";
 import { Kysely, MssqlDialect } from "kysely";
 import * as Tarn from "tarn";
@@ -342,6 +345,7 @@ const { execute } = await testAdapter({
 				await showDB();
 			},
 		}),
+		reservationTestSuite(),
 		transactionsTestSuite({ disableTests: { ALL: true } }),
 		authFlowTestSuite({ showDB }),
 		emailLookupTestSuite(),

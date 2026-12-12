@@ -1,6 +1,10 @@
 import { logger } from "@better-auth/core/env";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
-import { createTestSuite, testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	createTestSuite,
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import type { BetterAuthOptions, Session, User } from "better-auth";
 import { MongoClient, ObjectId } from "mongodb";
 import { expect, vi } from "vitest";
@@ -251,6 +255,12 @@ const { execute } = await testAdapter({
 	runMigrations: async (betterAuthOptions) => {},
 	tests: [
 		normalTestSuite(),
+		reservationTestSuite({
+			// The MongoDB adapter rejects numeric ids.
+			disableTests: {
+				"acquireReservation - one winner among concurrent callers (serial ids)": true,
+			},
+		}),
 		authFlowTestSuite(),
 		transactionsTestSuite(),
 		joinsTestSuite(),

@@ -289,22 +289,35 @@ export interface InternalAdapter<
 	consumeVerificationValue(identifier: string): Promise<Verification | null>;
 
 	/**
-	 * First-writer-wins create keyed by a deterministic primary key derived from
-	 * `identifier`. Returns `true` when this caller created the row and `false`
-	 * when a row for the same identifier already existed.
+	 * Reserves `key` until `expiresAt`. Resolves `true` when this caller holds
+	 * the reservation and `false` when another caller already holds it.
 	 *
-	 * The dual of `consumeVerificationValue`: reserve races to create a marker
-	 * exactly once, where consume races to delete one exactly once. Use it for
-	 * replay tombstones (a SAML assertion id, a JWT `jti`) where the first caller
-	 * wins. The database path is atomic via the primary key. Secondary-storage-only
-	 * verification is not supported for reservation and runtime implementations
-	 * should fail closed unless verification is backed by the database.
+	 * Concurrent callers on every instance get exactly one `true` for the same
+	 * key. Use it for replay markers, such as a SAML assertion ID or a JWT
+	 * `jti`, and for short locks. Namespace the key by purpose, for example
+	 * `dpop-proof:<jti>`.
+	 *
+	 * Once `expiresAt` passes, the next caller can reserve the key again, so set
+	 * `expiresAt` no earlier than the point after which the guarded value is
+	 * rejected anyway.
+	 *
+	 * Reservations are stored where verification values are. The database
+	 * stores a SHA-256 digest of `key` under a unique index; secondary storage
+	 * uses its atomic `increment`.
 	 */
-	reserveVerificationValue(data: {
-		identifier: string;
-		value: string;
-		expiresAt: Date;
-	}): Promise<boolean>;
+	acquireReservation(data: { key: string; expiresAt: Date }): Promise<boolean>;
+
+	/**
+	 * Releases a reservation before it expires, so the key can be reserved
+	 * again. Only the caller that acquired the reservation should release it,
+	 * and only before its `expiresAt`.
+	 */
+	releaseReservation(key: string): Promise<void>;
+
+	/**
+	 * Whether `key` is reserved and its reservation has not expired.
+	 */
+	hasReservation(key: string): Promise<boolean>;
 
 	/**
 	 * Update the verification value stored under `identifier`. Resolves to

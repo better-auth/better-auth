@@ -5,6 +5,7 @@ import type {
 	JoinConfig,
 } from "@better-auth/core/db/adapter";
 import { createAdapterFactory } from "@better-auth/core/db/adapter";
+import { resolveDatabaseTableIndexes } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
 import {
 	insensitiveCompare,
@@ -14,6 +15,29 @@ import {
 	insensitiveNotIn,
 	insensitiveStartsWith,
 } from "./query-builders";
+
+/**
+ * Returns the columns of the first table-level unique index that `data`
+ * would duplicate. Checked and inserted without an `await` in between, so the
+ * check is atomic for the process.
+ */
+function findUniqueIndexConflict(
+	rows: any[],
+	data: Record<string, unknown>,
+	uniqueIndexes: string[][],
+): string[] | undefined {
+	return uniqueIndexes.find((columns) =>
+		rows.some((row) =>
+			columns.every((column) => isSameValue(row[column], data[column])),
+		),
+	);
+}
+
+function isSameValue(a: unknown, b: unknown): boolean {
+	if (a instanceof Date && b instanceof Date)
+		return a.getTime() === b.getTime();
+	return a === b;
+}
 
 export interface MemoryDB {
 	[key: string]: any[];
@@ -184,7 +208,25 @@ export const memoryAdapter = (
 					return result;
 				},
 			},
-			adapter: ({ getFieldName, getDefaultFieldName, options }) => {
+			adapter: ({ getFieldName, getDefaultFieldName, options, schema }) => {
+				const uniqueIndexColumns = new Map<string, string[][]>();
+				const getUniqueIndexColumns = (model: string, modelKey: string) => {
+					let columns = uniqueIndexColumns.get(model);
+					if (!columns) {
+						const table = schema[modelKey];
+						columns = table
+							? resolveDatabaseTableIndexes({
+									fields: table.fields,
+									indexes: table.indexes,
+									tableName: model,
+								})
+									.filter((index) => index.unique)
+									.map((index) => [...index.columns])
+							: [];
+						uniqueIndexColumns.set(model, columns);
+					}
+					return columns;
+				};
 				const applySortToRecords = (
 					records: any[],
 					sortBy: { field: string; direction: "asc" | "desc" } | undefined,
@@ -436,7 +478,20 @@ export const memoryAdapter = (
 					return Array.from(grouped.values());
 				}
 				return {
-					create: async ({ model, data }) => {
+					create: async ({ model, modelKey = model, data }) => {
+						const duplicate = findUniqueIndexConflict(
+							activeDb[model] ?? [],
+							data,
+							getUniqueIndexColumns(model, modelKey),
+						);
+						if (duplicate) {
+							throw Object.assign(
+								new Error(
+									`Unique constraint failed on ${model} (${duplicate.join(", ")})`,
+								),
+								{ code: "SQLITE_CONSTRAINT_UNIQUE" },
+							);
+						}
 						const useNumberId =
 							options.advanced?.database?.generateId === "serial";
 						if (useNumberId) {

@@ -178,6 +178,8 @@ parameters:
 
 **Returns** `Promise<T>`: the record that was inserted into the database.
 
+When a field or a table-level index is marked unique, `create` must throw instead of inserting a second record with the same value. Better Auth relies on this to accept a single-use value only once, for example in the [`reservation` table](/docs/concepts/database#reservation). Enforce it in the database, such as with a unique index, so that two concurrent inserts cannot both succeed.
+
 ```ts title="Example"
 create: async ({ model, data, select }) => {
   // Example of inserting data into the database.
@@ -458,6 +460,8 @@ execute();
 ```
 
 The `testAdapter` function handles the test lifecycle for you, including running migrations before tests and cleaning up all tables after tests complete.
+
+To check that concurrent reservations of the same key leave exactly one winner, which depends on `create` rejecting duplicate unique values, add `reservationTestSuite()` from the same package to `tests`.
 
 <Callout type="info">
   In v1.4, adapter tests used `runAdapterTest` and `runNumberIdAdapterTest` from `better-auth/adapters/test`. That export has been removed in v1.5. Use `@better-auth/test-utils/adapter` instead.

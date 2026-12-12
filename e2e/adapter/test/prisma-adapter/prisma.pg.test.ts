@@ -1,6 +1,9 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { prismaAdapter } from "@better-auth/prisma-adapter";
-import { testAdapter } from "@better-auth/test-utils/adapter";
+import {
+	reservationTestSuite,
+	testAdapter,
+} from "@better-auth/test-utils/adapter";
 import {
 	authFlowTestSuite,
 	caseInsensitiveTestSuite,
@@ -42,6 +45,7 @@ const { execute } = await testAdapter({
 	},
 	tests: [
 		normalTestSuite(),
+		reservationTestSuite(),
 		transactionsTestSuite(),
 		authFlowTestSuite(),
 		numberIdTestSuite(),

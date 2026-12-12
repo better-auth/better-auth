@@ -1,29 +1,20 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { BetterAuthError } from "@better-auth/core/error";
 import type { User } from "../types";
 
 const cleanupLockExpiresInMs = 5000;
 const cleanupLockWaitMs = 2000;
 const cleanupLockPollMs = 250;
 
-const cleanupLockIdentifier = (userId: string) =>
+const cleanupLockKey = (userId: string) =>
 	`revoke-unproven-account-access:${userId}`;
 
 async function waitForCleanupLock(
 	ctx: GenericEndpointContext,
-	identifier: string,
+	key: string,
 ): Promise<void> {
 	const deadline = Date.now() + cleanupLockWaitMs;
 	while (Date.now() < deadline) {
-		const lock =
-			await ctx.context.internalAdapter.findVerificationValue(identifier);
-		if (!lock) return;
-		if (lock.expiresAt <= new Date()) {
-			await ctx.context.internalAdapter.deleteVerificationByIdentifier(
-				identifier,
-			);
-			return;
-		}
+		if (!(await ctx.context.internalAdapter.hasReservation(key))) return;
 		await new Promise((resolve) => setTimeout(resolve, cleanupLockPollMs));
 	}
 }
@@ -46,24 +37,13 @@ export async function revokeUnprovenAccountAccess(
 	ctx: GenericEndpointContext,
 	userId: string,
 ): Promise<User | null> {
-	const lockIdentifier = cleanupLockIdentifier(userId);
-	const lockAcquired = await ctx.context.internalAdapter
-		.reserveVerificationValue({
-			identifier: lockIdentifier,
-			value: userId,
-			expiresAt: new Date(Date.now() + cleanupLockExpiresInMs),
-		})
-		.catch((error) => {
-			if (
-				error instanceof BetterAuthError &&
-				error.message.includes("requires database-backed verification storage")
-			) {
-				return true;
-			}
-			throw error;
-		});
+	const lockKey = cleanupLockKey(userId);
+	const lockAcquired = await ctx.context.internalAdapter.acquireReservation({
+		key: lockKey,
+		expiresAt: new Date(Date.now() + cleanupLockExpiresInMs),
+	});
 	if (!lockAcquired) {
-		await waitForCleanupLock(ctx, lockIdentifier);
+		await waitForCleanupLock(ctx, lockKey);
 		return ctx.context.internalAdapter.findUserById(userId);
 	}
 
@@ -84,7 +64,7 @@ export async function revokeUnprovenAccountAccess(
 		return updatedUser;
 	} finally {
 		await ctx.context.internalAdapter
-			.deleteVerificationByIdentifier(lockIdentifier)
+			.releaseReservation(lockKey)
 			.catch(() => {});
 	}
 }
