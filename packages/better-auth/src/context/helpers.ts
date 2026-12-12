@@ -13,7 +13,7 @@ import { defu } from "defu";
 import {
 	createCookieGetter,
 	getCookies,
-	isPerRequestSecureCookies,
+	resolvePerRequestSecureCookies,
 } from "../cookies";
 import { createInternalAdapter } from "../db";
 import { isPromise } from "../utils/is-promise";
@@ -308,15 +308,46 @@ export async function resolveRequestContext(
 		callbackRequest,
 	);
 
-	if (
-		ctx.options.advanced?.crossSubDomainCookies?.enabled ||
-		isPerRequestSecureCookies(ctx.options)
-	) {
-		resolved.authCookies = getCookies(resolved.options, source);
-		resolved.createAuthCookie = createCookieGetter(resolved.options, source);
+	if (ctx.options.advanced?.crossSubDomainCookies?.enabled) {
+		resolved.authCookies = getCookies(resolved.options);
+		resolved.createAuthCookie = createCookieGetter(resolved.options);
 	}
 
-	return resolved;
+	return applyPerRequestSecureCookies(resolved, source);
+}
+
+/**
+ * Per-call clone whose cookies follow the call's own request or headers.
+ *
+ * Both entry points that carry a request go through this: the HTTP handler and
+ * a direct `auth.api` call. Without it, an `http` sign-in made through
+ * `auth.api` would write the plain cookie while a later `getSession` over
+ * `https` looked for `__Secure-` and missed the session.
+ *
+ * The decision is resolved once and handed to the cookie builders as a
+ * boolean, so a function form runs exactly once per call rather than once per
+ * cookie built.
+ */
+export function applyPerRequestSecureCookies(
+	ctx: AuthContext,
+	source: Request | Headers | undefined,
+): AuthContext {
+	const secure = resolvePerRequestSecureCookies(ctx.options, source);
+	if (secure === undefined) {
+		return ctx;
+	}
+	const options: BetterAuthOptions = {
+		...ctx.options,
+		advanced: { ...ctx.options.advanced, useSecureCookies: secure },
+	};
+	const next = Object.create(
+		Object.getPrototypeOf(ctx),
+		Object.getOwnPropertyDescriptors(ctx),
+	) as AuthContext;
+	next.options = options;
+	next.authCookies = getCookies(options);
+	next.createAuthCookie = createCookieGetter(options);
+	return next;
 }
 
 export async function getAwaitableValue<T extends Record<string, any>>(
