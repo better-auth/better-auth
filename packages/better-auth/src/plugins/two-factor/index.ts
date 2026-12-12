@@ -108,14 +108,13 @@ async function readSignInTwoFactorState(
 			trustDeviceCookie,
 		};
 	}
-	// HMAC is valid; verify the server-side record
+	// Consuming the server-side record lets only one sign-in skip the second
+	// factor with it.
 	const verificationRecord =
-		await ctx.context.internalAdapter.findVerificationValue(trustIdentifier);
+		await ctx.context.internalAdapter.consumeVerificationValue(trustIdentifier);
 	return {
 		requiresTwoFactor:
-			!verificationRecord ||
-			verificationRecord.value !== data.user.id ||
-			!(verificationRecord.expiresAt > new Date()),
+			!verificationRecord || verificationRecord.value !== data.user.id,
 		trustDeviceCookie,
 	};
 }
@@ -523,10 +522,6 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							},
 						);
 						if (!requiresTwoFactor && trustDeviceCookie) {
-							const trustIdentifier = trustDeviceCookie.split("!")[1]!;
-							await ctx.context.internalAdapter.deleteVerificationByIdentifier(
-								trustIdentifier,
-							);
 							const newTrustIdentifier = `trust-device-${generateRandomString(32)}`;
 							const newToken = await createHMAC(
 								"SHA-256",
