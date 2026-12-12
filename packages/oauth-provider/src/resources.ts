@@ -537,7 +537,15 @@ async function assertClientLinkedToResources(
 		opts.schema?.oauthClientResource?.modelName ?? "oauthClientResource";
 	const links = await ctx.context.adapter.findMany<OAuthClientResource>({
 		model: modelName,
-		where: [{ field: "clientId", value: clientId }],
+		where: [
+			{ field: "clientId", value: clientId },
+			{
+				field: "resourceId",
+				operator: "in",
+				value: resources.map((resource) => resource.identifier),
+			},
+		],
+		limit: resources.length,
 	});
 	const linkedSet = new Set(links?.map((l) => l.resourceId) ?? []);
 	const unlinked = resources.filter(
