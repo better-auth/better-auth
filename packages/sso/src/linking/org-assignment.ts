@@ -1,4 +1,5 @@
 import type { GenericEndpointContext, OAuth2Tokens, User } from "better-auth";
+import { toCallbackProvider } from "../provider-view";
 import type { SSOOptions, SSOProvider } from "../types";
 import { domainMatches, parseProviderDomains } from "../utils";
 import type { NormalizedSSOProfile } from "./types";
@@ -17,6 +18,9 @@ export interface OrganizationProvisioningOptions {
 export interface AssignOrganizationFromProviderOptions {
 	user: User;
 	profile: NormalizedSSOProfile;
+	/**
+	 * The provider as `getRole` receives it, from `toCallbackProvider`.
+	 */
 	provider: SSOProvider<SSOOptions>;
 	token?: OAuth2Tokens;
 	provisioningOptions?: OrganizationProvisioningOptions;
@@ -171,7 +175,7 @@ async function assignOrganization(
 			return "no-target";
 		}
 		user = canonicalUser;
-		provider = selectedProvider;
+		provider = toCallbackProvider(selectedProvider);
 		organizationId = selectedProvider.organizationId;
 		userInfo = {};
 		token = undefined;
