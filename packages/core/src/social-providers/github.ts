@@ -142,19 +142,26 @@ export const github = (options: GithubOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await withOAuthTimeout(
-				options.timeout,
-				undefined,
-				(signal) =>
-					betterFetch<GithubProfile>("https://api.github.com/user", {
-						headers: {
-							"User-Agent": "better-auth",
-							authorization: `Bearer ${token.accessToken}`,
-						},
-						signal,
-					}),
-			);
-			if (error) {
+			let profile: GithubProfile | null = null;
+			try {
+				const { data, error } = await withOAuthTimeout(
+					options.timeout,
+					undefined,
+					(signal) =>
+						betterFetch<GithubProfile>("https://api.github.com/user", {
+							headers: {
+								"User-Agent": "better-auth",
+								authorization: `Bearer ${token.accessToken}`,
+							},
+							signal,
+						}),
+				);
+				if (error || !data) {
+					return null;
+				}
+				profile = data;
+			} catch (err) {
+				logger.warn("Failed to fetch GitHub user profile:", err);
 				return null;
 			}
 			let emails:
@@ -186,8 +193,9 @@ export const github = (options: GithubOptions) => {
 						}),
 				);
 				emails = emailsRes.data;
-			} catch {
+			} catch (err) {
 				// /user/emails is optional enrichment; keep profile sign-in working if it times out.
+				logger.warn("Failed to fetch GitHub user emails:", err);
 			}
 
 			if (!profile.email && emails) {
