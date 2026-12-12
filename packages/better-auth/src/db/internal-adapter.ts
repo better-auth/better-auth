@@ -884,7 +884,12 @@ export const createInternalAdapter = (
 							}
 							cachedSessions.push({
 								token: sessionToken,
-								session: { ...s.session, expiresAt },
+								session: {
+									...s.session,
+									expiresAt,
+									createdAt: new Date(s.session.createdAt),
+									updatedAt: new Date(s.session.updatedAt),
+								},
 								user: s.user,
 							});
 						} catch {

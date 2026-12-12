@@ -24,7 +24,36 @@ import { parseSessionOutput, parseUserOutput } from "../../db";
 import type { Prettify, Session, User } from "../../types";
 import { getDate } from "../../utils/date";
 import { isAPIError } from "../../utils/is-api-error";
+import type { SessionForRequest } from "../session-for-request";
+import { checkSessionForRequest } from "../session-for-request";
 import { getShouldSkipSessionRefresh } from "../state/should-session-refresh";
+
+export type { SessionForRequest };
+
+/**
+ * Resolves a session token presented by the caller for the current request.
+ * Use it wherever such a token is turned into the identity of the request
+ * outside `getSession`.
+ *
+ * - `accepted` carries the session and user: the session exists, has not
+ *   expired, and every plugin's `validateSession` accepts it.
+ * - `rejected`: a plugin rejects the session for this request. The session
+ *   stays valid, so do not delete it or treat it as gone.
+ * - `expired` carries the stored session and user: the session has expired,
+ *   so it must not authenticate the request. Plugins do not check it.
+ * - `missing`: no session exists for the token.
+ *
+ * A failed lookup or a `validateSession` that throws propagates the error.
+ */
+export async function findSessionForRequest(
+	ctx: GenericEndpointContext,
+	token: string,
+): Promise<SessionForRequest> {
+	return checkSessionForRequest(
+		ctx,
+		await ctx.context.internalAdapter.findSession(token),
+	);
+}
 
 export const getSession = <Option extends BetterAuthOptions>() =>
 	createAuthEndpoint(
@@ -171,6 +200,27 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					if (shouldExpireCookieCache) {
 						expireCookie(ctx, ctx.context.authCookies.sessionData);
 					} else {
+						// Rehydrate date fields from JSON strings
+						const hydrated = {
+							session: {
+								...session.session,
+								expiresAt: new Date(session.session.expiresAt),
+								createdAt: new Date(session.session.createdAt),
+								updatedAt: new Date(session.session.updatedAt),
+							},
+							user: {
+								...session.user,
+								createdAt: new Date(session.user.createdAt),
+								updatedAt: new Date(session.user.updatedAt),
+							},
+						};
+						if (
+							(await checkSessionForRequest(ctx, hydrated)).status !==
+							"accepted"
+						) {
+							ctx.context.session = null;
+							return ctx.json(null);
+						}
 						// Check if the cookie cache needs to be refreshed based on refreshCache
 						const cookieRefreshCache =
 							ctx.context.sessionConfig.cookieRefreshCache;
@@ -179,18 +229,14 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							// If refreshCache is disabled, return the session from cookie as-is
 							ctx.context.session = session;
 							// Parse session and user to ensure additionalFields are included
-							// Rehydrate date fields from JSON strings before parsing
-							const parsedSession = parseSessionOutput(ctx.context.options, {
-								...session.session,
-								expiresAt: new Date(session.session.expiresAt),
-								createdAt: new Date(session.session.createdAt),
-								updatedAt: new Date(session.session.updatedAt),
-							});
-							const parsedUser = parseUserOutput(ctx.context.options, {
-								...session.user,
-								createdAt: new Date(session.user.createdAt),
-								updatedAt: new Date(session.user.updatedAt),
-							});
+							const parsedSession = parseSessionOutput(
+								ctx.context.options,
+								hydrated.session,
+							);
+							const parsedUser = parseUserOutput(
+								ctx.context.options,
+								hydrated.user,
+							);
 							return ctx.json({
 								session: parsedSession,
 								user: parsedUser,
@@ -263,17 +309,14 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						}
 
 						// Parse session and user to ensure additionalFields are included
-						const parsedSession = parseSessionOutput(ctx.context.options, {
-							...session.session,
-							expiresAt: new Date(session.session.expiresAt),
-							createdAt: new Date(session.session.createdAt),
-							updatedAt: new Date(session.session.updatedAt),
-						});
-						const parsedUser = parseUserOutput(ctx.context.options, {
-							...session.user,
-							createdAt: new Date(session.user.createdAt),
-							updatedAt: new Date(session.user.updatedAt),
-						});
+						const parsedSession = parseSessionOutput(
+							ctx.context.options,
+							hydrated.session,
+						);
+						const parsedUser = parseUserOutput(
+							ctx.context.options,
+							hydrated.user,
+						);
 						ctx.context.session = {
 							session: parsedSession,
 							user: parsedUser,
@@ -303,6 +346,11 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							);
 						}
 					}
+					return ctx.json(null);
+				}
+				if (
+					(await checkSessionForRequest(ctx, session)).status !== "accepted"
+				) {
 					return ctx.json(null);
 				}
 				ctx.context.session = session;
@@ -734,6 +782,8 @@ export const revokeSession = createAuthEndpoint(
 	},
 	async (ctx) => {
 		const token = ctx.body.token;
+		// The caller's own accepted session authorizes revoking another session
+		// of the same user, so the target needs no plugin check.
 		const session = await ctx.context.internalAdapter.findSession(token);
 
 		if (session?.session.userId === ctx.context.session.user.id) {
