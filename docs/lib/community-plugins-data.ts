@@ -594,4 +594,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/agentregistrar.png",
 		},
 	},
+	{
+		name: "better-auth-rebac",
+		url: "https://github.com/JonasLaux/better-auth-rebac",
+		description:
+			"Type-safe relationship-based authorization for individual resources, with direct and team roles stored in one PostgreSQL table.",
+		author: {
+			name: "Jonas Laux",
+			github: "JonasLaux",
+			avatar: "https://github.com/JonasLaux.png",
+		},
+	},
 ];
