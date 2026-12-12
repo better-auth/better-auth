@@ -4,7 +4,7 @@
  * Drizzle 0.x names that data type `"string"`, and 1.x names it `"string ..."`,
  * for example `"string timestamp"`.
  */
-function isStringColumn(column: unknown): boolean {
+export function isStringColumn(column: unknown): boolean {
 	const dataType = (column as { dataType?: unknown } | undefined)?.dataType;
 	return typeof dataType === "string" && dataType.split(" ")[0] === "string";
 }

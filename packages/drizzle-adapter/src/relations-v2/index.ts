@@ -40,6 +40,11 @@ import {
 	getOneToOneRelationKey,
 } from "../join-relation-key";
 import {
+	fromDriverJsonOrArray,
+	resolveDrizzleColumn,
+	toDriverJsonOrArray,
+} from "../json-columns";
+import {
 	escapedLike,
 	escapeLikePattern,
 	insensitiveEq,
@@ -263,6 +268,22 @@ export interface DrizzleAdapterConfig {
 	 * @default undefined
 	 */
 	schemaName?: string | undefined;
+	/**
+	 * Override whether the adapter handles JSON serialization directly.
+	 * Defaults to `true` as Drizzle handles JSON-mode and native JSON columns across all supported providers.
+	 *
+	 * @default true
+	 * @see https://github.com/better-auth/better-auth/issues/8655
+	 */
+	supportsJSON?: boolean | undefined;
+	/**
+	 * Override whether the adapter handles array serialization directly.
+	 * Defaults to `true` as Drizzle handles JSON-mode arrays on SQLite/MySQL and native arrays on PostgreSQL.
+	 *
+	 * @default true
+	 * @see https://github.com/better-auth/better-auth/issues/7440
+	 */
+	supportsArrays?: boolean | undefined;
 }
 
 export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
@@ -1251,24 +1272,42 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			//   - MySQL: `json()` column (Drizzle stringifies the driver value).
 			//   - SQLite: `text(..., { mode: "json" })` column (Drizzle stringifies).
 			// If Better Auth also pre-stringified, the value would be JSON-encoded twice.
-			supportsJSON: true,
+			supportsJSON: config.supportsJSON ?? true,
 			// For SQLite and MySQL, the generated schema uses JSON-mode columns
 			// (`text({ mode: "json" })` / `json()`) which means Drizzle handles
 			// serialization. So we don't need to pre-stringify arrays (which would
 			// cause double-stringification). For PostgreSQL, native arrays are used.
 			// See: https://github.com/better-auth/better-auth/issues/7440
-			supportsArrays: true,
+			supportsArrays: config.supportsArrays ?? true,
 			customTransformInput: ({ data, fieldAttributes, model, field }) => {
-				if (fieldAttributes.type !== "date") return data;
 				const table =
 					config.schema?.[model] ??
 					db._?.relations?.[model]?.table ??
 					db._?.fullSchema?.[model];
-				return toDriverDate(data, table?.[field], config.provider);
+				const column = resolveDrizzleColumn(
+					table,
+					field,
+					fieldAttributes.fieldName,
+				);
+				if (fieldAttributes.type === "date") {
+					return toDriverDate(data, column, config.provider);
+				}
+				return toDriverJsonOrArray(data, column, fieldAttributes.type);
 			},
-			customTransformOutput: ({ data, fieldAttributes }) => {
-				if (fieldAttributes.type !== "date" || data == null) return data;
-				return fromDriverDate(data);
+			customTransformOutput: ({ data, fieldAttributes, model, field }) => {
+				if (fieldAttributes.type === "date") {
+					return data == null ? data : fromDriverDate(data);
+				}
+				const table =
+					config.schema?.[model] ??
+					db._?.relations?.[model]?.table ??
+					db._?.fullSchema?.[model];
+				const column = resolveDrizzleColumn(
+					table,
+					field,
+					fieldAttributes.fieldName,
+				);
+				return fromDriverJsonOrArray(data, column, fieldAttributes.type);
 			},
 			transaction:
 				(config.transaction ?? false)
