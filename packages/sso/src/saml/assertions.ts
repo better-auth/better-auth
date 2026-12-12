@@ -3,11 +3,13 @@ import { base64 } from "@better-auth/utils/base64";
 import type { Element as XMLElement } from "@xmldom/xmldom";
 import { DOMParser } from "@xmldom/xmldom";
 import { APIError } from "better-auth/api";
+import {
+	SAML_ASSERTION_NAMESPACE,
+	SAML_PROTOCOL_NAMESPACE,
+} from "../constants";
 import { saml } from "../samlify";
 import { countAllNodes, xmlParser } from "./parser";
 
-const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
-const SAML_PROTOCOL_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:protocol";
 const XML_SIGNATURE_NAMESPACE = "http://www.w3.org/2000/09/xmldsig#";
 
 export interface AssertionCounts {

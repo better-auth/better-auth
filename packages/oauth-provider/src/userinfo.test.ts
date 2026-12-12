@@ -12,7 +12,7 @@ import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { APIError } from "better-call";
 import { SignJWT } from "jose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
 import { createDpopKey, createDpopProof } from "./test-utils/dpop";
@@ -1067,6 +1067,47 @@ describe("oauth userinfo", async () => {
 		expect(userinfo.data?.email_verified).toBeUndefined();
 	});
 
+	/**
+	 * The default schema makes `user.name` NOT NULL, so a missing name only
+	 * reaches the provider from a store that allows it. The lookup is stubbed to
+	 * return that row.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/11193
+	 * @see https://datatracker.ietf.org/doc/html/rfc6750#section-2.1
+	 */
+	it("omits the name claims instead of failing when the user has no name", async () => {
+		const ctx = await auth.$context;
+		const tokens = await getTokens({
+			scopes: ["openid", "profile"],
+		});
+		expect(tokens.data?.access_token).toBeDefined();
+
+		const findUserById = ctx.internalAdapter.findUserById;
+		const spy = vi
+			.spyOn(ctx.internalAdapter, "findUserById")
+			.mockImplementation(async (userId) => {
+				const found = await findUserById(userId);
+				return found && { ...found, name: null as unknown as string };
+			});
+		try {
+			const userinfo = await client.$fetch<Record<string, string>>(
+				"/oauth2/userinfo",
+				{
+					headers: {
+						authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
+					},
+				},
+			);
+			expect(userinfo.error).toBeNull();
+			expect(userinfo.data?.sub).toBe(user.id);
+			expect(userinfo.data).not.toHaveProperty("name");
+			expect(userinfo.data).not.toHaveProperty("given_name");
+			expect(userinfo.data).not.toHaveProperty("family_name");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("should pass provide scoped user information - email only", async () => {
 		const tokens = await getTokens({
 			scopes: ["openid", "email"],
@@ -1088,6 +1129,58 @@ describe("oauth userinfo", async () => {
 		expect(userinfo.data?.name).toBeUndefined();
 		expect(userinfo.data?.given_name).toBeUndefined();
 		expect(userinfo.data?.family_name).toBeUndefined();
+	});
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse
+	 */
+	describe("empty profile values", () => {
+		async function userInfoFor(profile: { name: string; image: string }) {
+			const ctx = await auth.$context;
+			const original = { name: user.name, image: user.image ?? null };
+			await ctx.internalAdapter.updateUser(user.id, profile);
+			try {
+				const tokens = await getTokens({ scopes: ["openid", "profile"] });
+				const response = await client.$fetch<Record<string, unknown>>(
+					"/oauth2/userinfo",
+					{
+						headers: {
+							authorization: `Bearer ${tokens.data?.access_token ?? ""}`,
+						},
+					},
+				);
+				return response.data ?? {};
+			} finally {
+				await ctx.internalAdapter.updateUser(user.id, original);
+			}
+		}
+
+		it("omits an empty name and picture", async () => {
+			const claims = await userInfoFor({ name: "", image: "" });
+			expect(claims.sub).toBe(user.id);
+			expect(claims).not.toHaveProperty("name");
+			expect(claims).not.toHaveProperty("picture");
+			expect(claims).not.toHaveProperty("given_name");
+			expect(claims).not.toHaveProperty("family_name");
+		});
+
+		it("returns a non-empty name and picture", async () => {
+			const claims = await userInfoFor({
+				name: "Ada Lovelace",
+				image: "https://example.com/ada.png",
+			});
+			expect(claims).toMatchObject({
+				name: "Ada Lovelace",
+				picture: "https://example.com/ada.png",
+				given_name: "Ada",
+				family_name: "Lovelace",
+			});
+		});
+
+		it("leaves a whitespace-only name and picture unchanged", async () => {
+			const claims = await userInfoFor({ name: " ", image: " " });
+			expect(claims).toMatchObject({ name: " ", picture: " " });
+		});
 	});
 });
 

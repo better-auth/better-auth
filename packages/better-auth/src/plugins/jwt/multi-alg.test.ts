@@ -1,5 +1,6 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import type { JWTPayload } from "jose";
+import { decodeProtectedHeader, generateKeyPair } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { jwt } from ".";
@@ -429,7 +430,132 @@ describe("pinned-kid + signingAlgorithm against legacy null-alg rows", () => {
 				signingKeyId: legacy.id,
 				signingAlgorithm: "ES256",
 			}),
-		).rejects.toThrow(/inherits keyPairConfig\.alg/);
+		).rejects.toThrow(
+			'has alg "EdDSA" but signingAlgorithm was set to "ES256"',
+		);
+	});
+});
+
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
+
+describe("JWKs without a stored algorithm", () => {
+	it.for([
+		{ alg: "ES384", supported: true },
+		{ alg: "ML-DSA-65", supported: mlDsaSupported },
+	] as const)(
+		"publishes, signs, and verifies with $alg",
+		async ({ alg, supported }, { skip }) => {
+			skip(!supported, "Runtime does not support ML-DSA");
+			const options = { jwks: { disablePrivateKeyEncryption: true } };
+			const { auth } = await getTestInstance({ plugins: [jwt(options)] });
+			const ctx = asShim(await auth.$context);
+			const key = await provisionKey(ctx, { alg, persistAlg: false });
+
+			await expect(auth.api.getJwks()).resolves.toMatchObject({
+				keys: [{ kid: key.id, alg }],
+			});
+			const token = await signJWT(makeSignCtx(ctx), {
+				options,
+				payload: { sub: "u1" },
+				signingAlgorithm: alg,
+			});
+			expect(decodeProtectedHeader(token)).toMatchObject({ alg, kid: key.id });
+			await expect(
+				auth.api.verifyJWT({ body: { token } }),
+			).resolves.toMatchObject({
+				payload: { sub: "u1" },
+			});
+		},
+	);
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc8725#section-3.1
+ */
+describe("pre-1.7 keys keep their own algorithm", () => {
+	it.for([
+		{ legacyAlg: "EdDSA", configAlg: "ES256" },
+		{ legacyAlg: "ES256", configAlg: "EdDSA" },
+	] as const)(
+		"keeps a $legacyAlg key on its algorithm after keyPairConfig.alg changes to $configAlg",
+		async ({ legacyAlg, configAlg }) => {
+			const { auth } = await getTestInstance({
+				plugins: [
+					jwt({
+						jwks: {
+							disablePrivateKeyEncryption: true,
+							keyPairConfig: { alg: configAlg },
+						},
+					}),
+				],
+				logger: { level: "error" },
+			});
+			const ctx = asShim(await auth.$context);
+			const legacy = await provisionKey(ctx, {
+				alg: legacyAlg,
+				persistAlg: false,
+			});
+			const oldToken = await signJWT(makeSignCtx(ctx), {
+				options: {
+					jwks: {
+						disablePrivateKeyEncryption: true,
+						keyPairConfig: { alg: legacyAlg },
+					},
+				},
+				payload: { sub: "old" },
+			});
+
+			await expect(
+				auth.api.verifyJWT({ body: { token: oldToken } }),
+			).resolves.toMatchObject({ payload: { sub: "old" } });
+			const jwks = await auth.api.getJwks();
+			expect(jwks.keys.find((k) => k.kid === legacy.id)?.alg).toBe(legacyAlg);
+			const { token } = await auth.api.signJWT({
+				body: { payload: { sub: "new" } },
+			});
+			expect(decodeProtectedHeader(token)).toMatchObject({
+				alg: legacyAlg,
+				kid: legacy.id,
+			});
+			await expect(
+				auth.api.verifyJWT({ body: { token } }),
+			).resolves.toMatchObject({ payload: { sub: "new" } });
+		},
+	);
+
+	it("keeps a pre-1.7 RSA key on keyPairConfig.alg", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [
+				jwt({
+					jwks: {
+						disablePrivateKeyEncryption: true,
+						keyPairConfig: { alg: "PS256" },
+					},
+				}),
+			],
+			logger: { level: "error" },
+		});
+		const ctx = asShim(await auth.$context);
+		const legacy = await provisionKey(ctx, {
+			alg: "RS256",
+			persistAlg: false,
+		});
+
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+		expect(decodeProtectedHeader(token)).toMatchObject({
+			alg: "PS256",
+			kid: legacy.id,
+		});
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "u1" } });
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys).toMatchObject([{ kid: legacy.id, alg: "PS256" }]);
 	});
 });
 

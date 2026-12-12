@@ -1,7 +1,6 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
-import { getAuthoritativeSessionFromCtx } from "better-auth/api";
 import type {
 	DeviceAuthorizationGrant,
 	DeviceAuthorizationPluginOptions,
@@ -13,9 +12,10 @@ import {
 	decideDeviceCode,
 	deviceAuthorization,
 	findDeviceCodeByUserCode,
-	redeemDeviceCode,
+	prepareDeviceCodeRedemption,
 } from "better-auth/plugins/device-authorization";
 import * as z from "zod";
+import { normalizeClientAuthenticationParameters } from "./client-authentication";
 import { extendOAuthProvider } from "./extensions";
 import { resolveResourcePolicy } from "./resources";
 import { checkDpopProofBeforeConsume, getOAuthProviderApi } from "./token";
@@ -28,10 +28,11 @@ import type {
 import type { Confirmation } from "./types/oauth";
 import { ResourceUriSchema } from "./types/zod";
 import {
+	assertConsentStillCovers,
+	BASIC_CHALLENGE,
 	getAuthEndpointUrl,
 	getClient,
 	getOAuthProviderPlugin,
-	normalizeClientAuthenticationParameters,
 	normalizeTimestampValue,
 	parseScopes,
 	readFormParams,
@@ -121,10 +122,11 @@ async function exchangeOAuthDeviceCode(
 	});
 	const {
 		authorizationContext: { client, scopes },
-		claimedDeviceCode,
+		deviceCode: approvedDeviceCode,
 		redemptionContext: { resources, confirmation },
 		user,
-	} = await redeemDeviceCode<
+		claim,
+	} = await prepareDeviceCodeRedemption<
 		OAuthDeviceCodeFields,
 		ClientAuthorization,
 		{
@@ -176,10 +178,24 @@ async function exchangeOAuthDeviceCode(
 			const resources = requestedResources ?? boundResources;
 			// Validate before the atomic claim: an invalid target must not consume a
 			// one-time code that can still be exchanged with its authorized resources.
-			await resolveResourcePolicy(ctx, input.opts, {
+			const policy = await resolveResourcePolicy(ctx, input.opts, {
 				resource: resources,
 				clientId: authorization.client.clientId,
 				requestedScopes: authorization.scopes,
+			});
+			if (!record.userId) {
+				tokenError("BAD_REQUEST", "invalid_grant", "invalid device code");
+			}
+			// Same for a consent deleted or narrowed since approval: approving that
+			// access again for the same client and consent reference makes the code
+			// redeemable.
+			await assertConsentStillCovers(ctx, authorization.client, {
+				userId: record.userId,
+				referenceId: record.referenceId ?? undefined,
+				scopes: authorization.scopes,
+				// Every approved resource, not the narrowed poll.
+				resources: record.resources ?? [],
+				userInfoClaims: [],
 			});
 			// Same for a rejected DPoP proof: the client can retry with a valid one.
 			// A sender constraint the client-authentication strategy proved takes
@@ -197,6 +213,7 @@ async function exchangeOAuthDeviceCode(
 				client: authorization.client,
 				scopes: authorization.scopes,
 				resources,
+				policy,
 			});
 			return { resources, ...dpop };
 		},
@@ -207,14 +224,19 @@ async function exchangeOAuthDeviceCode(
 		scopes,
 		user,
 		resources,
-		referenceId: claimedDeviceCode.referenceId ?? undefined,
-		authTime: normalizeTimestampValue(claimedDeviceCode.authTime),
-		acr: claimedDeviceCode.acr ?? undefined,
-		amr: claimedDeviceCode.amr ?? undefined,
+		referenceId: approvedDeviceCode.referenceId ?? undefined,
+		authTime: normalizeTimestampValue(approvedDeviceCode.authTime),
+		acr: approvedDeviceCode.acr ?? undefined,
+		amr: approvedDeviceCode.amr ?? undefined,
 		// Seed refresh tokens with every approved resource, not the narrowed poll.
-		originalResources: claimedDeviceCode.resources ?? undefined,
+		originalResources: approvedDeviceCode.resources ?? undefined,
 		// Resolved before the claim: client-auth proof or the poll's DPoP proof.
 		confirmation,
+		grantRequest: approvedDeviceCode,
+		// The claim waits for `beforeTokenIssuance`, so a refusal keeps the code.
+		consumeCredential: async () => {
+			await claim();
+		},
 	});
 }
 
@@ -275,16 +297,6 @@ function deviceApprovalRequest(
 				// RFC 8628 section 5.4: the user who approves must see consent.
 				requireConsent: true,
 				approve: async (approval) => {
-					// Approval hands the device a token, so a session revoked in the
-					// store must not approve on its cookie cache alone.
-					const session = await getAuthoritativeSessionFromCtx(ctx);
-					if (session?.session.id !== approval.sessionId) {
-						tokenError(
-							"UNAUTHORIZED",
-							"access_denied",
-							"The session that approved this device is no longer active",
-						);
-					}
 					await decideDeviceCode(ctx, {
 						deviceCode,
 						userId: approval.userId,
@@ -294,7 +306,7 @@ function deviceApprovalRequest(
 							referenceId: approval.referenceId ?? null,
 							authTime: new Date(approval.authTime),
 							acr: approval.acr ?? null,
-							amr: approval.amr ?? null,
+							amr: approval.amr,
 						},
 					});
 					return completionURL(ctx, deviceCode.userCode, "approved");
@@ -325,7 +337,7 @@ function buildOAuthDeviceGrant(verificationUri: string | undefined) {
 				headers: {
 					"WWW-Authenticate": {
 						description: "Basic client authentication challenge",
-						schema: { type: "string", example: "Basic" },
+						schema: { type: "string", example: BASIC_CHALLENGE },
 					},
 				},
 				content: {
@@ -453,7 +465,7 @@ function buildOAuthDeviceGrant(verificationUri: string | undefined) {
 				clientId: authenticated.clientId,
 				deviceCodeFields: {
 					oauthClientId: authenticated.clientId,
-					resources: toResourceList(resource) ?? null,
+					resources: toResourceList(resource),
 				},
 			};
 		},

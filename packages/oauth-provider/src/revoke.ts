@@ -3,6 +3,11 @@ import { logger } from "@better-auth/core/env";
 import { isAPIError } from "better-auth/api";
 import { stripAccessTokenAuthorizationScheme } from "better-auth/oauth2";
 import { APIError } from "better-call";
+import {
+	destructureCredentials,
+	extractClientCredentials,
+	validateClientCredentials,
+} from "./client-authentication";
 import { isAudienceClaimAllowed, userInfoResource } from "./resources";
 import { invalidateRefreshFamily } from "./token";
 import type {
@@ -12,17 +17,18 @@ import type {
 } from "./token-lookup";
 import {
 	findToken,
+	grantRevocationExpiresAt,
 	jwtRevocationMarker,
 	markGrantRevoked,
+	notifyTokenRevoked,
+	revocationNotRecorded,
 } from "./token-lookup";
 import type { OAuthOptions, OAuthRefreshToken, Scope } from "./types";
 import {
+	BASIC_CHALLENGE,
 	challengeHeaders,
-	destructureCredentials,
-	extractClientCredentials,
 	getAuthEndpointUrl,
 	isPublicClient,
-	validateClientCredentials,
 } from "./utils";
 
 /**
@@ -59,9 +65,18 @@ async function revokeJwtAccessToken(
 	}
 	const marker = jwtRevocationMarker(opts, payload);
 	if (marker) {
-		await ctx.context.internalAdapter.createVerificationValue({
+		const stored = await ctx.context.internalAdapter.createVerificationValue({
 			...marker,
 			value: payload.azp,
+		});
+		if (!stored) revocationNotRecorded();
+		await notifyTokenRevoked(opts, {
+			type: "access_token",
+			reason: "revocation_request",
+			clientId: payload.azp,
+			jti: payload.jti,
+			expiresAt: marker.expiresAt,
+			ctx,
 		});
 		return null;
 	}
@@ -74,6 +89,7 @@ async function revokeJwtAccessToken(
 
 async function revokeOpaqueAccessToken(
 	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
 	accessToken: OpaqueAccessTokenRecord,
 ) {
 	await ctx.context.adapter.delete({
@@ -81,6 +97,17 @@ async function revokeOpaqueAccessToken(
 		where: accessToken.id
 			? [{ field: "id", value: accessToken.id }]
 			: [{ field: "token", value: accessToken.token }],
+	});
+	// Deleting a row that had already expired, or that session end had
+	// revoked, revokes nothing.
+	const expiresAt = new Date(accessToken.expiresAt);
+	if (accessToken.revoked || expiresAt.getTime() <= Date.now()) return;
+	await notifyTokenRevoked(opts, {
+		type: "access_token",
+		reason: "revocation_request",
+		clientId: accessToken.clientId,
+		expiresAt,
+		ctx,
 	});
 }
 
@@ -92,8 +119,17 @@ async function revokeRefreshToken(
 ) {
 	// Presenting an already revoked refresh token is treated as replay: tear
 	// down the whole family, and still answer 200 since the token is unusable.
+	// Only a rotated token is reported as reuse; revoking a token that a
+	// revocation or a session end already revoked is an ordinary request
+	// (RFC 7009 §2.2).
 	if (refreshToken.revoked) {
-		await invalidateRefreshFamily(ctx, opts, clientId, refreshToken);
+		await invalidateRefreshFamily(
+			ctx,
+			opts,
+			clientId,
+			refreshToken,
+			refreshToken.rotatedAt ? "reuse_detected" : "revocation_request",
+		);
 		return;
 	}
 	// The grant's mark fails a refresh of this grant that is still issuing
@@ -139,10 +175,17 @@ async function revokeRefreshToken(
 					model: "oauthRefreshToken",
 					where: [{ field: "id", value: refreshToken.id }],
 				});
-		await invalidateRefreshFamily(ctx, opts, clientId, {
-			userId: refreshToken.userId,
-			grantId: current?.grantId,
-		});
+		await invalidateRefreshFamily(
+			ctx,
+			opts,
+			clientId,
+			{
+				userId: refreshToken.userId,
+				grantId: current?.grantId,
+				authorizationCodeId: refreshToken.authorizationCodeId,
+			},
+			"revocation_request",
+		);
 		return;
 	}
 	// RFC 7009 §2.1: every opaque access token of the grant, including those
@@ -153,6 +196,15 @@ async function revokeRefreshToken(
 		where: refreshToken.grantId
 			? [{ field: "grantId", value: refreshToken.grantId }]
 			: [{ field: "refreshId", value: refreshToken.id }],
+	});
+	await notifyTokenRevoked(opts, {
+		type: "refresh_token",
+		reason: "revocation_request",
+		clientId,
+		userId: refreshToken.userId,
+		grantId: refreshToken.grantId ?? undefined,
+		expiresAt: grantRevocationExpiresAt(opts),
+		ctx,
 	});
 }
 
@@ -184,7 +236,7 @@ export async function revokeEndpoint(
 				error_description: "missing required credentials",
 				error: "invalid_client",
 			},
-			challengeHeaders("Basic"),
+			challengeHeaders(BASIC_CHALLENGE),
 		);
 	}
 
@@ -233,7 +285,7 @@ export async function revokeEndpoint(
 			return await revokeJwtAccessToken(ctx, opts, found.payload);
 		}
 		if (found.type === "opaque") {
-			await revokeOpaqueAccessToken(ctx, found.record);
+			await revokeOpaqueAccessToken(ctx, opts, found.record);
 		} else {
 			await revokeRefreshToken(ctx, opts, found.record, client.clientId);
 		}

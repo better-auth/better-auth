@@ -1,5 +1,7 @@
 import type { AuthContext, Awaitable } from "@better-auth/core";
+import { getIssuer } from "@better-auth/oauth-provider";
 import {
+	getAcceptedIssuers,
 	getLocalIntrospection,
 	getLocalJwksSource,
 } from "@better-auth/oauth-provider/internal";
@@ -19,8 +21,15 @@ export interface RequireMcpAuthOptions {
 	 */
 	resource?: string;
 	/**
-	 * Expected token issuer. Defaults to the server's resolved base URL. Override
-	 * when the JWT plugin is configured with a custom `jwt.issuer`.
+	 * Expected token issuer. Defaults to the OAuth provider's issuer, derived
+	 * from `jwt.issuer` when the JWT plugin sets it and otherwise from the
+	 * server's resolved base URL. Verification that reads this server's records
+	 * or keys in-process also accepts that URL exactly as configured, which
+	 * tokens issued by earlier versions carry. Verification against keys fetched
+	 * from a URL, which is `jwksUrl` or the JWT plugin's `jwks.remoteUrl` when no
+	 * OAuth provider runs in this process, expects the normalized issuer alone,
+	 * since RFC 9068 §4 requires an exact match. A value set here is the only
+	 * issuer accepted.
 	 */
 	issuer?: string;
 	/**
@@ -95,9 +104,12 @@ function getProviderNonceExpiresIn(
 
 /**
  * Protects an MCP server route handler. Checks the bearer access token against
- * the OAuth provider's records in-process (JWT or opaque; revoked tokens,
- * ended sessions, and disabled clients fail), verifies issuer, audience, and
- * expiry, and forwards the token's claims to the handler.
+ * the OAuth provider's records in-process (JWT or opaque; ended sessions,
+ * disabled clients, and revoked opaque tokens fail, and so do revoked JWTs
+ * with `revocableJwtAccessTokens`), verifies issuer, audience, and
+ * expiry, and forwards the token's claims to the handler. Their `sub` is the
+ * subject the token carries; a pairwise client's opaque token gets its
+ * pairwise subject.
  * Unauthenticated requests receive a JSON-RPC 401 with the RFC 9728
  * `WWW-Authenticate` header so MCP clients can start the authorization flow.
  * Tokens missing a required scope receive a 403 with an RFC 6750
@@ -134,11 +146,10 @@ export const requireMcpAuth = <
 		validateMcpResource(opts.resource);
 	}
 	return async (req: Request): Promise<Response> => {
-		// The provider stamps tokens with its resolved base URL (which includes
-		// the base path) as both issuer and default resource. Read that value from
-		// the auth context so the verified issuer and audience match what the
-		// provider issued. Override via `opts` for a custom `jwt.issuer`, a
-		// distinct resource, or a non-default JWKS location.
+		// The provider's resolved base URL (which includes the base path) is the
+		// default resource. Read it, and the issuer, from the auth context so the
+		// verified issuer and audience match what the provider issued. Override
+		// via `opts` for a distinct resource or a non-default JWKS location.
 		const authContext = await auth.$context;
 		const { baseURL, secret } = authContext;
 		if (!baseURL) {
@@ -153,8 +164,6 @@ export const requireMcpAuth = <
 				"requireMcpAuth requires dpop.nonce.secret when the auth context has no secret.",
 			);
 		}
-		const issuer = opts?.issuer ?? baseURL;
-		const resource = opts?.resource ?? baseURL;
 		// The provider in this process checks the token against its own records,
 		// which accepts opaque tokens and rejects revoked ones, without a request
 		// to its own endpoints.
@@ -163,6 +172,9 @@ export const requireMcpAuth = <
 			: getLocalIntrospection(
 					authContext as Parameters<typeof getLocalIntrospection>[0],
 					req,
+					// The subjects the token carries, so a pairwise client's tokens
+					// never reveal the user ID.
+					{ subject: "token" },
 				);
 		const jwtPlugin = authContext.getPlugin("jwt");
 		const localJwks =
@@ -172,6 +184,20 @@ export const requireMcpAuth = <
 						authContext as Parameters<typeof getLocalJwksSource>[0],
 						req,
 					);
+		// Checks that read this server's records or keys in-process also accept
+		// the issuer as configured, which tokens issued by earlier versions carry.
+		// A signature check against keys fetched from a URL (`jwksUrl`, or the JWT
+		// plugin's `jwks.remoteUrl` with no provider in this process) is a remote
+		// check, and RFC 9068 §4 requires an exact match with the discovery issuer.
+		const issuerContext = authContext as Parameters<
+			typeof getIssuer
+		>[0]["context"];
+		const issuer =
+			opts?.issuer ??
+			(introspect || localJwks
+				? getAcceptedIssuers(issuerContext)
+				: getIssuer({ context: issuerContext }));
+		const resource = opts?.resource ?? baseURL;
 		// The JWT plugin disables its `/jwks` endpoint when keys are published at
 		// `jwks.remoteUrl`.
 		const jwksUrl =

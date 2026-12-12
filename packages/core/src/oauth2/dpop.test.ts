@@ -1,5 +1,5 @@
 import type { JWK, JWTPayload } from "jose";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { base64url, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DpopReplayStore } from "./dpop";
 import {
@@ -198,6 +198,34 @@ describe("verifyDpopProof", () => {
 				method,
 				url,
 				nowSeconds,
+			}),
+		).rejects.toMatchObject({
+			code: "invalid_dpop_proof",
+			message: "DPoP proof jwk must not contain private key material",
+		});
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9964#section-3.1
+	 */
+	it("rejects an AKP header jwk carrying its private seed", async () => {
+		const encode = (value: object) =>
+			base64url.encode(new TextEncoder().encode(JSON.stringify(value)));
+		const header = encode({
+			typ: "dpop+jwt",
+			alg: "ML-DSA-65",
+			jwk: { kty: "AKP", alg: "ML-DSA-65", pub: "public", priv: "private" },
+		});
+		const payload = encode({ jti: "akp-private", htm: method, htu: url });
+		const proofJwt = `${header}.${payload}.${encode({})}`;
+
+		await expect(
+			verifyDpopProof({
+				proofJwt,
+				method,
+				url,
+				nowSeconds,
+				signingAlgorithms: ["ML-DSA-65"],
 			}),
 		).rejects.toMatchObject({
 			code: "invalid_dpop_proof",

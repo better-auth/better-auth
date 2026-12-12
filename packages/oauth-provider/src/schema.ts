@@ -35,6 +35,10 @@ export const schema = {
 				type: "string",
 				required: false,
 			},
+			idTokenSignedResponseAlg: {
+				type: "string",
+				required: false,
+			},
 			sectorIdentifier: {
 				type: "string",
 				required: false,
@@ -214,6 +218,11 @@ export const schema = {
 			},
 			refreshTokenTtl: {
 				type: "number",
+				required: false,
+			},
+			// "jwt" or "opaque"; null inherits `resourceDefaults`, then "jwt".
+			accessTokenFormat: {
+				type: "string",
 				required: false,
 			},
 			// Signing — when set, overrides the JWT plugin's getLatestKey() default.

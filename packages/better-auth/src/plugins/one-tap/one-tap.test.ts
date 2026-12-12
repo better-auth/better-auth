@@ -2,7 +2,7 @@
 import type { BetterAuthClientPlugin, ClientStore } from "@better-auth/core";
 import type { GoogleProfile } from "@better-auth/core/social-providers";
 import type { BetterFetch } from "@better-fetch/fetch";
-import { createFetch } from "@better-fetch/fetch";
+import { betterFetch, createFetch } from "@better-fetch/fetch";
 import type { oneTap as oneTapFromSubpath } from "better-auth/plugins/one-tap";
 import { jwtVerify } from "jose";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
@@ -128,6 +128,38 @@ describe("one-tap last login method", () => {
 			where: [{ field: "email", value: defaultVerifiedPayload.email }],
 		});
 		expect(user?.lastLoginMethod).toBe("google");
+	});
+});
+
+describe("one-tap jwksEndpoint override", () => {
+	it("fetches signing keys from socialProviders.google.jwksEndpoint", async () => {
+		const jwksEndpoint = "https://emulator.example.com/oauth2/v3/certs";
+		const { auth } = await getTestInstance({
+			socialProviders: {
+				google: {
+					clientId: "test-client",
+					clientSecret: "test-secret",
+					enabled: true,
+					jwksEndpoint,
+				},
+			},
+			plugins: [oneTap()],
+		});
+		vi.mocked(betterFetch).mockClear();
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/one-tap/callback", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(await callbackBody(auth)),
+			}),
+		);
+
+		expect(response.status).toBe(200);
+		expect(vi.mocked(betterFetch)).toHaveBeenCalledWith(
+			jwksEndpoint,
+			expect.anything(),
+		);
 	});
 });
 
@@ -840,31 +872,110 @@ describe("one-tap disableSignUp", () => {
 		expect(users).toHaveLength(0);
 	});
 
-	it("keeps provider sign-up disabled when One Tap enables it", async () => {
-		verifiedPayload.email = "one-tap-signup-override@example.com";
-		verifiedPayload.sub = "one-tap-signup-override-sub";
+	it.for([{ disableSignUp: false }, { disableSignup: false }])(
+		"keeps provider sign-up disabled when One Tap enables it with %o",
+		async (options) => {
+			verifiedPayload.email = "one-tap-signup-override@example.com";
+			verifiedPayload.sub = "one-tap-signup-override-sub";
+
+			const { auth } = await getTestInstance({
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+						enabled: true,
+						disableSignUp: true,
+					},
+				},
+				plugins: [oneTap(options)],
+			});
+
+			await expect(
+				auth.api.oneTapCallback({
+					body: await callbackBody(auth),
+				}),
+			).rejects.toMatchObject({
+				statusCode: 401,
+				status: "UNAUTHORIZED",
+				body: { message: "signup disabled" },
+			});
+		},
+	);
+
+	it.for([{ disableSignUp: true }, { disableSignup: true }])(
+		"rejects sign-up disabled on the plugin with %o",
+		async (options) => {
+			verifiedPayload.email = "one-tap-plugin-disable-signup@example.com";
+			verifiedPayload.sub = "one-tap-plugin-disable-signup-sub";
+
+			const { auth } = await getTestInstance({
+				plugins: [
+					oneTap({
+						clientId: "test-client",
+						...options,
+					}),
+				],
+			});
+
+			await expect(
+				auth.api.oneTapCallback({
+					body: await callbackBody(auth),
+				}),
+			).rejects.toMatchObject({
+				statusCode: 401,
+				status: "UNAUTHORIZED",
+				body: { message: "signup disabled" },
+			});
+
+			const ctx = await auth.$context;
+			const users = await ctx.adapter.findMany<{ email: string }>({
+				model: "user",
+				where: [
+					{
+						field: "email",
+						value: verifiedPayload.email,
+					},
+				],
+			});
+			expect(users).toHaveLength(0);
+		},
+	);
+
+	it("signs in an existing user when the plugin disables sign-up", async () => {
+		verifiedPayload.email =
+			"one-tap-plugin-disable-signup-existing@example.com";
+		verifiedPayload.sub = "one-tap-plugin-disable-signup-existing-sub";
 
 		const { auth } = await getTestInstance({
-			socialProviders: {
-				google: {
+			plugins: [
+				oneTap({
 					clientId: "test-client",
-					clientSecret: "test-secret",
-					enabled: true,
 					disableSignUp: true,
-				},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.internalAdapter.createUser(
+			{
+				name: "Existing One Tap User",
+				email: verifiedPayload.email,
 			},
-			plugins: [oneTap({ disableSignup: false })],
+			{
+				method: "test",
+			},
+		);
+		await ctx.internalAdapter.createAccount({
+			userId: user.id,
+			providerId: "google",
+			accountId: verifiedPayload.sub,
 		});
 
-		await expect(
-			auth.api.oneTapCallback({
-				body: await callbackBody(auth),
-			}),
-		).rejects.toMatchObject({
-			statusCode: 401,
-			status: "UNAUTHORIZED",
-			body: { message: "signup disabled" },
+		const res = await auth.api.oneTapCallback({
+			body: await callbackBody(auth),
 		});
+
+		expect(res.token).toBeTruthy();
+		expect(res.user.id).toBe(user.id);
 	});
 });
 

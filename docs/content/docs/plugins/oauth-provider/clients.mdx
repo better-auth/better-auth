@@ -166,13 +166,15 @@ The registration options:
 
 | Option                                     | Default  | Effect                                                                                                                                                                                                                                                                                                                                                                             |
 | ------------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `clientRegistrationDefaultScopes`          | `scopes` | Scopes every registered client may request.                                                                                                                                                                                                                                                                                                                                        |
+| `clientRegistrationDefaultScopes`          | `scopes` | Scopes every registered client may request. Also narrows the scopes an authorization request that omits `scope` gets to those that are in this list.                                                                                                                                                                                                                               |
 | `clientRegistrationAllowedScopes`          | none     | Extra scopes added to the defaults.                                                                                                                                                                                                                                                                                                                                                |
 | `clientRegistrationClientSecretExpiration` | never    | The `client_secret_expires_at` value returned to dynamically registered clients that receive a secret. A string such as `"30d"` is a duration from registration. A number (Unix seconds) or a `Date` is a fixed time. After that time, the secret is rejected with `invalid_client`, so the client must register again unless you extend the expiry with `adminUpdateOAuthClient`. |
 | `clientRegistrationRequirePKCE`            | `true`   | Set `false` to let registered confidential clients skip PKCE, which removes the protection against intercepted and injected codes. Public clients **always** need PKCE.                                                                                                                                                                                                            |
 | `clientRegistrationDefaultApplicationType` | `"web"`  | `application_type` for a registration that omits it: `"web"`, `"native"`, or `"infer"` (native when any redirect URI is a custom scheme or `http` loopback).                                                                                                                                                                                                                       |
 
 Dynamic and CIMD registrations store the whole set of default and allowed scopes on every client. A `scope` in the registration request is only checked against that set, not stored. The default is `scopes`, which is every scope your server defines. When you enable open registration, set `clientRegistrationDefaultScopes` to the smallest set those clients need.
+
+With `requireOpenId: true`, an authorization request that omits `scope` fails with `invalid_scope`. Otherwise, a client that omits `scope` gets only its scopes that are also in `clientRegistrationDefaultScopes`, not the whole stored set. Without the option, it gets the whole stored set. See [Requests that omit `scope`](/docs/plugins/oauth-provider/tokens#requests-that-omit-scope).
 
 Registration keeps only the requested `grant_types` the server supports and returns what it registered ([RFC 7591 §3.2.1](https://datatracker.ietf.org/doc/html/rfc7591#section-3.2.1)). `createOAuthClient` and `adminCreateOAuthClient` reject an unsupported grant instead. A registration with no supported grant fails with `invalid_client_metadata`. To fix it, the registrant requests a grant listed in the provider's `grant_types_supported` metadata, or you add the grant to `grantTypes`. `sector_identifier_uri` is not supported.
 
@@ -362,18 +364,28 @@ await auth.api.adminCreateOAuthClient({
 Prefer inline `jwks` for clients whose host you do not control.
 
 * `jwks` must be a JWK Set object with a non-empty `keys` array of public signing keys. EC keys use P-256, P-384, or P-521, and OKP keys use Ed25519.
-* `jwks_uri` must be an HTTPS URL on a public host. Its origin must be in [`trustedOrigins`](/docs/reference/options#trustedorigins), unless it matches the origin of a CIMD `client_id`. `trustedOrigins` applies to the whole app. That origin is then also trusted for redirects and requests.
+* `jwks_uri` must be an HTTPS URL on a public host. Its origin must be in [`trustedOrigins`](/docs/reference/options#trustedorigins), unless it matches the origin of a URL `client_id` registered through a client discovery, or the discovery explicitly allows the key origin as described below. `trustedOrigins` applies to the whole app. That origin is then also trusted for redirects and requests.
+* A CIMD client whose keys are on another origin can be allowed with the CIMD plugin's [`isCrossOriginJwksUriAllowed`](/docs/plugins/cimd#key-set-origin) instead. Better Auth calls it only for a `jwks_uri` that the rule above rejects, and only a resolved `true` allows it. Keep it narrow: match the client origin and the key origin together. A CIMD document is written by the client, and Better Auth fetches its `jwks_uri` without the metadata document's fetch limits. Custom client discoveries can implement the same hook. Clients registered without a discovery, including those created through Dynamic Client Registration, still need `trustedOrigins`.
+
+Each provider instance caches a `jwks_uri` key set for 5 minutes. If a refresh fails, the default fallback can use the cached set if it is less than 10 minutes old when the refresh fails. A response containing an invalid key set fails verification. An assertion without a `kid` can still verify if exactly one cached key is eligible for its signing algorithm.
+
+A client discovery can extend the fallback for eligible transient failures with `jwksStaleIfError`. Values below 600 seconds keep the default 10-minute window. CIMD takes this setting from [`metadataStaleIfError`](/docs/plugins/cimd#transient-refresh-failures).
+
+Concurrent assertions can share a key-set fetch that started after they arrived. An assertion that names a missing key can trigger one extra fetch, subject to the [unknown-key cooldown](#rotating-jwks_uri-keys). If the refetch fails and the key is still missing, verification fails even when older keys can still verify other assertions.
 
 The client sends `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and the signed `client_assertion` instead of a secret. The assertion is signed with `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, or `EdDSA`, and must contain:
 
-| Claim | Requirement                                                             |
-| ----- | ----------------------------------------------------------------------- |
-| `iss` | The `client_id`                                                         |
-| `sub` | The `client_id`                                                         |
-| `aud` | The provider's issuer, and no other value                               |
-| `exp` | Required. At most `assertionMaxLifetime` (default 300 seconds) from now |
-| `jti` | Required. A unique value for each assertion                             |
-| `iat` | Optional. When present, not older than `assertionMaxLifetime`           |
+| Claim | Requirement                                                                                                        |
+| ----- | ------------------------------------------------------------------------------------------------------------------ |
+| `iss` | The `client_id`                                                                                                    |
+| `sub` | The `client_id`                                                                                                    |
+| `aud` | The provider's issuer, and no other value                                                                          |
+| `exp` | Required. At most `assertionMaxLifetime` (default 300 seconds) from now. Allows `assertionClockTolerance` of skew. |
+| `nbf` | Optional. When present, not in the future. Allows `assertionClockTolerance` of skew.                               |
+| `jti` | Required. A unique value for each assertion                                                                        |
+| `iat` | Optional. When present, not older than `assertionMaxLifetime`. Allows `assertionClockTolerance` of skew.           |
+
+A client whose clock runs ahead of the provider's can send an `nbf` that is still in the future when the provider checks it, and one whose clock runs behind can send an `exp` that has already passed. Both fail with `401 invalid_client` and "client assertion signature verification failed". To accept a small skew, set `assertionClockTolerance` to the number of seconds to allow. It defaults to `0` and is capped at `60`. The provider keeps each `jti` until the assertion's `exp` plus the tolerance, so a replayed assertion is still rejected.
 
 The same assertion audience applies at the token, introspection, revocation, and PAR endpoints. The issuer is the only accepted audience because [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) requires it. A client that signs for an endpoint URL can be tricked into signing an assertion that a malicious server replays here. Clients should also set the JOSE header `typ` to `client-authentication+jwt`. The provider also accepts an assertion without it or with `typ: "JWT"`.
 
@@ -388,6 +400,21 @@ Any key left out of the new set stops working at once. To roll a key without dow
 <Callout type="info">
   The provider refuses to start with this option on the memory adapter or with `advanced.database.generateId: "serial"`, because neither enforces single-use assertions.
 </Callout>
+
+### Rotating `jwks_uri` keys
+
+Better Auth caches a client's `jwks_uri` key set for 5 minutes. When an assertion names a key the cached set lacks, such as a `kid` the client published after the set was cached, Better Auth fetches the `jwks_uri` again and verifies against the new set ([OIDC Core §10.1.1](https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys)). It does this at most once every 60 seconds per cache entry, whether or not the fetch succeeds, so assertions that name keys the client never published add at most one fetch a minute on top of the regular cache refresh. Each provider instance has a cache of up to 500 key sets. Its entries are separate for managed clients and for each discovery. Evicting an entry also drops its cooldown.
+
+An assertion signed with a key missing from the cached key set, such as a newly published key, fails with `401 invalid_client` when another unknown-key fetch of the same `jwks_uri` started in the last 60 seconds, even if that fetch failed, unless a request has already cached a set that holds the key. The client can retry after the 60 seconds.
+
+To rotate without failed authentications, keep the `jwks_uri` reachable throughout, give every key a unique `kid`, and follow this order:
+
+1. Publish the new key at the `jwks_uri`, next to the old key.
+2. Wait 5 minutes for older cache entries to expire, then start signing with the new key.
+3. Keep the old key published until the assertions signed with it have expired, which takes `assertionMaxLifetime` (5 minutes by default).
+4. Remove the old key. A server may still accept it from a cache entry less than 5 minutes old. If the endpoint is unreachable, the default fallback accepts a cached set less than 10 minutes old when the refresh fails. For eligible transient failures, a discovery can allow cached keys up to 24 hours old with `jwksStaleIfError`. CIMD takes that window from [`metadataStaleIfError`](/docs/plugins/cimd#transient-refresh-failures). These windows measure the age of the key set from the start of its last successful fetch.
+
+A client with inline `jwks` has no refetch. To rotate its keys, see [Rotating client keys](#rotating-client-keys).
 
 ## Trusted clients
 
@@ -463,7 +490,7 @@ oauthProvider({
 
 The provider also puts the organization in the access token as the [`reference_id` claim](/docs/plugins/oauth-provider/tokens#consent-reference-claim). A client can also name the organization in its authorization request, or your consent page can ask for it. See [Organization from the request or the consent page](/docs/plugins/oauth-provider/sign-in-flow#organization-from-the-request-or-the-consent-page).
 
-Deleting a consent removes only that organization's consent and does not revoke issued tokens. To add organization claims per client, see [Client-specific access token claims](/docs/plugins/oauth-provider/tokens#client-specific-access-token-claims).
+Deleting a consent removes only that organization's consent, and revokes only the tokens issued under it. See [Revoke tokens with a consent](/docs/plugins/oauth-provider/tokens#revoke-tokens-with-a-consent). To add organization claims per client, see [Client-specific access token claims](/docs/plugins/oauth-provider/tokens#client-specific-access-token-claims).
 
 ### An organization owns the client
 

@@ -3,14 +3,17 @@ import type {
 	ClientRegistrationEndSessionInput,
 	ClientRegistrationRequest,
 	GrantType,
+	IssueAuthorizationCodeParams,
 	OAuthClient,
 	OAuthClientAdministrativeResponse,
 	OAuthClientRegistrationResponse,
 	OAuthOptions,
+	OAuthTokenRevokedEvent,
 	ResourceServerMetadata,
 	SchemaClient,
 	Scope,
 	TokenEndpointAuthMethod,
+	VerificationValue,
 } from "@better-auth/oauth-provider";
 import { describe, expectTypeOf, it } from "vitest";
 
@@ -60,6 +63,9 @@ describe("public oauth-provider types", () => {
 		expectTypeOf<OAuthOptions["grantTypes"]>().toEqualTypeOf<
 			GrantType[] | undefined
 		>();
+		expectTypeOf<OAuthOptions["assertionClockTolerance"]>().toEqualTypeOf<
+			number | undefined
+		>();
 		expectTypeOf<TokenEndpointAuthMethod>().toEqualTypeOf<
 			AuthMethod | "none"
 		>();
@@ -108,6 +114,45 @@ describe("public oauth-provider types", () => {
 		>();
 	});
 
+	it("narrows onTokenRevoked events by the presented token type", () => {
+		expectTypeOf<
+			Parameters<NonNullable<OAuthOptions["onTokenRevoked"]>>[0]
+		>().toEqualTypeOf<OAuthTokenRevokedEvent>();
+		type Revoked<Type extends OAuthTokenRevokedEvent["type"]> = Extract<
+			OAuthTokenRevokedEvent,
+			{ type: Type }
+		>;
+		expectTypeOf<
+			Revoked<"access_token">["reason"]
+		>().toEqualTypeOf<"revocation_request">();
+		expectTypeOf<Revoked<"access_token">["jti"]>().toEqualTypeOf<
+			string | undefined
+		>();
+		expectTypeOf<Revoked<"access_token">>().not.toHaveProperty("grantId");
+		expectTypeOf<Revoked<"refresh_token">["reason"]>().toEqualTypeOf<
+			"revocation_request" | "reuse_detected"
+		>();
+		expectTypeOf<Revoked<"refresh_token">["userId"]>().toEqualTypeOf<string>();
+		expectTypeOf<Revoked<"refresh_token">["grantId"]>().toEqualTypeOf<
+			string | undefined
+		>();
+		expectTypeOf<
+			Revoked<"authorization_code">["grantId"]
+		>().toEqualTypeOf<string>();
+		expectTypeOf<OAuthTokenRevokedEvent["expiresAt"]>().toEqualTypeOf<Date>();
+
+		// The documented feed: JWTs by `jti`, every other revocation by grant.
+		const revoked: string[] = [];
+		const onTokenRevoked: OAuthOptions["onTokenRevoked"] = (event) => {
+			if (event.type === "access_token") {
+				if (event.jti) revoked.push(event.jti);
+			} else if (event.grantId) {
+				revoked.push(event.grantId);
+			}
+		};
+		expectTypeOf(onTokenRevoked).not.toBeUndefined();
+	});
+
 	/**
 	 * @see https://datatracker.ietf.org/doc/html/rfc9728#section-2
 	 */
@@ -115,5 +160,35 @@ describe("public oauth-provider types", () => {
 		expectTypeOf<
 			ResourceServerMetadata["authorization_details_types_supported"]
 		>().toEqualTypeOf<string[] | undefined>();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10414
+	 */
+	it("types serverContext from issueAuthorizationCode to the token request", () => {
+		expectTypeOf<IssueAuthorizationCodeParams["serverContext"]>().toEqualTypeOf<
+			Record<string, unknown> | undefined
+		>();
+		expectTypeOf<VerificationValue["serverContext"]>().toEqualTypeOf<
+			Record<string, unknown> | undefined
+		>();
+		expectTypeOf<
+			NonNullable<
+				Parameters<
+					NonNullable<OAuthOptions["customTokenResponseFields"]>
+				>[0]["verificationValue"]
+			>["serverContext"]
+		>().toEqualTypeOf<Record<string, unknown> | undefined>();
+	});
+
+	it("names the beforeAuthorization request query, as the other authorization methods do", () => {
+		type Input = Parameters<
+			NonNullable<OAuthOptions["beforeAuthorization"]>
+		>[0];
+		expectTypeOf<Input>().toHaveProperty("query");
+		expectTypeOf<Input>().not.toHaveProperty("request");
+		expectTypeOf<Input["query"]>().not.toHaveProperty("request_uri");
+		expectTypeOf<Input["query"]>().toHaveProperty("acr_values");
+		expectTypeOf<Input["pushed"]>().toEqualTypeOf<boolean>();
 	});
 });

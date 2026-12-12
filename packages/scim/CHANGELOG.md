@@ -1,5 +1,11 @@
 # @better-auth/scim
 
+## 1.8.0-beta.13
+
+## 1.8.0-beta.12
+
+## 1.8.0-beta.11
+
 ## 1.8.0-beta.10
 
 ## 1.8.0-beta.9
@@ -27,6 +33,20 @@
 - Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1)]:
   - better-auth@1.8.0-beta.0
   - @better-auth/core@1.8.0-beta.0
+
+## 1.7.30
+
+## 1.7.29
+
+## 1.7.28
+
+## 1.7.27
+
+## 1.7.26
+
+### Patch Changes
+
+- [#10793](https://github.com/better-auth/better-auth/pull/10793) [`b835e55`](https://github.com/better-auth/better-auth/commit/b835e5554dab6e059d0680f8522ca4bcb9ba34c7) Thanks [@jonathansamines](https://github.com/jonathansamines)! - Add pagination to `listSCIMManagedConnectionEvents`. The endpoint now accepts optional `limit`, `offset`, and `sortDirection` body fields and returns `total` with the page. Calls that omit those fields still return the latest 100 events in ascending sequence order.
 
 ## 1.7.25
 

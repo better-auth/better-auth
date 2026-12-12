@@ -11,7 +11,7 @@ import { generateCodeChallenge, getConfirmationJkt } from "better-auth/oauth2";
 import { resolveSigningKey, signJWT, toExpJWT } from "better-auth/plugins";
 import type { Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
-import { base64url, decodeProtectedHeader, SignJWT } from "jose";
+import { decodeProtectedHeader, SignJWT } from "jose";
 import type * as z from "zod";
 import {
 	LEVEL_0_ACR,
@@ -24,6 +24,12 @@ import {
 } from "./claims";
 import { getRequestedUserInfoClaims } from "./claims-request";
 import {
+	clientAllowsGrant,
+	destructureCredentials,
+	extractClientCredentials,
+	validateClientCredentials,
+} from "./client-authentication";
+import {
 	challengeEndpointDpopNonce,
 	getDpopProofJwt,
 	getEndpointUrl,
@@ -34,25 +40,39 @@ import {
 } from "./dpop";
 import {
 	collectExtensionIdTokenClaims,
+	collectExtensionTokenResponseFields,
 	getExtensionGrantHandler,
 	getSupportedGrantTypes,
+	runBeforeTokenIssuance,
 } from "./extensions";
+import { getIssuer } from "./issuer";
 import { isUserDelegatedScope } from "./oauthClient/client-credentials";
+import {
+	recordAuthenticatedClient,
+	recordVerifiedDpopProof,
+} from "./request-authentication";
 import type { ResolvedResourcePolicy } from "./resources";
 import { resolveResourcePolicy } from "./resources";
 import { getSupportedClaims, STANDARD_CLAIM_NAMES } from "./standard-claims";
+import type { TokenHashDigest } from "./token-hash";
+import { computeTokenHash, resolveTokenHashDigest } from "./token-hash";
 import {
 	authorizationCodeGrantId,
+	DEFAULT_ACCESS_TOKEN_EXPIRES_IN,
 	findRefreshToken,
+	grantRevocationExpiresAt,
 	grantRevocationWindowMs,
 	isGrantRevoked,
 	markGrantRevoked,
+	maxAccessTokenExpiresIn,
+	notifyTokenRevoked,
 } from "./token-lookup";
 import type {
 	Confirmation,
 	OAuthActorClaim,
 	OAuthAuthenticatedClient,
 	OAuthAuthenticationContext,
+	OAuthBeforeTokenIssuanceInput,
 	OAuthClientAuthenticationRequest,
 	OAuthOptions,
 	OAuthProviderApi,
@@ -72,25 +92,25 @@ import {
 } from "./types/zod";
 import {
 	assertConfirmation,
-	clientAllowsGrant,
+	assertConsentStillCovers,
 	decryptStoredClientSecret,
-	destructureCredentials,
-	extractClientCredentials,
 	getAuthEndpointUrl,
 	getClient,
 	getJwtPlugin,
 	isConfirmation,
 	isPKCERequired,
 	isPublicClient,
+	isSessionBoundRefreshToken,
+	JWT_ACCESS_TOKEN_TYPE,
 	normalizeTimestampValue,
 	parseClientMetadata,
 	resolveAccessTokenSubject,
+	resolveRefreshTokenSession,
 	resolveSessionAuthTime,
 	resolveSubjectIdentifier,
 	storeToken,
 	toAudienceClaim,
 	toResourceList,
-	validateClientCredentials,
 	validateClientScopes,
 } from "./utils";
 
@@ -111,8 +131,6 @@ const ID_TOKEN_SCOPE_CLAIM_GUARDS: Record<string, undefined> =
 export function confirmationTokenType(confirmation?: Confirmation): TokenType {
 	return getConfirmationJkt(confirmation) ? "DPoP" : "Bearer";
 }
-
-const JWT_ACCESS_TOKEN_TYPE = "at+jwt";
 
 /**
  * Handles the /oauth2/token endpoint by delegating
@@ -218,16 +236,24 @@ export function getOAuthProviderApi(
 				grantType,
 				authMethod,
 			);
-			return {
+			const authenticated = {
 				clientId,
 				client,
 				method: authMethod,
 				confirmation,
 			};
+			await recordAuthenticatedClient(ctx, authenticated);
+			return authenticated;
 		},
 		issueAuthorizationCode: async (params) => {
 			const { issueAuthorizationCode } = await import("./authorize");
 			return issueAuthorizationCode(ctx, opts, params);
+		},
+		validateAuthorizationRequest: async (params) => {
+			const { validateAuthorizationRequestParams } = await import(
+				"./authorize"
+			);
+			return validateAuthorizationRequestParams(ctx, opts, params);
 		},
 		issueTokens: (params: OAuthTokenIssueParams) => {
 			if (!grantType) {
@@ -259,12 +285,14 @@ export function getOAuthProviderApi(
 		},
 		// One implementation serves every overload: with `required: true` or an
 		// `expectedJkt`, it throws instead of returning `undefined`.
-		verifyDpopProof: ((params?: { required?: boolean; expectedJkt?: string }) =>
-			verifyEndpointDpopProof(
-				ctx,
-				opts,
-				params,
-			)) as OAuthProviderApi["verifyDpopProof"],
+		verifyDpopProof: (async (params?: {
+			required?: boolean;
+			expectedJkt?: string;
+		}) => {
+			const proof = await verifyEndpointDpopProof(ctx, opts, params);
+			if (proof) await recordVerifiedDpopProof(ctx, proof);
+			return proof;
+		}) as OAuthProviderApi["verifyDpopProof"],
 		issueDpopNonce: () => issueEndpointDpopNonce(ctx, opts),
 		challengeDpopNonce: () => challengeEndpointDpopNonce(ctx, opts),
 		hashToken: (token: string, type: StoreTokenType) =>
@@ -304,9 +332,9 @@ async function createJwtAccessToken(
 	client: SchemaClient<Scope[]>,
 	audienceClaim: string | string[],
 	scopes: string[],
-	overrides?: {
-		iat?: number;
-		exp?: number;
+	overrides: {
+		iat: number;
+		exp: number;
 		sid?: string;
 		/** Consent reference from `postLogin.consentReferenceId`. */
 		referenceId?: string;
@@ -340,8 +368,7 @@ async function createJwtAccessToken(
 		authTime?: Date;
 	},
 ) {
-	const iat = overrides?.iat ?? Math.floor(Date.now() / 1000);
-	const exp = overrides?.exp ?? iat + (opts.accessTokenExpiresIn ?? 3600);
+	const { iat, exp } = overrides;
 
 	const jwtPluginOptions = getJwtPlugin(ctx.context).options;
 	// RFC 9068 §2.2 requires `sub` on every JWT access token. For
@@ -390,8 +417,8 @@ async function createJwtAccessToken(
 			reference_id: overrides?.referenceId,
 			...(overrides?.grantId ? { grant_id: overrides.grantId } : {}),
 			// RFC 9068 §2.2.1: same meaning as the ID token's `auth_time`.
-			auth_time: user ? toAuthTimeClaim(overrides?.authTime) : undefined,
-			iss: jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL,
+			auth_time: user ? toAuthTimeClaim(overrides.authTime) : undefined,
+			iss: getIssuer(ctx, opts),
 			iat,
 			exp,
 			// RFC 9068 §2.2.4: `jti` SHOULD be present. Emit a 128-bit random ID
@@ -405,28 +432,30 @@ async function createJwtAccessToken(
 }
 
 /**
- * Computes an OIDC hash (at_hash, c_hash) per OIDC Core §3.1.3.6.
- * Hashes the token, takes the left half, and base64url-encodes it.
+ * Computes an ID Token hash claim (`at_hash`, `c_hash`): hashes the token,
+ * takes the left half, and base64url-encodes it.
+ *
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#CodeIDToken
+ * @see https://openid.net/specs/openid-connect-token-hash-algorithms-1_0.html#section-2
  */
 async function computeOidcHash(
 	token: string,
 	signingAlg: string,
 ): Promise<string> {
-	let hashAlg: string;
-	if (signingAlg === "EdDSA") {
-		hashAlg = "SHA-512";
-	} else if (signingAlg.endsWith("384")) {
-		hashAlg = "SHA-384";
-	} else if (signingAlg.endsWith("512")) {
-		hashAlg = "SHA-512";
-	} else {
-		hashAlg = "SHA-256";
-	}
-
-	const digest = new Uint8Array(
-		await crypto.subtle.digest(hashAlg, new TextEncoder().encode(token)),
-	);
-	return base64url.encode(digest.slice(0, digest.length / 2));
+	// ML-DSA hashes with SHAKE256. Other algorithms keep the digest chosen from
+	// the algorithm name, which matches the draft for every built-in key type.
+	const mlDsaDigest = signingAlg.startsWith("ML-DSA-")
+		? resolveTokenHashDigest({ alg: signingAlg })
+		: undefined;
+	const digest: TokenHashDigest = mlDsaDigest ?? {
+		name:
+			signingAlg === "EdDSA" || signingAlg.endsWith("512")
+				? "SHA-512"
+				: signingAlg.endsWith("384")
+					? "SHA-384"
+					: "SHA-256",
+	};
+	return computeTokenHash(token, digest);
 }
 
 /**
@@ -445,6 +474,7 @@ async function createIdToken(
 	accessToken?: string,
 	extraClaims?: Record<string, unknown>,
 	authenticationContext?: OAuthAuthenticationContext,
+	grantId?: string,
 ) {
 	const iat = Math.floor(Date.now() / 1000);
 	const exp = iat + (opts.idTokenExpiresIn ?? 36000);
@@ -457,6 +487,7 @@ async function createIdToken(
 					user,
 					scopes,
 					metadata: parseClientMetadata(client.metadata),
+					grantId,
 				})
 			: undefined,
 	);
@@ -465,16 +496,30 @@ async function createIdToken(
 		? undefined
 		: getJwtPlugin(ctx.context).options;
 
+	// Registration accepts only algorithms the JWT plugin is configured for.
+	// Rows without a selection read back as null.
+	const registeredAlg = client.idTokenSignedResponseAlg ?? undefined;
+	const clientSigningAlg =
+		opts.disableJwtPlugin || registeredAlg === "HS256"
+			? undefined
+			: registeredAlg;
+
 	// Resolve the signing key once: used for both at_hash and signing
 	const resolvedKey =
 		!opts.disableJwtPlugin && !jwtPluginOptions?.jwt?.sign
-			? await resolveSigningKey(ctx, jwtPluginOptions)
+			? await resolveSigningKey(
+					ctx,
+					jwtPluginOptions,
+					clientSigningAlg ? { signingAlgorithm: clientSigningAlg } : undefined,
+				)
 			: undefined;
 
 	// For custom signer, alg is guaranteed set by JWT plugin init validation
 	const signingAlg = opts.disableJwtPlugin
 		? "HS256"
-		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
+		: (resolvedKey?.alg ??
+			clientSigningAlg ??
+			jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
 	const atHash = accessToken
 		? await computeOidcHash(accessToken, signingAlg)
 		: undefined;
@@ -488,10 +533,13 @@ async function createIdToken(
 		...ID_TOKEN_SCOPE_CLAIM_GUARDS,
 		auth_time: authTimeSec,
 		acr: authenticationContext?.acr ?? LEVEL_0_ACR,
-		amr: authenticationContext?.amr,
+		// Adapters with list columns read an omitted amr back as [].
+		amr: authenticationContext?.amr?.length
+			? authenticationContext.amr
+			: undefined,
 		...customClaims,
 		at_hash: atHash,
-		iss: jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL,
+		iss: getIssuer(ctx, opts),
 		sub: resolvedSub,
 		aud: client.clientId,
 		nonce,
@@ -527,6 +575,7 @@ async function createIdToken(
 				options: jwtPluginOptions,
 				payload,
 				resolvedKey: resolvedKey ?? undefined,
+				signingAlgorithm: clientSigningAlg,
 			});
 
 	// When using a custom jwt.sign callback, validate that the actual
@@ -537,8 +586,8 @@ async function createIdToken(
 			throw new APIError("INTERNAL_SERVER_ERROR", {
 				error_description:
 					`ID token signed with "${header.alg}" but at_hash was computed ` +
-					`for "${signingAlg}". Ensure jwt.sign uses the algorithm ` +
-					`declared in keyPairConfig.alg.`,
+					`for "${signingAlg}". Ensure jwt.sign uses the requested ` +
+					`signingAlgorithm, or keyPairConfig.alg when none is requested.`,
 				error: "server_error",
 			});
 		}
@@ -569,7 +618,7 @@ async function createOpaqueAccessToken(
 	user: User | undefined,
 	client: SchemaClient<Scope[]>,
 	scopes: string[],
-	payload: JWTPayload,
+	payload: { iat: number; exp: number; sid?: string },
 	resources?: string[],
 	referenceId?: string,
 	authorizationCodeId?: string,
@@ -583,8 +632,7 @@ async function createOpaqueAccessToken(
 	} = {},
 ) {
 	const { confirmation, requestedUserInfoClaims, act, grantId } = issuance;
-	const iat = payload.iat ?? Math.floor(Date.now() / 1000);
-	const exp = payload?.exp ?? iat + (opts.accessTokenExpiresIn ?? 3600);
+	const { iat, exp } = payload;
 	const token = opts.generateOpaqueAccessToken
 		? await opts.generateOpaqueAccessToken()
 		: generateRandomString(32, "A-Z", "a-z");
@@ -651,36 +699,56 @@ function grantRevokedDuringIssuance() {
 }
 
 /**
- * Marks the grant revoked, then runs `deleteTokens`. A failed mark does not
- * stop the delete, and is rethrown after it, so the request fails rather than
- * leave the grant's JWT access tokens active unnoticed.
+ * Marks every grant revoked, then runs `deleteTokens`. A failed mark does not
+ * stop the delete, and the first one is rethrown after it, so the request
+ * fails rather than leave a grant's JWT access tokens active unnoticed.
+ *
+ * With `keepTokensOnFailedMark`, a failed mark skips the delete instead. The
+ * stored tokens are the only record of their grant IDs, so a caller that
+ * retries needs them to mark the grants again.
  */
 async function revokeGrantTokens(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
-	grant: { grantId?: string | null; clientId: string },
+	grants: readonly { grantId?: string | null; clientId: string }[],
 	deleteTokens: () => Promise<void>,
+	{ keepTokensOnFailedMark = false } = {},
 ) {
-	let markFailure: { error: unknown } | undefined;
-	try {
-		await markGrantRevoked(ctx, opts, grant);
-	} catch (error) {
-		markFailure = { error };
-	}
+	const marks = await Promise.allSettled(
+		grants.map((grant) => markGrantRevoked(ctx, opts, grant)),
+	);
+	const failed = marks.find((mark) => mark.status === "rejected");
+	if (failed && keepTokensOnFailedMark) throw failed.reason;
 	await deleteTokens();
-	if (markFailure) throw markFailure.error;
+	if (failed) throw failed.reason;
 }
 
 /**
- * Tear down the entire refresh-token family for a (client, user) pair, plus
- * any access tokens that reference those refresh rows, per RFC 9700 §4.14.
- * Access tokens are deleted first so the parent rows' foreign-key children
- * do not block the refresh-row delete.
+ * Tears down the grant of a replayed refresh token: its refresh tokens and the
+ * access tokens linked to them, per RFC 9700 §4.14.2. The client's other
+ * grants for the same user stay valid. The grant ID keys the teardown because
+ * every grant has one, including those a device code or a CIBA request
+ * started, which have no authorization code. Access tokens are deleted first
+ * so the parent rows' foreign-key children do not block the refresh-row
+ * delete.
+ *
+ * A refresh gives the rotated token its grant ID but leaves the access tokens
+ * issued before it without one. They are deleted through the grant's refresh
+ * rows, because an adapter without the `refreshId` foreign key would not
+ * remove them with those rows. A token rotated before grant IDs existed, and
+ * before the token that was refreshed after the upgrade, has none either. When
+ * the grant started from an authorization code, those rows are found by the
+ * code and removed the same way.
+ *
+ * A refresh token stored without a grant ID, because it was rotated before
+ * grant IDs existed, names no grant. Its teardown covers every refresh token
+ * of the client and user, and the access tokens linked to them.
  *
  * A rotation of the presented token's grant that is still storing its tokens
- * fails on the grant's revocation mark (see `markGrantRevoked`). A rotation
- * of another grant of the pair, or of a grant stored without a grant ID, can
- * still store a refresh token after the delete.
+ * fails on the grant's revocation mark (see `markGrantRevoked`). A token
+ * stored without a grant ID marks no grant, so on that broader teardown any
+ * in-flight rotation of the client and user can still store a refresh token
+ * after the delete.
  *
  * @internal
  */
@@ -688,25 +756,63 @@ export async function invalidateRefreshFamily(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	clientId: string,
-	refreshToken: Pick<OAuthRefreshToken<Scope[]>, "userId" | "grantId">,
+	refreshToken: Pick<
+		OAuthRefreshToken<Scope[]>,
+		"userId" | "grantId" | "authorizationCodeId"
+	>,
+	reason: "revocation_request" | "reuse_detected",
 ) {
-	const { userId } = refreshToken;
-	// Every access token linked to this family's refresh rows carries the same
-	// client and user, so the delete needs no list of refresh IDs, which
-	// `findMany` would cap at `defaultFindManyLimit`.
+	const { userId, grantId, authorizationCodeId } = refreshToken;
+	const pair = [
+		{ field: "clientId", value: clientId },
+		{ field: "userId", value: userId },
+	];
+	const familyWhere = grantId
+		? [...pair, { field: "grantId", value: grantId }]
+		: pair;
+	// An access token of a grant carries its ID, and one without a grant ID is
+	// linked to a refresh row, so neither delete needs a list of refresh IDs,
+	// which `findMany` would cap at `defaultFindManyLimit`.
 	const deleteLinkedAccessTokens = () =>
 		ctx.context.adapter.deleteMany({
 			model: "oauthAccessToken",
-			where: [
-				{ field: "clientId", value: clientId },
-				{ field: "userId", value: userId },
-				{ field: "refreshId", operator: "ne", value: null },
-			],
+			where: grantId
+				? familyWhere
+				: [...pair, { field: "refreshId", operator: "ne", value: null }],
 		});
+	const refreshWheres: TokenScope[] = [familyWhere];
+	if (grantId && authorizationCodeId) {
+		refreshWheres.push([
+			...pair,
+			{ field: "authorizationCodeId", value: authorizationCodeId },
+			{ field: "grantId", value: null },
+		]);
+	}
+	const deletePreGrantAccessTokens = async () => {
+		for (const where of refreshWheres) {
+			await forEachTokenPage<{ id: string }>(
+				ctx,
+				"oauthRefreshToken",
+				where,
+				["id"],
+				(rows) =>
+					ctx.context.adapter.deleteMany({
+						model: "oauthAccessToken",
+						where: [
+							{
+								field: "refreshId",
+								operator: "in",
+								value: rows.map((row) => row.id),
+							},
+						],
+					}),
+			);
+		}
+	};
 	await revokeGrantTokens(
 		ctx,
 		opts,
-		{ grantId: refreshToken.grantId, clientId },
+		[{ grantId, clientId }],
 		// On MySQL, the refresh-row delete can lose a deadlock to a concurrent
 		// access-token insert of the same pair, which holds a foreign-key lock
 		// on its refresh row. Every delete here is idempotent, so retry them
@@ -714,18 +820,173 @@ export async function invalidateRefreshFamily(
 		() =>
 			retryIdempotent(async () => {
 				await deleteLinkedAccessTokens();
-				await ctx.context.adapter.deleteMany({
-					model: "oauthRefreshToken",
-					where: [
-						{ field: "clientId", value: clientId },
-						{ field: "userId", value: userId },
-					],
-				});
+				if (grantId) await deletePreGrantAccessTokens();
+				for (const where of refreshWheres) {
+					await ctx.context.adapter.deleteMany({
+						model: "oauthRefreshToken",
+						where,
+					});
+				}
 				// Without a foreign key, an in-flight issuance can store an access
 				// token between the two deletes above. See `createOpaqueAccessToken`.
 				await deleteLinkedAccessTokens();
 			}),
 	);
+	await notifyTokenRevoked(opts, {
+		type: "refresh_token",
+		reason,
+		clientId,
+		userId,
+		grantId: refreshToken.grantId ?? undefined,
+		expiresAt: grantRevocationExpiresAt(opts),
+		ctx,
+	});
+}
+
+const TOKEN_PAGE_SIZE = 100;
+
+type TokenScope = { field: string; value: string | null }[];
+
+/**
+ * Hands every token row a scope matches to `handle`, a page at a time, because
+ * `findMany` would cap the list at `defaultFindManyLimit` and leave the rows
+ * past the cap out.
+ */
+async function forEachTokenPage<Row extends { id: string }>(
+	ctx: GenericEndpointContext,
+	model: "oauthAccessToken" | "oauthRefreshToken",
+	where: TokenScope,
+	select: (keyof Row & string)[],
+	handle: (rows: Row[]) => Promise<unknown> | unknown,
+) {
+	for (let offset = 0; ; offset += TOKEN_PAGE_SIZE) {
+		const rows = await ctx.context.adapter.findMany<Row>({
+			model,
+			where,
+			select,
+			limit: TOKEN_PAGE_SIZE,
+			offset,
+			sortBy: { field: "id", direction: "asc" },
+		});
+		if (rows.length) await handle(rows);
+		if (rows.length < TOKEN_PAGE_SIZE) return;
+	}
+}
+
+/**
+ * The grants, as grant ID to client ID, of the tokens a scope matches. A grant
+ * past the `findMany` cap would stay unmarked, so it reads every page.
+ */
+async function findGrants(
+	ctx: GenericEndpointContext,
+	model: "oauthAccessToken" | "oauthRefreshToken",
+	where: TokenScope,
+	grants: Map<string, string>,
+) {
+	await forEachTokenPage<{
+		id: string;
+		clientId: string;
+		grantId?: string | null;
+	}>(ctx, model, where, ["id", "clientId", "grantId"], (rows) => {
+		for (const row of rows) {
+			if (row.grantId) grants.set(row.grantId, row.clientId);
+		}
+	});
+}
+
+/**
+ * Revokes the access and refresh tokens that any of `scopes` matches. Each
+ * grant of those tokens is marked revoked before they are deleted, so a
+ * rotation that is still storing its tokens fails with the mark, and the JWT
+ * access tokens of the grant are revoked with `revocableJwtAccessTokens`. A
+ * token stored without a grant ID, such as an opaque access token issued
+ * without a refresh token, is deleted by the scope alone. A JWT access token
+ * issued without a refresh token has no stored row to find, so it stays valid
+ * until it expires.
+ *
+ * With `keepTokensOnFailedMark`, a grant that cannot be marked deletes no
+ * token and the call throws, so a retry still finds the grant IDs on the
+ * stored tokens.
+ */
+async function revokeTokensInScopes(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	scopes: TokenScope[],
+	{ keepTokensOnFailedMark = false } = {},
+) {
+	const grants = new Map<string, string>();
+	for (const where of scopes) {
+		for (const model of ["oauthRefreshToken", "oauthAccessToken"] as const) {
+			await findGrants(ctx, model, where, grants);
+		}
+	}
+	await revokeGrantTokens(
+		ctx,
+		opts,
+		[...grants].map(([grantId, clientId]) => ({ grantId, clientId })),
+		// See `invalidateRefreshFamily` for the retry and the second delete of
+		// access tokens.
+		() =>
+			retryIdempotent(async () => {
+				for (const where of scopes) {
+					await ctx.context.adapter.deleteMany({
+						model: "oauthAccessToken",
+						where,
+					});
+					await ctx.context.adapter.deleteMany({
+						model: "oauthRefreshToken",
+						where,
+					});
+					await ctx.context.adapter.deleteMany({
+						model: "oauthAccessToken",
+						where,
+					});
+				}
+			}),
+		{ keepTokensOnFailedMark },
+	);
+}
+
+/**
+ * Revokes the tokens issued under one consent: those stored for its client,
+ * user, and reference. The same user's tokens for the client under another
+ * reference stay valid. When a grant cannot be marked revoked, no token is
+ * deleted, so the caller can retry.
+ *
+ * @internal
+ */
+export async function revokeConsentTokens(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	consent: { clientId: string; userId: string; referenceId?: string | null },
+) {
+	// A consent stored without a reference matches tokens whose reference is
+	// null or empty, as `findConsent` does.
+	const references = consent.referenceId ? [consent.referenceId] : [null, ""];
+	await revokeTokensInScopes(
+		ctx,
+		opts,
+		references.map((referenceId) => [
+			{ field: "clientId", value: consent.clientId },
+			{ field: "userId", value: consent.userId },
+			{ field: "referenceId", value: referenceId },
+		]),
+		{ keepTokensOnFailedMark: true },
+	);
+}
+
+/**
+ * Revokes every access and refresh token a user holds, for every client and
+ * reference, including `offline_access` grants that no session holds.
+ *
+ * @internal
+ */
+export async function revokeUserTokens(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	userId: string,
+) {
+	await revokeTokensInScopes(ctx, opts, [[{ field: "userId", value: userId }]]);
 }
 
 const IDEMPOTENT_RETRY_ATTEMPTS = 3;
@@ -767,21 +1028,22 @@ async function revokeTokensIssuedForAuthorizationCode(
 		}
 	};
 
-	await revokeGrantTokens(
+	const grantId = await authorizationCodeGrantId(authorizationCodeId);
+	await revokeGrantTokens(ctx, opts, [{ grantId, clientId }], async () => {
+		await deleteIssuedTokens("oauthAccessToken");
+		await deleteIssuedTokens("oauthRefreshToken");
+		// Without a foreign key, an in-flight redemption can store an access
+		// token between the two deletes above. See `createOpaqueAccessToken`.
+		await deleteIssuedTokens("oauthAccessToken");
+	});
+	await notifyTokenRevoked(opts, {
+		type: "authorization_code",
+		reason: "reuse_detected",
+		clientId,
+		grantId,
+		expiresAt: grantRevocationExpiresAt(opts),
 		ctx,
-		opts,
-		{
-			grantId: await authorizationCodeGrantId(authorizationCodeId),
-			clientId,
-		},
-		async () => {
-			await deleteIssuedTokens("oauthAccessToken");
-			await deleteIssuedTokens("oauthRefreshToken");
-			// Without a foreign key, an in-flight redemption can store an access
-			// token between the two deletes above. See `createOpaqueAccessToken`.
-			await deleteIssuedTokens("oauthAccessToken");
-		},
-	);
+	});
 }
 
 function consumedAuthorizationCodeIdentifier(authorizationCodeId: string) {
@@ -796,7 +1058,7 @@ function consumedAuthorizationCodeIdentifier(authorizationCodeId: string) {
  */
 function consumedAuthorizationCodeExpiresAt(opts: OAuthOptions<Scope[]>) {
 	const lifetimeSeconds = Math.max(
-		opts.accessTokenExpiresIn ?? 3600,
+		maxAccessTokenExpiresIn(opts),
 		opts.refreshTokenExpiresIn ?? 2592000,
 	);
 	return new Date(Date.now() + lifetimeSeconds * 1000);
@@ -812,7 +1074,7 @@ async function recordConsumedAuthorizationCode(
 	>,
 ) {
 	try {
-		await ctx.context.internalAdapter.createVerificationValue({
+		const stored = await ctx.context.internalAdapter.createVerificationValue({
 			identifier: consumedAuthorizationCodeIdentifier(authorizationCodeId),
 			value: JSON.stringify({
 				clientId: query.client_id,
@@ -821,6 +1083,11 @@ async function recordConsumedAuthorizationCode(
 			} satisfies z.infer<typeof consumedAuthorizationCodeSchema>),
 			expiresAt: consumedAuthorizationCodeExpiresAt(opts),
 		});
+		if (!stored) {
+			ctx.context.logger.error(
+				"consumed authorization code record vetoed by a verification hook; a replay of this code will not revoke its grant",
+			);
+		}
 	} catch (error) {
 		ctx.context.logger.error(
 			"failed to record consumed authorization code",
@@ -919,7 +1186,10 @@ async function createRefreshToken(
 	const token = opts.generateRefreshToken
 		? await opts.generateRefreshToken()
 		: generateRandomString(32, "A-Z", "a-z");
-	const sessionId = payload?.sid as string | undefined;
+	// A rotated token stays bound to its parent's session after that session
+	// ends, so deleting the session still revokes it. Only the `sid` claim drops.
+	const sessionId =
+		originalRefresh?.sessionId ?? (payload?.sid as string | undefined);
 	const storedToken = await storeToken(
 		opts.storeTokens,
 		token,
@@ -963,9 +1233,10 @@ async function createRefreshToken(
 	// Rotation: atomic compare-and-swap on the parent row. Concurrent
 	// rotations against the same parent both observe `revoked === null` on
 	// the read in `handleRefreshTokenGrant`, but only one wins this update.
-	// The loser fails closed with `invalid_grant`; the parent row is now
-	// revoked, so any subsequent reuse of the original refresh token is handled
-	// by the replay/invalid-grant path in `handleRefreshTokenGrant`.
+	// Without a reuse interval the loser fails closed with `invalid_grant`.
+	// When `refreshTokenReuseInterval` is set, the loser is recovered by the
+	// replay wait in `handleRefreshTokenGrant` once the winner stores the
+	// rotated response.
 	//
 	// FIXME(strict-family-invalidation): RFC 9700 §4.14 prescribes family
 	// invalidation on detected concurrent redemption. The loser does not tear
@@ -999,26 +1270,40 @@ async function createRefreshToken(
 	});
 
 	if (!won) {
+		if (reuseInterval > 0) {
+			throwRefreshTokenRotationInFlight(confirmation);
+		}
 		throw new APIError("BAD_REQUEST", {
 			error_description: "invalid refresh token",
 			error: "invalid_grant",
 		});
 	}
 
-	const refreshToken = await ctx.context.adapter.create<
-		OAuthRefreshToken<Scope[]> & { id: string }
-	>({
-		model: "oauthRefreshToken",
-		data: newRow,
-	});
-	if (authorizationCodeId) {
-		await extendConsumedAuthorizationCodeRecord(ctx, opts, authorizationCodeId);
-	}
+	try {
+		const refreshToken = await ctx.context.adapter.create<
+			OAuthRefreshToken<Scope[]> & { id: string }
+		>({
+			model: "oauthRefreshToken",
+			data: newRow,
+		});
+		if (authorizationCodeId) {
+			await extendConsumedAuthorizationCodeRecord(
+				ctx,
+				opts,
+				authorizationCodeId,
+			);
+		}
 
-	return {
-		id: refreshToken.id,
-		token: await encodeRefreshToken(opts, token, sessionId),
-	};
+		return {
+			id: refreshToken.id,
+			token: await encodeRefreshToken(opts, token, sessionId),
+		};
+	} catch (error) {
+		if (reuseInterval > 0) {
+			await markRefreshTokenRotationReplayUnavailable(ctx, originalRefresh);
+		}
+		throw error;
+	}
 }
 
 type CreateUserTokensParams = OAuthTokenIssueParams & {
@@ -1036,6 +1321,7 @@ interface ResourceGrantIssuance {
 	refreshResources?: string[];
 	signingAlgorithm: ResolvedResourcePolicy["signingAlgorithm"];
 	signingKeyId: ResolvedResourcePolicy["signingKeyId"];
+	accessTokenFormat: ResolvedResourcePolicy["accessTokenFormat"];
 	resourceCustomClaims: Record<string, unknown>;
 	dpopBoundAccessTokensRequired: boolean;
 }
@@ -1082,6 +1368,7 @@ async function resolveResourceGrantIssuance(
 			params.resources,
 		signingAlgorithm: resourcePolicy.signingAlgorithm,
 		signingKeyId: resourcePolicy.signingKeyId,
+		accessTokenFormat: resourcePolicy.accessTokenFormat,
 		resourceCustomClaims: resourcePolicy.rawCustomClaims,
 		dpopBoundAccessTokensRequired: resourcePolicy.dpopBoundAccessTokensRequired,
 	};
@@ -1213,13 +1500,17 @@ export async function checkDpopProofBeforeConsume(
 		scopes: string[];
 		resources?: string[];
 		verificationValue?: VerificationValue;
+		/** The policy already resolved for this client, scopes, and resources. */
+		policy?: ResolvedResourcePolicy;
 	},
 ): Promise<{ confirmation?: Confirmation }> {
-	const policy = await resolveResourcePolicy(ctx, opts, {
-		resource: params.resources,
-		clientId: params.client.clientId,
-		requestedScopes: params.scopes,
-	});
+	const policy =
+		params.policy ??
+		(await resolveResourcePolicy(ctx, opts, {
+			resource: params.resources,
+			clientId: params.client.clientId,
+			requestedScopes: params.scopes,
+		}));
 	const confirmation = await resolveDpopTokenBinding(ctx, opts, {
 		client: params.client,
 		grantIssuance: policy,
@@ -1380,6 +1671,8 @@ function isWithinRefreshTokenReuseInterval(
 	);
 }
 
+const REFRESH_TOKEN_ROTATION_REPLAY_UNAVAILABLE = "unavailable";
+
 async function storeRefreshTokenRotationReplay(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
@@ -1402,16 +1695,56 @@ async function storeRefreshTokenRotationReplay(
 	});
 }
 
-async function getRefreshTokenRotationReplay(
+async function markRefreshTokenRotationReplayUnavailable(
+	ctx: GenericEndpointContext,
+	refreshToken: OAuthRefreshToken<Scope[]> & { id: string },
+) {
+	try {
+		const latest = await ctx.context.adapter.findOne<
+			OAuthRefreshToken<Scope[]> & { id: string }
+		>({
+			model: "oauthRefreshToken",
+			where: [{ field: "id", value: refreshToken.id }],
+		});
+		if (!latest?.rotatedAt || latest.rotationReplayResponse) {
+			return;
+		}
+		await ctx.context.adapter.update({
+			model: "oauthRefreshToken",
+			where: [{ field: "id", value: refreshToken.id }],
+			update: {
+				rotationReplayResponse: REFRESH_TOKEN_ROTATION_REPLAY_UNAVAILABLE,
+			},
+		});
+	} catch (error) {
+		ctx.context.logger.error(
+			"failed to mark refresh token rotation replay unavailable",
+			error,
+		);
+	}
+}
+
+type RefreshTokenRotationReplayLookup =
+	| { status: "hit"; response: OAuthTokenResponse }
+	| { status: "pending" }
+	| { status: "unavailable" };
+
+async function lookupRefreshTokenRotationReplay(
 	ctx: GenericEndpointContext,
 	refreshToken: OAuthRefreshToken<Scope[]>,
 	request: RefreshTokenRotationReplayRequest,
-) {
+): Promise<RefreshTokenRotationReplayLookup> {
 	if (!isWithinRefreshTokenReuseInterval(refreshToken)) {
-		return undefined;
+		return { status: "unavailable" };
 	}
 	if (!refreshToken.rotationReplayResponse) {
-		return undefined;
+		return { status: "pending" };
+	}
+	if (
+		refreshToken.rotationReplayResponse ===
+		REFRESH_TOKEN_ROTATION_REPLAY_UNAVAILABLE
+	) {
+		return { status: "unavailable" };
 	}
 
 	try {
@@ -1423,13 +1756,155 @@ async function getRefreshTokenRotationReplay(
 			!replay ||
 			!sameRefreshTokenRotationReplayRequest(replay.request, request)
 		) {
-			return undefined;
+			return { status: "unavailable" };
 		}
-		return replay.response;
+		return { status: "hit", response: replay.response };
 	} catch (error) {
 		ctx.context.logger.error("refresh token rotation replay failed", error);
+		return { status: "unavailable" };
+	}
+}
+
+/** The first poll delay of a request waiting on a concurrent rotation. */
+const REFRESH_TOKEN_REPLAY_POLL_INTERVAL_MS = 25;
+/** Polling backs off by doubling the delay, up to this. */
+const REFRESH_TOKEN_REPLAY_MAX_POLL_INTERVAL_MS = 400;
+/**
+ * The longest a request waits for a concurrent rotation, whatever the reuse
+ * interval. `mcp()` sets the interval to 30 seconds, and a request that waits
+ * that long ties up a connection, so a rotation slower than this fails the
+ * duplicate with `invalid_grant`.
+ */
+const REFRESH_TOKEN_REPLAY_MAX_WAIT_MS = 5_000;
+
+const wait = (ms: number) =>
+	new Promise<void>((resolve) => {
+		setTimeout(resolve, ms);
+	});
+
+const refreshTokenRotationInFlightErrors = new WeakSet<object>();
+const refreshTokenRotationInFlightBindings = new WeakMap<
+	object,
+	Confirmation | undefined
+>();
+
+function throwRefreshTokenRotationInFlight(confirmation?: Confirmation): never {
+	const error = new APIError("BAD_REQUEST", {
+		error_description: "invalid refresh token",
+		error: "invalid_grant",
+	});
+	refreshTokenRotationInFlightErrors.add(error);
+	refreshTokenRotationInFlightBindings.set(error, confirmation);
+	throw error;
+}
+
+function isRefreshTokenRotationInFlightError(error: unknown) {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		refreshTokenRotationInFlightErrors.has(error)
+	);
+}
+
+function getRefreshTokenRotationInFlightBinding(error: unknown) {
+	if (typeof error !== "object" || error === null) {
 		return undefined;
 	}
+	return refreshTokenRotationInFlightBindings.get(error);
+}
+
+function refreshTokenReplayWaitDeadline(
+	refreshToken: OAuthRefreshToken<Scope[]>,
+) {
+	return refreshToken.rotationReplayExpiresAt?.getTime() ?? Date.now();
+}
+
+/**
+ * Wait for a concurrent rotation to store its replay. The winner's CAS revokes
+ * the parent before `storeRefreshTokenRotationReplay` runs, so a same-interval
+ * loser must poll the parent row instead of returning `invalid_grant`.
+ *
+ * The wait ends when the replay appears, the request is not pending
+ * (including a rotation marked unavailable after issuance or replay storage
+ * failed), or the shorter of `rotationReplayExpiresAt` and
+ * `REFRESH_TOKEN_REPLAY_MAX_WAIT_MS` elapses. The polls back off from 25 ms to
+ * 400 ms, and the last delay stops at that deadline.
+ *
+ * The stored replay supplies the scopes and resources for comparison, so a
+ * mismatched request can also wait. Coordination is through the adapter so
+ * overlapping grants on different instances can still recover.
+ */
+async function waitForRefreshTokenRotationReplay(
+	ctx: GenericEndpointContext,
+	refreshToken: OAuthRefreshToken<Scope[]> & { id: string },
+	request: RefreshTokenRotationReplayRequest,
+) {
+	const cappedDeadline = Date.now() + REFRESH_TOKEN_REPLAY_MAX_WAIT_MS;
+	let latest = refreshToken;
+	let polled = false;
+	let pollInterval = REFRESH_TOKEN_REPLAY_POLL_INTERVAL_MS;
+	while (true) {
+		const lookup = await lookupRefreshTokenRotationReplay(ctx, latest, request);
+		if (lookup.status === "hit") {
+			return lookup.response;
+		}
+		const deadline = Math.min(
+			refreshTokenReplayWaitDeadline(latest),
+			cappedDeadline,
+		);
+		if (lookup.status !== "pending" || Date.now() >= deadline) {
+			return undefined;
+		}
+		if (polled) {
+			await wait(Math.min(pollInterval, deadline - Date.now()));
+			pollInterval = Math.min(
+				pollInterval * 2,
+				REFRESH_TOKEN_REPLAY_MAX_POLL_INTERVAL_MS,
+			);
+		}
+		polled = true;
+		const next = await ctx.context.adapter.findOne<
+			OAuthRefreshToken<Scope[]> & { id: string }
+		>({
+			model: "oauthRefreshToken",
+			where: [{ field: "id", value: refreshToken.id }],
+		});
+		if (!next) {
+			return undefined;
+		}
+		latest = next;
+	}
+}
+
+async function replayRefreshTokenRotationOrThrow(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	params: {
+		client: SchemaClient<Scope[]>;
+		refreshToken: OAuthRefreshToken<Scope[]> & { id: string };
+		scopes: string[];
+		resources?: string[];
+		verifiedConfirmation?: Confirmation;
+		skipDpopVerification?: boolean;
+	},
+) {
+	const replayRequest = await resolveRefreshTokenRotationReplayRequest(
+		ctx,
+		opts,
+		params,
+	);
+	const replay = await waitForRefreshTokenRotationReplay(
+		ctx,
+		params.refreshToken,
+		replayRequest,
+	);
+	if (replay) {
+		return replayRefreshTokenRotationResponse(ctx, replay);
+	}
+	throw new APIError("BAD_REQUEST", {
+		error_description: "invalid refresh token",
+		error: "invalid_grant",
+	});
 }
 
 async function resolveRefreshTokenRotationReplayRequest(
@@ -1440,6 +1915,8 @@ async function resolveRefreshTokenRotationReplayRequest(
 		refreshToken: OAuthRefreshToken<Scope[]> & { id: string };
 		scopes: string[];
 		resources?: string[];
+		verifiedConfirmation?: Confirmation;
+		skipDpopVerification?: boolean;
 	},
 ) {
 	const iat = Math.floor(Date.now() / 1000);
@@ -1449,13 +1926,15 @@ async function resolveRefreshTokenRotationReplayRequest(
 		resources: params.resources,
 		refreshToken: params.refreshToken,
 		iat,
-		scopeExpiresAtSeconds: iat + (opts.accessTokenExpiresIn ?? 3600),
+		scopeExpiresAtSeconds: iat + maxAccessTokenExpiresIn(opts),
 	});
-	const confirmation = await resolveDpopTokenBinding(ctx, opts, {
-		client: params.client,
-		grantIssuance,
-		refreshToken: params.refreshToken,
-	});
+	const confirmation = params.skipDpopVerification
+		? params.verifiedConfirmation
+		: await resolveDpopTokenBinding(ctx, opts, {
+				client: params.client,
+				grantIssuance,
+				refreshToken: params.refreshToken,
+			});
 	return buildRefreshTokenRotationReplayRequest({
 		effectiveScopes: grantIssuance.effectiveScopes,
 		requestedResources: params.resources,
@@ -1472,6 +1951,49 @@ function replayRefreshTokenRotationResponse(
 		...response,
 		expires_in: Math.max(0, response.expires_at - now),
 	});
+}
+
+/**
+ * Resolves the lifetime of a user access token for one grant.
+ *
+ * A number is used as is. A function gets copies of the grant the provider
+ * already validated and nothing from the request, so a client cannot lengthen
+ * its own token by asking. It may throw, which fails the request. It may not
+ * return an unusable number: a result that is not finite after rounding down to
+ * whole seconds, or is below one second, falls back to the default, and a result
+ * above `accessTokenMaxExpiresIn` is lowered to it, so the windows sized from
+ * that bound always outlast the token.
+ */
+async function resolveAccessTokenExpiresIn(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	params: {
+		user: User;
+		client: SchemaClient<Scope[]>;
+		scopes: string[];
+		grantType: GrantType | undefined;
+	},
+): Promise<number> {
+	const configured = opts.accessTokenExpiresIn;
+	if (typeof configured !== "function") {
+		return configured ?? DEFAULT_ACCESS_TOKEN_EXPIRES_IN;
+	}
+	const max = maxAccessTokenExpiresIn(opts);
+	const result = await configured(structuredClone(params));
+	const resolved = typeof result === "number" ? Math.floor(result) : Number.NaN;
+	if (!Number.isFinite(resolved) || resolved < 1) {
+		ctx.context.logger.warn(
+			"accessTokenExpiresIn returned an unusable lifetime, using the default",
+		);
+		return Math.min(DEFAULT_ACCESS_TOKEN_EXPIRES_IN, max);
+	}
+	if (resolved > max) {
+		ctx.context.logger.warn(
+			`accessTokenExpiresIn returned ${resolved} seconds, above accessTokenMaxExpiresIn, using ${max}`,
+		);
+		return max;
+	}
+	return resolved;
 }
 
 async function createUserTokens(
@@ -1503,6 +2025,22 @@ async function createUserTokens(
 			error_description: "issueTokens does not accept act with refreshToken",
 		});
 	}
+	// An issuance without an ID token gets no refresh token either, so it
+	// could not rotate one: the parent would stay usable.
+	if (params.idToken === false && existingRefreshToken) {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error: "server_error",
+			error_description:
+				"issueTokens does not accept idToken: false with refreshToken",
+		});
+	}
+	if (params.idToken === false && params.idTokenClaims) {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error: "server_error",
+			error_description:
+				"issueTokens does not accept idTokenClaims with idToken: false",
+		});
+	}
 	if (params.authorizationDetails?.length && existingRefreshToken) {
 		throw new APIError("INTERNAL_SERVER_ERROR", {
 			error: "server_error",
@@ -1529,7 +2067,12 @@ async function createUserTokens(
 
 	const iat = Math.floor(Date.now() / 1000);
 	const baseExpiry = user
-		? (opts.accessTokenExpiresIn ?? 3600)
+		? await resolveAccessTokenExpiresIn(ctx, opts, {
+				user,
+				client,
+				scopes,
+				grantType,
+			})
 		: (opts.m2mAccessTokenExpiresIn ?? 3600);
 	// Every other access token expiry is min()-ed against this, so the cap holds.
 	const defaultExp = Math.min(
@@ -1575,15 +2118,35 @@ async function createUserTokens(
 	// pure machine-to-machine client that was never authorized for one.
 	// A delegated issuance gets no refresh token: refreshed tokens do not carry
 	// `act`, so a refresh would turn delegated access into impersonation.
-	// Refreshed tokens carry neither `act` nor authorization details.
+	// Refreshed tokens carry neither `act` nor authorization details. An
+	// issuance without an ID token gets none either: a refresh would issue one.
 	const isRefreshToken =
 		user &&
 		!params.act &&
+		params.idToken !== false &&
 		!params.authorizationDetails?.length &&
 		clientAllowsGrant(client, "refresh_token") &&
 		(existingRefreshToken?.scopes?.includes("offline_access") ||
 			scopes.includes("offline_access"));
-	const isJwtAccessToken = audienceClaim && !opts.disableJwtPlugin;
+	// A refresh that drops `offline_access`, whether the client narrowed the
+	// scope or a resource policy filtered it, asks for a session-bound grant,
+	// which cannot start once the session has ended. Refuse before rotation so
+	// the presented `offline_access` token stays usable.
+	if (
+		isRefreshToken &&
+		existingRefreshToken &&
+		!sessionId &&
+		isSessionBoundRefreshToken(existingRefreshToken, effectiveScopes)
+	) {
+		throw new APIError("BAD_REQUEST", {
+			error_description: "invalid refresh token",
+			error: "invalid_grant",
+		});
+	}
+	const isJwtAccessToken =
+		audienceClaim &&
+		grantIssuance.accessTokenFormat === "jwt" &&
+		!opts.disableJwtPlugin;
 	// Kept across rotations, so revoking any refresh token of the grant can
 	// revoke the access tokens it issued. A legacy row without one starts a new
 	// grant ID here. A grant from an authorization code takes its ID from the
@@ -1595,38 +2158,9 @@ async function createUserTokens(
 			: isRefreshToken
 				? generateRandomString(32)
 				: undefined);
-	const isIdToken = user && effectiveScopes.includes("openid");
+	const isIdToken =
+		params.idToken !== false && user && effectiveScopes.includes("openid");
 	const metadata = parseClientMetadata(client.metadata);
-	const additionalIdTokenClaims =
-		isIdToken && user
-			? {
-					...(await collectExtensionIdTokenClaims(opts, {
-						ctx,
-						opts,
-						user,
-						client,
-						scopes: effectiveScopes,
-						grantType,
-						referenceId,
-						sessionId,
-						resources: params.resources,
-						metadata,
-					})),
-					...(params.idTokenClaims ?? {}),
-				}
-			: undefined;
-
-	// Resolve custom fields before any token side effects (refresh rotation, DB writes)
-	const customFields = opts.customTokenResponseFields
-		? await opts.customTokenResponseFields({
-				grantType,
-				user,
-				scopes: effectiveScopes,
-				metadata,
-				verificationValue,
-			})
-		: undefined;
-
 	const refreshResources = grantIssuance.refreshResources;
 	// A confirmation supplied by the caller (an extension client-authentication
 	// strategy, for example mTLS `x5t#S256`, or a binding captured out-of-grant
@@ -1651,6 +2185,73 @@ async function createUserTokens(
 		params.requestedUserInfoClaims ??
 		existingRefreshToken?.requestedUserInfoClaims ??
 		[];
+
+	// Every input is final here, the DPoP binding included, and nothing is
+	// stored yet, so a refusal leaves no token and rotates no refresh token.
+	// Each callback gets its own copy of the issuance's values, so it can
+	// change neither what is issued nor what a later callback sees.
+	const createIssuanceInput = (): OAuthBeforeTokenIssuanceInput => ({
+		ctx,
+		grantType,
+		client,
+		user,
+		referenceId,
+		sessionId,
+		acr,
+		grantId,
+		...structuredClone({
+			authTime,
+			scopes: effectiveScopes,
+			resources: params.resources,
+			amr,
+			act: params.act,
+			authorizationDetails: issuedDetails,
+			confirmation,
+			verificationValue,
+			grantRequest: params.grantRequest,
+		}),
+	});
+	await runBeforeTokenIssuance(opts, createIssuanceInput);
+	// A grant with a one-time credential consumes it only now, so a refusal
+	// above leaves it redeemable.
+	await params.consumeCredential?.();
+
+	const additionalIdTokenClaims =
+		isIdToken && user
+			? {
+					...(await collectExtensionIdTokenClaims(opts, {
+						ctx,
+						opts,
+						user,
+						client,
+						scopes: effectiveScopes,
+						grantType,
+						referenceId,
+						sessionId,
+						resources: params.resources,
+						metadata,
+						grantId,
+					})),
+					...(params.idTokenClaims ?? {}),
+				}
+			: undefined;
+
+	// Resolved after the policy hook and before any token side effect (refresh
+	// rotation, DB writes), so a refusal reaches no response callback.
+	const extensionFields = await collectExtensionTokenResponseFields(
+		opts,
+		createIssuanceInput,
+	);
+	const customFields = opts.customTokenResponseFields
+		? await opts.customTokenResponseFields({
+				grantType,
+				user,
+				scopes: effectiveScopes,
+				metadata,
+				verificationValue,
+				grantId,
+			})
+		: undefined;
 
 	// Refresh token may need to be created beforehand for id field
 	const earlyRefreshToken =
@@ -1696,183 +2297,220 @@ async function createUserTokens(
 				metadata,
 				perRequestClaims,
 				resourcePolicyClaims: grantIssuance.resourceCustomClaims,
+				grantId,
 			})
 		: undefined;
 
-	// Create access token and refresh token in parallel
-	const [accessToken, refreshToken] = await Promise.all([
-		isJwtAccessToken
-			? createJwtAccessToken(
+	const refreshTokenPromise = earlyRefreshToken
+		? Promise.resolve(earlyRefreshToken)
+		: isRefreshToken && user
+			? createRefreshToken(
 					ctx,
 					opts,
 					user,
-					client,
-					audienceClaim,
-					effectiveScopes,
-					{
-						iat,
-						exp,
-						sid: sessionId,
-						referenceId,
-						signingAlgorithm: grantIssuance.signingAlgorithm,
-						signingKeyId: grantIssuance.signingKeyId,
-						accessTokenClaims,
-						confirmation,
-						act: params.act,
-						// Only read back by the JWT revocation check.
-						grantId: opts.revocableJwtAccessTokens ? grantId : undefined,
-						authTime,
-					},
-				).then((token) => ({ token, id: undefined }))
-			: createOpaqueAccessToken(
-					ctx,
-					opts,
-					user,
-					client,
-					effectiveScopes,
-					{
-						iat,
-						exp,
-						sid: sessionId,
-					},
-					params?.resources,
 					referenceId,
 					params.authorizationCodeId,
-					earlyRefreshToken?.id,
+					client,
+					effectiveScopes,
 					{
-						confirmation,
-						requestedUserInfoClaims,
-						act: params.act,
-						// Opaque rows carry the grant only with a refresh token, which
-						// is what revokes them by grant.
-						grantId: isRefreshToken ? grantId : undefined,
-						accessTokenClaims: toStoredAccessTokenClaims(
-							perRequestClaims,
-							opts,
-						),
+						iat,
+						exp: refreshTokenExp,
+						sid: sessionId,
 					},
-				),
-		earlyRefreshToken
-			? earlyRefreshToken
-			: isRefreshToken && user
-				? createRefreshToken(
+					existingRefreshToken,
+					authTime,
+					refreshResources,
+					confirmation,
+					requestedUserInfoClaims,
+					authenticationContext,
+					grantId,
+				)
+			: Promise.resolve(undefined);
+
+	try {
+		// Create access token and refresh token in parallel
+		const [accessToken, refreshToken] = await Promise.all([
+			isJwtAccessToken
+				? createJwtAccessToken(
 						ctx,
 						opts,
 						user,
-						referenceId,
-						params.authorizationCodeId,
+						client,
+						audienceClaim,
+						effectiveScopes,
+						{
+							iat,
+							exp,
+							sid: sessionId,
+							referenceId,
+							signingAlgorithm: grantIssuance.signingAlgorithm,
+							signingKeyId: grantIssuance.signingKeyId,
+							accessTokenClaims,
+							confirmation,
+							act: params.act,
+							// Only read back by the JWT revocation check.
+							grantId: opts.revocableJwtAccessTokens ? grantId : undefined,
+							authTime,
+						},
+					).then((token) => ({ token, id: undefined }))
+				: createOpaqueAccessToken(
+						ctx,
+						opts,
+						user,
 						client,
 						effectiveScopes,
 						{
 							iat,
-							exp: refreshTokenExp,
+							exp,
 							sid: sessionId,
 						},
-						existingRefreshToken,
-						authTime,
-						refreshResources,
-						confirmation,
-						requestedUserInfoClaims,
-						authenticationContext,
-						grantId,
-					)
-				: undefined,
-	]);
+						params?.resources,
+						referenceId,
+						params.authorizationCodeId,
+						earlyRefreshToken?.id,
+						{
+							confirmation,
+							requestedUserInfoClaims,
+							act: params.act,
+							// Opaque rows carry the grant only with a refresh token, which
+							// is what revokes them by grant.
+							grantId: isRefreshToken ? grantId : undefined,
+							accessTokenClaims: toStoredAccessTokenClaims(
+								perRequestClaims,
+								opts,
+							),
+						},
+					),
+			refreshTokenPromise,
+		]);
 
-	// A revocation of this grant marks it before deleting its tokens, so one
-	// that raced this issuance either deleted the tokens stored above or left
-	// the mark for this check. A grant ID generated by this issuance is not
-	// known to any revocation yet. A revocation without a mark, such as a
-	// logout, deletes the refresh token: adapters that do not enforce the
-	// `refreshId` foreign key, such as the memory and MongoDB adapters, accept
-	// the access token insert after it, and revocation deletes linked access
-	// tokens again after the refresh rows, so an insert it misses sees the
-	// refresh token gone here.
-	const checksGrantMark = !!(
-		(existingRefreshToken || params.authorizationCodeId) &&
-		grantId
-	);
-	const [grantRevoked, refreshTokenGone] = await Promise.all([
-		checksGrantMark && grantId ? isGrantRevoked(ctx, grantId) : false,
-		refreshToken?.id
-			? refreshTokenExists(ctx, refreshToken.id).then((exists) => !exists)
-			: false,
-	]);
-	// A mark written after this issuance consumed its code or token outlives
-	// that consume by `grantRevocationWindowMs`, so a check that finishes later
-	// could miss it and fails instead. A mark written earlier, by
-	// `/oauth2/revoke` or a replay of an older rotated token, can still expire
-	// first: that takes the revocation stalling between its mark and its
-	// delete, and this issuance stalling too.
-	const markMayHaveExpired =
-		checksGrantMark &&
-		Date.now() - issuanceStartedAt >= grantRevocationWindowMs(opts);
-	if (grantRevoked || refreshTokenGone || markMayHaveExpired) {
-		if (accessToken.id) {
-			await ctx.context.adapter.delete({
-				model: "oauthAccessToken",
-				where: [{ field: "id", value: accessToken.id }],
-			});
+		// A revocation of this grant marks it before deleting its tokens, so one
+		// that raced this issuance either deleted the tokens stored above or left
+		// the mark for this check. A grant ID generated by this issuance is not
+		// known to any revocation yet. A revocation without a mark, such as a
+		// logout, deletes the refresh token: adapters that do not enforce the
+		// `refreshId` foreign key, such as the memory and MongoDB adapters, accept
+		// the access token insert after it, and revocation deletes linked access
+		// tokens again after the refresh rows, so an insert it misses sees the
+		// refresh token gone here.
+		const checksGrantMark = !!(
+			(existingRefreshToken || params.authorizationCodeId) &&
+			grantId
+		);
+		const [grantRevoked, refreshTokenGone] = await Promise.all([
+			checksGrantMark && grantId ? isGrantRevoked(ctx, grantId) : false,
+			refreshToken?.id
+				? refreshTokenExists(ctx, refreshToken.id).then((exists) => !exists)
+				: false,
+		]);
+		// A mark written after this issuance consumed its code or token outlives
+		// that consume by `grantRevocationWindowMs`, so a check that finishes later
+		// could miss it and fails instead. A mark written earlier, by
+		// `/oauth2/revoke` or a replay of an older rotated token, can still expire
+		// first: that takes the revocation stalling between its mark and its
+		// delete, and this issuance stalling too.
+		const markMayHaveExpired =
+			checksGrantMark &&
+			Date.now() - issuanceStartedAt >= grantRevocationWindowMs(opts);
+		if (grantRevoked || refreshTokenGone || markMayHaveExpired) {
+			const deleteToken = (
+				model: "oauthAccessToken" | "oauthRefreshToken",
+				id: string,
+			) =>
+				retryIdempotent(() =>
+					ctx.context.adapter.delete({
+						model,
+						where: [{ field: "id", value: id }],
+					}),
+				);
+			if (accessToken.id) {
+				await deleteToken("oauthAccessToken", accessToken.id);
+			}
+			if (refreshToken?.id) {
+				await deleteToken("oauthRefreshToken", refreshToken.id);
+			}
+			throw grantRevokedDuringIssuance();
 		}
-		if (refreshToken?.id) {
-			await ctx.context.adapter.delete({
-				model: "oauthRefreshToken",
-				where: [{ field: "id", value: refreshToken.id }],
-			});
-		}
-		throw grantRevokedDuringIssuance();
-	}
 
-	// ID token created after access token so at_hash can be computed
-	const idToken = isIdToken
-		? await createIdToken(
-				ctx,
-				opts,
-				user,
-				client,
-				effectiveScopes,
-				nonce,
-				sessionId,
-				authTime,
-				accessToken.token,
-				additionalIdTokenClaims,
-				authenticationContext,
-			)
-		: undefined;
-
-	const responseBody: OAuthTokenResponse = {
-		...customFields,
-		...(params.tokenResponse ?? {}),
-		...(issuedDetails?.length ? grantedClaims : {}),
-		access_token: accessToken.token,
-		expires_in: exp - iat,
-		expires_at: exp,
-		token_type: confirmationTokenType(confirmation),
-		refresh_token: refreshToken?.token,
-		scope: effectiveScopes.join(" "),
-		id_token: idToken,
-	};
-	if (existingRefreshToken?.id && refreshToken?.id) {
-		try {
-			await storeRefreshTokenRotationReplay(
-				ctx,
-				opts,
-				existingRefreshToken,
-				buildRefreshTokenRotationReplayRequest({
+		// ID token created after access token so at_hash can be computed
+		const idToken = isIdToken
+			? await createIdToken(
+					ctx,
+					opts,
+					user,
+					client,
 					effectiveScopes,
-					requestedResources: params.resources,
-					confirmation,
-				}),
-				responseBody,
-			);
-		} catch (error) {
-			ctx.context.logger.error(
-				"failed to store refresh token rotation replay",
-				error,
-			);
+					nonce,
+					sessionId,
+					authTime,
+					accessToken.token,
+					additionalIdTokenClaims,
+					authenticationContext,
+					grantId,
+				)
+			: undefined;
+
+		const responseBody: OAuthTokenResponse = {
+			...extensionFields,
+			...customFields,
+			...(params.tokenResponse ?? {}),
+			...(issuedDetails?.length ? grantedClaims : {}),
+			access_token: accessToken.token,
+			expires_in: exp - iat,
+			expires_at: exp,
+			token_type: confirmationTokenType(confirmation),
+			refresh_token: refreshToken?.token,
+			scope: effectiveScopes.join(" "),
+			id_token: idToken,
+		};
+		if (existingRefreshToken?.id && refreshToken?.id) {
+			try {
+				await storeRefreshTokenRotationReplay(
+					ctx,
+					opts,
+					existingRefreshToken,
+					buildRefreshTokenRotationReplayRequest({
+						effectiveScopes,
+						requestedResources: params.resources,
+						confirmation,
+					}),
+					responseBody,
+				);
+			} catch (error) {
+				ctx.context.logger.error(
+					"failed to store refresh token rotation replay",
+					error,
+				);
+				await markRefreshTokenRotationReplayUnavailable(
+					ctx,
+					existingRefreshToken,
+				);
+			}
 		}
+		return ctx.json(responseBody);
+	} catch (error) {
+		// A rotation that won the compare-and-swap and then failed leaves no
+		// replay for a concurrent duplicate to wait on, so mark the parent
+		// unavailable and let those duplicates fail now instead of polling. At the
+		// default interval, `0`, no duplicate waits, so no state is written.
+		if (
+			existingRefreshToken?.id &&
+			(opts.refreshTokenReuseInterval ?? 0) > 0 &&
+			!isRefreshTokenRotationInFlightError(error)
+		) {
+			const created = await refreshTokenPromise.then(
+				(token) => token,
+				() => undefined,
+			);
+			if (created?.id) {
+				await markRefreshTokenRotationReplayUnavailable(
+					ctx,
+					existingRefreshToken,
+				);
+			}
+		}
+		throw error;
 	}
-	return ctx.json(responseBody);
 }
 
 /**
@@ -2111,7 +2749,7 @@ async function handleAuthorizationCodeGrant(
 		resources,
 		code_verifier,
 	);
-	const scopes = verificationValue.query.scope?.split(" ");
+	const scopes = verificationValue.query.scope?.split(" ").filter(Boolean);
 	if (!scopes) {
 		throw new APIError("INTERNAL_SERVER_ERROR", {
 			error_description: "verification scope unset",
@@ -2122,7 +2760,8 @@ async function handleAuthorizationCodeGrant(
 
 	// Parse scopes from the authorization request
 	const requestedScopes =
-		(verificationValue.query?.scope as string)?.split(" ") || [];
+		(verificationValue.query?.scope as string)?.split(" ").filter(Boolean) ||
+		[];
 
 	// Check if PKCE is required for this client and authorization request
 	const pkceRequired = isPKCERequired(client, {
@@ -2231,6 +2870,13 @@ async function handleAuthorizationCodeGrant(
 		verificationValue.query.claims,
 		getSupportedClaims(opts),
 	);
+	await assertConsentStillCovers(ctx, client, {
+		userId: user.id,
+		referenceId: verificationValue.referenceId,
+		scopes,
+		resources: authorizedResources ?? [],
+		userInfoClaims: requestedUserInfoClaims,
+	});
 
 	const dpop = await checkDpopProofBeforeConsume(ctx, opts, {
 		client,
@@ -2272,7 +2918,7 @@ async function handleAuthorizationCodeGrant(
 
 	return createUserTokens(ctx, opts, {
 		client,
-		scopes: verificationValue.query.scope?.split(" ") ?? [],
+		scopes: verificationValue.query.scope?.split(" ").filter(Boolean) ?? [],
 		user,
 		grantType: "authorization_code",
 		referenceId: verificationValue.referenceId,
@@ -2493,32 +3139,40 @@ async function handleRefreshTokenGrant(
 
 	validateClientScopes(client, requestedScopes ?? scopes);
 
+	// A session-bound refresh token is never rotated, so presenting one that was
+	// revoked at sign-out is not replay and must not tear down the client's
+	// other grants.
+	const session = await resolveRefreshTokenSession(ctx, refreshToken);
+	if (session.ended) {
+		throw new APIError("BAD_REQUEST", {
+			error_description: "invalid refresh token",
+			error: "invalid_grant",
+		});
+	}
+
 	if (refreshToken.revoked) {
 		if (isWithinRefreshTokenReuseInterval(refreshToken)) {
-			const replayRequest = await resolveRefreshTokenRotationReplayRequest(
-				ctx,
-				opts,
-				{
-					client,
-					refreshToken,
-					scopes: requestedScopes ?? scopes,
-					resources: resources ?? refreshToken.resources,
-				},
-			);
-			const replay = await getRefreshTokenRotationReplay(
-				ctx,
+			return replayRefreshTokenRotationOrThrow(ctx, opts, {
+				client,
 				refreshToken,
-				replayRequest,
-			);
-			if (replay) {
-				return replayRefreshTokenRotationResponse(ctx, replay);
-			}
-			throw new APIError("BAD_REQUEST", {
-				error_description: "invalid refresh token",
-				error: "invalid_grant",
+				scopes: requestedScopes ?? scopes,
+				resources: resources ?? refreshToken.resources,
 			});
 		}
-		await invalidateRefreshFamily(ctx, opts, client_id, refreshToken);
+		// Resource policy is left out so a resource changed since issuance cannot
+		// block reuse detection.
+		await resolveDpopTokenBinding(ctx, opts, {
+			client,
+			grantIssuance: { dpopBoundAccessTokensRequired: false },
+			refreshToken,
+		});
+		await invalidateRefreshFamily(
+			ctx,
+			opts,
+			client_id,
+			refreshToken,
+			"reuse_detected",
+		);
 		throw new APIError("BAD_REQUEST", {
 			error_description: "invalid refresh token",
 			error: "invalid_grant",
@@ -2541,19 +3195,45 @@ async function handleRefreshTokenGrant(
 			: undefined;
 
 	// Generate new tokens
-	return createUserTokens(ctx, opts, {
-		client,
-		scopes: requestedScopes ?? scopes,
-		user,
-		grantType: "refresh_token",
-		referenceId: refreshToken.referenceId,
-		authorizationCodeId: refreshToken.authorizationCodeId,
-		sessionId: refreshToken.sessionId,
-		refreshToken,
-		resources: resources ?? refreshToken.resources,
-		authTime,
-		acr: refreshToken.acr ?? undefined,
-		amr: refreshToken.amr ?? undefined,
-		requestedUserInfoClaims: refreshToken.requestedUserInfoClaims,
-	});
+	try {
+		return await createUserTokens(ctx, opts, {
+			client,
+			scopes: requestedScopes ?? scopes,
+			user,
+			grantType: "refresh_token",
+			referenceId: refreshToken.referenceId,
+			authorizationCodeId: refreshToken.authorizationCodeId,
+			sessionId: session.sessionId,
+			refreshToken,
+			resources: resources ?? refreshToken.resources,
+			authTime,
+			acr: refreshToken.acr ?? undefined,
+			amr: refreshToken.amr ?? undefined,
+			requestedUserInfoClaims: refreshToken.requestedUserInfoClaims,
+		});
+	} catch (error) {
+		if (
+			(opts.refreshTokenReuseInterval ?? 0) <= 0 ||
+			!isRefreshTokenRotationInFlightError(error)
+		) {
+			throw error;
+		}
+		const latest = await ctx.context.adapter.findOne<
+			OAuthRefreshToken<Scope[]> & { id: string }
+		>({
+			model: "oauthRefreshToken",
+			where: [{ field: "id", value: refreshToken.id }],
+		});
+		if (!latest || !isWithinRefreshTokenReuseInterval(latest)) {
+			throw error;
+		}
+		return replayRefreshTokenRotationOrThrow(ctx, opts, {
+			client,
+			refreshToken: latest,
+			scopes: requestedScopes ?? scopes,
+			resources: resources ?? latest.resources,
+			verifiedConfirmation: getRefreshTokenRotationInFlightBinding(error),
+			skipDpopVerification: true,
+		});
+	}
 }

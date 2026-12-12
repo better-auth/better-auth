@@ -5,13 +5,14 @@ import {
 } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins";
 import { getAcrValuesSupported } from "./authentication-context";
-import { validateIssuerUrl } from "./authorize";
 import {
 	applyOAuthProviderMetadataExtensions,
+	assertAdvertisedAuthMethodsSupported,
 	getClientDiscoveries,
 	getSupportedAuthMethods,
 	getSupportedGrantTypes,
 } from "./extensions";
+import { validateIssuerUrl } from "./issuer";
 import {
 	isPushedAuthorizationRequestEnabled,
 	PUSHED_AUTHORIZATION_REQUEST_PATH,
@@ -25,6 +26,23 @@ import type {
 	TokenEndpointAuthMethod,
 } from "./types/oauth";
 import { getAuthEndpointUrl, getJwtPlugin } from "./utils";
+
+/**
+ * Algorithms the provider can sign ID tokens with: the JWT plugin's primary
+ * `keyPairConfig.alg` plus every algorithm in `keyPairConfigs`, whose keys are
+ * created on first use. Without the JWT plugin, ID tokens use HS256 with the
+ * client secret.
+ */
+export function getIdTokenSigningAlgorithms(
+	opts: OAuthOptions<Scope[]>,
+	jwtPluginOptions: JwtOptions | undefined,
+): JWSAlgorithms[] | ["HS256"] {
+	if (opts.disableJwtPlugin) return ["HS256"];
+	const primary = jwtPluginOptions?.jwks?.keyPairConfig?.alg ?? "EdDSA";
+	const extras =
+		jwtPluginOptions?.jwks?.keyPairConfigs?.map((c) => c.alg) ?? [];
+	return Array.from(new Set<JWSAlgorithms>([primary, ...extras]));
+}
 
 export function authServerMetadata(
 	ctx: GenericEndpointContext,
@@ -131,16 +149,24 @@ function buildAuthServerMetadata(
 	// Any contributed `clientDiscovery` implicitly produces public clients
 	// (CIMD, wallet attestation, etc.), so it flips `public_client_supported`
 	// and the advertised `"none"` auth method alongside unauthenticated DCR.
-	const publicClientSupported =
-		opts.allowUnauthenticatedClientRegistration || clientDiscoveries.length > 0;
+	// `advertisedMetadata.token_endpoint_auth_methods_supported` overrides the
+	// derivation, so a provider with protected DCR can still advertise that its
+	// token endpoint accepts public clients.
+	assertAdvertisedAuthMethodsSupported(opts);
+	const advertisedAuthMethods =
+		opts.advertisedMetadata?.token_endpoint_auth_methods_supported;
+	const publicClientSupported = advertisedAuthMethods
+		? advertisedAuthMethods.includes("none")
+		: opts.allowUnauthenticatedClientRegistration ||
+			clientDiscoveries.length > 0;
 	const authMetadata = authServerMetadata(ctx, jwtPluginOptions, {
 		scopes_supported: opts.advertisedMetadata?.scopes_supported ?? opts.scopes,
 		dynamic_client_registration_supported: opts.allowDynamicClientRegistration,
 		public_client_supported: publicClientSupported,
 		grant_types_supported: getSupportedGrantTypes(opts),
-		token_endpoint_auth_methods_supported: getSupportedAuthMethods(opts, {
-			includeNone: publicClientSupported,
-		}),
+		token_endpoint_auth_methods_supported:
+			advertisedAuthMethods ??
+			getSupportedAuthMethods(opts, { includeNone: publicClientSupported }),
 		endpoint_auth_methods_supported: getSupportedAuthMethods(opts),
 		jwt_disabled: opts.disableJwtPlugin,
 		dpop_signing_alg_values_supported: opts.dpop?.signingAlgorithms,
@@ -190,17 +216,10 @@ export function oidcServerMetadata(
 			? ["public", "pairwise"]
 			: ["public"],
 		acr_values_supported: getAcrValuesSupported(opts),
-		id_token_signing_alg_values_supported: (() => {
-			if (opts.disableJwtPlugin) return ["HS256" as const];
-			// Advertise every algorithm the plugin can sign with: the primary
-			// keyPairConfig.alg plus every alg declared in keyPairConfigs[]
-			// (lazy-minted on demand for per-resource signing pins).
-			// Deduplicated so overlapping declarations don't produce repeats.
-			const primary = jwtPluginOptions?.jwks?.keyPairConfig?.alg ?? "EdDSA";
-			const extras =
-				jwtPluginOptions?.jwks?.keyPairConfigs?.map((c) => c.alg) ?? [];
-			return Array.from(new Set<JWSAlgorithms>([primary, ...extras]));
-		})(),
+		id_token_signing_alg_values_supported: getIdTokenSigningAlgorithms(
+			opts,
+			jwtPluginOptions,
+		),
 		end_session_endpoint: getAuthEndpointUrl(ctx, "/oauth2/end-session"),
 		request_parameter_supported: false,
 		request_uri_parameter_supported: false,

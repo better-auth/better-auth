@@ -1,10 +1,12 @@
 import type { OAuthExtensionGrantHandler } from "@better-auth/oauth-provider";
 import {
+	assertConsentStillCovers,
 	parseScopes,
 	resolveResourcePolicy,
 	toResourceList,
 	validateClientScopes,
 } from "@better-auth/oauth-provider/internal";
+import { parseActor } from "./actor";
 import { readAuthorizationDetails } from "./authorization-details";
 import { CIBA_ERROR_CODES, oauthError } from "./error-codes";
 import type { CibaRequest } from "./schema";
@@ -13,7 +15,8 @@ import type { ResolvedCibaOptions } from "./types";
 /**
  * Token-endpoint handler for the CIBA poll (CIBA §10.1, §11). Polling at the
  * fixed `interval`, expiry, and denial follow the device authorization grant;
- * an approved request is claimed once, atomically, before tokens are issued.
+ * an approved request is claimed once, atomically, after
+ * `beforeTokenIssuance` accepts and before tokens are stored.
  */
 export const createCibaGrantHandler =
 	(options: ResolvedCibaOptions): OAuthExtensionGrantHandler =>
@@ -24,9 +27,7 @@ export const createCibaGrantHandler =
 		}
 		// CIBA §10.1: the client authenticates as registered.
 		const { client, clientId, confirmation } =
-			await provider.authenticateClient({
-				requireCredentials: !options.allowPublicClients,
-			});
+			await provider.authenticateClient();
 
 		const { adapter } = ctx.context;
 		const request = await adapter.findOne<CibaRequest>({
@@ -86,10 +87,15 @@ export const createCibaGrantHandler =
 		const authorizationDetails = readAuthorizationDetails(
 			request.authorizationDetails,
 		);
-		// The provider issues no refresh token with authorization details, so
-		// the returned scope leaves out `offline_access`.
+		const actor =
+			request.actor === null || request.actor === undefined
+				? undefined
+				: parseActor(request.actor);
+		// The provider issues no refresh token with authorization details or an
+		// actor, so the returned scope leaves out `offline_access`.
 		const scopes = parseScopes(request.scope).filter(
-			(scope) => !authorizationDetails || scope !== "offline_access",
+			(scope) =>
+				scope !== "offline_access" || (!authorizationDetails && !actor),
 		);
 		validateClientScopes(client, scopes);
 		// RFC 8707 §2.2: the poll may narrow the approved resources.
@@ -127,6 +133,18 @@ export const createCibaGrantHandler =
 				"INTERNAL_SERVER_ERROR",
 			);
 		}
+		// A link approval stored a consent, so it follows that consent as an
+		// approved device code does. `completeCibaRequest` stores none.
+		if (request.approvedViaConsent) {
+			await assertConsentStillCovers(ctx, client, {
+				userId: request.userId,
+				referenceId: request.referenceId ?? undefined,
+				scopes: parseScopes(request.scope),
+				// Every approved resource, not the narrowed poll.
+				resources: approvedResources,
+				userInfoClaims: [],
+			});
+		}
 		// A rejected DPoP proof also refuses here, before the claim.
 		const binding = await provider.resolveConfirmation({
 			client,
@@ -134,24 +152,6 @@ export const createCibaGrantHandler =
 			resources,
 			confirmation,
 		});
-		const claimed = await adapter.consumeOne<CibaRequest>({
-			model: "cibaRequest",
-			where: [
-				...where,
-				{ field: "status", value: "approved" },
-				{ field: "expiresAt", operator: "gt", value: new Date() },
-			],
-		});
-		if (!claimed) {
-			if (request.expiresAt <= new Date()) {
-				oauthError(
-					"expired_token",
-					CIBA_ERROR_CODES.EXPIRED_AUTH_REQ_ID.message,
-				);
-			}
-			oauthError("invalid_grant", CIBA_ERROR_CODES.INVALID_AUTH_REQ_ID.message);
-		}
-
 		return provider.issueTokens({
 			client,
 			scopes,
@@ -161,13 +161,39 @@ export const createCibaGrantHandler =
 			originalResources: approvedResources.length
 				? approvedResources
 				: undefined,
-			referenceId: claimed.referenceId ?? undefined,
-			authTime: claimed.authTime ?? undefined,
-			acr: claimed.acr ?? undefined,
-			amr: claimed.amr ?? undefined,
+			referenceId: request.referenceId ?? undefined,
+			grantRequest: request,
+			authTime: request.authTime ?? undefined,
+			acr: request.acr ?? undefined,
+			amr: request.amr?.length ? request.amr : undefined,
 			// A DPoP proof on this poll, or a sender-constraint proved at client
 			// authentication, binds the issued token.
 			confirmation: binding,
 			authorizationDetails,
+			act: actor,
+			// The claim waits for `beforeTokenIssuance`, so a refusal keeps the
+			// approved request for another poll.
+			consumeCredential: async () => {
+				const claimed = await adapter.consumeOne<CibaRequest>({
+					model: "cibaRequest",
+					where: [
+						...where,
+						{ field: "status", value: "approved" },
+						{ field: "expiresAt", operator: "gt", value: new Date() },
+					],
+				});
+				if (!claimed) {
+					if (request.expiresAt <= new Date()) {
+						oauthError(
+							"expired_token",
+							CIBA_ERROR_CODES.EXPIRED_AUTH_REQ_ID.message,
+						);
+					}
+					oauthError(
+						"invalid_grant",
+						CIBA_ERROR_CODES.INVALID_AUTH_REQ_ID.message,
+					);
+				}
+			},
 		});
 	};

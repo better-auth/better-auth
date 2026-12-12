@@ -2,7 +2,16 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { generateRandomString } from "better-auth/crypto";
 import { APIError } from "better-call";
 import { parseAuthorizationRequest } from "./authorize";
-import { getDpopProofJwt, verifyEndpointDpopProof } from "./dpop";
+import { throwInvalidClient } from "./client-authentication";
+import {
+	getDpopProofJwt,
+	throwInvalidDpopProof,
+	verifyEndpointDpopProof,
+} from "./dpop";
+import {
+	getRecordedAuthenticatedClient,
+	getRecordedDpopProof,
+} from "./request-authentication";
 import { getSignedQueryExpiresIn } from "./signed-query";
 import { getOAuthProviderApi } from "./token";
 import type { OAuthOptions, Scope } from "./types";
@@ -50,7 +59,7 @@ const CLIENT_AUTHENTICATION_PARAMETERS = [
 ] as const;
 
 /** Copies `params` without the client authentication parameters. */
-function withoutClientAuthentication(
+export function withoutClientAuthentication(
 	params: Record<string, unknown>,
 ): Record<string, unknown> {
 	const copy = { ...params };
@@ -80,19 +89,32 @@ export async function authenticateAuthorizationRequest(
 	requestUriErrorDescription: string,
 ) {
 	const provider = getOAuthProviderApi(ctx, opts, "authorization_code");
-	await provider.challengeDpopNonce();
-	// Public clients identify themselves with client_id alone; confidential
-	// clients must authenticate. A `client_id` the caller set from stored
-	// state stands in for one the request left out, and any client the request
-	// names must be that client.
 	if (body.client_id !== undefined && typeof body.client_id !== "string") {
 		tokenError("BAD_REQUEST", "invalid_request", "client_id must be a string");
 	}
-	const { clientId } = await provider.authenticateClient({
-		// An empty `client_id` is omitted, as client authentication reads it.
-		clientId: body.client_id || undefined,
-		requireCredentials: false,
-	});
+	// A client that `authenticateClient` already proved on this request is not
+	// authenticated again: its one-time assertion `jti` is already used up.
+	const authenticated = await getRecordedAuthenticatedClient(ctx);
+	let clientId: string;
+	if (authenticated) {
+		if (body.client_id && body.client_id !== authenticated.clientId) {
+			throwInvalidClient("client_id does not match the authenticated client", {
+				method: authenticated.method,
+			});
+		}
+		clientId = authenticated.clientId;
+	} else {
+		await provider.challengeDpopNonce();
+		// Public clients identify themselves with client_id alone; confidential
+		// clients must authenticate. A `client_id` the caller set from stored
+		// state stands in for one the request left out, and any client the
+		// request names must be that client.
+		({ clientId } = await provider.authenticateClient({
+			// An empty `client_id` is omitted, as client authentication reads it.
+			clientId: body.client_id || undefined,
+			requireCredentials: false,
+		}));
+	}
 
 	const params = withoutClientAuthentication(body);
 	if (params.request_uri !== undefined) {
@@ -108,6 +130,16 @@ export async function authenticateAuthorizationRequest(
 	params.client_id = clientId;
 
 	const bindDpopProof = async (query: { dpop_jkt?: string }) => {
+		// A proof `verifyDpopProof` already checked on this request is not
+		// verified again, which would reject its `jti` as replayed.
+		const verified = await getRecordedDpopProof(ctx);
+		if (verified) {
+			if (query.dpop_jkt !== undefined && query.dpop_jkt !== verified.jkt) {
+				throwInvalidDpopProof("DPoP proof key does not match dpop_jkt");
+			}
+			query.dpop_jkt = verified.jkt;
+			return;
+		}
 		// A `dpop_jkt` without a proof still binds the code (RFC 9449 §10).
 		if (!getDpopProofJwt(ctx)) return;
 		// Checked as the token endpoint checks a code's key: before the nonce
@@ -158,7 +190,7 @@ export async function pushedAuthorizationRequestEndpoint(
 	const now = Date.now();
 	// The raw parameters are stored so /oauth2/authorize validates them again,
 	// as it does a front-channel request.
-	await ctx.context.internalAdapter.createVerificationValue({
+	const stored = await ctx.context.internalAdapter.createVerificationValue({
 		identifier: await getStoredIdentifier(opts, id),
 		value: JSON.stringify({
 			clientId,
@@ -168,6 +200,14 @@ export async function pushedAuthorizationRequestEndpoint(
 		updatedAt: new Date(now),
 		expiresAt: new Date(now + expiresIn * 1000),
 	});
+	// A verification.create.before hook can veto the create by returning false.
+	if (!stored) {
+		tokenError(
+			"INTERNAL_SERVER_ERROR",
+			"server_error",
+			"unable to store the pushed authorization request",
+		);
+	}
 	ctx.setStatus(201);
 	return ctx.json({
 		request_uri: `${REQUEST_URI_PREFIX}${id}`,
@@ -239,13 +279,16 @@ export async function loadPushedAuthorizationRequest(
 	const stored: StoredPushedAuthorizationRequest = JSON.parse(pushed.value);
 	if (stored.clientId !== clientId) return { status: "invalid" };
 	const now = Date.now();
-	await internalAdapter.createVerificationValue({
+	const loaded = await internalAdapter.createVerificationValue({
 		identifier: loadedIdentifier,
 		value: pushed.value,
 		createdAt: new Date(now),
 		updatedAt: new Date(now),
 		expiresAt: new Date(now + getSignedQueryExpiresIn(opts) * 1000),
 	});
+	// Without the moved request, code issuance could not use it up. Failing
+	// now spares the user a login and consent that cannot issue a code.
+	if (!loaded) return { status: "not_found" };
 	return { status: "found", query: stored.query };
 }
 

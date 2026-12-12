@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import * as z from "zod";
 import { getAuthoritativeSessionFromCtx } from "../../api/routes/session";
@@ -19,42 +20,6 @@ import { DEVICE_AUTHORIZATION_CODE_MAX_LENGTH } from "./schema";
 /* cspell:disable-next-line */
 const defaultCharset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_DEVICE_CODE_GENERATION_ATTEMPTS = 3;
-const UNIQUE_CONSTRAINT_ERROR_IDENTIFIERS = new Set([
-	"11000",
-	"1062",
-	"2067",
-	"23505",
-	"2601",
-	"2627",
-	"ER_DUP_ENTRY",
-	"P2002",
-	"SQLITE_CONSTRAINT_UNIQUE",
-]);
-
-function isUniqueConstraintError(error: unknown) {
-	if (typeof error !== "object" || error === null) return false;
-
-	const details = error as Record<string, unknown>;
-	const identifiers = [
-		details.code,
-		details.errcode,
-		details.errno,
-		details.number,
-	];
-	if (
-		identifiers.some((identifier) =>
-			UNIQUE_CONSTRAINT_ERROR_IDENTIFIERS.has(String(identifier)),
-		)
-	) {
-		return true;
-	}
-
-	const message = details.message;
-	return (
-		typeof message === "string" &&
-		/unique(?: key)? constraint|duplicate (?:entry|key)|e11000/i.test(message)
-	);
-}
 
 const defaultUserCodePattern = new RegExp(`^[${defaultCharset}]+$`, "i");
 
@@ -527,7 +492,7 @@ Follow [rfc8628#section-3.2](https://datatracker.ietf.org/doc/html/rfc8628#secti
 						},
 					});
 				} catch (error) {
-					if (!isUniqueConstraintError(error)) throw error;
+					if (!isUniqueViolation(error)) throw error;
 					continue;
 				}
 
@@ -607,16 +572,33 @@ export interface DeviceCodeRedemptionResult<
 	user: User;
 }
 
-/**
- * Runs the RFC 8628 polling and one-time claim state machine shared by every
- * token issuer. Issuers supply ownership checks and grant-specific validation,
- * but cannot bypass expiry, polling, denial, or atomic consumption.
- */
-export async function redeemDeviceCode<
+export interface DeviceCodeRedemptionPreparation<
 	DeviceCodeFields extends Record<string, unknown>,
 	AuthorizationContext,
 	RedemptionContext,
->(input: {
+> extends Omit<
+		DeviceCodeRedemptionResult<
+			DeviceCodeFields,
+			AuthorizationContext,
+			RedemptionContext
+		>,
+		"claimedDeviceCode"
+	> {
+	/** The approved device code as read, before it is claimed. */
+	deviceCode: DeviceCode & DeviceCodeFields & { userId: string };
+	/**
+	 * Claims the device code with one atomic consume and returns it. Fails with
+	 * `invalid_grant` when a concurrent request claimed it first, or
+	 * `expired_token` when it expired.
+	 */
+	claim: () => Promise<DeviceCode & DeviceCodeFields & { userId: string }>;
+}
+
+interface DeviceCodeRedemptionInput<
+	DeviceCodeFields extends Record<string, unknown>,
+	AuthorizationContext,
+	RedemptionContext,
+> {
 	ctx: GenericEndpointContext;
 	deviceCode: string;
 	authorizeRedemption: (
@@ -628,8 +610,57 @@ export async function redeemDeviceCode<
 		deviceCode: DeviceCode & DeviceCodeFields,
 		authorizationContext: AuthorizationContext,
 	) => RedemptionContext | Promise<RedemptionContext>;
-}): Promise<
+}
+
+/**
+ * Runs the RFC 8628 polling and one-time claim state machine shared by every
+ * token issuer. Issuers supply ownership checks and grant-specific validation,
+ * but cannot bypass expiry, polling, denial, or atomic consumption.
+ */
+export async function redeemDeviceCode<
+	DeviceCodeFields extends Record<string, unknown>,
+	AuthorizationContext,
+	RedemptionContext,
+>(
+	input: DeviceCodeRedemptionInput<
+		DeviceCodeFields,
+		AuthorizationContext,
+		RedemptionContext
+	>,
+): Promise<
 	DeviceCodeRedemptionResult<
+		DeviceCodeFields,
+		AuthorizationContext,
+		RedemptionContext
+	>
+> {
+	const redemption = await prepareDeviceCodeRedemption(input);
+	return {
+		claimedDeviceCode: await redemption.claim(),
+		authorizationContext: redemption.authorizationContext,
+		redemptionContext: redemption.redemptionContext,
+		user: redemption.user,
+	};
+}
+
+/**
+ * Runs everything in {@link redeemDeviceCode} that can refuse a poll, and
+ * leaves the claim to the caller. For an issuer whose own last check has to run
+ * before the code is spent: it must call `claim` once, after that check and
+ * before it issues anything.
+ */
+export async function prepareDeviceCodeRedemption<
+	DeviceCodeFields extends Record<string, unknown>,
+	AuthorizationContext,
+	RedemptionContext,
+>(
+	input: DeviceCodeRedemptionInput<
+		DeviceCodeFields,
+		AuthorizationContext,
+		RedemptionContext
+	>,
+): Promise<
+	DeviceCodeRedemptionPreparation<
 		DeviceCodeFields,
 		AuthorizationContext,
 		RedemptionContext
@@ -722,33 +753,44 @@ export async function redeemDeviceCode<
 				DEVICE_AUTHORIZATION_ERROR_CODES.USER_NOT_FOUND.message,
 		});
 	}
-	// Keep every fallible validation and lookup before this destructive claim.
-	// Credential side effects remain after it so concurrent polls cannot both
-	// issue from the same code.
-	const claimedDeviceCode = await input.ctx.context.adapter.consumeOne<
-		DeviceCode & DeviceCodeFields
-	>({
-		model: "deviceCode",
-		where: [
-			{ field: "id", value: deviceCodeRecord.id },
-			authorization.ownershipWhere,
-			{ field: "status", value: "approved" },
-		],
-	});
-	if (!claimedDeviceCode?.userId) {
-		throw new APIError("BAD_REQUEST", {
-			error: "invalid_grant",
-			error_description:
-				DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_DEVICE_CODE.message,
-		});
-	}
-
 	return {
-		claimedDeviceCode: claimedDeviceCode as DeviceCode &
+		deviceCode: deviceCodeRecord as DeviceCode &
 			DeviceCodeFields & { userId: string },
 		authorizationContext: authorization.context,
 		redemptionContext,
 		user,
+		// Keep every fallible validation and lookup before this destructive claim.
+		// Credential side effects remain after it so concurrent polls cannot both
+		// issue from the same code.
+		claim: async () => {
+			const claimedDeviceCode = await input.ctx.context.adapter.consumeOne<
+				DeviceCode & DeviceCodeFields
+			>({
+				model: "deviceCode",
+				where: [
+					{ field: "id", value: deviceCodeRecord.id },
+					authorization.ownershipWhere,
+					{ field: "status", value: "approved" },
+					{ field: "expiresAt", operator: "gt", value: new Date() },
+				],
+			});
+			if (!claimedDeviceCode?.userId) {
+				if (deviceCodeRecord.expiresAt <= new Date()) {
+					throw new APIError("BAD_REQUEST", {
+						error: "expired_token",
+						error_description:
+							DEVICE_AUTHORIZATION_ERROR_CODES.EXPIRED_DEVICE_CODE.message,
+					});
+				}
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_grant",
+					error_description:
+						DEVICE_AUTHORIZATION_ERROR_CODES.INVALID_DEVICE_CODE.message,
+				});
+			}
+			return claimedDeviceCode as DeviceCode &
+				DeviceCodeFields & { userId: string };
+		},
 	};
 }
 

@@ -9,13 +9,20 @@ import {
 	errors as joseErrors,
 	jwtVerify,
 } from "jose";
+import { getAcceptedIssuers } from "./issuer";
 import type {
 	OAuthOpaqueAccessToken,
 	OAuthOptions,
 	OAuthRefreshToken,
+	OAuthTokenRevokedEvent,
 	Scope,
 } from "./types";
-import { getJwksSource, getJwtPlugin, getStoredToken } from "./utils";
+import {
+	getJwksSource,
+	getStoredToken,
+	JWT_ACCESS_TOKEN_TYPE,
+	tokenError,
+} from "./utils";
 
 /** Signature, issuer, and `azp` are verified; audience and client are not. */
 export type JwtAccessTokenPayload = JWTPayload & { azp: string; sid?: string };
@@ -44,8 +51,9 @@ const jwksInfrastructureErrorCodes = new Set([
  * Verifies a JWT access token issued by this server. Returns `"inactive"` for
  * one that is expired or fails claim validation, so the lookup can stop: it
  * cannot be another token type. Returns `null` for anything else (an opaque
- * token, a malformed or forged JWT, a JWT that is not an access token) so the
- * lookup can continue. Key-set failures still throw.
+ * token, a malformed or forged JWT, a JWT that is not an access token, such as
+ * one without `typ: at+jwt`) so the lookup can continue. Key-set failures
+ * still throw.
  */
 async function verifyJwtAccessToken(
 	ctx: GenericEndpointContext,
@@ -61,16 +69,25 @@ async function verifyJwtAccessToken(
 	} catch {
 		return null;
 	}
-	const jwtPluginOptions = getJwtPlugin(ctx.context).options;
 	const jwks = await getJwks(token, getJwksSource(ctx));
 	let payload: JWTPayload;
 	try {
 		// Do not pass jose's `audience` option: access-token audiences are
 		// resource identifiers, which each endpoint validates itself.
 		({ payload } = await jwtVerify(token, createLocalJWKSet(jwks), {
-			issuer: jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL,
+			issuer: getAcceptedIssuers(ctx.context, opts),
+			// RFC 9068 §4: other JWTs signed with these keys, such as session or
+			// app JWTs, must not pass as access tokens. jose compares media
+			// types, so `application/at+jwt` and any letter case also match.
+			typ: JWT_ACCESS_TOKEN_TYPE,
 		}));
 	} catch (error) {
+		if (
+			error instanceof joseErrors.JWTClaimValidationFailed &&
+			error.claim === "typ"
+		) {
+			return null;
+		}
 		// jose checks claims only after the signature verifies. `JWTExpired` is
 		// not a subclass of `JWTClaimValidationFailed`, so both are listed.
 		if (
@@ -143,11 +160,12 @@ export async function findRefreshToken(
 			: { token: value };
 	} catch (error) {
 		// A `decrypt` that rejects the format, with a 400 or a JOSE error such as
-		// `compactDecrypt` throws, means this is not a refresh token. Any other
-		// failure is real.
+		// `compactDecrypt` throws, means this is not a refresh token. A key-set
+		// failure and any other error are real.
 		if (
 			(isAPIError(error) && error.statusCode === 400) ||
-			error instanceof joseErrors.JOSEError
+			(error instanceof joseErrors.JOSEError &&
+				!jwksInfrastructureErrorCodes.has(error.code))
 		) {
 			return null;
 		}
@@ -208,9 +226,48 @@ export function authorizationCodeGrantId(authorizationCodeId: string) {
 	);
 }
 
+export const DEFAULT_ACCESS_TOKEN_EXPIRES_IN = 3600;
+
+/**
+ * The longest lifetime, in seconds, of a user access token this configuration
+ * can issue: `accessTokenExpiresIn`, or `accessTokenMaxExpiresIn` when that is
+ * a function and the resolver's result is bounded by it. A window that has to
+ * outlast every token, such as a grant's revocation entry or the record of a
+ * redeemed code, sizes itself from this and never from one grant's lifetime.
+ */
+export function maxAccessTokenExpiresIn(opts: OAuthOptions<Scope[]>): number {
+	return typeof opts.accessTokenExpiresIn === "function"
+		? (opts.accessTokenMaxExpiresIn ?? DEFAULT_ACCESS_TOKEN_EXPIRES_IN)
+		: (opts.accessTokenExpiresIn ?? DEFAULT_ACCESS_TOKEN_EXPIRES_IN);
+}
+
 /** How long a grant's revocation mark lasts, before its one-second margin. */
 export function grantRevocationWindowMs(opts: OAuthOptions<Scope[]>) {
-	return (opts.accessTokenExpiresIn ?? 3600) * 1000;
+	return maxAccessTokenExpiresIn(opts) * 1000;
+}
+
+/**
+ * When the mark of a grant revoked now expires. Every access token the grant
+ * issued has expired by then.
+ */
+export function grantRevocationExpiresAt(opts: OAuthOptions<Scope[]>) {
+	return new Date(Date.now() + grantRevocationWindowMs(opts) + 1000);
+}
+
+/**
+ * Revocation is complete when the callback runs. Log delivery failures so
+ * clients receive the response for the revocation that already took effect.
+ */
+export async function notifyTokenRevoked(
+	opts: OAuthOptions<Scope[]>,
+	event: OAuthTokenRevokedEvent,
+) {
+	if (!opts.onTokenRevoked) return;
+	try {
+		await opts.onTokenRevoked(event);
+	} catch (error) {
+		event.ctx.context.logger.error("onTokenRevoked callback failed", error);
+	}
 }
 
 /**
@@ -221,9 +278,10 @@ export function grantRevocationWindowMs(opts: OAuthOptions<Scope[]>) {
  * With `revocableJwtAccessTokens`, the mark also revokes every JWT access token
  * carrying the grant's `grant_id`.
  *
- * The entry lasts `accessTokenExpiresIn`: every user access token expires
- * within that of being issued, so the entry outlives every token the grant
- * issued before it was written. One more second covers a token accepted
+ * The entry lasts the longest access token lifetime (see
+ * `maxAccessTokenExpiresIn`): every user access token expires within that of
+ * being issued, so the entry outlives every token the grant issued before it
+ * was written. One more second covers a token accepted
  * until its `exp` and secondary storage rounding the TTL down. An issuance
  * that reaches its check that long after consuming its grant fails anyway
  * (see `createUserTokens`).
@@ -234,11 +292,26 @@ export async function markGrantRevoked(
 	grant: { grantId?: string | null; clientId: string },
 ) {
 	if (!grant.grantId) return;
-	await ctx.context.internalAdapter.createVerificationValue({
+	const stored = await ctx.context.internalAdapter.createVerificationValue({
 		identifier: grantRevocationIdentifier(grant.grantId),
 		value: grant.clientId,
-		expiresAt: new Date(Date.now() + grantRevocationWindowMs(opts) + 1000),
+		expiresAt: grantRevocationExpiresAt(opts),
 	});
+	if (!stored) revocationNotRecorded();
+}
+
+/**
+ * Fails a revocation whose record a `verification.create.before` hook vetoed.
+ * The token stays usable, so the revocation must not be reported as done
+ * (RFC 7009 §2.2). The veto is a policy, not a temporary condition, so this is
+ * a server error rather than a retryable 503 (RFC 7009 §2.2.1).
+ */
+export function revocationNotRecorded(): never {
+	tokenError(
+		"INTERNAL_SERVER_ERROR",
+		"server_error",
+		"unable to record the revocation",
+	);
 }
 
 export async function isGrantRevoked(

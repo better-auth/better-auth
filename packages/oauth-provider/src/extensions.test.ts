@@ -252,6 +252,8 @@ describe("oauth-provider extensions", async () => {
 				customAccessTokenClaims: () => ({ undefined_probe: undefined }),
 				customUserInfoClaims: () => ({
 					custom_userinfo_claim: "custom-userinfo",
+					name: "",
+					picture: "",
 					sub: "malicious-custom-sub", // re-pinned by the endpoint
 					email_verified: true, // first-party override of a base claim
 				}),
@@ -503,7 +505,9 @@ describe("oauth-provider extensions", async () => {
 		expect((response.error as { error?: string } | undefined)?.error).toBe(
 			"invalid_client",
 		);
-		expect(responseHeaders?.get("WWW-Authenticate")).toBe("Basic");
+		expect(responseHeaders?.get("WWW-Authenticate")).toBe(
+			'Basic realm="oauth"',
+		);
 	});
 
 	it("authorizes against the resolved record, not the strategy", async () => {
@@ -664,6 +668,7 @@ describe("oauth-provider extensions", async () => {
 		// First-party customUserInfoClaims may override a provider base claim,
 		// unlike an additive third-party extension claim. `sub` stays re-pinned.
 		expect(userInfo.data?.email_verified).toBe(true);
+		expect(userInfo.data).toMatchObject({ name: "", picture: "" });
 
 		const introspection = await client.$fetch<Record<string, unknown>>(
 			"/oauth2/introspect",
@@ -2397,7 +2402,9 @@ describe("authenticateClient with an expected client", async () => {
 			basic(basicClient.client_id, basicClient.client_secret!),
 		);
 		expect(otherCredentials.status).toBe(401);
-		expect(otherCredentials.headers.get("WWW-Authenticate")).toBe("Basic");
+		expect(otherCredentials.headers.get("WWW-Authenticate")).toBe(
+			'Basic realm="oauth"',
+		);
 		expect(await otherCredentials.json()).toMatchObject({
 			error: "invalid_client",
 		});

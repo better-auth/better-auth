@@ -10,13 +10,15 @@ import { createHash } from "@better-auth/utils/hash";
 import { deleteSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import { getJwks } from "better-auth/oauth2";
+import type { JWSAlgorithms } from "better-auth/plugins";
 import { resolveSigningKey, signJWT } from "better-auth/plugins";
 import type { Session } from "better-auth/types";
 import { APIError } from "better-call";
 import type { JWTPayload } from "jose";
 import { compactVerify, createLocalJWKSet, decodeJwt } from "jose";
 import type { OAuthRedirectResult } from "./authorize";
-import { getIssuer, handleRedirect } from "./authorize";
+import { handleRedirect } from "./authorize";
+import { getAcceptedIssuers, getIssuer } from "./issuer";
 import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
 	decryptStoredClientSecret,
@@ -26,6 +28,7 @@ import {
 	isRedirectUriTransportAllowed,
 	resolveSubjectIdentifier,
 } from "./utils";
+import { getDeliveryTargetRejection } from "./utils/delivery-target";
 
 const BACKCHANNEL_LOGOUT_EVENT_URI =
 	"http://schemas.openid.net/event/backchannel-logout";
@@ -74,6 +77,8 @@ export interface SessionLogoutPlan {
 	accessTokenIds: string[];
 	refreshTokenIds: string[];
 	sessionId: string;
+	/** The `iss` of each Logout Token. */
+	issuer: string;
 	backchannelTargets: BackchannelLogoutTarget[];
 	/**
 	 * Each client's `frontchannel_logout_uri` with `iss` and `sid` appended,
@@ -98,6 +103,7 @@ async function signLogoutToken(
 	ctx: GenericEndpointContext,
 	options: Parameters<typeof signJWT>[1]["options"],
 	resolvedKey: Awaited<ReturnType<typeof resolveSigningKey>>,
+	signingAlgorithm: JWSAlgorithms | undefined,
 	claims: {
 		iss: string;
 		aud: string;
@@ -117,7 +123,9 @@ async function signLogoutToken(
 			},
 		},
 		header: { typ: LOGOUT_TOKEN_JWT_TYP },
-		resolvedKey: resolvedKey ?? undefined,
+		// A client's registered algorithm selects its own key.
+		resolvedKey: signingAlgorithm ? undefined : (resolvedKey ?? undefined),
+		signingAlgorithm,
 	});
 }
 
@@ -127,14 +135,15 @@ async function signLogoutToken(
  * Token identifiers must be captured here because their `sessionId` foreign key
  * is cleared when the session row disappears.
  *
- * Revocation is the stored backstop, not the primary enforcement: introspection
- * and `/userinfo` already treat a token whose session has ended as inactive
- * (see `validateOpaqueAccessToken` / `validateJwtAccessToken`), so a missed
- * `revoked` write cannot keep a session-bound token alive on its own. Access
- * tokens bound to the session are revoked as OP hardening. Refresh tokens
- * follow OIDC Back-Channel Logout 1.0 §2.7: those without `offline_access` are
- * revoked; `offline_access` refresh tokens survive so long-lived API access can
- * outlive the browser session.
+ * Introspection, `/userinfo`, and the refresh grant also check the session at
+ * use, but only while a token still names it: a database that enforces the
+ * foreign key clears `sessionId` when the session row is deleted, and a JWT
+ * access token keeps its `sid` claim. Opaque access tokens and refresh tokens
+ * therefore still depend on this cleanup. Access tokens bound to the session
+ * are revoked as OP hardening. Refresh tokens follow OIDC Back-Channel Logout
+ * 1.0 §2.7: those without `offline_access` are revoked; `offline_access`
+ * refresh tokens survive so long-lived API access can outlive the browser
+ * session.
  *
  * Token revocation runs regardless of the JWT plugin (refresh-token revocation
  * has no dependency on signing). Only Logout Token delivery needs the JWT
@@ -249,6 +258,7 @@ async function prepareSessionLogoutPlan(
 			accessTokenIds: accessToRevokeIds,
 			refreshTokenIds: refreshToRevokeIds,
 			sessionId,
+			issuer,
 			backchannelTargets,
 			frontchannelLogoutUris,
 		};
@@ -262,10 +272,14 @@ async function prepareSessionLogoutPlan(
  * Apply a prepared logout plan after the session deletion succeeds. Core runs
  * `session.delete.after` after the row is consumed and, for transactional
  * callers, only after the transaction commits.
+ *
+ * `isConfiguredOrigin` reports whether the operator vouches for an origin, as
+ * `deliverBackchannelLogoutTokens` describes.
  */
 async function applySessionLogoutPlan(
 	ctx: GenericEndpointContext,
 	plan: SessionLogoutPlan,
+	isConfiguredOrigin: (url: string) => boolean,
 ): Promise<void> {
 	const revokedAt = new Date();
 	const adapter = await getCurrentAdapter(ctx.context.adapter);
@@ -285,8 +299,8 @@ async function applySessionLogoutPlan(
 				})
 			: Promise.resolve(),
 	]);
-	// Session liveness remains authoritative, but operators still need a signal
-	// if the stored revocation backstop drifts from the committed session state.
+	// The refresh grant and introspection check the session at use, but
+	// operators still need a signal when this revocation fails.
 	for (const result of revocations) {
 		if (result.status === "rejected") {
 			ctx.context.logger.error(
@@ -297,7 +311,7 @@ async function applySessionLogoutPlan(
 	}
 
 	if (plan.backchannelTargets.length > 0) {
-		await deliverBackchannelLogoutTokens(ctx, plan);
+		await deliverBackchannelLogoutTokens(ctx, plan, isConfiguredOrigin);
 	}
 }
 
@@ -309,17 +323,31 @@ async function applySessionLogoutPlan(
  * one it completes inline so delivery is not lost on request teardown.
  *
  * Spec §2.5: "the OP SHOULD NOT retransmit", so each RP gets a single attempt
- * within `BACKCHANNEL_DISPATCH_TIMEOUT_MS`. Every per-client failure (fetch
- * error, non-2xx response, signing error, subject resolution error) is
- * logged; none of them can reject the outer promise.
+ * within `BACKCHANNEL_DISPATCH_TIMEOUT_MS`. Every per-client failure (rejected
+ * delivery target, fetch error, non-2xx response, signing error, subject
+ * resolution error) is logged; none of them can reject the outer promise.
+ *
+ * Targets run in parallel without a concurrency limit. The fan-out is bounded
+ * by the clients holding a token bound to this one session, and each target
+ * adds at most one DNS lookup per logout. `dns.lookup` cannot be cancelled, so
+ * the deadline stops the wait and not the lookup, but `fetch` resolves the same
+ * name the same way, so the check does not add a kind of work the delivery
+ * did not already do. A name that fails to resolve skips the POST, so it costs
+ * one lookup. A target whose origin the operator configured in
+ * `trustedOrigins` skips the lookup.
+ *
+ * `isConfiguredOrigin` must decide from the list resolved at initialization,
+ * never from the sign-out request. A `trustedOrigins` callback and the base URL
+ * can resolve from request input such as the Host header, and that request
+ * comes from the party the check defends against.
  */
 async function deliverBackchannelLogoutTokens(
 	ctx: GenericEndpointContext,
 	plan: SessionLogoutPlan,
+	isConfiguredOrigin: (url: string) => boolean,
 ): Promise<void> {
 	const logger = ctx.context.logger;
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
-	const iss = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
 	const iat = Math.floor(Date.now() / 1000);
 	const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 	// Resolve the signing key once and reuse it for every RP target. A custom
@@ -331,13 +359,35 @@ async function deliverBackchannelLogoutTokens(
 	await Promise.allSettled(
 		plan.backchannelTargets.map(async ({ client, sub }) => {
 			try {
+				// One deadline covers the target check and the POST, so a slow name
+				// server cannot extend the per-RP ceiling.
+				const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
+				// An origin the operator vouches for may resolve to a private address,
+				// as a split-horizon name does. Unlike SSO discovery, the host as
+				// written is still classified.
+				const rejection = await getDeliveryTargetRejection(
+					client.backchannelLogoutUri!,
+					signal,
+					{
+						skipResolution: isConfiguredOrigin(client.backchannelLogoutUri!),
+					},
+				);
+				if (rejection) {
+					logger.warn(
+						`back-channel logout to client ${client.clientId} skipped: backchannel_logout_uri ${rejection}`,
+					);
+					return;
+				}
 				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
 				const token = await signLogoutToken(
 					ctx,
 					jwtPluginOptions,
 					resolvedKey,
+					client.idTokenSignedResponseAlg === "HS256"
+						? undefined
+						: (client.idTokenSignedResponseAlg ?? undefined),
 					{
-						iss,
+						iss: plan.issuer,
 						aud: client.clientId,
 						sub,
 						sid: plan.sessionId,
@@ -353,8 +403,9 @@ async function deliverBackchannelLogoutTokens(
 						Accept: "application/json",
 					},
 					body: new URLSearchParams({ logout_token: token }),
-					signal: AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS),
-					redirect: "error",
+					signal,
+					// Not "error": Workers rejects it. The status check refuses 3xx and opaque redirects.
+					redirect: "manual",
 				});
 				// Spec §2.8: RP MUST return 200; many frameworks normalize empty 200
 				// bodies to 204, which is commonly accepted.
@@ -866,7 +917,12 @@ async function verifyLogoutHint(
 			) as JWTPayload;
 		}
 
-		if (payload.iss !== getIssuer(ctx, opts)) return null;
+		if (
+			typeof payload.iss !== "string" ||
+			!getAcceptedIssuers(ctx.context, opts).includes(payload.iss)
+		) {
+			return null;
+		}
 		if (!normalizeLogoutAudiences(payload.aud).includes(client.clientId)) {
 			return null;
 		}

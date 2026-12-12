@@ -6,8 +6,10 @@ import {
 	isReservedOAuthClientMetadataField,
 	stripReservedOAuthClientMetadataExtensions,
 } from "./client-metadata";
+import { RESERVED_TOKEN_RESPONSE_FIELDS } from "./token-response-fields";
 import type {
 	ClientDiscovery,
+	OAuthBeforeTokenIssuanceInput,
 	OAuthClaimExtensionInput,
 	OAuthClientAuthenticationStrategy,
 	OAuthClientMetadataExtensionInput,
@@ -238,10 +240,70 @@ export function validateOAuthProviderExtensions(
 	check("interaction request parameter", (k) => k.interactionRequestParameters);
 }
 
+/**
+ * Validates the shape of `advertisedMetadata.token_endpoint_auth_methods_supported`:
+ * a non-empty list without duplicates. Runs at setup.
+ */
+export function validateAdvertisedAuthMethodsShape(
+	methods: readonly TokenEndpointAuthMethod[] | undefined,
+) {
+	if (!methods) return;
+	const name = "advertisedMetadata.token_endpoint_auth_methods_supported";
+	if (methods.length === 0) {
+		throw new BetterAuthError(
+			`${name} cannot be empty. Omit it to use the derived list.`,
+		);
+	}
+	const seen = new Set<string>();
+	for (const method of methods) {
+		if (seen.has(method)) {
+			throw new BetterAuthError(`${name} lists ${method} more than once`);
+		}
+		seen.add(method);
+	}
+}
+
+/**
+ * Checks that every advertised auth method is one the server supports. This
+ * needs the full extension set, which is only known once companion plugins have
+ * called {@link extendOAuthProvider}, so it runs when discovery metadata is
+ * built rather than at setup.
+ */
+export function assertAdvertisedAuthMethodsSupported(
+	opts: OAuthOptions<Scope[]>,
+) {
+	const methods =
+		opts.advertisedMetadata?.token_endpoint_auth_methods_supported;
+	if (!methods) return;
+	const supported = new Set(
+		getSupportedAuthMethods(opts, { includeNone: true }),
+	);
+	for (const method of methods) {
+		if (!supported.has(method)) {
+			throw new BetterAuthError(
+				`advertisedMetadata.token_endpoint_auth_methods_supported ${method} is not a supported token endpoint auth method`,
+			);
+		}
+	}
+}
+
 function getOAuthProviderExtensions(
 	opts: OAuthOptions<Scope[]>,
 ): OAuthProviderExtension[] {
 	return opts.extensions ?? [];
+}
+
+/**
+ * The `beforeAuthorization` hooks in the order they run: extensions in
+ * registration order, then the provider's own option.
+ */
+export function getBeforeAuthorizationHooks(opts: OAuthOptions<Scope[]>) {
+	return [
+		...getOAuthProviderExtensions(opts).map(
+			(extension) => extension.beforeAuthorization,
+		),
+		opts.beforeAuthorization,
+	].filter((hook) => hook !== undefined);
 }
 
 /**
@@ -520,6 +582,7 @@ async function collectClaims(
 	run: (
 		extension: OAuthProviderExtension,
 	) => Awaitable<Record<string, unknown> | undefined>,
+	contributionLabel = "claim",
 ) {
 	const extensions = getOAuthProviderExtensions(opts);
 	const claims: Record<string, unknown> = {};
@@ -535,7 +598,7 @@ async function collectClaims(
 			const owner = owners.get(key);
 			if (owner !== undefined) {
 				logger.warn(
-					`oauth-provider: ${describeExtension(extensions, owner)} and ${describeExtension(extensions, extension)} both contributed the claim "${key}"; keeping the value from ${describeExtension(extensions, owner)}.`,
+					`oauth-provider: ${describeExtension(extensions, owner)} and ${describeExtension(extensions, extension)} both contributed the ${contributionLabel} "${key}"; keeping the value from ${describeExtension(extensions, owner)}.`,
 				);
 				continue;
 			}
@@ -544,6 +607,47 @@ async function collectClaims(
 		}
 	}
 	return claims;
+}
+
+/**
+ * Runs each extension's `beforeTokenIssuance` in registration order, then the
+ * option's, each with its own input from `createInput`. The first throw
+ * refuses the issuance.
+ */
+export async function runBeforeTokenIssuance(
+	opts: OAuthOptions<Scope[]>,
+	createInput: () => OAuthBeforeTokenIssuanceInput,
+) {
+	for (const extension of getOAuthProviderExtensions(opts)) {
+		if (extension.beforeTokenIssuance) {
+			await extension.beforeTokenIssuance(createInput());
+		}
+	}
+	if (opts.beforeTokenIssuance) await opts.beforeTokenIssuance(createInput());
+}
+
+/**
+ * Collects every extension's `tokenResponseFields`, first contributor winning
+ * a field, without the fields the provider owns.
+ */
+export async function collectExtensionTokenResponseFields(
+	opts: OAuthOptions<Scope[]>,
+	createInput: () => OAuthBeforeTokenIssuanceInput,
+) {
+	const fields = await collectClaims(
+		opts,
+		(extension) => extension.tokenResponseFields?.(createInput()),
+		"token response field",
+	);
+	for (const key of Object.keys(fields)) {
+		if (RESERVED_TOKEN_RESPONSE_FIELDS.has(key)) {
+			logger.warn(
+				`oauth-provider: an extension contributed the token response field "${key}", which the provider owns; leaving it out.`,
+			);
+			delete fields[key];
+		}
+	}
+	return fields;
 }
 
 export function collectExtensionAccessTokenClaims(

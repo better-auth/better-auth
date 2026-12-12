@@ -207,4 +207,20 @@ describe("validatePublicClientJwks", () => {
 	])("rejects a $name", ({ jwks }) => {
 		expect(validatePublicClientJwks(jwks)).toMatchObject({ valid: false });
 	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9964#section-3.1
+	 */
+	it("rejects an AKP key carrying its private seed as private key material", () => {
+		expect(
+			validatePublicClientJwks({
+				keys: [
+					{ kty: "AKP", alg: "ML-DSA-65", pub: "public", priv: "private" },
+				],
+			}),
+		).toEqual({
+			valid: false,
+			error: "jwks must contain only public asymmetric keys",
+		});
+	});
 });
