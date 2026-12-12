@@ -8,6 +8,7 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import { accountSchema, userSchema } from "@better-auth/core/db";
+import { appendQueryParams } from "@better-auth/core/utils/url";
 import { defu } from "defu";
 import * as z from "zod";
 import { originCheck } from "../../api";
@@ -384,21 +385,28 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 						const originalCallbackURL =
 							ctx.body?.callbackURL || ctx.context.baseURL;
 
-						// Override baseURL to production so redirect_uri points to production
-						// This ensures OAuth provider callbacks go to the production server
+						const basePath = ctx.context.options.basePath ?? "/api/auth";
+						const configuredPath = stripTrailingSlash(
+							basePath.startsWith("/") ? basePath : `/${basePath}`,
+						);
+						const mountPath = ctx.context.baseURL
+							? stripTrailingSlash(new URL(ctx.context.baseURL).pathname)
+							: configuredPath;
 						if (productionURL) {
-							const productionBaseURL = `${stripTrailingSlash(productionURL)}${ctx.context.options.basePath || "/api/auth"}`;
-							ctx.context.baseURL = productionBaseURL;
+							const production = new URL(productionURL);
+							const appPath = stripTrailingSlash(production.pathname);
+							// A path in productionURL is the application prefix for basePath.
+							ctx.context.baseURL =
+								production.origin +
+								(appPath ? appPath + configuredPath : mountPath);
+						} else {
+							ctx.context.baseURL = stripTrailingSlash(ctx.context.baseURL);
 						}
 
-						// Construct proxy callback URL
-						const newCallbackURL = `${stripTrailingSlash(currentURL.origin)}${
-							ctx.context.options.basePath || "/api/auth"
-						}/callback/${providerId}/oauth-proxy?callbackURL=${encodeURIComponent(
-							originalCallbackURL,
-						)}`;
-
-						ctx.body.callbackURL = newCallbackURL;
+						ctx.body.callbackURL = appendQueryParams(
+							`${currentURL.origin}${mountPath}/callback/${providerId}/oauth-proxy`,
+							new URLSearchParams({ callbackURL: originalCallbackURL }),
+						);
 					}),
 				},
 				{
@@ -512,6 +520,7 @@ export const oAuthProxy = <O extends OAuthProxyOptions>(opts?: O) => {
 							throw redirectOnError(ctx, errorURL, "oauth_provider_not_found");
 						}
 
+						ctx.context.baseURL = stripTrailingSlash(ctx.context.baseURL);
 						const exchanged = await exchangeOAuthCallback(ctx, provider, {
 							code,
 							codeVerifier: stateData.codeVerifier,

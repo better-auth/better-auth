@@ -68,6 +68,18 @@ it.for([
 	expect(useFetch).toHaveBeenCalledWith(url, expect.anything());
 });
 
+it.for([
+	{ baseURL: "https://example.com/custom/auth/" },
+	{ baseURL: "https://example.com", basePath: "/custom/auth/" },
+])("joins the Vue session endpoint to an explicit auth URL", (options) => {
+	const useFetch = vi.fn(() => new Promise<never>(() => undefined));
+	void createVueClient(options).useSession(useFetch);
+	expect(useFetch).toHaveBeenCalledWith(
+		"https://example.com/custom/auth/get-session",
+		expect.anything(),
+	);
+});
+
 /**
  * @see https://github.com/better-auth/better-auth/issues/5358
  */

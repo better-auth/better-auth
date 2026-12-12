@@ -9,6 +9,7 @@ import {
 	describe,
 	expect,
 	it,
+	onTestFinished,
 	vi,
 } from "vitest";
 import {
@@ -209,9 +210,10 @@ describe("oauth-proxy", async () => {
 			},
 		};
 
-		async function createAccountLinkingFlow() {
+		async function createAccountLinkingFlow(basePath = "/api/auth") {
 			const preview = await getTestInstance({
 				baseURL: "http://preview.example.com",
+				basePath,
 				secret: "preview-main-secret",
 				plugins: [
 					oAuthProxy({
@@ -227,6 +229,7 @@ describe("oauth-proxy", async () => {
 			const production = await getTestInstance(
 				{
 					baseURL: "http://localhost:3000",
+					basePath,
 					secret: "production-main-secret",
 					plugins: [oAuthProxy({ secret: proxySecret })],
 					socialProviders,
@@ -282,18 +285,10 @@ describe("oauth-proxy", async () => {
 				);
 				if (!proxyCallbackURL) throw new Error("Proxy callback URL is missing");
 
-				const proxyCallback = new URL(proxyCallbackURL);
-				const callbackPath = `${proxyCallback.pathname.replace(
-					"/api/auth",
-					"",
-				)}${proxyCallback.search}`;
-				let finalRedirect: string | null = null;
-				await preview.client.$fetch(callbackPath, {
-					headers,
-					onError(context) {
-						finalRedirect = context.response.headers.get("location");
-					},
-				});
+				const completion = await preview.auth.handler(
+					new Request(proxyCallbackURL, { headers }),
+				);
+				const finalRedirect = completion.headers.get("location");
 
 				return {
 					authorizationRedirectURI,
@@ -304,6 +299,16 @@ describe("oauth-proxy", async () => {
 
 			return { completeLink, preview, user };
 		}
+
+		it("uses the same redirect URI at authorization and token exchange for a trailing-slash mount", async () => {
+			const { completeLink } = await createAccountLinkingFlow("/auth/");
+			const result = await completeLink("access-token", "openid profile");
+			expect(result.authorizationRedirectURI).toBe(
+				"http://localhost:3000/auth/callback/google",
+			);
+			expect(result.tokenRedirectURI).toBe(result.authorizationRedirectURI);
+			expect(result.finalRedirect).toBe("/settings");
+		});
 
 		it("creates and updates the provider account for the initiating user", async () => {
 			const { completeLink, preview, user } = await createAccountLinkingFlow();
@@ -474,46 +479,96 @@ describe("oauth-proxy", async () => {
 		});
 	});
 
-	it("should proxy to the original request url", async () => {
-		const { client } = await getTestInstance({
+	it.each([
+		{
 			baseURL: "https://myapp.com",
-			plugins: [
-				oAuthProxy({
-					productionURL: "https://login.myapp.com",
-				}),
-			],
-			socialProviders: {
-				google: {
-					clientId: "test",
-					clientSecret: "test",
+			basePath: undefined,
+			mount: "/api/auth",
+			productionPath: "/app/",
+			redirectMount: "/app/api/auth",
+		},
+		{
+			baseURL: undefined,
+			basePath: undefined,
+			mount: "/app/api/auth",
+			productionPath: "",
+			redirectMount: "/app/api/auth",
+		},
+		{
+			baseURL: "https://myapp.com/app/api/auth",
+			basePath: undefined,
+			mount: "/app/api/auth",
+			productionPath: "/app/",
+			redirectMount: "/app/api/auth",
+		},
+		{
+			baseURL: "https://myapp.com/custom/auth",
+			basePath: "/unused",
+			mount: "/custom/auth",
+			productionPath: "",
+			redirectMount: "/custom/auth",
+		},
+		{
+			baseURL: "https://myapp.com",
+			basePath: "/",
+			mount: "",
+			productionPath: "/app/",
+			redirectMount: "/app",
+		},
+	])(
+		"uses the mounted path for both proxy callbacks ($baseURL, $basePath)",
+		async ({ baseURL, basePath, mount, productionPath, redirectMount }) => {
+			if (baseURL === undefined) {
+				vi.stubEnv("BETTER_AUTH_URL", "https://myapp.com/app/api/auth");
+				onTestFinished(() => {
+					vi.unstubAllEnvs();
+				});
+			}
+			const { auth } = await getTestInstance({
+				baseURL,
+				basePath,
+				plugins: [
+					oAuthProxy({
+						productionURL: `https://login.myapp.com${productionPath}`,
+					}),
+				],
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
 				},
-			},
-		});
-		const res = await client.signIn.social(
-			{
-				provider: "google",
-				callbackURL: "/dashboard",
-			},
-			{
-				throw: true,
-			},
-		);
-		const state = new URL(res.url!).searchParams.get("state");
-		await client.$fetch(`/callback/google?code=test&state=${state}`, {
-			onError(context) {
-				const location = context.response.headers.get("location");
-				if (!location) {
-					throw new Error("Location header not found");
-				}
-				expect(location).toContain(
-					"https://myapp.com/api/auth/callback/google/oauth-proxy?callbackURL=%2Fdashboard",
-				);
-				// Should have profile parameter (passthrough mode)
-				const profile = new URL(location).searchParams.get("profile");
-				expect(profile).toBeTruthy();
-			},
-		});
-	});
+			});
+			const response = await auth.handler(
+				new Request(`https://myapp.com${mount}/sign-in/social`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						provider: "google",
+						callbackURL: "/dashboard",
+					}),
+				}),
+			);
+			expect(response.status).toBe(200);
+			const authorization = new URL((await response.json()).url);
+			expect(authorization.searchParams.get("redirect_uri")).toBe(
+				`https://login.myapp.com${redirectMount}/callback/google`,
+			);
+			const state = authorization.searchParams.get("state");
+			const callback = await auth.handler(
+				new Request(
+					`https://myapp.com${mount}/callback/google?code=test&state=${state}`,
+				),
+			);
+			expect(callback.status).toBe(302);
+			const location = new URL(callback.headers.get("location")!);
+			expect(location.origin + location.pathname).toBe(
+				`https://myapp.com${mount}/callback/google/oauth-proxy`,
+			);
+			expect(location.searchParams.get("callbackURL")).toBe("/dashboard");
+			expect(location.searchParams.get("profile")).toBeTruthy();
+		},
+	);
 
 	it("should require state cookie if it's not in proxy url", async () => {
 		const { client } = await getTestInstance({
