@@ -542,29 +542,15 @@ jwt({
 });
 ```
 
-### Resource `allowedScopes` treats an empty list as no restriction
+### Resource `allowedScopes` rejects empty lists
 
-This applies if a resource has an empty `allowedScopes`, whether you wrote `allowedScopes: []` or an adapter that cannot store `null` read the value back as `[]`. In 1.7, an empty list was an allowlist with no entries, so every token request for that resource failed with `invalid_scope`. In 1.8, an omitted `allowedScopes`, `null`, and `[]` all allow every requested scope, and `[]` is rejected as input:
+This applies if you set `allowedScopes: []` on a resource, in your `resources` config or through the admin endpoints. In 1.7, an empty list denied every scope with `invalid_scope`. 1.8 rejects it as input: a `resources` entry with `allowedScopes: []` makes `oauthProvider()` throw at startup, and the admin create and update endpoints return `400`.
 
-* A stored `[]` row now allows every requested scope. Existing rows are not rewritten, and no schema migration is needed. The data change below is still yours to make.
-* A `resources` entry with `allowedScopes: []` makes `oauthProvider()` throw at startup.
-* `adminCreateOAuthResource` and `adminUpdateOAuthResource` reject `allowedScopes: []` with `400`. Omit the field, or pass `null`, to allow every requested scope.
-* The admin endpoints return `null` for a resource with no restriction, including a stored `[]`. Before, they returned the stored value.
-* A new resource you create or seed without `allowedScopes`, and a row re-seeded in `overwrite` mode without it, is stored as `[]`. The `merge` and `insertOnly` seed modes leave an existing row's list unchanged. This lets adapters that cannot store `null`, such as Prisma on PostgreSQL, CockroachDB, or MongoDB, persist it. You no longer need to declare `allowedScopes` on every resource, including the one `mcp()` adds. Code that reads the `oauthResource` table directly must treat `null` and `[]` alike.
+Resources that 1.7 stored with an empty list keep denying every scope, and no database migration is needed. The admin endpoints return `allowedScopes: []` for these resources and `null` for a resource with no restriction.
 
-**What to do:** before the first 1.8 process starts, find the stored resources whose `allowedScopes` is empty, and set `disabled: true` on each one that relied on denying every scope, or give it real scopes. In 1.8, `adminListOAuthResources` and `adminGetOAuthResource` return `null` for a stored `[]`, so they cannot show these rows afterwards. A database query stops working too once 1.8 creates, seeds, or resets an unrestricted resource, because that row is also stored as `[]` and looks the same as a legacy deny-all row. List the rows first with the 1.7 `adminListOAuthResources` endpoint or a direct database query. Also remove the empty `allowedScopes` from your config. Use `adminUpdateOAuthResource` for a row that already exists. A `disabled: true` in your `resources` config reaches an existing row only with `resourceSeedMode: "merge"` or `"overwrite"`.
+**What to do:** replace `allowedScopes: []` in your config with `disabled: true`, which fails token requests for the resource with `invalid_target`. For a resource that already exists, set `disabled: true` with `adminUpdateOAuthResource`. To remove a scope restriction, pass `allowedScopes: null`.
 
-`disabled: true` is the supported way to refuse a resource. A token request for a disabled resource fails with `invalid_target`, whatever scopes it asks for, and no new token is issued for it. Access tokens already issued for the resource keep verifying until they expire. A refresh token for a disabled resource fails with `invalid_target`, so the client cannot get a new access token.
-
-Until every instance runs 1.8, a deployment that mixes 1.7 and 1.8 processes reads the same row differently. A stored `[]` denies every scope on 1.7 and allows every scope on 1.8. A resource that a 1.8 process creates, seeds, or resets without scopes is stored as `[]`, so a 1.7 process denies it. Set `disabled: true` first, because both versions refuse a disabled resource.
-
-```ts title="block-resource.ts"
-await auth.api.adminUpdateOAuthResource({
-  params: { identifier: "https://api.example.com" },
-  body: { disabled: true },
-  headers,
-});
-```
+If you read the `oauthResource` table directly, `null` means no restriction. 1.8 stores a resource with no restriction as `[]` with `policyVersion: 2`, so that Prisma with PostgreSQL or MongoDB can store it. An empty list at any other `policyVersion` denies every scope.
 
 ### Extension and API authors
 
@@ -733,10 +719,10 @@ The SimpleWebAuthn types that `@better-auth/passkey/client` re-exports now come 
 
 **What to do:**
 
-- Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
-- To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
-- To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
-- Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
+* Run the passkey plugin on Node.js 22 or newer, or Deno 2.4 or newer.
+* To keep offering only EdDSA, ES256, and RS256, set `registration.supportedAlgorithmIDs` to `[-8, -7, -257]`.
+* To keep accepting new passkeys that use one of the algorithms listed above, add its identifier to `registration.supportedAlgorithmIDs`.
+* Replace imports of `AuthenticatorTransportFuture` with `AuthenticatorTransport`, or type transport lists as `string[]`.
 
 ### Electron sign-in waits for two-factor verification
 
