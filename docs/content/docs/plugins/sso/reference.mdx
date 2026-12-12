@@ -405,6 +405,10 @@ SP signing key, used when `spMetadata.privateKey` is not set.
 
 Attribute names to read. See [Attribute mapping](/docs/plugins/sso/saml#attribute-mapping).
 
+`authnRequest` <span className="opacity-70">`object`</span>
+
+Shapes the AuthnRequest: `nameIDPolicy` (`boolean`, defaults to `true`), `forceAuthn` (`boolean`, defaults to `false`), and `requestedAuthnContext` (`{ comparison?: "exact" | "minimum" | "maximum" | "better"; authnContextClassRefs: string[] }`). See [AuthnRequest options](/docs/plugins/sso/saml#authnrequest-options).
+
 <Accordions>
   <Accordion title="samlConfig.idpMetadata">
     `metadata` <span className="opacity-70">`string`</span>
