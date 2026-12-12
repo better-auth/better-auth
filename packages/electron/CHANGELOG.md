@@ -1,5 +1,23 @@
 # @better-auth/electron
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13320](https://github.com/better-auth/better-auth/pull/13320) [`7e7f16d`](https://github.com/better-auth/better-auth/commit/7e7f16dbabc6e04f59204ab387599c2f8b2ea588) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `electronClient` now keeps session-only (`expires: null`, such as `rememberMe: false`) cookies strictly in process memory so they end when the app restarts, purges previously persisted session-only cookies on startup, removes unused `local_cache` disk writes, and matches auth endpoints on parsed `URL.pathname`.
+
+  The `disableCache` option is deprecated and now has no effect because session data is kept only in process memory.
+
+- [#13320](https://github.com/better-auth/better-auth/pull/13320) [`7e7f16d`](https://github.com/better-auth/better-auth/commit/7e7f16dbabc6e04f59204ab387599c2f8b2ea588) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `GET /electron/init-oauth-proxy` now invokes social sign-in in-process with only `user-agent` and `accept-language` headers instead of self-fetching over HTTP with ambient request headers.
+
+- [#13339](https://github.com/better-auth/better-auth/pull/13339) [`4395701`](https://github.com/better-auth/better-auth/commit/4395701cf9ba7da154df048eab68d526863b63db) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `GET /electron/init-oauth-proxy` now enforces the resolved `/sign-in/social` rate-limit rule and shared bucket before dispatching social sign-in, while preserving the client's trusted rate-limit identity and keeping forwarded sign-in headers stripped.
+
+- [#13320](https://github.com/better-auth/better-auth/pull/13320) [`7e7f16d`](https://github.com/better-auth/better-auth/commit/7e7f16dbabc6e04f59204ab387599c2f8b2ea588) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `/electron/token` now preserves the source session's `createdAt` timestamp and caps the initial transferred session and cookie expiry at the source session's `expiresAt`. `/electron/transfer-user` now validates an authoritative session via `sensitiveSessionMiddleware`, and both routes send `Cache-Control: no-store`.
+
+- [#13320](https://github.com/better-auth/better-auth/pull/13320) [`7e7f16d`](https://github.com/better-auth/better-auth/commit/7e7f16dbabc6e04f59204ab387599c2f8b2ea588) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Direct sign-in and sign-up Electron query parameters now take precedence over an existing transfer cookie, and the transfer cookie preserves a fixed `expiresAt` deadline instead of extending it on intermediate requests.
+
+- [`c8b851e`](https://github.com/better-auth/better-auth/commit/c8b851e2f86c18d8ad49f37742daf9ce37cc7690) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey challenges, Electron sign-in transfers, and OAuth provider consent requests signed before a `secrets` rotation are now accepted while the earlier secret stays configured.
+
 ## 1.7.30
 
 ## 1.7.29

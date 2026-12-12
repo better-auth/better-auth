@@ -1,5 +1,19 @@
 # @better-auth/scim
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13321](https://github.com/better-auth/better-auth/pull/13321) [`761c48c`](https://github.com/better-auth/better-auth/commit/761c48c951942d43078324e4d8525fb501d55324) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Scoped SCIM `onRequest` and hook path matching to the mounted Better Auth `basePath` with segment boundaries so unrelated paths containing `/scim/v2/` are left untouched.
+
+- [#13306](https://github.com/better-auth/better-auth/pull/13306) [`f0c5198`](https://github.com/better-auth/better-auth/commit/f0c51989988768f34dcd522063f36f9cff27f5bd) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - SCIM User and Group endpoints now authenticate bearer credentials and verify required scopes before checking media types or reading and normalizing HTTP request bodies. Because SCIM write endpoints defer HTTP body reading until authentication succeeds, generic `hooks.before` handlers that run before the SCIM plugin receive an unset `ctx.body` on HTTP requests; read from a clone of `ctx.request` or move body-dependent logic to a hook that runs after the SCIM plugin.
+
+- [#13306](https://github.com/better-auth/better-auth/pull/13306) [`f0c5198`](https://github.com/better-auth/better-auth/commit/f0c51989988768f34dcd522063f36f9cff27f5bd) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Added configurable `patch` limits (`maxDocumentBytes` default 1 MiB, `maxOperations` default 2,000, `maxTargets` default 4,000, and `maxPathLength` default 1,024) with RFC 7644 error responses. PATCH requests exceeding these defaults now return `413` or `400`, so directories sending larger batches should raise the relevant `patch` option; HTTP POST and PUT bodies use the larger of `maxDocumentBytes` and 1 MiB. Also switched PATCH path and multi-valued attribute processing to linear-pass algorithms and moved PATCH delta and Group member ownership checks ahead of lock acquisition.
+
+- [#13321](https://github.com/better-auth/better-auth/pull/13321) [`761c48c`](https://github.com/better-auth/better-auth/commit/761c48c951942d43078324e4d8525fb501d55324) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Added bounded optimistic conflict retry (up to three attempts) to `reconcileSCIMProjection` and `decommissionSCIMConnection` so transient concurrent SCIM mutations during domain replay succeed on retry instead of aborting with an internal error. Persistent contention still returns a `409 Conflict` error after three attempts.
+
+- [#13321](https://github.com/better-auth/better-auth/pull/13321) [`761c48c`](https://github.com/better-auth/better-auth/commit/761c48c951942d43078324e4d8525fb501d55324) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Bounded SCIM `GET` query parameters (`filter` up to 4,096 characters and 10 equality expressions, `startIndex` up to 100,000, and `attributes`/`excludedAttributes` up to 128 paths, 256 characters per path, and 8,192 characters total) and validated them before reading the database, returning RFC 7644 `400` errors when exceeded.
+
 ## 1.7.30
 
 ## 1.7.29

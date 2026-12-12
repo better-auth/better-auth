@@ -1,5 +1,15 @@
 # @better-auth/redis-storage
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13164](https://github.com/better-auth/better-auth/pull/13164) [`d5b90d5`](https://github.com/better-auth/better-auth/commit/d5b90d5350afdf17af4e9270f0aebcb258a34135) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `redisStorage` now implements `compareAndSet`, so revoking all of a user's sessions stays consistent across server instances that share Redis.
+
+- [#13164](https://github.com/better-auth/better-auth/pull/13164) [`d5b90d5`](https://github.com/better-auth/better-auth/commit/d5b90d5350afdf17af4e9270f0aebcb258a34135) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `redisStorage` now rounds a fractional TTL up to the next whole second instead of failing with a Redis error, and rejects a non-finite TTL such as `NaN` with a `TypeError`. A TTL of zero or less still stores the value without an expiry.
+
+- [#13164](https://github.com/better-auth/better-auth/pull/13164) [`d5b90d5`](https://github.com/better-auth/better-auth/commit/d5b90d5350afdf17af4e9270f0aebcb258a34135) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `compareAndSet` now reports success correctly when the ioredis client is configured with `stringNumbers: true`.
+
 ## 1.7.30
 
 ## 1.7.29

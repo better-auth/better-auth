@@ -1,5 +1,19 @@
 # @better-auth/api-key
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13289](https://github.com/better-auth/better-auth/pull/13289) [`956eb2f`](https://github.com/better-auth/better-auth/commit/956eb2f140efe537c57ed045168960d3ae0c3605) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The API key session hook no longer overwrites request `body`, `query`, or `headers` transformed by earlier `hooks.before` middleware.
+
+- [#13318](https://github.com/better-auth/better-auth/pull/13318) [`ca5a465`](https://github.com/better-auth/better-auth/commit/ca5a465834a0cc74561bbad20ed2044f15860899) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Report failed expired-key cleanup in `auth.api.deleteAllExpiredApiKeys` with a `FAILED_TO_DELETE_EXPIRED_API_KEYS` error object while logging the underlying adapter error internally.
+
+- [#13302](https://github.com/better-auth/better-auth/pull/13302) [`3525037`](https://github.com/better-auth/better-auth/commit/352503768b8da9e3a3e0f31c58425307a7ecb34a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Log internal storage errors in `/api-key/delete` and `/api-key/update` and return `FAILED_TO_DELETE_API_KEY` or `FAILED_TO_UPDATE_API_KEY` instead of forwarding raw adapter error messages.
+
+- [#13199](https://github.com/better-auth/better-auth/pull/13199) [`60d9eeb`](https://github.com/better-auth/better-auth/commit/60d9eeb87382c03134c9011405a4f479e604c943) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Creating, updating, and deleting API keys now require a session read from the database or secondary storage, even when a hook read the session from the cookie cache first. A revoked session, or a session built from another API key, gets a 401.
+
+- [#13318](https://github.com/better-auth/better-auth/pull/13318) [`ca5a465`](https://github.com/better-auth/better-auth/commit/ca5a465834a0cc74561bbad20ed2044f15860899) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Send `Cache-Control: no-store` and `Pragma: no-cache` headers on responses from `/multi-session/list-device-sessions`, `/one-time-token/generate`, `/admin/list-user-sessions`, and `/api-key/create`.
+
 ## 1.7.30
 
 ## 1.7.29

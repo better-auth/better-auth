@@ -1,5 +1,7 @@
 # @better-auth/test-utils
 
+## 1.7.31
+
 ## 1.7.30
 
 ## 1.7.29

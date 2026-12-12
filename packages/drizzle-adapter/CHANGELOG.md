@@ -1,5 +1,23 @@
 # @better-auth/drizzle-adapter
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13163](https://github.com/better-auth/better-auth/pull/13163) [`2b9aaa7`](https://github.com/better-auth/better-auth/commit/2b9aaa7bece6926c1df485dc0cab207538d10d5d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `incrementOne` now starts a NULL counter from 0 in the Kysely, Drizzle, Prisma, and MongoDB adapters. Before, a nullable counter that held NULL stayed NULL on SQL databases and made the update fail on MongoDB. A guard such as `count > 0` still does not match a NULL counter.
+
+  On MongoDB, increments now run as an update pipeline, which needs MongoDB 4.2 or later. Calls that only set fields still use a plain `$set`.
+
+- [#13163](https://github.com/better-auth/better-auth/pull/13163) [`2b9aaa7`](https://github.com/better-auth/better-auth/commit/2b9aaa7bece6926c1df485dc0cab207538d10d5d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The Drizzle adapter's `consumeOne` now checks its predicate again when it deletes the row, as the Kysely adapter does. On PostgreSQL, a row that a concurrent update had just moved out of the predicate could still be consumed.
+
+- [#13163](https://github.com/better-auth/better-auth/pull/13163) [`2b9aaa7`](https://github.com/better-auth/better-auth/commit/2b9aaa7bece6926c1df485dc0cab207538d10d5d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The Drizzle adapter's `incrementOne` now writes to the column of the field you name, even when that field's custom `fieldName` equals the name of another field.
+
+- [#13286](https://github.com/better-auth/better-auth/pull/13286) [`4b382ac`](https://github.com/better-auth/better-auth/commit/4b382acc5b4e9fbe3a69c993a82ad66ea53bdade) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Escape SQL `LIKE` wildcards with a portable `ESCAPE '!'` clause in `contains`, `starts_with`, and `ends_with` filters across both the default and relations-v2 Drizzle adapters (fixing relations-v2 queries under MySQL `NO_BACKSLASH_ESCAPES`), and reject `null`, `undefined`, objects, and arrays as pattern operands.
+
+- [#13163](https://github.com/better-auth/better-auth/pull/13163) [`2b9aaa7`](https://github.com/better-auth/better-auth/commit/2b9aaa7bece6926c1df485dc0cab207538d10d5d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - On MySQL, the Drizzle adapter's `update` returns `null` when its predicate matched no row. It used to read the row back by the updated values and could return a row that the update never wrote.
+
+- [#13164](https://github.com/better-auth/better-auth/pull/13164) [`d5b90d5`](https://github.com/better-auth/better-auth/commit/d5b90d5350afdf17af4e9270f0aebcb258a34135) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - On MySQL, `update` now returns the updated row when a range condition such as `expiresAt > now` checks a field the update changes. Previously it returned no row.
+
 ## 1.7.30
 
 ## 1.7.29
