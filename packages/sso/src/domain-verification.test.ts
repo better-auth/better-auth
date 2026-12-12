@@ -1065,8 +1065,16 @@ describe("domain verification tokens vetoed by a verification hook", () => {
 	 * With `transaction: false`, registration uses a SQLite database whose
 	 * adapter is configured without transactions.
 	 */
-	async function setup({ transaction = true } = {}) {
-		const plugins = [sso({ domainVerification: { enabled: true } })];
+	async function setup({
+		transaction = true,
+		providersLimit,
+	}: {
+		transaction?: boolean;
+		providersLimit?: SSOOptions["providersLimit"];
+	} = {}) {
+		const plugins = [
+			sso({ domainVerification: { enabled: true }, providersLimit }),
+		];
 		const database = transaction
 			? undefined
 			: {
@@ -1149,12 +1157,19 @@ describe("domain verification tokens vetoed by a verification hook", () => {
 		},
 	);
 
-	/**
-	 * Without AsyncLocalStorage, as on runtimes that lack it, queued after hooks
-	 * run inline as each write completes instead of after the callback returns.
-	 */
-	it("keeps a stored provider and token when an after hook fails without AsyncLocalStorage", async () => {
-		const { auth, register, providers } = await setup();
+	it("does not register a provider when adapter context initialization fails", async () => {
+		const { auth, register, providers } = await setup({
+			providersLimit() {
+				// Fail after the session middleware has authenticated the user.
+				Object.defineProperty(globalContext, "adapterAsyncStorage", {
+					configurable: true,
+					get() {
+						throw new Error("AsyncLocalStorage is unavailable");
+					},
+				});
+				return 10;
+			},
+		});
 		const globalContext = (
 			globalThis as { [key: symbol]: { context: object } | undefined }
 		)[Symbol.for("better-auth:global")]!.context;
@@ -1162,30 +1177,25 @@ describe("domain verification tokens vetoed by a verification hook", () => {
 			globalContext,
 			"adapterAsyncStorage",
 		);
-		Object.defineProperty(globalContext, "adapterAsyncStorage", {
-			configurable: true,
-			get() {
-				throw new Error("AsyncLocalStorage is unavailable");
-			},
-		});
-		onTestFinished(() => {
+		try {
+			await expect(register()).rejects.toThrow(
+				"AsyncLocalStorage is unavailable",
+			);
+		} finally {
 			if (previous) {
 				Object.defineProperty(globalContext, "adapterAsyncStorage", previous);
 			} else {
 				Reflect.deleteProperty(globalContext, "adapterAsyncStorage");
 			}
-		});
-		afterCreate.fail = true;
+		}
 
-		await expect(register()).rejects.toThrow("after hook failed");
-
-		expect(await providers()).toHaveLength(1);
+		expect(await providers()).toEqual([]);
 		const token = await (
 			await auth.$context
 		).internalAdapter.findVerificationValue(
 			"_better-auth-token-vetoed-domain-provider",
 		);
-		expect(token).not.toBeNull();
+		expect(token).toBeNull();
 	});
 
 	it("removes the provider on a veto even when the token lookup fails", async () => {
