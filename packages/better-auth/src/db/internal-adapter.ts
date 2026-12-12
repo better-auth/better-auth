@@ -626,9 +626,11 @@ export const createInternalAdapter = (
 				return null;
 			}
 		}
-		const session = (cached as CachedSession | null)?.session;
+		const stored = cached as StoredSession | null;
+		const session = stored?.session;
 		if (
-			session?.token !== token ||
+			!session ||
+			readStoredToken(session.token, stored.tokenKey) !== token ||
 			!(
 				typeof session.expiresAt === "string" ||
 				typeof session.expiresAt === "number" ||
@@ -639,8 +641,22 @@ export const createInternalAdapter = (
 		const expiresAt = new Date(session.expiresAt).getTime();
 		const userId: unknown = session.userId;
 		if (!Number.isFinite(expiresAt)) return null;
+		const { ownerKey } = stored;
+		if (
+			typeof ownerKey === "string" &&
+			ownerKey.startsWith(CACHED_OWNER_PREFIX)
+		) {
+			const parsed = await parseCachedSession(cached, token);
+			if (
+				!parsed ||
+				typeof parsed.session.userId !== "string" ||
+				ownerKey !== CACHED_OWNER_PREFIX + parsed.session.userId
+			)
+				return null;
+			return { userId: parsed.session.userId, expiresAt, exact: true };
+		}
 		if (typeof userId === "string") return { userId, expiresAt };
-		// A store that revived the ID as a Date has lost its literal spelling.
+		// Older records may have lost the literal ID before the read.
 		if (userId instanceof Date) return { userId: null, expiresAt };
 		return null;
 	}
@@ -709,8 +725,8 @@ export const createInternalAdapter = (
 				.map((session) => session.token)
 				.filter((token) => !isReservedSessionStorageKey(token)),
 		);
-		// A refresh can serialize a revived ID back to canonical ISO text.
-		// Keep indexed eviction when the original spelling is ambiguous.
+		// Older refreshes could rewrite an ID as canonical ISO text. Keep
+		// indexed eviction only when the original spelling is ambiguous.
 		const revived = safeJSONParse<unknown>(JSON.stringify(userId));
 		const refreshedId = revived instanceof Date ? revived.toJSON() : userId;
 		for (const token of deletedTokens) {
@@ -719,7 +735,7 @@ export const createInternalAdapter = (
 			if (
 				cached.userId !== null &&
 				cached.userId !== userId &&
-				cached.userId !== refreshedId
+				(cached.exact || cached.userId !== refreshedId)
 			)
 				continue;
 			await secondaryStorage.delete(token);
