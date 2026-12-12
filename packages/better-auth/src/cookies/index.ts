@@ -81,6 +81,53 @@ function getStaticSecureCookies(options: BetterAuthOptions): boolean {
 }
 
 /**
+ * A hostname or IP the `Request` constructor accepts: a bracketed IPv6
+ * address, a dotted-decimal IPv4 address whose octets are in range, or a DNS
+ * name of ordinary labels.
+ */
+function isSaneHostname(hostname: string): boolean {
+	if (!hostname || hostname.length > 253) return false;
+	if (hostname.startsWith("[")) {
+		return /^\[[0-9a-fA-F:.]+\]$/.test(hostname);
+	}
+	if (/^\d+(\.\d+){3}$/.test(hostname)) {
+		return hostname.split(".").every((octet) => Number(octet) <= 255);
+	}
+	return /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/.test(
+		hostname,
+	);
+}
+
+/**
+ * The URL for a headers-only call, or `undefined` when the header's host is
+ * not one the `Request` constructor accepts, such as `example.com:99999` or
+ * `999.999.999.999`. Callers fall back to the configured `baseURL`.
+ */
+function buildRequestURL(protocol: string, host: string): string | undefined {
+	const match = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(host);
+	if (!match) return undefined;
+	const hostname = match[1] as string;
+	const port = match[2];
+	if (!isSaneHostname(hostname)) return undefined;
+	if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) {
+		return undefined;
+	}
+	try {
+		return new URL(
+			`${protocol}://${hostname}${port ? `:${port}` : ""}/`,
+		).toString();
+	} catch {
+		return undefined;
+	}
+}
+
+function getFallbackRequestURL(options: BetterAuthOptions): string {
+	return typeof options.baseURL === "string"
+		? options.baseURL
+		: "http://localhost";
+}
+
+/**
  * A `Request` for a call that only brought headers, built from the same host
  * and proxy headers the rest of the request pipeline reads.
  */
@@ -106,7 +153,13 @@ function requestFromSource(
 		trustedProxyHeaders,
 	);
 	const host = getHostFromSource(source, trustedProxyHeaders) ?? "localhost";
-	return new Request(`${protocol}://${host}/`, { headers: source });
+	const url = buildRequestURL(protocol, host) ?? getFallbackRequestURL(options);
+	try {
+		return new Request(url, { headers: source });
+	} catch {
+		// A header value must never throw inside the cookie path.
+		return new Request(getFallbackRequestURL(options), { headers: source });
+	}
 }
 
 /**
