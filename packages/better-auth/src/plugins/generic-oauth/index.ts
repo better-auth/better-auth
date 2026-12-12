@@ -24,9 +24,11 @@ import {
 	createDpopFetch,
 	deriveDpopKeyJkt,
 } from "@better-auth/core/oauth2/dpop-client";
+import type { JwksCache } from "@better-auth/core/oauth2/internal";
+import { createJwksCache, remoteJwks } from "@better-auth/core/oauth2/internal";
 import { betterFetch } from "@better-fetch/fetch";
 import type { JWTPayload } from "jose";
-import { createRemoteJWKSet, decodeJwt } from "jose";
+import { decodeJwt } from "jose";
 import { PACKAGE_VERSION } from "../../version";
 import { GENERIC_OAUTH_ERROR_CODES } from "./error-codes";
 import type {
@@ -363,6 +365,7 @@ export const genericOAuth = <const ID extends string>(
 	const buildProviders = async (
 		configs: GenericOAuthConfig[],
 		ctx: AuthContext,
+		jwksCache: JwksCache,
 		discoveryTimeout?: number,
 	): Promise<OAuthProvider[]> => {
 		const genericProviders: OAuthProvider[] = [];
@@ -436,10 +439,10 @@ export const genericOAuth = <const ID extends string>(
 								? c.discoveryHeaders
 								: undefined;
 						idTokenConfig = {
-							jwks: createRemoteJWKSet(
-								jwksUrl,
-								jwksHeaders && { headers: jwksHeaders },
-							),
+							jwks: remoteJwks(jwksCache, {
+								url: jwksUrl.href,
+								headers: jwksHeaders,
+							}),
 							issuer: discovered.issuer,
 							audience: c.clientId,
 							algorithms: isOidc ? signingAlgs : undefined,
@@ -790,6 +793,10 @@ export const genericOAuth = <const ID extends string>(
 		return genericProviders;
 	};
 
+	const getGenericOAuthJwksCache = (ctx: AuthContext): JwksCache =>
+		(ctx as { genericOAuthJwksCache?: JwksCache }).genericOAuthJwksCache ??
+		createJwksCache();
+
 	// Each request runs its own retry: on Workers, a pending fetch started by a request
 	// that has ended never settles. The first success installs the provider.
 	const retryDiscovery = async (ctx: AuthContext, providerId: string) => {
@@ -799,6 +806,7 @@ export const genericOAuth = <const ID extends string>(
 		const [provider] = await buildProviders(
 			[pending],
 			ctx,
+			getGenericOAuthJwksCache(ctx),
 			DISCOVERY_RETRY_TIMEOUT_MS,
 		);
 		if (!provider || !pendingDiscovery?.delete(providerId)) return;
@@ -822,8 +830,15 @@ export const genericOAuth = <const ID extends string>(
 	return {
 		id: "generic-oauth",
 		version: PACKAGE_VERSION,
-		init: async (ctx: AuthContext) => {
-			const genericProviders = await buildProviders(options.config, ctx);
+		init: async (
+			ctx: AuthContext,
+		): Promise<{ context: Partial<AuthContext> }> => {
+			const genericOAuthJwksCache = createJwksCache();
+			const genericProviders = await buildProviders(
+				options.config,
+				ctx,
+				genericOAuthJwksCache,
+			);
 			const built = new Set(genericProviders.map((p) => p.id));
 			const genericOAuthPendingDiscovery: PendingDiscovery = new Map(
 				options.config
@@ -844,7 +859,8 @@ export const genericOAuth = <const ID extends string>(
 				context: {
 					socialProviders: genericProviders.concat(ctx.socialProviders),
 					genericOAuthPendingDiscovery,
-				},
+					genericOAuthJwksCache,
+				} as Partial<AuthContext>,
 			};
 		},
 		hooks: {

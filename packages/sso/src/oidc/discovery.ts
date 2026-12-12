@@ -8,8 +8,12 @@
  * @see https://openid.net/specs/openid-connect-discovery-1_0.html
  */
 
+import type { JwksCache } from "@better-auth/core/oauth2/internal";
 import {
 	classifyResolvedHost,
+	createJwksCache,
+	getJwksErrorMetadata,
+	remoteJwks,
 	verifyIdToken,
 } from "@better-auth/core/oauth2/internal";
 import {
@@ -18,7 +22,6 @@ import {
 } from "@better-auth/core/utils/host";
 import type { BetterFetchOption } from "@better-fetch/fetch";
 import { betterFetch } from "@better-fetch/fetch";
-import { createRemoteJWKSet, customFetch } from "jose";
 import type { OIDCConfig } from "../types";
 import type {
 	DiscoverOIDCConfigParams,
@@ -413,9 +416,30 @@ export function assertOIDCAuthorizedParty(
 	}
 }
 
+export type OIDCJWKSCache = JwksCache;
+
 /**
- * Validate an OIDC ID token using the same endpoint fetch policy as the rest of
- * the SSO OIDC flow.
+ * Creates a bounded LRU cache of OIDC signing key sets owned by one auth
+ * instance. Stored on the auth context in plugin `init` rather than on the
+ * plugin object because one plugin object can serve several auth instances.
+ */
+export function createOIDCJWKSCache(): OIDCJWKSCache {
+	return createJwksCache();
+}
+
+/**
+ * Returns the OIDC JWKS cache stored on the auth context by plugin `init`.
+ */
+export function getOIDCJWKSCache(ctx: object): OIDCJWKSCache {
+	return (
+		(ctx as { ssoOIDCJWKSCache?: OIDCJWKSCache }).ssoOIDCJWKSCache ??
+		createOIDCJWKSCache()
+	);
+}
+
+/**
+ * Validate an OIDC ID token using the shared bounded remote JWKS loader and
+ * the same endpoint fetch policy as the rest of the SSO OIDC flow.
  */
 export async function validateOIDCIdToken(
 	token: string,
@@ -423,18 +447,44 @@ export async function validateOIDCIdToken(
 	options: {
 		audience: string;
 		issuer: string;
+		timeout?: number;
 	},
 	isTrustedOrigin: (url: string) => boolean,
+	cache: OIDCJWKSCache = createJwksCache({ maxEntries: 1 }),
 ) {
-	const jwks = createRemoteJWKSet(new URL(jwksEndpoint), {
-		[customFetch]: (url, init) =>
-			fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin),
+	const jwks = remoteJwks(cache, {
+		url: jwksEndpoint,
+		timeoutMs: options.timeout,
+		// Check endpoint trust on every call, including cache hits.
+		authorize: (url) =>
+			validateOIDCEndpointUrl("jwksEndpoint", url, isTrustedOrigin),
+		fetch: (url, init) =>
+			fetchOIDCEndpointResponse(
+				"jwksEndpoint",
+				url,
+				init ?? {},
+				isTrustedOrigin,
+			),
 	});
-	const verified = await verifyIdToken(token, {
-		jwks,
-		audience: options.audience,
-		issuer: options.issuer,
-	});
+	let verified: Awaited<ReturnType<typeof verifyIdToken>>;
+	try {
+		verified = await verifyIdToken(token, {
+			jwks,
+			audience: options.audience,
+			issuer: options.issuer,
+		});
+	} catch (error) {
+		const metadata = getJwksErrorMetadata(error);
+		if (metadata?.kind === "redirect") {
+			throwRedirectError(
+				"jwksEndpoint",
+				jwksEndpoint,
+				metadata.status,
+				metadata.location,
+			);
+		}
+		throw error;
+	}
 	assertOIDCAuthorizedParty(verified.payload, options.audience);
 	return verified;
 }

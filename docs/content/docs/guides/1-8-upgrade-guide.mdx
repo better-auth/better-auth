@@ -170,6 +170,15 @@ A common case is an issuer with a path, such as `https://auth.example.com/api/au
 
 **What to do:** if a provider is skipped after the upgrade, check its documentation for its issuer identifier. For an issuer with a path, point `discoveryUrl` at the provider's documented well-known URL for that issuer: either `{issuer}/.well-known/openid-configuration`, or the RFC 8414 form with `/.well-known/oauth-authorization-server` inserted between the host and the issuer's path. If the provider publishes discovery at a path that is not a well-known URL, or under another name for the same issuer, such as a tenant domain instead of the tenant ID, set `issuer` to that identifier. A discovery document without `issuer` now skips the provider even when `issuer` is set, so configure `authorizationUrl`, `tokenUrl`, and `userInfoUrl` for that provider instead of `discoveryUrl`. See [`issuer`](/docs/plugins/generic-oauth#configuration).
 
+### Generic OAuth JWKS verification uses a 5-minute cache and response limits
+
+Generic OAuth providers that verify ID tokens against a discovered `jwks_uri` now share Better Auth's bounded remote JWKS loader (up to 100 endpoints per auth instance, 5-minute TTL, and 30-second refetch cooldown, partitioned by `jwks_uri` and same-origin `discoveryHeaders`). Before, each provider kept its own 10-minute key cache and accepted responses larger than 64 KiB or HTTP redirects on the JWKS request.
+
+* Remote JWKS responses are capped at 64 KiB while streaming, refuse HTTP redirects, require HTTP 200 with a JSON media type, and time out after 5 seconds including body reads.
+* Expired keys are never used on fetch errors.
+
+**What to do:** make sure every discovered `jwks_uri` returns HTTP 200 without redirecting, serves a JSON `Content-Type`, and stays within 64 KiB.
+
 ### New Generic OAuth and client options
 
 These are new and need no action:
@@ -725,6 +734,14 @@ Before, a SAML user without a `displayName`, `givenName`, or `surname` attribute
 This applies if an OIDC SSO provider uses `tokenEndpointAuthentication: "private_key_jwt"` and signs in to a Better Auth 1.8 authorization server. By default, its client assertions are still signed for the provider's token endpoint URL, as in 1.7. They carry the JOSE header `typ: "client-authentication+jwt"` only if that URL is also the provider's registered `issuer`, and `typ: "JWT"` otherwise.
 
 A Better Auth 1.8 authorization server accepts only its issuer as the audience by default. To sign in to one, set `clientAssertionAudience: "issuer"` in the provider's `oidcConfig`, through `registerSSOProvider` or `updateSSOProvider`. The assertions are then signed for the provider's registered `issuer`, as [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) asks, and carry `typ: "client-authentication+jwt"`.
+
+### OIDC SSO caches signing keys for 5 minutes with a 64 KiB cap
+
+Each auth instance now caches OIDC SSO signing keys for 5 minutes in a bounded 100-entry LRU cache instead of fetching the JWKS on every sign-in. Unknown-key and signature-failure reloads are spaced by a 30-second cooldown, endpoint trust checks still run on every cache hit, and expired keys are never used on fetch errors.
+
+Remote JWKS responses are now capped at 64 KiB while streaming, require HTTP 200 with a JSON media type, and enforce a 5-second deadline covering the body read (in addition to refusing HTTP redirects).
+
+**What to do:** make sure every OIDC SSO `jwksEndpoint` returns HTTP 200 without redirecting, serves a JSON `Content-Type`, and stays within 64 KiB.
 
 ***
 
