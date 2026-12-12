@@ -1012,6 +1012,118 @@ describe("seat-based billing", () => {
 			},
 		);
 
+		test.for(["retrieve", "update"] as const)(
+			"should leave the seat quantity at the member count when a member joins during a slow Stripe %s",
+			async (slowCall, { stripeMock }) => {
+				const { auth, signInWithTestUser } = await getTestInstance({
+					plugins: [organization(), stripe(buildSeatPlanOptions(stripeMock))],
+				});
+				const { headers } = await signInWithTestUser();
+				const ctx = await auth.$context;
+				const org = await auth.api.createOrganization({
+					body: { name: "Concurrent Seat Org", slug: "concurrent-seat-org" },
+					headers,
+				});
+				const orgId = org!.id;
+				await ctx.adapter.update({
+					model: "organization",
+					where: [{ field: "id", value: orgId }],
+					update: { stripeCustomerId: "cus_seat_org" },
+				});
+				const dbSub = await ctx.adapter.create<Subscription>({
+					model: "subscription",
+					data: {
+						referenceId: orgId,
+						stripeCustomerId: "cus_seat_org",
+						stripeSubscriptionId: "sub_concurrent",
+						status: "active",
+						plan: "team",
+						seats: 1,
+					},
+				});
+
+				// Stripe keeps the quantity from the last update it received.
+				const seatItem = {
+					id: "si_seat",
+					price: { id: "price_team_seat" },
+					quantity: 1,
+				};
+				const stripeSubscription = {
+					id: "sub_concurrent",
+					status: "active",
+					items: { data: [seatItem] },
+				};
+				stripeMock.subscriptions.retrieve.mockImplementation(async () =>
+					structuredClone(stripeSubscription),
+				);
+				stripeMock.subscriptions.update.mockImplementation(
+					async (_id: string, params: Stripe.SubscriptionUpdateParams) => {
+						seatItem.quantity = params.items![0]!.quantity!;
+						return structuredClone(stripeSubscription);
+					},
+				);
+
+				// The first sync's Stripe call is slow and lands after the second sync.
+				let slowCallStarted!: () => void;
+				const started = new Promise<void>((resolve) => {
+					slowCallStarted = resolve;
+				});
+				let releaseSlowCall!: () => void;
+				const released = new Promise<void>((resolve) => {
+					releaseSlowCall = resolve;
+				});
+				if (slowCall === "retrieve") {
+					stripeMock.subscriptions.retrieve.mockImplementationOnce(async () => {
+						slowCallStarted();
+						await released;
+						return structuredClone(stripeSubscription);
+					});
+				} else {
+					stripeMock.subscriptions.update.mockImplementationOnce(
+						async (_id: string, params: Stripe.SubscriptionUpdateParams) => {
+							slowCallStarted();
+							await released;
+							seatItem.quantity = params.items![0]!.quantity!;
+							return structuredClone(stripeSubscription);
+						},
+					);
+				}
+
+				const [first, second] = await Promise.all(
+					["first@test.com", "second@test.com"].map((email) =>
+						ctx.adapter.create({
+							model: "user",
+							data: { email, name: email },
+						}),
+					),
+				);
+
+				const addFirst = auth.api.addMember({
+					body: { organizationId: orgId, userId: first!.id, role: "member" },
+				});
+				await started;
+				// A second member joins while the first sync waits on Stripe.
+				await auth.api.addMember({
+					body: { organizationId: orgId, userId: second!.id, role: "member" },
+				});
+				releaseSlowCall();
+				await addFirst;
+
+				const memberCount = await ctx.adapter.count({
+					model: "member",
+					where: [{ field: "organizationId", value: orgId }],
+				});
+				expect(memberCount).toBe(3);
+				expect(seatItem.quantity).toBe(memberCount);
+				expect(
+					await ctx.adapter.findOne<Subscription>({
+						model: "subscription",
+						where: [{ field: "id", value: dbSub.id }],
+					}),
+				).toMatchObject({ seats: memberCount });
+			},
+		);
+
 		test("should sync seat quantity when a member accepts an invitation", async ({
 			stripeMock,
 		}) => {
