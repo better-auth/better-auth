@@ -806,6 +806,8 @@ export interface SSOOptions {
 		 * For stricter security, reduce to 1-2 minutes (60000-120000).
 		 * For highly distributed systems, increase up to 10 minutes (600000).
 		 *
+		 * Must be a finite number, 0 or greater. `sso()` throws otherwise.
+		 *
 		 * @default 300000 (5 minutes)
 		 */
 		clockSkew?: number;

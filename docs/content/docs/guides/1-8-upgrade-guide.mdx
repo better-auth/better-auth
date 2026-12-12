@@ -715,6 +715,18 @@ This applies if an OIDC SSO provider uses `tokenEndpointAuthentication: "private
 
 A Better Auth 1.8 authorization server accepts only its issuer as the audience by default. To sign in to one, set `clientAssertionAudience: "issuer"` in the provider's `oidcConfig`, through `registerSSOProvider` or `updateSSOProvider`. The assertions are then signed for the provider's registered `issuer`, as [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) asks, and carry `typ: "client-authentication+jwt"`.
 
+### SAML bearer confirmations need a deadline
+
+Better Auth checks the bearer confirmation deadline even when `requireTimestamps` is off. That option applies only to the assertion's `Conditions`.
+
+**What to do:** check that your IdP sends `NotOnOrAfter` and the matching `Recipient` on the same [bearer confirmation](/docs/plugins/sso/saml-security#timestamp-validation).
+
+### SAML `clockSkew` must be a finite, nonnegative number
+
+Both `sso()` and `validateSAMLTimestamp()` throw a `TypeError` for invalid clock skew. [SAML Profiles §4.1.4.3](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf) allows clock skew without specifying a duration. Omit the option for Better Auth's five-minute default, or use `0` to allow no skew.
+
+**What to do:** if you read `saml.clockSkew` from an environment variable, convert it to a number of milliseconds and check that it is finite and at least zero.
+
 ***
 
 ## Other plugins and adapters

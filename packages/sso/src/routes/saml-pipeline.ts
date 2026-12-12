@@ -4,8 +4,6 @@ import {
 } from "@better-auth/core/context";
 import { parseStringBoolean } from "@better-auth/core/oauth2";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
-import type { Element as XMLElement } from "@xmldom/xmldom";
-import { DOMParser } from "@xmldom/xmldom";
 import type { User } from "better-auth";
 import { APIError } from "better-auth/api";
 import { setAccountCookie, setSessionCookie } from "better-auth/cookies";
@@ -235,32 +233,6 @@ async function getSAMLResponseBindingContent(
 	return decryptedContent;
 }
 
-/**
- * Extracts the Assertion ID from a SAML response XML.
- * Used for replay protection per SAML 2.0 Core section 2.3.3.
- *
- * Reads the ID through the DOM so character references are decoded the same
- * way the signature check decodes them: re-spelling the ID keeps the
- * signature valid, so it must not change the replay key.
- */
-function extractAssertionId(samlContent: string): string | null {
-	try {
-		const response = new DOMParser().parseFromString(
-			samlContent,
-			"text/xml",
-		).documentElement;
-		if (response?.localName !== "Response") return null;
-
-		const assertion = Array.from(response.childNodes).find(
-			(node): node is XMLElement =>
-				node.nodeType === 1 && node.localName === "Assertion",
-		);
-		return assertion?.getAttribute("ID") || null;
-	} catch {
-		return null;
-	}
-}
-
 export interface SAMLResponseParams {
 	SAMLResponse: string;
 	RelayState?: string;
@@ -422,9 +394,11 @@ export async function processSAMLResponse(
 	validateSAMLAlgorithms(parsedResponse, options?.saml?.algorithms);
 
 	// 11. Timestamp validation
+	const { clockSkew = constants.DEFAULT_CLOCK_SKEW_MS, requireTimestamps } =
+		options?.saml ?? {};
 	validateSAMLTimestamp((extract as SAMLAssertionExtract).conditions, {
-		clockSkew: options?.saml?.clockSkew,
-		requireTimestamps: options?.saml?.requireTimestamps,
+		clockSkew,
+		requireTimestamps,
 		logger: ctx.context.logger,
 	});
 
@@ -441,10 +415,12 @@ export async function processSAMLResponse(
 	);
 	const serviceProviderPolicy =
 		deriveSAMLServiceProviderPolicy(parsedSamlConfig);
-	let samlBindingContent: string;
 	let boundAssertion: ReturnType<typeof validateSAMLResponseBinding>;
 	try {
-		samlBindingContent = await getSAMLResponseBindingContent(sp, samlContent);
+		const samlBindingContent = await getSAMLResponseBindingContent(
+			sp,
+			samlContent,
+		);
 		if (serviceProviderPolicy.wantAssertionsSigned) {
 			verifySAMLAssertionSignature(samlBindingContent, {
 				metadata: idp.entityMeta,
@@ -454,6 +430,7 @@ export async function processSAMLResponse(
 		boundAssertion = validateSAMLResponseBinding(samlBindingContent, {
 			expectedAudiences,
 			expectedRecipients,
+			clockSkew,
 		});
 	} catch (error) {
 		if (isAPIError(error)) {
@@ -547,19 +524,23 @@ export async function processSAMLResponse(
 	// Reserve the assertion id atomically: the first caller writes the tombstone
 	// and proceeds, every later caller (including a concurrent submission) finds
 	// the row already present and is rejected. The deterministic primary key is
-	// the gate, so no separate find/expiry check is needed.
+	// the gate, so no separate find/expiry check is needed. The tombstone must
+	// outlive the last moment this assertion could be accepted, which the bearer
+	// NotOnOrAfter always bounds (SAML Profiles §4.1.4.5).
 	const issuer = idp.entityMeta.getEntityID();
-	const assertionId = extractAssertionId(samlBindingContent);
+	const { assertionId, bearerNotOnOrAfter } = boundAssertion;
 
 	if (assertionId) {
 		const conditions = (extract as SAMLAssertionExtract).conditions as
 			| SAMLConditions
 			| undefined;
-		const clockSkew =
-			options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
-		const expiresAt = conditions?.notOnOrAfter
-			? new Date(conditions.notOnOrAfter).getTime() + clockSkew
-			: Date.now() + constants.DEFAULT_ASSERTION_TTL_MS;
+		const acceptedUntil = conditions?.notOnOrAfter
+			? Math.min(
+					bearerNotOnOrAfter,
+					new Date(conditions.notOnOrAfter).getTime(),
+				)
+			: bearerNotOnOrAfter;
+		const expiresAt = acceptedUntil + clockSkew;
 
 		const reserved = await ctx.context.internalAdapter.reserveVerificationValue(
 			{

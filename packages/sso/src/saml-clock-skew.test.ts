@@ -223,4 +223,42 @@ describe("SAML assertion clock skew", () => {
 			signedIn: true,
 		});
 	});
+
+	it("applies a zero clock skew to the assertion window", async () => {
+		const postResponse = await setup(0);
+
+		await expect(
+			postResponse({ notOnOrAfter: minutesFromNow(-1) }),
+		).resolves.toEqual({ error: "saml_error", signedIn: false });
+		await expect(
+			postResponse({ notOnOrAfter: minutesFromNow(5) }),
+		).resolves.toEqual({ error: null, signedIn: true });
+	});
+});
+
+/**
+ * @see https://tc39.es/ecma262/multipage/numbers-and-dates.html#sec-number.isfinite
+ */
+describe("SAML clock skew option", () => {
+	it.each([
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+		Number.NEGATIVE_INFINITY,
+		-1,
+		"60000" as unknown as number,
+		null as unknown as number,
+	])("rejects a clockSkew of %o when the plugin is created", (clockSkew) => {
+		const createPlugin = () => sso({ saml: { clockSkew } });
+		expect(createPlugin).toThrow(TypeError);
+		expect(createPlugin).toThrow(
+			"SAML clockSkew must be a finite, nonnegative number",
+		);
+	});
+
+	it.each([undefined, 0, 60_000])(
+		"accepts a clockSkew of %s when the plugin is created",
+		(clockSkew) => {
+			expect(() => sso({ saml: { clockSkew } })).not.toThrow();
+		},
+	);
 });
