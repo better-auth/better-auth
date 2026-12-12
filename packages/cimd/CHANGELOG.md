@@ -1,5 +1,7 @@
 # @better-auth/cimd
 
+## 1.8.0-beta.14
+
 ## 1.8.0-beta.13
 
 ### Patch Changes

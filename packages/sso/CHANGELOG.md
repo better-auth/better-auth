@@ -1,5 +1,15 @@
 # @better-auth/sso
 
+## 1.8.0-beta.14
+
+### Minor Changes
+
+- [#13362](https://github.com/better-auth/better-auth/pull/13362) [`8610925`](https://github.com/better-auth/better-auth/commit/8610925188fd1b595f56f6757596a70adf07a951) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `sso()` and `validateSAMLTimestamp` now require a finite, nonnegative clock skew in milliseconds. Omit `clockSkew` for the five-minute default or set it to `0` for exact timestamp checks.
+
+### Patch Changes
+
+- [#13362](https://github.com/better-auth/better-auth/pull/13362) [`8610925`](https://github.com/better-auth/better-auth/commit/8610925188fd1b595f56f6757596a70adf07a951) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - SAML sign-in now checks the bearer confirmation deadline and reserves each used assertion ID for the full acceptance window. Configure your IdP to send `NotOnOrAfter` on the same `SubjectConfirmationData` element as the matching `Recipient`, even when `requireTimestamps` is off.
+
 ## 1.8.0-beta.13
 
 ## 1.8.0-beta.12

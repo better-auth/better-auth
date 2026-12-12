@@ -1,5 +1,22 @@
 # better-auth
 
+## 1.8.0-beta.14
+
+### Minor Changes
+
+- [#13361](https://github.com/better-auth/better-auth/pull/13361) [`b496cc2`](https://github.com/better-auth/better-auth/commit/b496cc299be010cc780a57d4c5cb20081fff5fa7) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `auth.api.verifyJWT` now returns `{ payload: null }` when the expected issuer or audience is missing. Configure `baseURL` or set both `jwt.issuer` and `jwt.audience` in the JWT plugin. With a dynamic `baseURL`, pass `headers: request.headers` or `request` to direct calls, or configure `baseURL.fallback`.
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @better-auth/core@1.8.0-beta.14
+  - @better-auth/drizzle-adapter@1.8.0-beta.14
+  - @better-auth/kysely-adapter@1.8.0-beta.14
+  - @better-auth/memory-adapter@1.8.0-beta.14
+  - @better-auth/mongo-adapter@1.8.0-beta.14
+  - @better-auth/prisma-adapter@1.8.0-beta.14
+  - @better-auth/telemetry@1.8.0-beta.14
+
 ## 1.8.0-beta.13
 
 ### Patch Changes
