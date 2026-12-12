@@ -2657,3 +2657,119 @@ describe("compact cookie cache signature", () => {
 		expect(await getCookieCache(editedHeaders, config)).toBeNull();
 	});
 });
+
+/**
+ * `Secure` and the `__Secure-` prefix used to be decided once, from
+ * `baseURL`, so an instance reachable over both `https` and plain `http`
+ * could only get correct cookies on one of them.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/13266
+ */
+describe("per-request secure cookies", () => {
+	async function signInOver(
+		auth: { handler: (request: Request) => Promise<Response> },
+		origin: string,
+		user: { email: string; password: string },
+	) {
+		return auth.handler(
+			new Request(`${origin}/api/auth/sign-in/email`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin,
+				},
+				body: JSON.stringify({ email: user.email, password: user.password }),
+			}),
+		);
+	}
+
+	it('follows the request scheme when useSecureCookies is "auto"', async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+			advanced: { useSecureCookies: "auto" },
+		});
+
+		const httpsResponse = await signInOver(
+			auth,
+			"https://app.example.com",
+			testUser,
+		);
+		expect(httpsResponse.status).toBe(200);
+		const httpsCookies = httpsResponse.headers.get("set-cookie") ?? "";
+		expect(httpsCookies).toContain(`${SECURE_COOKIE_PREFIX}better-auth`);
+		expect(httpsCookies).toContain("Secure");
+
+		const httpResponse = await signInOver(
+			auth,
+			"http://localhost:4330",
+			testUser,
+		);
+		expect(httpResponse.status).toBe(200);
+		const httpCookies = httpResponse.headers.get("set-cookie") ?? "";
+		expect(httpCookies).toContain("better-auth.session_token");
+		expect(httpCookies).not.toContain(SECURE_COOKIE_PREFIX);
+		expect(httpCookies).not.toContain("Secure");
+	});
+
+	it("lets a function decide from the request", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+			advanced: {
+				useSecureCookies: (request) =>
+					new URL(request.url).hostname === "app.example.com",
+			},
+		});
+
+		const httpsResponse = await signInOver(
+			auth,
+			"https://app.example.com",
+			testUser,
+		);
+		expect(httpsResponse.headers.get("set-cookie")).toContain(
+			`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+		);
+
+		const httpResponse = await signInOver(
+			auth,
+			"http://localhost:4330",
+			testUser,
+		);
+		expect(httpResponse.headers.get("set-cookie")).not.toContain(
+			SECURE_COOKIE_PREFIX,
+		);
+	});
+
+	it("keeps the static decision when the option is unset", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+		});
+
+		// Unchanged behaviour: an https baseURL keeps the prefix and Secure even
+		// for a request that arrives over http, because that is what a TLS
+		// terminating proxy needs.
+		const httpResponse = await signInOver(
+			auth,
+			"http://localhost:4330",
+			testUser,
+		);
+		expect(httpResponse.status).toBe(200);
+		const cookies = httpResponse.headers.get("set-cookie") ?? "";
+		expect(cookies).toContain(
+			`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+		);
+		expect(cookies).toContain("Secure");
+	});
+
+	it("falls back to the static decision when no request is available", () => {
+		const cookies = getCookies({
+			baseURL: "https://example.com",
+			database: {} as BetterAuthOptions["database"],
+			advanced: { useSecureCookies: "auto" },
+		});
+		expect(cookies.sessionToken.name).toContain(SECURE_COOKIE_PREFIX);
+		expect(cookies.sessionToken.attributes.secure).toBe(true);
+	});
+});
