@@ -3,16 +3,13 @@ import { runWithAdapter } from "@better-auth/core/context";
 import { BASE_ERROR_CODES, BetterAuthError } from "@better-auth/core/error";
 import { getEndpoints, router } from "../api";
 import {
+	applyPerRequestSecureCookies,
 	getTrustedOrigins,
 	getTrustedProviders,
 	resolveDynamicTrustedProxyHeaders,
 	resolveRequestContext,
 } from "../context/helpers";
-import {
-	createCookieGetter,
-	getCookies,
-	isPerRequestSecureCookies,
-} from "../cookies";
+
 import type { Auth } from "../types";
 import { getBaseURL, getOrigin, isDynamicBaseURLConfig } from "../utils/url";
 
@@ -111,13 +108,7 @@ export const createBetterAuth = <Options extends BetterAuthOptions>(
 		// `advanced.useSecureCookies` asks for it. Rebuild the cookies on this
 		// request's clone so the response matches the scheme it was served over,
 		// rather than the one the instance was created with.
-		if (isPerRequestSecureCookies(ctx.options)) {
-			handlerCtx.authCookies = getCookies(handlerCtx.options, request);
-			handlerCtx.createAuthCookie = createCookieGetter(
-				handlerCtx.options,
-				request,
-			);
-		}
+		handlerCtx = applyPerRequestSecureCookies(handlerCtx, request);
 
 		const { handler } = router(handlerCtx, options);
 		return runWithAdapter(handlerCtx.adapter, () => handler(request));
