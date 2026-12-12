@@ -2,13 +2,23 @@ import { runWithTransaction } from "@better-auth/core/context";
 import type { SecondaryStorage, Session } from "@better-auth/core/db";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { memoryAdapter } from "@better-auth/memory-adapter";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import { admin } from "../plugins/admin/admin";
 import { adminClient } from "../plugins/admin/client";
 import { anonymous } from "../plugins/anonymous";
 import { anonymousClient } from "../plugins/anonymous/client";
 import { bearer } from "../plugins/bearer";
 import { deviceAuthorization } from "../plugins/device-authorization";
+import { multiSession } from "../plugins/multi-session";
+import { multiSessionClient } from "../plugins/multi-session/client";
 import { getTestInstance } from "../test-utils/test-instance";
 
 function createStringSecondaryStorage(
@@ -667,6 +677,46 @@ describe("secondary storage - session cache consistency", () => {
 			if (operation === "update") expect(result).toBeNull();
 			expect(store.has(token)).toBe(false);
 			await expect(internalAdapter.findSession(token)).resolves.toBeNull();
+		},
+	);
+
+	it.each([true, false])(
+		"keeps a signed-out session ended across a pending expiry extension (storage expires keys: %s)",
+		async (expiresKeys) => {
+			const store = new Map<string, string>();
+			const storage = createStringSecondaryStorage(store);
+			const publishing = Promise.withResolvers<string>();
+			const release = Promise.withResolvers<void>();
+			const { auth, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: storage,
+			});
+			const { headers } = await signInWithTestUser();
+			const { session } = (await auth.api.getSession({ headers }))!;
+			const { internalAdapter } = await auth.$context;
+			const oldExpiry = session.expiresAt.getTime();
+			const set = storage.set;
+			vi.spyOn(storage, "set").mockImplementationOnce(
+				async (key, value, ttl) => {
+					publishing.resolve(key);
+					await release.promise;
+					await set(key, value, ttl);
+				},
+			);
+			const refresh = internalAdapter.updateSession(session.token, {
+				expiresAt: new Date(oldExpiry + 60_000),
+			});
+			const publishingKey = await publishing.promise;
+			const clock = vi.spyOn(Date, "now").mockReturnValue(oldExpiry);
+			onTestFinished(() => clock.mockRestore());
+			try {
+				expect(publishingKey).toBe(session.token);
+				if (expiresKeys) store.delete(session.token);
+				expect((await auth.api.signOut({ headers })).success).toBe(true);
+			} finally {
+				release.resolve();
+			}
+			expect(await refresh).toBeNull();
+			expect(await internalAdapter.findSession(session.token)).toBeNull();
 		},
 	);
 
@@ -2655,6 +2705,9 @@ describe("secondary storage - reserved metadata key isolation", () => {
 			`active-sessions-${user.id}`,
 			`revoked-sessions-gen-${user.id}`,
 			"verification:test-id",
+			"verification-attempts:digest",
+			"verification-attempts-returned:digest",
+			"totp-used:2fa-1:12345",
 			"no-trusted-ip|/sign-in/email",
 			"",
 		];
@@ -2742,4 +2795,602 @@ describe("secondary storage - reserved metadata key isolation", () => {
 			expect(await auth.api.getSession({ headers })).not.toBeNull();
 		},
 	);
+
+	it("preserves plugin-owned entries during session deletion", async () => {
+		const entries = [
+			["totp-used:example:1", "1"],
+			["verification-attempts:example", "2"],
+			["verification-attempts-returned:example", "1"],
+		] as const;
+		const store = new Map<string, string>(entries);
+		const { auth } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+		});
+		const { internalAdapter } = await auth.$context;
+		await internalAdapter.deleteSession(entries[0][0]);
+		await internalAdapter.deleteSessions(entries.map(([key]) => key));
+		for (const [key, value] of entries) {
+			expect(store.get(key)).toBe(value);
+			expect(store.has(`revoked-session-${key}`)).toBe(false);
+		}
+	});
+
+	it("ends a live database row before clearing its revoked cache entry", async () => {
+		const store = new Map<string, string>();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: { storeSessionInDatabase: true },
+		});
+		const { adapter, internalAdapter } = await auth.$context;
+		const { headers, user } = await signInWithTestUser();
+		const { session } = (await auth.api.getSession({ headers }))!;
+		const row = () =>
+			adapter.findOne({
+				model: "session",
+				where: [{ field: "token", value: session.token }],
+			});
+		store.set(
+			`revoked-sessions-gen-${user.id}`,
+			JSON.stringify({
+				epoch: "next-generation",
+				seq: 1,
+				expiresAt: session.expiresAt.getTime(),
+			}),
+		);
+		expect(await internalAdapter.findSession(session.token)).toBeNull();
+		expect(await row()).toMatchObject({ id: session.id });
+
+		expect((await auth.api.signOut({ headers })).success).toBe(true);
+		expect(await row()).toBeNull();
+		expect(
+			await auth.api.getSession({
+				headers,
+				query: { disableCookieCache: true },
+			}),
+		).toBeNull();
+	});
+
+	it("preserves unreserved non-session keys in shared secondary storage on sign-out and direct deletes", async () => {
+		const store = new Map<string, string>();
+		const baseStorage = createStringSecondaryStorage(store);
+		const deleteSpy = vi.fn(baseStorage.delete);
+		const { auth, client } = await getTestInstance({
+			secondaryStorage: { ...baseStorage, delete: deleteSpy },
+			plugins: [bearer()],
+			rateLimit: { enabled: false },
+		});
+		const { internalAdapter } = await auth.$context;
+
+		const foreignEntries: [string, string][] = [
+			["app-cache-42", "plain-value"],
+			["feature-counter", "5"],
+			["custom-json", JSON.stringify({ feature: true })],
+			[
+				"shape-mismatch-1",
+				JSON.stringify({ session: { token: "other-token", userId: "u1" } }),
+			],
+			["shape-mismatch-2", JSON.stringify({ session: { step: 2 } })],
+		];
+		for (const [key, value] of foreignEntries) {
+			store.set(key, value);
+		}
+		deleteSpy.mockClear();
+
+		for (const [key, value] of foreignEntries) {
+			const res = await client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${key}` },
+				},
+			});
+			expect(res.error).toBeNull();
+			expect(store.get(key)).toBe(value);
+			expect(store.has(`revoked-session-${key}`)).toBe(false);
+		}
+		expect(deleteSpy).not.toHaveBeenCalled();
+
+		const partial = JSON.stringify({
+			session: { token: "partial", userId: "u1" },
+		});
+		store.set("partial", partial);
+		await internalAdapter.deleteSession("partial");
+		expect(store.get("partial")).toBe(partial);
+
+		await internalAdapter.deleteSession("app-cache-42");
+		await internalAdapter.deleteSessions([
+			"feature-counter",
+			"custom-json",
+			"shape-mismatch-1",
+			"shape-mismatch-2",
+		]);
+		expect(deleteSpy).not.toHaveBeenCalled();
+		for (const [key, value] of foreignEntries) {
+			expect(store.get(key)).toBe(value);
+		}
+	});
+
+	it.each([
+		{
+			label: "secondary-only",
+			session: { storeSessionInDatabase: false },
+		},
+		{
+			label: "database fallback",
+			session: { storeSessionInDatabase: true },
+		},
+		{
+			label: "preserved database audit",
+			session: {
+				storeSessionInDatabase: true,
+				preserveSessionInDatabase: true,
+			},
+		},
+	])(
+		"does not allocate tombstones for unknown, expired, or already-revoked bearer tokens on /sign-out ($label)",
+		async ({ session }) => {
+			const store = new Map<string, string>();
+			const baseStorage = createStringSecondaryStorage(store);
+			const setSpy = vi.fn(baseStorage.set);
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				secondaryStorage: { ...baseStorage, set: setSpy },
+				session,
+				plugins: [bearer()],
+				rateLimit: { enabled: false },
+			});
+			const { internalAdapter } = await auth.$context;
+
+			// 1. Unknown unsigned & invalid signed bearer tokens allocate nothing.
+			store.clear();
+			setSpy.mockClear();
+			for (const token of ["nonexistent-token-1", "forged.invalid-sig"]) {
+				const res = await client.signOut({
+					fetchOptions: {
+						headers: { Authorization: `Bearer ${token}` },
+					},
+				});
+				expect(res.error).toBeNull();
+				expect(res.data?.success).toBe(true);
+			}
+			expect(store.size).toBe(0);
+			expect(setSpy).not.toHaveBeenCalled();
+
+			// 2. Real session sign-out writes tombstone once; repeat sign-out does not re-write it.
+			const { headers, user } = await signInWithTestUser();
+			const active = await auth.api.getSession({ headers });
+			const token = active!.session.token;
+			const firstSignOut = await client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${token}` },
+				},
+			});
+			expect(firstSignOut.error).toBeNull();
+			expect(store.get(`revoked-session-${token}`)).toBe("1");
+			expect(await internalAdapter.findSession(token)).toBeNull();
+
+			setSpy.mockClear();
+			const repeatSignOut = await client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${token}` },
+				},
+			});
+			expect(repeatSignOut.error).toBeNull();
+			expect(setSpy).not.toHaveBeenCalled();
+
+			// 3. Already bulk-revoked token does not allocate a per-token tombstone on /sign-out.
+			const bulkSession = await internalAdapter.createSession(user.id);
+			await internalAdapter.deleteUserSessions(user.id);
+			setSpy.mockClear();
+			const afterBulk = await client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${bulkSession.token}` },
+				},
+			});
+			expect(afterBulk.error).toBeNull();
+			expect(store.has(`revoked-session-${bulkSession.token}`)).toBe(false);
+			expect(setSpy).not.toHaveBeenCalled();
+
+			// 4. Expired cached session is cleaned up without writing a tombstone.
+			const expiredSession = await internalAdapter.createSession(user.id);
+			const cachedPayload = safeJSONParse<{
+				session: Session;
+				user: unknown;
+				revocation?: unknown;
+			}>(store.get(expiredSession.token));
+			expect(cachedPayload).not.toBeNull();
+			const past = new Date(Date.now() - 60_000);
+			store.set(
+				expiredSession.token,
+				JSON.stringify({
+					...cachedPayload,
+					session: {
+						...cachedPayload!.session,
+						expiresAt: past.toISOString(),
+					},
+				}),
+			);
+			if (session.storeSessionInDatabase) {
+				await (await auth.$context).adapter.update({
+					model: "session",
+					where: [{ field: "token", value: expiredSession.token }],
+					update: { expiresAt: past },
+				});
+			}
+			setSpy.mockClear();
+			const expiredSignOut = await client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${expiredSession.token}` },
+				},
+			});
+			expect(expiredSignOut.error).toBeNull();
+			expect(store.has(expiredSession.token)).toBe(false);
+			expect(store.has(`revoked-session-${expiredSession.token}`)).toBe(false);
+			expect(setSpy).not.toHaveBeenCalled();
+		},
+	);
+
+	it("still ends a live preserved database session on /sign-out after cache eviction on another instance", async () => {
+		const sharedDb = memoryAdapter({
+			user: [],
+			account: [],
+			session: [],
+			verification: [],
+		});
+		const store = new Map<string, string>();
+		const deletedIds: string[] = [];
+		const baseOptions = {
+			database: sharedDb,
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: {
+				storeSessionInDatabase: true,
+				preserveSessionInDatabase: true,
+			},
+			plugins: [bearer()],
+			rateLimit: { enabled: false },
+			databaseHooks: {
+				session: {
+					delete: {
+						after: async (s: Session) => {
+							deletedIds.push(s.id);
+						},
+					},
+				},
+			},
+		};
+		const instanceA = await getTestInstance(baseOptions);
+		const instanceB = await getTestInstance(baseOptions, {
+			disableTestUser: true,
+		});
+
+		const { headers } = await instanceA.signInWithTestUser();
+		const active = await instanceA.auth.api.getSession({ headers });
+		const token = active!.session.token;
+		// Evict cache entry before /sign-out reaches instance B (no in-process tracking).
+		store.delete(token);
+
+		const res = await instanceB.client.signOut({
+			fetchOptions: {
+				headers: { Authorization: `Bearer ${token}` },
+			},
+		});
+		expect(res.error).toBeNull();
+		expect(deletedIds).toEqual([active!.session.id]);
+		expect(store.get(`revoked-session-${token}`)).toBe("1");
+
+		const preserved = await (
+			await instanceB.auth.$context
+		).adapter.findOne<Session>({
+			model: "session",
+			where: [{ field: "token", value: token }],
+		});
+		expect(new Date(preserved!.expiresAt).getTime()).toBeLessThanOrEqual(
+			Date.now(),
+		);
+
+		// A second /sign-out on the already-ended preserved session must not re-fire hooks or re-write tombstone.
+		store.delete(`revoked-session-${token}`);
+		const second = await instanceB.client.signOut({
+			fetchOptions: {
+				headers: { Authorization: `Bearer ${token}` },
+			},
+		});
+		expect(second.error).toBeNull();
+		expect(deletedIds).toHaveLength(1);
+		expect(store.has(`revoked-session-${token}`)).toBe(false);
+	});
+
+	it("ends a live database session when secondary storage reads fail during sign-out", async () => {
+		const store = new Map<string, string>();
+		const storage = createStringSecondaryStorage(store);
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: storage,
+			session: { storeSessionInDatabase: true },
+		});
+		const { headers } = await signInWithTestUser();
+		const { session } = (await auth.api.getSession({ headers }))!;
+		const readError = new Error("temporary cache read failure");
+		vi.spyOn(storage, "get")
+			.mockRejectedValueOnce(readError)
+			.mockRejectedValueOnce(readError);
+		expect((await auth.api.signOut({ headers })).success).toBe(true);
+		const { adapter } = await auth.$context;
+		expect(
+			await adapter.findOne({
+				model: "session",
+				where: [{ field: "token", value: session.token }],
+			}),
+		).toBeNull();
+		expect(store.has(session.token)).toBe(false);
+	});
+
+	it("preserves /sign-out revocation during transient DB failures while blocking forged tokens during outages", async () => {
+		const sharedDb = memoryAdapter({
+			user: [],
+			account: [],
+			session: [],
+			verification: [],
+		});
+		const store = new Map<string, string>();
+		const baseOptions = {
+			database: sharedDb,
+			secondaryStorage: createStringSecondaryStorage(store),
+			session: { storeSessionInDatabase: true },
+			plugins: [bearer()],
+			rateLimit: { enabled: false },
+		};
+		const instanceA = await getTestInstance(baseOptions);
+		const instanceB = await getTestInstance(baseOptions, {
+			disableTestUser: true,
+		});
+		const ctxB = await instanceB.auth.$context;
+
+		// 1. Transient DB failure on findSession for an evicted real session on another instance
+		// still revokes when the follow-up DB lookup recovers.
+		const { headers } = await instanceA.signInWithTestUser();
+		const active = await instanceA.auth.api.getSession({ headers });
+		const token = active!.session.token;
+		store.delete(token);
+
+		const findOneSpy = vi
+			.spyOn(ctxB.adapter, "findOne")
+			.mockRejectedValueOnce(new Error("transient db error"));
+		const res = await instanceB.client.signOut({
+			fetchOptions: {
+				headers: { Authorization: `Bearer ${token}` },
+			},
+		});
+		expect(res.error).toBeNull();
+		expect(findOneSpy).toHaveBeenCalledTimes(2);
+		expect(store.get(`revoked-session-${token}`)).toBe("1");
+		expect(await ctxB.internalAdapter.findSession(token)).toBeNull();
+
+		// 2. Persistent DB outage + forged bearer token allocates zero tombstones.
+		findOneSpy.mockRejectedValue(new Error("db down"));
+		const forgedRes = await instanceB.client.signOut({
+			fetchOptions: {
+				headers: { Authorization: "Bearer forged-during-outage" },
+			},
+		});
+		expect(forgedRes.error).toBeNull();
+		expect(store.has("revoked-session-forged-during-outage")).toBe(false);
+		findOneSpy.mockRestore();
+	});
+
+	it("fences in-flight refresh, in-flight createSession, and cross-instance staged sessions racing /sign-out", async () => {
+		const store = new Map<string, string>();
+		const baseStorage = createStringSecondaryStorage(store);
+		const publishing = Promise.withResolvers<void>();
+		const releasePublish = Promise.withResolvers<void>();
+		let pauseSetToken: string | undefined;
+
+		const enteredHook = Promise.withResolvers<string>();
+		const releaseHook = Promise.withResolvers<void>();
+		let interceptNext = false;
+
+		const sharedStorage: SecondaryStorage = {
+			...baseStorage,
+			async set(key, value, ttl) {
+				if (key === pauseSetToken) {
+					pauseSetToken = undefined;
+					publishing.resolve();
+					await releasePublish.promise;
+				}
+				await baseStorage.set(key, value, ttl);
+			},
+		};
+
+		const instanceA = await getTestInstance(
+			{
+				secondaryStorage: sharedStorage,
+				plugins: [bearer()],
+				rateLimit: { enabled: false },
+				databaseHooks: {
+					session: {
+						create: {
+							before: async (session) => {
+								if (interceptNext) {
+									interceptNext = false;
+									enteredHook.resolve(session.token);
+									await releaseHook.promise;
+								}
+								return { data: session };
+							},
+						},
+					},
+				},
+			},
+			{ transaction: true },
+		);
+		const instanceB = await getTestInstance(
+			{
+				secondaryStorage: baseStorage,
+				plugins: [bearer()],
+				rateLimit: { enabled: false },
+			},
+			{ disableTestUser: true },
+		);
+		const { adapter, internalAdapter } = await instanceA.auth.$context;
+		const { user } = await instanceA.signInWithTestUser();
+
+		// 1. Production race: in-flight refreshUserSessions racing cache eviction + /sign-out in secondary-only mode.
+		const refreshSession = await internalAdapter.createSession(user.id);
+		pauseSetToken = refreshSession.token;
+		const updatePromise = internalAdapter.updateUser(user.id, {
+			name: "Updated during eviction",
+		});
+		await publishing.promise;
+		try {
+			// Simulate cache eviction while refreshUserSessions is paused before set.
+			store.delete(refreshSession.token);
+			const signOutRes = await instanceA.client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${refreshSession.token}` },
+				},
+			});
+			expect(signOutRes.error).toBeNull();
+			expect(store.get(`revoked-session-${refreshSession.token}`)).toBe("1");
+		} finally {
+			releasePublish.resolve();
+		}
+		await updatePromise;
+		expect(store.has(refreshSession.token)).toBe(false);
+		expect(await internalAdapter.findSession(refreshSession.token)).toBeNull();
+
+		// 2. In-flight createSession paused before writeCachedSession.
+		interceptNext = true;
+		const createPromise = internalAdapter.createSession(user.id);
+		const inFlightToken = await enteredHook.promise;
+		try {
+			const signOutRes = await instanceA.client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${inFlightToken}` },
+				},
+			});
+			expect(signOutRes.error).toBeNull();
+			expect(store.get(`revoked-session-${inFlightToken}`)).toBe("1");
+		} finally {
+			releaseHook.resolve();
+		}
+		await createPromise;
+		expect(store.has(inFlightToken)).toBe(false);
+		expect(await internalAdapter.findSession(inFlightToken)).toBeNull();
+
+		// 3. Transaction-staged pending-session-* revoked from a second instance (no in-process tracking).
+		let stagedToken = "";
+		await runWithTransaction(adapter, async () => {
+			const created = await internalAdapter.createSession(user.id);
+			stagedToken = created.token;
+			expect(store.has(`pending-session-${stagedToken}`)).toBe(true);
+			const signOutRes = await instanceB.client.signOut({
+				fetchOptions: {
+					headers: { Authorization: `Bearer ${stagedToken}` },
+				},
+			});
+			expect(signOutRes.error).toBeNull();
+			expect(store.has(`pending-session-${stagedToken}`)).toBe(false);
+		});
+		expect(store.get(`revoked-session-${stagedToken}`)).toBe("1");
+		expect(store.has(stagedToken)).toBe(false);
+		expect(await internalAdapter.findSession(stagedToken)).toBeNull();
+	});
+
+	it.each([true, false])(
+		"uses the request's server-side session evidence for device revocation (cookie cache: %s)",
+		async (cookieCache) => {
+			const store = new Map<string, string>();
+			const storage = createStringSecondaryStorage(store);
+			const options = {
+				secondaryStorage: storage,
+				session: { cookieCache: { enabled: cookieCache } },
+				plugins: [multiSession()],
+			};
+			const issuer = await getTestInstance(options);
+			const { auth } = await getTestInstance(options, {
+				disableTestUser: true,
+			});
+			const headers = new Headers();
+			const signedIn = await issuer.client.signIn.email(issuer.testUser, {
+				onSuccess: issuer.cookieSetter(headers),
+			});
+			const token = signedIn.data!.token;
+			const get = storage.get;
+			const reads = vi.spyOn(storage, "get").mockImplementation(async (key) => {
+				const value = await get(key);
+				if (key === token) store.delete(token);
+				return value;
+			});
+			if (cookieCache) store.delete(token);
+
+			expect(
+				await auth.api.revokeDeviceSession({
+					headers,
+					body: { sessionToken: token },
+				}),
+			).toEqual({ status: true });
+			expect(store.has(`revoked-session-${token}`)).toBe(!cookieCache);
+			expect(reads).toHaveBeenCalledWith(token);
+		},
+	);
+
+	it("does not re-allocate tombstones when replaying already-revoked multi-session cookies", async () => {
+		const store = new Map<string, string>();
+		const baseStorage = createStringSecondaryStorage(store);
+		const setSpy = vi.fn(baseStorage.set);
+		const { client, cookieSetter, testUser } = await getTestInstance(
+			{
+				secondaryStorage: { ...baseStorage, set: setSpy },
+				plugins: [multiSession()],
+				rateLimit: { enabled: false },
+			},
+			{
+				clientOptions: {
+					plugins: [multiSessionClient()],
+				},
+			},
+		);
+
+		const headers = new Headers();
+		const first = await client.signIn.email(testUser, {
+			onSuccess: cookieSetter(headers),
+		});
+		const second = await client.signUp.email(
+			{ email: "second@test.com", password: "password", name: "Second user" },
+			{ headers, onSuccess: cookieSetter(headers) },
+		);
+		expect(first.error).toBeNull();
+		expect(second.error).toBeNull();
+		const firstToken = first.data!.token;
+		const secondToken = second.data!.token!;
+		const initialCookie = headers.get("cookie")!;
+		expect(initialCookie).toContain(`_multi-${firstToken.toLowerCase()}=`);
+		expect(initialCookie).toContain(`_multi-${secondToken.toLowerCase()}=`);
+
+		// Revoke the first device session, then replay the stale multi-session cookie while the second session is active.
+		const revokeRes = await client.multiSession.revoke({
+			sessionToken: firstToken,
+			fetchOptions: { headers: new Headers({ cookie: initialCookie }) },
+		});
+		expect(revokeRes.error).toBeNull();
+		expect(store.get(`revoked-session-${firstToken}`)).toBe("1");
+
+		setSpy.mockClear();
+		const replayRevoke = await client.multiSession.revoke({
+			sessionToken: firstToken,
+			fetchOptions: { headers: new Headers({ cookie: initialCookie }) },
+		});
+		expect(replayRevoke.error).toBeNull();
+		expect(setSpy).not.toHaveBeenCalled();
+
+		// Sign out revokes the remaining active session; replaying the stale cookies on /sign-out writes nothing.
+		const signOutRes = await client.signOut({
+			fetchOptions: { headers: new Headers({ cookie: initialCookie }) },
+		});
+		expect(signOutRes.error).toBeNull();
+		expect(store.get(`revoked-session-${secondToken}`)).toBe("1");
+
+		setSpy.mockClear();
+		const replaySignOut = await client.signOut({
+			fetchOptions: { headers: new Headers({ cookie: initialCookie }) },
+		});
+		expect(replaySignOut.error).toBeNull();
+		expect(setSpy).not.toHaveBeenCalled();
+	});
 });

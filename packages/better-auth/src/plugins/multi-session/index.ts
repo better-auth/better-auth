@@ -5,6 +5,7 @@ import {
 } from "@better-auth/core/api";
 import * as z from "zod";
 import { APIError, sessionMiddleware } from "../../api";
+import { getSessionSource } from "../../api/state/session-source";
 import {
 	deleteSessionCookie,
 	expireCookie,
@@ -15,6 +16,7 @@ import {
 	setSessionCookie,
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
+import { prepareLogoutRevocation } from "../../db/session-logout";
 import { PACKAGE_VERSION } from "../../version";
 
 declare module "@better-auth/core" {
@@ -271,12 +273,20 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					// Revoke the session proven by the signed cookie value, not the
 					// request-named token, so possession of one valid multi-session
 					// cookie cannot revoke a different session.
-					await ctx.context.internalAdapter.deleteSession(sessionCookie);
+					const isActive = ctx.context.session?.session.token === sessionCookie;
+					if (
+						(isActive && (await getSessionSource(sessionCookie)) === "store") ||
+						(await prepareLogoutRevocation(
+							ctx.context.internalAdapter,
+							sessionCookie,
+						))
+					) {
+						await ctx.context.internalAdapter.deleteSession(sessionCookie);
+					}
 					expireCookie(ctx, {
 						name: multiSessionCookieName,
 						attributes: ctx.context.authCookies.sessionToken.attributes,
 					});
-					const isActive = ctx.context.session?.session.token === sessionCookie;
 					if (!isActive) return ctx.json({ status: true });
 
 					const cookieHeader = ctx.headers?.get("cookie");
@@ -402,8 +412,19 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 								}),
 							)
 						).filter((v) => typeof v === "string");
-						if (verifiedTokens.length > 0) {
-							await ctx.context.internalAdapter.deleteSessions(verifiedTokens);
+						const tokensToDelete: string[] = [];
+						for (const token of verifiedTokens) {
+							if (
+								await prepareLogoutRevocation(
+									ctx.context.internalAdapter,
+									token,
+								)
+							) {
+								tokensToDelete.push(token);
+							}
+						}
+						if (tokensToDelete.length > 0) {
+							await ctx.context.internalAdapter.deleteSessions(tokensToDelete);
 						}
 					}),
 				},
