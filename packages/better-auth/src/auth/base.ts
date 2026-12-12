@@ -8,6 +8,11 @@ import {
 	resolveDynamicTrustedProxyHeaders,
 	resolveRequestContext,
 } from "../context/helpers";
+import {
+	createCookieGetter,
+	getCookies,
+	isPerRequestSecureCookies,
+} from "../cookies";
 import type { Auth } from "../types";
 import { getBaseURL, getOrigin, isDynamicBaseURLConfig } from "../utils/url";
 
@@ -98,6 +103,18 @@ export const createBetterAuth = <Options extends BetterAuthOptions>(
 			}
 			handlerCtx.trustedProviders = await getTrustedProviders(
 				trustOptions,
+				request,
+			);
+		}
+
+		// `Secure` and the `__Secure-` prefix can depend on the request when
+		// `advanced.useSecureCookies` asks for it. Rebuild the cookies on this
+		// request's clone so the response matches the scheme it was served over,
+		// rather than the one the instance was created with.
+		if (isPerRequestSecureCookies(ctx.options)) {
+			handlerCtx.authCookies = getCookies(handlerCtx.options, request);
+			handlerCtx.createAuthCookie = createCookieGetter(
+				handlerCtx.options,
 				request,
 			);
 		}
