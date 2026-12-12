@@ -20,6 +20,19 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 ): Promise<(T & Required<Pick<JWTPayload, "sub" | "aud">>) | null> {
 	const ctx = getCurrentAuthEndpointContext();
 	try {
+		const baseURLOrigin =
+			typeof ctx.context.options.baseURL === "string"
+				? ctx.context.options.baseURL
+				: undefined;
+		const issuer = options?.jwt?.issuer ?? baseURLOrigin;
+		const audience = options?.jwt?.audience ?? baseURLOrigin;
+		if (!issuer || !audience) {
+			ctx.context.logger.warn(
+				"[better-auth] JWT verification requires both an issuer and an audience. Set `baseURL` or configure `jwt.issuer` and `jwt.audience`.",
+			);
+			return null;
+		}
+
 		const parts = token.split(".");
 		if (parts.length !== 3) {
 			return null;
@@ -53,18 +66,6 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 		const alg = getKeyAlg(key, options);
 		const cryptoKey = await importJWK(publicKey, alg);
 
-		const baseURLOrigin =
-			typeof ctx.context.options.baseURL === "string"
-				? ctx.context.options.baseURL
-				: undefined;
-		const issuer = options?.jwt?.issuer ?? baseURLOrigin;
-		const audience = options?.jwt?.audience ?? baseURLOrigin;
-		if (!issuer || !audience) {
-			ctx.context.logger.warn(
-				"[better-auth] JWT verification requires both an issuer and an audience. Set `baseURL` or configure `jwt.issuer` and `jwt.audience`.",
-			);
-			return null;
-		}
 		const { payload } = await jwtVerify(token, cryptoKey, {
 			issuer,
 			audience,

@@ -599,7 +599,9 @@ jwt({
 
 The default expiration time is 15 minutes.
 
-The plugin uses the base URL resolved for the call as the default for each missing value. If either the expected issuer or audience is still missing, `auth.api.verifyJWT` logs a warning and returns `{ payload: null }`. For direct calls without a base URL, set both `issuer` and `audience` here. `signJWT` still signs the token and warns if either claim is missing.
+The issuer and audience each default to the base URL resolved for the call. If you have no base URL, set both `issuer` and `audience` in the JWT plugin. If either expected value is missing, `auth.api.verifyJWT` logs a warning and returns `{ payload: null }` before loading keys. `signJWT` still signs the token and warns if either claim is missing.
+
+With a dynamic `baseURL`, pass `headers: request.headers` or `request` to direct `auth.api` calls, or configure `baseURL.fallback`. Without a request source or fallback, Better Auth throws before the JWT plugin runs.
 
 ```ts title="auth.ts"
 jwt({

@@ -1296,6 +1296,24 @@ describe("jwt - unresolved issuer and audience", async () => {
 		);
 	});
 
+	it("checks the verification settings before loading keys", async () => {
+		const getJwks = vi.fn(async () => []);
+		const { auth: verifier } = await getTestInstance({
+			baseURL: undefined,
+			plugins: [jwt({ adapter: { getJwks } })],
+		});
+		const { token } = await auth.api.signJWT({
+			body: {
+				payload: { sub: "u1", iss: "https://issuer.example", aud: "api" },
+			},
+		});
+
+		await expect(verifier.api.verifyJWT({ body: { token } })).resolves.toEqual({
+			payload: null,
+		});
+		expect(getJwks).not.toHaveBeenCalled();
+	});
+
 	it("rejects a token when only the issuer is given", async () => {
 		const issuer = "https://issuer.example";
 		const { token } = await auth.api.signJWT({
@@ -1365,6 +1383,16 @@ describe("jwt - issuer and audience without a static base URL", async () => {
 			headers,
 		});
 
+		await expect(auth.api.verifyJWT({ body: { token } })).rejects.toMatchObject(
+			{
+				status: "INTERNAL_SERVER_ERROR",
+				body: {
+					message: expect.stringContaining(
+						"Dynamic baseURL could not be resolved",
+					),
+				},
+			},
+		);
 		await expect(
 			auth.api.verifyJWT({ body: { token }, headers }),
 		).resolves.toMatchObject({
@@ -1373,6 +1401,23 @@ describe("jwt - issuer and audience without a static base URL", async () => {
 				iss: "https://app.example.com",
 				aud: "https://app.example.com",
 			},
+		});
+	});
+
+	it("uses the dynamic base URL fallback for calls without headers", async () => {
+		const fallback = "https://app.example.com";
+		const { auth } = await getTestInstance({
+			baseURL: { allowedHosts: ["app.example.com"], fallback },
+			plugins: [jwt()],
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({
+			payload: { sub: "u1", iss: fallback, aud: fallback },
 		});
 	});
 });
