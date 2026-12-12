@@ -123,6 +123,38 @@ describe("session", async () => {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13046
+	 */
+	it("should propagate 5xx store failures from getSessionFromCtx instead of returning 401", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			logger: { disabled: true },
+		});
+		const { headers } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+		const findOne = adapter.findOne.bind(adapter);
+		const cause = new Error("Database temporarily unavailable");
+		vi.spyOn(adapter, "findOne").mockImplementation(async (input) => {
+			if (input.model === "session") throw cause;
+			return findOne(input);
+		});
+
+		await expect(auth.api.listSessions({ headers })).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: { code: "FAILED_TO_GET_SESSION", message: "Failed to get session" },
+			cause,
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/list-sessions", { headers }),
+		);
+		expect(response.status).toBe(500);
+		await expect(response.json()).resolves.toEqual({
+			code: "FAILED_TO_GET_SESSION",
+			message: "Failed to get session",
+		});
+	});
+
 	it("should require a fresh session based on session creation time", async () => {
 		vi.useFakeTimers();
 		const now = new Date("2026-01-01T00:00:00.000Z");
