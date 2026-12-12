@@ -2907,4 +2907,50 @@ describe("per-request secure cookies", () => {
 			true,
 		);
 	});
+
+	/**
+	 * The dynamic-baseURL path resolves the request context more than once, so
+	 * this pins that the callback itself still runs once per request.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/13266
+	 */
+	it("runs a useSecureCookies function once per request on a dynamic baseURL", async () => {
+		const seen: string[] = [];
+		const { auth, testUser } = await getTestInstance({
+			baseURL: {
+				allowedHosts: ["app.example.com"],
+				protocol: "auto",
+				fallback: "https://app.example.com",
+			},
+			trustedOrigins: ["https://app.example.com"],
+			advanced: {
+				useSecureCookies: (request) => {
+					seen.push(request.url);
+					return true;
+				},
+			},
+		});
+		// getTestInstance signs its test user up through the same path, so the
+		// count starts fresh here.
+		seen.length = 0;
+
+		const response = await auth.handler(
+			new Request("https://app.example.com/api/auth/sign-in/email", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin: "https://app.example.com",
+					host: "app.example.com",
+				},
+				body: JSON.stringify({
+					email: testUser.email,
+					password: testUser.password,
+				}),
+			}),
+		);
+
+		expect(response.status).toBe(200);
+		expect(seen).toHaveLength(1);
+		expect(seen[0]).toBe("https://app.example.com/api/auth/sign-in/email");
+	});
 });
