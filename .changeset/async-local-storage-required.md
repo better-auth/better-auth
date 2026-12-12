@@ -2,4 +2,4 @@
 "@better-auth/core": minor
 ---
 
-Better Auth now requires runtime support for `AsyncLocalStorage` to isolate concurrent server requests. The `edge` and `browser` builds of `getAsyncLocalStorage()` reject calls when storage is unavailable. Adapter and transaction callbacks no longer run when context initialization fails. The browser auth client does not require this API.
+Better Auth now requires `AsyncLocalStorage` on the server. Upgrade all copies of `@better-auth/core` together, restart the server, and check that your server bundle can access the runtime's `AsyncLocalStorage`. The browser auth client does not require this API.
