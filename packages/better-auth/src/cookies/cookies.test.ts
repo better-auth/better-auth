@@ -2900,6 +2900,9 @@ describe("per-request secure cookies", () => {
 			);
 			expect(cookies).toContain("Secure");
 		}
+		// One call per sign-in, and each one got the fallback URL: without the
+		// length check the every() below would pass on an empty array.
+		expect(seen).toHaveLength(2);
 		expect(seen.every((url) => url.startsWith("https://app.example.com"))).toBe(
 			true,
 		);
