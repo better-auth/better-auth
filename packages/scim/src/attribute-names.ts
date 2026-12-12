@@ -43,6 +43,18 @@ const SCIM_COMMON_ATTRIBUTES: readonly SCIMAttributeName[] = [
 const EMPTY_EXTENSIONS: CompiledSCIMAttributeNameTable["extensionsByLowerId"] =
 	new Map();
 
+/** Attributes RFC 7644 Section 3.4.3 defines on SearchRequest. */
+const SCIM_SEARCH_REQUEST_ATTRIBUTES: readonly SCIMAttributeName[] = [
+	{ name: "schemas" },
+	{ name: "attributes" },
+	{ name: "excludedAttributes" },
+	{ name: "filter" },
+	{ name: "sortBy" },
+	{ name: "sortOrder" },
+	{ name: "startIndex" },
+	{ name: "count" },
+];
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -186,4 +198,20 @@ export function canonicalizeSCIMResourceAttributeNames(
 		RESOURCE_ATTRIBUTE_TABLES[resourceType],
 		0,
 	);
+}
+
+/**
+ * Rewrite SearchRequest member names to the RFC 7644 declared names without
+ * mutating the body. Duplicate names that differ only by letter case throw
+ * `invalidSyntax`.
+ */
+const SEARCH_REQUEST_ATTRIBUTE_TABLE = compileSCIMAttributeNameTable(
+	SCIM_SEARCH_REQUEST_ATTRIBUTES,
+);
+
+export function canonicalizeSCIMSearchRequestAttributeNames(
+	body: unknown,
+): unknown {
+	if (!isRecord(body)) return body;
+	return canonicalizeRecordWithTable(body, SEARCH_REQUEST_ATTRIBUTE_TABLE, 0);
 }

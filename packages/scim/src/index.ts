@@ -3,7 +3,10 @@ import type { BetterAuthPlugin, Status } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
 import { statusCodes } from "better-call";
 import { normalizeSCIMUserEntraCompatibilityRequestBody } from "./active-normalization";
-import { canonicalizeSCIMResourceAttributeNames } from "./attribute-names";
+import {
+	canonicalizeSCIMResourceAttributeNames,
+	canonicalizeSCIMSearchRequestAttributeNames,
+} from "./attribute-names";
 import type { SCIMOptions } from "./configuration";
 import {
 	areValidSCIMScopes,
@@ -27,6 +30,7 @@ import {
 	patchSCIMGroup,
 	prepareSCIMGroupPatchBody,
 	replaceSCIMGroup,
+	searchSCIMGroups,
 } from "./group-provisioning";
 import { normalizeMicrosoftEntraGroupSchema } from "./group-schemas";
 import {
@@ -64,6 +68,7 @@ import {
 	listSCIMUsers,
 	patchSCIMUser,
 	replaceSCIMUser,
+	searchSCIMUsers,
 } from "./user-provisioning";
 import { PACKAGE_VERSION } from "./version";
 
@@ -393,6 +398,7 @@ function createSCIMPlugin(options: SCIMOptions) {
 			deleteSCIMGroup: deleteSCIMGroup(connectionMiddleware, projection),
 			getSCIMGroup: getSCIMGroup(connectionMiddleware),
 			listSCIMGroups: listSCIMGroups(connectionMiddleware),
+			searchSCIMGroups: searchSCIMGroups(connectionMiddleware),
 			patchSCIMGroup: patchSCIMGroup(
 				connectionMiddleware,
 				projection,
@@ -411,6 +417,7 @@ function createSCIMPlugin(options: SCIMOptions) {
 			),
 			getSCIMUser: getSCIMUser(connectionMiddleware),
 			listSCIMUsers: listSCIMUsers(connectionMiddleware),
+			searchSCIMUsers: searchSCIMUsers(connectionMiddleware),
 			patchSCIMUser: patchSCIMUser(
 				connectionMiddleware,
 				identity,
@@ -479,7 +486,11 @@ function createSCIMPlugin(options: SCIMOptions) {
 						const isGroupRoute =
 							routePath === "/scim/v2/Groups" ||
 							routePath === "/scim/v2/Groups/:groupId";
-						if (!isUserRoute && !isGroupRoute) return;
+						const isCollectionSearch =
+							method === "POST" &&
+							(routePath === "/scim/v2/Users/.search" ||
+								routePath === "/scim/v2/Groups/.search");
+						if (!isUserRoute && !isGroupRoute && !isCollectionSearch) return;
 
 						const httpRequest = ctx.request;
 						const readFromHttpRequest =
@@ -516,7 +527,10 @@ function createSCIMPlugin(options: SCIMOptions) {
 						}
 
 						let normalizedBody = rawBody;
-						if (method === "PATCH") {
+						if (isCollectionSearch) {
+							normalizedBody =
+								canonicalizeSCIMSearchRequestAttributeNames(normalizedBody);
+						} else if (method === "PATCH") {
 							if (isGroupRoute) {
 								const groupNormalization = normalizeMicrosoftEntraGroupSchema(
 									normalizedBody,
