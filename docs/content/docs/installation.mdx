@@ -244,6 +244,10 @@ description: Learn how to configure Better Auth in your project.
       objects and offers helper functions for popular frameworks.
     </Callout>
 
+    <Callout type="warn">
+      Use a runtime that provides `AsyncLocalStorage` to keep concurrent requests separate. On Cloudflare Workers, check [Node.js compatibility](/docs/guides/cloudflare#nodejs-compatibility). If your server bundle selects the `edge` or `browser` export, make sure it can access the runtime's implementation through `globalThis.AsyncLocalStorage` or `process.getBuiltinModule`.
+    </Callout>
+
     <Tabs items={["next-js-app-router", "next-js-pages-router", "nuxt", "svelte-kit", "react-router", "solid-start", "hono", "cloudflare-workers", "express", "elysia", "tanstack-start", "expo"]} defaultValue="next-js-app-router">
       <Tab value="next-js-app-router">
         ```ts title="/app/api/auth/[...all]/route.ts"
