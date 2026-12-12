@@ -24,7 +24,7 @@ Some areas change behavior or types. Use this table to choose the sections that 
 | Verifies access tokens as a resource server  | [Resource servers](#resource-servers)                                                     |
 | Uses the device authorization plugin         | [Device authorization](#device-authorization)                                             |
 | Uses SAML SSO                                | [Enterprise SSO](#enterprise-sso)                                                         |
-| Uses passkeys, Electron, or Drizzle          | [Other plugins and adapters](#other-plugins-and-adapters)                                 |
+| Uses passkeys, Electron, Drizzle, or JWT     | [Other plugins and adapters](#other-plugins-and-adapters)                                 |
 
 ## Schema changes
 
@@ -749,3 +749,9 @@ Electron desktop sign-in now completes only after required two-factor verificati
 The Drizzle generator now emits non-nullable Relations v2 columns for fields whose `required` flag is omitted. Regenerating an existing schema can produce a nullability migration.
 
 **What to do:** backfill any `NULL` values in those columns before you apply the migration.
+
+### JWT verification requires an issuer and audience
+
+When the JWT plugin cannot resolve the expected issuer or audience, `auth.api.verifyJWT` now returns `{ payload: null }`. Signing behavior is unchanged.
+
+**What to do:** configure `baseURL` or set both `jwt.issuer` and `jwt.audience`. If you use a dynamic base URL, pass the request headers or configure a fallback. Check that the values match the `iss` and `aud` claims of tokens you still need to accept.

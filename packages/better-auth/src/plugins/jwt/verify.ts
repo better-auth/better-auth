@@ -9,6 +9,10 @@ import type { JwtOptions } from "./types";
 /**
  * Verify a JWT token using the JWKS public keys
  * Returns the payload if valid, null otherwise
+ *
+ * The expected issuer and audience come from `jwt.issuer` and `jwt.audience`,
+ * or else from the base URL resolved for the call. If either one is still
+ * missing, the token is rejected.
  */
 export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 	token: string,
@@ -57,8 +61,9 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 		const audience = options?.jwt?.audience ?? baseURLOrigin;
 		if (!issuer || !audience) {
 			ctx.context.logger.warn(
-				"[better-auth] The JWT plugin is verifying a JWT without checking its issuer or audience because no base URL was resolved for this call. Set `baseURL`, or `jwt.issuer` and `jwt.audience` in the JWT plugin options.",
+				"[better-auth] JWT verification requires both an issuer and an audience. Set `baseURL` or configure `jwt.issuer` and `jwt.audience`.",
 			);
+			return null;
 		}
 		const { payload } = await jwtVerify(token, cryptoKey, {
 			issuer,
