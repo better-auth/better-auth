@@ -800,3 +800,56 @@ describe("PKCE conformance", () => {
 		},
 	);
 });
+
+describe("getUserInfo timeout fallback", () => {
+	it("returns null when GitHub /user fetch times out", async () => {
+		mockedBetterFetch.mockImplementationOnce((_url, opts) => {
+			return new Promise((_resolve, reject) => {
+				opts?.signal?.addEventListener("abort", () => {
+					reject(
+						opts.signal?.reason ?? new DOMException("Aborted", "AbortError"),
+					);
+				});
+			}) as never;
+		});
+		const provider = socialProviders.github({
+			clientId: "gh-id",
+			clientSecret: "gh-secret",
+			timeout: 15,
+		});
+
+		const result = await provider.getUserInfo({ accessToken: "gh-token" });
+		expect(result).toBeNull();
+	});
+
+	it("returns null when Facebook /me fetch times out", async () => {
+		mockedBetterFetch
+			.mockResolvedValueOnce({
+				data: {
+					data: {
+						is_valid: true,
+						app_id: "fb-id",
+						user_id: "fb-user",
+					},
+				},
+				error: null,
+			} as Awaited<ReturnType<typeof betterFetch>>)
+			.mockImplementationOnce((_url, opts) => {
+				return new Promise((_resolve, reject) => {
+					opts?.signal?.addEventListener("abort", () => {
+						reject(
+							opts.signal?.reason ?? new DOMException("Aborted", "AbortError"),
+						);
+					});
+				}) as never;
+			});
+		const provider = socialProviders.facebook({
+			clientId: "fb-id",
+			clientSecret: "fb-secret",
+			timeout: 15,
+		});
+
+		const result = await provider.getUserInfo({ accessToken: "fb-token" });
+		expect(result).toBeNull();
+	});
+});

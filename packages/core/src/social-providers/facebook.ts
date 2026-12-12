@@ -259,22 +259,28 @@ export const facebook = (options: FacebookOptions) => {
 				"picture",
 				...(options?.fields || []),
 			];
-			const { data: profile, error } = await withOAuthTimeout(
-				options?.timeout,
-				undefined,
-				(signal) =>
-					betterFetch<FacebookGraphProfile>(
-						"https://graph.facebook.com/me?fields=" + fields.join(","),
-						{
-							auth: {
-								type: "Bearer",
-								token: accessToken,
+			let profile: FacebookGraphProfile | null = null;
+			try {
+				const { data, error } = await withOAuthTimeout(
+					options?.timeout,
+					undefined,
+					(signal) =>
+						betterFetch<FacebookGraphProfile>(
+							"https://graph.facebook.com/me?fields=" + fields.join(","),
+							{
+								auth: {
+									type: "Bearer",
+									token: accessToken,
+								},
+								signal,
 							},
-							signal,
-						},
-					),
-			);
-			if (error) {
+						),
+				);
+				if (error || !data) {
+					return null;
+				}
+				profile = data;
+			} catch {
 				return null;
 			}
 			// Bind the validated token to the profile it returned.
