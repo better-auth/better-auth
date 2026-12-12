@@ -6,6 +6,13 @@ import { BetterAuthError } from "../error";
 const httpRedirectStatuses = new Set([301, 302, 303, 307, 308]);
 
 /**
+ * Default wall-clock timeout (ms) for server-side OAuth requests (token
+ * exchange, token refresh, userinfo, and provider key-set fetches).
+ */
+export const DEFAULT_OAUTH_FETCH_TIMEOUT_MS = 10_000;
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+
+/**
  * Whether a response from a `redirect: "manual"` fetch is a redirect.
  *
  * Node/undici exposes the real 3xx status. Spec-compliant runtimes (Cloudflare
@@ -26,6 +33,52 @@ function redirectRefused(endpoint: string): BetterAuthError {
 }
 
 /**
+ * Runs an async fetch operation under a wall-clock deadline that covers both
+ * response headers and full body reading.
+ */
+export async function withOAuthTimeout<T>(
+	timeoutMs: number | undefined,
+	callerSignal: AbortSignal | null | undefined,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const effectiveTimeout =
+		timeoutMs === undefined || Number.isNaN(timeoutMs) || timeoutMs < 0
+			? DEFAULT_OAUTH_FETCH_TIMEOUT_MS
+			: Math.min(timeoutMs, MAX_SET_TIMEOUT_MS);
+	const controller = new AbortController();
+	const timer =
+		effectiveTimeout > 0
+			? setTimeout(() => {
+					controller.abort(
+						new DOMException(
+							`OAuth request timed out after ${effectiveTimeout}ms`,
+							"TimeoutError",
+						),
+					);
+				}, effectiveTimeout)
+			: undefined;
+
+	let onCallerAbort: (() => void) | undefined;
+	if (callerSignal) {
+		if (callerSignal.aborted) {
+			controller.abort(callerSignal.reason);
+		} else {
+			onCallerAbort = () => controller.abort(callerSignal.reason);
+			callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+		}
+	}
+
+	try {
+		return await run(controller.signal);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		if (callerSignal && onCallerAbort) {
+			callerSignal.removeEventListener("abort", onCallerAbort);
+		}
+	}
+}
+
+/**
  * betterFetch that refuses HTTP redirects on a server-side OAuth fetch.
  *
  * Returns the betterFetch result and throws if the endpoint redirected, on both
@@ -38,14 +91,22 @@ export async function fetchRefusingRedirects<T>(
 ) {
 	let redirected = false;
 	const onError = options?.onError;
-	const result = await betterFetch<T>(url, {
-		...options,
-		redirect: "manual",
-		async onError(context) {
-			if (isRedirectResponse(context.response)) redirected = true;
-			await onError?.(context);
-		},
-	}).catch((error) => {
+	const {
+		timeout: timeoutMs,
+		signal: callerSignal,
+		...restOptions
+	} = options ?? {};
+	const result = await withOAuthTimeout(timeoutMs, callerSignal, (signal) =>
+		betterFetch<T>(url, {
+			...restOptions,
+			signal,
+			redirect: "manual",
+			async onError(context) {
+				if (isRedirectResponse(context.response)) redirected = true;
+				await onError?.(context);
+			},
+		}),
+	).catch((error) => {
 		if (redirected) throw redirectRefused(url);
 		throw error;
 	});

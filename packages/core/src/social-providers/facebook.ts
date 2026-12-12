@@ -9,7 +9,10 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
+import {
+	fetchRefusingRedirects,
+	withOAuthTimeout,
+} from "../oauth2/reject-redirects";
 export interface FacebookGraphProfile {
 	id: string;
 	name: string;
@@ -76,6 +79,7 @@ async function verifyFacebookAccessToken(
 			input_token: accessToken,
 			access_token: appAccessToken,
 		},
+		...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
 	});
 	if (error || !data?.data) {
 		return null;
@@ -169,6 +173,7 @@ export const facebook = (options: FacebookOptions) => {
 							clientId: options.clientId,
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
+							timeout: options.timeout,
 						},
 						tokenEndpoint:
 							"https://graph.facebook.com/v24.0/oauth/access_token",
@@ -254,16 +259,28 @@ export const facebook = (options: FacebookOptions) => {
 				"picture",
 				...(options?.fields || []),
 			];
-			const { data: profile, error } = await betterFetch<FacebookGraphProfile>(
-				"https://graph.facebook.com/me?fields=" + fields.join(","),
-				{
-					auth: {
-						type: "Bearer",
-						token: accessToken,
-					},
-				},
-			);
-			if (error) {
+			let profile: FacebookGraphProfile | null = null;
+			try {
+				const { data, error } = await withOAuthTimeout(
+					options?.timeout,
+					undefined,
+					(signal) =>
+						betterFetch<FacebookGraphProfile>(
+							"https://graph.facebook.com/me?fields=" + fields.join(","),
+							{
+								auth: {
+									type: "Bearer",
+									token: accessToken,
+								},
+								signal,
+							},
+						),
+				);
+				if (error || !data) {
+					return null;
+				}
+				profile = data;
+			} catch {
 				return null;
 			}
 			// Bind the validated token to the profile it returned.

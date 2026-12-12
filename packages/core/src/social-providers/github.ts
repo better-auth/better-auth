@@ -6,7 +6,10 @@ import {
 	getOAuth2Tokens,
 	refreshAccessToken,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
+import {
+	fetchRefusingRedirects,
+	withOAuthTimeout,
+} from "../oauth2/reject-redirects";
 import { authorizationCodeRequest } from "../oauth2/validate-authorization-code";
 
 export interface GithubProfile {
@@ -106,6 +109,7 @@ export const github = (options: GithubOptions) => {
 				method: "POST",
 				body: body,
 				headers: requestHeaders,
+				...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
 			});
 
 			if (error) {
@@ -129,6 +133,7 @@ export const github = (options: GithubOptions) => {
 							clientId: options.clientId,
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
+							timeout: options.timeout,
 						},
 						tokenEndpoint,
 					});
@@ -137,31 +142,61 @@ export const github = (options: GithubOptions) => {
 			if (options.getUserInfo) {
 				return options.getUserInfo(token);
 			}
-			const { data: profile, error } = await betterFetch<GithubProfile>(
-				"https://api.github.com/user",
-				{
-					headers: {
-						"User-Agent": "better-auth",
-						authorization: `Bearer ${token.accessToken}`,
-					},
-				},
-			);
-			if (error) {
+			let profile: GithubProfile | null = null;
+			try {
+				const { data, error } = await withOAuthTimeout(
+					options.timeout,
+					undefined,
+					(signal) =>
+						betterFetch<GithubProfile>("https://api.github.com/user", {
+							headers: {
+								"User-Agent": "better-auth",
+								authorization: `Bearer ${token.accessToken}`,
+							},
+							signal,
+						}),
+				);
+				if (error || !data) {
+					return null;
+				}
+				profile = data;
+			} catch (err) {
+				logger.warn("Failed to fetch GitHub user profile:", err);
 				return null;
 			}
-			const { data: emails } = await betterFetch<
-				{
-					email: string;
-					primary: boolean;
-					verified: boolean;
-					visibility: "public" | "private";
-				}[]
-			>("https://api.github.com/user/emails", {
-				headers: {
-					Authorization: `Bearer ${token.accessToken}`,
-					"User-Agent": "better-auth",
-				},
-			});
+			let emails:
+				| {
+						email: string;
+						primary: boolean;
+						verified: boolean;
+						visibility: "public" | "private";
+				  }[]
+				| null = null;
+			try {
+				const emailsRes = await withOAuthTimeout(
+					options.timeout,
+					undefined,
+					(signal) =>
+						betterFetch<
+							{
+								email: string;
+								primary: boolean;
+								verified: boolean;
+								visibility: "public" | "private";
+							}[]
+						>("https://api.github.com/user/emails", {
+							headers: {
+								Authorization: `Bearer ${token.accessToken}`,
+								"User-Agent": "better-auth",
+							},
+							signal,
+						}),
+				);
+				emails = emailsRes.data;
+			} catch (err) {
+				// /user/emails is optional enrichment; keep profile sign-in working if it times out.
+				logger.warn("Failed to fetch GitHub user emails:", err);
+			}
 
 			if (!profile.email && emails) {
 				profile.email = (emails.find((e) => e.primary) ?? emails[0])
