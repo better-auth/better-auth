@@ -353,9 +353,11 @@ export type BetterAuthAdvancedOptions = {
 	 * `https` origin and a plain `http` origin at the same time. Pass a
 	 * function to make the decision yourself from the request.
 	 *
-	 * `"auto"` and the function form need a request: the HTTP handler and any
-	 * `auth.api` call that receives `headers` or a `request` use it. A call
-	 * with no request falls back to the static behaviour below.
+	 * `"auto"` and the function form read the request being answered: the
+	 * HTTP handler always has one, and a direct `auth.api` call uses the
+	 * `request` or `headers` it was given, so both take the same decision for
+	 * the same origin. A call that passes neither falls back to the static
+	 * behaviour below.
 	 *
 	 * @default false
 	 */
