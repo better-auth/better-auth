@@ -29,10 +29,6 @@ const authServerBaseUrl = "http://localhost:3000";
 const rpBaseUrl = "http://localhost:5000";
 const jwtResource = "https://dpop-api.example.com";
 const resourceUrl = `${jwtResource}/data`;
-const tokenEndpoint = `${authServerBaseUrl}/api/auth/oauth2/token`;
-const userinfoEndpoint = `${authServerBaseUrl}/api/auth/oauth2/userinfo`;
-const pluginIssueEndpoint = `${authServerBaseUrl}/api/auth/test/dpop-issue`;
-const jwksUrl = `${authServerBaseUrl}/api/auth/jwks`;
 const redirectUri = `${rpBaseUrl}/api/auth/callback/test`;
 
 // A plugin endpoint that issues tokens itself, outside the token endpoint and
@@ -310,6 +306,14 @@ afterEach(() => {
 describe.each(["sqlite", "postgres"] as const)(
 	"DPoP server-provided nonces (%s)",
 	async (testWith) => {
+		// Give each database backend its own origin so bare resource-server
+		// verification does not share a module-wide JWKS cache key across instances.
+		const baseURL =
+			testWith === "postgres" ? "http://localhost:3004" : authServerBaseUrl;
+		const tokenEndpoint = `${baseURL}/api/auth/oauth2/token`;
+		const userinfoEndpoint = `${baseURL}/api/auth/oauth2/userinfo`;
+		const pluginIssueEndpoint = `${baseURL}/api/auth/test/dpop-issue`;
+		const jwksUrl = `${baseURL}/api/auth/jwks`;
 		const {
 			auth,
 			context,
@@ -321,7 +325,7 @@ describe.each(["sqlite", "postgres"] as const)(
 			postToken,
 			issueDpopTokens,
 			stubJwksFetch,
-		} = await setupNonceProvider({ testWith });
+		} = await setupNonceProvider({ testWith, baseURL });
 		const authSecret = context.secret;
 
 		describe("token endpoint", () => {
@@ -697,7 +701,7 @@ describe.each(["sqlite", "postgres"] as const)(
 				const { accessToken, nonce } = await issueDpopTokens(key);
 				const options = {
 					jwksUrl,
-					verifyOptions: { audience: jwtResource, issuer: authServerBaseUrl },
+					verifyOptions: { audience: jwtResource, issuer: baseURL },
 					dpop: { nonce: { required: true } },
 				};
 
@@ -763,7 +767,7 @@ describe.each(["sqlite", "postgres"] as const)(
 							jwksUrl,
 							verifyOptions: {
 								audience: jwtResource,
-								issuer: authServerBaseUrl,
+								issuer: baseURL,
 							},
 							dpop: {
 								nonce: { required: true, secret: resourceSecret },

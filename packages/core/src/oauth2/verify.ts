@@ -6,10 +6,8 @@ import type {
 	ProtectedHeaderParameters,
 } from "jose";
 import {
-	createLocalJWKSet,
 	decodeProtectedHeader,
 	errors as joseErrors,
-	jwtVerify,
 	UnsecuredJWT,
 } from "jose";
 import { logger } from "../env";
@@ -24,6 +22,16 @@ import {
 	isDpopBindingError,
 	parseAccessTokenAuthorization,
 } from "./dpop";
+import type { JwksCache, RemoteJwks } from "./jwks";
+import {
+	buildRemoteJwksCacheKey,
+	cachedJwks,
+	createJwksCache,
+	DEFAULT_JWKS_TTL_MS,
+	fetchRemoteJwks,
+	resolveJwksSet,
+	verifyJwtWithRefresh,
+} from "./jwks";
 import { fetchRefusingRedirects } from "./reject-redirects";
 
 const joseInfrastructureErrorCodes = new Set([
@@ -49,17 +57,6 @@ function invalidTokenError(message: string) {
 	});
 }
 
-interface JwksCacheEntry {
-	/** Last fetched key set; absent until a fetch succeeds. */
-	jwks?: JSONWebKeySet | undefined;
-	/** Start time of the fetch that produced `jwks`. */
-	fetchedAt: number;
-	/** Start time of the last key-miss refetch, regardless of outcome. */
-	refetchedAt: number;
-	failedRefresh?: { startedAt: number; failedAt: number } | undefined;
-	pending?: { promise: Promise<JSONWebKeySet>; startedAt: number } | undefined;
-}
-
 type JwksFetchOptions = {
 	/** Jwks url or promise of a Jwks */
 	jwksFetch: string | (() => Promise<JSONWebKeySet | undefined>);
@@ -71,40 +68,20 @@ type JwksFetchOptions = {
 	jwksCacheKey?: object;
 };
 
-type ResolvedJwks = {
-	jwks: JSONWebKeySet;
-	kid: string | undefined;
-	/**
-	 * Refetches after `failed`, a set from this resolution that turned out to
-	 * lack the token's key, or resolves `undefined` inside the refetch cooldown.
-	 * Absent when `jwks` was just fetched.
-	 */
-	refresh?:
-		| ((failed: JSONWebKeySet) => Promise<JSONWebKeySet | undefined>)
-		| undefined;
-};
-
 /**
+ * Bounded default cache used only by bare verification calls that have no
+ * caller-owned cache instance (such as direct `verifyBearerToken` calls).
+ *
  * @internal
  */
-export const jwksCache = new Map<string, JwksCacheEntry>();
+export const defaultJwksCache = createJwksCache();
 
 /**
  * Cache for function jwks sources, keyed by a caller-provided stable object.
  * Entries are released with their key, so per-request keys cannot accumulate.
  */
-const functionJwksCache = new WeakMap<object, JwksCacheEntry>();
+const functionJwksCache = new WeakMap<object, JwksCache>();
 
-/**
- * How long a cached JWKS is trusted before it is refetched
- *
- * @internal
- */
-const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
-// Minimum spacing between refetches of a fresh key set that lacks a token's
-// key. Bounds how often tokens naming made-up `kid` values make a source fetch.
-const JWKS_REFETCH_COOLDOWN_MS = 30 * 1000;
-const JWKS_FETCH_TIMEOUT_MS = 5_000;
 /**
  * Maximum age an expired cached JWKS is trusted for verification when a refetch
  * fails or times out, measured from the fetch that produced it. It is two cache
@@ -112,162 +89,70 @@ const JWKS_FETCH_TIMEOUT_MS = 5_000;
  * uses. The window is a local choice and ignores the key set's `Cache-Control`.
  * A key the issuer has already rotated out is accepted until the window ends.
  */
-const JWKS_MAX_STALE_MS = 2 * JWKS_CACHE_TTL_MS;
+const JWKS_MAX_STALE_MS = 2 * DEFAULT_JWKS_TTL_MS;
 
-function getJwksCacheEntry<K>(
-	cache: {
-		get(key: K): JwksCacheEntry | undefined;
-		set(key: K, entry: JwksCacheEntry): unknown;
-	},
-	key: K,
-): JwksCacheEntry {
-	let entry = cache.get(key);
-	if (!entry) {
-		entry = { fetchedAt: 0, refetchedAt: 0 };
-		cache.set(key, entry);
-	}
-	return entry;
-}
-
-// A fetch older than its own timeout is dead: Cloudflare Workers cancels a
-// request's I/O when that request ends, so its promise may never settle.
-function isFetching(entry: JwksCacheEntry, now: number): boolean {
-	return (
-		entry.pending !== undefined &&
-		now - entry.pending.startedAt < JWKS_FETCH_TIMEOUT_MS
-	);
-}
-
-/**
- * Fetches the key set into `entry`, joining a fetch already in flight so
- * concurrent verifications share one call. Each caller bounds its own wait,
- * since the request that started the fetch may end before it settles.
- */
-async function loadJwks(
-	entry: JwksCacheEntry,
-	jwksFetch: JwksFetchOptions["jwksFetch"],
-	recordExpiredRefreshFailure = false,
-): Promise<JSONWebKeySet> {
-	const now = Date.now();
-	if (!entry.pending || !isFetching(entry, now)) {
-		const pending: NonNullable<JwksCacheEntry["pending"]> = {
-			startedAt: now,
-			promise: fetchJwks(jwksFetch)
-				.then((jwks) => {
-					if (now >= entry.fetchedAt) {
-						entry.jwks = jwks;
-						entry.fetchedAt = now;
-						if (entry.failedRefresh && now >= entry.failedRefresh.startedAt) {
-							entry.failedRefresh = undefined;
-						}
-					}
-					return jwks;
-				})
-				.finally(() => {
-					if (entry.pending === pending) entry.pending = undefined;
-				}),
-		};
-		entry.pending = pending;
-	}
-	const { promise, startedAt } = entry.pending;
-	let timeout: ReturnType<typeof setTimeout> | undefined;
-	try {
-		return await Promise.race([
-			promise,
-			new Promise<never>((_, reject) => {
-				timeout = setTimeout(
-					() => reject(new joseErrors.JWKSTimeout()),
-					startedAt + JWKS_FETCH_TIMEOUT_MS - now,
-				);
-			}),
-		]);
-	} catch (error) {
-		if (
-			recordExpiredRefreshFailure &&
-			entry.fetchedAt < startedAt &&
-			startedAt >= (entry.failedRefresh?.startedAt ?? 0)
-		) {
-			entry.failedRefresh = { startedAt, failedAt: Date.now() };
+function sanitizeJwksTypeError(error: unknown): never {
+	if (error instanceof TypeError) {
+		// A TypeError from a JWKS source is an infrastructure failure, not an
+		// opaque token. Do not expose runtime-specific details to callers.
+		try {
+			logger.error("JWKS fetch failed:", error);
+		} catch {
+			// A throwing custom logger must not turn this back into a TypeError.
 		}
-		throw error;
-	} finally {
-		clearTimeout(timeout);
+		throw new Error("JWKS fetch failed");
 	}
+	throw error;
 }
 
-function isInJwksRefetchCooldown(entry: JwksCacheEntry, now: number): boolean {
-	const lastRefetch = Math.max(
-		entry.refetchedAt,
-		entry.failedRefresh?.failedAt ?? 0,
-	);
-	return now - lastRefetch < JWKS_REFETCH_COOLDOWN_MS;
-}
-
-/**
- * Refetches a fresh cached set, `current`, that lacks a token's key, such as a
- * newly rotated-in `kid`. Uses a set another request fetched after `current`
- * was read, or joins a fetch in flight. Otherwise refetches unless another
- * refetch started within the cooldown, and resolves `undefined` then. A refetch
- * consumes the cooldown whether or not it succeeds.
- */
-async function refreshJwks(
-	entry: JwksCacheEntry,
-	current: JSONWebKeySet,
-	jwksFetch: JwksFetchOptions["jwksFetch"],
-): Promise<JSONWebKeySet | undefined> {
-	if (entry.jwks !== current) return entry.jwks;
-	const now = Date.now();
-	if (!isFetching(entry, now)) {
-		if (isInJwksRefetchCooldown(entry, now)) return undefined;
-		entry.refetchedAt = now;
+function getFunctionJwksCache(cacheKey: object | undefined): JwksCache {
+	if (!cacheKey) {
+		return createJwksCache({ maxEntries: 1 });
 	}
-	return loadJwks(entry, jwksFetch);
+	let cache = functionJwksCache.get(cacheKey);
+	if (!cache) {
+		cache = createJwksCache({ maxEntries: 1 });
+		functionJwksCache.set(cacheKey, cache);
+	}
+	return cache;
 }
 
-function shouldRefetchCachedJwksWithoutKid(
-	error: unknown,
-	resolved: ResolvedJwks,
-) {
-	return (
-		!resolved.kid &&
-		(error instanceof joseErrors.JWKSNoMatchingKey ||
-			error instanceof joseErrors.JWSSignatureVerificationFailed)
-	);
-}
+function createCoreJwksResolver(
+	opts: JwksFetchOptions,
+	allowStale: boolean,
+	jwksCache?: JwksCache,
+): RemoteJwks {
+	const staleIfError = allowStale ? { maxAgeMs: JWKS_MAX_STALE_MS } : undefined;
 
-async function fetchJwks(
-	jwksFetch: JwksFetchOptions["jwksFetch"],
-): Promise<JSONWebKeySet> {
-	try {
-		const jwks =
-			typeof jwksFetch === "string"
-				? await fetchRefusingRedirects<JSONWebKeySet>(jwksFetch, {
-						headers: {
-							Accept: "application/json",
-						},
-					}).then(async (res) => {
-						if (res.error)
-							throw new Error(
-								`Jwks failed: ${res.error.message ?? res.error.statusText}`,
-							);
-						return res.data;
-					})
-				: await jwksFetch();
-		if (!jwks) throw new Error("No jwks found");
-		return jwks;
-	} catch (error) {
-		if (error instanceof TypeError) {
-			// A TypeError from a JWKS source is an infrastructure failure, not an
-			// opaque token. Do not expose runtime-specific details to callers.
+	if (typeof opts.jwksFetch === "string") {
+		const url = opts.jwksFetch;
+		return cachedJwks(jwksCache ?? defaultJwksCache, {
+			cacheKey: buildRemoteJwksCacheKey(url, undefined, []),
+			load: async (deadline) => {
+				try {
+					return await fetchRemoteJwks(url, {}, deadline);
+				} catch (error) {
+					sanitizeJwksTypeError(error);
+				}
+			},
+			staleIfError,
+		});
+	}
+
+	const fetchFn = opts.jwksFetch;
+	return cachedJwks(getFunctionJwksCache(opts.jwksCacheKey), {
+		cacheKey: "function",
+		load: async () => {
 			try {
-				logger.error("JWKS fetch failed:", error);
-			} catch {
-				// A throwing custom logger must not turn this back into a TypeError.
+				const jwks = await fetchFn();
+				if (!jwks) throw new Error("No jwks found");
+				return jwks;
+			} catch (error) {
+				sanitizeJwksTypeError(error);
 			}
-			throw new Error("JWKS fetch failed");
-		}
-		throw error;
-	}
+		},
+		staleIfError,
+	});
 }
 
 export interface VerifyAccessTokenRemote {
@@ -431,33 +316,49 @@ export async function verifyJwsToken<PayloadType = JWTPayload>(
 		 */
 		allowStaleJwks?: boolean;
 	},
+	jwksCache?: JwksCache,
 ) {
 	if (token.split(".").length !== 3) {
 		throw new joseErrors.JWSInvalid("Invalid Compact JWS");
 	}
-	const resolved = await getJwksForVerification(
-		token,
+	const resolver = createCoreJwksResolver(
 		opts,
-		opts.allowStaleJwks,
+		opts.allowStaleJwks === true,
+		jwksCache,
 	);
-	let jwks = resolved.jwks;
-	// Retry with a newer cached key set, then await a fetch already in progress.
-	// Allow at most two retries.
-	for (let refreshes = 0; ; refreshes++) {
-		try {
-			return await jwtVerify<PayloadType>(
-				token,
-				createLocalJWKSet(jwks),
-				opts.verifyOptions,
-			);
-		} catch (error) {
-			const refreshed =
-				refreshes < 2 && shouldRefetchCachedJwksWithoutKid(error, resolved)
-					? await resolved.refresh?.(jwks)
-					: undefined;
-			if (!refreshed) throw error;
-			jwks = refreshed;
+	return verifyJwtWithRefresh<PayloadType>(token, resolver, opts.verifyOptions);
+}
+
+/**
+ * Internal variant of {@link verifyJwsAccessToken} accepting a caller-owned
+ * {@link JwksCache}.
+ *
+ * @internal
+ */
+export async function verifyJwsAccessTokenWithCache(
+	token: string,
+	opts: JwksFetchOptions & {
+		/** Verify options */
+		verifyOptions: JWTVerifyOptions &
+			Required<Pick<JWTVerifyOptions, "audience" | "issuer">>;
+	},
+	jwksCache?: JwksCache,
+) {
+	try {
+		const jwt = await verifyJwsToken(
+			token,
+			{ ...opts, allowStaleJwks: true },
+			jwksCache,
+		);
+		// Return the JWT payload in introspection format
+		// https://datatracker.ietf.org/doc/html/rfc7662#section-2.2
+		if (jwt.payload.azp) {
+			jwt.payload.client_id = jwt.payload.azp;
 		}
+		return jwt.payload;
+	} catch (error) {
+		if (error instanceof Error) throw error;
+		throw new Error(error as unknown as string);
 	}
 }
 
@@ -474,132 +375,33 @@ export async function verifyJwsAccessToken(
 			Required<Pick<JWTVerifyOptions, "audience" | "issuer">>;
 	},
 ) {
-	try {
-		const jwt = await verifyJwsToken(token, { ...opts, allowStaleJwks: true });
-		// Return the JWT payload in introspection format
-		// https://datatracker.ietf.org/doc/html/rfc7662#section-2.2
-		if (jwt.payload.azp) {
-			jwt.payload.client_id = jwt.payload.azp;
-		}
-		return jwt.payload;
-	} catch (error) {
-		if (error instanceof Error) throw error;
-		throw new Error(error as unknown as string);
-	}
+	return verifyJwsAccessTokenWithCache(token, opts);
 }
 
-export async function getJwks(token: string, opts: JwksFetchOptions) {
-	return (await getJwksForVerification(token, opts)).jwks;
-}
-
-async function getJwksForVerification(
+/**
+ * Internal variant of {@link getJwks} accepting a caller-owned
+ * {@link JwksCache}.
+ *
+ * @internal
+ */
+export async function getJwksWithCache(
 	token: string,
 	opts: JwksFetchOptions,
-	allowStale = false,
-): Promise<ResolvedJwks> {
-	// Attempt to decode the token and find a matching kid in jwks
-	let jwtHeaders: ProtectedHeaderParameters | undefined;
+	jwksCache?: JwksCache,
+) {
+	let jwtHeaders: ProtectedHeaderParameters;
 	try {
 		jwtHeaders = decodeProtectedHeader(token);
 	} catch (error) {
 		if (error instanceof Error) throw error;
 		throw new Error(error as unknown as string);
 	}
+	const resolver = createCoreJwksResolver(opts, false, jwksCache);
+	return resolveJwksSet(resolver, jwtHeaders.kid);
+}
 
-	const kid = jwtHeaders.kid;
-
-	// The cache is scoped to the source, so a token is only ever matched against
-	// the key set published by its own source. Function sources have no usable
-	// identity of their own (callers pass fresh closures per request), so they
-	// are cached only under a stable caller-provided key object; without one,
-	// a throwaway entry still bounds the fetch.
-	const entry =
-		typeof opts.jwksFetch === "string"
-			? getJwksCacheEntry(jwksCache, opts.jwksFetch)
-			: opts.jwksCacheKey
-				? getJwksCacheEntry(functionJwksCache, opts.jwksCacheKey)
-				: { fetchedAt: 0, refetchedAt: 0 };
-
-	const refresh = (failed: JSONWebKeySet) =>
-		refreshJwks(entry, failed, opts.jwksFetch);
-	const resolveCached = async (
-		cached: JSONWebKeySet,
-	): Promise<ResolvedJwks> => {
-		// Without `kid`, key selection is deferred to JOSE because RFC 7515 makes
-		// the header parameter optional.
-		if (!kid || cached.keys.some((jwk) => jwk.kid === kid)) {
-			return { jwks: cached, kid, refresh };
-		}
-		return { jwks: (await refresh(cached)) ?? cached, kid };
-	};
-
-	const now = Date.now();
-	const cached =
-		now - entry.fetchedAt < JWKS_CACHE_TTL_MS ? entry.jwks : undefined;
-	if (cached) return resolveCached(cached);
-	if (!allowStale) {
-		return { jwks: await loadJwks(entry, opts.jwksFetch), kid };
-	}
-
-	// The expired set in the entry while it is within the stale window at `at`,
-	// and whether it can verify this token. A set is cached without validation,
-	// so its entries are checked before `kid` is read from them.
-	const getStaleJwks = (at: number) => {
-		const stale = entry.jwks;
-		if (
-			!stale ||
-			!Array.isArray(stale.keys) ||
-			at - entry.fetchedAt >= JWKS_MAX_STALE_MS
-		) {
-			return undefined;
-		}
-		const canUse =
-			!kid ||
-			stale.keys.some(
-				(jwk) => jwk && typeof jwk === "object" && jwk.kid === kid,
-			);
-		return { stale, canUse };
-	};
-
-	// Only while serving a stale set does a failed refresh leave a token
-	// without `kid` with its own verification error. With a fresh set, the
-	// failure stays an outage error.
-	const refreshStale = async (failed: JSONWebKeySet) => {
-		try {
-			return await refreshJwks(entry, failed, opts.jwksFetch);
-		} catch {
-			return undefined;
-		}
-	};
-
-	const expired = getStaleJwks(now);
-	if (expired && isInJwksRefetchCooldown(entry, now)) {
-		if (expired.canUse) {
-			return { jwks: expired.stale, kid, refresh: refreshStale };
-		}
-		// The set is not known to lack the key, because the refetch that
-		// could tell failed, so this is an outage rather than an invalid
-		// token. A refetch still in flight settles it, and this joins it.
-		if (!isFetching(entry, now)) throw new Error("JWKS fetch failed");
-	}
-
-	try {
-		return { jwks: await loadJwks(entry, opts.jwksFetch, true), kid };
-	} catch (error) {
-		const failedAt = Date.now();
-		// An earlier fetch that outlived its wait can land while this one fails.
-		// Its set replaces the one read above, which may still hold a key the
-		// issuer has since dropped, so the entry is read again and each set is
-		// judged by the time of its own fetch.
-		if (entry.jwks && failedAt - entry.fetchedAt < JWKS_CACHE_TTL_MS) {
-			return resolveCached(entry.jwks);
-		}
-		const latest = getStaleJwks(failedAt);
-		if (latest?.canUse) {
-			return { jwks: latest.stale, kid, refresh: refreshStale };
-		}
-		throw error;
-	}
+export async function getJwks(token: string, opts: JwksFetchOptions) {
+	return getJwksWithCache(token, opts);
 }
 
 /**
@@ -643,6 +445,7 @@ function verifyIntrospectionResponse(
 async function verifyAccessTokenPayload(
 	token: string,
 	opts: VerifyAccessTokenOptions,
+	jwksCache?: JwksCache,
 ) {
 	let payload: JWTPayload | undefined;
 	// Locally verify
@@ -655,11 +458,15 @@ async function verifyAccessTokenPayload(
 		);
 	} else if (jwksFetch && !opts?.remoteVerify?.force) {
 		try {
-			payload = await verifyJwsAccessToken(token, {
-				jwksFetch,
-				jwksCacheKey: opts.jwksCacheKey,
-				verifyOptions: opts.verifyOptions,
-			});
+			payload = await verifyJwsAccessTokenWithCache(
+				token,
+				{
+					jwksFetch,
+					jwksCacheKey: opts.jwksCacheKey,
+					verifyOptions: opts.verifyOptions,
+				},
+				jwksCache,
+			);
 		} catch (error) {
 			if (error instanceof Error) {
 				if (error.name === "TypeError" || error.name === "JWSInvalid") {
@@ -848,6 +655,28 @@ function throwDpopUnauthorized(
 }
 
 /**
+ * Internal variant of {@link verifyBearerToken} accepting a caller-owned
+ * {@link JwksCache}.
+ *
+ * @internal
+ */
+export async function verifyBearerTokenWithCache(
+	token: string,
+	opts: VerifyAccessTokenOptions,
+	jwksCache?: JwksCache,
+) {
+	validateRequiredScopes(opts);
+	const payload = await verifyAccessTokenPayload(token, opts, jwksCache);
+	if (getDpopJktFromPayload(payload)) {
+		throwDpopUnauthorized(
+			"DPoP-bound access token requires verifyAccessTokenRequest",
+			"invalid_token",
+		);
+	}
+	return payload;
+}
+
+/**
  * Performs local verification of a bearer access token for your API.
  *
  * Can also be configured for remote verification. DPoP-bound access tokens
@@ -861,29 +690,19 @@ export async function verifyBearerToken(
 	token: string,
 	opts: VerifyAccessTokenOptions,
 ) {
-	validateRequiredScopes(opts);
-	const payload = await verifyAccessTokenPayload(token, opts);
-	if (getDpopJktFromPayload(payload)) {
-		throwDpopUnauthorized(
-			"DPoP-bound access token requires verifyAccessTokenRequest",
-			"invalid_token",
-		);
-	}
-	return payload;
+	return verifyBearerTokenWithCache(token, opts);
 }
 
 /**
- * Verifies an HTTP resource request carrying an OAuth access token. This is the
- * recommended resource-server entry point: it handles both bearer and
- * DPoP-bound tokens, the bearer case being the request with no DPoP proof.
+ * Internal variant of {@link verifyAccessTokenRequest} accepting a caller-owned
+ * {@link JwksCache}.
  *
- * It performs the same token validation as {@link verifyBearerToken}, then adds
- * the RFC 9449 sender-constraint checks that need request context: authorization
- * scheme, method, URL, DPoP proof, `ath`, and `cnf.jkt` binding.
+ * @internal
  */
-export async function verifyAccessTokenRequest(
+export async function verifyAccessTokenRequestWithCache(
 	request: ResourceRequestInput,
 	opts: VerifyAccessTokenRequestOptions,
+	jwksCache?: JwksCache,
 ) {
 	validateRequiredScopes(opts);
 	const authorization = parseAccessTokenAuthorization(
@@ -900,7 +719,11 @@ export async function verifyAccessTokenRequest(
 		throwDpopUnauthorized("authorization scheme must be Bearer or DPoP");
 	}
 
-	const payload = await verifyAccessTokenPayload(authorization.token, opts);
+	const payload = await verifyAccessTokenPayload(
+		authorization.token,
+		opts,
+		jwksCache,
+	);
 	const nonce = opts.dpop?.nonce?.required ? opts.dpop.nonce : undefined;
 
 	try {
@@ -937,4 +760,20 @@ export async function verifyAccessTokenRequest(
 	}
 
 	return payload;
+}
+
+/**
+ * Verifies an HTTP resource request carrying an OAuth access token. This is the
+ * recommended resource-server entry point: it handles both bearer and
+ * DPoP-bound tokens, the bearer case being the request with no DPoP proof.
+ *
+ * It performs the same token validation as {@link verifyBearerToken}, then adds
+ * the RFC 9449 sender-constraint checks that need request context: authorization
+ * scheme, method, URL, DPoP proof, `ath`, and `cnf.jkt` binding.
+ */
+export async function verifyAccessTokenRequest(
+	request: ResourceRequestInput,
+	opts: VerifyAccessTokenRequestOptions,
+) {
+	return verifyAccessTokenRequestWithCache(request, opts);
 }
