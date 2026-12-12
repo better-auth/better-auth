@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { inferAdditionalFields } from "../plugins/additional-fields/client";
+import { getClientConfig } from "./config";
 import { parseJSON } from "./parser";
 
 describe("parseJSON", () => {
@@ -133,6 +135,17 @@ describe("parseJSON", () => {
 			{ field: "lockedUntil", expected: true },
 			{ field: "banExpires", expected: true },
 			{ field: "birthDate", expected: true },
+			{ field: "birth_date", expected: true },
+			{ field: "birthday", expected: true },
+			{ field: "dateOfBirth", expected: true },
+			{ field: "date_of_birth", expected: true },
+			{ field: "dob", expected: true },
+			{ field: "dateField", expected: true },
+			{ field: "dateJoined", expected: true },
+			{ field: "date_joined", expected: true },
+			{ field: "revoked", expected: true },
+			{ field: "validFrom", expected: true },
+			{ field: "validTo", expected: true },
 			{ field: "authTime", expected: true },
 			{ field: "created_at", expected: true },
 			{ field: "expires_at", expected: true },
@@ -152,6 +165,9 @@ describe("parseJSON", () => {
 			{ field: "chat", expected: false },
 			{ field: "title", expected: false },
 			{ field: "description", expected: false },
+			{ field: "dateline", expected: false },
+			{ field: "birthplace", expected: false },
+			{ field: "birthdayNote", expected: false },
 		])(
 			"evaluates $field date conversion eligibility (converts: $expected)",
 			({ field, expected }) => {
@@ -250,6 +266,67 @@ describe("parseJSON", () => {
 
 			expect(parsed.expiresAt).toBe(iso);
 			expect(typeof parsed.expiresAt).toBe("string");
+		});
+
+		it("converts arbitrary declared type:'date' additionalFields and preserves non-date declared fields", async () => {
+			const iso = "2026-11-21T08:00:00+08:00";
+			const { $fetch } = getClientConfig({
+				baseURL: "http://localhost:3000",
+				plugins: [
+					inferAdditionalFields({
+						user: {
+							customAnniversary: { type: "date" },
+							startDate: { type: "string" },
+						},
+					}),
+				],
+				fetchOptions: {
+					customFetchImpl: async () =>
+						Response.json({
+							user: {
+								id: "u1",
+								name: iso,
+								birthday: iso,
+								dateOfBirth: iso,
+								dateField: iso,
+								customAnniversary: iso,
+								startDate: iso,
+							},
+						}),
+				},
+			});
+
+			const { data, error } = await $fetch<{
+				user: Record<string, unknown>;
+			}>("/get-session");
+			expect(error).toBeNull();
+			expect(data?.user.name).toBe(iso);
+			expect(data?.user.startDate).toBe(iso);
+			expect(data?.user.birthday).toBeInstanceOf(Date);
+			expect(data?.user.dateOfBirth).toBeInstanceOf(Date);
+			expect(data?.user.dateField).toBeInstanceOf(Date);
+			expect(data?.user.customAnniversary).toBeInstanceOf(Date);
+		});
+
+		it("forwards client parseDates option through getClientConfig", async () => {
+			const iso = "2026-11-21T12:00:00.000Z";
+			const { $fetch } = getClientConfig({
+				baseURL: "http://localhost:3000",
+				parseDates: (key) => key === "customMoment",
+				fetchOptions: {
+					customFetchImpl: async () =>
+						Response.json({
+							customMoment: iso,
+							createdAt: iso,
+						}),
+				},
+			});
+
+			const { data, error } =
+				await $fetch<Record<string, unknown>>("/get-session");
+			expect(error).toBeNull();
+			expect(data?.customMoment).toBeInstanceOf(Date);
+			expect(data?.createdAt).toBe(iso);
 		});
 	});
 });

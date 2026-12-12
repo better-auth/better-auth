@@ -89,6 +89,16 @@ export interface BetterAuthClientOptions {
 	disableDefaultFetchPlugins?: boolean | undefined;
 	$InferAuth?: BetterAuthOptions | undefined;
 	sessionOptions?: RevalidateOptions | undefined;
+	/**
+	 * Customize ISO date string to `Date` conversion in client JSON responses.
+	 * Defaults to converting known date/timestamp fields (and `type: "date"` schema fields).
+	 * Pass `false` to keep all dates as strings, a `RegExp` to match keys, or a predicate `(key, value) => boolean`.
+	 */
+	parseDates?:
+		| boolean
+		| RegExp
+		| ((key: string, value: string) => boolean)
+		| undefined;
 }
 
 export interface BetterAuthClientPlugin {
