@@ -808,6 +808,7 @@ export const genericOAuth = <const ID extends string>(
 				disableImplicitSignUp: c.disableImplicitSignUp,
 				disableSignUp: c.disableSignUp,
 				options: {
+					getAccountFields: c.getAccountFields,
 					disableSignUp: c.disableSignUp,
 					disableIdTokenSignIn: c.disableIdTokenSignIn,
 					overrideUserInfoOnSignIn: c.overrideUserInfo,
