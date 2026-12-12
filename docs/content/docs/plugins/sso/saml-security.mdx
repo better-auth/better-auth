@@ -11,7 +11,7 @@ The ACS endpoint, `{baseURL}/sso/saml2/sp/acs/{providerId}`, runs these checks o
 2. **One assertion**: the response must contain exactly one assertion.
 3. **Signature**: the response or assertion signature must verify against the IdP certificate. When the provider sets `wantAssertionsSigned`, the assertion must carry its own signature as well ([Metadata §2.4.4](https://docs.oasis-open.org/security/saml/v2.0/saml-metadata-2.0-os.pdf)).
 4. **Algorithms**: the response's algorithms must be allowed.
-5. **Timestamps**: the current time must fall between `NotBefore` and `NotOnOrAfter`.
+5. **Timestamps**: Better Auth checks the [bearer confirmation deadline](#timestamp-validation) and any time limits in `Conditions`, allowing for `clockSkew`.
 6. **Audience, recipient, and destination**: the response must be addressed to this service provider and its ACS URL ([Profiles §4.1.4.2](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)).
 7. **InResponseTo**: the response must answer an AuthnRequest this server sent, unless IdP-initiated SSO is allowed or `enableInResponseToValidation` is `false`.
 8. **Replay**: the assertion ID must not have been used before.
@@ -49,7 +49,7 @@ sso({
 
 ## Assertion replay protection
 
-Replay protection stops an attacker from submitting a captured assertion a second time. It is **always on** ([Profiles §4.1.4.5](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)). Each assertion ID is reserved until `NotOnOrAfter` plus `clockSkew`.
+Better Auth reserves each used assertion ID for as long as it could accept the assertion ([Profiles §4.1.4.5](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)). The reservation ends at the bearer confirmation deadline plus `clockSkew`. If `Conditions` sets an earlier `NotOnOrAfter`, Better Auth uses that earlier deadline plus `clockSkew` instead.
 
 <Callout type="warn">
   The reservation needs database-backed verification storage. With `secondaryStorage` configured, set [`verification.storeInDatabase: true`](/docs/reference/options#verification), or every SAML sign-in fails at this step.
@@ -67,7 +67,7 @@ Better Auth allows 5 minutes of clock skew by default. Set `clockSkew` to a fini
 
 [SAML Core §2.5.1](https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf) makes both `Conditions` timestamps optional. Set `requireTimestamps: true` to require at least one. Use the default, `false`, only if your IdP omits both. In that case, Better Auth logs a warning and continues without a `Conditions` time window.
 
-For bearer assertions, configure your IdP to include `NotOnOrAfter` in `SubjectConfirmationData` even when it omits both `Conditions` timestamps. [SAML Profiles §4.1.4.3](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf) requires a separate check of that deadline. The `requireTimestamps` option controls only the presence of timestamps in `Conditions`.
+Better Auth always checks the bearer confirmation deadline, even when `requireTimestamps` is off. At least one `SubjectConfirmationData` must contain both a matching `Recipient` and a valid `NotOnOrAfter` ([SAML Profiles §4.1.4.3](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf)). If several confirmations match, Better Auth uses the latest valid deadline. The bearer check fails at or after that time plus `clockSkew`.
 
 ```ts title="auth.ts"
 sso({
@@ -83,6 +83,8 @@ sso({
 | `saml_error` | `SAML assertion is not yet valid`                      | The current time is before `NotBefore` minus `clockSkew`.  | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
 | `saml_error` | `SAML assertion has expired`                           | The current time is after `NotOnOrAfter` plus `clockSkew`. | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
 | `saml_error` | `SAML assertion missing required timestamp conditions` | `requireTimestamps` is on and the assertion has neither.   | Configure the IdP to send `NotOnOrAfter`.                                                             |
+
+If the bearer deadline is missing, invalid, or expired, Better Auth returns `invalid_saml_response`. Check the `error_description` for the cause. Configure the IdP to send a valid UTC timestamp on the matching `SubjectConfirmationData`. For an expired response, start sign-in again and check that the server and IdP clocks agree.
 
 ## Algorithm validation
 

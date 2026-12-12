@@ -135,7 +135,7 @@ Tolerance for clock differences between your server and the IdP, in milliseconds
 
 `requireTimestamps` <span className="opacity-70">`boolean`</span>
 
-When `true`, the assertion's `Conditions` must include `NotBefore`, `NotOnOrAfter`, or both. The default, `false`, allows both to be absent. This option applies only to `Conditions`. The [SAML bearer profile](/docs/plugins/sso/saml-security#timestamp-validation) requires a separate `NotOnOrAfter` deadline in `SubjectConfirmationData`.
+When `true`, the assertion's `Conditions` must include `NotBefore`, `NotOnOrAfter`, or both. The default, `false`, allows both to be absent. Better Auth always checks the [bearer confirmation deadline](/docs/plugins/sso/saml-security#timestamp-validation) in `SubjectConfirmationData`.
 
 `algorithms` <span className="opacity-70">`object`</span>
 
@@ -558,7 +558,7 @@ export const ssoProviderTableFields = [
 
 ### Verification records
 
-The plugin also writes short-lived records to the verification table, or to secondary storage when one is configured. `saml-used-assertion:` records always need the database; see [Assertion replay protection](/docs/plugins/sso/saml-security#assertion-replay-protection).
+The plugin writes records to the verification table or to secondary storage when configured. The `saml-used-assertion:` records always require the database. Keep each one until its `expiresAt`, which covers the [full assertion acceptance window](/docs/plugins/sso/saml-security#assertion-replay-protection), including `clockSkew`.
 
 | Identifier prefix             | Stores                                                |
 | ----------------------------- | ----------------------------------------------------- |

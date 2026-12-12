@@ -422,9 +422,11 @@ export async function processSAMLResponse(
 	validateSAMLAlgorithms(parsedResponse, options?.saml?.algorithms);
 
 	// 11. Timestamp validation
+	const { clockSkew = constants.DEFAULT_CLOCK_SKEW_MS, requireTimestamps } =
+		options?.saml ?? {};
 	validateSAMLTimestamp((extract as SAMLAssertionExtract).conditions, {
-		clockSkew: options?.saml?.clockSkew,
-		requireTimestamps: options?.saml?.requireTimestamps,
+		clockSkew,
+		requireTimestamps,
 		logger: ctx.context.logger,
 	});
 
@@ -454,6 +456,7 @@ export async function processSAMLResponse(
 		boundAssertion = validateSAMLResponseBinding(samlBindingContent, {
 			expectedAudiences,
 			expectedRecipients,
+			clockSkew,
 		});
 	} catch (error) {
 		if (isAPIError(error)) {
@@ -547,7 +550,9 @@ export async function processSAMLResponse(
 	// Reserve the assertion id atomically: the first caller writes the tombstone
 	// and proceeds, every later caller (including a concurrent submission) finds
 	// the row already present and is rejected. The deterministic primary key is
-	// the gate, so no separate find/expiry check is needed.
+	// the gate, so no separate find/expiry check is needed. The tombstone must
+	// outlive the last moment this assertion could be accepted, which the bearer
+	// NotOnOrAfter always bounds (SAML Profiles §4.1.4.5).
 	const issuer = idp.entityMeta.getEntityID();
 	const assertionId = extractAssertionId(samlBindingContent);
 
@@ -555,11 +560,14 @@ export async function processSAMLResponse(
 		const conditions = (extract as SAMLAssertionExtract).conditions as
 			| SAMLConditions
 			| undefined;
-		const clockSkew =
-			options?.saml?.clockSkew ?? constants.DEFAULT_CLOCK_SKEW_MS;
-		const expiresAt = conditions?.notOnOrAfter
-			? new Date(conditions.notOnOrAfter).getTime() + clockSkew
-			: Date.now() + constants.DEFAULT_ASSERTION_TTL_MS;
+		const { bearerNotOnOrAfter } = boundAssertion;
+		const acceptedUntil = conditions?.notOnOrAfter
+			? Math.min(
+					bearerNotOnOrAfter,
+					new Date(conditions.notOnOrAfter).getTime(),
+				)
+			: bearerNotOnOrAfter;
+		const expiresAt = acceptedUntil + clockSkew;
 
 		const reserved = await ctx.context.internalAdapter.reserveVerificationValue(
 			{
