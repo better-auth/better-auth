@@ -744,15 +744,15 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							getServerContextSignedQueryIssuedAt(
 								serverContext?.[signedQueryIssuedAtMsKey],
 							);
-						let authorizationQuery = removePromptFromQuery(query, "login");
-						if (
-							isSessionFreshForSignedQuery(
-								session.session.createdAt,
-								signedQueryIssuedAt,
-							)
-						) {
-							authorizationQuery = removeMaxAgeFromQuery(authorizationQuery);
-						}
+						// The session cookie is also set when an existing session is
+						// refreshed (`updateAge`), so only a session created after the
+						// request was issued satisfies prompt=login and max_age.
+						const authorizationQuery = isSessionFreshForSignedQuery(
+							session.session.createdAt,
+							signedQueryIssuedAt,
+						)
+							? removeMaxAgeFromQuery(removePromptFromQuery(query, "login"))
+							: query;
 						ctx.query = searchParamsToQuery(authorizationQuery);
 						return await runOAuth2Authorize(ctx);
 					}),

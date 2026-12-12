@@ -488,6 +488,70 @@ describe("oauth authorize - unauthenticated", async () => {
 	});
 });
 
+describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const rpBaseUrl = "http://localhost:5000";
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		// every read of the session refreshes it, as the first read after
+		// `updateAge` (one day by default) does
+		session: { updateAge: 0 },
+		plugins: [
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+			}),
+			jwt(),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const authenticatedClient = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	let oauthClient: OAuthClient | null;
+	const redirectUri = `${rpBaseUrl}/api/auth/callback/test`;
+	beforeAll(async () => {
+		oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+	});
+
+	it("redirects to login when the existing session is refreshed during authorize", async () => {
+		if (!oauthClient?.client_id) throw new Error("beforeAll not run properly");
+		const url = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		url.searchParams.set("client_id", oauthClient.client_id);
+		url.searchParams.set("redirect_uri", redirectUri);
+		url.searchParams.set("response_type", "code");
+		url.searchParams.set("scope", "openid");
+		url.searchParams.set("state", "123");
+		url.searchParams.set("code_challenge", generateRandomString(43));
+		url.searchParams.set("code_challenge_method", "S256");
+		url.searchParams.set("prompt", "login");
+
+		let location = "";
+		let setCookie = "";
+		await authenticatedClient.$fetch(url.toString(), {
+			headers: { "sec-fetch-mode": "navigate" },
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+				setCookie = context.response.headers.get("set-cookie") || "";
+			},
+		});
+		// the session was refreshed, so its cookie was set again
+		expect(setCookie).toContain("better-auth.session_token=");
+		expect(new URL(location, authServerBaseUrl).pathname).toBe("/login");
+		expect(location).not.toContain("code=");
+	});
+});
+
 describe("oauth authorize - max_age (OIDC Core 1.0 §3.1.2.1)", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
 	const rpBaseUrl = "http://localhost:5000";
