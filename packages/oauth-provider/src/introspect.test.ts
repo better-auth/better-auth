@@ -1,3 +1,4 @@
+import { isAPIError } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import {
@@ -8,6 +9,7 @@ import {
 } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
+import { APIError } from "better-call";
 import { CompactEncrypt, compactDecrypt, errors as joseErrors } from "jose";
 import {
 	afterEach,
@@ -1474,4 +1476,305 @@ describe("oauth introspect - rejects non-OAuth same-issuer JWTs", async () => {
 			});
 		});
 	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13100
+ */
+describe("oauth introspect - subject resolution error handling", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const rpBaseUrl = "http://localhost:5000";
+	const validResource = "https://myapi.example.com";
+	const providerId = "test";
+	const redirectUri = `${rpBaseUrl}/api/auth/callback/${providerId}`;
+
+	async function setupPairwiseClientWithoutRedirectUris() {
+		const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance(
+			{
+				baseURL: authServerBaseUrl,
+				plugins: [
+					jwt({
+						jwt: {
+							issuer: authServerBaseUrl,
+						},
+					}),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						pairwiseSecret: "test-pairwise-secret-key-32chars!!",
+						resources: [validResource],
+						enforcePerClientResources: false,
+					}),
+				],
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const client = createAuthClient({
+			plugins: [oauthProviderClient()],
+			baseURL: authServerBaseUrl,
+			fetchOptions: { customFetchImpl, headers },
+		});
+		const pairwiseClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				token_endpoint_auth_method: "client_secret_post",
+				scope: "openid profile email offline_access",
+				skip_consent: true,
+				subject_type: "pairwise",
+			},
+		});
+
+		const codeVerifier = generateRandomString(32);
+		const authUrl = await createAuthorizationURL({
+			id: providerId,
+			options: {
+				clientId: pairwiseClient.client_id,
+				clientSecret: pairwiseClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid", "offline_access"],
+			codeVerifier,
+		});
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			headers,
+			onError(context) {
+				callbackRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		const code = new URL(callbackRedirectUrl).searchParams.get("code")!;
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			code,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: pairwiseClient.client_id,
+				clientSecret: pairwiseClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<{
+			access_token?: string;
+			refresh_token?: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+
+		// Remove redirectUris so resolveSubjectIdentifier throws BetterAuthError
+		const context = await auth.$context;
+		await context.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: pairwiseClient.client_id }],
+			update: { redirectUris: [] },
+		});
+
+		return {
+			auth,
+			pairwiseClient,
+			accessToken: tokens.data!.access_token!,
+			refreshToken: tokens.data!.refresh_token!,
+		};
+	}
+
+	it.each([
+		["access_token", undefined],
+		["access_token", "access_token"],
+		["refresh_token", undefined],
+		["refresh_token", "refresh_token"],
+	] as const)(
+		"catches BetterAuthError from pairwise sub resolution on %s (hint: %s)",
+		async (tokenKind, token_type_hint) => {
+			const { auth, pairwiseClient, accessToken, refreshToken } =
+				await setupPairwiseClientWithoutRedirectUris();
+			const token = tokenKind === "access_token" ? accessToken : refreshToken;
+
+			await expect(
+				auth.api.oauth2Introspect({
+					body: {
+						token,
+						client_id: pairwiseClient.client_id,
+						client_secret: pairwiseClient.client_secret,
+						token_type_hint,
+					},
+				}),
+			).rejects.toSatisfy(
+				(err: unknown) =>
+					isAPIError(err) && err.status === "INTERNAL_SERVER_ERROR",
+			);
+		},
+	);
+
+	it.each([undefined, "access_token"] as const)(
+		"catches APIError from cross-client discovery during sub resolution (hint: %s)",
+		async (token_type_hint) => {
+			let failOnResolveCall: number | null = null;
+			let resolveCalls = 0;
+			const discoveredClientId = "https://discovered-client.example/meta.json";
+			const { auth, signInWithTestUser, customFetchImpl } =
+				await getTestInstance({
+					baseURL: authServerBaseUrl,
+					plugins: [
+						jwt({
+							jwt: {
+								issuer: authServerBaseUrl,
+							},
+						}),
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+							resources: [validResource],
+							enforcePerClientResources: false,
+							extensions: [
+								{
+									clientDiscovery: {
+										id: "test-discovery",
+										matches: (clientId) => clientId === discoveredClientId,
+										resolve: async (_ctx, _clientId, existing) => {
+											resolveCalls++;
+											if (
+												failOnResolveCall !== null &&
+												resolveCalls === failOnResolveCall
+											) {
+												throw new APIError("BAD_REQUEST", {
+													error: "invalid_client",
+													error_description: "client metadata unavailable",
+												});
+											}
+											return existing;
+										},
+									},
+								},
+							],
+						}),
+					],
+				});
+			const { headers } = await signInWithTestUser();
+			const client = createAuthClient({
+				plugins: [oauthProviderClient()],
+				baseURL: authServerBaseUrl,
+				fetchOptions: { customFetchImpl, headers },
+			});
+			const context = await auth.$context;
+
+			// Store the discovered issuing client (public PKCE client)
+			await context.adapter.create({
+				model: "oauthClient",
+				data: {
+					clientId: discoveredClientId,
+					clientDiscoveryId: "test-discovery",
+					name: "Discovered Client",
+					redirectUris: [redirectUri],
+					tokenEndpointAuthMethod: "none",
+					public: true,
+					grantTypes: ["authorization_code", "refresh_token"],
+					responseTypes: ["code"],
+					scopes: ["openid", "profile", "email", "offline_access"],
+					skipConsent: true,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+
+			// Create a resource-server client linked to validResource to introspect the token
+			const resourceClient = await auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					redirect_uris: [`${rpBaseUrl}/api/auth/callback/rs`],
+					application_type: "native",
+					token_endpoint_auth_method: "client_secret_post",
+					scope: "openid profile email",
+					skip_consent: true,
+				},
+			});
+			await context.adapter.create({
+				model: "oauthClientResource",
+				data: {
+					clientId: resourceClient.client_id,
+					resourceId: validResource,
+					createdAt: new Date(),
+				} as never,
+			});
+
+			// Issue a JWT access token to the discovered client
+			const codeVerifier = generateRandomString(32);
+			const authUrl = await createAuthorizationURL({
+				id: providerId,
+				options: {
+					clientId: discoveredClientId,
+					redirectURI: redirectUri,
+				},
+				redirectURI: "",
+				authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+				state: "123",
+				scopes: ["openid"],
+				codeVerifier,
+			});
+			let callbackRedirectUrl = "";
+			await client.$fetch(authUrl.toString(), {
+				headers,
+				onError(context) {
+					callbackRedirectUrl = context.response.headers.get("Location") || "";
+				},
+			});
+			const code = new URL(callbackRedirectUrl).searchParams.get("code")!;
+			const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+				code,
+				codeVerifier,
+				redirectURI: redirectUri,
+				resource: validResource,
+				options: {
+					clientId: discoveredClientId,
+					redirectURI: redirectUri,
+				},
+			});
+			const tokens = await client.$fetch<{ access_token?: string }>(
+				"/oauth2/token",
+				{ method: "POST", body, headers: tokenHeaders },
+			);
+			expect(tokens.data?.access_token).toBeDefined();
+
+			// Positive control: cross-client introspection succeeds before injecting failure
+			const baseline = await client.oauth2.introspect(
+				{
+					client_id: resourceClient.client_id,
+					client_secret: resourceClient.client_secret,
+					token: tokens.data!.access_token!,
+					token_type_hint,
+				},
+				{
+					headers: {
+						accept: "application/json",
+						"content-type": "application/x-www-form-urlencoded",
+					},
+				},
+			);
+			expect(baseline.error).toBe(null);
+			expect(baseline.data?.active).toBe(true);
+
+			// First lookup runs inside validateJwtAccessToken; second runs inside resolveIntrospectionSub
+			resolveCalls = 0;
+			failOnResolveCall = 2;
+
+			const introspection = await client.oauth2.introspect(
+				{
+					client_id: resourceClient.client_id,
+					client_secret: resourceClient.client_secret,
+					token: tokens.data!.access_token!,
+					token_type_hint,
+				},
+				{
+					headers: {
+						accept: "application/json",
+						"content-type": "application/x-www-form-urlencoded",
+					},
+				},
+			);
+			expect(resolveCalls).toBe(2);
+			expect(introspection.error).toBe(null);
+			expect(introspection.data).toEqual({ active: false });
+		},
+	);
 });
