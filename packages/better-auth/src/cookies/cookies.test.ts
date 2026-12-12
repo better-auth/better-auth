@@ -2844,7 +2844,9 @@ describe("per-request secure cookies", () => {
 		});
 		expect(signIn.status).toBe(200);
 		const cookies = signIn.headers.get("set-cookie") ?? "";
-		expect(cookies).toContain(`${SECURE_COOKIE_PREFIX}better-auth.session_token`);
+		expect(cookies).toContain(
+			`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+		);
 		expect(cookies).toContain("Secure");
 	});
 
@@ -2868,5 +2870,38 @@ describe("per-request secure cookies", () => {
 		);
 		expect(response.status).toBe(200);
 		expect(seen).toHaveLength(1);
+	});
+
+	it("falls back to baseURL when a Host header is malformed", async () => {
+		const seen: string[] = [];
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com"],
+			advanced: {
+				useSecureCookies: (request) => {
+					seen.push(request.url);
+					return new URL(request.url).protocol === "https:";
+				},
+			},
+		});
+
+		for (const host of ["example.com:99999", "999.999.999.999"]) {
+			const signIn = await auth.api.signInEmail({
+				body: { email: testUser.email, password: testUser.password },
+				headers: new Headers({ host, origin: "https://app.example.com" }),
+				asResponse: true,
+			});
+			// The header must not throw inside the cookie path: the call still
+			// runs and takes the baseURL's decision.
+			expect(signIn.status).toBe(200);
+			const cookies = signIn.headers.get("set-cookie") ?? "";
+			expect(cookies).toContain(
+				`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+			);
+			expect(cookies).toContain("Secure");
+		}
+		expect(seen.every((url) => url.startsWith("https://app.example.com"))).toBe(
+			true,
+		);
 	});
 });
