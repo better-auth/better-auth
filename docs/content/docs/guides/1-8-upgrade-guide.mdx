@@ -717,7 +717,7 @@ A Better Auth 1.8 authorization server accepts only its issuer as the audience b
 
 ### SAML `clockSkew` must be a finite, nonnegative number
 
-Both `sso()` and `validateSAMLTimestamp` throw a `TypeError` for invalid clock skew. Omit the option for the five-minute default, or use `0` to allow no skew.
+Both `sso()` and `validateSAMLTimestamp()` throw a `TypeError` for invalid clock skew. [SAML Profiles §4.1.4.3](https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf) allows clock skew without specifying a duration. Omit the option for Better Auth's five-minute default, or use `0` to allow no skew.
 
 **What to do:** if you read `saml.clockSkew` from an environment variable, convert it to a number of milliseconds and check that it is finite and at least zero.
 

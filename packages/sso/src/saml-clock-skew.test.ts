@@ -248,7 +248,9 @@ describe("SAML clock skew option", () => {
 		"60000" as unknown as number,
 		null as unknown as number,
 	])("rejects a clockSkew of %o when the plugin is created", (clockSkew) => {
-		expect(() => sso({ saml: { clockSkew } })).toThrow(
+		const createPlugin = () => sso({ saml: { clockSkew } });
+		expect(createPlugin).toThrow(TypeError);
+		expect(createPlugin).toThrow(
 			"SAML clockSkew must be a finite, nonnegative number",
 		);
 	});

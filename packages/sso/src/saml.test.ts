@@ -4864,13 +4864,13 @@ describe("SAML SSO - Timestamp Validation", () => {
 			null as unknown as number,
 		])("should reject a clockSkew of %o", (clockSkew) => {
 			const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-
-			expect(() =>
-				validateSAMLTimestamp({ notOnOrAfter: tenMinutesAgo }, { clockSkew }),
-			).toThrow("SAML clockSkew must be a finite, nonnegative number");
-			expect(() => validateSAMLTimestamp(undefined, { clockSkew })).toThrow(
-				"SAML clockSkew must be a finite, nonnegative number",
-			);
+			for (const conditions of [{ notOnOrAfter: tenMinutesAgo }, undefined]) {
+				const validate = () => validateSAMLTimestamp(conditions, { clockSkew });
+				expect(validate).toThrow(TypeError);
+				expect(validate).toThrow(
+					"SAML clockSkew must be a finite, nonnegative number",
+				);
+			}
 		});
 	});
 

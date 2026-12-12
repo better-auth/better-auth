@@ -131,11 +131,11 @@ Lifetime of an AuthnRequest record, in milliseconds. Defaults to `300000`.
 
 `clockSkew` <span className="opacity-70">`number`</span>
 
-Tolerance for assertion timestamps, in milliseconds. Must be a finite number, `0` or greater. Defaults to `300000`. See [Timestamp validation](/docs/plugins/sso/saml-security#timestamp-validation).
+Tolerance for clock differences between your server and the IdP, in milliseconds. Better Auth defaults to `300000`. Both `sso()` and `validateSAMLTimestamp()` throw a `TypeError` unless the supplied value is a finite number greater than or equal to `0`. See [Timestamp validation](/docs/plugins/sso/saml-security#timestamp-validation).
 
 `requireTimestamps` <span className="opacity-70">`boolean`</span>
 
-Rejects assertions without `NotBefore` and `NotOnOrAfter`. Defaults to `false`.
+When `true`, the assertion's `Conditions` must include `NotBefore`, `NotOnOrAfter`, or both. The default, `false`, allows both to be absent. This option applies only to `Conditions`. The [SAML bearer profile](/docs/plugins/sso/saml-security#timestamp-validation) requires a separate `NotOnOrAfter` deadline in `SubjectConfirmationData`.
 
 `algorithms` <span className="opacity-70">`object`</span>
 
