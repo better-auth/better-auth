@@ -31,7 +31,7 @@ import { getDate } from "../utils/date";
 import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
 import {
-	getBaseURL,
+	getHostFromSource,
 	getProtocolFromSource,
 	isDynamicBaseURLConfig,
 	isRequestLike,
@@ -91,15 +91,22 @@ function requestFromSource(
 	if (isRequestLike(source)) {
 		return source;
 	}
-	const baseURL =
-		getBaseURL(
-			typeof options.baseURL === "string" ? options.baseURL : undefined,
-			options.basePath,
-			source,
-			undefined,
-			options.advanced?.trustedProxyHeaders,
-		) ?? "http://localhost";
-	return new Request(baseURL, { headers: source });
+	// Build the URL from the headers themselves, the way the rest of the
+	// request pipeline reads them: `getBaseURL` takes a Request, so a
+	// headers-only call would otherwise fall back to the configured baseURL
+	// and hand the callback the wrong scheme and host.
+	const trustedProxyHeaders = options.advanced?.trustedProxyHeaders;
+	const dynamicProtocol =
+		typeof options.baseURL === "object" && options.baseURL !== null
+			? options.baseURL.protocol
+			: undefined;
+	const protocol = getProtocolFromSource(
+		source,
+		dynamicProtocol,
+		trustedProxyHeaders,
+	);
+	const host = getHostFromSource(source, trustedProxyHeaders) ?? "localhost";
+	return new Request(`${protocol}://${host}/`, { headers: source });
 }
 
 /**
