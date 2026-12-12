@@ -19,6 +19,7 @@ import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import {
 	encodeDeterministicIdCandidates,
 	findAllPages,
+	getNewAuthenticationSessions,
 	isUniqueViolation,
 	isValueTooLong,
 } from "@better-auth/core/db/internal";
@@ -1103,6 +1104,10 @@ export const createInternalAdapter = (
 						}
 					: undefined,
 			);
+			// A replacement can inherit the previous session's authentication time.
+			if (res && rest.createdAt == null) {
+				(await getNewAuthenticationSessions())?.add(res.token);
+			}
 			return res as Session;
 		},
 		findSession: async (

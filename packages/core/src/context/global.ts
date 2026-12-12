@@ -1,5 +1,7 @@
 import type { AsyncLocalStorage } from "@better-auth/core/async_hooks";
 
+import type { RequestState } from "./request-state";
+
 interface BetterAuthGlobal {
 	/**
 	 * The version of BetterAuth.
@@ -22,6 +24,12 @@ interface BetterAuthGlobal {
 	 * copy created.
 	 */
 	schemaRegistry?: SchemaRegistry;
+	/**
+	 * Signing-key pin checks keyed by plugin instance, shared across copies of
+	 * `@better-auth/core`. Created on first use by the pin registry.
+	 */
+	signingKeyPinChecks?: WeakMap<object, unknown>;
+	newAuthenticationSessions?: RequestState<Set<string>>;
 }
 
 /**

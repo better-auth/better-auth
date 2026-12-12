@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
+import { isSigningKeyPinned } from "@better-auth/core/oauth2/internal";
 import type { JWTPayload } from "jose";
 import { importJWK, SignJWT } from "jose";
 import { symmetricDecrypt } from "../../crypto";
@@ -10,7 +11,7 @@ import type {
 	JwtOptions,
 	ResolvedSigningKey,
 } from "./types";
-import { createJwk, toExpJWT } from "./utils";
+import { mintOrReuseJwk, toExpJWT } from "./utils";
 
 type JWTPayloadWithOptional = {
 	/**
@@ -91,16 +92,14 @@ export interface SigningKeyOverrides {
 
 /**
  * Keys created before `rotationInterval` was enabled have no `expiresAt`.
- * Once older than the interval, stamp `expiresAt = now` (so the key stays
- * published for the full grace period) and return `undefined` so the caller's
- * normal mint path creates a replacement.
+ * Returns `true` when such a key has aged past `rotationInterval` and should
+ * be superseded by a rotating replacement key.
  */
-async function retireIfDueLegacyKey(
-	ctx: GenericEndpointContext,
-	adapter: ReturnType<typeof getJwksAdapter>,
+function isDueLegacyKey(
 	options: JwtOptions | undefined,
 	key: Jwk | undefined,
-): Promise<Jwk | undefined> {
+	nowMs: number,
+): key is Jwk {
 	const rotationInterval = options?.jwks?.rotationInterval;
 	if (
 		!key ||
@@ -109,12 +108,44 @@ async function retireIfDueLegacyKey(
 		options?.adapter?.createJwk ||
 		key.expiresAt != null
 	) {
-		return key;
+		return false;
 	}
-	const nowMs = Date.now();
-	if (key.createdAt.getTime() + rotationInterval * 1000 <= nowMs) {
-		await adapter.retireKey(key.id, new Date(nowMs));
-		return undefined;
+	return key.createdAt.getTime() + rotationInterval * 1000 <= nowMs;
+}
+
+function isUsableSigningKey(
+	key: Jwk | undefined,
+	options: JwtOptions | undefined,
+	nowMs: number,
+): key is Jwk {
+	if (!key) {
+		return false;
+	}
+	if (key.expiresAt && key.expiresAt.getTime() <= nowMs) {
+		return false;
+	}
+	return !isDueLegacyKey(options, key, nowMs);
+}
+
+async function mintSigningKey(
+	ctx: GenericEndpointContext,
+	adapter: ReturnType<typeof getJwksAdapter>,
+	options: JwtOptions | undefined,
+	alg: JWSAlgorithms,
+	dueLegacyKey: Jwk | undefined,
+) {
+	// A failed pin lookup must stop rotation before it writes a replacement.
+	const shouldRetire =
+		dueLegacyKey && !(await isSigningKeyPinned(ctx, dueLegacyKey.id));
+	const key = await mintOrReuseJwk(ctx, options, alg, async () => {
+		const candidate = await adapter.getLatestKeyByAlg(ctx, alg);
+		return isUsableSigningKey(candidate, options, Date.now())
+			? candidate
+			: undefined;
+	});
+	// Key generation can take long enough for a resource's pin to change.
+	if (shouldRetire && !(await isSigningKeyPinned(ctx, dueLegacyKey.id))) {
+		await adapter.retireKey(dueLegacyKey.id, new Date());
 	}
 	return key;
 }
@@ -146,6 +177,7 @@ export async function resolveSigningKey(
 	}
 	const adapter = getJwksAdapter(ctx.context.adapter, options);
 	let key: Awaited<ReturnType<typeof adapter.getLatestKey>>;
+	let dueLegacyKey: Jwk | undefined;
 
 	if (overrides?.signingKeyId !== undefined) {
 		// Explicit kid — admin must have provisioned it. Don't auto-mint a
@@ -199,13 +231,19 @@ export async function resolveSigningKey(
 		);
 		// Retiring a key the plugin cannot replace would leave the algorithm
 		// without a signing key, so manually provisioned algorithms keep theirs.
-		key =
-			preconfig || isPrimary
-				? await retireIfDueLegacyKey(ctx, adapter, options, latestForAlg)
-				: latestForAlg;
+		if (
+			(preconfig || isPrimary) &&
+			isDueLegacyKey(options, latestForAlg, Date.now())
+		) {
+			dueLegacyKey = latestForAlg;
+			key = undefined;
+		} else {
+			key = latestForAlg;
+		}
 		if (!key) {
 			if (preconfig || isPrimary) {
-				key = await createJwk(ctx, {
+				const requestedAlg = overrides.signingAlgorithm;
+				const mintOptions: JwtOptions = {
 					...options,
 					jwks: {
 						...options?.jwks,
@@ -213,7 +251,14 @@ export async function resolveSigningKey(
 						// existing primary config so derived `crv` matches.
 						keyPairConfig: preconfig ?? options?.jwks?.keyPairConfig,
 					},
-				});
+				};
+				key = await mintSigningKey(
+					ctx,
+					adapter,
+					mintOptions,
+					requestedAlg,
+					dueLegacyKey,
+				);
 			} else {
 				const advertisedExtra =
 					options?.jwks?.keyPairConfigs?.map((c) => c.alg).join(", ") || "none";
@@ -237,7 +282,12 @@ export async function resolveSigningKey(
 		const primaryAlg = getDefaultKeyAlg(options);
 		const primaryKey = await adapter.getLatestKeyByAlg(ctx, primaryAlg);
 		if (primaryKey) {
-			key = await retireIfDueLegacyKey(ctx, adapter, options, primaryKey);
+			if (isDueLegacyKey(options, primaryKey, Date.now())) {
+				dueLegacyKey = primaryKey;
+				key = undefined;
+			} else {
+				key = primaryKey;
+			}
 		} else {
 			const latest = await adapter.getLatestKey(ctx);
 			// A key lazy-minted for a pinned `keyPairConfigs` alg must not
@@ -268,7 +318,8 @@ export async function resolveSigningKey(
 				"signJWT: requested signing key is expired and an explicit kid/alg was provided; not auto-minting a replacement. Rotate the key explicitly.",
 			);
 		}
-		key = await createJwk(ctx, options);
+		const primaryAlg = getDefaultKeyAlg(options);
+		key = await mintSigningKey(ctx, adapter, options, primaryAlg, dueLegacyKey);
 	}
 	const privateKeyEncryptionEnabled =
 		!options?.jwks?.disablePrivateKeyEncryption;

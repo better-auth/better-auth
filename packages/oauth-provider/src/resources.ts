@@ -1,4 +1,5 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { chunkArray } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
 import { APIError } from "better-auth/api";
@@ -865,6 +866,23 @@ function buildSeedUpdate(
 const MISSING_TABLE_PATTERN =
 	/no such table|relation.*does not exist|table.*does(?: not|n'?t) exist|model.*(?:does not exist|was not found in the schema)/i;
 
+function isMissingTableError(error: unknown): boolean {
+	// Drizzle keeps the driver message on `cause`; its own message is the SQL.
+	// The depth bound guards against a `cause` cycle.
+	let current: unknown = error;
+	for (let depth = 0; current && depth < 5; depth++) {
+		if (
+			MISSING_TABLE_PATTERN.test(
+				current instanceof Error ? current.message : String(current),
+			)
+		) {
+			return true;
+		}
+		current = current instanceof Error ? current.cause : undefined;
+	}
+	return false;
+}
+
 /**
  * Logs a failed startup seed. Missing tables are expected before migrations
  * and stay quiet; anything else is an error worth seeing.
@@ -872,17 +890,7 @@ const MISSING_TABLE_PATTERN =
  * @internal
  */
 export function logStartupSeedFailure(ctx: AuthContext, error: unknown): void {
-	// Drizzle keeps the driver message on `cause`; its own message is the SQL.
-	// The depth bound guards against a `cause` cycle.
-	let missingTable = false;
-	let current: unknown = error;
-	for (let depth = 0; current && !missingTable && depth < 5; depth++) {
-		missingTable = MISSING_TABLE_PATTERN.test(
-			current instanceof Error ? current.message : String(current),
-		);
-		current = current instanceof Error ? current.cause : undefined;
-	}
-	if (missingTable) {
+	if (isMissingTableError(error)) {
 		ctx.logger.debug(
 			"oauth-provider: oauthResource table not yet created; deferring resource seed to first access.",
 		);
@@ -1082,6 +1090,38 @@ export async function seedResourcesOnce(
 	if (seeded.has(opts)) return;
 	await seedResources(ctx, opts, () => seeded.has(opts));
 	seeded.add(opts);
+}
+
+/**
+ * Returns whether any `oauthResource` row (enabled or temporarily disabled)
+ * pins `keyId` via `signingKeyId`. Falls back to configured resource inputs
+ * only when the `oauthResource` table does not exist yet; genuine storage
+ * errors propagate so a transient DB outage cannot retire a pinned key.
+ *
+ * @internal
+ */
+export async function isKeyPinnedByOAuthResource(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	keyId: string,
+): Promise<boolean> {
+	try {
+		await seedResourcesOnce(ctx.context, opts);
+		const adapter = await getCurrentAdapter(ctx.context.adapter);
+		const row = await adapter.findOne<{ id: string }>({
+			model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
+			where: [{ field: "signingKeyId", value: keyId }],
+			select: ["id"],
+		});
+		return row !== null;
+	} catch (error) {
+		if (isMissingTableError(error)) {
+			return collectResourceInputs(opts).some(
+				(resource) => resource.signingKeyId === keyId,
+			);
+		}
+		throw error;
+	}
 }
 
 /**

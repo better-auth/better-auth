@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { runWithRequestState } from "@better-auth/core/context";
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseCookies } from "../../cookies/cookie-utils";
@@ -1237,5 +1238,293 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 		);
 		expect(first.keys.length).toBe(MAX_PUBLISHED_KEYS);
 		expect(second.keys.length).toBe(MAX_PUBLISHED_KEYS);
+	});
+
+	it("keeps pre-burst grace keys verifiable across concurrent rotation bursts and coalesces within a single request", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-06-01T00:00:00Z"));
+		const jwtOptions = {
+			jwks: {
+				rotationInterval: 60,
+				gracePeriod: 3600,
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+
+		const { token: oldToken } = await auth.api.signJWT({
+			body: { payload: { sub: "before-rotation" } },
+		});
+		const oldKid = decodeProtectedHeader(oldToken).kid;
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(1);
+
+		// Advance past rotationInterval while staying well inside gracePeriod.
+		vi.advanceTimersByTime(61 * 1000);
+
+		// Within a single request (e.g. parallel access + ID token issuance),
+		// request-scoped locking coalesces rotation to a single replacement key.
+		const sameRequestTokens = await runWithRequestState(new WeakMap(), () =>
+			Promise.all(
+				Array.from({ length: 5 }, (_, i) =>
+					signJWT(endpointCtx, {
+						options: jwtOptions,
+						payload: { sub: `same-req-${i}` },
+					}),
+				),
+			),
+		);
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(2);
+		const sameReqKids = new Set(
+			sameRequestTokens.map((token) => decodeProtectedHeader(token).kid),
+		);
+		expect(sameReqKids.size).toBe(1);
+
+		// Advance past the second key's rotationInterval and fire concurrent
+		// independent requests; every token and the prior grace keys must verify.
+		vi.advanceTimersByTime(61 * 1000);
+		const burstResults = await Promise.all(
+			Array.from({ length: 12 }, (_, i) =>
+				auth.api.signJWT({ body: { payload: { sub: `user-${i}` } } }),
+			),
+		);
+
+		const jwks = await auth.api.getJwks();
+		const jwkSet = createLocalJWKSet(jwks);
+		expect(jwks.keys.map((k) => k.kid)).toContain(oldKid);
+		await expect(jwtVerify(oldToken, jwkSet)).resolves.toMatchObject({
+			payload: { sub: "before-rotation" },
+		});
+		for (const token of sameRequestTokens) {
+			await expect(jwtVerify(token, jwkSet)).resolves.toBeDefined();
+		}
+		for (const { token } of burstResults) {
+			await expect(jwtVerify(token, jwkSet)).resolves.toBeDefined();
+		}
+	});
+
+	it("handles concurrent empty-table /jwks bootstrap calls safely and coalesces within a single request", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [
+				jwt({
+					jwks: {
+						rotationInterval: 24 * 60 * 60,
+						gracePeriod: 60 * 60,
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(0);
+
+		const results = await runWithRequestState(new WeakMap(), () =>
+			Promise.all(Array.from({ length: 5 }, () => auth.api.getJwks())),
+		);
+		expect(await ctx.adapter.count({ model: "jwks" })).toBe(1);
+		const kids = new Set(results.flatMap((r) => r.keys.map((k) => k.kid)));
+		expect(kids.size).toBe(1);
+	});
+
+	it("re-checks after key generation and reuses a concurrently persisted key without inserting a duplicate", async () => {
+		const { auth: seedAuth } = await getTestInstance({
+			plugins: [jwt()],
+		});
+		const seedCtx = await seedAuth.$context;
+		const seedEndpointCtx = { context: seedCtx } as GenericEndpointContext;
+		const replicaKey = await createJwk(seedEndpointCtx, {
+			jwks: {
+				keyPairConfig: { alg: "ES256" },
+				rotationInterval: 3600,
+				gracePeriod: 3600,
+			},
+		});
+
+		let getJwksCalls = 0;
+		const createJwkSpy = vi.fn(async (data: Omit<Jwk, "id">) => ({
+			...data,
+			id: crypto.randomUUID(),
+		}));
+		const jwtOptions = {
+			jwks: {
+				keyPairConfig: { alg: "ES256" as const },
+				rotationInterval: 3600,
+				gracePeriod: 3600,
+			},
+			adapter: {
+				getJwks: async () => {
+					getJwksCalls++;
+					// First read observes empty keyring; by the time keygen finishes,
+					// another replica has persisted `replicaKey`.
+					return getJwksCalls === 1 ? [] : [replicaKey];
+				},
+				createJwk: createJwkSpy,
+			},
+		} satisfies JwtOptions;
+
+		const { auth } = await getTestInstance({
+			secret: seedCtx.secret,
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+
+		const token = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "user" },
+			signingAlgorithm: "ES256",
+		});
+
+		expect(decodeProtectedHeader(token).kid).toBe(replicaKey.id);
+		expect(createJwkSpy).not.toHaveBeenCalled();
+	});
+
+	it("retains active grace-period verification keys in /jwks when live burst rows exceed MAX_PUBLISHED_KEYS", async () => {
+		const jwtOptions = {
+			jwks: {
+				keyPairConfig: { alg: "RS256" },
+				keyPairConfigs: [{ alg: "ES256" }],
+				rotationInterval: 24 * 60 * 60,
+				gracePeriod: 30 * 24 * 60 * 60,
+			},
+		} satisfies JwtOptions;
+		const { auth } = await getTestInstance({
+			plugins: [jwt(jwtOptions)],
+		});
+		const ctx = await auth.$context;
+		const endpointCtx = { context: ctx } as GenericEndpointContext;
+
+		const rsTemplate = await mintTemplateKey(
+			() =>
+				signJWT(endpointCtx, {
+					options: jwtOptions,
+					payload: { sub: "seed-rs" },
+				}),
+			ctx.adapter,
+		);
+		const esTemplate = await mintTemplateKey(
+			() =>
+				signJWT(endpointCtx, {
+					options: jwtOptions,
+					payload: { sub: "seed-es" },
+					signingAlgorithm: "ES256",
+				}),
+			ctx.adapter,
+		);
+
+		const now = Date.now();
+		// Pre-burst grace-period keys (an older RS256 generation, a secondary ES256
+		// grace key, and 120 expired RS256 burst duplicates) plus >MAX_PUBLISHED_KEYS
+		// live RS256 keys.
+		const oldestGraceRs = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: rsTemplate.publicKey,
+				privateKey: rsTemplate.privateKey,
+				alg: "RS256",
+				createdAt: new Date(now - 5 * HOUR),
+				expiresAt: new Date(now - 4 * HOUR),
+			},
+		});
+		const esGraceKey = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: esTemplate.publicKey,
+				privateKey: esTemplate.privateKey,
+				alg: "ES256",
+				createdAt: new Date(now - 4 * HOUR),
+				expiresAt: new Date(now - 3 * HOUR),
+			},
+		});
+		// Temporarily sign tokens while keys are still live, then move them into grace.
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [{ field: "id", value: oldestGraceRs.id }],
+			update: { expiresAt: new Date(now + HOUR) },
+		});
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [{ field: "id", value: esGraceKey.id }],
+			update: { expiresAt: new Date(now + HOUR) },
+		});
+		const rsGraceToken = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "rs-grace-user" },
+			signingKeyId: oldestGraceRs.id,
+		});
+		const esGraceToken = await signJWT(endpointCtx, {
+			options: jwtOptions,
+			payload: { sub: "es-grace-user" },
+			signingKeyId: esGraceKey.id,
+		});
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [{ field: "id", value: oldestGraceRs.id }],
+			update: { expiresAt: new Date(now - 4 * HOUR) },
+		});
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [{ field: "id", value: esGraceKey.id }],
+			update: { expiresAt: new Date(now - 3 * HOUR) },
+		});
+
+		let newestExpiredRsId = "";
+		for (let i = 120; i >= 1; i--) {
+			const row = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+				model: "jwks",
+				data: {
+					publicKey: rsTemplate.publicKey,
+					privateKey: rsTemplate.privateKey,
+					alg: "RS256",
+					createdAt: new Date(now - 2 * HOUR - i * 1000),
+					expiresAt: new Date(now - HOUR - i * 1000),
+				},
+			});
+			if (i === 1) {
+				newestExpiredRsId = row.id;
+			}
+		}
+
+		for (let i = MAX_PUBLISHED_KEYS + 15; i >= 1; i--) {
+			await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+				model: "jwks",
+				data: {
+					publicKey: rsTemplate.publicKey,
+					privateKey: rsTemplate.privateKey,
+					alg: "RS256",
+					createdAt: new Date(now - i * 1000),
+					expiresAt: new Date(now + DAY),
+				},
+			});
+		}
+
+		const findManySpy = vi.spyOn(ctx.adapter, "findMany");
+		try {
+			const jwks = await auth.api.getJwks();
+			const publishedIds = new Set(jwks.keys.map((k) => k.kid));
+			expect(publishedIds.has(oldestGraceRs.id)).toBe(true);
+			expect(publishedIds.has(esGraceKey.id)).toBe(true);
+			expect(publishedIds.has(newestExpiredRsId)).toBe(true);
+
+			const jwkSet = createLocalJWKSet(jwks);
+			await expect(jwtVerify(rsGraceToken, jwkSet)).resolves.toMatchObject({
+				payload: { sub: "rs-grace-user" },
+			});
+			await expect(jwtVerify(esGraceToken, jwkSet)).resolves.toMatchObject({
+				payload: { sub: "es-grace-user" },
+			});
+
+			const jwksCalls = findManySpy.mock.calls
+				.map(([query]) => query)
+				.filter((query) => query.model === "jwks");
+			for (const query of jwksCalls) {
+				expect(query.select).toBeDefined();
+				expect(query.select).not.toContain("privateKey");
+				expect(query.limit).toBeDefined();
+			}
+		} finally {
+			findManySpy.mockRestore();
+		}
 	});
 });

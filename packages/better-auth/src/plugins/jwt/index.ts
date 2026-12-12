@@ -18,12 +18,12 @@ import {
 import { getSessionSource } from "../../api/state/session-source";
 import { mergeSchema } from "../../db/schema";
 import { PACKAGE_VERSION } from "../../version";
-import { getJwksAdapter, getKeyAlg } from "./adapter";
+import { getDefaultKeyAlg, getJwksAdapter, getKeyAlg } from "./adapter";
 import { createCookieCacheSigner } from "./cookie-cache";
 import { schema } from "./schema";
 import { getJwtToken, signJWT } from "./sign";
 import type { JwtOptions } from "./types";
-import { createJwk } from "./utils";
+import { buildJwkPayload, withJwkMintLock } from "./utils";
 import { verifyJWT as verifyJWTHelper } from "./verify";
 
 /**
@@ -267,9 +267,13 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 					let keySets = await adapter.getPublishableKeys(ctx, cutoff);
 
 					if (!keySets || keySets.length === 0) {
-						const isEmpty = options?.adapter?.getJwks
-							? true
-							: (
+						const isTableEmpty = async () => {
+							if (options?.adapter?.getJwks) {
+								const existing = await options.adapter.getJwks(ctx);
+								return !existing || existing.length === 0;
+							}
+							return (
+								(
 									await (
 										await getCurrentAdapter(ctx.context.adapter)
 									).findMany<{ id: string }>({
@@ -277,9 +281,29 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 										select: ["id"],
 										limit: 1,
 									})
-								).length === 0;
+								).length === 0
+							);
+						};
+						const isEmpty = options?.adapter?.getJwks
+							? true
+							: await isTableEmpty();
 						if (isEmpty) {
-							await createJwk(ctx, options);
+							const canRecheck =
+								!options?.adapter?.createJwk ||
+								Boolean(options?.adapter?.getJwks);
+							await withJwkMintLock(
+								getDefaultKeyAlg(options),
+								async (waited) => {
+									if (waited && canRecheck && !(await isTableEmpty())) {
+										return;
+									}
+									const payload = await buildJwkPayload(ctx, options);
+									if (canRecheck && !(await isTableEmpty())) {
+										return;
+									}
+									await adapter.createJwk(ctx, payload);
+								},
+							);
 						}
 						// Also covers a key inserted concurrently after the first read.
 						keySets = await adapter.getPublishableKeys(ctx, cutoff);
