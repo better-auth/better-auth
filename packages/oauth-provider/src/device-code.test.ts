@@ -1183,6 +1183,39 @@ describe("oauth-provider device-code grant", async () => {
 		expect(authServer.grant_types_supported).toContain(DEVICE_CODE_GRANT_TYPE);
 	});
 
+	it("allows dynamic client registration for the device_code grant", async () => {
+		const { client: dcrClient } = await getTestInstance({
+			plugins: [
+				jwt(),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					allowDynamicClientRegistration: true,
+					allowUnauthenticatedClientRegistration: true,
+				}),
+				oauthDeviceAuthorization({
+					expiresIn: "5min",
+					interval: "1s",
+				}),
+			],
+		});
+
+		const registration = await dcrClient.$fetch<{
+			client_id: string;
+			grant_types?: string[];
+		}>("/oauth2/register", {
+			method: "POST",
+			body: {
+				client_name: "Device CLI",
+				token_endpoint_auth_method: "none",
+				grant_types: [DEVICE_CODE_GRANT_TYPE],
+			},
+		});
+		expect(registration.error).toBeNull();
+		expect(registration.data?.client_id).toBeTruthy();
+		expect(registration.data?.grant_types).toEqual([DEVICE_CODE_GRANT_TYPE]);
+	});
+
 	it("issues a real OAuth token for an approved device code", async () => {
 		const clientId = await createDeviceClient();
 		const deviceCode = await approvedDeviceCode(clientId, undefined, resource);
