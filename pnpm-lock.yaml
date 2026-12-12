@@ -858,6 +858,9 @@ importers:
       '@better-auth/cimd':
         specifier: workspace:*
         version: link:../../packages/cimd
+      '@better-auth/dbsc':
+        specifier: workspace:*
+        version: link:../../packages/dbsc
       '@better-auth/electron':
         specifier: workspace:*
         version: link:../../packages/electron
@@ -895,6 +898,19 @@ importers:
       jose:
         specifier: ^6.2.3
         version: 6.2.3
+
+  e2e/integration/dbsc:
+    dependencies:
+      '@better-auth/dbsc':
+        specifier: workspace:*
+        version: link:../../../packages/dbsc
+      better-auth:
+        specifier: workspace:*
+        version: link:../../../packages/better-auth
+    devDependencies:
+      '@playwright/test':
+        specifier: ~1.64.1
+        version: 1.64.1
 
   e2e/integration/nuxt:
     dependencies:
@@ -1629,6 +1645,28 @@ importers:
       nanostores:
         specifier: 'catalog:'
         version: 1.3.0
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
+
+  packages/dbsc:
+    dependencies:
+      better-call:
+        specifier: catalog:peer
+        version: 1.4.6
+      jose:
+        specifier: ^6.2.3
+        version: 6.2.3
+      tldts:
+        specifier: ^7.4.3
+        version: 7.4.3
+    devDependencies:
+      '@better-auth/core':
+        specifier: workspace:*
+        version: link:../core
+      better-auth:
+        specifier: workspace:*
+        version: link:../better-auth
       tsdown:
         specifier: 'catalog:'
         version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
@@ -10643,6 +10681,7 @@ packages:
   glob@13.0.7:
     resolution: {integrity: sha512-wfsFgXQ8A3SEI9XGf7Nl3Y9l7ffSrGh7SUCT7vU/2CzYPep9kjxAn1S40F9OPKxAMGCVl7HtNlJhrCJUeUq83g==}
     engines: {node: 18 || 20 || >=22}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 
   global-directory@4.0.1:
     resolution: {integrity: sha512-wHTUcDUoZ1H5/0iVqEudYW4/kAlN5cZ3j/bXn0Dpbizl9iaUVeWSHqiOjsgk6OW2bkLclbBjzewBz6weQ1zA2Q==}
@@ -23299,6 +23338,13 @@ snapshots:
       libphonenumber-js: 1.12.38
       mailchecker: 6.0.19
       validator: 13.15.26
+
+  better-call@1.4.6:
+    dependencies:
+      '@better-auth/utils': 0.5.2
+      '@better-fetch/fetch': 1.3.3
+      rou3: 0.9.2
+      set-cookie-parser: 3.1.2
 
   better-call@1.4.6(zod@4.6.7):
     dependencies:
