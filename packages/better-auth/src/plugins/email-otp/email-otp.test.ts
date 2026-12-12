@@ -2936,6 +2936,74 @@ describe("email-otp-resendStrategy", async () => {
 		expect(secondOtp).toBeDefined();
 		expect(secondOtp).not.toBe(firstOtp);
 	});
+
+	async function reuseWithInterleavedRequest(codes: string[]) {
+		const delivered: string[] = [];
+		let interleave: (() => Promise<unknown>) | undefined;
+		const { auth, testUser } = await getTestInstance({
+			databaseHooks: {
+				verification: {
+					update: {
+						async before() {
+							const run = interleave;
+							interleave = undefined;
+							await run?.();
+						},
+					},
+				},
+			},
+			plugins: [
+				emailOTP({
+					resendStrategy: "reuse",
+					generateOTP: () => codes.shift(),
+					async sendVerificationOTP({ otp }) {
+						delivered.push(otp);
+					},
+				}),
+			],
+		});
+		const body = { email: testUser.email, type: "sign-in" as const };
+		await auth.api.sendVerificationOTP({ body });
+		const resendWith = async (request: () => Promise<unknown>) => {
+			interleave = request;
+			await auth.api.sendVerificationOTP({ body });
+		};
+		const check = (otp: string) =>
+			auth.api.checkVerificationOTP({
+				body: { ...body, otp },
+				asResponse: true,
+			});
+		return { auth, body, delivered, resendWith, check };
+	}
+
+	it("sends a code that verifies when another send replaces the reused code before its expiry is extended", async () => {
+		const { auth, body, delivered, resendWith, check } =
+			await reuseWithInterleavedRequest(["111111", "222222", "333333"]);
+
+		await resendWith(async () => {
+			const ctx = await auth.$context;
+			await ctx.internalAdapter.deleteVerificationByIdentifier(
+				`sign-in-otp-${body.email}`,
+			);
+			await auth.api.sendVerificationOTP({ body });
+		});
+
+		expect(delivered).toEqual(["111111", "222222", "333333"]);
+		const res = await check("333333");
+		expect(res.status).toBe(200);
+	});
+
+	it("resends the reused code when a wrong guess lands before its expiry is extended", async () => {
+		const { delivered, resendWith, check } = await reuseWithInterleavedRequest([
+			"111111",
+		]);
+
+		await resendWith(() => check("999999"));
+
+		expect(delivered).toEqual(["111111", "111111"]);
+		const res = await check("111111");
+		expect(res.status).toBe(200);
+	});
 });
 
 describe("email-otp verify-email cookie cache isolation", async () => {

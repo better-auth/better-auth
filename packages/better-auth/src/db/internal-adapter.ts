@@ -2188,8 +2188,8 @@ export const createInternalAdapter = (
 				secondaryStorage
 					? {
 							executeMainFn: true,
-							async onUpdated(updated) {
-								await writeCache(updated);
+							async onUpdated(written) {
+								await writeCache(written);
 							},
 						}
 					: undefined,

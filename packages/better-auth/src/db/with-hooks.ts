@@ -157,7 +157,7 @@ export function getWithHooks(
 					fn?: (data: Record<string, any>) => void | Promise<any>;
 					executeMainFn?: boolean;
 					/** Runs after a successful update and before the `update.after` hooks. */
-					onUpdated?: (updated: T) => Promise<void>;
+					onUpdated?: (data: Partial<T>) => Promise<void>;
 			  }
 			| undefined,
 		validateWrite?: UserWriteOptions["validateWrite"],
@@ -237,7 +237,7 @@ export function getWithHooks(
 		let onUpdatedError: { error: unknown } | undefined;
 		if (customUpdateFn?.onUpdated) {
 			try {
-				await customUpdateFn.onUpdated(updated);
+				await customUpdateFn.onUpdated(actualData);
 			} catch (error) {
 				onUpdatedError = { error };
 			}
