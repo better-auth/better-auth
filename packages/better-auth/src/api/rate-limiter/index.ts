@@ -410,8 +410,16 @@ async function resolveRateLimitConfig(req: Request, ctx: AuthContext) {
  * check-and-increment happens here in the request phase; there is no separate
  * response-phase write-back, so concurrent requests cannot all pass a stale
  * read before any increment lands.
+ *
+ * Returns a 429 `Response` when the limit is exceeded, or `undefined` when
+ * the request is allowed or rate limiting does not apply.
+ *
+ * @internal Shared by Better Auth packages; not a supported public API.
  */
-export async function onRequestRateLimit(req: Request, ctx: AuthContext) {
+export async function onRequestRateLimit(
+	req: Request,
+	ctx: AuthContext,
+): Promise<Response | undefined> {
 	if (!ctx.rateLimit.enabled) {
 		return;
 	}

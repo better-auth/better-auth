@@ -4,6 +4,7 @@ import { getCurrentAdapter } from "@better-auth/core/context";
 import { whereOperators } from "@better-auth/core/db/adapter";
 import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
@@ -297,7 +298,12 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				});
 			}
 
-			return ctx.json(createdMember);
+			return ctx.json(
+				filterOutputFields(
+					createdMember,
+					option?.schema?.member?.additionalFields,
+				),
+			);
 		},
 	);
 };
@@ -533,7 +539,10 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 			}
 
 			return ctx.json({
-				member: toBeRemovedMember,
+				member: filterOutputFields(
+					toBeRemovedMember,
+					options?.schema?.member?.additionalFields,
+				),
 			});
 		},
 	);
@@ -848,7 +857,12 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 						});
 					}
 
-					return ctx.json(updatedMember);
+					return ctx.json(
+						filterOutputFields(
+							updatedMember,
+							option?.schema?.member?.additionalFields,
+						),
+					);
 				}
 			}
 
@@ -873,7 +887,12 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 				});
 			}
 
-			return ctx.json(updatedMember);
+			return ctx.json(
+				filterOutputFields(
+					updatedMember,
+					option?.schema?.member?.additionalFields,
+				),
+			);
 		},
 	);
 
@@ -937,7 +956,9 @@ export const getActiveMember = <O extends OrganizationOptions>(options: O) =>
 					ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
 				);
 			}
-			return ctx.json(member);
+			return ctx.json(
+				filterOutputFields(member, options?.schema?.member?.additionalFields),
+			);
 		},
 	);
 
@@ -1032,7 +1053,9 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 				ctx,
 				session,
 			);
-			return ctx.json(member);
+			return ctx.json(
+				filterOutputFields(member, options?.schema?.member?.additionalFields),
+			);
 		},
 	);
 
@@ -1171,7 +1194,9 @@ export const listMembers = <O extends OrganizationOptions>(options: O) =>
 					: undefined,
 			});
 			return ctx.json({
-				members,
+				members: members.map((member) =>
+					filterOutputFields(member, options?.schema?.member?.additionalFields),
+				),
 				total,
 			});
 		},
@@ -1248,9 +1273,12 @@ export const getActiveMemberRole = <O extends OrganizationOptions>(
 				);
 			}
 			if (!ctx.query?.userId) {
-				return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>({
-					role: isMember.role,
-				});
+				return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>(
+					filterOutputFields(
+						{ role: isMember.role },
+						options?.schema?.member?.additionalFields,
+					),
+				);
 			}
 			const userIdToGetRole = ctx.query?.userId;
 			const member = await adapter.findMemberByOrgId({
@@ -1264,8 +1292,11 @@ export const getActiveMemberRole = <O extends OrganizationOptions>(
 				);
 			}
 
-			return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>({
-				role: member.role,
-			});
+			return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>(
+				filterOutputFields(
+					{ role: member.role },
+					options?.schema?.member?.additionalFields,
+				),
+			);
 		},
 	);
