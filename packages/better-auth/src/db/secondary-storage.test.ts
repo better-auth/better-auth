@@ -365,6 +365,74 @@ describe("secondary storage - session cache consistency", () => {
 		},
 	);
 
+	it("keeps distinct tokens for the same instant when storage revives dates", async () => {
+		const store = new Map<string, unknown>();
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createParsedSecondaryStorage(store),
+		});
+		const { adapter, internalAdapter } = await auth.$context;
+		const { user } = (await internalAdapter.findUserByEmail(testUser.email))!;
+		const first = "2025-01-02T03:04:05Z";
+		const second = "2025-01-02T03:04:05.000Z";
+		const index = `active-sessions-${user.id}`;
+		store.clear();
+		await runWithTransaction(adapter, () =>
+			internalAdapter.createSession(user.id, false, { token: first }, true),
+		);
+		await internalAdapter.createSession(
+			user.id,
+			false,
+			{ token: second },
+			true,
+		);
+
+		expect(store.get(index)).toEqual([
+			expect.objectContaining({ token: new Date(first) }),
+			expect.objectContaining({ token: new Date(second) }),
+		]);
+		const listTokens = async () =>
+			(await internalAdapter.listSessions(user.id)).map(({ token }) => token);
+		expect((await listTokens()).sort()).toEqual([second, first]);
+		expect(
+			await internalAdapter.updateSession(first, { userAgent: "updated" }),
+		).toMatchObject({ token: first, userAgent: "updated" });
+		expect((await listTokens()).sort()).toEqual([second, first]);
+
+		await internalAdapter.deleteSession(first);
+		expect(store.has(first)).toBe(false);
+		expect(await listTokens()).toEqual([second]);
+		await internalAdapter.deleteUserSessions(user.id);
+		expect(store.has(second)).toBe(false);
+		expect(store.has(index)).toBe(false);
+	});
+
+	it("does not infer a literal token from an older date-only record or index", async () => {
+		const store = new Map<string, unknown>();
+		const { auth, testUser } = await getTestInstance({
+			secondaryStorage: createParsedSecondaryStorage(store),
+		});
+		const { internalAdapter } = await auth.$context;
+		const { user } = (await internalAdapter.findUserByEmail(testUser.email))!;
+		const token = "2025-01-02T03:04:05.000Z";
+		const session = await internalAdapter.createSession(
+			user.id,
+			false,
+			{ token },
+			true,
+		);
+		const index = `active-sessions-${user.id}`;
+		store.set(index, [
+			{ token: new Date(token), expiresAt: session.expiresAt.getTime() },
+		]);
+		expect(await internalAdapter.findSession(token)).toMatchObject({
+			session: { token },
+		});
+		expect(await internalAdapter.listSessions(user.id)).toEqual([]);
+
+		store.set(token, { session: { ...session, token: new Date(token) }, user });
+		expect(await internalAdapter.findSession(token)).toBeNull();
+	});
+
 	it("restores cached timestamps with UTC offsets for session updates and their hooks", async () => {
 		const after = vi.fn();
 		const store = new Map<string, string>();

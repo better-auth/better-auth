@@ -85,18 +85,51 @@ type CachedSession = {
 	revocation?: RevocationGeneration | null;
 };
 
+type StoredSession = CachedSession & {
+	ownerKey?: unknown;
+	tokenKey?: unknown;
+};
+
+const ISO_DATE_PREFIX = /^\d{4}-\d{2}-\d{2}T/;
 const CACHED_OWNER_PREFIX = "user:";
+const CACHED_TOKEN_PREFIX = "token:";
+
+// Date-reviving stores can collapse distinct strings to the same instant.
+// Keep the literal spelling in both the record and its index entry.
+function cachedTokenKey(token: string) {
+	return ISO_DATE_PREFIX.test(token) ? CACHED_TOKEN_PREFIX + token : undefined;
+}
+
+function readStoredToken(value: unknown, tokenKey: unknown): string | null {
+	if (typeof value === "string") {
+		return tokenKey === undefined || tokenKey === CACHED_TOKEN_PREFIX + value
+			? value
+			: null;
+	}
+	if (
+		!(value instanceof Date) ||
+		typeof tokenKey !== "string" ||
+		!tokenKey.startsWith(CACHED_TOKEN_PREFIX)
+	)
+		return null;
+	const token = tokenKey.slice(CACHED_TOKEN_PREFIX.length);
+	return ISO_DATE_PREFIX.test(token) && Date.parse(token) === value.getTime()
+		? token
+		: null;
+}
 
 function serializeCachedSession(cached: CachedSession) {
-	const { userId } = cached.session;
-	if (!/^\d{4}-\d{2}-\d{2}T/.test(userId)) return JSON.stringify(cached);
-
-	// Some stores revive dates before returning the record. Keep the exact
-	// spelling outside the fields they convert, including during staging.
+	const { userId, token } = cached.session;
+	const ownerKey = ISO_DATE_PREFIX.test(userId)
+		? CACHED_OWNER_PREFIX + userId
+		: undefined;
+	const tokenKey = cachedTokenKey(token);
+	if (!ownerKey && !tokenKey) return JSON.stringify(cached);
 	return JSON.stringify({
 		...cached,
-		user: cached.user?.id === userId ? cached.user : null,
-		ownerKey: CACHED_OWNER_PREFIX + userId,
+		user: ownerKey && cached.user?.id !== userId ? null : cached.user,
+		ownerKey,
+		tokenKey,
 	});
 }
 
@@ -256,17 +289,21 @@ export const createInternalAdapter = (
 		raw: unknown,
 		token: string,
 	): Promise<CachedSession | null> {
-		const cached = safeJSONParse<CachedSession & { ownerKey?: unknown }>(raw);
+		const cached = safeJSONParse<StoredSession>(raw);
 		if (!cached?.session) return null;
 		const id: unknown = cached.session.userId;
-		if (cached.session.token === token && !(id instanceof Date)) return cached;
+		if (
+			cached.session.token === token &&
+			cached.tokenKey === undefined &&
+			!(id instanceof Date)
+		)
+			return cached;
 
 		const stored = (
 			typeof raw === "string" ? JSON.parse(raw) : raw
-		) as CachedSession;
-		// Check the literal token before restoring it. A date alone cannot
-		// distinguish two tokens that represent the same instant.
-		if (stored.session.token !== token) return null;
+		) as StoredSession;
+		if (readStoredToken(stored.session.token, stored.tokenKey) !== token)
+			return null;
 		cached.session.token = token;
 		if (!(id instanceof Date)) return cached;
 
@@ -374,11 +411,14 @@ export const createInternalAdapter = (
 				return [];
 			}
 		}
-		return Array.isArray(activeSessions)
-			? activeSessions.filter(
-					(reference) => typeof reference?.token === "string",
-				)
-			: [];
+		if (!Array.isArray(activeSessions)) return [];
+		const references: ActiveSessionReference[] = [];
+		for (const reference of activeSessions) {
+			const token = readStoredToken(reference?.token, reference?.tokenKey);
+			if (token !== null)
+				references.push({ token, expiresAt: reference.expiresAt });
+		}
+		return references;
 	}
 
 	async function setActiveSessionReferences(
@@ -387,9 +427,12 @@ export const createInternalAdapter = (
 		now: number,
 	) {
 		if (!secondaryStorage) return;
-		const sorted = [...sessionReferences].sort(
-			(a, b) => a.expiresAt - b.expiresAt,
-		);
+		const sorted = sessionReferences
+			.map((reference) => {
+				const tokenKey = cachedTokenKey(reference.token);
+				return tokenKey ? { ...reference, tokenKey } : reference;
+			})
+			.sort((a, b) => a.expiresAt - b.expiresAt);
 		const ttl = getSessionTTLSeconds(sorted.at(-1)?.expiresAt ?? 0, now);
 		if (ttl > 0) {
 			await secondaryStorage.set(
