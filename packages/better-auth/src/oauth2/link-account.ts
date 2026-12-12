@@ -891,6 +891,7 @@ export async function handleOAuthUserInfo(
 				) {
 					return persistenceFenceFailure();
 				}
+				user = promotedUser ?? user;
 			}
 
 			if (
@@ -1033,6 +1034,7 @@ export async function handleOAuthUserInfo(
 				) {
 					return persistenceFenceFailure();
 				}
+				user = promotedUser ?? user;
 			}
 		}
 		if (
