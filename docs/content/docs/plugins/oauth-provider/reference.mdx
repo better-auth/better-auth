@@ -216,15 +216,7 @@ Enables `POST /oauth2/client/rotate-keys`. Startup fails on the memory adapter o
 
 `resources` <span className="opacity-70">`Array<string | OAuthResourceInput>`</span>
 
-Protected resources seeded into `oauthResource` at startup. See [Resources](/docs/plugins/oauth-provider/tokens#resources).
-
-`resourceSeedMode` <span className="opacity-70">`"insertOnly" | "merge" | "overwrite"`</span>
-
-How seeding treats existing rows: skip them, update only the configured fields, or replace them. Defaults to `"insertOnly"`.
-
-`resourceSeedScope` <span className="opacity-70">`"adapter" | "process"`</span>
-
-How long a finished seed is remembered. `"adapter"` (default) remembers it per database adapter. `"process"` remembers each seeded entry for the life of the process, for apps that build Better Auth per request, such as on Cloudflare Workers. Use `"process"` only when every instance in the process uses the same database.
+Protected resources read from plugin config on each request and combined with any stored `oauthResource` rows. Explicit fields override stored values, and omitted fields stay editable through the admin endpoints. An entry that fails validation, such as an unsupported `accessTokenFormat` or an identifier your `identifierValidator` rejects, resolves as not found and does not fall back to its stored row. See [Resources](/docs/plugins/oauth-provider/tokens#resources).
 
 `resourceDefaults` <span className="opacity-70">`{ accessTokenFormat? }`</span>
 
@@ -236,7 +228,7 @@ Requires a client to be linked to every `resource` it requests ([RFC 8707 §2](h
 
 `cachedResources` <span className="opacity-70">`Set<string>`</span>
 
-Resource identifiers to cache. Writes through the admin endpoints invalidate the cache.
+Resource identifiers whose found `oauthResource` rows are cached per database adapter. Misses are not cached, so a resource created on another instance becomes visible on the next lookup. Writes through the admin endpoints and placeholder inserts invalidate the cache only in the process that made the write; other instances keep serving their cached row until they restart, and configured fields from `resources` are combined after the cache lookup.
 
 `identifierValidator` <span className="opacity-70">`(identifier) => Awaitable<boolean>`</span>
 
@@ -933,6 +925,7 @@ export const oauthResourceTableFields = [
   { name: "customClaims", type: "json", description: "Claims added to access tokens. Reserved names are stripped.", isOptional: true },
   { name: "dpopBoundAccessTokensRequired", type: "boolean", description: "Whether access tokens must be DPoP-bound. Defaults to `false`.", isOptional: true },
   { name: "disabled", type: "boolean", description: "Stops new issuance. Existing tokens verify until they expire. Defaults to `false`.", isOptional: true },
+  { name: "configManaged", type: "boolean", description: "True for placeholder rows created automatically for configured `resources` entries. Removing the entry disables the row until it is deleted. Setting `disabled: false` on it through `adminUpdateOAuthResource` re-enables it, clears this flag, and hands the row over to admin management. Defaults to `false`.", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time", isOptional: true },
   { name: "updatedAt", type: "Date", description: "Last update time", isOptional: true },
   { name: "policyVersion", type: "number", description: "Storage format of `allowedScopes`. Defaults to `1`; 1.8 records `2` on every write of `allowedScopes`.", isOptional: true },

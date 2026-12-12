@@ -89,6 +89,11 @@ describe("oauth provider schema", () => {
 
 		// Lifecycle + extensibility seams
 		expect(requireField("disabled").defaultValue).toBe(false);
+		expect(requireField("configManaged")).toMatchObject({
+			type: "boolean",
+			required: false,
+			defaultValue: false,
+		});
 		expect(requireField("policyVersion").defaultValue).toBe(1);
 		expect(resource.fields.metadata).toBeDefined();
 	});

@@ -32,7 +32,7 @@ const oauthOpts = {
 };
 
 const { oauthProvider } = await oauthModPromise;
-const { resolveResourcePolicy, RESOURCE_POLICY_VERSION } =
+const { ensureResourceRow, resolveResourcePolicy, RESOURCE_POLICY_VERSION } =
 	await resourcesModPromise;
 const { adminCreateOAuthResource, adminUpdateOAuthResource } =
 	await adminModPromise;
@@ -43,7 +43,8 @@ const scopeBetterAuthOptions: BetterAuthOptions = {
 };
 
 /**
- * Acceptance test suite for issue #11725 Part 1: storable `allowedScopes` contract.
+ * Acceptance test suite for issue #11725: storable `allowedScopes` contract
+ * and config-at-read placeholder creation.
  *
  * @see https://github.com/better-auth/better-auth/issues/11725
  */
@@ -51,21 +52,18 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 	"oauth-resource-scope",
 	{},
 	({ adapter, getAuth }) => ({
-		"seeds a configured resource that omits allowedScopes as [] and resolves without restriction":
+		"leaves oauthResource empty at boot, resolves without restriction, and stores a placeholder with [] at version 2":
 			{
 				migrateBetterAuth: scopeBetterAuthOptions,
 				async test() {
 					const auth = await getAuth();
 					const ctx = await auth.$context;
 
-					const row = (await adapter.findOne<OAuthResourceRecord>({
+					const rowBeforeLink = (await adapter.findOne<OAuthResourceRecord>({
 						model: "oauthResource",
 						where: [{ field: "identifier", value: identifier }],
 					})) as OAuthResourceRecord | null;
-
-					expect(row).not.toBeNull();
-					expect(row?.allowedScopes).toEqual([]);
-					expect(row?.policyVersion).toBe(RESOURCE_POLICY_VERSION);
+					expect(rowBeforeLink).toBeNull();
 
 					const policy = await resolveResourcePolicy(
 						{
@@ -81,6 +79,25 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 					);
 					expect(policy.effectiveScopes).toEqual(["read", "write"]);
 					expect(policy.audienceClaim).toBe(identifier);
+
+					await ensureResourceRow(
+						{
+							context: ctx,
+							body: {},
+						} as never,
+						oauthOpts,
+						identifier,
+					);
+
+					const rowAfterLink = (await adapter.findOne<OAuthResourceRecord>({
+						model: "oauthResource",
+						where: [{ field: "identifier", value: identifier }],
+					})) as OAuthResourceRecord | null;
+
+					expect(rowAfterLink).not.toBeNull();
+					expect(rowAfterLink?.allowedScopes).toEqual([]);
+					expect(rowAfterLink?.policyVersion).toBe(RESOURCE_POLICY_VERSION);
+					expect(rowAfterLink?.configManaged).toBe(true);
 				},
 			},
 		"rejects allowedScopes: [] in config and admin schemas": {

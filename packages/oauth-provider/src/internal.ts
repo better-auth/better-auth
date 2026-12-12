@@ -24,7 +24,7 @@ export {
 	registerClientMetadataDocument,
 	resolveMetadataDocumentClientLists,
 } from "./register";
-export { resolveResourcePolicy } from "./resources";
+export { getResource, resolveResourcePolicy } from "./resources";
 export {
 	assertConsentStillCovers,
 	BASIC_CHALLENGE,

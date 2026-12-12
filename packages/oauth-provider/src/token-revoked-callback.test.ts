@@ -197,18 +197,9 @@ async function isActive(
  */
 async function createResourceServer(server: TestServer) {
 	const resourceServer = await server.createClient();
-	const ctx = await server.auth.$context;
-	await ctx.adapter.create<{
-		clientId: string;
-		resourceId: string;
-		createdAt: Date;
-	}>({
-		model: "oauthClientResource",
-		data: {
-			clientId: resourceServer.client_id,
-			resourceId: resource,
-			createdAt: new Date(),
-		},
+	await server.auth.api.adminLinkClientResource({
+		params: { identifier: resource, client_id: resourceServer.client_id },
+		headers: server.headers,
 	});
 	return resourceServer;
 }
@@ -620,13 +611,16 @@ describe("oauth-provider - onTokenRevoked for causes it does not report", () => 
 	});
 
 	it("does not report the tokens of a deleted resource", async () => {
-		const server = await setup();
+		const server = await setup({ resources: [] });
+		await server.auth.api.adminCreateOAuthResource({
+			body: { identifier: resource },
+			headers: server.headers,
+		});
 		const tokens = await authorize(server, { offline: false });
 		expect(await isActive(server, tokens.access_token)).toBe(true);
-		const ctx = await server.auth.$context;
-		await ctx.adapter.delete({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: resource }],
+		await server.auth.api.adminDeleteOAuthResource({
+			params: { identifier: resource },
+			headers: server.headers,
 		});
 
 		expect(await isActive(server, tokens.access_token)).toBe(false);

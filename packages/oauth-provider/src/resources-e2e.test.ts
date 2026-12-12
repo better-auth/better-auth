@@ -5,7 +5,6 @@
  * row → introspection / refresh / verifier) rather than just helper
  * return values.
  */
-import type { AuthContext } from "@better-auth/core";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import { createAuthorizationURL } from "better-auth/oauth2";
@@ -15,12 +14,7 @@ import { decodeJwt, decodeProtectedHeader } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
-import {
-	invalidateResourceCache,
-	resetSeedStateForTests,
-	resolveResourcePolicy,
-	seedResourcesOnce,
-} from "./resources";
+import { getResource, resolveResourcePolicy } from "./resources";
 import type {
 	OAuthOptions,
 	OAuthRefreshToken,
@@ -31,8 +25,7 @@ import type { OAuthClient } from "./types/oauth";
 
 /**
  * Boots an in-memory better-auth instance with the oauth-provider plugin and
- * (when not disabled by callers) the jwt plugin. Pre-seeds resource rows so
- * tests don't have to deal with the lazy seeding semantics directly.
+ * (when not disabled by callers) the jwt plugin.
  */
 const bootProvider = async (options: Partial<OAuthOptions<Scope[]>> = {}) => {
 	const opts = {
@@ -47,9 +40,7 @@ const bootProvider = async (options: Partial<OAuthOptions<Scope[]>> = {}) => {
 	const instance = await getTestInstance({
 		plugins: [jwt(), oauthProvider(opts)],
 	});
-	resetSeedStateForTests();
 	const ctx = await instance.auth.$context;
-	await seedResourcesOnce(ctx as unknown as AuthContext, opts);
 	return { ...instance, ctx, opts };
 };
 
@@ -70,12 +61,6 @@ const fakeEndpointCtx = (
 const bootCodeFlowHarness = async (
 	options: Partial<OAuthOptions<Scope[]>> = {},
 ) => {
-	// Module-level resource cache + seed-completion flag persist across tests
-	// in this file. Reset both before each harness boot so a stale cached row
-	// from an earlier test doesn't leak into a fresh instance.
-	resetSeedStateForTests();
-	invalidateResourceCache();
-
 	const authServerBaseUrl = "http://localhost:3000";
 	const rpBaseUrl = "https://rp.example.com";
 	const providerId = "test";
@@ -96,10 +81,6 @@ const bootCodeFlowHarness = async (
 		baseURL: authServerBaseUrl,
 		plugins: [jwt({ jwt: { issuer: authServerBaseUrl } }), oauthProvider(opts)],
 	});
-	// Force the seed to run now (lazy-seed normally defers until first resource
-	// access, which is after migrations have run).
-	const seedCtx = await auth.$context;
-	await seedResourcesOnce(seedCtx as unknown as AuthContext, opts);
 
 	const { headers } = await signInWithTestUser();
 	const client = createAuthClient({
@@ -290,13 +271,15 @@ describe("introspection accepts entity-issued JWTs and rejects deleted-resource 
 	});
 
 	it("hard-rejects a JWT whose resource row was deleted (introspection inactive)", async () => {
-		// Contract: deleting an resource row implicitly revokes outstanding
+		// Contract: deleting a stored resource row implicitly revokes outstanding
 		// tokens. Introspection returns active=false (RFC 7662 §2.2 — stable
 		// failure mode), enabling RS-side immediate enforcement without per-
 		// token revocation calls.
 		const validResource = "https://api.example.com/bug-1-delete";
-		const harness = await bootCodeFlowHarness({
-			resources: [validResource],
+		const harness = await bootCodeFlowHarness();
+		await harness.auth.api.adminCreateOAuthResource({
+			body: { identifier: validResource },
+			headers: harness.headers,
 		});
 		const result = await harness.runCodeFlow({
 			authorizeResource: validResource,
@@ -321,11 +304,9 @@ describe("introspection accepts entity-issued JWTs and rejects deleted-resource 
 		);
 		expect(beforeDelete.data?.active).toBe(true);
 
-		// Delete the resource row directly to simulate admin DELETE.
-		const ctx = await harness.auth.$context;
-		await ctx.adapter.delete({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: validResource }],
+		await harness.auth.api.adminDeleteOAuthResource({
+			params: { identifier: validResource },
+			headers: harness.headers,
 		});
 
 		const afterDelete = await harness.client.oauth2.introspect(
@@ -346,7 +327,7 @@ describe("introspection accepts entity-issued JWTs and rejects deleted-resource 
 	});
 
 	it("continues to verify a JWT whose resource row was disabled (block new issuance only)", async () => {
-		// Lifecycle contract (schema.ts comment on `disabled`): disabling an
+		// Lifecycle contract (schema.ts comment on `disabled`): disabling a
 		// resource blocks NEW issuance but existing tokens continue to verify
 		// until their natural expiry. Only deletion hard-rejects existing
 		// tokens. This test pins the contract so the row-existence vs.
@@ -361,11 +342,10 @@ describe("introspection accepts entity-issued JWTs and rejects deleted-resource 
 		});
 		const accessToken = result.tokens!.data!.access_token!;
 
-		const ctx = await harness.auth.$context;
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: validResource }],
-			update: { disabled: true },
+		await harness.auth.api.adminUpdateOAuthResource({
+			params: { identifier: validResource },
+			body: { disabled: true },
+			headers: harness.headers,
 		});
 
 		const introspection = await harness.client.oauth2.introspect(
@@ -394,11 +374,10 @@ describe("introspection accepts entity-issued JWTs and rejects deleted-resource 
 			resources: [resourceIdentifier],
 		});
 
-		const ctx = await harness.auth.$context;
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: resourceIdentifier }],
-			update: { disabled: true },
+		await harness.auth.api.adminUpdateOAuthResource({
+			params: { identifier: resourceIdentifier },
+			body: { disabled: true },
+			headers: harness.headers,
 		});
 
 		const result = await harness.runCodeFlow({
@@ -408,6 +387,103 @@ describe("introspection accepts entity-issued JWTs and rejects deleted-resource 
 		// authorize-time validation rejects → redirect with error, no code.
 		expect(result.code).toBeNull();
 		expect(result.redirected).toMatch(/invalid_target/);
+	});
+
+	it("disables a linked placeholder when removed from config, keeps existing token active until admin delete", async () => {
+		const resourceIdentifier = "https://api.example.com/removed-config-e2e";
+		const configuredResources: Array<{
+			identifier: string;
+			allowedScopes?: string[];
+		}> = [
+			{ identifier: resourceIdentifier, allowedScopes: ["openid", "profile"] },
+		];
+		const harness = await bootCodeFlowHarness({
+			resources: configuredResources,
+		});
+
+		// Link the client so a configManaged placeholder row is persisted.
+		await harness.auth.api.adminLinkClientResource({
+			params: {
+				identifier: resourceIdentifier,
+				client_id: harness.oauthClient.client_id!,
+			},
+			headers: harness.headers,
+		});
+
+		// Issue an access token while the entry is configured.
+		const issued = await harness.runCodeFlow({
+			authorizeResource: resourceIdentifier,
+			tokenResource: resourceIdentifier,
+			scopes: ["openid", "profile"],
+		});
+		const accessToken = issued.tokens?.data?.access_token;
+		expect(accessToken).toBeDefined();
+
+		// Remove the entry from plugin `resources`.
+		configuredResources.length = 0;
+
+		// New issuance fails with invalid_target for both allowed and other scopes.
+		const blockedRead = await harness.runCodeFlow({
+			authorizeResource: resourceIdentifier,
+			tokenResource: resourceIdentifier,
+			scopes: ["openid", "profile"],
+		});
+		expect(blockedRead.code).toBeNull();
+		expect(blockedRead.redirected).toMatch(/invalid_target/);
+
+		const blockedWrite = await harness.runCodeFlow({
+			authorizeResource: resourceIdentifier,
+			tokenResource: resourceIdentifier,
+			scopes: ["openid", "email"],
+		});
+		expect(blockedWrite.code).toBeNull();
+		expect(blockedWrite.redirected).toMatch(/invalid_target/);
+
+		// Admin get shows disabled: true.
+		const fetched = (await harness.auth.api.adminGetOAuthResource({
+			params: { identifier: resourceIdentifier },
+			headers: harness.headers,
+		})) as OAuthResource;
+		expect(fetched.disabled).toBe(true);
+		expect(fetched.configManaged).toBe(true);
+
+		// Previously issued token still introspects active while row exists.
+		const beforeDelete = await harness.client.oauth2.introspect(
+			{
+				client_id: harness.oauthClient.client_id,
+				client_secret: harness.oauthClient.client_secret,
+				token: accessToken!,
+				token_type_hint: "access_token",
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+		expect(beforeDelete.data?.active).toBe(true);
+
+		// Admin delete works once removed from config and invalidates the token.
+		await harness.auth.api.adminDeleteOAuthResource({
+			params: { identifier: resourceIdentifier },
+			headers: harness.headers,
+		});
+		const afterDelete = await harness.client.oauth2.introspect(
+			{
+				client_id: harness.oauthClient.client_id,
+				client_secret: harness.oauthClient.client_secret,
+				token: accessToken!,
+				token_type_hint: "access_token",
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+		expect(afterDelete.data?.active).toBe(false);
 	});
 });
 
@@ -1006,9 +1082,6 @@ describe("JWT access tokens emit RFC 9068 §2.2.3 `client_id` claim", () => {
 				],
 			},
 		);
-		resetSeedStateForTests();
-		const ctx = await auth.$context;
-		await seedResourcesOnce(ctx as unknown as AuthContext, oauthOptions);
 		const { headers } = await signInWithTestUser();
 		const authClient = createAuthClient({
 			baseURL: authServerBaseUrl,
@@ -1093,16 +1166,14 @@ describe("JWT access tokens emit RFC 9068 §2.2.3 `client_id` claim", () => {
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// Identifier validation in the seed path
+// Identifier and policy validation at config read time
 // ────────────────────────────────────────────────────────────────────────────
-describe("seed path applies identifier validation and warns on failures", () => {
+describe("config read path applies identifier validation and warns on failures", () => {
 	let warnMessages: string[];
 	let warnSpy: ReturnType<typeof vi.spyOn>;
 
 	beforeEach(() => {
 		warnMessages = [];
-		// Tap @better-auth/core/env logger.warn so we can assert seed warns.
-		// (Better Auth's logger forwards to console.warn by default; tap that.)
 		warnSpy = vi
 			.spyOn(console, "warn")
 			.mockImplementation((...args: unknown[]) => {
@@ -1114,98 +1185,69 @@ describe("seed path applies identifier validation and warns on failures", () => 
 		warnSpy.mockRestore();
 	});
 
-	it("skips invalid identifiers without throwing during seed", async () => {
-		// "not a uri" fails URL parsing → checkIdentifier returns
-		// { ok: false }. The seed path should warn-and-skip, NOT crash init.
+	it("skips invalid identifiers without throwing", async () => {
 		const goodIdentifier = "https://api.example.com/bug-9-good";
-		const { ctx } = await bootProvider({
-			resources: [
-				goodIdentifier,
-				"not a uri", // invalid — must be skipped
-			],
+		const { ctx, opts } = await bootProvider({
+			resources: [goodIdentifier, "not a uri"],
 		});
-		// Good identifier seeded.
-		const goodRow = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: goodIdentifier }],
-		});
-		expect(goodRow?.identifier).toBe(goodIdentifier);
+		const good = await getResource(fakeEndpointCtx(ctx), opts, goodIdentifier);
+		expect(good?.identifier).toBe(goodIdentifier);
 
-		// Bad identifier NOT seeded.
-		const badRow = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: "not a uri" }],
-		});
-		expect(badRow).toBeNull();
+		const bad = await getResource(fakeEndpointCtx(ctx), opts, "not a uri");
+		expect(bad).toBeNull();
 	});
 
 	it("skips identifiers with URI fragments (RFC 8707 §2)", async () => {
 		const goodIdentifier = "https://api.example.com/bug-9-frag-good";
-		const { ctx } = await bootProvider({
-			resources: [
-				goodIdentifier,
-				"https://api.example.com/bug-9#fragment", // RFC 8707 §2 violation
-			],
+		const { ctx, opts } = await bootProvider({
+			resources: [goodIdentifier, "https://api.example.com/bug-9#fragment"],
 		});
-		const goodRow = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: goodIdentifier }],
-		});
-		expect(goodRow?.identifier).toBe(goodIdentifier);
+		const good = await getResource(fakeEndpointCtx(ctx), opts, goodIdentifier);
+		expect(good?.identifier).toBe(goodIdentifier);
 
-		const fragRow = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [
-				{
-					field: "identifier",
-					value: "https://api.example.com/bug-9#fragment",
-				},
-			],
-		});
-		expect(fragRow).toBeNull();
+		const frag = await getResource(
+			fakeEndpointCtx(ctx),
+			opts,
+			"https://api.example.com/bug-9#fragment",
+		);
+		expect(frag).toBeNull();
 	});
 
 	it("honors a custom identifierValidator that rejects entries", async () => {
 		const goodIdentifier = "https://allowed.example.com/bug-9";
 		const blockedIdentifier = "https://blocked.example.com/bug-9";
-		const { ctx } = await bootProvider({
+		const { ctx, opts } = await bootProvider({
 			identifierValidator: (id: string) => !id.includes("blocked.example.com"),
 			resources: [goodIdentifier, blockedIdentifier],
 		});
-		const goodRow = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: goodIdentifier }],
-		});
-		expect(goodRow?.identifier).toBe(goodIdentifier);
+		const good = await getResource(fakeEndpointCtx(ctx), opts, goodIdentifier);
+		expect(good?.identifier).toBe(goodIdentifier);
 
-		const blockedRow = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: blockedIdentifier }],
-		});
-		expect(blockedRow).toBeNull();
+		const blocked = await getResource(
+			fakeEndpointCtx(ctx),
+			opts,
+			blockedIdentifier,
+		);
+		expect(blocked).toBeNull();
 	});
 
-	it("strips unsupported signingAlgorithm values from seed config and warns", async () => {
-		// The admin-CRUD zod gate already rejects bad alg values at the
-		// endpoint. The seed path is its own surface — without runtime
-		// validation, a config typo would persist an alg the JWT plugin can't
-		// honor and surface only as an opaque jose error at sign time.
+	it("strips unsupported signingAlgorithm values from config and warns", async () => {
 		const resourceIdentifier = "https://api.example.com/bug-5-seed-alg";
-		const { ctx } = await bootProvider({
+		const { ctx, opts } = await bootProvider({
 			resources: [
 				{
 					identifier: resourceIdentifier,
-					// Intentionally bogus — must be stripped to null, not persisted.
 					signingAlgorithm: "HS256" as never,
 				},
 			],
 		});
-		const row = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: resourceIdentifier }],
-		});
-		expect(row?.identifier).toBe(resourceIdentifier);
-		expect(row?.signingAlgorithm).toBeNull();
+		const resolved = await getResource(
+			fakeEndpointCtx(ctx),
+			opts,
+			resourceIdentifier,
+		);
+		expect(resolved?.identifier).toBe(resourceIdentifier);
+		expect(resolved?.signingAlgorithm).toBeNull();
 		expect(
 			warnMessages.some(
 				(m) =>
@@ -1217,16 +1259,17 @@ describe("seed path applies identifier validation and warns on failures", () => 
 
 	it("skips a resource with an unsupported accessTokenFormat instead of issuing JWTs for it", async () => {
 		const resourceIdentifier = "https://api.example.com/seed-format";
-		const { ctx } = await bootProvider({
+		const { ctx, opts } = await bootProvider({
 			resources: [
 				{ identifier: resourceIdentifier, accessTokenFormat: "ref" as never },
 			],
 		});
-		const row = await ctx.adapter.findOne<OAuthResource>({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: resourceIdentifier }],
-		});
-		expect(row).toBeNull();
+		const resolved = await getResource(
+			fakeEndpointCtx(ctx),
+			opts,
+			resourceIdentifier,
+		);
+		expect(resolved).toBeNull();
 		expect(
 			warnMessages.some(
 				(m) =>

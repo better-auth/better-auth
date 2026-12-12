@@ -4,8 +4,12 @@ import { APIError, getSessionFromCtx } from "better-auth/api";
 import {
 	assertIdentifierValid,
 	buildResourceRow,
+	combineResource,
+	ensureResourceRow,
 	getResourceAllowedScopes,
 	invalidateResourceCache,
+	listConfiguredResources,
+	lookupConfiguredResource,
 	RESOURCE_POLICY_VERSION,
 } from "../resources";
 import type {
@@ -57,6 +61,7 @@ function toWireResource(row: OAuthResource): OAuthResource {
 	return {
 		...row,
 		allowedScopes: getResourceAllowedScopes(row),
+		configManaged: row.configManaged ?? false,
 	};
 }
 
@@ -75,6 +80,14 @@ export async function createResourceEndpoint(
 		});
 	}
 	await assertIdentifierValid(opts, input.identifier);
+
+	const configured = await lookupConfiguredResource(opts, input.identifier);
+	if (configured.status !== "missing") {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_request",
+			error_description: `resource ${input.identifier} is configured in plugin resources and cannot be created through the admin API`,
+		});
+	}
 
 	const now = new Date();
 	let created: OAuthResource;
@@ -101,7 +114,7 @@ export async function createResourceEndpoint(
 			error_description: `resource ${input.identifier} could not be created`,
 		});
 	}
-	invalidateResourceCache(created.identifier);
+	invalidateResourceCache(ctx.context.adapter, created.identifier);
 	return ctx.json(toWireResource(created), { status: 201 });
 }
 
@@ -111,11 +124,55 @@ export async function listResourcesEndpoint(
 ) {
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "list");
-	// TODO(#11725): include configured resources that have no row yet.
-	const rows = await ctx.context.adapter.findMany<OAuthResource>({
-		model: resourceModel(opts),
-	});
-	return ctx.json((rows ?? []).map(toWireResource));
+	const [rows, { valid: configuredEntries, invalid: invalidIdentifiers }] =
+		await Promise.all([
+			ctx.context.adapter.findMany<OAuthResource>({
+				model: resourceModel(opts),
+			}),
+			listConfiguredResources(opts),
+		]);
+	const configuredByIdentifier = new Map(
+		configuredEntries.map((entry) => [entry.identifier, entry]),
+	);
+	const seenIdentifiers = new Set<string>();
+	const combined: OAuthResource[] = [];
+	for (const row of rows ?? []) {
+		seenIdentifiers.add(row.identifier);
+		if (invalidIdentifiers.has(row.identifier)) continue;
+		const resolved = combineResource(
+			row,
+			configuredByIdentifier.get(row.identifier) ?? null,
+		);
+		if (resolved) combined.push(resolved);
+	}
+	// The unfiltered query is capped by the adapter's default limit, so look up
+	// configured identifiers it missed before treating them as config-only.
+	const unseen = configuredEntries.filter(
+		(entry) => !seenIdentifiers.has(entry.identifier),
+	);
+	const unseenRows = unseen.length
+		? await ctx.context.adapter.findMany<OAuthResource>({
+				model: resourceModel(opts),
+				where: [
+					{
+						field: "identifier",
+						operator: "in",
+						value: unseen.map((entry) => entry.identifier),
+					},
+				],
+			})
+		: [];
+	const unseenRowByIdentifier = new Map(
+		(unseenRows ?? []).map((row) => [row.identifier, row]),
+	);
+	for (const entry of unseen) {
+		const resolved = combineResource(
+			unseenRowByIdentifier.get(entry.identifier) ?? null,
+			entry,
+		);
+		if (resolved) combined.push(resolved);
+	}
+	return ctx.json(combined.map(toWireResource));
 }
 
 export async function getResourceByIdentifierEndpoint(
@@ -125,17 +182,27 @@ export async function getResourceByIdentifierEndpoint(
 	const identifier = decodePathParam(ctx.params.identifier);
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "read", identifier);
-	const row = await ctx.context.adapter.findOne<OAuthResource>({
-		model: resourceModel(opts),
-		where: [{ field: "identifier", value: identifier }],
-	});
-	if (!row) {
+	const [row, configured] = await Promise.all([
+		ctx.context.adapter.findOne<OAuthResource>({
+			model: resourceModel(opts),
+			where: [{ field: "identifier", value: identifier }],
+		}),
+		lookupConfiguredResource(opts, identifier),
+	]);
+	const combined =
+		configured.status === "invalid"
+			? null
+			: combineResource(
+					row ?? null,
+					configured.status === "valid" ? configured.entry : null,
+				);
+	if (!combined) {
 		throw new APIError("NOT_FOUND", {
 			error: "not_found",
 			error_description: `resource ${identifier} not found`,
 		});
 	}
-	return ctx.json(toWireResource(row));
+	return ctx.json(toWireResource(combined));
 }
 
 export async function updateResourceEndpoint(
@@ -149,21 +216,7 @@ export async function updateResourceEndpoint(
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "update", identifier);
 
-	const existing = await ctx.context.adapter.findOne<OAuthResource>({
-		model: resourceModel(opts),
-		where: [{ field: "identifier", value: identifier }],
-	});
-	if (!existing) {
-		throw new APIError("NOT_FOUND", {
-			error: "not_found",
-			error_description: `resource ${identifier} not found`,
-		});
-	}
-
-	// Build a minimal PATCH payload — only fields explicitly present in the
-	// request body are touched. Identifier is immutable (it's the key).
-	const update: Record<string, unknown> = { updatedAt: new Date() };
-	const allowed: Array<keyof OAuthResourceInput> = [
+	const allowed: Array<Exclude<keyof OAuthResourceInput, "identifier">> = [
 		"name",
 		"accessTokenTtl",
 		"refreshTokenTtl",
@@ -176,15 +229,51 @@ export async function updateResourceEndpoint(
 		"disabled",
 		"metadata",
 	];
+	const configured = await lookupConfiguredResource(opts, identifier);
+	const configuredEntry =
+		configured.status === "valid" ? configured.entry : null;
+	if (configuredEntry) {
+		const conflictingFields = allowed.filter(
+			(key) =>
+				Object.hasOwn(ctx.body, key) &&
+				ctx.body[key] !== undefined &&
+				configuredEntry[key] !== undefined,
+		);
+		if (conflictingFields.length > 0) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_request",
+				error_description: `cannot update ${conflictingFields.join(", ")} for resource ${identifier} because these fields are configured in plugin resources`,
+			});
+		}
+	}
+
+	const existing = await ensureResourceRow(ctx, opts, identifier);
+	if (!existing) {
+		throw new APIError("NOT_FOUND", {
+			error: "not_found",
+			error_description: `resource ${identifier} not found`,
+		});
+	}
+
+	// Build a minimal PATCH payload — only fields explicitly present in the
+	// request body are touched. Identifier is immutable (it's the key).
+	const update: Record<string, unknown> = { updatedAt: new Date() };
 	for (const key of allowed) {
 		if (!Object.hasOwn(ctx.body, key)) continue;
+		if (ctx.body[key] === undefined) continue;
 		if (key === "allowedScopes") {
-			if (ctx.body.allowedScopes === undefined) continue;
 			update[key] = ctx.body.allowedScopes ?? [];
 			update.policyVersion = RESOURCE_POLICY_VERSION;
 			continue;
 		}
 		update[key] = ctx.body[key];
+	}
+	if (
+		configured.status === "missing" &&
+		existing.configManaged === true &&
+		ctx.body.disabled === false
+	) {
+		update.configManaged = false;
 	}
 
 	await ctx.context.adapter.update<OAuthResource>({
@@ -192,7 +281,7 @@ export async function updateResourceEndpoint(
 		where: [{ field: "identifier", value: identifier }],
 		update,
 	});
-	invalidateResourceCache(identifier);
+	invalidateResourceCache(ctx.context.adapter, identifier);
 	// `adapter.update` may return `null` or non-fresh data (see the Adapter
 	// contract). Re-fetch the row so the response always reflects what was
 	// persisted rather than serializing a `null` body for a row that exists.
@@ -208,7 +297,7 @@ export async function updateResourceEndpoint(
 			error_description: `resource ${identifier} not found`,
 		});
 	}
-	return ctx.json(toWireResource(refreshed));
+	return ctx.json(toWireResource(combineResource(refreshed, configuredEntry)!));
 }
 
 export async function deleteResourceEndpoint(
@@ -218,6 +307,14 @@ export async function deleteResourceEndpoint(
 	const identifier = decodePathParam(ctx.params.identifier);
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "delete", identifier);
+
+	const configured = await lookupConfiguredResource(opts, identifier);
+	if (configured.status !== "missing") {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_request",
+			error_description: `resource ${identifier} is configured in plugin resources and cannot be deleted; remove it from resources first, or set disabled: true`,
+		});
+	}
 
 	// Verify the row exists so we can return a clean 404 (vs. an opaque
 	// "0 rows affected" result from the adapter).
@@ -239,7 +336,7 @@ export async function deleteResourceEndpoint(
 	// Hard-invalidate the cache on delete — RFC open question §1 says
 	// existing tokens for a deleted resource should be cascade-rejected on
 	// next verify, which depends on `getResource` returning null promptly.
-	invalidateResourceCache(identifier);
+	invalidateResourceCache(ctx.context.adapter, identifier);
 	return ctx.json({ deleted: true });
 }
 
@@ -261,18 +358,8 @@ export async function linkClientResourceEndpoint(
 	const clientId = decodePathParam(ctx.params.client_id);
 	await assertResourcePrivileges(ctx, session, opts, "link", resourceId);
 
-	// Confirm both ends exist so the FK cascade doesn't surface as a
-	// generic 500.
-	const resource = await ctx.context.adapter.findOne<OAuthResource>({
-		model: resourceModel(opts),
-		where: [{ field: "identifier", value: resourceId }],
-	});
-	if (!resource) {
-		throw new APIError("NOT_FOUND", {
-			error: "not_found",
-			error_description: `resource ${resourceId} not found`,
-		});
-	}
+	// Confirm the client exists first so a missing client does not create a
+	// placeholder row in `oauthResource`.
 	const client = await ctx.context.adapter.findOne({
 		model: clientModel(opts),
 		where: [{ field: "clientId", value: clientId }],
@@ -281,6 +368,13 @@ export async function linkClientResourceEndpoint(
 		throw new APIError("NOT_FOUND", {
 			error: "not_found",
 			error_description: `client ${clientId} not found`,
+		});
+	}
+	const resource = await ensureResourceRow(ctx, opts, resourceId);
+	if (!resource) {
+		throw new APIError("NOT_FOUND", {
+			error: "not_found",
+			error_description: `resource ${resourceId} not found`,
 		});
 	}
 

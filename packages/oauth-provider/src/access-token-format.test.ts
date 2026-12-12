@@ -292,11 +292,16 @@ describe("access token format managed at runtime", () => {
 
 	it("deactivates opaque tokens when their resource is deleted", async () => {
 		const { auth, headers, clientCredentials, introspect } = await setup();
-		const { body } = await clientCredentials(opaqueResource);
+		const identifier = "https://managed-opaque.example.com";
+		await auth.api.adminCreateOAuthResource({
+			body: { identifier, accessTokenFormat: "opaque" },
+			headers,
+		});
+		const { body } = await clientCredentials(identifier);
 		expect((await introspect(body.access_token!)).active).toBe(true);
 
 		await auth.api.adminDeleteOAuthResource({
-			params: { identifier: opaqueResource },
+			params: { identifier },
 			headers,
 		});
 		expect((await introspect(body.access_token!)).active).toBe(false);

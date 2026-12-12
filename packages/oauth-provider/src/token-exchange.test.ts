@@ -9,7 +9,6 @@ import { describe, expect, it, vi } from "vitest";
 import { extendOAuthProvider } from "./extensions";
 import { getLocalIntrospection } from "./internal";
 import { oauthProvider } from "./oauth";
-import { resetSeedStateForTests, seedResourcesOnce } from "./resources";
 import { createDpopKey, createDpopProof } from "./test-utils/dpop";
 import type { OAuthTokenExchangeOptions } from "./token-exchange";
 import {
@@ -75,7 +74,6 @@ async function bootScenario(
 	} = {},
 	providerOptions: Partial<OAuthOptions<Scope[]>> = {},
 ) {
-	resetSeedStateForTests();
 	const opts = {
 		loginPage: "/login",
 		consentPage: "/consent",
@@ -107,10 +105,6 @@ async function bootScenario(
 					}
 				: {},
 		);
-	await seedResourcesOnce(
-		(await auth.$context) as unknown as AuthContext,
-		opts,
-	);
 	const { headers } = await signInWithTestUser();
 
 	const createClient = (body: Record<string, unknown>) =>

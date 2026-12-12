@@ -36,7 +36,7 @@ import {
 import { assertClientPrivileges } from "./oauthClient/privileges";
 import { assertResourcePrivileges } from "./oauthResource/privileges";
 import { isPushedAuthorizationRequestEnabled } from "./par";
-import { getResource } from "./resources";
+import { ensureResourceRow, getResource } from "./resources";
 import { schema as oauthProviderSchema } from "./schema";
 import type {
 	ClientRegistrationRequest,
@@ -1379,6 +1379,15 @@ async function persistOAuthClientRegistration(
 		opts,
 		requestedResources,
 	);
+	for (const identifier of resources) {
+		const row = await ensureResourceRow(ctx, opts, identifier);
+		if (!row) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_target",
+				error_description: `requested resource ${identifier} does not exist`,
+			});
+		}
+	}
 	const clientModel = opts.schema?.oauthClient?.modelName ?? "oauthClient";
 	const clientResourceModel =
 		opts.schema?.oauthClientResource?.modelName ?? "oauthClientResource";
