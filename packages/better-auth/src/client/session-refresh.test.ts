@@ -224,7 +224,6 @@ describe("session-refresh", () => {
 
 	it("should refetch on $sessionSignal even when offline", async () => {
 		const onlineManager = getGlobalOnlineManager();
-		onlineManager.setOnline(false);
 		const sessionSignal = atom(false);
 		const mockFetchSession = vi.fn(async () => {});
 
@@ -239,6 +238,9 @@ describe("session-refresh", () => {
 		});
 
 		manager.init();
+		onlineManager.setOnline(false);
+		expect(onlineManager.isOnline).toBe(false);
+		expect(mockFetchSession).not.toHaveBeenCalled();
 
 		sessionSignal.set(!sessionSignal.get());
 		await vi.runAllTimersAsync();
