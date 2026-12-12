@@ -252,134 +252,248 @@ describe("atomic concurrent enforcement", () => {
 	}
 });
 
-describe("database rate-limit pruning", async () => {
-	const backgroundTasks: Promise<unknown>[] = [];
-	const { client, db, testUser } = await getTestInstance({
-		rateLimit: {
-			enabled: true,
-			storage: "database",
-			customRules: {
-				"/get-session": { window: 120, max: 10 },
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11660
+ */
+describe.for(["memory", "database"] as const)(
+	"%s rate-limit window",
+	async (storage) => {
+		const { auth } = await getTestInstance(
+			{
+				rateLimit: {
+					enabled: true,
+					storage,
+					customRules: {
+						"/get-session": { window: 10, max: 3 },
+					},
+				},
 			},
-		},
-		advanced: {
-			backgroundTasks: {
-				handler(promise) {
-					backgroundTasks.push(promise);
+			{ disableTestUser: true },
+		);
+		const start = Date.now();
+		const getSessionAt = (offset: number) => {
+			vi.setSystemTime(start + offset);
+			return auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					headers: { "x-forwarded-for": "203.0.113.115" },
+				}),
+			);
+		};
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it("does not extend the window on allowed requests", async () => {
+			for (const offset of [0, 4_000, 8_000]) {
+				expect((await getSessionAt(offset)).status).toBe(200);
+			}
+
+			const blocked = await getSessionAt(9_000);
+			expect(blocked.status).toBe(429);
+			expect(blocked.headers.get("x-retry-after")).toBe("1");
+
+			expect((await getSessionAt(10_000)).status).toBe(200);
+		});
+	},
+);
+
+describe.for(["memory", "database"] as const)(
+	"%s rate-limit with an invalid rule window",
+	async (storage) => {
+		const { auth } = await getTestInstance(
+			{
+				rateLimit: {
+					enabled: true,
+					storage,
+					customRules: {
+						"/get-session": () => ({ window: Number.NaN, max: 2 }),
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ip = storage === "memory" ? "203.0.113.117" : "203.0.113.118";
+		const start = Date.now();
+		const getSessionAt = async (offset: number) => {
+			vi.setSystemTime(start + offset);
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/get-session", {
+					headers: { "x-forwarded-for": ip },
+				}),
+			);
+			return res.status;
+		};
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it("limits with the default window", async () => {
+			const statuses: number[] = [];
+			for (let i = 0; i < 3; i++) {
+				statuses.push(await getSessionAt(0));
+			}
+			expect(statuses).toEqual([200, 200, 429]);
+
+			// The default window is 10s.
+			expect(await getSessionAt(9_999)).toBe(429);
+			expect(await getSessionAt(10_000)).toBe(200);
+		});
+	},
+);
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11660
+ */
+describe("database rate-limit sweep frequency", async () => {
+	const { auth } = await getTestInstance(
+		{
+			rateLimit: {
+				enabled: true,
+				storage: "database",
+				customRules: {
+					"/get-session": { window: 10, max: 1 },
 				},
 			},
 		},
+		{ disableTestUser: true },
+	);
+	const ctx = await auth.$context;
+	const start = Date.now();
+	const getSessionAt = (offset: number) => {
+		vi.setSystemTime(start + offset);
+		return auth.handler(
+			new Request("http://localhost:3000/api/auth/get-session", {
+				headers: { "x-forwarded-for": "203.0.113.116" },
+			}),
+		);
+	};
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
 	});
 
-	beforeEach(() => {
-		backgroundTasks.length = 0;
+	it("sweeps once per longest window while the key keeps resetting", async () => {
+		const deleteMany = vi.spyOn(ctx.adapter, "deleteMany");
+		// The longest configured window is the 60s default rule.
+		for (const offset of [0, 10_000, 20_000, 30_000, 40_000]) {
+			await getSessionAt(offset);
+		}
+		expect(deleteMany).toHaveBeenCalledOnce();
+
+		await getSessionAt(80_000);
+		expect(deleteMany).toHaveBeenCalledTimes(2);
 	});
 
-	it("keeps active rows from longer configured windows", async () => {
-		const now = Date.now();
-		const longWindowKey = createRateLimitKey("127.0.0.1", "/get-session");
-		const signInKey = createRateLimitKey("127.0.0.1", "/sign-in/email");
-		await db.create({
-			model: "rateLimit",
-			data: {
-				key: longWindowKey,
-				count: 1,
-				lastRequest: now - 90_000,
-			},
-		});
-		await db.create({
-			model: "rateLimit",
-			data: {
-				key: signInKey,
-				count: 1,
-				lastRequest: now - 11_000,
-			},
-		});
-
-		await client.signIn.email({
-			email: testUser.email,
-			password: testUser.password,
-		});
-		await Promise.all(backgroundTasks);
-
-		const activeLongWindowRow = await db.findOne<RateLimit>({
-			model: "rateLimit",
-			where: [{ field: "key", value: longWindowKey }],
-		});
-		expect(activeLongWindowRow).not.toBeNull();
+	it("retries at the next reset after a failed sweep", async () => {
+		const deleteMany = vi
+			.spyOn(ctx.adapter, "deleteMany")
+			.mockRejectedValueOnce(new Error("database unavailable"));
+		await getSessionAt(140_000);
+		await getSessionAt(150_000);
+		expect(deleteMany).toHaveBeenCalledTimes(2);
 	});
 });
 
-describe("database rate-limit pruning with dynamic rules", async () => {
-	const backgroundTasks: Promise<unknown>[] = [];
-	const { client, db, testUser } = await getTestInstance({
-		rateLimit: {
-			enabled: true,
-			storage: "database",
-			customRules: {
-				"/sign-in/email": () => ({ window: 120, max: 10 }),
-			},
-		},
-		advanced: {
-			backgroundTasks: {
-				handler(promise) {
-					backgroundTasks.push(promise);
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11660
+ */
+describe("database rate-limit pruning", async () => {
+	const { auth } = await getTestInstance(
+		{
+			rateLimit: {
+				enabled: true,
+				storage: "database",
+				customRules: {
+					"/get-session": () => ({ window: 120, max: 3 }),
+					"/ok": { window: 10, max: 100 },
 				},
 			},
 		},
+		{ disableTestUser: true },
+	);
+	const ctx = await auth.$context;
+	const start = Date.now();
+	const requestAt = (offset: number, path: string, ip: string) => {
+		vi.setSystemTime(start + offset);
+		return auth.handler(
+			new Request(`http://localhost:3000/api/auth${path}`, {
+				headers: { "x-forwarded-for": ip },
+			}),
+		);
+	};
+	const countRows = async () =>
+		(await ctx.adapter.findMany({ model: "rateLimit" })).length;
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
 	});
 
-	beforeEach(() => {
-		backgroundTasks.length = 0;
+	it("keeps a longer dynamic window that another path's sweep runs past", async () => {
+		await requestAt(0, "/ok", "203.0.113.120");
+		for (const offset of [0, 30_000, 50_000]) {
+			await requestAt(offset, "/get-session", "203.0.113.121");
+		}
+		const blocked = await requestAt(55_000, "/get-session", "203.0.113.121");
+		expect(blocked.status).toBe(429);
+
+		const deleteMany = vi.spyOn(ctx.adapter, "deleteMany");
+		await requestAt(70_000, "/ok", "203.0.113.120");
+		expect(deleteMany).toHaveBeenCalledOnce();
+
+		const res = await requestAt(71_000, "/get-session", "203.0.113.121");
+		expect(res.status).toBe(429);
 	});
 
-	it("prunes stale rows using the longest observed dynamic window", async () => {
-		const now = Date.now();
-		const activeDynamicKey = createRateLimitKey("127.0.0.1", "/dynamic-active");
-		const staleDynamicKey = createRateLimitKey("127.0.0.1", "/dynamic-stale");
-		const signInKey = createRateLimitKey("127.0.0.1", "/sign-in/email");
-		await db.create({
+	it("deletes rows a sweep interval after their window ends", async () => {
+		await requestAt(1_000_000, "/ok", "203.0.113.122");
+		await requestAt(1_000_000, "/ok", "203.0.113.123");
+
+		await requestAt(1_071_000, "/ok", "203.0.113.123");
+		expect(await countRows()).toBe(1);
+	});
+
+	it("ignores rows the previous version writes on the bare key", async () => {
+		const ip = "203.0.113.124";
+		for (let i = 0; i < 3; i++) {
+			await requestAt(2_000_000, "/get-session", ip);
+		}
+		await ctx.adapter.create({
 			model: "rateLimit",
 			data: {
-				key: activeDynamicKey,
+				key: createRateLimitKey(ip, "/get-session"),
 				count: 1,
-				lastRequest: now - 90_000,
-			},
-		});
-		await db.create({
-			model: "rateLimit",
-			data: {
-				key: staleDynamicKey,
-				count: 1,
-				lastRequest: now - 130_000,
-			},
-		});
-		await db.create({
-			model: "rateLimit",
-			data: {
-				key: signInKey,
-				count: 1,
-				lastRequest: now - 130_000,
+				lastRequest: start + 2_000_000,
 			},
 		});
 
-		await client.signIn.email({
-			email: testUser.email,
-			password: testUser.password,
-		});
-		await Promise.all(backgroundTasks);
+		const res = await requestAt(2_001_000, "/get-session", ip);
+		expect(res.status).toBe(429);
+	});
 
-		const activeDynamicRow = await db.findOne<RateLimit>({
+	it("keeps rows the previous version still uses until the longest window passes", async () => {
+		const legacyKey = createRateLimitKey("203.0.113.125", "/get-session");
+		await requestAt(3_000_000, "/ok", "203.0.113.126");
+		await ctx.adapter.create({
 			model: "rateLimit",
-			where: [{ field: "key", value: activeDynamicKey }],
+			data: { key: legacyKey, count: 1, lastRequest: start + 3_000_000 },
 		});
-		expect(activeDynamicRow).not.toBeNull();
+		const findLegacyRow = () =>
+			ctx.adapter.findOne({
+				model: "rateLimit",
+				where: [{ field: "key", value: legacyKey }],
+			});
 
-		const staleDynamicRow = await db.findOne<RateLimit>({
-			model: "rateLimit",
-			where: [{ field: "key", value: staleDynamicKey }],
-		});
-		expect(staleDynamicRow).toBeNull();
+		const deleteMany = vi.spyOn(ctx.adapter, "deleteMany");
+		await requestAt(3_011_000, "/ok", "203.0.113.126");
+		expect(deleteMany).toHaveBeenCalledOnce();
+		expect(await findLegacyRow()).not.toBeNull();
+
+		await requestAt(3_080_000, "/ok", "203.0.113.126");
+		expect(await findLegacyRow()).toBeNull();
 	});
 });
 
@@ -394,18 +508,16 @@ describe("database rate-limit cleanup scheduling", async () => {
 	});
 	const ctx = await auth.$context;
 
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/10618
 	 */
 	it("awaits expired row cleanup when no background handler is configured", async () => {
-		await ctx.adapter.create({
-			model: "rateLimit",
-			data: {
-				key: "127.0.0.1|/get-session",
-				count: 1,
-				lastRequest: Date.now() - 11_000,
-			},
-		});
+		await client.getSession();
+		vi.setSystemTime(Date.now() + 11_000);
 
 		let releaseCleanup = () => {};
 		const cleanupGate = new Promise<void>((resolve) => {
