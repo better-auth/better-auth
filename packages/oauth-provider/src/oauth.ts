@@ -51,6 +51,7 @@ import {
 } from "./resources";
 import { revokeEndpoint } from "./revoke";
 import { schema } from "./schema";
+import { unfoldSignedOAuthQueryParams } from "./signed-query";
 import { STANDARD_CLAIM_NAMES, STANDARD_CLAIMS } from "./standard-claims";
 import { tokenEndpoint } from "./token";
 import type { OAuthOptions, Scope } from "./types";
@@ -664,7 +665,9 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 							});
 						}
 						const signedQueryIssuedAt = getSignedQueryIssuedAt(query);
-						const queryParams = new URLSearchParams(query);
+						const queryParams = unfoldSignedOAuthQueryParams(
+							new URLSearchParams(query),
+						);
 						const postLoginClearedForSession =
 							queryParams.get(postLoginClearedParam) ?? undefined;
 						queryParams.delete("sig");

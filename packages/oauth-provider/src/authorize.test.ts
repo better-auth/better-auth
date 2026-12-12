@@ -306,6 +306,105 @@ describe("oauth signed query signatures", () => {
 			"custom_authorization_context",
 		);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13265
+	 */
+	describe("router-folded repeated keys", () => {
+		const foldRepeatedKeys = (params: URLSearchParams) => {
+			const folded = new URLSearchParams();
+			for (const key of new Set(params.keys())) {
+				const values = params.getAll(key);
+				if (values.length > 1) {
+					folded.set(key, JSON.stringify(values));
+				} else {
+					folded.set(key, values[0]!);
+				}
+			}
+			return folded;
+		};
+
+		it("should verify signed params when repeated ba_param keys are folded into a JSON array", async () => {
+			const signedParams = await createSignedParams("test-secret", (params) => {
+				params.append("resource", "https://api-b.example.com");
+				params.append("resource", "https://api-a.example.com");
+			});
+			const folded = foldRepeatedKeys(signedParams);
+
+			expect(
+				await verifyOAuthQueryParams(folded.toString(), "test-secret"),
+			).toBe(true);
+
+			// Dropping a parameter name from the folded array must still fail verification.
+			const dropped = new URLSearchParams(folded);
+			const names = JSON.parse(
+				dropped.get(signedQueryParameterNameParam)!,
+			) as string[];
+			dropped.set(
+				signedQueryParameterNameParam,
+				JSON.stringify(names.slice(0, -1)),
+			);
+			expect(
+				await verifyOAuthQueryParams(dropped.toString(), "test-secret"),
+			).toBe(false);
+
+			// Duplicating a parameter name inside the folded array must still fail verification.
+			const duplicated = new URLSearchParams(folded);
+			duplicated.set(
+				signedQueryParameterNameParam,
+				JSON.stringify([...names, names[0]!]),
+			);
+			expect(
+				await verifyOAuthQueryParams(duplicated.toString(), "test-secret"),
+			).toBe(false);
+		});
+
+		it("should forward a verifiable oauth_query when oauthProviderClient reads a router-folded URL", async () => {
+			const signedParams = await createSignedParams("test-secret", (params) => {
+				params.set("custom_authorization_context", "tenant-a");
+				params.append("resource", "https://api-b.example.com");
+				params.append("resource", "https://api-a.example.com");
+			});
+			const folded = foldRepeatedKeys(signedParams);
+			folded.set("utm_email", "user@example.com");
+
+			vi.stubGlobal("window", {
+				location: {
+					search: `?${folded.toString()}`,
+				},
+			});
+
+			const plugin = oauthProviderClient();
+			const onRequest = plugin.fetchPlugins[0]?.hooks?.onRequest;
+			const ctx = {
+				method: "POST",
+				headers: new Headers({
+					"content-type": "application/json",
+				}),
+				body: JSON.stringify({ postLogin: true }),
+			};
+
+			await onRequest?.(ctx as Parameters<NonNullable<typeof onRequest>>[0]);
+
+			const body = JSON.parse(String(ctx.body));
+			expect(body.postLogin).toBe(true);
+			expect(
+				await verifyOAuthQueryParams(body.oauth_query, "test-secret"),
+			).toBe(true);
+			const forwardedParams = new URLSearchParams(body.oauth_query);
+			expect(forwardedParams.get("custom_authorization_context")).toBe(
+				"tenant-a",
+			);
+			expect(forwardedParams.getAll("resource")).toEqual([
+				"https://api-b.example.com",
+				"https://api-a.example.com",
+			]);
+			expect(forwardedParams.get("utm_email")).toBeNull();
+			expect(forwardedParams.getAll(signedQueryParameterNameParam)).toContain(
+				"custom_authorization_context",
+			);
+		});
+	});
 });
 
 describe("oauth authorize - unauthenticated", async () => {

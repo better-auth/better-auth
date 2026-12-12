@@ -11,7 +11,7 @@ import type { OAuthOptions, Scope } from "./types";
 const baseURL = "http://localhost:3000";
 const redirectURI = "https://client.example.com/callback";
 
-async function createPostLoginTestInstance() {
+async function createPostLoginTestInstance(options?: { resources?: string[] }) {
 	const shouldRedirect =
 		vi.fn<NonNullable<OAuthOptions<Scope[]>["postLogin"]>["shouldRedirect"]>();
 	const instance = await getTestInstance(
@@ -24,6 +24,12 @@ async function createPostLoginTestInstance() {
 					loginPage: "/login",
 					consentPage: "/consent",
 					scopes: ["openid", "read:organization"],
+					...(options?.resources
+						? {
+								resources: options.resources,
+								enforcePerClientResources: false,
+							}
+						: {}),
 					postLogin: {
 						page: "/select-organization",
 						shouldRedirect,
@@ -82,6 +88,9 @@ async function createPostLoginTestInstance() {
 		code_challenge: "a".repeat(43),
 		code_challenge_method: "S256",
 	});
+	for (const resource of options?.resources ?? []) {
+		query.append("resource", resource);
+	}
 
 	async function authorize(requestHeaders = headers) {
 		const response = await auth.handler(
@@ -164,6 +173,68 @@ describe("post-login organization selection", () => {
 		expect(redirect.pathname).toBe("/select-organization");
 		expect(redirect.searchParams.get("code")).toBeNull();
 		expect(redirect.searchParams.get(postLoginClearedParam)).toBeNull();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13265
+	 */
+	it("continues to consent after a router folds repeated ba_param and resource keys into JSON arrays", async () => {
+		const requestedResources = [
+			"https://api-a.example.com",
+			"https://api-b.example.com",
+		];
+		const { auth, client, headers, organizations, authorize } =
+			await createPostLoginTestInstance({ resources: requestedResources });
+		const selection = await authorize();
+		expect(selection.searchParams.getAll("resource")).toEqual(
+			requestedResources,
+		);
+
+		const folded = new URLSearchParams();
+		for (const key of new Set(selection.searchParams.keys())) {
+			const values = selection.searchParams.getAll(key);
+			folded.set(key, values.length > 1 ? JSON.stringify(values) : values[0]!);
+		}
+		expect(folded.getAll("resource")).toEqual([
+			JSON.stringify(requestedResources),
+		]);
+		const foldedWithPageParam = new URLSearchParams(folded);
+		foldedWithPageParam.set("tab", "orgs");
+
+		await auth.api.setActiveOrganization({
+			headers,
+			body: { organizationId: organizations[1]!.id },
+		});
+
+		vi.stubGlobal("window", {
+			location: { search: `?${foldedWithPageParam.toString()}` },
+		});
+		try {
+			const continuation = await client.oauth2.continue({
+				postLogin: true,
+				fetchOptions: { headers, throw: true },
+			});
+			const consent = new URL(continuation.url, baseURL);
+			expect(consent.pathname).toBe("/consent");
+			expect(consent.searchParams.getAll("resource")).toEqual(
+				requestedResources,
+			);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+
+		// Also verify submitting a router-folded signed query directly to /oauth2/continue
+		// so server-side unfolding of both `ba_param` and repeated `resource` is exercised.
+		const directContinuation = await client.oauth2.continue({
+			postLogin: true,
+			oauth_query: folded.toString(),
+			fetchOptions: { headers, throw: true },
+		});
+		const directConsent = new URL(directContinuation.url, baseURL);
+		expect(directConsent.pathname).toBe("/consent");
+		expect(directConsent.searchParams.getAll("resource")).toEqual(
+			requestedResources,
+		);
 	});
 });
 
