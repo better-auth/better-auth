@@ -118,13 +118,47 @@ async function bootScenario(
 		skip_consent: true,
 		resources: [mcp],
 	});
-	const exchanger = (body: Record<string, unknown> = {}) =>
-		createClient({
+	/** Lists `clientId` in the resource's `serverClientIds`. */
+	const designateResourceServer = async (
+		clientId: string,
+		identifier: string = mcp,
+	) => {
+		const resource = await auth.api.adminGetOAuthResource({
+			headers,
+			params: { identifier },
+		});
+		await auth.api.adminUpdateOAuthResource({
+			headers,
+			params: { identifier },
+			body: {
+				serverClientIds: [...(resource.serverClientIds ?? []), clientId],
+			},
+		});
+	};
+	/**
+	 * A confidential client registered for token exchange, designated as a
+	 * resource server of each resource in `serves`, so it may exchange tokens
+	 * other clients received for them. By default it serves `mcp` when its
+	 * `resources` include `mcp`.
+	 */
+	const exchanger = async (
+		body: Record<string, unknown> = {},
+		serves: string[] = Array.isArray(body.resources) &&
+		body.resources.includes(mcp)
+			? [mcp]
+			: [],
+	) => {
+		const created = await createClient({
 			grant_types: [TOKEN_EXCHANGE_GRANT_TYPE],
 			scope: "read write",
 			skip_consent: true,
 			...body,
 		});
+		for (const identifier of serves) {
+			await designateResourceServer(created.client_id, identifier);
+		}
+		return created;
+	};
 	const mcpServer = await exchanger({ resources: [mcp, api] });
 
 	const postForm = async <T>(
@@ -260,6 +294,7 @@ async function bootScenario(
 		agent,
 		mcpServer,
 		exchanger,
+		designateResourceServer,
 		createClient,
 		postToken,
 		postForm,
@@ -737,10 +772,28 @@ describe("oauthTokenExchange", () => {
 		});
 	});
 
-	// RFC 9449 does not say how a sender-constrained subject token constrains an
-	// exchange by another party; the caller already proved it may hold the token.
-	it("exchanges a DPoP-bound subject token presented by a resource server", async () => {
-		const { mcpServer, userTokenForMcp, exchangeAs } = await bootScenario();
+	it("requires a resource server's own DPoP proof to exchange another client's DPoP-bound token", async () => {
+		const allowExchange = vi.fn(() => true);
+		const { mcpServer, userTokenForMcp, exchangeAs } = await bootScenario({
+			allowExchange,
+		});
+		const { proof } = await createTokenProof();
+		const subject = await userTokenForMcp({ tokenHeaders: { DPoP: proof } });
+		expect(subject.token_type).toBe("DPoP");
+		const { data, error } = await exchangeAs(mcpServer, subject.access_token);
+		expect(data).toBeNull();
+		expect(error).toMatchObject({
+			error: "invalid_dpop_proof",
+			error_description:
+				"A DPoP proof or a client authentication confirmation is required to exchange a sender-constrained subject_token",
+		});
+		expect(allowExchange).not.toHaveBeenCalled();
+	});
+
+	it("issues a bearer token for another client's DPoP-bound token only with allowBearerDowngrade", async () => {
+		const { mcpServer, userTokenForMcp, exchangeAs } = await bootScenario({
+			allowBearerDowngrade: true,
+		});
 		const { proof } = await createTokenProof();
 		const subject = await userTokenForMcp({ tokenHeaders: { DPoP: proof } });
 		expect(subject.token_type).toBe("DPoP");
@@ -852,6 +905,8 @@ describe("oauthTokenExchange", () => {
 	it("lets allowExchange accept a sender-constrained subject token only from its own client", async () => {
 		const { createClient, mcpServer, userTokenForMcp, exchangeAs } =
 			await bootScenario({
+				// Lets the policy, not the built-in binding rule, decide.
+				allowBearerDowngrade: true,
 				allowExchange: ({ client, subjectToken }) =>
 					!subjectToken.cnf || subjectToken.client_id === client.clientId,
 			});
@@ -1655,14 +1710,17 @@ async function bootDelegation(
 	providerOptions: Partial<OAuthOptions<Scope[]>> = {},
 ) {
 	const scenario = await bootScenario(exchange, bootOptions, providerOptions);
-	const machineClient = (resources: string[]) =>
-		scenario.exchanger({
-			grant_types: [TOKEN_EXCHANGE_GRANT_TYPE, "client_credentials"],
-			client_credentials_scopes: ["read"],
-			resources,
-		});
+	const machineClient = (resources: string[], serves?: string[]) =>
+		scenario.exchanger(
+			{
+				grant_types: [TOKEN_EXCHANGE_GRANT_TYPE, "client_credentials"],
+				client_credentials_scopes: ["read"],
+				resources,
+			},
+			serves,
+		);
 	const delegator = await machineClient([mcp, api]);
-	const downstream = await machineClient([api, other]);
+	const downstream = await machineClient([api, other], [api]);
 	const actorTokenFor = async (
 		requester: { client_id: string; client_secret?: string },
 		extraHeaders?: Record<string, string>,
@@ -1882,8 +1940,13 @@ describe("oauthTokenExchange delegation", () => {
 	});
 
 	it("rejects an actor that is the subject token's user", async () => {
-		const { createClient, userTokenForMcp, exchangeAs, actorParams } =
-			await bootDelegation();
+		const {
+			createClient,
+			designateResourceServer,
+			userTokenForMcp,
+			exchangeAs,
+			actorParams,
+		} = await bootDelegation();
 		const service = await createClient({
 			grant_types: [TOKEN_EXCHANGE_GRANT_TYPE, "authorization_code"],
 			redirect_uris: [redirectUri],
@@ -1891,6 +1954,7 @@ describe("oauthTokenExchange delegation", () => {
 			skip_consent: true,
 			resources: [mcp, api],
 		});
+		await designateResourceServer(service.client_id);
 		const subject = await userTokenForMcp();
 		const own = await userTokenForMcp({
 			requester: service,
@@ -2318,6 +2382,7 @@ describe("oauthTokenExchange delegation", () => {
 				skip_consent: true,
 				resources: [mcp, api],
 			});
+			await scenario.designateResourceServer(service.client_id);
 			const clientAuth = {
 				client_id: service.client_id,
 				client_assertion_type: assertionType,
@@ -2494,9 +2559,11 @@ describe("oauthTokenExchange public clients", () => {
 			redirect_uris: [redirectUri],
 			scope: "openid read write",
 			skip_consent: true,
-			// Linked to mcp, so it is in the audience of the agent's MCP tokens.
 			resources: [mcp, api],
 		});
+		// Serves mcp, so it is a resource server in the audience of the agent's
+		// MCP tokens.
+		await scenario.designateResourceServer(app.client_id);
 		const key = await createTokenKey();
 		/** A user token issued to the public client and bound to `key`. */
 		const ownBoundToken = async () => {
@@ -2536,8 +2603,15 @@ describe("oauthTokenExchange public clients", () => {
 
 	describe('with publicClients: "dpop-bound"', () => {
 		it("exchanges the client's own DPoP-bound token for a token bound to the same key", async () => {
-			const { ownBoundToken, exchange, key, introspect, mcpServer } =
-				await bootPublicClient("dpop-bound");
+			const {
+				ownBoundToken,
+				exchange,
+				key,
+				introspect,
+				mcpServer,
+				designateResourceServer,
+			} = await bootPublicClient("dpop-bound");
+			await designateResourceServer(mcpServer.client_id, api);
 			const subject = await ownBoundToken();
 			const { data, error } = await exchange(subject.access_token, {
 				DPoP: await key.prove(),
@@ -2677,6 +2751,7 @@ describe("oauthTokenExchange delegation with pairwise subjects", () => {
 			resources: [mcp, api],
 			subject_type: "pairwise",
 		});
+		await scenario.designateResourceServer(service.client_id);
 		const actorUser = await scenario.signInAnotherUser();
 		const actorToken = await scenario.userTokenForMcp({
 			requester: service,
@@ -2755,6 +2830,7 @@ describe("oauthTokenExchange delegation with pairwise subjects", () => {
 		async (_, bootOptions) => {
 			const {
 				createClient,
+				designateResourceServer,
 				actorTokenFor,
 				actorParams,
 				exchangeAs,
@@ -2782,6 +2858,7 @@ describe("oauthTokenExchange delegation with pairwise subjects", () => {
 				resources: [api, other],
 				subject_type: "pairwise",
 			});
+			await designateResourceServer(downstream.client_id, api);
 			const first = await delegateAsUser();
 			expect(first.error).toBeNull();
 			const { data, error } = await exchangeAs(
@@ -2885,6 +2962,7 @@ describe("oauthTokenExchange delegation with pairwise subjects", () => {
 		const {
 			auth,
 			createClient,
+			designateResourceServer,
 			actorTokenFor,
 			actorParams,
 			exchangeAs,
@@ -2902,6 +2980,8 @@ describe("oauthTokenExchange delegation with pairwise subjects", () => {
 			});
 		const first = await machine([mcp, api]);
 		const second = await machine([api, other]);
+		await designateResourceServer(first.client_id, mcp);
+		await designateResourceServer(second.client_id, api);
 		let token = (await userTokenForMcp()).access_token;
 		for (const [requester, resource] of [
 			[first, api],
@@ -3079,5 +3159,103 @@ describe("oauthTokenExchange delegation with pairwise subjects", () => {
 		expect(subjectAsToken.act).toBeUndefined();
 		const subjectAsUser = await introspectLocally(subject.access_token, "user");
 		expect(subjectAsUser.may_act).toEqual({ sub: actorUser.id });
+	});
+});
+
+/**
+ * A client linked to a resource only to request tokens for it is a consumer of
+ * that resource. Only the clients the resource lists in `serverClientIds` may
+ * act on tokens issued to other clients for it.
+ *
+ * @see https://www.rfc-editor.org/rfc/rfc7662.html#section-4
+ */
+describe("oauthTokenExchange resource server authority", () => {
+	async function bootWithBoundSubject() {
+		const scenario = await bootScenario();
+		const agentKey = await createTokenKey();
+		const subject = await scenario.userTokenForMcp({
+			tokenHeaders: { DPoP: await agentKey.prove() },
+		});
+		expect(subject.token_type).toBe("DPoP");
+		return { ...scenario, agentKey, subject };
+	}
+
+	it("refuses a client linked to the audience that is not a designated resource server", async () => {
+		const { exchanger, exchangeAs, introspect, subject } =
+			await bootWithBoundSubject();
+		const consumer = await exchanger({ resources: [mcp, api] }, []);
+		const { proof } = await createTokenProof();
+		const { data, error } = await exchangeAs(
+			consumer,
+			subject.access_token,
+			{},
+			{ DPoP: proof },
+		);
+		expect(data).toBeNull();
+		expect(error).toMatchObject({
+			error: "invalid_request",
+			error_description: "subject_token is invalid",
+		});
+		expect(await introspect(subject.access_token, consumer)).toEqual({
+			active: false,
+		});
+	});
+
+	it("lets a designated resource server introspect the token and exchange it bound to its own key", async () => {
+		const { mcpServer, exchangeAs, introspect, subject, agentKey } =
+			await bootWithBoundSubject();
+		expect(await introspect(subject.access_token, mcpServer)).toMatchObject({
+			active: true,
+			cnf: { jkt: await deriveDpopJkt(agentKey.publicJwk) },
+		});
+
+		const { proof, publicJwk } = await createTokenProof();
+		const { data, error } = await exchangeAs(
+			mcpServer,
+			subject.access_token,
+			{},
+			{ DPoP: proof },
+		);
+		expect(error).toBeNull();
+		expect(data?.token_type).toBe("DPoP");
+		expect(decodeJwt(data!.access_token).cnf).toEqual({
+			jkt: await deriveDpopJkt(publicJwk),
+		});
+	});
+
+	it("still requires a client exchanging its own DPoP-bound token to prove the same key", async () => {
+		const { createClient, userTokenForMcp, exchangeAs } = await bootScenario();
+		const bff = await createClient({
+			grant_types: ["authorization_code", TOKEN_EXCHANGE_GRANT_TYPE],
+			redirect_uris: [redirectUri],
+			scope: "openid read write",
+			skip_consent: true,
+			resources: [mcp, api],
+		});
+		const key = await createTokenKey();
+		const own = await userTokenForMcp({
+			scope: "openid read",
+			requester: bff,
+			tokenHeaders: { DPoP: await key.prove() },
+		});
+		const otherKey = await createTokenKey();
+		const mismatched = await exchangeAs(
+			bff,
+			own.access_token,
+			{},
+			{ DPoP: await otherKey.prove() },
+		);
+		expect(mismatched.error).toMatchObject({ error: "invalid_dpop_proof" });
+
+		const { data, error } = await exchangeAs(
+			bff,
+			own.access_token,
+			{},
+			{ DPoP: await key.prove() },
+		);
+		expect(error).toBeNull();
+		expect(decodeJwt(data!.access_token).cnf).toEqual({
+			jkt: await deriveDpopJkt(key.publicJwk),
+		});
 	});
 });

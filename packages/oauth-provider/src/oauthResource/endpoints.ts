@@ -62,6 +62,9 @@ function toWireResource(row: OAuthResource): OAuthResource {
 		...row,
 		allowedScopes: getResourceAllowedScopes(row),
 		configManaged: row.configManaged ?? false,
+		// Rows written before the column existed hold `null`; report `[]` so a
+		// response can be sent back through PATCH unchanged.
+		serverClientIds: row.serverClientIds ?? [],
 	};
 }
 
@@ -226,6 +229,7 @@ export async function updateResourceEndpoint(
 		"allowedScopes",
 		"customClaims",
 		"dpopBoundAccessTokensRequired",
+		"serverClientIds",
 		"disabled",
 		"metadata",
 	];

@@ -20,7 +20,7 @@ import { buildResourceServerChallenge } from "./resource-challenge";
 import {
 	getResourceCustomClaims,
 	isAudienceClaimAllowed,
-	isClientLinkedToAnyResource,
+	isClientResourceServerForAnyAudience,
 	userInfoResource,
 } from "./resources";
 import { confirmationTokenType } from "./token";
@@ -109,8 +109,8 @@ function audienceResourceIdentifiers(
 /**
  * Authorizes an introspection request (RFC 7662 §2.1/§4). The caller is already
  * authenticated as a registered client; it may introspect the token when it
- * issued the token, or when it is a resource server linked to one of the token's
- * audience resources. Tokens with no resource audience stay issuer-only. An
+ * issued the token, or when one of the token's audience resources lists it in
+ * `serverClientIds`. Tokens with no resource audience stay issuer-only. An
  * unauthorized caller receives `{active:false}` (indistinguishable from an
  * expired or unknown token), preserving the §4 anti-scanning property.
  */
@@ -127,7 +127,7 @@ async function isIntrospectionAuthorized(
 	if (!introspectingClientId) return true;
 	if (introspectingClientId === issuerClientId) return true;
 	if (audienceResources.length === 0) return false;
-	return isClientLinkedToAnyResource(
+	return isClientResourceServerForAnyAudience(
 		ctx,
 		opts,
 		introspectingClientId,
@@ -174,7 +174,7 @@ async function validateJwtAccessToken(
 		};
 	}
 	// RFC 7662 §2.1/§4: the introspecting client need not be the issuer. Allow
-	// the issuer, or a resource server linked to one of the token's audience
+	// the issuer, or a designated resource server of one of the token's audience
 	// resources; otherwise report the token inactive (no scanning signal).
 	if (
 		!(await isIntrospectionAuthorized(ctx, opts, {
@@ -239,8 +239,8 @@ async function validateOpaqueAccessToken(
 		if (!client || client?.disabled) {
 			return inactiveAccessToken();
 		}
-		// RFC 7662 §2.1/§4: allow the issuer, or a resource server linked to one
-		// of the token's audience resources; otherwise report inactive.
+		// RFC 7662 §2.1/§4: allow the issuer, or a designated resource server of
+		// one of the token's audience resources; otherwise report inactive.
 		if (
 			!(await isIntrospectionAuthorized(ctx, opts, {
 				introspectingClientId: clientId,

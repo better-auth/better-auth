@@ -26,6 +26,7 @@ const baseResourceBodySchema = z.object({
 	signingKeyId: z.string().nullable().optional(),
 	customClaims: z.record(z.string(), z.unknown()).nullable().optional(),
 	dpopBoundAccessTokensRequired: z.boolean().optional(),
+	serverClientIds: z.array(z.string().min(1)).optional(),
 	disabled: z.boolean().optional(),
 	metadata: z.record(z.string(), z.unknown()).nullable().optional(),
 });

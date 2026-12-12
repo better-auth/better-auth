@@ -225,7 +225,7 @@ The simplest setup is to accept only JWT access tokens. It is fast, and your API
 If your API also receives opaque tokens, have it introspect them:
 
 1. Register your API as a confidential client with `token_endpoint_auth_method: "client_secret_post"`. `remoteVerify` sends credentials in the request body. If the client keeps the default method, `client_secret_basic`, introspection fails with `invalid_client`. Verification then throws a 500 `introspection failed` error.
-2. [Link it to the resource](#introspection).
+2. [Add its client ID to the resource's `serverClientIds`](#introspection).
 3. Pass its credentials as `remoteVerify`.
 
 With `remoteVerify` set, the provider introspects tokens and checks any associated session. Set `typ: "at+jwt"` to check the JWT access-token header locally as well. With `force: true`, the resource server skips local signature and header checks. The Better Auth provider still requires both `typ: at+jwt` and `azp` during introspection.
@@ -319,9 +319,21 @@ A DPoP-bound token fails through `auth.api`, because there is no HTTP request to
 An authenticated client can introspect an access token only when:
 
 * it is the client the token was issued to, or
-* it is a resource server linked to one of the token's resources.
+* it is listed in `serverClientIds` of one of the token's resources.
 
-To set up the second case, [register your API as a resource](/docs/plugins/oauth-provider/tokens#resources) and link the client to it. Any other caller gets `{ active: false }`, the same response as for an unknown or expired token. Only the client that requested a refresh token can introspect it.
+To set up the second case, [register your API as a resource](/docs/plugins/oauth-provider/tokens#resources) and add your API's client ID to the resource's `serverClientIds`:
+
+```ts title="designate-resource-server.ts"
+await auth.api.adminUpdateOAuthResource({
+  headers,
+  params: { identifier: "https://api.example.com" },
+  body: { serverClientIds: [apiClient.client_id] },
+});
+```
+
+An update replaces the whole `serverClientIds` list, so include every resource server that should stay listed. When the resource's entry in the `resources` option sets `serverClientIds`, the update fails with `400`; change the list in `resources` instead.
+
+Linking a client to a resource, through `resources` at registration or `adminLinkClientResource`, lets the client request tokens for that resource. It does not let the client introspect tokens issued to other clients. Any caller that is neither the token's client nor a listed resource server gets `{ active: false }`, the same response as for an unknown or expired token. Only the client that requested a refresh token can introspect it.
 
 An access token tied to a session is reported inactive once that session ends. A refresh token without `offline_access` that was issued in a session is tied to that session too: it is reported inactive once the session expires or is deleted, and Better Auth revokes it at sign-out. Device authorization and [CIBA](/docs/plugins/ciba) tokens have no associated session. A refresh token can lose `offline_access` when a refresh narrows its scopes. A refresh token with `offline_access` stays active after its session ends, until it expires or is revoked, and its response omits `sid`. See [Back-channel logout](/docs/plugins/oauth-provider/openid-connect#back-channel-logout).
 

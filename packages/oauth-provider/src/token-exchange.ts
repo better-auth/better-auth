@@ -119,6 +119,20 @@ export interface OAuthTokenExchangeOptions {
 	 * @default false
 	 */
 	publicClients?: false | "dpop-bound";
+	/**
+	 * Whether a resource server may exchange a sender-constrained token issued
+	 * to another client for a bearer token. By default, that exchange must be
+	 * sender-constrained too: the resource server sends its own DPoP proof, or
+	 * authenticates with a certificate-bound method, and the issued token is
+	 * bound to that key instead. Without either, the exchange fails with
+	 * `invalid_dpop_proof`.
+	 *
+	 * Set to `true` only when downstream resources accept bearer tokens and the
+	 * resource server cannot hold a key.
+	 *
+	 * @default false
+	 */
+	allowBearerDowngrade?: boolean;
 }
 
 // Names the authorization server owns inside the current actor's `act` entry.
@@ -349,8 +363,10 @@ async function exchangeToken(
 	}
 	const resources = [...new Set(targets as string[])];
 
-	// The caller must be the token's client or a resource server in its
-	// audience, so a client cannot exchange a token that was never sent to it.
+	// The caller must be the token's client or a designated resource server
+	// (`serverClientIds`) of a resource in its audience, so a client cannot
+	// exchange a token that was never sent to it. A consumer link to the
+	// resource is not enough.
 	const subject = await validateExchangedToken(
 		provider,
 		subjectToken,
@@ -500,6 +516,21 @@ async function exchangeToken(
 		confirmation,
 		expectedJkt: subjectJkt ?? actorJkt,
 	});
+	// A resource server exchanging another client's sender-constrained token
+	// binds the issued token to its own key, so the exchange cannot turn a
+	// sender-constrained token into a bearer token.
+	if (
+		binding === undefined &&
+		subject.client_id !== client.clientId &&
+		subject.cnf != null &&
+		!options.allowBearerDowngrade
+	) {
+		tokenError(
+			"BAD_REQUEST",
+			"invalid_dpop_proof",
+			"A DPoP proof or a client authentication confirmation is required to exchange a sender-constrained subject_token",
+		);
+	}
 	const request: OAuthTokenExchangeRequest = {
 		client,
 		user,
