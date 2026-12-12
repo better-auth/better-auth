@@ -71,6 +71,7 @@ function createDatabase() {
 		account: [],
 		verification: [],
 		ssoProvider: [],
+		ssoDomainClaim: [],
 	} as Record<string, Record<string, unknown>[]>;
 }
 
@@ -543,7 +544,7 @@ describe("migrateSSOClientSecrets", () => {
 			await instance.auth.api.registerSSOProvider({
 				body: {
 					issuer,
-					domain: "client-secret.test",
+					domain: `${providerId}.client-secret.test`,
 					providerId,
 					oidcConfig: oidcConfig(clientSecret),
 				},

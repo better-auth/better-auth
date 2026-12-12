@@ -90,6 +90,27 @@ For a fixed set of providers configured in code, use [Generic OAuth](/docs/plugi
   </Step>
 </Steps>
 
+### Migrate existing provider domains
+
+If your database already contains SSO providers, backfill their domain claims before routing traffic to the upgraded server. New installations can skip the backfill.
+
+1. Stop older application instances and jobs from writing SSO providers.
+2. Apply the [database schema migration](/docs/concepts/database#running-migrations) for your SQL adapter. On MongoDB, the adapter [creates the indexes](/docs/adapters/mongo#indexes).
+3. Run this script on the server with the upgraded plugin. Each call processes up to 100 providers. When it returns `done: true`, resume traffic.
+
+```ts title="migrate-sso-domains.ts"
+import { auth } from "@/lib/auth";
+
+while (true) {
+  const { done } = await auth.api.migrateSSODomainClaims({
+    body: { limit: 100 },
+  });
+  if (done) break;
+}
+```
+
+While any stored provider needs backfilling, database domain sign-in, registration, and domain changes return 503 for all tenants. Explicit `providerId` sign-in stays available. The backfill preserves providers that already share a domain. If a seed script inserts providers directly, run the backfill again before serving domain traffic.
+
 ## Register a provider
 
 By default, any signed-in user can register up to 10 providers. Before you deploy, decide who should register providers:
@@ -114,6 +135,8 @@ To register a provider, call `authClient.sso.register`. It calls `POST /sso/regi
 * `issuer`: the IdP issuer URL for OIDC, or your SP entity ID for SAML.
 * `domain`: a bare email domain such as `example.com`. Separate several domains with commas.
 * `oidcConfig`, `samlConfig`, or both.
+
+With domain verification disabled, registration and domain updates return 409 if a new domain or alias is already covered by another database provider’s exact or parent-domain claim. A provider can register a broader domain when a more specific claim already exists. The existing provider continues to handle its own domain and subdomains. Shared suffixes such as `co.uk` and `github.io` only match themselves for database provider discovery and registration. These checks ignore case and surrounding whitespace. Concurrent registrations rely on the database enforcing the unique claim index. The development memory adapter does not enforce unique indexes. On adapters without native transactions, a process that stops during a domain write can leave a claim reserved. Retry an interrupted domain change on the same provider. For an incomplete registration, delete the provider and register it again.
 
 To register an OIDC provider that uses discovery, first add the IdP's origin to `trustedOrigins`. Registration fetches the IdP's discovery document and fails with `discovery_untrusted_origin` when the origin is missing. `trustedOrigins` applies to the whole app, so list only IdP origins you have vetted. With `skipDiscovery: true` and every endpoint set in `oidcConfig`, registration fetches nothing. See [Trusted origins](/docs/plugins/sso/oidc#trusted-origins).
 
@@ -207,7 +230,7 @@ To choose the provider, Better Auth tries these in order:
 3. If you pass `organizationSlug`, it uses the provider linked to that organization. This needs the [organization plugin](/docs/plugins/organization). An unknown slug continues to the next step. A known organization without a linked provider returns 404.
 4. Otherwise, it uses a registered provider for that domain.
 
-With domain verification enabled, a provider whose domain is not verified returns 401.
+Domain lookup ignores case and surrounding whitespace. With domain verification enabled, verified providers take precedence. If only unverified providers match, sign-in returns 401. Among eligible providers, the most specific matching domain or alias wins. For example, `app.team.example.com` matches `team.example.com` before `example.com`. If multiple eligible providers share the most specific match, sign-in returns 404. Pass the intended `providerId` to select one.
 
 Other sign-in fields:
 

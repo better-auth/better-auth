@@ -2,7 +2,6 @@ import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { Element as XMLElement } from "@xmldom/xmldom";
 import { DOMParser } from "@xmldom/xmldom";
 import { APIError } from "better-auth/api";
-import { findNode, xmlParser } from "./parser";
 
 export const SignatureAlgorithm = {
 	RSA_SHA1: "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
@@ -112,77 +111,147 @@ export interface AlgorithmValidationOptions {
 const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
 const XML_ENCRYPTION_NAMESPACE = "http://www.w3.org/2001/04/xmlenc#";
 
-function getEncryptionMethodAlgorithms(element: XMLElement): string[] {
-	return Array.from(element.childNodes)
-		.filter(
-			(node): node is XMLElement =>
-				node.nodeType === 1 &&
-				node.localName === "EncryptionMethod" &&
-				node.namespaceURI === XML_ENCRYPTION_NAMESPACE,
-		)
-		.map((method) => method.getAttribute("Algorithm")?.trim() ?? "")
-		.filter(Boolean);
+function invalidEncryptedAssertion(message: string): APIError {
+	return new APIError("BAD_REQUEST", {
+		message,
+		code: "SAML_INVALID_ENCRYPTED_ASSERTION",
+	});
+}
+
+function getRequiredEncryptionMethodAlgorithm(
+	element: XMLElement,
+	elementKind: "EncryptedData" | "EncryptedKey",
+): string {
+	const methods = directChildElements(element, "EncryptionMethod");
+	if (methods.length !== 1) {
+		throw invalidEncryptedAssertion(
+			`SAML ${elementKind} must declare exactly one EncryptionMethod element`,
+		);
+	}
+	const method = methods[0]!;
+	if (method.namespaceURI !== XML_ENCRYPTION_NAMESPACE) {
+		throw invalidEncryptedAssertion(
+			`SAML ${elementKind} EncryptionMethod must use the XML Encryption namespace`,
+		);
+	}
+	const algorithm = method.getAttribute("Algorithm");
+	if (!algorithm || algorithm.trim() !== algorithm) {
+		throw invalidEncryptedAssertion(
+			`SAML ${elementKind} EncryptionMethod is missing a valid Algorithm attribute`,
+		);
+	}
+	return algorithm;
 }
 
 /**
  * Extracts all key-encryption (`EncryptedKey/EncryptionMethod/@Algorithm`) and
  * data-encryption (`EncryptedData/EncryptionMethod/@Algorithm`) algorithm URIs
  * from raw SAML XML so encryption policy can be enforced before decryption
- * touches the SP private key (XML Encryption 1.1 §5.4.1).
+ * touches the SP private key (XML Encryption 1.1 §3.2, §5.4.1).
  *
- * Reads attributes through the DOM so character references resolve exactly as
- * they do for decryption; a re-spelled URI must not evade the policy.
+ * Selects `EncryptedAssertion`, `EncryptedData`, `EncryptedKey`, and
+ * `EncryptionMethod` by local name first to match the decryptor, then enforces
+ * XML Encryption and SAML namespaces and single-method structure fail-closed.
  */
 function extractEncryptionAlgorithms(xml: string): {
 	keyEncryption: string[];
 	dataEncryption: string[];
-} {
-	const keyEncryption: string[] = [];
-	const dataEncryption: string[] = [];
+} | null {
+	let doc: ReturnType<DOMParser["parseFromString"]>;
 	try {
-		const doc = new DOMParser({
+		doc = new DOMParser({
 			onError: (level, message) => {
 				if (level !== "warning") {
 					throw new Error(message);
 				}
 			},
 		}).parseFromString(xml, "text/xml");
-		for (const encryptedAssertion of Array.from(
-			doc.getElementsByTagNameNS(
-				SAML_ASSERTION_NAMESPACE,
-				"EncryptedAssertion",
-			),
-		)) {
-			for (const encryptedKey of Array.from(
-				encryptedAssertion.getElementsByTagNameNS(
-					XML_ENCRYPTION_NAMESPACE,
-					"EncryptedKey",
-				),
-			)) {
-				keyEncryption.push(...getEncryptionMethodAlgorithms(encryptedKey));
+	} catch {
+		throw new APIError("BAD_REQUEST", {
+			message: "Failed to parse SAML response XML",
+			code: "SAML_INVALID_XML",
+		});
+	}
+	if (!doc.documentElement) {
+		throw new APIError("BAD_REQUEST", {
+			message: "Failed to parse SAML response XML",
+			code: "SAML_INVALID_XML",
+		});
+	}
+
+	const encryptedAssertions = Array.from(doc.getElementsByTagName("*")).filter(
+		(el) => el.localName === "EncryptedAssertion",
+	);
+	if (encryptedAssertions.length === 0) {
+		return null;
+	}
+
+	const keyEncryption: string[] = [];
+	const dataEncryption: string[] = [];
+
+	for (const encryptedAssertion of encryptedAssertions) {
+		if (encryptedAssertion.namespaceURI !== SAML_ASSERTION_NAMESPACE) {
+			throw invalidEncryptedAssertion(
+				"SAML EncryptedAssertion must use the SAML 2.0 assertion namespace",
+			);
+		}
+
+		const descendants = Array.from(
+			encryptedAssertion.getElementsByTagName("*"),
+		);
+		const encryptedDataNodes = descendants.filter(
+			(el) => el.localName === "EncryptedData",
+		);
+		const encryptedKeyNodes = descendants.filter(
+			(el) => el.localName === "EncryptedKey",
+		);
+
+		if (encryptedDataNodes.length === 0) {
+			throw invalidEncryptedAssertion(
+				"SAML EncryptedAssertion must contain an EncryptedData element",
+			);
+		}
+
+		for (const encryptedData of encryptedDataNodes) {
+			if (encryptedData.namespaceURI !== XML_ENCRYPTION_NAMESPACE) {
+				throw invalidEncryptedAssertion(
+					"SAML EncryptedData must use the XML Encryption namespace",
+				);
 			}
-			for (const encryptedData of Array.from(
-				encryptedAssertion.getElementsByTagNameNS(
-					XML_ENCRYPTION_NAMESPACE,
-					"EncryptedData",
-				),
-			)) {
-				dataEncryption.push(...getEncryptionMethodAlgorithms(encryptedData));
+			dataEncryption.push(
+				getRequiredEncryptionMethodAlgorithm(encryptedData, "EncryptedData"),
+			);
+		}
+
+		for (const encryptedKey of encryptedKeyNodes) {
+			if (encryptedKey.namespaceURI !== XML_ENCRYPTION_NAMESPACE) {
+				throw invalidEncryptedAssertion(
+					"SAML EncryptedKey must use the XML Encryption namespace",
+				);
+			}
+			keyEncryption.push(
+				getRequiredEncryptionMethodAlgorithm(encryptedKey, "EncryptedKey"),
+			);
+		}
+
+		const allowedMethodParents = new Set<XMLElement>([
+			...encryptedDataNodes,
+			...encryptedKeyNodes,
+		]);
+		for (const element of descendants) {
+			if (
+				element.localName === "EncryptionMethod" &&
+				(element.namespaceURI !== XML_ENCRYPTION_NAMESPACE ||
+					!allowedMethodParents.has(element.parentNode as XMLElement))
+			) {
+				throw invalidEncryptedAssertion(
+					"SAML EncryptedAssertion contains an unexpected EncryptionMethod element",
+				);
 			}
 		}
-	} catch {
-		return { keyEncryption: [], dataEncryption: [] };
 	}
-	return { keyEncryption, dataEncryption };
-}
 
-function hasEncryptedAssertion(xml: string): boolean {
-	try {
-		const parsed = xmlParser.parse(xml);
-		return findNode(parsed, "EncryptedAssertion") !== null;
-	} catch {
-		return false;
-	}
+	return { keyEncryption, dataEncryption };
 }
 
 function handleDeprecatedAlgorithm(
@@ -439,8 +508,8 @@ export function validateSAMLEncryptionAlgorithms(
 	samlContent: string,
 	options?: AlgorithmValidationOptions,
 ): void {
-	if (hasEncryptedAssertion(samlContent)) {
-		const encAlgs = extractEncryptionAlgorithms(samlContent);
+	const encAlgs = extractEncryptionAlgorithms(samlContent);
+	if (encAlgs) {
 		validateEncryptionAlgorithms(encAlgs, options);
 	}
 }
@@ -455,8 +524,8 @@ export function validateSAMLAlgorithms(
 	options?: AlgorithmValidationOptions,
 ): void {
 	validateSAMLSignatureAlgorithm(response.sigAlg, options);
-	validateSAMLEncryptionAlgorithms(response.samlContent, options);
 	try {
+		validateSAMLEncryptionAlgorithms(response.samlContent, options);
 		validateSAMLXmlSignatureAlgorithms(response.samlContent, options);
 	} catch (error) {
 		if (!isAPIError(error) || error.body?.code !== "SAML_INVALID_XML") {

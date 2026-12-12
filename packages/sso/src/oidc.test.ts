@@ -1548,19 +1548,31 @@ describe("SSO sign-in domain lookup normalization", () => {
 			fetchOptions: { headers, throw: true },
 		});
 
-		// Confirm the fallback scan page contains only the first provider so the
-		// target providers are reachable only through the exact findOne lookup.
+		// Both target providers are outside the default lookup page.
 		const context = await auth.$context;
 		const firstPage = await context.adapter.findMany<{ providerId: string }>({
 			model: "ssoProvider",
 		});
 		expect(firstPage.map((p) => p.providerId)).toEqual(["other-idp"]);
+		const reads = vi.spyOn(context.adapter, "findMany");
+		const singleReads = vi.spyOn(context.adapter, "findOne");
 
 		const emailRes = await client.signIn.sso({
 			email: "Alice@Acme.Example.com",
 			callbackURL: "/dashboard",
 			fetchOptions: { throw: true },
 		});
+		const providerReads = [...reads.mock.calls, ...singleReads.mock.calls]
+			.map(([query]) => query)
+			.filter((query) => query.model === "ssoProvider");
+		reads.mockRestore();
+		singleReads.mockRestore();
+		expect(
+			providerReads.some((query) =>
+				query.where?.some(({ field }) => field === "id"),
+			),
+		).toBe(true);
+		expect(providerReads.every((query) => query.where?.length)).toBe(true);
 		expect(emailRes.redirect).toBe(true);
 		const emailAuthUrl = new URL(emailRes.url);
 		expect(`${emailAuthUrl.origin}${emailAuthUrl.pathname}`).toBe(
@@ -1591,6 +1603,374 @@ describe("SSO sign-in domain lookup normalization", () => {
 		expect(`${mixedStoredAuthUrl.origin}${mixedStoredAuthUrl.pathname}`).toBe(
 			"https://idp.example.com/mixed-idp/authorize",
 		);
+	});
+
+	async function setupDomainClaims(
+		testWith: "sqlite" | "postgres" | "mongodb" = "sqlite",
+	) {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 1,
+					},
+				},
+				plugins: [sso()],
+			},
+			{
+				testWith,
+				transaction: testWith === "postgres",
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers, user } = await signInWithTestUser();
+		const makeOidcConfig = (id: string) => ({
+			clientId: `client-${id}`,
+			clientSecret: `secret-${id}`,
+			authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+			tokenEndpoint: `https://idp.example.com/${id}/token`,
+			jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+			discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+			skipDiscovery: true,
+		});
+
+		const providerInput = (providerId: string, domain: string) => ({
+			providerId,
+			issuer: `https://idp.example.com/${providerId}`,
+			domain,
+			oidcConfig: makeOidcConfig(providerId),
+		});
+		const register = (id: string, domain: string) =>
+			auth.api.registerSSOProvider({
+				body: providerInput(id, domain),
+				headers,
+			});
+
+		return { auth, client, headers, user, register, providerInput };
+	}
+
+	it("selects a sole padded provider for padded, mixed-case, and trimmed domain lookups", async () => {
+		const { client, register } = await setupDomainClaims();
+		await register("legacy-padded-idp", "  acme.example.com  ");
+
+		const paddedRes = await client.signIn.sso({
+			domain: "  acme.example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const paddedAuthUrl = new URL(paddedRes.url);
+		expect(`${paddedAuthUrl.origin}${paddedAuthUrl.pathname}`).toBe(
+			"https://idp.example.com/legacy-padded-idp/authorize",
+		);
+
+		const paddedMixedCaseRes = await client.signIn.sso({
+			domain: "  Acme.Example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const paddedMixedCaseUrl = new URL(paddedMixedCaseRes.url);
+		expect(`${paddedMixedCaseUrl.origin}${paddedMixedCaseUrl.pathname}`).toBe(
+			"https://idp.example.com/legacy-padded-idp/authorize",
+		);
+
+		const unpaddedRes = await client.signIn.sso({
+			domain: "acme.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const unpaddedAuthUrl = new URL(unpaddedRes.url);
+		expect(`${unpaddedAuthUrl.origin}${unpaddedAuthUrl.pathname}`).toBe(
+			"https://idp.example.com/legacy-padded-idp/authorize",
+		);
+	});
+
+	it("rejects normalized domain conflicts on registration and update without changing existing providers", async () => {
+		const { auth, client, headers, register } = await setupDomainClaims();
+		const owner = await register("owner", "  Acme.example.com  ");
+		expect(owner).not.toHaveProperty("domainClaimVersion");
+		await register("other", "other.example.com");
+		const conflictingDomains = "unused.example.com, ACME.example.com";
+
+		await expect(register("new", conflictingDomains)).rejects.toMatchObject({
+			status: "CONFLICT",
+		});
+		await expect(
+			auth.api.updateSSOProvider({
+				headers,
+				body: { providerId: "other", domain: conflictingDomains },
+			}),
+		).rejects.toMatchObject({ status: "CONFLICT" });
+
+		for (const [domain, providerId] of [
+			["acme.example.com", "owner"],
+			["other.example.com", "other"],
+		] as const) {
+			const { url } = await client.signIn.sso({
+				domain,
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe(`/${providerId}/authorize`);
+		}
+		await register("new", "unused.example.com");
+	});
+
+	it("preserves established domain routes when providers register or update nested claims", async () => {
+		const { auth, client, headers, register } = await setupDomainClaims();
+		await register("team", "team.example.com");
+		await register("general", "example.com");
+		await expect(
+			register("nested", "unrelated.test, app.team.example.com"),
+		).rejects.toMatchObject({ status: "CONFLICT" });
+		await expect(
+			auth.api.updateSSOProvider({
+				headers,
+				body: {
+					providerId: "general",
+					domain: "example.com, app.team.example.com",
+				},
+			}),
+		).rejects.toMatchObject({ status: "CONFLICT" });
+		for (const [domain, expected] of [
+			["app.team.example.com", "team"],
+			["sales.example.com", "general"],
+		] as const) {
+			const { url } = await client.signIn.sso({
+				domain,
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe(`/${expected}/authorize`);
+		}
+	});
+
+	it.each(["co.uk", "github.io"])(
+		"keeps claims under the shared suffix %s independent",
+		async (suffix) => {
+			const { client, register } = await setupDomainClaims();
+			await register("single", suffix);
+			const domain = `tenant.${suffix}`;
+			const before = await client.signIn.sso({
+				domain,
+				callbackURL: "/dashboard",
+			});
+			expect(before.error?.status).toBe(404);
+			await register("tenant", domain);
+			const { url } = await client.signIn.sso({
+				domain,
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe("/tenant/authorize");
+		},
+	);
+
+	it("releases domain claims when a provider changes domains or is deleted", async () => {
+		const { auth, client, headers, register } = await setupDomainClaims();
+		await register("first", "old.example.com, shared.example.com");
+		await auth.api.updateSSOProvider({
+			headers,
+			body: {
+				providerId: "first",
+				domain: "new.example.com, SHARED.example.com",
+			},
+		});
+		await expect(
+			register("second", "shared.example.com"),
+		).rejects.toMatchObject({
+			status: "CONFLICT",
+		});
+		await register("second", "old.example.com");
+		await auth.api.deleteSSOProvider({
+			headers,
+			body: { providerId: "first" },
+		});
+		await register("third", "shared.example.com");
+		const { url } = await client.signIn.sso({
+			domain: "shared.example.com",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		expect(new URL(url).pathname).toBe("/third/authorize");
+	});
+
+	it.each(["sqlite", "postgres", "mongodb"] as const)(
+		"allows only one concurrent registration for a normalized domain on %s",
+		async (database) => {
+			const { client, register } = await setupDomainClaims(database);
+			const results = await Promise.allSettled([
+				register("first", "  Acme.example.com"),
+				register("second", "acme.example.com "),
+			]);
+			const accepted = results.filter(
+				(result) => result.status === "fulfilled",
+			);
+			expect(accepted).toHaveLength(1);
+			expect(results).toContainEqual({
+				status: "rejected",
+				reason: expect.objectContaining({ status: "CONFLICT" }),
+			});
+			const { url } = await client.signIn.sso({
+				domain: "acme.example.com",
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe(
+				`/${accepted[0]!.value.providerId}/authorize`,
+			);
+		},
+	);
+
+	it("requires an explicit provider ID for ambiguous legacy domains after migration", async () => {
+		const { auth, client, providerInput, register, user } =
+			await setupDomainClaims();
+		const { adapter } = await auth.$context;
+		for (const [id, domain] of [
+			["legacy-padded-idp", "  acme.example.com  "],
+			["unpadded-idp", "acme.example.com"],
+		] as const) {
+			const provider = providerInput(id, domain);
+			await adapter.create({
+				model: "ssoProvider",
+				data: {
+					...provider,
+					oidcConfig: JSON.stringify(provider.oidcConfig),
+					userId: user.id,
+				},
+			});
+		}
+		const first = await auth.api.migrateSSODomainClaims({ body: { limit: 1 } });
+		expect(first).toMatchObject({ migrated: 1, done: false });
+		const partial = await client.signIn.sso({
+			domain: "acme.example.com",
+			callbackURL: "/dashboard",
+		});
+		expect(partial.error).toMatchObject({
+			status: 503,
+			code: "SSO_DOMAIN_CLAIM_MIGRATION_REQUIRED",
+		});
+		await expect(register("pending", "Acme.example.com")).rejects.toMatchObject(
+			{
+				status: "SERVICE_UNAVAILABLE",
+				body: { code: "SSO_DOMAIN_CLAIM_MIGRATION_REQUIRED" },
+			},
+		);
+		const explicit = await client.signIn.sso({
+			providerId: "unpadded-idp",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		expect(new URL(explicit.url).pathname).toBe("/unpadded-idp/authorize");
+		const second = await auth.api.migrateSSODomainClaims({
+			body: { limit: 1 },
+		});
+		expect(second.migrated).toBe(1);
+		const rerun = await auth.api.migrateSSODomainClaims({ body: { limit: 1 } });
+		expect(rerun).toMatchObject({ migrated: 0, done: true });
+		await expect(register("new", "Acme.example.com")).rejects.toMatchObject({
+			status: "CONFLICT",
+		});
+		for (const input of [
+			{ email: "Alice@acme.example.com" },
+			{ domain: "  Acme.Example.com  " },
+		]) {
+			const result = await client.signIn.sso({
+				...input,
+				callbackURL: "/dashboard",
+			});
+			expect(result.error?.status).toBe(404);
+			expect(result.error?.message).toBe("No provider found for the issuer");
+			expect(result.data).toBeNull();
+		}
+		for (const providerId of ["legacy-padded-idp", "unpadded-idp"]) {
+			const { url } = await client.signIn.sso({
+				providerId,
+				email: "Alice@Acme.Example.com",
+				callbackURL: "/dashboard",
+				fetchOptions: { throw: true },
+			});
+			expect(new URL(url).pathname).toBe(`/${providerId}/authorize`);
+		}
+	});
+
+	it("prefers a verified trimmed match over an unverified raw padded match when domainVerification is enabled", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 1,
+					},
+				},
+				plugins: [
+					sso({
+						domainVerification: {
+							enabled: true,
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [ssoClient()],
+				},
+			},
+		);
+		const { headers } = await signInWithTestUser();
+		const makeOidcConfig = (id: string) => ({
+			clientId: `client-${id}`,
+			clientSecret: `secret-${id}`,
+			authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+			tokenEndpoint: `https://idp.example.com/${id}/token`,
+			jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+			discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+			skipDiscovery: true,
+		});
+
+		await client.sso.register({
+			providerId: "unverified-padded-idp",
+			issuer: "https://idp.example.com/unverified-padded-idp",
+			domain: "  verified.example.com  ",
+			oidcConfig: makeOidcConfig("unverified-padded-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		await client.sso.register({
+			providerId: "verified-unpadded-idp",
+			issuer: "https://idp.example.com/verified-unpadded-idp",
+			domain: "verified.example.com",
+			oidcConfig: makeOidcConfig("verified-unpadded-idp"),
+			fetchOptions: { headers, throw: true },
+		});
+		const ctx = await auth.$context;
+		await ctx.adapter.update({
+			model: "ssoProvider",
+			where: [{ field: "providerId", value: "verified-unpadded-idp" }],
+			update: { domainVerified: true },
+		});
+
+		const verifiedTrimmedRes = await client.signIn.sso({
+			domain: "  verified.example.com  ",
+			callbackURL: "/dashboard",
+			fetchOptions: { throw: true },
+		});
+		const verifiedTrimmedUrl = new URL(verifiedTrimmedRes.url);
+		expect(`${verifiedTrimmedUrl.origin}${verifiedTrimmedUrl.pathname}`).toBe(
+			"https://idp.example.com/verified-unpadded-idp/authorize",
+		);
+
+		await ctx.adapter.update({
+			model: "ssoProvider",
+			where: [{ field: "providerId", value: "unverified-padded-idp" }],
+			update: { domainVerified: true },
+		});
+
+		const ambiguous = await client.signIn.sso({
+			domain: "  verified.example.com  ",
+			callbackURL: "/dashboard",
+		});
+		expect(ambiguous.error?.status).toBe(404);
+		expect(ambiguous.error?.message).toBe("No provider found for the issuer");
 	});
 });
 
@@ -2215,7 +2595,7 @@ describe("OIDC SSO with private_key_jwt", async () => {
 				headers,
 				body: {
 					issuer: server.issuer.url!,
-					domain: "ml-dsa.private-key-jwt.com",
+					domain: "ml-dsa-jwt.example.org",
 					providerId: "private-key-jwt-ml-dsa-provider",
 					oidcConfig: {
 						clientId: "private-key-jwt-ml-dsa-client",
@@ -3143,6 +3523,7 @@ describe("SSO domain lookup with domain verification", () => {
 			},
 		});
 
+		await auth.api.migrateSSODomainClaims({ body: {} });
 		const res = await client.signIn.sso({
 			email: "alice@acme.example.com",
 			callbackURL: "/dashboard",
@@ -3200,6 +3581,7 @@ describe("SSO domain lookup with domain verification", () => {
 			},
 		});
 
+		await auth.api.migrateSSODomainClaims({ body: {} });
 		const res = await client.signIn.sso({
 			email: "alice@eu.acme.example.com",
 			callbackURL: "/dashboard",
@@ -3252,6 +3634,7 @@ describe("SSO domain lookup with domain verification", () => {
 			},
 		});
 
+		await auth.api.migrateSSODomainClaims({ body: {} });
 		const res = await client.signIn.sso({
 			email: "bob@target.example.com",
 			callbackURL: "/dashboard",
@@ -3309,6 +3692,7 @@ describe("SSO domain lookup with domain verification", () => {
 			},
 		});
 
+		await auth.api.migrateSSODomainClaims({ body: {} });
 		const res = await client.signIn.sso({
 			email: "carol@sub.tenant.example.com",
 			callbackURL: "/dashboard",
@@ -3370,6 +3754,7 @@ describe("SSO domain lookup with domain verification", () => {
 			},
 		});
 
+		await auth.api.migrateSSODomainClaims({ body: {} });
 		const exactRes = await client.signIn.sso({
 			email: "frank@only-unverified.example.com",
 			callbackURL: "/dashboard",
@@ -3389,7 +3774,7 @@ describe("SSO domain lookup with domain verification", () => {
 		);
 	});
 
-	it("keeps the first matching provider on the first page when domain verification is disabled", async () => {
+	it("matches the closest legacy parent domain including aliases", async () => {
 		const { auth, client, signInWithTestUser } = await getTestInstance(
 			{
 				trustedOrigins: ["https://idp.example.com"],
@@ -3419,12 +3804,13 @@ describe("SSO domain lookup with domain verification", () => {
 			data: {
 				providerId: "second-subdomain",
 				issuer: "https://idp.example.com/second-subdomain",
-				domain: "team.example.com",
+				domain: "other.example.org, Team.Example.com",
 				userId: user.id,
 				oidcConfig: JSON.stringify(makeOidcConfig("second-subdomain")),
 			},
 		});
 
+		await auth.api.migrateSSODomainClaims({ body: {} });
 		const res = await client.signIn.sso({
 			email: "heidi@app.team.example.com",
 			callbackURL: "/dashboard",
@@ -3434,10 +3820,10 @@ describe("SSO domain lookup with domain verification", () => {
 		});
 
 		expect(res.redirect).toBe(true);
-		expect(res.url).toContain("https://idp.example.com/first-parent/authorize");
+		expect(new URL(res.url).pathname).toBe("/second-subdomain/authorize");
 		expect(res.url).toContain(
 			encodeURIComponent(
-				"http://localhost:3000/api/auth/sso/callback/first-parent",
+				"http://localhost:3000/api/auth/sso/callback/second-subdomain",
 			),
 		);
 	});

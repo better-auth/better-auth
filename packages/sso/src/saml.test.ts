@@ -21,6 +21,7 @@ import { memoryAdapter } from "better-auth/adapters/memory";
 import { APIError } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
 import { parseSetCookieHeader, setCookieToHeader } from "better-auth/cookies";
+import type { SecondaryStorage } from "better-auth/db";
 import { bearer } from "better-auth/plugins";
 import { getHttpTestInstance, getTestInstance } from "better-auth/test";
 import bodyParser from "body-parser";
@@ -1168,6 +1169,7 @@ describe("SAML SSO", async () => {
 		verification: [],
 		account: [],
 		ssoProvider: [],
+		ssoDomainClaim: [],
 	};
 
 	const memory = memoryAdapter(data);
@@ -1230,6 +1232,7 @@ describe("SAML SSO", async () => {
 		data.verification = [];
 		data.account = [];
 		data.ssoProvider = [];
+		data.ssoDomainClaim = [];
 	});
 
 	async function getAuthHeaders() {
@@ -1519,6 +1522,7 @@ describe("SAML SSO", async () => {
 					verification: [],
 					account: [],
 					ssoProvider: [],
+					ssoDomainClaim: [],
 				}),
 				baseURL: "http://localhost:3000",
 				emailAndPassword: {
@@ -1765,7 +1769,7 @@ describe("SAML SSO", async () => {
 		const registerBody = (providerId: string) => ({
 			providerId,
 			issuer: "http://localhost:8081",
-			domain: "http://localhost:8081",
+			domain: `${providerId}.example.com`,
 			samlConfig: {
 				entryPoint: sharedMockIdP.metadataUrl,
 				cert: certificate,
@@ -3322,6 +3326,7 @@ describe("SAML SSO with custom fields", () => {
 		verification: [],
 		account: [],
 		sso_provider: [],
+		ssoDomainClaim: [],
 	};
 
 	const memory = memoryAdapter(data);
@@ -3365,6 +3370,7 @@ describe("SAML SSO with custom fields", () => {
 		data.verification = [];
 		data.account = [];
 		data.sso_provider = [];
+		data.ssoDomainClaim = [];
 	});
 
 	async function getAuthHeaders() {
@@ -3489,6 +3495,7 @@ describe("SSO Provider Config Parsing", () => {
 			verification: [] as any[],
 			account: [] as any[],
 			ssoProvider: [] as any[],
+			ssoDomainClaim: [],
 		};
 
 		const memory = memoryAdapter(data);
@@ -3565,6 +3572,7 @@ describe("SSO Provider Config Parsing", () => {
 				verification: [] as any[],
 				account: [] as any[],
 				ssoProvider: [] as any[],
+				ssoDomainClaim: [],
 			};
 
 			const memory = memoryAdapter(data);
@@ -6992,6 +7000,7 @@ describe("SAML user resolution HTTP", () => {
 						account: [],
 						verification: [],
 						ssoProvider: [],
+						ssoDomainClaim: [],
 					}),
 				}),
 				plugins: [
@@ -9381,6 +9390,7 @@ describe("SAML SSO Hardening", () => {
 				verification: [],
 				account: [],
 				ssoProvider: [],
+				ssoDomainClaim: [],
 			};
 			const memory = memoryAdapter(data);
 			let failProviderLookup = false;
@@ -9606,6 +9616,7 @@ describe("SAML single-reader verified extract validation", () => {
 		encrypted?: boolean;
 		customSpMetadata?: string;
 		customIdpMetadata?: string;
+		authOptions?: Partial<Parameters<typeof getTestInstance>[0]>;
 	}) {
 		const encryptionCert = certificate
 			.replace(/-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----/g, "")
@@ -9624,6 +9635,7 @@ describe("SAML single-reader verified extract validation", () => {
 			);
 
 		const { auth, signInWithTestUser } = await getTestInstance({
+			...opts.authOptions,
 			plugins: [sso({ saml: opts.samlOptions })],
 		});
 		const { headers } = await signInWithTestUser();
@@ -9677,6 +9689,7 @@ describe("SAML single-reader verified extract validation", () => {
 				signedIn: (response.headers.get("set-cookie") ?? "").includes(
 					"better-auth.session_token=",
 				),
+				setCookie: response.headers.get("set-cookie") ?? "",
 			};
 		};
 
@@ -10084,6 +10097,48 @@ describe("SAML single-reader verified extract validation", () => {
 				decryptSpy.mockRestore();
 			}
 		});
+
+		it("rejects foreign-namespace EncryptionMethod elements before decryption", async () => {
+			const providerId = `enc-alg-foreign-ns-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: {
+						onDeprecated: "reject",
+						allowedKeyEncryptionAlgorithms: [KeyEncryptionAlgorithm.RSA_OAEP],
+						allowedDataEncryptionAlgorithms: [
+							DataEncryptionAlgorithm.AES_256_GCM,
+						],
+					},
+				},
+				encrypted: true,
+			});
+			const encryptedXml = Buffer.from(
+				await buildDeprecatedEncryptedResponse(providerId, effectiveSpMetadata),
+				"base64",
+			).toString("utf8");
+			const renamedNs = encryptedXml
+				.replace(
+					/<xenc:EncryptionMethod\b/,
+					'<evil:EncryptionMethod xmlns:evil="urn:example:evil"',
+				)
+				.replace(
+					/<e:EncryptionMethod\b/,
+					'<evil:EncryptionMethod xmlns:evil="urn:example:evil"',
+				)
+				.replace(/<\/e:EncryptionMethod>/, "</evil:EncryptionMethod>");
+			expect(renamedNs).not.toBe(encryptedXml);
+			const decryptSpy = vi.spyOn(saml.SamlLib, "decryptAssertion");
+			try {
+				const result = await postAcs(Buffer.from(renamedNs).toString("base64"));
+				expect(result.signedIn).toBe(false);
+				expect(result.error).toBe("saml_invalid_encrypted_assertion");
+				expect(decryptSpy).not.toHaveBeenCalled();
+			} finally {
+				decryptSpy.mockRestore();
+			}
+		});
 	});
 
 	/**
@@ -10209,6 +10264,685 @@ describe("SAML single-reader verified extract validation", () => {
 			expect(JSON.parse(record!.value).sessionIndex).toBe(
 				"_first-session-index",
 			);
+		});
+
+		/**
+		 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§3.7.1, §3.7.3.2)
+		 */
+		describe("SessionIndex mismatch preservation and array normalization", () => {
+			const buildSloLogoutUrl = (opts: {
+				providerId: string;
+				nameID: string;
+				sessionIndices?: string[];
+				emptySessionIndex?: boolean;
+			}) => {
+				const sloLocation = `${BASE_URL}/sso/saml2/sp/slo/${opts.providerId}`;
+				const sessionIndexXml = opts.emptySessionIndex
+					? "<samlp:SessionIndex/>"
+					: (opts.sessionIndices ?? [])
+							.map((idx) => `<samlp:SessionIndex>${idx}</samlp:SessionIndex>`)
+							.join("");
+				const idp = saml.IdentityProvider({
+					metadata: idpMetadata,
+					privateKey: idPk,
+					privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+					logoutRequestTemplate: {
+						context: `<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{ID}" Version="2.0" IssueInstant="{IssueInstant}" Destination="{Destination}"><saml:Issuer>{Issuer}</saml:Issuer><saml:NameID>{NameID}</saml:NameID>${sessionIndexXml}</samlp:LogoutRequest>`,
+					},
+				});
+				const sp = saml.ServiceProvider({
+					entityID: SP_ENTITY_ID,
+					assertionConsumerService: [
+						{
+							Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+							Location: `${BASE_URL}/sso/saml2/sp/acs/${opts.providerId}`,
+						},
+					],
+					singleLogoutService: [
+						{
+							Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+							Location: sloLocation,
+						},
+					],
+				});
+				const logoutRequest = idp.createLogoutRequest(
+					sp,
+					saml.Constants.wording.binding.redirect,
+					{ logoutNameID: opts.nameID },
+					undefined,
+					(template: string) => ({
+						id: `_${randomUUID()}`,
+						context: saml.SamlLib.replaceTagsByValue(template, {
+							ID: `_${randomUUID()}`,
+							IssueInstant: new Date().toISOString(),
+							Destination: sloLocation,
+							Issuer: IDP_ENTITY_ID,
+							NameID: opts.nameID,
+						}),
+					}),
+				) as { context: string };
+				const parsed = new URL(logoutRequest.context);
+				return `${sloLocation}?SAMLRequest=${encodeURIComponent(parsed.searchParams.get("SAMLRequest")!)}`;
+			};
+
+			async function signInWithSessionIndex(
+				providerId: string,
+				email: string,
+				sessionIndex: string,
+			) {
+				const { auth, postAcs } = await setupProvider({
+					providerId,
+					samlOptions: {
+						allowIdpInitiated: true,
+						enableSingleLogout: true,
+					},
+				});
+				const now = new Date().toISOString();
+				const signedXml = buildSignedSAMLResponse({
+					providerId,
+					email,
+					signMode: "response",
+					authnStatementsXml: `<saml:AuthnStatement AuthnInstant="${now}" SessionIndex="${sessionIndex}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`,
+				});
+				const result = await postAcs(Buffer.from(signedXml).toString("base64"));
+				expect(result.signedIn).toBe(true);
+				const sessionCookieMatch = result.setCookie.match(
+					/better-auth\.session_token=[^;]+/,
+				);
+				expect(sessionCookieMatch?.[0]).toBeTruthy();
+				const sessionCookie = sessionCookieMatch![0];
+				const ctx = await auth.$context;
+				const key = `saml-session:${providerId}:${email}`;
+				const stored = await ctx.internalAdapter.findVerificationValue(key);
+				expect(stored).not.toBeNull();
+				const record = JSON.parse(stored!.value) as {
+					sessionId: string;
+					sessionToken: string;
+					sessionIndex?: string;
+				};
+				return {
+					auth,
+					ctx,
+					key,
+					byIdKey: `saml-session-by-id:${record.sessionId}`,
+					record,
+					sessionCookie,
+				};
+			}
+
+			it("preserves revocation mappings on SessionIndex mismatch so a later valid logout still revokes the session", async () => {
+				const providerId = `slo-mismatch-${randomUUID()}`;
+				const email = `slo-mismatch-${randomUUID()}@example.com`;
+				const { auth, ctx, key, byIdKey, record, sessionCookie } =
+					await signInWithSessionIndex(providerId, email, "_real-session");
+
+				const mismatchRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_wrong-session"],
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(mismatchRes.status).toBe(302);
+				expect(
+					await ctx.internalAdapter.findSession(record.sessionToken),
+				).not.toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(key),
+				).not.toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(byIdKey),
+				).not.toBeNull();
+
+				// Even with the signed session cookie attached, a mismatched SessionIndex
+				// must not revoke the session or clear its revocation mappings.
+				const beforeCookieMismatch = await auth.api.getSession({
+					headers: new Headers({ cookie: sessionCookie }),
+				});
+				expect(beforeCookieMismatch?.session.id).toBe(record.sessionId);
+
+				const cookieMismatchRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_still-wrong"],
+						}),
+						{
+							method: "GET",
+							headers: {
+								cookie: sessionCookie,
+							},
+						},
+					),
+				);
+				expect(cookieMismatchRes.status).toBe(302);
+				expect(cookieMismatchRes.headers.get("set-cookie")).toBeNull();
+				const afterCookieMismatch = await auth.api.getSession({
+					headers: new Headers({ cookie: sessionCookie }),
+				});
+				expect(afterCookieMismatch?.session.id).toBe(record.sessionId);
+				expect(
+					await ctx.internalAdapter.findVerificationValue(key),
+				).not.toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(byIdKey),
+				).not.toBeNull();
+
+				const validRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_real-session"],
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(validRes.status).toBe(302);
+				expect(
+					await ctx.internalAdapter.findSession(record.sessionToken),
+				).toBeNull();
+				expect(await ctx.internalAdapter.findVerificationValue(key)).toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(byIdKey),
+				).toBeNull();
+			});
+
+			it("handles multiple SessionIndex elements and ignores empty SessionIndex elements", async () => {
+				const providerId = `slo-array-${randomUUID()}`;
+				const email = `slo-array-${randomUUID()}@example.com`;
+				const { auth, ctx, key, byIdKey, record } =
+					await signInWithSessionIndex(providerId, email, "_target-idx");
+
+				// Explicit empty <SessionIndex/> must not act as wildcard or erase mappings
+				const emptyRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							emptySessionIndex: true,
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(emptyRes.status).toBe(302);
+				expect(
+					await ctx.internalAdapter.findSession(record.sessionToken),
+				).not.toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(key),
+				).not.toBeNull();
+
+				// Array that doesn't contain the stored SessionIndex must preserve session and mappings
+				const arrayMismatchRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_other-1", "_other-2"],
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(arrayMismatchRes.status).toBe(302);
+				expect(
+					await ctx.internalAdapter.findSession(record.sessionToken),
+				).not.toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(key),
+				).not.toBeNull();
+
+				// Array containing stored SessionIndex revokes session and cleans up both mappings
+				const arrayMatchRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_other-1", "_target-idx"],
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(arrayMatchRes.status).toBe(302);
+				expect(
+					await ctx.internalAdapter.findSession(record.sessionToken),
+				).toBeNull();
+				expect(await ctx.internalAdapter.findVerificationValue(key)).toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(byIdKey),
+				).toBeNull();
+			});
+
+			it("keeps revocation mappings when session deletion fails so a retry can revoke the session", async () => {
+				const providerId = `slo-retry-${randomUUID()}`;
+				const email = `slo-retry-${randomUUID()}@example.com`;
+				const { auth, ctx, key, byIdKey, record } =
+					await signInWithSessionIndex(providerId, email, "_retry-idx");
+
+				const deleteSpy = vi
+					.spyOn(ctx.internalAdapter, "deleteSession")
+					.mockRejectedValueOnce(new Error("transient db failure"));
+				try {
+					const failedAttempt = await auth.handler(
+						new Request(
+							buildSloLogoutUrl({
+								providerId,
+								nameID: email,
+								sessionIndices: ["_retry-idx"],
+							}),
+							{ method: "GET" },
+						),
+					);
+					expect(failedAttempt.status).toBe(500);
+					expect(
+						await ctx.internalAdapter.findSession(record.sessionToken),
+					).not.toBeNull();
+					expect(
+						await ctx.internalAdapter.findVerificationValue(key),
+					).not.toBeNull();
+					expect(
+						await ctx.internalAdapter.findVerificationValue(byIdKey),
+					).not.toBeNull();
+				} finally {
+					deleteSpy.mockRestore();
+				}
+
+				const retryAttempt = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_retry-idx"],
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(retryAttempt.status).toBe(302);
+				expect(
+					await ctx.internalAdapter.findSession(record.sessionToken),
+				).toBeNull();
+				expect(await ctx.internalAdapter.findVerificationValue(key)).toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(byIdKey),
+				).toBeNull();
+			});
+
+			it("does not throw 500 or delete the key when stored SLO mapping JSON is corrupt", async () => {
+				const providerId = `slo-corrupt-${randomUUID()}`;
+				const email = `slo-corrupt-${randomUUID()}@example.com`;
+				const { auth } = await setupProvider({
+					providerId,
+					samlOptions: { enableSingleLogout: true },
+				});
+				const ctx = await auth.$context;
+				const key = `saml-session:${providerId}:${email}`;
+				await ctx.internalAdapter.createVerificationValue({
+					identifier: key,
+					value: "{not-valid-json",
+					expiresAt: new Date(Date.now() + 60_000),
+				});
+
+				const res = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_any"],
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(res.status).toBe(302);
+				expect(
+					await ctx.internalAdapter.findVerificationValue(key),
+				).not.toBeNull();
+			});
+
+			function createTestSecondaryStorage(): SecondaryStorage {
+				const kv = new Map<string, string>();
+				return {
+					get: async (k) => kv.get(k) ?? null,
+					set: async (k, v) => {
+						kv.set(k, v);
+					},
+					delete: async (k) => {
+						kv.delete(k);
+					},
+					getAndDelete: async (k) => {
+						const v = kv.get(k) ?? null;
+						kv.delete(k);
+						return v;
+					},
+					increment: async (k) => {
+						const next = Number(kv.get(k) ?? "0") + 1;
+						kv.set(k, String(next));
+						return next;
+					},
+				};
+			}
+
+			async function multiSessionProvider(
+				providerId: string,
+				email: string,
+				authOptions?: Parameters<typeof setupProvider>[0]["authOptions"],
+			) {
+				const { auth, postAcs } = await setupProvider({
+					providerId,
+					authOptions,
+					samlOptions: {
+						allowIdpInitiated: true,
+						enableSingleLogout: true,
+					},
+				});
+
+				async function signInSession(sessionIndex: string) {
+					const now = new Date().toISOString();
+					const signedXml = buildSignedSAMLResponse({
+						providerId,
+						email,
+						signMode: "response",
+						authnStatementsXml: `<saml:AuthnStatement AuthnInstant="${now}" SessionIndex="${sessionIndex}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`,
+					});
+					const res = await postAcs(Buffer.from(signedXml).toString("base64"));
+					expect(res.status, res.location.toString()).toBe(302);
+					expect(res.error, res.errorDescription ?? undefined).toBeNull();
+					expect(res.signedIn).toBe(true);
+					const cookieMatch = res.setCookie.match(
+						/better-auth\.session_token=[^;]+/,
+					);
+					expect(cookieMatch?.[0]).toBeTruthy();
+					const session = await auth.api.getSession({
+						headers: new Headers({ cookie: cookieMatch![0] }),
+					});
+					expect(session?.session).toBeTruthy();
+					return {
+						cookie: cookieMatch![0],
+						sessionId: session!.session.id,
+						sessionToken: session!.session.token,
+					};
+				}
+				const logout = (sessionIndex?: string, cookie?: string) =>
+					auth.handler(
+						new Request(
+							buildSloLogoutUrl({
+								providerId,
+								nameID: email,
+								sessionIndices: sessionIndex ? [sessionIndex] : [],
+							}),
+							{
+								headers: cookie ? { cookie } : undefined,
+							},
+						),
+					);
+				return {
+					ctx: await auth.$context,
+					signInSession,
+					logout,
+					key: `saml-session:${providerId}:${email}`,
+				};
+			}
+
+			it.each([
+				{ first: "older", cache: false },
+				{ first: "newer", cache: false },
+				{ first: "newer", cache: true },
+			] as const)(
+				"preserves the other session's logout record after revoking the $first session (cache $cache)",
+				async ({ first, cache }) => {
+					const { ctx, signInSession, logout, key } =
+						await multiSessionProvider(
+							"slo-pair",
+							"pair@example.com",
+							cache
+								? {
+										secondaryStorage: createTestSecondaryStorage(),
+										verification: { storeInDatabase: true },
+									}
+								: undefined,
+						);
+					const older = await signInSession("older");
+					const newer = await signInSession("newer");
+					const [revoked, remaining, next] =
+						first === "older"
+							? ([older, newer, "newer"] as const)
+							: ([newer, older, "older"] as const);
+					expect((await logout(first, older.cookie)).status).toBe(302);
+					expect(
+						await ctx.internalAdapter.findSession(revoked.sessionToken),
+					).toBeNull();
+					expect(
+						await ctx.internalAdapter.findVerificationValue(
+							`saml-session-by-id:${revoked.sessionId}`,
+						),
+					).toBeNull();
+					expect(
+						await ctx.internalAdapter.findSession(remaining.sessionToken),
+					).not.toBeNull();
+					expect(
+						JSON.parse(
+							(await ctx.internalAdapter.findVerificationValue(key))!.value,
+						).sessionId,
+					).toBe(remaining.sessionId);
+					expect((await logout(next)).status).toBe(302);
+					expect(
+						await ctx.internalAdapter.findSession(remaining.sessionToken),
+					).toBeNull();
+					expect(
+						await ctx.internalAdapter.findVerificationValue(key),
+					).toBeNull();
+				},
+			);
+
+			it.each(["hashed", "legacy plain"] as const)(
+				"matches an older browser session with a %s record after enabling hashed storage",
+				async (mode) => {
+					const { ctx, signInSession, logout, key } =
+						await multiSessionProvider(
+							"slo-migration",
+							"migration@example.com",
+							{ verification: { storeIdentifier: "hashed" } },
+						);
+					const older = await signInSession("older");
+					const byIdKey = `saml-session-by-id:${older.sessionId}`;
+					if (mode === "legacy plain") {
+						for (const identifier of [key, byIdKey]) {
+							const row =
+								await ctx.internalAdapter.findVerificationValue(identifier);
+							await ctx.adapter.update({
+								model: "verification",
+								where: [{ field: "id", value: row!.id }],
+								update: { identifier },
+							});
+						}
+					}
+					const newer = await signInSession("newer");
+					expect((await logout("other", older.cookie)).status).toBe(302);
+					expect(
+						await ctx.internalAdapter.findSession(older.sessionToken),
+					).not.toBeNull();
+					expect((await logout("older", older.cookie)).status).toBe(302);
+					expect(
+						await ctx.internalAdapter.findSession(older.sessionToken),
+					).toBeNull();
+					expect(
+						await ctx.internalAdapter.findVerificationValue(byIdKey),
+					).toBeNull();
+					expect(
+						await ctx.internalAdapter.findSession(newer.sessionToken),
+					).not.toBeNull();
+					expect(
+						JSON.parse(
+							(await ctx.internalAdapter.findVerificationValue(key))!.value,
+						).sessionId,
+					).toBe(newer.sessionId);
+				},
+			);
+
+			it.each(["missing row", "missing index"] as const)(
+				"preserves the browser session when its database mapping has a %s",
+				async (missing) => {
+					const { ctx, signInSession, logout, key } =
+						await multiSessionProvider("slo-index", "index@example.com");
+					const older = await signInSession("older");
+					const row = await ctx.internalAdapter.findVerificationValue(key);
+					if (missing === "missing row") {
+						await ctx.adapter.delete({
+							model: "verification",
+							where: [{ field: "id", value: row!.id }],
+						});
+					} else {
+						const value = JSON.parse(row!.value);
+						value.sessionIndex = undefined;
+						await ctx.adapter.update({
+							model: "verification",
+							where: [{ field: "id", value: row!.id }],
+							update: { value: JSON.stringify(value) },
+						});
+					}
+					const newer = await signInSession("newer");
+					const res = await logout("newer", older.cookie);
+					expect(res.status).toBe(302);
+					expect(res.headers.get("set-cookie")).toBeNull();
+					expect(
+						await ctx.internalAdapter.findSession(older.sessionToken),
+					).not.toBeNull();
+					expect(
+						await ctx.internalAdapter.findSession(newer.sessionToken),
+					).toBeNull();
+					expect(
+						await ctx.internalAdapter.findVerificationValue(
+							`saml-session-by-id:${older.sessionId}`,
+						),
+					).not.toBeNull();
+					expect((await logout(undefined, older.cookie)).status).toBe(302);
+					expect(
+						await ctx.internalAdapter.findSession(older.sessionToken),
+					).toBeNull();
+				},
+			);
+
+			it("revokes an older browser session when secondary storage is used without database verification rows", async () => {
+				const providerId = `slo-secondary-multi-${randomUUID()}`;
+				const email = `slo-secondary-multi-${randomUUID()}@example.com`;
+				const password = "password123456";
+				const { auth } = await setupProvider({
+					providerId,
+					samlOptions: {
+						allowIdpInitiated: true,
+						enableSingleLogout: true,
+					},
+					authOptions: {
+						emailAndPassword: {
+							enabled: true,
+						},
+						secondaryStorage: createTestSecondaryStorage(),
+					},
+				});
+
+				await auth.api.signUpEmail({
+					body: {
+						email,
+						password,
+						name: "SLO Secondary User",
+					},
+				});
+
+				const ctx = await auth.$context;
+				const key = `saml-session:${providerId}:${email}`;
+
+				const signInAndRecordSLO = async (sessionIndex: string) => {
+					const signInRes = await auth.api.signInEmail({
+						body: { email, password },
+						asResponse: true,
+					});
+					const setCookie = signInRes.headers.get("set-cookie") ?? "";
+					const cookieMatch = setCookie.match(
+						/better-auth\.session_token=[^;]+/,
+					);
+					expect(cookieMatch?.[0]).toBeTruthy();
+					const session = await auth.api.getSession({
+						headers: new Headers({ cookie: cookieMatch![0] }),
+					});
+					expect(session?.session).toBeTruthy();
+					const expiresAt = new Date(session!.session.expiresAt);
+					await ctx.internalAdapter.createVerificationValue({
+						identifier: key,
+						value: JSON.stringify({
+							sessionId: session!.session.id,
+							sessionToken: session!.session.token,
+							providerId,
+							nameID: email,
+							sessionIndex,
+						}),
+						expiresAt,
+					});
+					await ctx.internalAdapter.createVerificationValue({
+						identifier: `saml-session-by-id:${session!.session.id}`,
+						value: key,
+						expiresAt,
+					});
+					return {
+						cookie: cookieMatch![0],
+						sessionId: session!.session.id,
+						sessionToken: session!.session.token,
+					};
+				};
+
+				const olderSession = await signInAndRecordSLO("_older-secondary");
+				const newerSession = await signInAndRecordSLO("_newer-secondary");
+
+				const olderLogoutRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_older-secondary"],
+						}),
+						{
+							method: "GET",
+							headers: { cookie: olderSession.cookie },
+						},
+					),
+				);
+				expect(olderLogoutRes.status).toBe(302);
+				expect(
+					await auth.api.getSession({
+						headers: new Headers({ cookie: olderSession.cookie }),
+					}),
+				).toBeNull();
+				// Newer session and its secondary-storage mapping remain intact
+				expect(
+					await auth.api.getSession({
+						headers: new Headers({ cookie: newerSession.cookie }),
+					}),
+				).not.toBeNull();
+				expect(
+					await ctx.internalAdapter.findVerificationValue(key),
+				).not.toBeNull();
+
+				// Later cookie-free logout for the newer session still revokes it
+				const newerLogoutRes = await auth.handler(
+					new Request(
+						buildSloLogoutUrl({
+							providerId,
+							nameID: email,
+							sessionIndices: ["_newer-secondary"],
+						}),
+						{ method: "GET" },
+					),
+				);
+				expect(newerLogoutRes.status).toBe(302);
+				expect(
+					await auth.api.getSession({
+						headers: new Headers({ cookie: newerSession.cookie }),
+					}),
+				).toBeNull();
+				expect(await ctx.internalAdapter.findVerificationValue(key)).toBeNull();
+			});
 		});
 	});
 

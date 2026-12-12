@@ -310,6 +310,14 @@ export type SSOProvider<O extends SSOOptions> =
 		: BaseSSOProvider & SSOProviderAdditionalFields<O, false>;
 
 export type SSOProviderSchema<O extends SSOOptions> = {
+	ssoDomainClaim: {
+		indexes: [{ fields: ["reservationKey"]; unique: true }];
+		modelName: string;
+		fields: Record<
+			"providerId" | "domainKey" | "sourceVersion" | "reservationKey",
+			DBFieldAttribute
+		>;
+	};
 	ssoProvider: {
 		modelName: string;
 		fields: Record<string, DBFieldAttribute> &
@@ -624,6 +632,15 @@ export interface SSOOptions {
 	 */
 	schema?:
 		| {
+				ssoDomainClaim?: {
+					modelName?: string | undefined;
+					fields?: Partial<
+						Record<
+							"providerId" | "domainKey" | "sourceVersion" | "reservationKey",
+							string
+						>
+					>;
+				};
 				ssoProvider?: {
 					modelName?: string | undefined;
 					fields?: {
@@ -635,6 +652,7 @@ export interface SSOOptions {
 						organizationId?: string | undefined;
 						domain?: string | undefined;
 						domainVerified?: string | undefined;
+						domainClaimVersion?: string | undefined;
 					};
 					additionalFields?: {
 						[key in string]: DBFieldAttribute;

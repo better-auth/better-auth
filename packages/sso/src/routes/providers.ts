@@ -16,6 +16,11 @@ import {
 import * as z from "zod";
 import { DEFAULT_MAX_SAML_METADATA_SIZE } from "../constants";
 import {
+	assertDomainClaimsMigrated,
+	removeProviderClaims,
+	writeProviderDomains,
+} from "../domain-claims";
+import {
 	DiscoveryError,
 	mapDiscoveryErrorToAPIError,
 	validateOIDCEndpointUrls,
@@ -70,6 +75,7 @@ interface SSOProviderRecord {
 	domain: string;
 	organizationId?: string | null;
 	domainVerified?: boolean;
+	domainClaimVersion?: string | null;
 	userId: string;
 	oidcConfig?: string | null;
 	samlConfig?: string | null;
@@ -390,7 +396,10 @@ function getSSOProviderAdditionalFields(options?: SSOOptions) {
 export function filterSSOProviderAdditionalFields<
 	T extends Record<string, unknown>,
 >(provider: T, options?: SSOOptions) {
-	return filterOutputFields(provider, getSSOProviderAdditionalFields(options));
+	return filterOutputFields(provider, {
+		...getSSOProviderAdditionalFields(options),
+		domainClaimVersion: { type: "string", returned: false },
+	});
 }
 
 function getReturnedSSOProviderAdditionalFields(
@@ -908,11 +917,10 @@ export const updateSSOProvider = (options: SSOOptions) => {
 						updateData.issuer = body.issuer;
 					}
 
-					if (body.domain !== undefined) {
-						updateData.domain = body.domain;
-						if (body.domain !== existingProvider.domain) {
-							updateData.domainVerified = false;
-						}
+					const newDomain =
+						body.domain !== existingProvider.domain ? body.domain : undefined;
+					if (newDomain !== undefined) {
+						updateData.domainVerified = false;
 					}
 
 					if (body.samlConfig) {
@@ -1081,11 +1089,22 @@ export const updateSSOProvider = (options: SSOOptions) => {
 						}
 					}
 
-					await trx.update({
-						model: "ssoProvider",
-						where: [{ field: "providerId", value: providerId }],
-						update: updateData,
-					});
+					if (newDomain !== undefined) {
+						await assertDomainClaimsMigrated(trx);
+						await writeProviderDomains(
+							ctx.context.adapter,
+							existingProvider,
+							newDomain,
+							updateData,
+							!!options?.domainVerification?.enabled,
+						);
+					} else if (Object.keys(updateData).length) {
+						await trx.update({
+							model: "ssoProvider",
+							where: [{ field: "id", value: existingProvider.id }],
+							update: updateData,
+						});
+					}
 
 					const updatedProvider = await trx.findOne<SSOProviderRecord>({
 						model: "ssoProvider",
@@ -1175,6 +1194,7 @@ export const deleteSSOProvider = (options?: SSOOptions) => {
 						{ field: "providerId", value: providerId },
 					],
 				});
+				await removeProviderClaims(trx, existingProvider.id);
 			});
 
 			return ctx.json({ success: true });

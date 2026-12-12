@@ -55,6 +55,7 @@ describe("Domain verification", async () => {
 			session: [],
 			account: [],
 			ssoProvider: [],
+			ssoDomainClaim: [],
 			member: [],
 			organization: [],
 		};
@@ -637,6 +638,7 @@ describe("Domain verification", async () => {
 				account: [] as Record<string, unknown>[],
 				verification: [] as Record<string, unknown>[],
 				ssoProvider: [] as Record<string, unknown>[],
+				ssoDomainClaim: [],
 			};
 			const buildAuth = (domainVerificationEnabled: boolean) =>
 				betterAuth({

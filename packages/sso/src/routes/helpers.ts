@@ -1,4 +1,5 @@
 import type { DBAdapter } from "@better-auth/core/db/adapter";
+import type { AuthContext, Verification } from "better-auth";
 import { APIError } from "better-auth/api";
 import { DEFAULT_CLOCK_SKEW_MS } from "../constants";
 import { resolveSigningCerts } from "../saml";
@@ -304,4 +305,33 @@ export function createSAMLPostForm(
 
 	const html = `<!DOCTYPE html><html><body onload="document.forms[0].submit();"><form method="POST" action="${safeAction}"><input type="hidden" name="${safeSamlParam}" value="${safeSamlValue}" />${safeRelayState ? `<input type="hidden" name="RelayState" value="${safeRelayState}" />` : ""}<noscript><input type="submit" value="Continue" /></noscript></form></body></html>`;
 	return new Response(html, { headers: { "Content-Type": "text/html" } });
+}
+
+const SAML_SESSION_RECORD_PAGE_SIZE = 100;
+
+export async function findSAMLSessionRecord(
+	ctx: Pick<AuthContext, "adapter">,
+	storedIdentifier: string,
+	plainIdentifier: string,
+	isOwnRecord: (record: Verification) => boolean,
+): Promise<Verification | undefined> {
+	for (let offset = 0; ; offset += SAML_SESSION_RECORD_PAGE_SIZE) {
+		const page = await ctx.adapter.findMany<Verification>({
+			model: "verification",
+			where: [
+				{
+					field: "identifier",
+					operator: "in",
+					value: [storedIdentifier, plainIdentifier],
+				},
+			],
+			sortBy: { field: "id", direction: "asc" },
+			limit: SAML_SESSION_RECORD_PAGE_SIZE,
+			offset,
+		});
+		const record = page.find(isOwnRecord);
+		if (record || page.length < SAML_SESSION_RECORD_PAGE_SIZE) {
+			return record;
+		}
+	}
 }
