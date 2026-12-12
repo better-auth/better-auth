@@ -30,7 +30,11 @@ import type { Session, User } from "../types";
 import { getDate } from "../utils/date";
 import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
-import { isDynamicBaseURLConfig } from "../utils/url";
+import {
+	getProtocolFromSource,
+	isDynamicBaseURLConfig,
+	isRequestLike,
+} from "../utils/url";
 import { decodeCompactCookieCache, parseCookieCachePayload } from "./cache";
 import {
 	parseCookies,
@@ -45,7 +49,60 @@ import {
 	setAccountCookie,
 } from "./session-store";
 
-export function createCookieGetter(options: BetterAuthOptions) {
+/**
+ * Whether `Secure` and the `__Secure-` prefix have to be decided per request
+ * instead of once when the instance is created.
+ *
+ * True for `advanced.useSecureCookies: "auto"` and for the function form.
+ */
+export function isPerRequestSecureCookies(options: BetterAuthOptions) {
+	const configured = options.advanced?.useSecureCookies;
+	return configured === "auto" || typeof configured === "function";
+}
+
+/**
+ * The `Secure` decision for one response.
+ *
+ * `"auto"` reads the scheme of the request that is being answered, so the
+ * `__Secure-` prefix only appears on `https`. A function decides for itself.
+ * Both need a request: without one they fall back to the static decision
+ * taken when the instance was created.
+ */
+function resolveSecureCookies(
+	options: BetterAuthOptions,
+	source: Request | Headers | undefined,
+	staticSecure: boolean,
+	dynamicProtocol: "http" | "https" | "auto" | undefined,
+): boolean {
+	const configured = options.advanced?.useSecureCookies;
+	if (typeof configured === "boolean") {
+		return configured;
+	}
+	if (configured === "auto") {
+		if (!source) {
+			return staticSecure;
+		}
+		return (
+			getProtocolFromSource(
+				source,
+				dynamicProtocol,
+				options.advanced?.trustedProxyHeaders,
+			) === "https"
+		);
+	}
+	if (typeof configured === "function") {
+		if (!source || !isRequestLike(source)) {
+			return staticSecure;
+		}
+		return configured(source);
+	}
+	return staticSecure;
+}
+
+export function createCookieGetter(
+	options: BetterAuthOptions,
+	source?: Request | Headers | undefined,
+) {
 	const baseURLString =
 		typeof options.baseURL === "string" ? options.baseURL : undefined;
 	const dynamicProtocol =
@@ -54,28 +111,32 @@ export function createCookieGetter(options: BetterAuthOptions) {
 			: undefined;
 
 	/**
-	 * Determines whether cookies should use the `Secure` flag.
+	 * The decision used when no request is being answered.
 	 *
 	 * Resolution order:
-	 * 1. `advanced.useSecureCookies` — explicit user override, always wins.
-	 * 2. Dynamic config `protocol: "https"` / `"http"` — honour the explicit setting.
-	 * 3. Static `baseURL` string — check if it starts with `https://`.
-	 * 4. Fallback — `isProduction` (i.e. `NODE_ENV === "production"`).
+	 * 1. Dynamic config `protocol: "https"` / `"http"` — honour the explicit setting.
+	 * 2. Static `baseURL` string — check if it starts with `https://`.
+	 * 3. Fallback — `isProduction` (i.e. `NODE_ENV === "production"`).
 	 *
 	 * For dynamic configs with `protocol: "auto"` or unset, the actual
 	 * protocol depends on each incoming request and is unknown at init time,
-	 * so we fall back to step 4.
+	 * so we fall back to step 3. `resolveSecureCookies` overrides this with
+	 * the request's own scheme when `useSecureCookies` asks for it.
 	 */
-	const secure =
-		options.advanced?.useSecureCookies !== undefined
-			? options.advanced?.useSecureCookies
-			: dynamicProtocol === "https"
-				? true
-				: dynamicProtocol === "http"
-					? false
-					: baseURLString
-						? baseURLString.startsWith("https://")
-						: isProduction;
+	const staticSecure =
+		dynamicProtocol === "https"
+			? true
+			: dynamicProtocol === "http"
+				? false
+				: baseURLString
+					? baseURLString.startsWith("https://")
+					: isProduction;
+	const secure = resolveSecureCookies(
+		options,
+		source,
+		staticSecure,
+		dynamicProtocol,
+	);
 	const secureCookiePrefix = secure ? SECURE_COOKIE_PREFIX : "";
 	const crossSubdomainEnabled =
 		!!options.advanced?.crossSubDomainCookies?.enabled;
@@ -120,8 +181,11 @@ export function createCookieGetter(options: BetterAuthOptions) {
 	return createCookie;
 }
 
-export function getCookies(options: BetterAuthOptions) {
-	const createCookie = createCookieGetter(options);
+export function getCookies(
+	options: BetterAuthOptions,
+	source?: Request | Headers | undefined,
+) {
+	const createCookie = createCookieGetter(options, source);
 	const sessionMaxAge = options.session?.expiresIn || sec("7d");
 	const sessionToken = createCookie("session_token", {
 		maxAge: sessionMaxAge,
