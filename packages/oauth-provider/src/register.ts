@@ -242,9 +242,20 @@ function getRawHttpHostname(redirectUri: string): string | null {
 
 function isExactLoopbackHttpRedirectUri(redirectUri: string): boolean {
 	const hostname = getRawHttpHostname(redirectUri);
-	return (
-		hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]"
-	);
+	if (
+		hostname !== "localhost" &&
+		hostname !== "127.0.0.1" &&
+		hostname !== "[::1]"
+	) {
+		return false;
+	}
+	// The raw text must name the host a browser resolves. The WHATWG parser
+	// treats "\" as "/", so `http://evil.com\@localhost/cb` goes to evil.com.
+	try {
+		return new URL(redirectUri).hostname === hostname;
+	} catch {
+		return false;
+	}
 }
 
 function assertDynamicRegistrationResourcesAllowed(

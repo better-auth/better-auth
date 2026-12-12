@@ -1900,6 +1900,36 @@ describe("oauth register - application_type", async () => {
 		expect(body.error).toBe("invalid_redirect_uri");
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13347
+	 */
+	it.each([
+		"http://evil.com\\@localhost/callback",
+		"http://evil.com\\@127.0.0.1/callback",
+		"http://evil.com\\@[::1]/callback",
+	])(
+		"rejects %s, whose URL host is not the loopback host after the backslash",
+		async (redirectUri) => {
+			const response = await register({
+				application_type: "native",
+				token_endpoint_auth_method: "none",
+				redirect_uris: [redirectUri],
+			});
+			expect(response.status).toBe(400);
+			const body = (await response.json()) as { error?: string };
+			expect(body.error).toBe("invalid_redirect_uri");
+		},
+	);
+
+	it("registers a native client with an IPv6 loopback redirect URI", async () => {
+		const response = await register({
+			application_type: "native",
+			token_endpoint_auth_method: "none",
+			redirect_uris: ["http://[::1]:3005/callback"],
+		});
+		expect(response.status).toBe(201);
+	});
+
 	it("rejects loopback back-channel logout targets", async () => {
 		const response = await register({
 			application_type: "native",
