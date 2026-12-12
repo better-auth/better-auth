@@ -55,9 +55,7 @@ Better Auth reserves each used assertion ID for as long as it could accept the a
   The reservation needs database-backed verification storage. With `secondaryStorage` configured, set [`verification.storeInDatabase: true`](/docs/reference/options#verification), or every SAML sign-in fails at this step.
 </Callout>
 
-| `error`           | `error_description`                    | Cause                              | Fix                                              |
-| ----------------- | -------------------------------------- | ---------------------------------- | ------------------------------------------------ |
-| `replay_detected` | `SAML assertion has already been used` | The assertion ID was already used. | Have the user start sign-in again from your app. |
+If the redirect includes `error=replay_detected` and the message `SAML assertion has already been used`, have the user start sign-in again from your app.
 
 ## Timestamp validation
 
@@ -78,11 +76,11 @@ sso({
 })
 ```
 
-| `error`      | `error_description`                                    | Cause                                                      | Fix                                                                                                   |
-| ------------ | ------------------------------------------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `saml_error` | `SAML assertion is not yet valid`                      | The current time is before `NotBefore` minus `clockSkew`.  | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
-| `saml_error` | `SAML assertion has expired`                           | The current time is after `NotOnOrAfter` plus `clockSkew`. | If your server's clock and the IdP's differ, sync them, or raise `clockSkew` to cover the difference. |
-| `saml_error` | `SAML assertion missing required timestamp conditions` | `requireTimestamps` is on and the assertion has neither.   | Configure the IdP to send `NotOnOrAfter`.                                                             |
+If the redirect includes `error=saml_error`, check `error_description` for a timestamp error.
+
+* `SAML assertion is not yet valid` means the server time is before `NotBefore` minus `clockSkew`. Check that the server and IdP clocks agree.
+* `SAML assertion has expired` means the server time is after `NotOnOrAfter` plus `clockSkew`. Check both clocks and start sign-in again.
+* `SAML assertion missing required timestamp conditions` means `requireTimestamps` is on and both timestamps are missing. Configure the IdP to send `NotBefore`, `NotOnOrAfter`, or both in `Conditions`.
 
 If the bearer deadline is missing, invalid, or expired, Better Auth returns `invalid_saml_response`. Check the `error_description` for the cause. Configure the IdP to send a valid UTC timestamp on the matching `SubjectConfirmationData`. For an expired response, start sign-in again and check that the server and IdP clocks agree.
 
