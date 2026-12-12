@@ -2802,9 +2802,32 @@ describe("per-request secure cookies", () => {
 		const cookies = signIn.headers.get("set-cookie") ?? "";
 		expect(cookies).toContain("better-auth.session_token");
 		expect(cookies).not.toContain(SECURE_COOKIE_PREFIX);
+		expect(cookies).not.toContain("Secure");
 	});
 
-	it("applies the per-request decision to a direct api call with a request", async () => {
+	it("follows an http request on a direct api call, not the https baseURL", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+			advanced: { useSecureCookies: "auto" },
+		});
+
+		const signIn = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			request: new Request("http://localhost:4330/api/auth/sign-in/email", {
+				method: "POST",
+				headers: { origin: "http://localhost:4330" },
+			}),
+			asResponse: true,
+		});
+		expect(signIn.status).toBe(200);
+		const cookies = signIn.headers.get("set-cookie") ?? "";
+		expect(cookies).toContain("better-auth.session_token");
+		expect(cookies).not.toContain(SECURE_COOKIE_PREFIX);
+		expect(cookies).not.toContain("Secure");
+	});
+
+	it("follows an https request on a direct api call", async () => {
 		const { auth, testUser } = await getTestInstance({
 			baseURL: "https://app.example.com",
 			trustedOrigins: ["https://app.example.com"],
@@ -2820,9 +2843,9 @@ describe("per-request secure cookies", () => {
 			asResponse: true,
 		});
 		expect(signIn.status).toBe(200);
-		expect(signIn.headers.get("set-cookie")).toContain(
-			`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
-		);
+		const cookies = signIn.headers.get("set-cookie") ?? "";
+		expect(cookies).toContain(`${SECURE_COOKIE_PREFIX}better-auth.session_token`);
+		expect(cookies).toContain("Secure");
 	});
 
 	it("runs a useSecureCookies function once per call", async () => {
