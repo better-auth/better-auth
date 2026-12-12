@@ -31,6 +31,7 @@ import { getDate } from "../utils/date";
 import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
 import {
+	getBaseURL,
 	getProtocolFromSource,
 	isDynamicBaseURLConfig,
 	isRequestLike,
@@ -61,27 +62,67 @@ export function isPerRequestSecureCookies(options: BetterAuthOptions) {
 }
 
 /**
- * The `Secure` decision for one response.
- *
- * `"auto"` reads the scheme of the request that is being answered, so the
- * `__Secure-` prefix only appears on `https`. A function decides for itself.
- * Both need a request: without one they fall back to the static decision
- * taken when the instance was created.
+ * The `Secure` decision taken when no request is being answered: the dynamic
+ * config's own protocol, then `baseURL`'s scheme, then `isProduction`.
  */
-function resolveSecureCookies(
+function getStaticSecureCookies(options: BetterAuthOptions): boolean {
+	const configured = options.advanced?.useSecureCookies;
+	if (typeof configured === "boolean") return configured;
+	const baseURLString =
+		typeof options.baseURL === "string" ? options.baseURL : undefined;
+	const dynamicProtocol =
+		typeof options.baseURL === "object" && options.baseURL !== null
+			? options.baseURL.protocol
+			: undefined;
+	if (dynamicProtocol === "https") return true;
+	if (dynamicProtocol === "http") return false;
+	if (baseURLString) return baseURLString.startsWith("https://");
+	return isProduction;
+}
+
+/**
+ * A `Request` for a call that only brought headers, built from the same host
+ * and proxy headers the rest of the request pipeline reads.
+ */
+function requestFromSource(
+	options: BetterAuthOptions,
+	source: Request | Headers,
+): Request {
+	if (isRequestLike(source)) {
+		return source;
+	}
+	const baseURL =
+		getBaseURL(
+			typeof options.baseURL === "string" ? options.baseURL : undefined,
+			options.basePath,
+			source,
+			undefined,
+			options.advanced?.trustedProxyHeaders,
+		) ?? "http://localhost";
+	return new Request(baseURL, { headers: source });
+}
+
+/**
+ * The `Secure` decision for one call, or `undefined` when the option does not
+ * ask for a per-request decision or the call brought no request or headers.
+ *
+ * Callers resolve it once per call and hand the boolean to the cookie
+ * builders, so a function form runs exactly once per call instead of once per
+ * cookie built.
+ */
+export function resolvePerRequestSecureCookies(
 	options: BetterAuthOptions,
 	source: Request | Headers | undefined,
-	staticSecure: boolean,
-	dynamicProtocol: "http" | "https" | "auto" | undefined,
-): boolean {
-	const configured = options.advanced?.useSecureCookies;
-	if (typeof configured === "boolean") {
-		return configured;
+): boolean | undefined {
+	if (!isPerRequestSecureCookies(options) || !source) {
+		return undefined;
 	}
+	const configured = options.advanced?.useSecureCookies;
 	if (configured === "auto") {
-		if (!source) {
-			return staticSecure;
-		}
+		const dynamicProtocol =
+			typeof options.baseURL === "object" && options.baseURL !== null
+				? options.baseURL.protocol
+				: undefined;
 		return (
 			getProtocolFromSource(
 				source,
@@ -91,12 +132,9 @@ function resolveSecureCookies(
 		);
 	}
 	if (typeof configured === "function") {
-		if (!source || !isRequestLike(source)) {
-			return staticSecure;
-		}
-		return configured(source);
+		return configured(requestFromSource(options, source));
 	}
-	return staticSecure;
+	return undefined;
 }
 
 export function createCookieGetter(
@@ -110,33 +148,9 @@ export function createCookieGetter(
 			? options.baseURL.protocol
 			: undefined;
 
-	/**
-	 * The decision used when no request is being answered.
-	 *
-	 * Resolution order:
-	 * 1. Dynamic config `protocol: "https"` / `"http"` — honour the explicit setting.
-	 * 2. Static `baseURL` string — check if it starts with `https://`.
-	 * 3. Fallback — `isProduction` (i.e. `NODE_ENV === "production"`).
-	 *
-	 * For dynamic configs with `protocol: "auto"` or unset, the actual
-	 * protocol depends on each incoming request and is unknown at init time,
-	 * so we fall back to step 3. `resolveSecureCookies` overrides this with
-	 * the request's own scheme when `useSecureCookies` asks for it.
-	 */
-	const staticSecure =
-		dynamicProtocol === "https"
-			? true
-			: dynamicProtocol === "http"
-				? false
-				: baseURLString
-					? baseURLString.startsWith("https://")
-					: isProduction;
-	const secure = resolveSecureCookies(
-		options,
-		source,
-		staticSecure,
-		dynamicProtocol,
-	);
+	const secure =
+		resolvePerRequestSecureCookies(options, source) ??
+		getStaticSecureCookies(options);
 	const secureCookiePrefix = secure ? SECURE_COOKIE_PREFIX : "";
 	const crossSubdomainEnabled =
 		!!options.advanced?.crossSubDomainCookies?.enabled;
