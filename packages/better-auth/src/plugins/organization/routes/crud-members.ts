@@ -12,7 +12,8 @@ import { assertQueryableField } from "../../../db/query-field";
 import { toZodSchema } from "../../../db/to-zod";
 import { defaultRoles } from "../access/statement";
 import {
-	deleteMemberById,
+	captureOrgTeamMembers,
+	createMemberWithTeams,
 	deleteMemberSnapshot,
 	getOrgAdapter,
 } from "../adapter";
@@ -144,6 +145,13 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 						ORGANIZATION_ERROR_CODES.TEAM_NOT_FOUND,
 					);
 				}
+				if (
+					typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam ===
+						"function" &&
+					!session
+				) {
+					throw APIError.fromStatus("UNAUTHORIZED");
+				}
 			}
 
 			const membershipLimit = ctx.context.orgOptions?.membershipLimit ?? 100;
@@ -233,61 +241,33 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				};
 			}
 
-			const createdMember = await adapter.createMember(memberData, {
-				maxMembers: limit,
-			});
-
+			let maximumMembersPerTeam: number | undefined;
 			if (teamId) {
-				try {
-					if (
-						typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
-						"undefined"
-					) {
-						const configuredMaximumMembersPerTeam =
-							ctx.context.orgOptions.teams.maximumMembersPerTeam;
-						let maximumMembersPerTeam: number;
-						if (typeof configuredMaximumMembersPerTeam === "function") {
-							if (!session) {
-								throw APIError.fromStatus("UNAUTHORIZED");
-							}
-							maximumMembersPerTeam = await configuredMaximumMembersPerTeam({
-								teamId,
-								session: {
-									user: session.user,
-									session: session.session,
-								},
-								organizationId: orgId,
-							});
-						} else {
-							maximumMembersPerTeam = configuredMaximumMembersPerTeam;
-						}
-						const result = await adapter.addTeamMemberWithLimit({
-							userId: user.id,
-							teamId,
-							maximumMembersPerTeam,
-						});
-						if (result.status === "limitReached") {
-							throw APIError.from(
-								"FORBIDDEN",
-								ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
-							);
-						}
-					} else {
-						await adapter.findOrCreateTeamMember({
-							userId: user.id,
-							teamId,
-						});
+				const configuredMaximumMembersPerTeam =
+					ctx.context.orgOptions.teams?.maximumMembersPerTeam;
+				if (typeof configuredMaximumMembersPerTeam === "function") {
+					if (!session) {
+						throw APIError.fromStatus("UNAUTHORIZED");
 					}
-				} catch (error) {
-					const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
-					await deleteMemberById(currentAdapter, {
-						memberId: createdMember.id,
+					maximumMembersPerTeam = await configuredMaximumMembersPerTeam({
+						teamId,
+						session: {
+							user: session.user,
+							session: session.session,
+						},
 						organizationId: orgId,
-						userId: user.id,
 					});
-					throw error;
+				} else {
+					maximumMembersPerTeam = configuredMaximumMembersPerTeam;
 				}
 			}
+
+			const { member: createdMember } = await createMemberWithTeams<O>(
+				ctx.context,
+				memberData,
+				teamId ? [{ teamId, maximumMembersPerTeam }] : [],
+				limit,
+			);
 
 			// Run afterAddMember hook
 			if (option?.organizationHooks?.afterAddMember) {
@@ -509,6 +489,18 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 
+			// Snapshot team rows before beforeRemoveMember so hooks that insert a
+			// replacement member row directly cannot cause new team grants to be
+			// deleted alongside pre-removal team grants.
+			const preHookTeamMembers =
+				options?.teams?.enabled &&
+				options?.organizationHooks?.beforeRemoveMember
+					? await captureOrgTeamMembers(currentAdapter, defaultPageSize, {
+							organizationId,
+							userId: toBeRemovedMember.userId,
+						})
+					: undefined;
+
 			// Run beforeRemoveMember hook
 			if (options?.organizationHooks?.beforeRemoveMember) {
 				await options?.organizationHooks.beforeRemoveMember({
@@ -518,7 +510,8 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 			await deleteMemberSnapshot(ctx.context, options, {
-				memberIds: targetMemberRows.map((row) => row.id),
+				targetMembers: targetMemberRows,
+				preHookTeamMembers,
 				organizationId,
 				userId: toBeRemovedMember.userId,
 			});
@@ -1043,7 +1036,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 				}
 			}
 			await deleteMemberSnapshot(ctx.context, options, {
-				memberIds: targetMemberRows.map((row) => row.id),
+				targetMembers: targetMemberRows,
 				organizationId: ctx.body.organizationId,
 				userId: session.user.id,
 			});

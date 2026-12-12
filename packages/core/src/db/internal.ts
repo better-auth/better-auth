@@ -2,6 +2,7 @@ export {
 	encodeDeterministicId,
 	encodeDeterministicIdCandidates,
 } from "./adapter/get-id-field";
+export { findOneWithStoredDate } from "./adapter/stored-date";
 export {
 	type BoundedDatabaseIndexDialect,
 	type DBTableIndexSource,

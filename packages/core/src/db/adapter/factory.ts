@@ -23,6 +23,7 @@ import type {
 	JoinOption,
 	Where,
 } from "./index";
+import { captureStoredDateText } from "./stored-date";
 import type {
 	AdapterFactoryConfig,
 	AdapterFactoryOptions,
@@ -311,6 +312,7 @@ export const createAdapterFactory =
 			inputModel: string,
 			select: string[] = [],
 			join: JoinConfig | undefined,
+			onStoredDateText?: (key: string, text: string) => void,
 		) => {
 			const transformSingleOutput = async (
 				data: Record<string, any> | null,
@@ -350,6 +352,13 @@ export const createAdapterFactory =
 								)?.[0] || originalKey
 							];
 
+						if (
+							onStoredDateText &&
+							field.type === "date" &&
+							typeof newValue === "string"
+						) {
+							onStoredDateText(key, newValue);
+						}
 						if (field.transform?.output) {
 							newValue = await field.transform.output(newValue);
 						}
@@ -1120,11 +1129,13 @@ export const createAdapterFactory =
 				where: unsafeWhere,
 				select,
 				join: unsafeJoin,
+				[captureStoredDateText]: onStoredDateText,
 			}: {
 				model: string;
 				where: Where[];
 				select?: string[] | undefined;
 				join?: JoinOption | undefined;
+				[captureStoredDateText]?: (key: string, text: string) => void;
 			}) => {
 				transactionId++;
 				const thisTransactionId = transactionId;
@@ -1187,7 +1198,13 @@ export const createAdapterFactory =
 				// Handle fallback join if adapter doesn't support joins
 				let transformed = res as any;
 				if (!config.disableTransformOutput) {
-					transformed = await transformOutput(res, modelKey, select, join);
+					transformed = await transformOutput(
+						res,
+						modelKey,
+						select,
+						join,
+						onStoredDateText,
+					);
 				}
 				debugLog(
 					{ method: "findOne" },

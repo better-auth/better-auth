@@ -11,11 +11,17 @@ import { setSessionCookie } from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
 import type { PrettifyDeep } from "../../../types/helper";
-import { getOrgAdapter } from "../adapter";
+import {
+	admitTeamMember,
+	findMemberForTeamGrant,
+	getOrgAdapter,
+	matchesCapturedMember,
+	removeTeamMemberById,
+} from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import { hasPermission } from "../has-permission";
-import type { Invitation, TeamMember } from "../schema";
+import type { Invitation, Member, TeamMember } from "../schema";
 import { teamSchema } from "../schema";
 import type { OrganizationOptions } from "../types";
 
@@ -1248,10 +1254,12 @@ export const addTeamMember = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
-			const toBeAddedMember = await adapter.findMemberByOrgId({
-				userId: ctx.body.userId,
-				organizationId: organizationId,
-			});
+			const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
+			const toBeAddedMember = await findMemberForTeamGrant(
+				currentAdapter,
+				organizationId,
+				ctx.body.userId,
+			);
 
 			if (!toBeAddedMember) {
 				throw APIError.from(
@@ -1305,38 +1313,70 @@ export const addTeamMember = <O extends OrganizationOptions>(options: O) =>
 				}
 			}
 
-			let teamMember: TeamMember;
-			if (
+			const maximumMembersPerTeam =
 				typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
 				"undefined"
-			) {
-				const maximumMembersPerTeam =
-					typeof ctx.context.orgOptions.teams.maximumMembersPerTeam ===
-					"function"
+					? typeof ctx.context.orgOptions.teams.maximumMembersPerTeam ===
+						"function"
 						? await ctx.context.orgOptions.teams.maximumMembersPerTeam({
 								teamId: ctx.body.teamId,
 								session,
 								organizationId,
 							})
-						: ctx.context.orgOptions.teams.maximumMembersPerTeam;
-				const result = await adapter.addTeamMemberWithLimit({
+						: ctx.context.orgOptions.teams.maximumMembersPerTeam
+					: undefined;
+			const result = await admitTeamMember(
+				ctx.context.adapter,
+				{
 					teamId: ctx.body.teamId,
 					userId: ctx.body.userId,
 					maximumMembersPerTeam,
-				});
-				if (result.status === "limitReached") {
-					throw APIError.from(
-						"FORBIDDEN",
-						ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
-					);
-				}
-				teamMember = result.member;
-			} else {
-				teamMember = await adapter.findOrCreateTeamMember({
-					teamId: ctx.body.teamId,
-					userId: ctx.body.userId,
-				});
+				},
+				toBeAddedMember,
+			);
+			if (result.status === "limitReached") {
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
+				);
 			}
+			const matchingMembers = await currentAdapter.findMany<Member>({
+				model: "member",
+				where: [
+					{ field: "id", value: toBeAddedMember.id },
+					{ field: "organizationId", value: organizationId },
+					{ field: "userId", value: ctx.body.userId },
+				],
+				limit: 1,
+			});
+			const stillOriginalOrgMember = matchingMembers.some((row) =>
+				matchesCapturedMember(row, toBeAddedMember),
+			);
+			if (!stillOriginalOrgMember) {
+				if (result.created) {
+					try {
+						await removeTeamMemberById(currentAdapter, {
+							...result.member,
+							membershipKey: result.membershipKey,
+						});
+					} catch (cleanupError) {
+						ctx.context.logger.error(
+							"Failed to clean up team seat after member removal during addTeamMember",
+							{
+								teamId: ctx.body.teamId,
+								teamMemberId: result.member.id,
+								userId: ctx.body.userId,
+								error: cleanupError,
+							},
+						);
+					}
+				}
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION,
+				);
+			}
+			const teamMember: TeamMember = result.member;
 
 			// Run afterAddTeamMember hook
 			if (options?.organizationHooks?.afterAddTeamMember) {
