@@ -7,7 +7,7 @@ import { defu } from "defu";
 import type { WritableAtom } from "nanostores";
 import { getBaseURL } from "../utils/url";
 import { redirectPlugin } from "./fetch-plugins";
-import { parseJSON } from "./parser";
+import { collectPluginDateHints, parseJSON } from "./parser";
 import type { SessionData } from "./session-atom";
 import { getSessionAtom, hydrateSessionAtom } from "./session-atom";
 
@@ -84,6 +84,9 @@ export const getClientConfig = (
 		onResponse: _onResponse,
 		...restOfFetchOptions
 	} = options?.fetchOptions || {};
+	const { dateFields, nonDateFields } = collectPluginDateHints(
+		options?.plugins,
+	);
 	const $fetch = createFetch({
 		baseURL,
 		...(isCredentialsSupported ? { credentials: "include" } : {}),
@@ -94,6 +97,9 @@ export const getClientConfig = (
 			}
 			return parseJSON(text, {
 				strict: false,
+				parseDates: options?.parseDates,
+				dateFields,
+				nonDateFields,
 			});
 		},
 		customFetchImpl: fetch,
