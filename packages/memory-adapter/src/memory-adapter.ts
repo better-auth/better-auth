@@ -245,6 +245,7 @@ export const memoryAdapter = (
 					modelKey: string,
 					join?: JoinConfig,
 					select?: string[],
+					sortBy?: { field: string; direction: "asc" | "desc" },
 				): any[] {
 					const baseRecords = (() => {
 						const table = activeDb[model];
@@ -333,7 +334,7 @@ export const memoryAdapter = (
 							}
 						};
 
-						let records = table.filter((record: any) => {
+						const records = table.filter((record: any) => {
 							if (!where.length || where.length === 0) {
 								return true;
 							}
@@ -351,24 +352,26 @@ export const memoryAdapter = (
 
 							return result;
 						});
-						if (select?.length && select.length > 0) {
-							records = records.map((record: any) =>
-								Object.fromEntries(
-									Object.entries(record).filter(([key]) =>
-										select.includes(
-											getDefaultFieldName({
-												model: modelKey,
-												field: key,
-											}),
-										),
-									),
-								),
-							);
-						}
-						return records;
+						return applySortToRecords(records, sortBy, modelKey);
 					})();
 
-					if (!join) return baseRecords;
+					// Runs last, since sorting and joins read fields that may not be selected.
+					const applySelect = (records: any[]) => {
+						if (!select?.length) return records;
+						return records.map((record) =>
+							Object.fromEntries(
+								Object.entries(record).filter(
+									([key]) =>
+										(join && key in join) ||
+										select.includes(
+											getDefaultFieldName({ model: modelKey, field: key }),
+										),
+								),
+							),
+						);
+					};
+
+					if (!join) return applySelect(baseRecords);
 
 					// Group results by base model and nest joined data as arrays
 					const grouped = new Map<string, any>();
@@ -435,7 +438,7 @@ export const memoryAdapter = (
 						}
 					}
 
-					return Array.from(grouped.values());
+					return applySelect(Array.from(grouped.values()));
 				}
 				return {
 					create: async ({ model, data }) => {
@@ -489,6 +492,7 @@ export const memoryAdapter = (
 							modelKey,
 							join,
 							select,
+							sortBy,
 						);
 
 						if (join) {
@@ -497,9 +501,6 @@ export const memoryAdapter = (
 							if (!resArray.length) {
 								return [];
 							}
-
-							// Apply sorting to nested objects
-							applySortToRecords(resArray, sortBy, modelKey);
 
 							// Apply offset and limit
 							let paginatedRecords = resArray;
@@ -515,7 +516,7 @@ export const memoryAdapter = (
 
 						// Without join - original logic
 						const resArray = res as any[];
-						let table = applySortToRecords(resArray, sortBy, modelKey);
+						let table = resArray;
 						if (offset !== undefined) {
 							table = table.slice(offset);
 						}
