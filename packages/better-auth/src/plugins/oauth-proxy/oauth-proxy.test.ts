@@ -2619,3 +2619,168 @@ describe("oauth-proxy callback binding", () => {
 		expect(location.searchParams.get("error")).toBe("invalid_code");
 	});
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13063
+ */
+describe("oauth-proxy skipStateCookieCheck", () => {
+	const proxySecret = "shared-state-cookie-check-secret";
+	const socialProviders = {
+		google: {
+			clientId: "test",
+			clientSecret: "test",
+		},
+	};
+
+	async function setupProxiedSignIn(options?: {
+		skipStateCookieCheck?: boolean;
+	}) {
+		const preview = await getTestInstance(
+			{
+				baseURL: "http://preview.example.com",
+				secret: "preview-main-secret",
+				plugins: [
+					oAuthProxy({
+						productionURL: "http://localhost:3000",
+						secret: proxySecret,
+						...options,
+					}),
+				],
+				socialProviders,
+			},
+			{ disableTestUser: true },
+		);
+		const production = await getTestInstance(
+			{
+				baseURL: "http://localhost:3000",
+				secret: "production-main-secret",
+				plugins: [oAuthProxy({ secret: proxySecret })],
+				socialProviders,
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		const signIn = await preview.client.signIn.social(
+			{ provider: "google", callbackURL: "/dashboard" },
+			{
+				throw: true,
+				onSuccess: preview.cookieSetter(headers),
+			},
+		);
+		const state = new URL(signIn.url!).searchParams.get("state");
+		if (!state) throw new Error("OAuth proxy state missing");
+
+		let handBackURL: URL | null = null;
+		await production.client.$fetch(
+			`/callback/google?code=test&state=${state}`,
+			{
+				onError(context) {
+					const location = context.response.headers.get("location");
+					if (location) {
+						handBackURL = new URL(location);
+					}
+				},
+			},
+		);
+		if (!handBackURL) {
+			throw new Error("OAuth proxy callback did not redirect to preview");
+		}
+
+		return {
+			preview,
+			production,
+			stateCookieHeaders: headers,
+			handBackPath: `${(handBackURL as URL).pathname.replace(/^\/api\/auth/, "")}${(handBackURL as URL).search}`,
+		};
+	}
+
+	it("rejects hand-back without state cookie when skipStateCookieCheck is false, and still allows the initiating browser to complete sign-in", async () => {
+		const { preview, stateCookieHeaders, handBackPath } =
+			await setupProxiedSignIn({ skipStateCookieCheck: false });
+
+		let attackerLocation: string | null = null;
+		let attackerSetCookie: string | null = null;
+		await preview.client.$fetch(handBackPath, {
+			onError(context) {
+				attackerLocation = context.response.headers.get("location");
+				attackerSetCookie = context.response.headers.get("set-cookie");
+			},
+		});
+
+		expect(attackerLocation).toContain("error=state_mismatch");
+		expect(attackerSetCookie).toBeNull();
+		const usersAfterReplay = await (
+			await preview.auth.$context
+		).internalAdapter.listUsers();
+		expect(usersAfterReplay).toHaveLength(0);
+
+		let victimLocation: string | null = null;
+		let victimSetCookie: string | null = null;
+		await preview.client.$fetch(handBackPath, {
+			headers: stateCookieHeaders,
+			onError(context) {
+				victimLocation = context.response.headers.get("location");
+				victimSetCookie = context.response.headers.get("set-cookie");
+			},
+		});
+
+		expect(victimLocation).not.toContain("error=");
+		expect(victimLocation).toContain("/dashboard");
+		expect(victimSetCookie).toContain("better-auth.session_token");
+		const usersAfterLegit = await (
+			await preview.auth.$context
+		).internalAdapter.listUsers();
+		expect(usersAfterLegit).toHaveLength(1);
+		expect(usersAfterLegit[0]?.email).toBe("user@email.com");
+	});
+
+	it("rejects hand-back with a state cookie from a different sign-in flow when skipStateCookieCheck is false", async () => {
+		const { preview, handBackPath } = await setupProxiedSignIn({
+			skipStateCookieCheck: false,
+		});
+
+		const otherFlowHeaders = new Headers();
+		await preview.client.signIn.social(
+			{ provider: "google", callbackURL: "/dashboard" },
+			{
+				throw: true,
+				onSuccess: preview.cookieSetter(otherFlowHeaders),
+			},
+		);
+
+		let location: string | null = null;
+		let setCookie: string | null = null;
+		await preview.client.$fetch(handBackPath, {
+			headers: otherFlowHeaders,
+			onError(context) {
+				location = context.response.headers.get("location");
+				setCookie = context.response.headers.get("set-cookie");
+			},
+		});
+
+		expect(location).toContain("error=state_mismatch");
+		expect(setCookie).toBeNull();
+		const users = await (
+			await preview.auth.$context
+		).internalAdapter.listUsers();
+		expect(users).toHaveLength(0);
+	});
+
+	it("still allows hand-back without state cookie by default", async () => {
+		const { preview, handBackPath } = await setupProxiedSignIn();
+
+		let location: string | null = null;
+		let setCookie: string | null = null;
+		await preview.client.$fetch(handBackPath, {
+			onError(context) {
+				location = context.response.headers.get("location");
+				setCookie = context.response.headers.get("set-cookie");
+			},
+		});
+
+		expect(location).not.toContain("error=");
+		expect(location).toContain("/dashboard");
+		expect(setCookie).toContain("better-auth.session_token");
+	});
+});
