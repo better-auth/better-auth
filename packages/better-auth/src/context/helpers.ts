@@ -10,7 +10,11 @@ import { BetterAuthError } from "@better-auth/core/error";
 import { isLoopbackHost } from "@better-auth/core/utils/host";
 import type { EndpointContext, InputContext } from "better-call";
 import { defu } from "defu";
-import { createCookieGetter, getCookies } from "../cookies";
+import {
+	createCookieGetter,
+	getCookies,
+	isPerRequestSecureCookies,
+} from "../cookies";
 import { createInternalAdapter } from "../db";
 import { isPromise } from "../utils/is-promise";
 import {
@@ -304,9 +308,12 @@ export async function resolveRequestContext(
 		callbackRequest,
 	);
 
-	if (ctx.options.advanced?.crossSubDomainCookies?.enabled) {
-		resolved.authCookies = getCookies(resolved.options);
-		resolved.createAuthCookie = createCookieGetter(resolved.options);
+	if (
+		ctx.options.advanced?.crossSubDomainCookies?.enabled ||
+		isPerRequestSecureCookies(ctx.options)
+	) {
+		resolved.authCookies = getCookies(resolved.options, source);
+		resolved.createAuthCookie = createCookieGetter(resolved.options, source);
 	}
 
 	return resolved;
