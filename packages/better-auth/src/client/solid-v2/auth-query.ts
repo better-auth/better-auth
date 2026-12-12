@@ -1,5 +1,5 @@
 import type { BetterFetchError } from "@better-fetch/fetch";
-import type { Accessor, FromSource } from "solid-js";
+import type { Accessor, FromSource, SourceAccessor } from "solid-js";
 import { action, affects, createMemo, from } from "solid-js";
 import type { AuthQueryAtom, AuthQueryState } from "../query";
 import type { SessionQueryParams } from "../types";
@@ -22,8 +22,11 @@ export type AuthQueryRefetchParams = { query?: SessionQueryParams };
  * - `refetch()` re-requests the data; `isPending(() => accessor())` is `true`
  *   until it settles. The promise always resolves: a failed request shows up
  *   as the previous answer being kept, never as a rejection.
+ * - The accessor is the source itself, so `refresh(accessor)` (for example
+ *   inside an `action` after a mutation) re-requests the data once and
+ *   resolves with the new answer.
  */
-export type AuthQueryAccessor<T> = Accessor<T | null> & {
+export type AuthQueryAccessor<T> = SourceAccessor<T | null> & {
 	refetch: (queryParams?: AuthQueryRefetchParams) => Promise<void>;
 };
 
@@ -33,9 +36,12 @@ export type AuthQueryAccessor<T> = Accessor<T | null> & {
 export type AuthQueryAccessorOptions<T> = {
 	/**
 	 * The value to render on the server, usually the request's session read
-	 * by a server function or route data. Without it the server renders
-	 * `null`. Ignored in the browser, which adopts the server's answer during
+	 * by a server function or route data. The browser adopts it during
 	 * hydration and then follows the client's own request.
+	 *
+	 * Without it only the browser knows the answer: the server renders the
+	 * nearest `<Loading>` fallback and the browser's first request decides
+	 * what shows, including `<Errored>` when that request fails.
 	 */
 	serverValue?: Accessor<T | null> | undefined;
 };
@@ -79,29 +85,26 @@ function toOutcome<T>(state: AuthQueryState<T>): AuthQueryOutcome<T> {
  * @param initial - The answer the reader already holds, such as the server's
  * answer adopted during hydration. A failed request then keeps that answer
  * instead of reaching `<Errored>`.
+ * @param isRefresh - Whether this subscription re-asks the source
+ * (`refresh()`) rather than mounting it.
  */
 function authQuerySource<T>(
 	store: AuthQueryAtom<T>,
 	initial: { value: T | null } | undefined,
+	isRefresh: () => boolean,
 ): FromSource<T | null> {
 	return (next, error) => {
-		// Subscribing while the query is already failed means an `<Errored>`
-		// boundary is retrying: re-request instead of re-throwing the old error.
-		let isRetry = toOutcome(store.get()).kind === "error";
-		if (isRetry) {
-			void store.get().refetch();
-		}
+		// `refresh()`, or an `<Errored>` reset while the query is failed:
+		// re-request, and answer once that request settles instead of with the
+		// cached state.
+		let isHeld = isRefresh() || toOutcome(store.get()).kind === "error";
+		let isClosed = false;
 		// Once the query has answered (data or `null`), a later failed request
 		// keeps showing that answer: only a failure before any answer reaches
 		// `<Errored>`. Erroring here would also close the subscription.
 		let answer = initial;
-		return store.subscribe((state) => {
+		const emit = (state: AuthQueryState<T>) => {
 			const outcome = toOutcome(state);
-			const skipStaleError = isRetry && outcome.kind === "error";
-			isRetry = false;
-			if (skipStaleError) {
-				return;
-			}
 			switch (outcome.kind) {
 				case "value":
 					answer = { value: outcome.value };
@@ -119,7 +122,28 @@ function authQuerySource<T>(
 				case "pending":
 					return;
 			}
+		};
+		if (isHeld) {
+			// `refetch()` always resolves, after the atom holds the result.
+			void store
+				.get()
+				.refetch()
+				.then(() => {
+					isHeld = false;
+					if (!isClosed) {
+						emit(store.get());
+					}
+				});
+		}
+		const unsubscribe = store.subscribe((state) => {
+			if (!isHeld) {
+				emit(state);
+			}
 		});
+		return () => {
+			isClosed = true;
+			unsubscribe();
+		};
 	};
 }
 
@@ -137,22 +161,38 @@ function createAuthQueryAccessor<T>(
 	store: AuthQueryAtom<T>,
 	options: AuthQueryAccessorOptions<T> = {},
 ): AuthQueryAccessor<T> {
+	// The first subscription mounts the source (or claims the server's
+	// answer); every later one is a `refresh()` or an `<Errored>` reset.
+	let hasSubscribed = false;
+	const isRefresh = () => {
+		const again = hasSubscribed;
+		hasSubscribed = true;
+		return again;
+	};
 	// `prev` is the reader's current answer. After hydration Solid re-runs this
 	// with the server's adopted answer, which must survive a failed request.
-	const data = createMemo<T | null>((prev) => {
-		if (isServer()) {
-			return from(serverSource(options.serverValue?.() ?? null));
-		}
-		return from(
-			authQuerySource(store, prev === undefined ? undefined : { value: prev }),
-		);
-	});
+	// Without a server value, only the browser knows the answer: the server
+	// suspends to `<Loading>` rather than render `null` ("signed out").
+	const data = createMemo<T | null>(
+		(prev) => {
+			if (isServer()) {
+				return from(serverSource(options.serverValue?.() ?? null));
+			}
+			return from(
+				authQuerySource(
+					store,
+					prev === undefined ? undefined : { value: prev },
+					isRefresh,
+				),
+			);
+		},
+		options.serverValue ? undefined : { ssrSource: "client" },
+	);
 	const refetch = action(function* (queryParams?: AuthQueryRefetchParams) {
 		affects(data);
 		yield store.get().refetch(queryParams);
 	});
-	const accessor: Accessor<T | null> = () => data();
-	return Object.assign(accessor, { refetch });
+	return Object.assign(data, { refetch });
 }
 
 /**

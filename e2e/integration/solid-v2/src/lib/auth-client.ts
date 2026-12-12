@@ -15,5 +15,7 @@ export const client = createAuthClient({
 declare global {
 	interface Window {
 		client: typeof client;
+		/** `refresh()` on the page's session; resolves with the user's name. */
+		refreshSession: () => Promise<string | null>;
 	}
 }

@@ -1,7 +1,14 @@
 // @vitest-environment happy-dom
 
 import { BetterFetchError } from "@better-fetch/fetch";
-import { createRoot, flush, isPending, NotReadyError, resolve } from "solid-js";
+import {
+	createRoot,
+	flush,
+	isPending,
+	NotReadyError,
+	refresh,
+	resolve,
+} from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import type { AuthQueryState } from "../query";
 import { createAuthQueryAtom } from "../query-atom";
@@ -220,6 +227,65 @@ describe("createAuthQueryHook", () => {
 		);
 		expect(() => query()).toThrow(NotReadyError);
 		expect(refetch).toHaveBeenCalledTimes(1);
+		dispose();
+	});
+});
+
+/**
+ * `refresh()` is Solid 2's way to re-ask a source; the accessor must be the
+ * source itself, and re-asking must send a request.
+ *
+ * @see https://docs.solidjs.com/reference/solid-js/diagnostics/invalid-refresh-target
+ */
+describe("refresh() on an auth query", () => {
+	it("re-requests once and resolves with the new answer", async () => {
+		let store: ReturnType<typeof createQuery>["store"] | undefined;
+		const refetch = vi.fn<Refetch>(async () => {
+			store?.set({ ...store.get(), data: { id: "2" } });
+		});
+		const created = createQuery(
+			{ data: { id: "1" }, isPending: false },
+			refetch,
+		);
+		store = created.store;
+		const { query, dispose } = created;
+		expect(query()).toEqual({ id: "1" });
+		await expect(refresh(query)).resolves.toEqual({ id: "2" });
+		expect(refetch).toHaveBeenCalledTimes(1);
+		flush();
+		expect(query()).toEqual({ id: "2" });
+		dispose();
+	});
+
+	it("keeps the previous answer when the re-request fails", async () => {
+		let store: ReturnType<typeof createQuery>["store"] | undefined;
+		const refetch = vi.fn<Refetch>(async () => {
+			store?.set({
+				...store.get(),
+				error: new BetterFetchError(500, "Internal Server Error", null),
+			});
+		});
+		const created = createQuery(
+			{ data: { id: "1" }, isPending: false },
+			refetch,
+		);
+		store = created.store;
+		const { query, dispose } = created;
+		expect(query()).toEqual({ id: "1" });
+		await expect(refresh(query)).resolves.toEqual({ id: "1" });
+		expect(refetch).toHaveBeenCalledTimes(1);
+		dispose();
+	});
+
+	it("sends no request when the query is first read", async () => {
+		const refetch = vi.fn<Refetch>(async () => {});
+		const { query, dispose } = createQuery(
+			{ data: { id: "1" }, isPending: false },
+			refetch,
+		);
+		expect(query()).toEqual({ id: "1" });
+		await settle();
+		expect(refetch).not.toHaveBeenCalled();
 		dispose();
 	});
 });

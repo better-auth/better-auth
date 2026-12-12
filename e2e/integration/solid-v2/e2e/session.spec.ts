@@ -60,9 +60,14 @@ test.describe("solid-v2", () => {
 		// The server value is only read during server rendering, so the browser
 		// must not call the server function again.
 		const serverFunctionCalls: string[] = [];
+		const sessionRequests: string[] = [];
 		page.on("request", (request) => {
-			if (new URL(request.url()).pathname.startsWith("/_server")) {
+			const { pathname } = new URL(request.url());
+			if (pathname.startsWith("/_server")) {
 				serverFunctionCalls.push(request.url());
+			}
+			if (pathname === "/api/auth/get-session") {
+				sessionRequests.push(request.url());
 			}
 		});
 		const browserSession = page.waitForResponse((response) =>
@@ -83,11 +88,82 @@ test.describe("solid-v2", () => {
 			() =>
 				(window as Window & { signedOutFlashes?: string[] }).signedOutFlashes,
 		);
-		expect({ flashes, hydrationErrors, serverFunctionCalls }).toEqual({
+		await expect(page.getByTestId("browser-session")).toHaveText("Test User");
+		// Claiming the server's answer is not a `refresh()`: one request only.
+		expect({
+			flashes,
+			hydrationErrors,
+			serverFunctionCalls,
+			sessionRequests: sessionRequests.length,
+		}).toEqual({
 			flashes: [],
 			hydrationErrors: [],
 			serverFunctionCalls: [],
+			sessionRequests: 1,
 		});
+	});
+
+	test("renders the Loading fallback on the server without a server value", async ({
+		page,
+	}) => {
+		await signIn(page.request);
+
+		const ssrResponse = await page.request.get(ref.baseURL);
+		const html = await ssrResponse.text();
+		// The ellipsis is serialized as an entity.
+		expect(html).toContain("Loading browser session");
+		expect(html).not.toContain("Browser signed out");
+
+		const hydrationErrors = collectHydrationErrors(page);
+		await page.goto(ref.baseURL);
+		await waitForHydration(page);
+		await expect(page.getByTestId("browser-session")).toHaveText("Test User");
+		expect(hydrationErrors).toEqual([]);
+	});
+
+	test("reaches Errored without a server value when the first browser session request fails", async ({
+		page,
+	}) => {
+		await signIn(page.request);
+		await page.route("**/api/auth/get-session*", (route) =>
+			route.fulfill({
+				status: 500,
+				json: { message: "Internal Server Error" },
+			}),
+		);
+
+		await page.goto(ref.baseURL);
+		await waitForHydration(page);
+
+		await expect(page.getByTestId("browser-session-error")).toBeVisible();
+		await expect(page.getByTestId("browser-session")).toHaveCount(0);
+		// The hook with a server value keeps the server's answer instead.
+		await expect(
+			page.getByRole("heading", { name: "Signed in as Test User" }),
+		).toBeVisible();
+	});
+
+	test("refresh(session) re-requests the session once and resolves with it", async ({
+		page,
+	}) => {
+		await signIn(page.request);
+		await page.goto(ref.baseURL);
+		await waitForHydration(page);
+		await expect(page.getByTestId("browser-session")).toHaveText("Test User");
+
+		const sessionRequests: string[] = [];
+		page.on("request", (request) => {
+			if (new URL(request.url()).pathname === "/api/auth/get-session") {
+				sessionRequests.push(request.url());
+			}
+		});
+		const name = await page.evaluate(() => window.refreshSession());
+
+		expect({ name, sessionRequests: sessionRequests.length }).toEqual({
+			name: "Test User",
+			sessionRequests: 1,
+		});
+		await expect(page.getByTestId("session-pending")).toHaveText("Settled");
 	});
 
 	/**

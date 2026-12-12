@@ -61,7 +61,7 @@ export const authClient = createAuthClient();
 
 ### Read the session on the server
 
-During server rendering the client never fetches, so `useSession()` answers with `null` unless you pass the request's session. Read it in a server function with `getRequestEvent()` (this needs the `ssr` and `serverFunctions` options from [Mount the handler](#mount-the-handler)):
+During server rendering the client never fetches, so `useSession()` renders the nearest `<Loading>` fallback unless you pass the request's session. Read it in a server function with `getRequestEvent()` (this needs the `ssr` and `serverFunctions` options from [Mount the handler](#mount-the-handler)):
 
 ```ts title="src/lib/session.ts"
 import { getRequestEvent } from "@solidjs/web";
@@ -98,5 +98,5 @@ export function User() {
 ```
 
 <Callout type="warn">
-  Without a server value, the server renders `null`, so a signed-in user sees the signed-out state after hydration until the browser's own session request completes.
+  Without a server value, the server renders the `<Loading>` fallback and the browser's first session request decides what shows. Reading the session outside a `<Loading>` boundary during server rendering reports `ASYNC_OUTSIDE_LOADING_BOUNDARY`.
 </Callout>
