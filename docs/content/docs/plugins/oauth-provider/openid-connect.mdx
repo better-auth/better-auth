@@ -365,8 +365,32 @@ await auth.api.adminCreateOAuthClient({
 * A new grant gets a refresh token only when it includes `offline_access`, and that token survives the end of the session. [RFC 10017 §6.3.2.3](https://www.rfc-editor.org/rfc/rfc10017.html#section-6.3.2.3) says authorization servers should link the lifetime of a refresh token to the user's authenticated session when the client is a browser-based app. The provider has no option that binds every refresh token to the session. A browser-based app whose tokens must end with the session has two choices. It can omit `offline_access`, which means it gets no refresh token and must authorize again when its access token expires. Or it can keep its tokens on a server that handles back-channel logout.
 * `backchannel_logout_uri` must be a public `https` URL with no credentials or fragment. Loopback, private, and metadata hosts are rejected with `invalid_client_metadata`. This registration check does not resolve DNS.
 * Before each delivery, Better Auth checks the stored URI again and resolves its host name. It skips that client and logs a warning when the lookup fails or any address is loopback, private, link-local (including cloud metadata), or otherwise not publicly routable. The session's tokens are still revoked. This stops a public-looking name whose DNS record points at an internal address from receiving the request.
-* The DNS check applies only on runtimes where `node:dns` resolves names. Elsewhere, only the host name check applies. The `fetch` that sends the request resolves the name again, so a DNS answer that changes between the two lookups, known as DNS rebinding, can still reach an internal address. For a strict guarantee, or if untrusted parties can register clients on your server, restrict outbound requests from the auth server to private networks at the network layer.
+* The DNS check applies only on runtimes where `node:dns` resolves names. Elsewhere, only the host name check applies. By default, the `fetch` that sends the request resolves the name again, so a DNS answer that changes between the two lookups, known as DNS rebinding, can still reach an internal address. On Node.js, pass `deliveryFetch: createPinnedDeliveryFetch()` from `@better-auth/oauth-provider/node` to resolve DNS once and pin the TLS connection to the validated IP addresses. On Cloudflare Workers or other runtimes without a Node socket layer, supply an egress-proxy `deliveryFetch` or restrict outbound requests from the auth server to private networks at the network layer.
 * Clients registered through [CIMD](/docs/plugins/cimd) cannot use back-channel logout.
+
+### Pinned delivery transport
+
+On Node.js, you can supply a pinned transport via `deliveryFetch` so back-channel logout (and [CIBA](/docs/plugins/ciba) ping callbacks) resolve DNS once and connect only to the validated public addresses while preserving the original hostname for the `Host` header, TLS SNI, and certificate verification:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+import { jwt } from "better-auth/plugins/jwt";
+import { oauthProvider } from "@better-auth/oauth-provider";
+import { createPinnedDeliveryFetch } from "@better-auth/oauth-provider/node";
+
+export const auth = betterAuth({
+  plugins: [
+    jwt(),
+    oauthProvider({
+      loginPage: "/login",
+      consentPage: "/consent",
+      deliveryFetch: createPinnedDeliveryFetch(), // [!code highlight]
+    }),
+  ],
+});
+```
+
+You can also pass any custom `fetch`-compatible function to `deliveryFetch`, such as one backed by an egress proxy on Cloudflare Workers or edge runtimes. When `deliveryFetch` is set, DNS resolution is delegated to that transport while URL syntax and host-literal checks still run beforehand.
 
 <Callout type="warn">
   Back-channel logout requires the [JWT plugin](/docs/plugins/jwt), which signs Logout Tokens. With `disableJwtPlugin: true`, registering a `backchannel_logout_uri` fails and discovery advertises `backchannel_logout_supported: false`.

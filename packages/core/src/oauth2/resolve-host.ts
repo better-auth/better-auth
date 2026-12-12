@@ -40,6 +40,12 @@ export interface ClassifyResolvedHostOptions {
 
 const UNENV_LOOKUP_STUB = "[unenv] dns.lookup is not implemented yet!";
 
+// `dns.lookup` runs on Node's shared thread pool and cannot be cancelled. Keep
+// abandoned lookups in this count until they actually settle so unbounded
+// fan-out cannot saturate the libuv DNS thread pool.
+const MAX_OUTSTANDING_DNS_LOOKUPS = 16;
+let outstandingDNSLookups = 0;
+
 /**
  * The runtime exposes a `lookup` that exists but is a stub, as on Cloudflare
  * Workers. Runtimes that set the error code are matched by it. The unenv
@@ -153,14 +159,47 @@ export async function classifyResolvedHost(
 	}
 	if (typeof dns.lookup !== "function") return { status: "no-resolver" };
 
+	if (outstandingDNSLookups >= MAX_OUTSTANDING_DNS_LOOKUPS) {
+		return {
+			status: "unresolved",
+			error: Object.assign(new TypeError("DNS lookup limit exceeded"), {
+				code: "ERR_DNS_LOOKUP_LIMIT",
+			}),
+		};
+	}
+	outstandingDNSLookups += 1;
+	let lookupPromise: Promise<Array<{ address: string; family: number }>>;
+	try {
+		lookupPromise = dns.lookup(host, { all: true, verbatim: true });
+	} catch (error) {
+		outstandingDNSLookups -= 1;
+		if (isResolverUnavailable(error)) {
+			return { status: "no-resolver" };
+		}
+		return { status: "unresolved", error };
+	}
+	// Attach both handlers immediately, including when the caller has already
+	// stopped waiting. A late error cannot become an unhandled rejection, and
+	// an abandoned lookup keeps its slot until it actually settles.
+	const countedLookup = lookupPromise.then(
+		(addresses) => {
+			outstandingDNSLookups -= 1;
+			return addresses;
+		},
+		(error) => {
+			outstandingDNSLookups -= 1;
+			throw error;
+		},
+	);
+	countedLookup.catch(() => {});
+
 	let abort: ReturnType<typeof rejectOnAbort> | undefined;
 	let resolved: Array<{ address: string; family: number }>;
 	try {
-		const lookup = dns.lookup(host, { all: true, verbatim: true });
-		// Created after the lookup call, so a synchronous throw cannot leave a
-		// rejected abort promise that nothing awaits.
 		abort = signal ? rejectOnAbort(signal) : undefined;
-		resolved = await (abort ? Promise.race([lookup, abort.promise]) : lookup);
+		resolved = await (abort
+			? Promise.race([countedLookup, abort.promise])
+			: countedLookup);
 	} catch (error) {
 		// The abort rejection shares this catch, and a caller can abort with any
 		// error, so only a rejection from the lookup itself can mean a stub.

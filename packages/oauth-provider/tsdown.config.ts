@@ -8,6 +8,7 @@ export default defineConfig({
 		"./src/client.ts",
 		"./src/client-resource.ts",
 		"./src/internal.ts",
+		"./src/node.ts",
 	],
 	treeshake: true,
 	clean: true,

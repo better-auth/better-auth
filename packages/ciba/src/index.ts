@@ -79,6 +79,7 @@ export const ciba = (options: CibaOptions) => {
 						[APPROVAL_PARAMETER]: cibaApprovalRequest(
 							options.resultPage,
 							isConfiguredOrigin,
+							options.deliveryFetch,
 						),
 					},
 				}

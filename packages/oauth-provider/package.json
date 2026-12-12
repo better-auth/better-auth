@@ -55,6 +55,11 @@
       "dev-source": "./src/internal.ts",
       "types": "./dist/internal.d.mts",
       "default": "./dist/internal.mjs"
+    },
+    "./node": {
+      "dev-source": "./src/node.ts",
+      "types": "./dist/node.d.mts",
+      "default": "./dist/node.mjs"
     }
   },
   "typesVersions": {
@@ -70,6 +75,9 @@
       ],
       "internal": [
         "./dist/internal.d.mts"
+      ],
+      "node": [
+        "./dist/node.d.mts"
       ]
     }
   },

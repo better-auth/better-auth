@@ -122,6 +122,8 @@ Server-side OIDC requests (discovery, token, UserInfo, and JWKS) never follow re
 | `oidc_endpoint_redirect`     | 400    | An endpoint returned a `3xx` response.                                                | Configure the URL that the redirect points to.                                                                                                                                            |
 | `discovery_unexpected_error` | 502    | Any other HTTP error or failure while fetching the document.                          | Read the error message for the HTTP status or cause.                                                                                                                                      |
 
+If `signIn.sso` returns `discovery_unexpected_error` because the server reached its DNS lookup limit, retry shortly. Better Auth stops before sending a request to the endpoint it could not check.
+
 ## Token endpoint authentication
 
 To choose how Better Auth authenticates at the token endpoint, set `tokenEndpointAuthentication` to `client_secret_basic`, `client_secret_post`, or `private_key_jwt` ([OIDC Core §9](https://openid.net/specs/openid-connect-core-1_0.html#ClientAuthentication), [RFC 7523 §2.2](https://datatracker.ietf.org/doc/html/rfc7523#section-2.2)). If you leave it unset, discovery picks the first one the IdP advertises in that order and falls back to `client_secret_basic`, the default. Both secret methods require `clientSecret`.

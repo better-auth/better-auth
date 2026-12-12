@@ -247,6 +247,7 @@ export function validateOIDCEndpointUrls(
  * address.
  *
  * @throws DiscoveryError(discovery_private_host) if any resolved address is not public
+ * @throws DiscoveryError(discovery_unexpected_error) if the DNS lookup limit is reached
  */
 export async function assertEndpointResolvesPublic(
 	name: OIDCEndpointName,
@@ -262,9 +263,22 @@ export async function assertEndpointResolvesPublic(
 	// IP literals are already classified synchronously; only FQDNs need resolving.
 	if (classifyHost(host).literal !== "fqdn") return;
 
-	// Fail open: without a resolver or an answer, the fetch surfaces the network
-	// error and the synchronous host check stands.
 	const result = await classifyResolvedHost(host);
+	// The lookup limit only applies to this check. Fetch could still resolve the host.
+	if (
+		result.status === "unresolved" &&
+		result.error instanceof Error &&
+		"code" in result.error &&
+		result.error.code === "ERR_DNS_LOOKUP_LIMIT"
+	) {
+		throw new DiscoveryError(
+			"discovery_unexpected_error",
+			"Too many DNS lookups are in progress. Try again shortly.",
+			{ endpoint: name, hostname: host },
+			{ cause: result.error },
+		);
+	}
+	// Without a resolver or an answer, let the fetch surface the network error.
 	if (result.status !== "non-public") return;
 	const reason = result.address
 		? `resolves to a non-publicly-routable address (${result.address})`

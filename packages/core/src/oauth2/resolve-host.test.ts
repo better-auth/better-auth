@@ -385,4 +385,116 @@ describe("classifyResolvedHost", () => {
 			expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
 		});
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12691
+	 */
+	describe("outstanding DNS lookup concurrency cap", () => {
+		it("caps concurrent and abandoned lookups at 16 without blocking IP literals", async () => {
+			vi.resetModules();
+			vi.doMock("node:dns/promises", () => ({ lookup: mocks.lookup }));
+			const { classifyResolvedHost: classify } = await import("./resolve-host");
+
+			const resolvers: Array<
+				(addresses: Array<{ address: string; family: number }>) => void
+			> = [];
+			mocks.lookup.mockImplementation(
+				() =>
+					new Promise((resolve) => {
+						resolvers.push(resolve);
+					}),
+			);
+
+			// Occupy all 16 slots, aborting callers so the lookups remain in flight
+			// on the underlying resolver thread pool.
+			for (let i = 0; i < 16; i++) {
+				const controller = new AbortController();
+				const pending = classify(`rp-${i}.example.com`, {
+					signal: controller.signal,
+				});
+				controller.abort(new Error("deadline exceeded"));
+				await expect(pending).resolves.toEqual({
+					status: "unresolved",
+					error: expect.objectContaining({ message: "deadline exceeded" }),
+				});
+			}
+			expect(mocks.lookup).toHaveBeenCalledTimes(16);
+
+			// The 17th hostname must fail immediately with ERR_DNS_LOOKUP_LIMIT
+			// without starting another lookup.
+			await expect(classify("rp-17.example.com")).resolves.toEqual({
+				status: "unresolved",
+				error: expect.objectContaining({
+					code: "ERR_DNS_LOOKUP_LIMIT",
+				}),
+			});
+			expect(mocks.lookup).toHaveBeenCalledTimes(16);
+
+			// IP literals require no DNS lookup and must remain unaffected.
+			await expect(classify("93.184.216.34")).resolves.toEqual({
+				status: "public",
+				addresses: [PUBLIC_V4],
+			});
+
+			// Settle all 16 in-flight lookups and confirm slots are released.
+			for (const resolve of resolvers) {
+				resolve([PUBLIC_V4]);
+			}
+			await new Promise((resolve) => setImmediate(resolve));
+
+			mocks.lookup.mockResolvedValueOnce([PUBLIC_V4]);
+			await expect(classify("rp-18.example.com")).resolves.toEqual({
+				status: "public",
+				addresses: [PUBLIC_V4],
+			});
+			expect(mocks.lookup).toHaveBeenCalledTimes(17);
+		});
+
+		it("releases a slot without unhandled rejection when an abandoned lookup rejects late", async () => {
+			vi.resetModules();
+			vi.doMock("node:dns/promises", () => ({ lookup: mocks.lookup }));
+			const { classifyResolvedHost: classify } = await import("./resolve-host");
+
+			const rejectors: Array<(error: Error) => void> = [];
+			mocks.lookup.mockImplementation(
+				() =>
+					new Promise((_resolve, reject) => {
+						rejectors.push(reject);
+					}),
+			);
+
+			const unhandled = vi.fn();
+			process.on("unhandledRejection", unhandled);
+			try {
+				for (let i = 0; i < 16; i++) {
+					const controller = new AbortController();
+					const pending = classify(`rp-${i}.example.com`, {
+						signal: controller.signal,
+					});
+					controller.abort(new Error("deadline"));
+					await expect(pending).resolves.toMatchObject({
+						status: "unresolved",
+					});
+				}
+				await expect(classify("rp-overflow.example.com")).resolves.toEqual({
+					status: "unresolved",
+					error: expect.objectContaining({ code: "ERR_DNS_LOOKUP_LIMIT" }),
+				});
+
+				for (const reject of rejectors) {
+					reject(Object.assign(new Error("EAI_AGAIN"), { code: "EAI_AGAIN" }));
+				}
+				await new Promise((resolve) => setImmediate(resolve));
+				expect(unhandled).not.toHaveBeenCalled();
+
+				mocks.lookup.mockResolvedValueOnce([PUBLIC_V4]);
+				await expect(classify("rp-recovered.example.com")).resolves.toEqual({
+					status: "public",
+					addresses: [PUBLIC_V4],
+				});
+			} finally {
+				process.off("unhandledRejection", unhandled);
+			}
+		});
+	});
 });
