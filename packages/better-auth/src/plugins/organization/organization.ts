@@ -161,6 +161,7 @@ export type OrganizationEndpoints<O extends OrganizationOptions> = {
 	listMembers: ReturnType<typeof listMembers<O>>;
 	getActiveMemberRole: ReturnType<typeof getActiveMemberRole<O>>;
 	hasPermission: ReturnType<typeof createHasPermission<O>>;
+	checkMemberPermission: ReturnType<typeof createCheckMemberPermission<O>>;
 };
 
 const createHasPermissionBodySchema = z
@@ -178,19 +179,20 @@ const createHasPermissionBodySchema = z
 		]),
 	);
 
+type OrganizationStatements<O extends OrganizationOptions> =
+	O["ac"] extends AccessControl<infer S> ? S : typeof defaultStatements;
+
+type PermissionType<O extends OrganizationOptions> = {
+	[key in keyof OrganizationStatements<O>]?: Array<
+		OrganizationStatements<O>[key] extends readonly unknown[]
+			? ArrayElement<OrganizationStatements<O>[key]>
+			: never
+	>;
+};
+
 const createHasPermission = <O extends OrganizationOptions>(options: O) => {
-	type DefaultStatements = typeof defaultStatements;
-	type Statements =
-		O["ac"] extends AccessControl<infer S> ? S : DefaultStatements;
-	type PermissionType = {
-		[key in keyof Statements]?: Array<
-			Statements[key] extends readonly unknown[]
-				? ArrayElement<Statements[key]>
-				: never
-		>;
-	};
 	type PermissionExclusive = {
-		permissions: PermissionType;
+		permissions: PermissionType<O>;
 	};
 
 	return createAuthEndpoint(
@@ -309,6 +311,53 @@ const createHasPermission = <O extends OrganizationOptions>(options: O) => {
 			return ctx.json({
 				error: null,
 				success: result,
+			});
+		},
+	);
+};
+
+const checkMemberPermissionBodySchema = z.object({
+	userId: z.string(),
+	organizationId: z.string(),
+	permissions: z.record(z.string(), z.array(z.string())),
+});
+
+const createCheckMemberPermission = <O extends OrganizationOptions>(
+	options: O,
+) => {
+	// Server-only: it answers for any `userId`, so it must never have a route.
+	return createAuthEndpoint.serverOnly(
+		{
+			method: "POST",
+			body: checkMemberPermissionBodySchema,
+			metadata: {
+				$Infer: {
+					body: {} as {
+						userId: string;
+						organizationId: string;
+						permissions: PermissionType<O>;
+					},
+				},
+			},
+		},
+		async (ctx) => {
+			const { userId, organizationId } = ctx.body;
+			// `$Infer` narrows the type, but the schema validates any record.
+			const permissions = ctx.body.permissions as Record<string, string[]>;
+			const member = await getOrgAdapter<O>(
+				ctx.context,
+				options,
+			).findMemberByOrgId({ userId, organizationId });
+			const success = member
+				? await hasPermission(
+						{ role: member.role, options, permissions, organizationId },
+						ctx,
+					)
+				: false;
+
+			return ctx.json({
+				error: null,
+				success,
 			});
 		},
 	);
@@ -1271,6 +1320,7 @@ export function organization<O extends OrganizationOptions>(options?: O) {
 		endpoints: {
 			...(api as OrganizationEndpoints<O>),
 			hasPermission: createHasPermission(opts),
+			checkMemberPermission: createCheckMemberPermission(opts),
 		},
 		schema: {
 			...(schema as BetterAuthPluginDBSchema),
