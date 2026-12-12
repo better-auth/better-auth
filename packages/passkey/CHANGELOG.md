@@ -1,5 +1,53 @@
 # @better-auth/passkey
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13305](https://github.com/better-auth/better-auth/pull/13305) [`acd8841`](https://github.com/better-auth/better-auth/commit/acd8841b10713fefc76d43a36292c15a4d428f5c) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey sign-in and step-up verification now reject assertions with `AUTHENTICATION_FAILED` when multiple stored passkey records share the same `credentialID` instead of picking the first row.
+
+- [#13276](https://github.com/better-auth/better-auth/pull/13276) [`9b63731`](https://github.com/better-auth/better-auth/commit/9b63731d32f59e7c4801b9ca898a27b69bd24066) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey lists and WebAuthn registration, authentication, and step-up options now include every passkey belonging to the user rather than stopping at `advanced.database.defaultFindManyLimit` (100 by default). Passkey lists are now returned in `id` order.
+
+- [#13157](https://github.com/better-auth/better-auth/pull/13157) [`e7c9821`](https://github.com/better-auth/better-auth/commit/e7c98218ab0fc2f4c6f0f28f41f37cb511d9874b) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Set `expectedRPID` to accept passkey responses bound to an RP ID other than the `rpID` sent in the options, or to several RP IDs. Passkeys now work on Chrome extension pages, where Chrome binds the passkey to `chrome-extension://<id>` while the options must name the bare extension ID. List the extension origin in `trustedOrigins` too, or the verify request is rejected.
+
+  When a wildcard in `baseURL.allowedHosts` covers an `expectedRPID`, only origins listed exactly in `trustedOrigins` are accepted, as for `rpID`.
+
+- [#13168](https://github.com/better-auth/better-auth/pull/13168) [`7335549`](https://github.com/better-auth/better-auth/commit/73355491e6540dd770d627608ca8df6cbeab8bc5) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey origin validation now detects partial-label wildcards in `baseURL.allowedHosts` (such as `*ample.com` or `ex*ample.com`) that overlap a configured RP ID, while keeping label-boundary wildcards like `*.ample.com` distinct from `example.com`.
+
+- [#13201](https://github.com/better-auth/better-auth/pull/13201) [`0912ce1`](https://github.com/better-auth/better-auth/commit/0912ce1028eb8c9e659154ab0140812415ab7fca) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey origin validation now treats port wildcards in `baseURL.allowedHosts` (such as `example.com:*`, `app.example.com:*`, or `e?ample.com:*`) as overlapping matching RP IDs, requiring exact `trustedOrigins` matches instead of deriving the expected origin from the request.
+
+- [#13305](https://github.com/better-auth/better-auth/pull/13305) [`acd8841`](https://github.com/better-auth/better-auth/commit/acd8841b10713fefc76d43a36292c15a4d428f5c) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Registering a passkey with a `credentialID` that is already stored now fails with `PREVIOUSLY_REGISTERED`, including when two registrations race for the same credential.
+
+- [#13158](https://github.com/better-auth/better-auth/pull/13158) [`0a01c6b`](https://github.com/better-auth/better-auth/commit/0a01c6b6a7f13505572f23bc9d6f14643704926d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Pass a function as `rpID` to choose the RP ID for each options request, so one server can serve several relying parties, such as a website and a Chrome extension. The new `allowedRPIDs` option is required with the function and lists every RP ID it may return, and verification checks the RP ID stored with the challenge unless `expectedRPID` is set.
+
+  `PasskeyOptions["rpID"]`, also exposed as `options.rpID` on the plugin that `passkey()` returns, can now be a function, so code that reads it as a string must check its type first.
+
+- [#9774](https://github.com/better-auth/better-auth/pull/9774) [`ac2c0ff`](https://github.com/better-auth/better-auth/commit/ac2c0ff8a1bbb0f4e85ca0aacabf3a0c63bcb34b) Thanks [@albert-sway](https://github.com/albert-sway)! - Added an opt-in `allowCredentials` option to `authClient.signIn.passkey()` that narrows the browser's credential picker to the listed credential IDs. The server does not enforce the list, so any passkey registered for your app can still complete the sign-in.
+
+- [#13159](https://github.com/better-auth/better-auth/pull/13159) [`625ae80`](https://github.com/better-auth/better-auth/commit/625ae80291266d02d41e2e03b4ef44f30cc6aba0) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Add `registration.getUserHandle` to set a stable WebAuthn user handle per user. With a stable handle, a password manager can replace a user's existing passkey instead of saving a second entry. Without it, every registration keeps using a random handle.
+
+- [#13195](https://github.com/better-auth/better-auth/pull/13195) [`ac5e70a`](https://github.com/better-auth/better-auth/commit/ac5e70a9304333a4b1d07fce87b60cc7ec21e0ee) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Signed-in users can confirm a sensitive action with one of their passkeys without starting a new session. Set `stepUp.enabled: true` with an `authorizeFirstPasskey` check, call `authClient.passkey.stepUp()` in the browser, then verify the response in the route that performs the action with `auth.api.verifyPasskeyStepUp()`.
+
+  With confirmations enabled, a signed-in user's first passkey needs `authorizeFirstPasskey` to approve it, for example after the user re-enters their password, and a user who already has a passkey must confirm with one of them before adding or deleting a passkey. As long as that check refuses requests without its own proof, a stolen session cannot add a passkey of its own and confirm with it. `authClient.passkey.addPasskey()` prompts for the confirmation itself. To delete a passkey, send the response from `authClient.passkey.stepUp({ action: "delete-passkey" })` as `stepUp`. A user who loses every passkey cannot change them while confirmations are enabled, so give them a recovery path before enabling them.
+
+- [#12865](https://github.com/better-auth/better-auth/pull/12865) [`8219bb2`](https://github.com/better-auth/better-auth/commit/8219bb20184247e9bcab3b89896f42c0f9a76814) Thanks [@nilesh0002](https://github.com/nilesh0002)! - Fix `addPasskey({ name })` setting the password manager's account name. The `name` option now only labels the passkey, and the account name is the user's email (or user ID). Passing `name` directly to the registration options endpoint still overrides the WebAuthn user name, but is deprecated.
+
+  The docs previously described `name` as the authenticator account name. If your app relied on that for signed-in users, pass `name` to the registration options endpoint directly (deprecated). For passkey-first registration without a session, return the account name from `registration.resolveUser`.
+
+- [#13156](https://github.com/better-auth/better-auth/pull/13156) [`4ee573c`](https://github.com/better-auth/better-auth/commit/4ee573cf4f3d01151f635342e743d9e7da7d012e) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Set `registration.userVerification` and `authentication.userVerification` to choose user verification for each ceremony, for example to require a biometric or PIN when someone adds a passkey but not at sign-in. Each defaults to `authenticatorSelection.userVerification`, so existing configurations behave the same.
+
+- [#13157](https://github.com/better-auth/better-auth/pull/13157) [`e7c9821`](https://github.com/better-auth/better-auth/commit/e7c98218ab0fc2f4c6f0f28f41f37cb511d9874b) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey verification now accepts only origins listed exactly in `trustedOrigins` whenever a wildcard in `baseURL.allowedHosts` covers the RP ID, even when the two differ in letter case or a trailing dot, so list each such origin exactly in `trustedOrigins`. Previously, such a difference skipped this check, so a page on any host matching the wildcard could complete a passkey ceremony.
+
+- [#10452](https://github.com/better-auth/better-auth/pull/10452) [`87f2f2d`](https://github.com/better-auth/better-auth/commit/87f2f2db6ba7d3b24aa9ac966b15bff1002761b1) Thanks [@Tushar-Khandelwal-2004](https://github.com/Tushar-Khandelwal-2004)! - Restore `AUTH_CANCELLED` as the `error.code` that `signIn.passkey()` returns when the passkey prompt is dismissed, times out, or is aborted, since these had been returned as SimpleWebAuthn's raw `ERROR_CEREMONY_ABORTED` and `ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY` codes since 1.6.10.
+
+  If your app compared the sign-in `error.code` against `ERROR_CEREMONY_ABORTED` or `ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY` to detect a cancelled prompt, compare it against `AUTH_CANCELLED` instead.
+
+  Other WebAuthn failures keep their SimpleWebAuthn `error.code`, and `error.message` is now the library's message instead of "Auth cancelled".
+
+- [#12036](https://github.com/better-auth/better-auth/pull/12036) [`ac17cd7`](https://github.com/better-auth/better-auth/commit/ac17cd7a231967c8e23be3c4b2d78885e2322824) Thanks [@silentxtrader](https://github.com/silentxtrader)! - Show names for Chrome on Mac and YubiKey NFC/Bio passkeys.
+
+- [`c8b851e`](https://github.com/better-auth/better-auth/commit/c8b851e2f86c18d8ad49f37742daf9ce37cc7690) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Passkey challenges, Electron sign-in transfers, and OAuth provider consent requests signed before a `secrets` rotation are now accepted while the earlier secret stays configured.
+
 ## 1.7.30
 
 ### Patch Changes

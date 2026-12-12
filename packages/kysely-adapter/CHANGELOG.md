@@ -1,5 +1,17 @@
 # @better-auth/kysely-adapter
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13163](https://github.com/better-auth/better-auth/pull/13163) [`2b9aaa7`](https://github.com/better-auth/better-auth/commit/2b9aaa7bece6926c1df485dc0cab207538d10d5d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `incrementOne` now starts a NULL counter from 0 in the Kysely, Drizzle, Prisma, and MongoDB adapters. Before, a nullable counter that held NULL stayed NULL on SQL databases and made the update fail on MongoDB. A guard such as `count > 0` still does not match a NULL counter.
+
+  On MongoDB, increments now run as an update pipeline, which needs MongoDB 4.2 or later. Calls that only set fields still use a plain `$set`.
+
+- [#13286](https://github.com/better-auth/better-auth/pull/13286) [`4b382ac`](https://github.com/better-auth/better-auth/commit/4b382acc5b4e9fbe3a69c993a82ad66ea53bdade) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Treat `contains`, `starts_with`, and `ends_with` values as literal text by escaping SQL `LIKE` wildcards (`%`, `_`, `!`, and `[` on SQL Server) with an explicit `ESCAPE '!'` clause, and reject `null`, `undefined`, objects, and arrays as pattern operands.
+
+- [#13163](https://github.com/better-auth/better-auth/pull/13163) [`2b9aaa7`](https://github.com/better-auth/better-auth/commit/2b9aaa7bece6926c1df485dc0cab207538d10d5d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - On MySQL drivers that report changed rows instead of matched rows, such as a `mysql2` pool with `flags: '-FOUND_ROWS'` or PlanetScale, the Kysely adapter's `update` and `incrementOne` now return the row when the write left every value unchanged. They used to return `null`, as if no row had matched.
+
 ## 1.7.30
 
 ## 1.7.29

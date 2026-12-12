@@ -1,5 +1,11 @@
 # @better-auth/memory-adapter
 
+## 1.7.31
+
+### Patch Changes
+
+- [#13308](https://github.com/better-auth/better-auth/pull/13308) [`5d58a57`](https://github.com/better-auth/better-auth/commit/5d58a57f3e667c736236dff2c09103031eee8b40) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Sort string fields with code-unit comparison instead of `localeCompare` so `sortBy` matches `gt`, `gte`, `lt`, and `lte` filters during cursor pagination.
+
 ## 1.7.30
 
 ## 1.7.29
