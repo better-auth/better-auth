@@ -4,10 +4,10 @@ import type { InferOptionSchema } from "../../types/plugins";
 import type { StoreOTPOption } from "../../utils/otp-storage";
 import type { schema } from "./schema";
 
-export interface UserWithPhoneNumber extends User {
+export type UserWithPhoneNumber = User & {
 	phoneNumber: string;
 	phoneNumberVerified: boolean;
-}
+};
 
 export interface PhoneNumberOptions {
 	/**
