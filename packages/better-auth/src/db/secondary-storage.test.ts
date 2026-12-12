@@ -274,9 +274,6 @@ describe("secondary storage - ISO-shaped user IDs", () => {
 		},
 	);
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/pull/13367
-	 */
 	it("preserves the exact user ID when refreshing a session in string storage", async () => {
 		const store = new Map<string, string>();
 		const { auth } = await setup(createStringSecondaryStorage(store));
