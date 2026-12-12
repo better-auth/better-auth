@@ -4807,7 +4807,8 @@ describe("SAML SSO - Timestamp Validation", () => {
 	});
 
 	/**
-	 * @see https://better-auth.com/docs/plugins/sso/saml-security#timestamp-validation
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf#page=23
+	 * @see https://tc39.es/ecma262/multipage/numbers-and-dates.html#sec-number.isfinite
 	 */
 	describe("Custom clock skew configuration", () => {
 		it("should use custom clockSkew when provided", () => {

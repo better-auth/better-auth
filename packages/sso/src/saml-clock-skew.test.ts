@@ -237,7 +237,7 @@ describe("SAML assertion clock skew", () => {
 });
 
 /**
- * @see https://better-auth.com/docs/plugins/sso/saml-security#timestamp-validation
+ * @see https://tc39.es/ecma262/multipage/numbers-and-dates.html#sec-number.isfinite
  */
 describe("SAML clock skew option", () => {
 	it.each([
