@@ -105,6 +105,29 @@ export const auth = betterAuth({
 })
 ```
 
+#### One instance on both `https` and `http`
+
+A server can be reachable at a public `https` name and at a plain `http` address at the same time, for example a LAN or VPN address next to a TLS proxy. `Secure` and the `__Secure-` prefix are normally decided once, from `baseURL`, so one of those addresses gets a cookie the browser refuses to store and the session never sticks. Browsers keep `Secure` cookies on `http://localhost`, so a loopback-only setup does not show the problem; a non-loopback `http` origin does.
+
+Set `useSecureCookies` to `"auto"` to decide both from the scheme of each request instead. Pass a function to decide it yourself.
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+    advanced: {
+        useSecureCookies: "auto"
+    }
+})
+```
+
+The scheme comes from the call being answered, in this order:
+
+1. an explicit `baseURL.protocol` of `"http"` or `"https"`, which always wins;
+2. `x-forwarded-proto`, when `advanced.trustedProxyHeaders` is enabled;
+3. the request's own URL;
+4. for a call that brought only headers, the host they name: `http` for a loopback host, `https` otherwise.
+
+It applies to the HTTP handler and to a direct `auth.api` call that passes `request` or `headers`. A call that passes neither has no request to read, so the decision stays as before: `baseURL`'s scheme, then `NODE_ENV`.
+
 ## Safari, ITP, and Cross-Domain Setups
 
 Safari includes a privacy feature called Intelligent Tracking Prevention (ITP) that blocks third-party cookies.

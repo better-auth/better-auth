@@ -2657,3 +2657,300 @@ describe("compact cookie cache signature", () => {
 		expect(await getCookieCache(editedHeaders, config)).toBeNull();
 	});
 });
+
+/**
+ * `Secure` and the `__Secure-` prefix used to be decided once, from
+ * `baseURL`, so an instance reachable over both `https` and plain `http`
+ * could only get correct cookies on one of them.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/13266
+ */
+describe("per-request secure cookies", () => {
+	async function signInOver(
+		auth: { handler: (request: Request) => Promise<Response> },
+		origin: string,
+		user: { email: string; password: string },
+	) {
+		return auth.handler(
+			new Request(`${origin}/api/auth/sign-in/email`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin,
+				},
+				body: JSON.stringify({ email: user.email, password: user.password }),
+			}),
+		);
+	}
+
+	it('follows the request scheme when useSecureCookies is "auto"', async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+			advanced: { useSecureCookies: "auto" },
+		});
+
+		const httpsResponse = await signInOver(
+			auth,
+			"https://app.example.com",
+			testUser,
+		);
+		expect(httpsResponse.status).toBe(200);
+		const httpsCookies = httpsResponse.headers.get("set-cookie") ?? "";
+		expect(httpsCookies).toContain(`${SECURE_COOKIE_PREFIX}better-auth`);
+		expect(httpsCookies).toContain("Secure");
+
+		const httpResponse = await signInOver(
+			auth,
+			"http://localhost:4330",
+			testUser,
+		);
+		expect(httpResponse.status).toBe(200);
+		const httpCookies = httpResponse.headers.get("set-cookie") ?? "";
+		expect(httpCookies).toContain("better-auth.session_token");
+		expect(httpCookies).not.toContain(SECURE_COOKIE_PREFIX);
+		expect(httpCookies).not.toContain("Secure");
+	});
+
+	it("lets a function decide from the request", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+			advanced: {
+				useSecureCookies: (request) =>
+					new URL(request.url).hostname === "app.example.com",
+			},
+		});
+
+		const httpsResponse = await signInOver(
+			auth,
+			"https://app.example.com",
+			testUser,
+		);
+		expect(httpsResponse.headers.get("set-cookie")).toContain(
+			`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+		);
+
+		const httpResponse = await signInOver(
+			auth,
+			"http://localhost:4330",
+			testUser,
+		);
+		expect(httpResponse.status).toBe(200);
+		const httpCookies = httpResponse.headers.get("set-cookie") ?? "";
+		// A session cookie was issued, and it is the plain one, so the browser
+		// keeps it on an http origin.
+		expect(httpCookies).toContain("better-auth.session_token");
+		expect(httpCookies).not.toContain(SECURE_COOKIE_PREFIX);
+		expect(httpCookies).not.toContain("Secure");
+	});
+
+	it("keeps the static decision when the option is unset", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+		});
+
+		// Unchanged behaviour: an https baseURL keeps the prefix and Secure even
+		// for a request that arrives over http, because that is what a TLS
+		// terminating proxy needs.
+		const httpResponse = await signInOver(
+			auth,
+			"http://localhost:4330",
+			testUser,
+		);
+		expect(httpResponse.status).toBe(200);
+		const cookies = httpResponse.headers.get("set-cookie") ?? "";
+		expect(cookies).toContain(
+			`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+		);
+		expect(cookies).toContain("Secure");
+	});
+
+	it("falls back to the static decision when no request is available", () => {
+		const cookies = getCookies({
+			baseURL: "https://example.com",
+			database: {} as BetterAuthOptions["database"],
+			advanced: { useSecureCookies: "auto" },
+		});
+		expect(cookies.sessionToken.name).toContain(SECURE_COOKIE_PREFIX);
+		expect(cookies.sessionToken.attributes.secure).toBe(true);
+	});
+
+	/**
+	 * A direct `auth.api` call never passes through the HTTP handler, so it has
+	 * to take the same per-request decision from its own request or headers.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/13266
+	 */
+	it("applies the per-request decision to a direct api call with headers only", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+			advanced: { useSecureCookies: "auto" },
+		});
+
+		const signIn = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			headers: new Headers({
+				host: "localhost:4330",
+				origin: "http://localhost:4330",
+			}),
+			asResponse: true,
+		});
+		expect(signIn.status).toBe(200);
+		const cookies = signIn.headers.get("set-cookie") ?? "";
+		expect(cookies).toContain("better-auth.session_token");
+		expect(cookies).not.toContain(SECURE_COOKIE_PREFIX);
+		expect(cookies).not.toContain("Secure");
+	});
+
+	it("follows an http request on a direct api call, not the https baseURL", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com", "http://localhost:4330"],
+			advanced: { useSecureCookies: "auto" },
+		});
+
+		const signIn = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			request: new Request("http://localhost:4330/api/auth/sign-in/email", {
+				method: "POST",
+				headers: { origin: "http://localhost:4330" },
+			}),
+			asResponse: true,
+		});
+		expect(signIn.status).toBe(200);
+		const cookies = signIn.headers.get("set-cookie") ?? "";
+		expect(cookies).toContain("better-auth.session_token");
+		expect(cookies).not.toContain(SECURE_COOKIE_PREFIX);
+		expect(cookies).not.toContain("Secure");
+	});
+
+	it("follows an https request on a direct api call", async () => {
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com"],
+			advanced: { useSecureCookies: "auto" },
+		});
+
+		const signIn = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			request: new Request("https://app.example.com/api/auth/sign-in/email", {
+				method: "POST",
+				headers: { origin: "https://app.example.com" },
+			}),
+			asResponse: true,
+		});
+		expect(signIn.status).toBe(200);
+		const cookies = signIn.headers.get("set-cookie") ?? "";
+		expect(cookies).toContain(
+			`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+		);
+		expect(cookies).toContain("Secure");
+	});
+
+	it("runs a useSecureCookies function once per call", async () => {
+		const seen: string[] = [];
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com"],
+			advanced: {
+				useSecureCookies: (request) => {
+					seen.push(request.url);
+					return true;
+				},
+			},
+		});
+
+		const response = await signInOver(
+			auth,
+			"https://app.example.com",
+			testUser,
+		);
+		expect(response.status).toBe(200);
+		expect(seen).toHaveLength(1);
+	});
+
+	it("falls back to baseURL when a Host header is malformed", async () => {
+		const seen: string[] = [];
+		const { auth, testUser } = await getTestInstance({
+			baseURL: "https://app.example.com",
+			trustedOrigins: ["https://app.example.com"],
+			advanced: {
+				useSecureCookies: (request) => {
+					seen.push(request.url);
+					return new URL(request.url).protocol === "https:";
+				},
+			},
+		});
+
+		for (const host of ["example.com:99999", "999.999.999.999"]) {
+			const signIn = await auth.api.signInEmail({
+				body: { email: testUser.email, password: testUser.password },
+				headers: new Headers({ host, origin: "https://app.example.com" }),
+				asResponse: true,
+			});
+			// The header must not throw inside the cookie path: the call still
+			// runs and takes the baseURL's decision.
+			expect(signIn.status).toBe(200);
+			const cookies = signIn.headers.get("set-cookie") ?? "";
+			expect(cookies).toContain(
+				`${SECURE_COOKIE_PREFIX}better-auth.session_token`,
+			);
+			expect(cookies).toContain("Secure");
+		}
+		// One call per sign-in, and each one got the fallback URL: without the
+		// length check the every() below would pass on an empty array.
+		expect(seen).toHaveLength(2);
+		expect(seen.every((url) => url.startsWith("https://app.example.com"))).toBe(
+			true,
+		);
+	});
+
+	/**
+	 * The dynamic-baseURL path resolves the request context more than once, so
+	 * this pins that the callback itself still runs once per request.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/13266
+	 */
+	it("runs a useSecureCookies function once per request on a dynamic baseURL", async () => {
+		const seen: string[] = [];
+		const { auth, testUser } = await getTestInstance({
+			baseURL: {
+				allowedHosts: ["app.example.com"],
+				protocol: "auto",
+				fallback: "https://app.example.com",
+			},
+			trustedOrigins: ["https://app.example.com"],
+			advanced: {
+				useSecureCookies: (request) => {
+					seen.push(request.url);
+					return true;
+				},
+			},
+		});
+		// getTestInstance signs its test user up through the same path, so the
+		// count starts fresh here.
+		seen.length = 0;
+
+		const response = await auth.handler(
+			new Request("https://app.example.com/api/auth/sign-in/email", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin: "https://app.example.com",
+					host: "app.example.com",
+				},
+				body: JSON.stringify({
+					email: testUser.email,
+					password: testUser.password,
+				}),
+			}),
+		);
+
+		expect(response.status).toBe(200);
+		expect(seen).toHaveLength(1);
+		expect(seen[0]).toBe("https://app.example.com/api/auth/sign-in/email");
+	});
+});

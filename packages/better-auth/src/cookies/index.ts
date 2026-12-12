@@ -30,7 +30,12 @@ import type { Session, User } from "../types";
 import { getDate } from "../utils/date";
 import { isPromise } from "../utils/is-promise";
 import { sec } from "../utils/time";
-import { isDynamicBaseURLConfig } from "../utils/url";
+import {
+	getHostFromSource,
+	getProtocolFromSource,
+	isDynamicBaseURLConfig,
+	isRequestLike,
+} from "../utils/url";
 import { decodeCompactCookieCache, parseCookieCachePayload } from "./cache";
 import {
 	parseCookies,
@@ -45,7 +50,157 @@ import {
 	setAccountCookie,
 } from "./session-store";
 
-export function createCookieGetter(options: BetterAuthOptions) {
+/**
+ * Whether `Secure` and the `__Secure-` prefix have to be decided per request
+ * instead of once when the instance is created.
+ *
+ * True for `advanced.useSecureCookies: "auto"` and for the function form.
+ */
+export function isPerRequestSecureCookies(options: BetterAuthOptions) {
+	const configured = options.advanced?.useSecureCookies;
+	return configured === "auto" || typeof configured === "function";
+}
+
+/**
+ * The `Secure` decision taken when no request is being answered: the dynamic
+ * config's own protocol, then `baseURL`'s scheme, then `isProduction`.
+ */
+function getStaticSecureCookies(options: BetterAuthOptions): boolean {
+	const configured = options.advanced?.useSecureCookies;
+	if (typeof configured === "boolean") return configured;
+	const baseURLString =
+		typeof options.baseURL === "string" ? options.baseURL : undefined;
+	const dynamicProtocol =
+		typeof options.baseURL === "object" && options.baseURL !== null
+			? options.baseURL.protocol
+			: undefined;
+	if (dynamicProtocol === "https") return true;
+	if (dynamicProtocol === "http") return false;
+	if (baseURLString) return baseURLString.startsWith("https://");
+	return isProduction;
+}
+
+/**
+ * A hostname or IP the `Request` constructor accepts: a bracketed IPv6
+ * address, a dotted-decimal IPv4 address whose octets are in range, or a DNS
+ * name of ordinary labels.
+ */
+function isSaneHostname(hostname: string): boolean {
+	if (!hostname || hostname.length > 253) return false;
+	if (hostname.startsWith("[")) {
+		return /^\[[0-9a-fA-F:.]+\]$/.test(hostname);
+	}
+	if (/^\d+(\.\d+){3}$/.test(hostname)) {
+		return hostname.split(".").every((octet) => Number(octet) <= 255);
+	}
+	return /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/.test(
+		hostname,
+	);
+}
+
+/**
+ * The URL for a headers-only call, or `undefined` when the header's host is
+ * not one the `Request` constructor accepts, such as `example.com:99999` or
+ * `999.999.999.999`. Callers fall back to the configured `baseURL`.
+ */
+function buildRequestURL(protocol: string, host: string): string | undefined {
+	const match = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(host);
+	if (!match) return undefined;
+	const hostname = match[1] as string;
+	const port = match[2];
+	if (!isSaneHostname(hostname)) return undefined;
+	if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) {
+		return undefined;
+	}
+	try {
+		return new URL(
+			`${protocol}://${hostname}${port ? `:${port}` : ""}/`,
+		).toString();
+	} catch {
+		return undefined;
+	}
+}
+
+function getFallbackRequestURL(options: BetterAuthOptions): string {
+	return typeof options.baseURL === "string"
+		? options.baseURL
+		: "http://localhost";
+}
+
+/**
+ * A `Request` for a call that only brought headers, built from the same host
+ * and proxy headers the rest of the request pipeline reads.
+ */
+function requestFromSource(
+	options: BetterAuthOptions,
+	source: Request | Headers,
+): Request {
+	if (isRequestLike(source)) {
+		return source;
+	}
+	// Build the URL from the headers themselves, the way the rest of the
+	// request pipeline reads them: `getBaseURL` takes a Request, so a
+	// headers-only call would otherwise fall back to the configured baseURL
+	// and hand the callback the wrong scheme and host.
+	const trustedProxyHeaders = options.advanced?.trustedProxyHeaders;
+	const dynamicProtocol =
+		typeof options.baseURL === "object" && options.baseURL !== null
+			? options.baseURL.protocol
+			: undefined;
+	const protocol = getProtocolFromSource(
+		source,
+		dynamicProtocol,
+		trustedProxyHeaders,
+	);
+	const host = getHostFromSource(source, trustedProxyHeaders) ?? "localhost";
+	const url = buildRequestURL(protocol, host) ?? getFallbackRequestURL(options);
+	try {
+		return new Request(url, { headers: source });
+	} catch {
+		// A header value must never throw inside the cookie path.
+		return new Request(getFallbackRequestURL(options), { headers: source });
+	}
+}
+
+/**
+ * The `Secure` decision for one call, or `undefined` when the option does not
+ * ask for a per-request decision or the call brought no request or headers.
+ *
+ * Callers resolve it once per call and hand the boolean to the cookie
+ * builders, so a function form runs exactly once per call instead of once per
+ * cookie built.
+ */
+export function resolvePerRequestSecureCookies(
+	options: BetterAuthOptions,
+	source: Request | Headers | undefined,
+): boolean | undefined {
+	if (!isPerRequestSecureCookies(options) || !source) {
+		return undefined;
+	}
+	const configured = options.advanced?.useSecureCookies;
+	if (configured === "auto") {
+		const dynamicProtocol =
+			typeof options.baseURL === "object" && options.baseURL !== null
+				? options.baseURL.protocol
+				: undefined;
+		return (
+			getProtocolFromSource(
+				source,
+				dynamicProtocol,
+				options.advanced?.trustedProxyHeaders,
+			) === "https"
+		);
+	}
+	if (typeof configured === "function") {
+		return configured(requestFromSource(options, source));
+	}
+	return undefined;
+}
+
+export function createCookieGetter(
+	options: BetterAuthOptions,
+	source?: Request | Headers | undefined,
+) {
 	const baseURLString =
 		typeof options.baseURL === "string" ? options.baseURL : undefined;
 	const dynamicProtocol =
@@ -53,29 +208,9 @@ export function createCookieGetter(options: BetterAuthOptions) {
 			? options.baseURL.protocol
 			: undefined;
 
-	/**
-	 * Determines whether cookies should use the `Secure` flag.
-	 *
-	 * Resolution order:
-	 * 1. `advanced.useSecureCookies` — explicit user override, always wins.
-	 * 2. Dynamic config `protocol: "https"` / `"http"` — honour the explicit setting.
-	 * 3. Static `baseURL` string — check if it starts with `https://`.
-	 * 4. Fallback — `isProduction` (i.e. `NODE_ENV === "production"`).
-	 *
-	 * For dynamic configs with `protocol: "auto"` or unset, the actual
-	 * protocol depends on each incoming request and is unknown at init time,
-	 * so we fall back to step 4.
-	 */
 	const secure =
-		options.advanced?.useSecureCookies !== undefined
-			? options.advanced?.useSecureCookies
-			: dynamicProtocol === "https"
-				? true
-				: dynamicProtocol === "http"
-					? false
-					: baseURLString
-						? baseURLString.startsWith("https://")
-						: isProduction;
+		resolvePerRequestSecureCookies(options, source) ??
+		getStaticSecureCookies(options);
 	const secureCookiePrefix = secure ? SECURE_COOKIE_PREFIX : "";
 	const crossSubdomainEnabled =
 		!!options.advanced?.crossSubDomainCookies?.enabled;
@@ -120,8 +255,11 @@ export function createCookieGetter(options: BetterAuthOptions) {
 	return createCookie;
 }
 
-export function getCookies(options: BetterAuthOptions) {
-	const createCookie = createCookieGetter(options);
+export function getCookies(
+	options: BetterAuthOptions,
+	source?: Request | Headers | undefined,
+) {
+	const createCookie = createCookieGetter(options, source);
 	const sessionMaxAge = options.session?.expiresIn || sec("7d");
 	const sessionToken = createCookie("session_token", {
 		maxAge: sessionMaxAge,

@@ -348,9 +348,24 @@ export type BetterAuthAdvancedOptions = {
 	 * cookies are secure in production environments. Set this to `true`
 	 * to enforce secure cookies in all environments.
 	 *
+	 * Set this to `"auto"` to decide `Secure` and the `__Secure-` prefix from
+	 * the scheme of each incoming request, so one instance can serve an
+	 * `https` origin and a plain `http` origin at the same time. Pass a
+	 * function to make the decision yourself from the request.
+	 *
+	 * `"auto"` and the function form read the request being answered: the
+	 * HTTP handler always has one, and a direct `auth.api` call uses the
+	 * `request` or `headers` it was given, so both take the same decision for
+	 * the same origin. A call that passes neither falls back to the static
+	 * behaviour below.
+	 *
 	 * @default false
 	 */
-	useSecureCookies?: boolean | undefined;
+	useSecureCookies?:
+		| boolean
+		| "auto"
+		| ((request: Request) => boolean)
+		| undefined;
 	/**
 	 * Disable all CSRF protection.
 	 *
