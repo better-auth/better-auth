@@ -253,6 +253,64 @@ describe("info command", () => {
 		expect(output.betterAuth.config.baseURL).toBe("https://example.com");
 	});
 
+	it("should load a config that imports server-only", async () => {
+		await fs.writeFile(
+			path.join(tmpDir, "package.json"),
+			JSON.stringify({
+				name: "test-project",
+				dependencies: { "better-auth": "^1.0.0" },
+			}),
+		);
+		// Same behavior as the real package outside the react-server condition.
+		const serverOnlyDir = path.join(tmpDir, "node_modules", "server-only");
+		await fs.mkdir(serverOnlyDir, { recursive: true });
+		await fs.writeFile(
+			path.join(serverOnlyDir, "package.json"),
+			JSON.stringify({ name: "server-only", main: "index.js" }),
+		);
+		await fs.writeFile(
+			path.join(serverOnlyDir, "index.js"),
+			`throw new Error("This module cannot be imported from a Client Component module. It should only be used from a Server Component.");`,
+		);
+		// A CommonJS dependency reaches the stub through require().
+		const sharedDir = path.join(tmpDir, "node_modules", "shared-auth");
+		await fs.mkdir(sharedDir, { recursive: true });
+		await fs.writeFile(
+			path.join(sharedDir, "package.json"),
+			JSON.stringify({ name: "shared-auth", main: "index.cjs" }),
+		);
+		await fs.writeFile(
+			path.join(sharedDir, "index.cjs"),
+			`require("server-only");
+			module.exports = { baseURL: "https://example.com" };`,
+		);
+
+		await fs.writeFile(
+			path.join(tmpDir, "auth.ts"),
+			`import "server-only";
+			import { betterAuth } from "better-auth";
+			import shared from "shared-auth";
+
+			export const auth = betterAuth({
+				baseURL: shared.baseURL,
+				emailAndPassword: {
+					enabled: true,
+				},
+			})`,
+		);
+
+		const { stdout } = await runInfoCommand();
+
+		const output = JSON.parse(stdout);
+
+		// A failed load is reported here instead of a non-zero exit code.
+		expect(output.betterAuth.error).toBeUndefined();
+		expect(output.betterAuth.config.baseURL).toBe("https://example.com");
+		expect(output.betterAuth.config.emailAndPassword).toEqual({
+			enabled: true,
+		});
+	});
+
 	it("should redact versioned secrets", async () => {
 		await fs.writeFile(
 			path.join(tmpDir, "package.json"),
