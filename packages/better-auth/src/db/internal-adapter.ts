@@ -257,13 +257,19 @@ export const createInternalAdapter = (
 		token: string,
 	): Promise<CachedSession | null> {
 		const cached = safeJSONParse<CachedSession & { ownerKey?: unknown }>(raw);
-		if (cached?.session?.token !== token) return null;
+		if (!cached?.session) return null;
 		const id: unknown = cached.session.userId;
-		if (!(id instanceof Date)) return cached;
+		if (cached.session.token === token && !(id instanceof Date)) return cached;
 
 		const stored = (
 			typeof raw === "string" ? JSON.parse(raw) : raw
 		) as CachedSession;
+		// Check the literal token before restoring it. A date alone cannot
+		// distinguish two tokens that represent the same instant.
+		if (stored.session.token !== token) return null;
+		cached.session.token = token;
+		if (!(id instanceof Date)) return cached;
+
 		const literal: unknown = stored.session.userId;
 		let userId: string;
 		if (
@@ -353,13 +359,25 @@ export const createInternalAdapter = (
 		return true;
 	}
 
-	async function getActiveSessionReferences(userId: string) {
+	async function getActiveSessionReferences(
+		userId: string,
+	): Promise<ActiveSessionReference[]> {
 		if (!secondaryStorage) return [];
-		const activeSessions = await secondaryStorage.get(
+		let activeSessions = await secondaryStorage.get(
 			`active-sessions-${userId}`,
 		);
-		return activeSessions
-			? safeJSONParse<ActiveSessionReference[]>(activeSessions) || []
+		// Index expiries are numbers. Reviving dates here would change tokens.
+		if (typeof activeSessions === "string") {
+			try {
+				activeSessions = JSON.parse(activeSessions);
+			} catch {
+				return [];
+			}
+		}
+		return Array.isArray(activeSessions)
+			? activeSessions.filter(
+					(reference) => typeof reference?.token === "string",
+				)
 			: [];
 	}
 
@@ -872,13 +890,7 @@ export const createInternalAdapter = (
 				);
 			}
 			if (secondaryStorage) {
-				const currentList = await secondaryStorage.get(
-					`active-sessions-${userId}`,
-				);
-				if (!currentList) return [];
-
-				const list: { token: string; expiresAt: number }[] =
-					safeJSONParse(currentList) || [];
+				const list = await getActiveSessionReferences(userId);
 				const now = Date.now();
 
 				const seenTokens = new Set<string>();

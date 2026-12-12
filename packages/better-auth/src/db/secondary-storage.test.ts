@@ -325,6 +325,46 @@ describe("secondary storage - ISO-shaped user IDs", () => {
 });
 
 describe("secondary storage - session cache consistency", () => {
+	it.each(["string", "object"])(
+		"preserves a timestamp-shaped token in the session and index in %s storage",
+		async (format) => {
+			const store = new Map<string, string>();
+			const secondaryStorage = createStringSecondaryStorage(store);
+			if (format === "object") {
+				secondaryStorage.get = (key) => JSON.parse(store.get(key) ?? "null");
+			}
+			const { auth, testUser } = await getTestInstance({ secondaryStorage });
+			const { internalAdapter } = await auth.$context;
+			const { user } = (await internalAdapter.findUserByEmail(testUser.email))!;
+			const token = "2025-01-02T03:04:05Z";
+			await internalAdapter.createSession(user.id, false, { token }, true);
+
+			expect(
+				await internalAdapter.updateSession(token, { userAgent: "updated" }),
+			).toMatchObject({
+				token,
+				userAgent: "updated",
+				expiresAt: expect.any(Date),
+			});
+			expect(await internalAdapter.listSessions(user.id)).toContainEqual(
+				expect.objectContaining({ token, userAgent: "updated" }),
+			);
+			const original = store.get(token)!;
+			const cached = JSON.parse(original);
+			expect(cached.session.token).toBe(token);
+			cached.session.token = "2025-01-02T03:04:05.000Z";
+			store.set(token, JSON.stringify(cached));
+			expect(await internalAdapter.findSession(token)).toBeNull();
+
+			store.set(token, original);
+			await internalAdapter.deleteSession(token);
+			expect(store.has(token)).toBe(false);
+			expect(
+				JSON.parse(store.get(`active-sessions-${user.id}`) ?? "[]"),
+			).not.toContainEqual(expect.objectContaining({ token }));
+		},
+	);
+
 	it("restores cached timestamps with UTC offsets for session updates and their hooks", async () => {
 		const after = vi.fn();
 		const store = new Map<string, string>();
