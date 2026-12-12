@@ -305,6 +305,55 @@ describe("mongodb-adapter", () => {
 		expect(insertOne).toHaveBeenCalledTimes(2);
 	});
 
+	it("writes without creating configured indexes when createIndexes is false", async () => {
+		const createIndex = vi.fn(() => Promise.resolve("index"));
+		const insertOne = vi.fn(async (document: Record<string, unknown>) => ({
+			insertedId: document._id,
+		}));
+		const db = {
+			collection: vi.fn(() => ({ createIndex, insertOne })),
+		};
+		const adapter = mongodbAdapter(db as unknown as Db, {
+			transaction: false,
+			createIndexes: false,
+		})({
+			plugins: [
+				{
+					id: "directory",
+					schema: {
+						directoryUser: {
+							modelName: "directory_user",
+							fields: {
+								connectionId: {
+									type: "string",
+									fieldName: "connection_id",
+								},
+								externalId: {
+									type: "string",
+									fieldName: "external_id",
+								},
+							},
+							indexes: [
+								{
+									fields: ["connectionId", "externalId"],
+									unique: true,
+								},
+							],
+						},
+					},
+				},
+			],
+		});
+
+		await adapter.create({
+			model: "directoryUser",
+			data: { connectionId: "okta", externalId: "employee-1" },
+		});
+
+		expect(insertOne).toHaveBeenCalledOnce();
+		expect(createIndex).not.toHaveBeenCalled();
+	});
+
 	it("resolves configured indexes once per model", async () => {
 		let indexFieldReads = 0;
 		const createIndex = vi.fn(
@@ -1362,6 +1411,25 @@ describe("field-level indexes", () => {
 
 		expect(indexCalls(createIndex, "user_email_uidx")).toHaveLength(1);
 		expect(indexCalls(createIndex, "session_token_uidx")).toHaveLength(1);
+	});
+
+	it("creates no field indexes when createIndexes is false", async () => {
+		const { db, calls, createIndex, insertOne } = createMockDb();
+		const adapter = mongodbAdapter(db, {
+			transaction: false,
+			createIndexes: false,
+		})({});
+
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "token", value: "token" }],
+		});
+		await adapter.create({ model: "user", data: user("a@example.com") });
+		await settle();
+
+		expect(calls).toContain("aggregate");
+		expect(insertOne).toHaveBeenCalledOnce();
+		expect(createIndex).not.toHaveBeenCalled();
 	});
 
 	it("does not retry index setup inside a transaction", async () => {
