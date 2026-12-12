@@ -28,6 +28,28 @@ const serverPlugin = {
 				};
 			},
 		),
+		testOptionalAuthFields: createAuthEndpoint(
+			"/test-optional-auth-fields",
+			{ method: "GET" },
+			async (): Promise<{
+				redirect: boolean;
+				url: string;
+				user?: { id: string } | undefined;
+				session?: { id: string } | null | undefined;
+			}> => ({
+				redirect: false,
+				url: "https://example.com/authorize",
+			}),
+		),
+		testIndexedAuthFields: createAuthEndpoint(
+			"/test-indexed-auth-fields",
+			{ method: "GET" },
+			async (): Promise<Record<string, unknown> & { redirect: boolean }> => ({
+				redirect: false,
+				user: { id: "user-1" },
+				session: { id: "session-1" },
+			}),
+		),
 		testVirtual: createAuthEndpoint(
 			{
 				method: "GET",
