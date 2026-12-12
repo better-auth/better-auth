@@ -4,8 +4,6 @@ import {
 } from "@better-auth/core/context";
 import { parseStringBoolean } from "@better-auth/core/oauth2";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
-import type { Element as XMLElement } from "@xmldom/xmldom";
-import { DOMParser } from "@xmldom/xmldom";
 import type { User } from "better-auth";
 import { APIError } from "better-auth/api";
 import { setAccountCookie, setSessionCookie } from "better-auth/cookies";
@@ -235,32 +233,6 @@ async function getSAMLResponseBindingContent(
 	return decryptedContent;
 }
 
-/**
- * Extracts the Assertion ID from a SAML response XML.
- * Used for replay protection per SAML 2.0 Core section 2.3.3.
- *
- * Reads the ID through the DOM so character references are decoded the same
- * way the signature check decodes them: re-spelling the ID keeps the
- * signature valid, so it must not change the replay key.
- */
-function extractAssertionId(samlContent: string): string | null {
-	try {
-		const response = new DOMParser().parseFromString(
-			samlContent,
-			"text/xml",
-		).documentElement;
-		if (response?.localName !== "Response") return null;
-
-		const assertion = Array.from(response.childNodes).find(
-			(node): node is XMLElement =>
-				node.nodeType === 1 && node.localName === "Assertion",
-		);
-		return assertion?.getAttribute("ID") || null;
-	} catch {
-		return null;
-	}
-}
-
 export interface SAMLResponseParams {
 	SAMLResponse: string;
 	RelayState?: string;
@@ -443,10 +415,12 @@ export async function processSAMLResponse(
 	);
 	const serviceProviderPolicy =
 		deriveSAMLServiceProviderPolicy(parsedSamlConfig);
-	let samlBindingContent: string;
 	let boundAssertion: ReturnType<typeof validateSAMLResponseBinding>;
 	try {
-		samlBindingContent = await getSAMLResponseBindingContent(sp, samlContent);
+		const samlBindingContent = await getSAMLResponseBindingContent(
+			sp,
+			samlContent,
+		);
 		if (serviceProviderPolicy.wantAssertionsSigned) {
 			verifySAMLAssertionSignature(samlBindingContent, {
 				metadata: idp.entityMeta,
@@ -554,13 +528,12 @@ export async function processSAMLResponse(
 	// outlive the last moment this assertion could be accepted, which the bearer
 	// NotOnOrAfter always bounds (SAML Profiles §4.1.4.5).
 	const issuer = idp.entityMeta.getEntityID();
-	const assertionId = extractAssertionId(samlBindingContent);
+	const { assertionId, bearerNotOnOrAfter } = boundAssertion;
 
 	if (assertionId) {
 		const conditions = (extract as SAMLAssertionExtract).conditions as
 			| SAMLConditions
 			| undefined;
-		const { bearerNotOnOrAfter } = boundAssertion;
 		const acceptedUntil = conditions?.notOnOrAfter
 			? Math.min(
 					bearerNotOnOrAfter,

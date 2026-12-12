@@ -67,8 +67,11 @@ export const DEFAULT_MAX_SAML_RESPONSE_SIZE = 256 * 1024;
 export const DEFAULT_MAX_SAML_METADATA_SIZE = 100 * 1024;
 
 // ============================================================================
-// SAML Status Codes
+// SAML Namespaces and Status Codes
 // ============================================================================
+
+export const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
+export const SAML_PROTOCOL_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:protocol";
 
 export const SAML_STATUS_SUCCESS = "urn:oasis:names:tc:SAML:2.0:status:Success";
 

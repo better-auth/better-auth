@@ -197,6 +197,57 @@ describe("validateSAMLResponseBinding bearer NotOnOrAfter", () => {
 	});
 });
 
+/**
+ * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf (§2.4.1.1, §2.4.1.2, §2.5.1.4)
+ */
+describe("SAML assertion namespace", () => {
+	it.each([
+		["SubjectConfirmation", /missing bearer SubjectConfirmationData/],
+		["SubjectConfirmationData", /missing bearer SubjectConfirmationData/],
+		["Audience", /missing an AudienceRestriction/],
+	] as const)("ignores %s from another namespace", (name, error) => {
+		const xml = buildSAMLResponse()
+			.replace(
+				new RegExp(`<saml:${name}\\b`),
+				`<ext:${name} xmlns:ext="urn:example:extension"`,
+			)
+			.replace(`</saml:${name}>`, `</ext:${name}>`);
+		expect(() => validate(xml)).toThrow(error);
+	});
+
+	it("accepts another prefix for the SAML assertion namespace", () => {
+		const xml = buildSAMLResponse()
+			.replace("xmlns:saml=", "xmlns:identity=")
+			.replaceAll("saml:", "identity:");
+		expect(validate(xml).bearerNotOnOrAfter).toBe(
+			Date.parse("2030-01-01T00:00:00.000Z"),
+		);
+	});
+
+	it("reads the ID, NameID format, and deadline from a standalone assertion", () => {
+		const format = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
+		const deadline = minutesFromNow(5);
+		const xml = `
+			<Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="example-id">
+				<Subject>
+					<NameID Format="${format}">example</NameID>
+					<SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+						<SubjectConfirmationData Recipient="${serviceProviderAcsUrl}" NotOnOrAfter="${deadline}" />
+					</SubjectConfirmation>
+				</Subject>
+				<Conditions>
+					<AudienceRestriction><Audience>${serviceProviderEntityId}</Audience></AudienceRestriction>
+				</Conditions>
+			</Assertion>
+		`;
+		expect(validate(xml)).toMatchObject({
+			assertionId: "example-id",
+			nameIDFormat: format,
+			bearerNotOnOrAfter: Date.parse(deadline),
+		});
+	});
+});
+
 describe("validateSAMLResponseBinding", () => {
 	it("accepts an assertion addressed to this Service Provider", () => {
 		expect(() => validate(buildSAMLResponse())).not.toThrow();
