@@ -170,6 +170,15 @@ A common case is an issuer with a path, such as `https://auth.example.com/api/au
 
 **What to do:** if a provider is skipped after the upgrade, check its documentation for its issuer identifier. For an issuer with a path, point `discoveryUrl` at the provider's documented well-known URL for that issuer: either `{issuer}/.well-known/openid-configuration`, or the RFC 8414 form with `/.well-known/oauth-authorization-server` inserted between the host and the issuer's path. If the provider publishes discovery at a path that is not a well-known URL, or under another name for the same issuer, such as a tenant domain instead of the tenant ID, set `issuer` to that identifier. A discovery document without `issuer` now skips the provider even when `issuer` is set, so configure `authorizationUrl`, `tokenUrl`, and `userInfoUrl` for that provider instead of `discoveryUrl`. See [`issuer`](/docs/plugins/generic-oauth#configuration).
 
+### Social provider JWKS verification uses a 5-minute cache and response limits
+
+Social providers that verify ID tokens against a remote JWKS (Google, Apple, Amazon Cognito, Microsoft Entra ID, Facebook Limited Login, and Kakao), as well as Google One Tap, now use Better Auth's shared remote JWKS loader. Before, Google, Apple, Amazon Cognito, and Microsoft Entra ID fetched signing keys on every verification with no size cap, and Facebook Limited Login and Kakao kept separate 10-minute caches without response-size or redirect limits.
+
+* Each provider instance caches signing keys for 5 minutes and, when verifying against an already-cached key set, reloads keys on an unknown `kid` or failed signature at most once every 30 seconds (a verification that just fetched the key set does not immediately reload). Requests do not share in-flight promises across requests or fall back to expired keys on error.
+* Remote JWKS responses are capped at 64 KiB while streaming, refuse HTTP redirects, require HTTP 200 with a JSON media type, and enforce a 5-second deadline covering the body read.
+
+**What to do:** if you override `jwksEndpoint` for an emulator or custom key server, make sure it returns HTTP 200 without redirecting, serves a JSON `Content-Type`, and stays within 64 KiB.
+
 ### Generic OAuth JWKS verification uses a 5-minute cache and response limits
 
 Generic OAuth providers that verify ID tokens against a discovered `jwks_uri` now share Better Auth's bounded remote JWKS loader (up to 100 endpoints per auth instance, 5-minute TTL, and 30-second refetch cooldown, partitioned by `jwks_uri` and same-origin `discoveryHeaders`). Before, each provider kept its own 10-minute key cache and accepted responses larger than 64 KiB or HTTP redirects on the JWKS request.

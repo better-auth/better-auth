@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 
 import type { JWK } from "jose";
 import { exportJWK, generateKeyPair, SignJWT, UnsecuredJWT } from "jose";
-import { assertType, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	assertType,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import type { GenericEndpointContext } from "../types";
 
 vi.mock("@better-fetch/fetch", () => ({
@@ -42,11 +50,10 @@ async function createSignedAppleToken(payloadNonce: string) {
 	return { publicJWK, token };
 }
 
+const mockedFetch = vi.fn();
+
 function mockAppleJwks(publicJWK: JWK) {
-	mockedBetterFetch.mockResolvedValueOnce({
-		data: { keys: [publicJWK] },
-		error: null,
-	} as Awaited<ReturnType<typeof betterFetch>>);
+	mockedFetch.mockResolvedValueOnce(Response.json({ keys: [publicJWK] }));
 }
 
 function codeChallenge(codeVerifier: string) {
@@ -94,6 +101,12 @@ describe("apple.createAuthorizationURL", () => {
 describe("apple id_token verification", () => {
 	beforeEach(() => {
 		mockedBetterFetch.mockReset();
+		mockedFetch.mockReset();
+		vi.stubGlobal("fetch", mockedFetch);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
 	});
 
 	it("accepts a matching raw nonce", async () => {

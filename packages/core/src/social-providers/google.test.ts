@@ -1,5 +1,13 @@
 import { exportJWK, generateKeyPair, generateSecret, SignJWT } from "jose";
-import { beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	expectTypeOf,
+	it,
+	vi,
+} from "vitest";
 
 vi.mock("@better-fetch/fetch", () => ({
 	betterFetch: vi.fn(),
@@ -7,6 +15,7 @@ vi.mock("@better-fetch/fetch", () => ({
 
 import { betterFetch } from "@better-fetch/fetch";
 
+import { verifyProviderIdToken } from "../oauth2";
 import type { GoogleProfile } from "./google";
 import { google, verifyGoogleIdToken } from "./google";
 
@@ -219,18 +228,30 @@ describe("google hosted domain (hd) enforcement", () => {
 });
 
 describe("verifyGoogleIdToken", () => {
+	const mockedFetch = vi.fn();
+
 	beforeEach(() => {
 		mockedBetterFetch.mockReset();
+		mockedFetch.mockReset();
+		vi.stubGlobal("fetch", mockedFetch);
 	});
 
-	it("verifies an id token without requiring a kid header", async () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it("verifies an id token without requiring a kid header even when several RS256 keys match", async () => {
+		const { publicJWK: otherKey } = await createSignedGoogleToken(
+			{},
+			{ kid: "other-google-key" },
+		);
 		const { publicJWK, token } = await createSignedGoogleToken(
 			{},
 			{ kid: null },
 		);
-		mockedBetterFetch.mockResolvedValueOnce({
-			data: { keys: [publicJWK] },
-		} as never);
+		mockedFetch.mockResolvedValueOnce(
+			Response.json({ keys: [otherKey, publicJWK] }),
+		);
 
 		const payload = await verifyGoogleIdToken({
 			token,
@@ -238,6 +259,28 @@ describe("verifyGoogleIdToken", () => {
 		});
 
 		expect(payload?.sub).toBe("google-user-123");
+	});
+
+	it("verifies a kid-less id token through the google() provider when multiple RS256 keys match", async () => {
+		const { publicJWK: otherKey } = await createSignedGoogleToken(
+			{},
+			{ kid: "other-google-key" },
+		);
+		const { publicJWK, token } = await createSignedGoogleToken(
+			{ hd: "example.com" },
+			{ kid: null },
+		);
+		mockedFetch.mockResolvedValueOnce(
+			Response.json({ keys: [otherKey, publicJWK] }),
+		);
+
+		const provider = google({
+			clientId: CLIENT_ID,
+			clientSecret: CLIENT_SECRET,
+			hd: "example.com",
+		});
+
+		await expect(verifyProviderIdToken(provider, token)).resolves.toBe(true);
 	});
 
 	/**
@@ -247,9 +290,7 @@ describe("verifyGoogleIdToken", () => {
 		const { publicJWK, token } = await createSignedGoogleToken({
 			nbf: Math.floor(Date.now() / 1000) + 5,
 		});
-		mockedBetterFetch.mockResolvedValueOnce({
-			data: { keys: [publicJWK] },
-		} as never);
+		mockedFetch.mockResolvedValueOnce(Response.json({ keys: [publicJWK] }));
 
 		const payload = await verifyGoogleIdToken({ token, audience: CLIENT_ID });
 
@@ -258,9 +299,7 @@ describe("verifyGoogleIdToken", () => {
 
 	it("reads the key set from a jwksEndpoint override", async () => {
 		const { publicJWK, token } = await createSignedGoogleToken({});
-		mockedBetterFetch.mockResolvedValueOnce({
-			data: { keys: [publicJWK] },
-		} as never);
+		mockedFetch.mockResolvedValueOnce(Response.json({ keys: [publicJWK] }));
 
 		const payload = await verifyGoogleIdToken({
 			token,
@@ -269,7 +308,7 @@ describe("verifyGoogleIdToken", () => {
 		});
 
 		expect(payload?.sub).toBe("google-user-123");
-		expect(mockedBetterFetch).toHaveBeenCalledWith(
+		expect(mockedFetch).toHaveBeenCalledWith(
 			"https://emulator.example.com/certs",
 			expect.anything(),
 		);
@@ -294,7 +333,21 @@ describe("verifyGoogleIdToken", () => {
 		});
 
 		expect(payload).toBeNull();
-		expect(mockedBetterFetch).not.toHaveBeenCalled();
+		expect(mockedFetch).not.toHaveBeenCalled();
+	});
+
+	it("fetches keys per call without retaining a persistent module cache", async () => {
+		const { publicJWK, token } = await createSignedGoogleToken({});
+		mockedFetch.mockImplementation(async () =>
+			Response.json({ keys: [publicJWK] }),
+		);
+
+		const first = await verifyGoogleIdToken({ token, audience: CLIENT_ID });
+		const second = await verifyGoogleIdToken({ token, audience: CLIENT_ID });
+
+		expect(first?.sub).toBe("google-user-123");
+		expect(second?.sub).toBe("google-user-123");
+		expect(mockedFetch).toHaveBeenCalledTimes(2);
 	});
 });
 

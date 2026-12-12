@@ -1,3 +1,4 @@
+export { verifyGoogleIdTokenWithCache } from "../social-providers/google-verify";
 export { assertDpopProofNonce } from "./dpop";
 export type {
 	CreateJwksCacheOptions,

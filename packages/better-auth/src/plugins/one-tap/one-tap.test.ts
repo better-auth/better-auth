@@ -2,7 +2,7 @@
 import type { BetterAuthClientPlugin, ClientStore } from "@better-auth/core";
 import type { GoogleProfile } from "@better-auth/core/social-providers";
 import type { BetterFetch } from "@better-fetch/fetch";
-import { betterFetch, createFetch } from "@better-fetch/fetch";
+import { createFetch } from "@better-fetch/fetch";
 import type { oneTap as oneTapFromSubpath } from "better-auth/plugins/one-tap";
 import { jwtVerify } from "jose";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
@@ -145,21 +145,42 @@ describe("one-tap jwksEndpoint override", () => {
 			},
 			plugins: [oneTap()],
 		});
-		vi.mocked(betterFetch).mockClear();
+		const { exportJWK, generateKeyPair } = await import("jose");
+		const keyPair = await generateKeyPair("RS256", { extractable: true });
+		const publicJwk = {
+			...(await exportJWK(keyPair.publicKey)),
+			kid: "test-google-key",
+			alg: "RS256",
+		};
+		const fetchSpy = vi.fn(async () => Response.json({ keys: [publicJwk] }));
+		vi.stubGlobal("fetch", fetchSpy);
+		vi.mocked(jwtVerify).mockImplementationOnce(async (_token, getKey) => {
+			if (typeof getKey === "function") {
+				await getKey(
+					{ alg: "RS256", kid: "test-google-key" },
+					{ payload: "", signature: "" },
+				);
+			}
+			return {
+				payload: verifiedPayload,
+				protectedHeader: { alg: "RS256" },
+			} as never;
+		});
 
-		const response = await auth.handler(
-			new Request("http://localhost:3000/api/auth/one-tap/callback", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(await callbackBody(auth)),
-			}),
-		);
+		try {
+			const response = await auth.handler(
+				new Request("http://localhost:3000/api/auth/one-tap/callback", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(await callbackBody(auth)),
+				}),
+			);
 
-		expect(response.status).toBe(200);
-		expect(vi.mocked(betterFetch)).toHaveBeenCalledWith(
-			jwksEndpoint,
-			expect.anything(),
-		);
+			expect(response.status).toBe(200);
+			expect(fetchSpy).toHaveBeenCalledWith(jwksEndpoint, expect.anything());
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 });
 
@@ -649,7 +670,7 @@ describe("one-tap audience enforcement", async () => {
 		);
 		expect(jwtVerify).toHaveBeenCalledWith(
 			"stub-id-token",
-			expect.any(Object),
+			expect.any(Function),
 			expect.objectContaining({
 				audience: "explicit-one-tap-client",
 			}),
@@ -1259,7 +1280,7 @@ describe("oneTapClient initialize config", async () => {
 
 		expect(jwtVerify).toHaveBeenCalledWith(
 			"stub-id-token",
-			expect.any(Object),
+			expect.any(Function),
 			expect.objectContaining({ audience: "test-client" }),
 		);
 	});

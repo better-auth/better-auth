@@ -1,11 +1,12 @@
 import { betterFetch } from "@better-fetch/fetch";
-import { createRemoteJWKSet, decodeJwt } from "jose";
+import { decodeJwt } from "jose";
 import type { OAuthProvider, ProviderOptions } from "../oauth2";
 import {
 	createAuthorizationURL,
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
+import { createJwksCache, remoteJwks } from "../oauth2/jwks";
 
 interface Partner {
 	/** Partner-specific ID (consent required: kakaotalk_message) */
@@ -122,6 +123,11 @@ export interface KakaoOptions extends ProviderOptions<KakaoProfile> {
 
 export const kakao = (options: KakaoOptions) => {
 	const tokenEndpoint = "https://kauth.kakao.com/oauth/token";
+	const jwksCache = createJwksCache({ maxEntries: 1 });
+	const jwks = remoteJwks(jwksCache, {
+		url:
+			options.jwksEndpoint ?? "https://kauth.kakao.com/.well-known/jwks.json",
+	});
 
 	const getUserInfoFromProfile = async (profile: KakaoProfile) => {
 		const userMap = await options.mapProfileToUser?.(profile);
@@ -194,12 +200,7 @@ export const kakao = (options: KakaoOptions) => {
 				},
 		idToken: {
 			// https://developers.kakao.com/docs/en/kakaologin/rest-api#oidc-find-public-key
-			jwks: createRemoteJWKSet(
-				new URL(
-					options.jwksEndpoint ??
-						"https://kauth.kakao.com/.well-known/jwks.json",
-				),
-			),
+			jwks,
 			issuer: "https://kauth.kakao.com",
 			audience: options.clientId,
 			algorithms: ["RS256"],

@@ -1,12 +1,14 @@
-import type { BetterAuthPlugin } from "@better-auth/core";
+import type { AuthContext, BetterAuthPlugin } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
 import { parseStringBoolean } from "@better-auth/core/oauth2";
-import type { GoogleProfile } from "@better-auth/core/social-providers";
+import type { JwksCache } from "@better-auth/core/oauth2/internal";
 import {
-	isGoogleHostedDomainAllowed,
-	verifyGoogleIdToken,
-} from "@better-auth/core/social-providers";
+	createJwksCache,
+	verifyGoogleIdTokenWithCache,
+} from "@better-auth/core/oauth2/internal";
+import type { GoogleProfile } from "@better-auth/core/social-providers";
+import { isGoogleHostedDomainAllowed } from "@better-auth/core/social-providers";
 import * as z from "zod";
 import { APIError } from "../../api";
 import {
@@ -82,6 +84,13 @@ export const oneTap = (options?: OneTapOptions | undefined) =>
 	({
 		id: "one-tap",
 		version: PACKAGE_VERSION,
+		init(): ReturnType<NonNullable<BetterAuthPlugin["init"]>> {
+			return {
+				context: {
+					oneTapJwksCache: createJwksCache({ maxEntries: 4 }),
+				} as Partial<AuthContext>,
+			};
+		},
 		endpoints: {
 			/**
 			 * ### Endpoint
@@ -168,11 +177,14 @@ export const oneTap = (options?: OneTapOptions | undefined) =>
 								"Google client ID is required for One Tap. Set it on the oneTap plugin (clientId) or on socialProviders.google.",
 						});
 					}
-					const payload = (await verifyGoogleIdToken({
+					const jwksCache = (ctx.context as { oneTapJwksCache?: JwksCache })
+						.oneTapJwksCache;
+					const payload = (await verifyGoogleIdTokenWithCache({
 						token: idToken,
 						audience,
 						nonce,
 						jwksEndpoint: googleProvider?.jwksEndpoint,
+						jwksCache,
 					})) as Partial<GoogleProfile> | null;
 					if (!payload) {
 						throw new APIError("BAD_REQUEST", {

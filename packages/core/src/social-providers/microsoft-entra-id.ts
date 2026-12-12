@@ -1,8 +1,8 @@
 import { base64 } from "@better-auth/utils/base64";
 import { betterFetch } from "@better-fetch/fetch";
-import { decodeJwt, importJWK } from "jose";
+import { decodeJwt } from "jose";
 import { logger } from "../env";
-import { APIError, BetterAuthError } from "../error";
+import { BetterAuthError } from "../error";
 import type {
 	ClientAssertionGetter,
 	OAuthProvider,
@@ -16,7 +16,7 @@ import {
 	refreshAccessToken,
 	validateAuthorizationCode,
 } from "../oauth2";
-import { fetchRefusingRedirects } from "../oauth2/reject-redirects";
+import { createJwksCache, remoteJwks } from "../oauth2/jwks";
 
 /**
  * Microsoft's fixed tenant id for personal (consumer) Microsoft accounts. Every
@@ -186,6 +186,10 @@ export const microsoft = (options: MicrosoftOptions) => {
 					getClientAssertion: options.clientAssertion,
 				}
 			: undefined;
+	const jwksCache = createJwksCache({ maxEntries: 1 });
+	const jwks = remoteJwks(jwksCache, {
+		url: options.jwksEndpoint ?? `${authority}/${tenant}/discovery/v2.0/keys`,
+	});
 	return {
 		id: "microsoft",
 		name: "Microsoft EntraID",
@@ -229,13 +233,7 @@ export const microsoft = (options: MicrosoftOptions) => {
 			});
 		},
 		idToken: {
-			jwks: (header) =>
-				getMicrosoftPublicKey(
-					header.kid!,
-					tenant,
-					authority,
-					options.jwksEndpoint,
-				),
+			jwks,
 			algorithms: ["RS256"],
 			audience: options.clientId,
 			maxTokenAge: "1h",
@@ -377,30 +375,9 @@ export const getMicrosoftPublicKey = async (
 	authority: string,
 	jwksEndpoint?: string,
 ) => {
-	const { data } = await fetchRefusingRedirects<{
-		keys: Array<{
-			kid: string;
-			alg?: string;
-			kty: string;
-			use: string;
-			n: string;
-			e: string;
-			x5c?: string[];
-			x5t?: string;
-		}>;
-	}>(jwksEndpoint ?? `${authority}/${tenant}/discovery/v2.0/keys`);
-
-	if (!data?.keys) {
-		throw new APIError("BAD_REQUEST", {
-			message: "Keys not found",
-		});
-	}
-
-	const jwk = data.keys.find((key) => key.kid === kid);
-	if (!jwk) {
-		throw new Error(`JWK with kid ${kid} not found`);
-	}
-
+	const getKey = remoteJwks(createJwksCache({ maxEntries: 1 }), {
+		url: jwksEndpoint ?? `${authority}/${tenant}/discovery/v2.0/keys`,
+	});
 	// Microsoft's key set omits `alg`; Entra ID signs ID tokens with RS256.
-	return await importJWK(jwk, jwk.alg ?? "RS256");
+	return getKey({ alg: "RS256", kid }, { payload: "", signature: "" });
 };
