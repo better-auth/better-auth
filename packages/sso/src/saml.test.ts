@@ -4806,6 +4806,9 @@ describe("SAML SSO - Timestamp Validation", () => {
 		});
 	});
 
+	/**
+	 * @see https://better-auth.com/docs/plugins/sso/saml-security#timestamp-validation
+	 */
 	describe("Custom clock skew configuration", () => {
 		it("should use custom clockSkew when provided", () => {
 			const twoSecondsAgo = new Date(Date.now() - 2 * 1000).toISOString();
@@ -4836,6 +4839,39 @@ describe("SAML SSO - Timestamp Validation", () => {
 				validateSAMLTimestamp({ notOnOrAfter: sixMinutesAgo }),
 			).toThrow("SAML assertion has expired");
 		});
+
+		it("should allow no clock skew when clockSkew is 0", () => {
+			const oneSecondAgo = new Date(Date.now() - 1000).toISOString();
+			const oneMinuteFromNow = new Date(Date.now() + 60 * 1000).toISOString();
+
+			expect(() =>
+				validateSAMLTimestamp({ notOnOrAfter: oneSecondAgo }, { clockSkew: 0 }),
+			).toThrow("SAML assertion has expired");
+			expect(() =>
+				validateSAMLTimestamp(
+					{ notOnOrAfter: oneMinuteFromNow },
+					{ clockSkew: 0 },
+				),
+			).not.toThrow();
+		});
+
+		it.each([
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			-1,
+			"60000" as unknown as number,
+			null as unknown as number,
+		])("should reject a clockSkew of %o", (clockSkew) => {
+			const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+
+			expect(() =>
+				validateSAMLTimestamp({ notOnOrAfter: tenMinutesAgo }, { clockSkew }),
+			).toThrow("SAML clockSkew must be a finite, nonnegative number");
+			expect(() => validateSAMLTimestamp(undefined, { clockSkew })).toThrow(
+				"SAML clockSkew must be a finite, nonnegative number",
+			);
+		});
 	});
 
 	describe("Malformed timestamp handling", () => {
@@ -4849,6 +4885,19 @@ describe("SAML SSO - Timestamp Validation", () => {
 			expect(() =>
 				validateSAMLTimestamp({ notOnOrAfter: "invalid-timestamp" }),
 			).toThrow("SAML assertion has invalid NotOnOrAfter timestamp");
+		});
+
+		/**
+		 * @see https://tc39.es/ecma262/#sec-timeclip
+		 */
+		it("rejects a replay expiry outside the Date range after clock skew", () => {
+			const notOnOrAfter = new Date(8_640_000_000_000_000).toISOString();
+			expect(() =>
+				validateSAMLTimestamp({ notOnOrAfter }, { clockSkew: 1 }),
+			).toThrow("SAML assertion has invalid NotOnOrAfter timestamp");
+			expect(() =>
+				validateSAMLTimestamp({ notOnOrAfter }, { clockSkew: 0 }),
+			).not.toThrow();
 		});
 
 		it("should treat empty string timestamps as missing (falsy values)", () => {

@@ -715,6 +715,12 @@ This applies if an OIDC SSO provider uses `tokenEndpointAuthentication: "private
 
 A Better Auth 1.8 authorization server accepts only its issuer as the audience by default. To sign in to one, set `clientAssertionAudience: "issuer"` in the provider's `oidcConfig`, through `registerSSOProvider` or `updateSSOProvider`. The assertions are then signed for the provider's registered `issuer`, as [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) asks, and carry `typ: "client-authentication+jwt"`.
 
+### SAML `clockSkew` must be a finite, nonnegative number
+
+Both `sso()` and `validateSAMLTimestamp` throw a `TypeError` for invalid clock skew. Omit the option for the five-minute default, or use `0` to allow no skew.
+
+**What to do:** if you read `saml.clockSkew` from an environment variable, convert it to a number of milliseconds and check that it is finite and at least zero.
+
 ***
 
 ## Other plugins and adapters

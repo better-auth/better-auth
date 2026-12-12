@@ -23,6 +23,7 @@ import {
 	sloEndpoint,
 	spMetadata,
 } from "./routes/sso";
+import { resolveSAMLClockSkew } from "./saml/timestamp";
 import { saml } from "./samlify";
 
 export {
@@ -350,6 +351,7 @@ export function sso<O extends SSOOptions>(
 	options?: O | undefined,
 ): BetterAuthPlugin {
 	assertNoAdditionalFieldCollisions(options);
+	resolveSAMLClockSkew(options?.saml?.clockSkew);
 	const optionsWithStore = options as O;
 
 	let endpoints = {
