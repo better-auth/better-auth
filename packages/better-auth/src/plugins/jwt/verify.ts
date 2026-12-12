@@ -9,6 +9,10 @@ import type { JwtOptions } from "./types";
 /**
  * Verify a JWT token using the JWKS public keys
  * Returns the payload if valid, null otherwise
+ *
+ * The expected issuer and audience come from `jwt.issuer` and `jwt.audience`,
+ * or else from the base URL resolved for the call. If either one is still
+ * missing, the token is rejected.
  */
 export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 	token: string,
@@ -16,6 +20,19 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 ): Promise<(T & Required<Pick<JWTPayload, "sub" | "aud">>) | null> {
 	const ctx = getCurrentAuthEndpointContext();
 	try {
+		const baseURLOrigin =
+			typeof ctx.context.options.baseURL === "string"
+				? ctx.context.options.baseURL
+				: undefined;
+		const issuer = options?.jwt?.issuer ?? baseURLOrigin;
+		const audience = options?.jwt?.audience ?? baseURLOrigin;
+		if (!issuer || !audience) {
+			ctx.context.logger.warn(
+				"[better-auth] JWT verification requires both an issuer and an audience. Set `baseURL` or configure `jwt.issuer` and `jwt.audience`.",
+			);
+			return null;
+		}
+
 		const parts = token.split(".");
 		if (parts.length !== 3) {
 			return null;
@@ -49,17 +66,6 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 		const alg = getKeyAlg(key, options);
 		const cryptoKey = await importJWK(publicKey, alg);
 
-		const baseURLOrigin =
-			typeof ctx.context.options.baseURL === "string"
-				? ctx.context.options.baseURL
-				: undefined;
-		const issuer = options?.jwt?.issuer ?? baseURLOrigin;
-		const audience = options?.jwt?.audience ?? baseURLOrigin;
-		if (!issuer || !audience) {
-			ctx.context.logger.warn(
-				"[better-auth] The JWT plugin is verifying a JWT without checking its issuer or audience because no base URL was resolved for this call. Set `baseURL`, or `jwt.issuer` and `jwt.audience` in the JWT plugin options.",
-			);
-		}
 		const { payload } = await jwtVerify(token, cryptoKey, {
 			issuer,
 			audience,

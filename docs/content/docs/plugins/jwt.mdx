@@ -597,9 +597,11 @@ jwt({
 
 ### Modify Issuer, Audience, Subject or Expiration time
 
-If none is given, the `BASE_URL` is used as the issuer and the audience is set to the `BASE_URL`. The expiration time is set to 15 minutes.
+The default expiration time is 15 minutes.
 
-Without a configured `baseURL`, direct `auth.api` calls have no issuer or audience to use, and the plugin logs a warning. Set `baseURL`, or set `issuer` and `audience` here.
+The issuer and audience each default to the base URL resolved for the call. If you have no base URL, set both `issuer` and `audience` in the JWT plugin. If either expected value is missing, `auth.api.verifyJWT` logs a warning and returns `{ payload: null }` before loading keys. `signJWT` still signs the token and warns if either claim is missing.
+
+With a dynamic `baseURL`, pass `headers: request.headers` or `request` to direct `auth.api` calls, or configure `baseURL.fallback`. Without a request source or fallback, Better Auth throws before the JWT plugin runs.
 
 ```ts title="auth.ts"
 jwt({

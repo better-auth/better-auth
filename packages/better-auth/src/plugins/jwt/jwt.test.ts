@@ -1246,6 +1246,9 @@ describe.runIf(!mlDsaSupported)("jwt - runtimes without ML-DSA", () => {
 	});
 });
 
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc8725.html#section-3.9
+ */
 describe("jwt - unresolved issuer and audience", async () => {
 	const warn = vi.fn();
 	const { auth } = await getTestInstance({
@@ -1276,18 +1279,145 @@ describe("jwt - unresolved issuer and audience", async () => {
 		});
 	});
 
-	it("warns when it accepts a token without checking its issuer or audience", async () => {
+	it("rejects a token when it has no issuer or audience to check", async () => {
 		const { token } = await auth.api.signJWT({
 			body: {
 				payload: { sub: "u1", iss: "https://other.example", aud: "other" },
 			},
 		});
 
+		await expect(auth.api.verifyJWT({ body: { token } })).resolves.toEqual({
+			payload: null,
+		});
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining(
+				"JWT verification requires both an issuer and an audience",
+			),
+		);
+	});
+
+	it("checks the verification settings before loading keys", async () => {
+		const getJwks = vi.fn(async () => []);
+		const { auth: verifier } = await getTestInstance({
+			baseURL: undefined,
+			plugins: [jwt({ adapter: { getJwks } })],
+		});
+		const { token } = await auth.api.signJWT({
+			body: {
+				payload: { sub: "u1", iss: "https://issuer.example", aud: "api" },
+			},
+		});
+
+		await expect(verifier.api.verifyJWT({ body: { token } })).resolves.toEqual({
+			payload: null,
+		});
+		expect(getJwks).not.toHaveBeenCalled();
+	});
+
+	it("rejects a token when only the issuer is given", async () => {
+		const issuer = "https://issuer.example";
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1", iss: issuer, aud: "other" } },
+		});
+
+		await expect(
+			auth.api.verifyJWT({ body: { token, issuer } }),
+		).resolves.toEqual({ payload: null });
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining(
+				"JWT verification requires both an issuer and an audience",
+			),
+		);
+	});
+});
+
+/**
+ * @see https://www.rfc-editor.org/rfc/rfc8725.html#section-3.9
+ */
+describe("jwt - issuer and audience without a static base URL", async () => {
+	it("rejects a token when only the audience is configured", async () => {
+		const { auth } = await getTestInstance({
+			baseURL: undefined,
+			plugins: [jwt({ jwt: { audience: "backend" } })],
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1", iss: "https://issuer.example" } },
+		});
+		await expect(auth.api.verifyJWT({ body: { token } })).resolves.toEqual({
+			payload: null,
+		});
+	});
+
+	it("verifies a token against the configured issuer and audience", async () => {
+		const issuer = "https://issuer.example";
+		const audience = "https://api.example";
+		const { auth } = await getTestInstance({
+			baseURL: undefined,
+			plugins: [jwt({ jwt: { issuer, audience } })],
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+		const { token: otherAudience } = await auth.api.signJWT({
+			body: { payload: { sub: "u1", aud: "https://other.example" } },
+		});
+
 		await expect(
 			auth.api.verifyJWT({ body: { token } }),
-		).resolves.toMatchObject({ payload: { sub: "u1", aud: "other" } });
-		expect(warn).toHaveBeenCalledWith(
-			expect.stringContaining("verifying a JWT without checking its issuer"),
+		).resolves.toMatchObject({
+			payload: { sub: "u1", iss: issuer, aud: audience },
+		});
+		await expect(
+			auth.api.verifyJWT({ body: { token: otherAudience } }),
+		).resolves.toEqual({ payload: null });
+	});
+
+	it("verifies a token against the base URL resolved for the request", async () => {
+		const { auth } = await getTestInstance({
+			baseURL: { allowedHosts: ["app.example.com"], protocol: "https" },
+			plugins: [jwt()],
+		});
+		const headers = new Headers({ host: "app.example.com" });
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+			headers,
+		});
+
+		await expect(auth.api.verifyJWT({ body: { token } })).rejects.toMatchObject(
+			{
+				status: "INTERNAL_SERVER_ERROR",
+				body: {
+					message: expect.stringContaining(
+						"Dynamic baseURL could not be resolved",
+					),
+				},
+			},
 		);
+		await expect(
+			auth.api.verifyJWT({ body: { token }, headers }),
+		).resolves.toMatchObject({
+			payload: {
+				sub: "u1",
+				iss: "https://app.example.com",
+				aud: "https://app.example.com",
+			},
+		});
+	});
+
+	it("uses the dynamic base URL fallback for calls without headers", async () => {
+		const fallback = "https://app.example.com";
+		const { auth } = await getTestInstance({
+			baseURL: { allowedHosts: ["app.example.com"], fallback },
+			plugins: [jwt()],
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({
+			payload: { sub: "u1", iss: fallback, aud: fallback },
+		});
 	});
 });
