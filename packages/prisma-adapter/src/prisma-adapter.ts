@@ -91,7 +91,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 		(
 			prisma: PrismaClient,
 			inTransaction = false,
-		): AdapterFactoryCustomizeAdapterCreator =>
+		): AdapterFactoryCustomizeAdapterCreator<true> =>
 		({
 			getFieldName,
 			getModelName,
@@ -134,7 +134,10 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 							joinAttr.modelKey ?? joinModel,
 							schema,
 						);
-						if (joinAttr.relation === "one-to-one") {
+						if (
+							joinAttr.relation === "one-to-one" ||
+							typeof joinAttr.limit !== "number"
+						) {
 							result[key] = true;
 						} else {
 							result[key] = { take: joinAttr.limit };
@@ -516,6 +519,9 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 					join,
 				}) {
 					// this is just "JoinOption" type because we disabled join transformation in adapter config
+					if (limit === 0) {
+						return [];
+					}
 					const whereClause = convertWhereClause({
 						model: modelKey,
 						where,
@@ -543,7 +549,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 
 					const result = await db[model].findMany({
 						where: whereClause,
-						take: limit || 100,
+						...(typeof limit === "number" ? { take: limit } : {}),
 						skip: offset || 0,
 						...(sortBy?.field
 							? {
@@ -881,7 +887,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 			};
 		};
 
-	let adapterOptions: AdapterFactoryOptions | null = null;
+	let adapterOptions: AdapterFactoryOptions<true> | null = null;
 	adapterOptions = {
 		config: {
 			adapterId: "prisma",
@@ -889,6 +895,7 @@ export const prismaAdapter = (prisma: PrismaClient, config: PrismaConfig) => {
 			usePlural: config.usePlural ?? false,
 			debugLogs: config.debugLogs ?? false,
 			supportsUUIDs: config.provider === "postgresql" ? true : false,
+			supportsUnboundedFindMany: true,
 			supportsArrays:
 				config.provider === "postgresql" || config.provider === "mongodb"
 					? true
