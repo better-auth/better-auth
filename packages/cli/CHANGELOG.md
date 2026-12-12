@@ -1,5 +1,14 @@
 # auth
 
+## 1.8.0-beta.14
+
+### Patch Changes
+
+- Updated dependencies [[`b496cc2`](https://github.com/better-auth/better-auth/commit/b496cc299be010cc780a57d4c5cb20081fff5fa7)]:
+  - better-auth@1.8.0-beta.14
+  - @better-auth/core@1.8.0-beta.14
+  - @better-auth/telemetry@1.8.0-beta.14
+
 ## 1.8.0-beta.13
 
 ### Patch Changes

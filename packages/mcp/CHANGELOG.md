@@ -1,5 +1,12 @@
 # @better-auth/mcp
 
+## 1.8.0-beta.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @better-auth/oauth-provider@1.8.0-beta.14
+
 ## 1.8.0-beta.13
 
 ### Patch Changes
