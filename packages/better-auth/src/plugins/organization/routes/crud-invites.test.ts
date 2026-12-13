@@ -1694,11 +1694,10 @@ describe("resending an invitation runs beforeCreateInvitation", async () => {
 
 	it("applies only an expiresAt the hook returns", async () => {
 		const sevenDays = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7);
-		const { resend, storedInvitation } = await setup(
-			async ({ invitation }) => ({
-				data: { ...invitation, role: "admin", expiresAt: sevenDays },
-			}),
-		);
+		const { hook, resend, storedInvitation } = await setup(async () => {});
+		hook.mockImplementationOnce(async ({ invitation }) => ({
+			data: { ...invitation, role: "admin", expiresAt: sevenDays },
+		}));
 
 		const result = await resend();
 
