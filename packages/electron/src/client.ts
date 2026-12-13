@@ -27,7 +27,63 @@ import { PACKAGE_VERSION } from "./version";
 
 const { app, safeStorage, webContents } = electron;
 
+const hasAsyncSafeStorage = () =>
+	typeof safeStorage?.isAsyncEncryptionAvailable === "function" &&
+	typeof safeStorage.encryptStringAsync === "function" &&
+	typeof safeStorage.decryptStringAsync === "function";
+
+/**
+ * Electron 46 removed the sync `safeStorage` methods. Reads have to stay sync
+ * (`getCookie()`), so the stored values are decrypted once after the app is
+ * ready and served from memory.
+ */
+const asyncStorageAdapter = (storage: Storage, sessionKeys: Set<string>) => {
+	const memory = new Map<string, string>();
+	let canEncrypt = false;
+
+	const persist = async (name: string, value: string) => {
+		if (!canEncrypt) return;
+		const encrypted = await safeStorage.encryptStringAsync(value);
+		storage.setItem(name, base64.encode(encrypted));
+	};
+
+	const load = async (name: string) => {
+		const item = storage.getItem(name);
+		if (!item || typeof item !== "string") return;
+		const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(
+			Buffer.from(base64.decode(item)),
+		);
+		memory.set(name, result);
+		if (shouldReEncrypt) await persist(name, result);
+	};
+
+	const loadAll = async () => {
+		await app.whenReady();
+		canEncrypt = await safeStorage.isAsyncEncryptionAvailable();
+		if (!canEncrypt) return;
+		// An unreadable value counts as missing, and the next write replaces it.
+		await Promise.allSettled([...sessionKeys].map(load));
+	};
+
+	// Requests wait for the initial load, and writes run in order after it, so the
+	// last write is the one on disk.
+	let queue = loadAll().catch(() => {});
+
+	return {
+		getDecrypted: (name: string) => memory.get(name) ?? null,
+		setEncrypted: (name: string, value: string) => {
+			memory.set(name, value);
+			queue = queue.then(() => persist(name, value)).catch(() => {});
+		},
+		settled: () => queue,
+	};
+};
+
 const storageAdapter = (storage: Storage, sessionKeys: Set<string>) => {
+	if (hasAsyncSafeStorage()) {
+		return asyncStorageAdapter(storage, sessionKeys);
+	}
+
 	const memory = new Map<string, string>();
 
 	return {
@@ -59,6 +115,7 @@ const storageAdapter = (storage: Storage, sessionKeys: Set<string>) => {
 				return;
 			}
 		},
+		settled: () => Promise.resolve(),
 	};
 };
 
@@ -76,7 +133,7 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 	let store: ClientStore | null = null;
 	const cookieName = `${opts.storagePrefix}.cookie`;
 	const localCacheName = `${opts.storagePrefix}.local_cache`;
-	const { getDecrypted, setEncrypted } = storageAdapter(
+	const { getDecrypted, setEncrypted, settled } = storageAdapter(
 		opts.storage,
 		new Set([cookieName, localCacheName]),
 	);
@@ -114,6 +171,7 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 							"Requests must be made from the Electron main process",
 						);
 					}
+					await settled();
 					const storedCookie = getDecrypted(cookieName);
 					const cookie = getCookie(storedCookie || "{}");
 					options ||= {};
@@ -166,6 +224,8 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 						if (context.request.url.toString().includes("/sign-out")) {
 							clearSessionCache();
 						}
+						// The app may quit as soon as the request resolves.
+						await settled();
 					},
 					onError: async (context) => {
 						webContents
@@ -197,6 +257,11 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 				 *
 				 * You can use this to get the cookie stored in
 				 * the device and use it in your fetch requests.
+				 *
+				 * On Electron versions with the async `safeStorage` API, this
+				 * returns an empty string until the stored cookie is decrypted
+				 * after `app.whenReady()`. Await a request such as
+				 * `client.getSession()` first if you call it during startup.
 				 *
 				 * @example
 				 * ```ts

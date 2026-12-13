@@ -511,6 +511,19 @@ ipcMain.handle("myBridge", async (_event, data) => {
 });
 ```
 
+<Callout type="warning">
+  Electron versions with the async `safeStorage` API (always used from Electron 46, where the sync API was removed) decrypt the stored cookie in the background after `app.whenReady()`. Until that finishes, `getCookie()` returns an empty string. Requests made through `authClient` wait for it, so await one before you call `getCookie()` during startup:
+
+  ```ts title="electron/main.ts"
+  app.whenReady().then(async () => {
+    await authClient.getSession();
+    const cookie = authClient.getCookie();
+  });
+  ```
+
+  Don't use a top-level `await` on an `authClient` request in an ES module main script. Electron waits for the script to finish before the app becomes ready, so the request would never resolve.
+</Callout>
+
 Next, expose the bridge in your preload script using `contextBridge`:
 
 ```ts title="electron/preload.ts"
