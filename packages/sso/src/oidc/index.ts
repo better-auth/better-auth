@@ -8,13 +8,16 @@
 
 export {
 	computeDiscoveryUrl,
+	createOIDCJWKSCache,
 	discoverOIDCConfig,
 	ensureRuntimeDiscovery,
 	fetchDiscoveryDocument,
 	fetchOIDCEndpoint,
+	getOIDCJWKSCache,
 	needsRuntimeDiscovery,
 	normalizeDiscoveryUrls,
 	normalizeUrl,
+	type OIDCJWKSCache,
 	selectTokenEndpointAuthMethod,
 	validateDiscoveryDocument,
 	validateDiscoveryUrl,

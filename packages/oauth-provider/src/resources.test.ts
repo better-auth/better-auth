@@ -315,12 +315,147 @@ describe("getResource + cache", () => {
 		expect(second?.name).toBe(identifier); // pre-mutation value
 
 		// After invalidation the next lookup hits the DB.
-		invalidateResourceCache(identifier);
+		invalidateResourceCache(opts, identifier);
 		const third = await getResource(
 			{ context: ctx } as never,
 			opts,
 			identifier,
 		);
 		expect(third?.name).toBe("Mutated externally");
+	});
+
+	it("isolates cached resources between separate oauthProvider instances", async () => {
+		const identifier = "https://api.example.com/shared-identifier";
+
+		const first = await bootWithResourcesOption({
+			resources: [
+				{ identifier, name: "Instance A Resource", accessTokenTtl: 60 },
+			],
+			cachedResources: new Set([identifier]),
+		});
+		const second = await bootWithResourcesOption({
+			resources: [
+				{ identifier, name: "Instance B Resource", accessTokenTtl: 600 },
+			],
+			cachedResources: new Set([identifier]),
+		});
+
+		const firstCtx = await first.auth.$context;
+		const secondCtx = await second.auth.$context;
+
+		const rowA = await getResource(
+			{ context: firstCtx } as never,
+			first.opts,
+			identifier,
+		);
+		const rowB = await getResource(
+			{ context: secondCtx } as never,
+			second.opts,
+			identifier,
+		);
+
+		expect(rowA?.name).toBe("Instance A Resource");
+		expect(rowA?.accessTokenTtl).toBe(60);
+		expect(rowB?.name).toBe("Instance B Resource");
+		expect(rowB?.accessTokenTtl).toBe(600);
+
+		// Invalidating instance A does not affect instance B's cache.
+		await firstCtx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+			update: { name: "Instance A Updated" },
+		});
+		await secondCtx.adapter.update({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+			update: { name: "Instance B Updated" },
+		});
+
+		invalidateResourceCache(first.opts, identifier);
+
+		const rowAAfter = await getResource(
+			{ context: firstCtx } as never,
+			first.opts,
+			identifier,
+		);
+		const rowBAfter = await getResource(
+			{ context: secondCtx } as never,
+			second.opts,
+			identifier,
+		);
+
+		expect(rowAAfter?.name).toBe("Instance A Updated");
+		expect(rowBAfter?.name).toBe("Instance B Resource");
+	});
+
+	it("does not cache stale data when an in-flight read races with invalidateResourceCache", async () => {
+		const identifier = "https://api.example.com/raced";
+		const cachedResources = new Set([identifier]);
+		const { auth, opts } = await bootWithResourcesOption({
+			resources: [{ identifier, name: "Initial Name" }],
+			cachedResources,
+		});
+		const ctx = await auth.$context;
+
+		const originalFindOne = ctx.adapter.findOne.bind(ctx.adapter);
+		let releaseFirstRead!: () => void;
+		const firstReadBlocked = new Promise<void>((resolve) => {
+			releaseFirstRead = resolve;
+		});
+		let firstReadStarted!: () => void;
+		const firstReadInFlight = new Promise<void>((resolve) => {
+			firstReadStarted = resolve;
+		});
+
+		let readCount = 0;
+		const findOneSpy = vi
+			.spyOn(ctx.adapter, "findOne")
+			.mockImplementation(async (args) => {
+				readCount += 1;
+				const currentRead = readCount;
+				const result = await originalFindOne(args);
+				if (currentRead === 1) {
+					firstReadStarted();
+					await firstReadBlocked;
+				}
+				return result;
+			});
+
+		try {
+			// Start read #1 and pause it after it fetches the pre-update row.
+			const inFlightRead = getResource(
+				{ context: ctx } as never,
+				opts,
+				identifier,
+			);
+			await firstReadInFlight;
+
+			// While read #1 is in flight, update the DB row and invalidate the cache.
+			await ctx.adapter.update({
+				model: "oauthResource",
+				where: [{ field: "identifier", value: identifier }],
+				update: { name: "Updated Name", disabled: true },
+			});
+			invalidateResourceCache(opts, identifier);
+
+			// Allow read #1 to complete; it returns its pre-update snapshot but must
+			// not repopulate the cache with stale data.
+			releaseFirstRead();
+			const staleResult = await inFlightRead;
+			expect(staleResult?.name).toBe("Initial Name");
+
+			// The next lookup must read the updated row from the DB instead of
+			// returning the stale snapshot from cache.
+			const freshResult = await getResource(
+				{ context: ctx } as never,
+				opts,
+				identifier,
+			);
+			expect(freshResult?.name).toBe("Updated Name");
+			expect(freshResult?.disabled).toBe(true);
+			expect(readCount).toBe(2);
+		} finally {
+			findOneSpy.mockRestore();
+		}
 	});
 });

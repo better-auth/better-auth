@@ -932,3 +932,379 @@ describe("inviteMember role validation", async () => {
 		expect(data).toBeDefined();
 	});
 });
+
+describe("membership lifecycle session cleanup and addMember bounds", () => {
+	it.for([
+		{ mode: "database" as const },
+		{ mode: "secondaryStorage" as const },
+	])(
+		"clears activeOrganizationId across all sessions of a removed member ($mode)",
+		async ({ mode }) => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser, cookieSetter } =
+				await getTestInstance(
+					{
+						...(mode === "secondaryStorage"
+							? {
+									secondaryStorage: {
+										get: async (key) => store.get(key) ?? null,
+										getAndDelete: async (key) => {
+											const val = store.get(key) ?? null;
+											store.delete(key);
+											return val;
+										},
+										increment: async (key) => {
+											const next = Number(store.get(key) ?? "0") + 1;
+											store.set(key, String(next));
+											return next;
+										},
+										set: async (key, value) => {
+											store.set(key, value);
+										},
+										delete: async (key) => {
+											store.delete(key);
+										},
+									},
+								}
+							: {}),
+						plugins: [organization({ teams: { enabled: true } })],
+					},
+					{
+						clientOptions: {
+							plugins: [organizationClient({ teams: { enabled: true } })],
+						},
+					},
+				);
+
+			const { headers: ownerHeaders } = await signInWithTestUser();
+			const org = await auth.api.createOrganization({
+				body: { name: `Remove Org ${mode}`, slug: `remove-org-${mode}` },
+				headers: ownerHeaders,
+			});
+			const team = await auth.api.createTeam({
+				body: { name: "Alpha", organizationId: org!.id },
+				headers: ownerHeaders,
+			});
+
+			const memberEmail = `removed-${mode}@test.com`;
+			const memberSession1 = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: memberEmail,
+					password: "password123",
+					name: "Removed User",
+				},
+				{ onSuccess: cookieSetter(memberSession1) },
+			);
+			const memberSession2 = new Headers();
+			await client.signIn.email(
+				{ email: memberEmail, password: "password123" },
+				{ onSuccess: cookieSetter(memberSession2) },
+			);
+
+			const createdMember = await auth.api.addMember({
+				body: {
+					organizationId: org!.id,
+					userId: signUp.data!.user.id,
+					role: "member",
+					teamId: team!.id,
+				},
+			});
+
+			for (const headers of [memberSession1, memberSession2]) {
+				await auth.api.setActiveOrganization({
+					body: { organizationId: org!.id },
+					headers,
+				});
+				await auth.api.setActiveTeam({
+					body: { teamId: team!.id },
+					headers,
+				});
+			}
+
+			await auth.api.removeMember({
+				body: {
+					organizationId: org!.id,
+					memberIdOrEmail: createdMember!.id,
+				},
+				headers: ownerHeaders,
+			});
+
+			for (const headers of [memberSession1, memberSession2]) {
+				const session = await auth.api.getSession({ headers });
+				expect(session?.session.activeOrganizationId).toBeNull();
+				expect(session?.session.activeTeamId).toBeNull();
+			}
+			// Admin's own active organization must stay intact.
+			const ownerSession = await auth.api.getSession({ headers: ownerHeaders });
+			expect(ownerSession?.session.activeOrganizationId).toBe(org!.id);
+		},
+	);
+
+	it.for([
+		{ mode: "database" as const },
+		{ mode: "secondaryStorage" as const },
+	])(
+		"clears activeOrganizationId across all sessions on leaveOrganization ($mode)",
+		async ({ mode }) => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser, cookieSetter } =
+				await getTestInstance(
+					{
+						...(mode === "secondaryStorage"
+							? {
+									secondaryStorage: {
+										get: async (key) => store.get(key) ?? null,
+										getAndDelete: async (key) => {
+											const val = store.get(key) ?? null;
+											store.delete(key);
+											return val;
+										},
+										increment: async (key) => {
+											const next = Number(store.get(key) ?? "0") + 1;
+											store.set(key, String(next));
+											return next;
+										},
+										set: async (key, value) => {
+											store.set(key, value);
+										},
+										delete: async (key) => {
+											store.delete(key);
+										},
+									},
+								}
+							: {}),
+						plugins: [organization()],
+					},
+					{
+						clientOptions: {
+							plugins: [organizationClient()],
+						},
+					},
+				);
+
+			const { headers: ownerHeaders } = await signInWithTestUser();
+			const org = await auth.api.createOrganization({
+				body: { name: `Leave Org ${mode}`, slug: `leave-org-${mode}` },
+				headers: ownerHeaders,
+			});
+
+			const memberEmail = `leaver-${mode}@test.com`;
+			const session1 = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: memberEmail,
+					password: "password123",
+					name: "Leaver",
+				},
+				{ onSuccess: cookieSetter(session1) },
+			);
+			const session2 = new Headers();
+			await client.signIn.email(
+				{ email: memberEmail, password: "password123" },
+				{ onSuccess: cookieSetter(session2) },
+			);
+
+			await auth.api.addMember({
+				body: {
+					organizationId: org!.id,
+					userId: signUp.data!.user.id,
+					role: "member",
+				},
+			});
+
+			for (const headers of [session1, session2]) {
+				await auth.api.setActiveOrganization({
+					body: { organizationId: org!.id },
+					headers,
+				});
+			}
+
+			await auth.api.leaveOrganization({
+				body: { organizationId: org!.id },
+				headers: session1,
+			});
+
+			for (const headers of [session1, session2]) {
+				const session = await auth.api.getSession({ headers });
+				expect(session?.session.activeOrganizationId).toBeNull();
+			}
+		},
+	);
+
+	it("respects membershipLimit: 0, normalizes hook roles, and excludes teamId from beforeAddMember", async () => {
+		let receivedHookMember: Record<string, unknown> | undefined;
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						membershipLimit: 0,
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			body: { name: "Zero Limit Org", slug: "zero-limit-org" },
+			headers,
+		});
+		const extraUser = await client.signUp.email({
+			email: "zero-limit@test.com",
+			password: "password123",
+			name: "Zero Limit",
+		});
+
+		await expect(
+			auth.api.addMember({
+				body: {
+					organizationId: org!.id,
+					userId: extraUser.data!.user.id,
+					role: "member",
+				},
+			}),
+		).rejects.toMatchObject({
+			status: "FORBIDDEN",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED
+					.code,
+			},
+		});
+
+		const teamInstance = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						teams: { enabled: true },
+						organizationHooks: {
+							beforeAddMember: async ({ member }) => {
+								receivedHookMember = { ...member };
+								return {
+									data: {
+										role: " admin , member , admin ",
+									},
+								};
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+		const { headers: teamOwnerHeaders } =
+			await teamInstance.signInWithTestUser();
+		const teamOrg = await teamInstance.auth.api.createOrganization({
+			body: { name: "Team Hook Org", slug: "team-hook-org" },
+			headers: teamOwnerHeaders,
+		});
+		const team = await teamInstance.auth.api.createTeam({
+			body: { name: "Eng", organizationId: teamOrg!.id },
+			headers: teamOwnerHeaders,
+		});
+		const teamUser = await teamInstance.client.signUp.email({
+			email: "team-hook@test.com",
+			password: "password123",
+			name: "Team Hook",
+		});
+
+		const added = await teamInstance.auth.api.addMember({
+			body: {
+				organizationId: teamOrg!.id,
+				userId: teamUser.data!.user.id,
+				role: "member",
+				teamId: team!.id,
+			},
+		});
+		expect(added?.role).toBe("admin,member");
+		expect(receivedHookMember).toBeDefined();
+		expect("teamId" in (receivedHookMember ?? {})).toBe(false);
+	});
+
+	it("never exceeds membershipLimit when an earlier-stamped addMember inserts after a later one", async () => {
+		let callIndex = 0;
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						membershipLimit: 2,
+						organizationHooks: {
+							beforeAddMember: async () => {
+								const index = callIndex++;
+								if (index === 0) {
+									await new Promise((resolve) => setTimeout(resolve, 50));
+								}
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			body: { name: "Race Limit Org", slug: "race-limit-org" },
+			headers,
+		});
+		const firstCandidate = await client.signUp.email({
+			email: "race-1@test.com",
+			password: "password123",
+			name: "Race 1",
+		});
+		const secondCandidate = await client.signUp.email({
+			email: "race-2@test.com",
+			password: "password123",
+			name: "Race 2",
+		});
+
+		const firstAdd = auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: firstCandidate.data!.user.id,
+				role: "member",
+			},
+		});
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		const secondAdd = auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: secondCandidate.data!.user.id,
+				role: "member",
+			},
+		});
+
+		const results = await Promise.allSettled([firstAdd, secondAdd]);
+		const fulfilled = results.filter((result) => result.status === "fulfilled");
+		const rejected = results.filter(
+			(result): result is PromiseRejectedResult => result.status === "rejected",
+		);
+		expect(fulfilled).toHaveLength(1);
+		expect(rejected).toHaveLength(1);
+		expect(rejected[0]?.reason).toMatchObject({
+			status: "FORBIDDEN",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED
+					.code,
+			},
+		});
+
+		const listed = await auth.api.listMembers({
+			query: { organizationId: org!.id },
+			headers,
+		});
+		expect(listed.total).toBe(2);
+	});
+});

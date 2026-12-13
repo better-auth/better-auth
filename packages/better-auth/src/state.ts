@@ -2,13 +2,13 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
 import { getAuthStateVerificationIdentifier } from "@better-auth/core/utils/state";
 import * as z from "zod";
-import { expireCookie } from "./cookies";
+import { expireCookie, getSignedCookie } from "./cookies";
 import {
 	generateRandomString,
 	symmetricDecrypt,
 	symmetricEncrypt,
 } from "./crypto";
-import { derivePurposeKey } from "./crypto/purpose";
+import { deriveEncryptionKey } from "./crypto/purpose";
 
 const stateDataSchema = z.looseObject({
 	callbackURL: z.string(),
@@ -100,7 +100,7 @@ export async function generateGenericState(
 	if (storeStateStrategy === "cookie") {
 		const payload: StateData = { ...stateData, oauthState: state };
 		const encryptedData = await symmetricEncrypt({
-			key: derivePurposeKey(c.context.secretConfig, "oauth-state-cookie"),
+			key: deriveEncryptionKey(c.context.secretConfig, "oauth-state-cookie"),
 			data: JSON.stringify(payload),
 		});
 
@@ -196,7 +196,7 @@ export async function parseGenericState(
 
 		try {
 			const decryptedData = await symmetricDecrypt({
-				key: derivePurposeKey(c.context.secretConfig, "oauth-state-cookie"),
+				key: deriveEncryptionKey(c.context.secretConfig, "oauth-state-cookie"),
 				data: encryptedData,
 			});
 
@@ -257,10 +257,7 @@ export async function parseGenericState(
 			settings?.cookieName ?? "state",
 		);
 
-		const stateCookieValue = await c.getSignedCookie(
-			stateCookie.name,
-			c.context.secret,
-		);
+		const stateCookieValue = await getSignedCookie(c, stateCookie.name);
 
 		/**
 		 * This is generally cause security issue and should only be used in

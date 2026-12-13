@@ -238,6 +238,9 @@ export function createAtomicFallbacks(context: FallbackContext) {
 				return { ...row, ...update };
 			}
 		}
+		// If the row no longer matches the request, the last lost attempt is a
+		// normal miss, not contention. A row that still matches is contention.
+		if ((await readRow(request)) === null) return null;
 		throw new BetterAuthError(
 			`Adapter "${adapterId}" could not complete an atomic increment due to contention. Retry the operation or implement incrementOne natively.`,
 		);

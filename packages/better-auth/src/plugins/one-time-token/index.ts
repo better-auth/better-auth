@@ -142,6 +142,9 @@ export const oneTimeToken = (options?: OneTimeTokenOptions | undefined) => {
 				{
 					method: "GET",
 					use: [sessionMiddleware],
+					metadata: {
+						noStore: true,
+					},
 				},
 				async (c) => {
 					//if request exist, it means it's a client request

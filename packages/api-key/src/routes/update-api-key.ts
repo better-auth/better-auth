@@ -475,10 +475,12 @@ export function updateApiKey({
 					await setApiKey(ctx, updated, opts);
 					newApiKey = updated;
 				}
-			} catch (error: any) {
-				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
-					message: error?.message,
-				});
+			} catch (error) {
+				ctx.context.logger.error("Failed to update API key:", error);
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					ERROR_CODES.FAILED_TO_UPDATE_API_KEY,
+				);
 			}
 
 			deleteAllExpiredApiKeys(ctx.context);

@@ -7,6 +7,8 @@ import { createSCIMOpenAPIContent } from "./scim-metadata";
 const SCIM_ERROR_SCHEMA =
 	"urn:ietf:params:scim:api:messages:2.0:Error" as const;
 
+export const SCIM_RESPONSE_MARKER = "x-better-auth-scim-response";
+
 export type SCIMErrorType =
 	| "invalidFilter"
 	| "tooMany"
@@ -22,6 +24,7 @@ export type SCIMErrorType =
 export interface SCIMErrorOptions {
 	detail?: string;
 	scimType?: SCIMErrorType;
+	headers?: HeadersInit;
 }
 
 /**
@@ -42,7 +45,9 @@ export function createSCIMError(
 		...(options.detail !== undefined ? { detail: options.detail } : {}),
 		...(options.scimType !== undefined ? { scimType: options.scimType } : {}),
 	};
-	const error = new APIError(status, body);
+	const headers = new Headers(options.headers);
+	headers.set(SCIM_RESPONSE_MARKER, "1");
+	const error = new APIError(status, body, headers);
 	if (options.detail !== undefined) error.message = options.detail;
 	return error;
 }
@@ -108,6 +113,11 @@ export const SCIMErrorOpenAPISchemas = {
 	},
 	"409": {
 		description: "Conflict. A resource uniqueness constraint was violated.",
+		content: createSCIMOpenAPIContent(SCIMErrorOpenAPISchema),
+	},
+	"413": {
+		description:
+			"Payload Too Large. The request body exceeds the server limit.",
 		content: createSCIMOpenAPIContent(SCIMErrorOpenAPISchema),
 	},
 	"415": {

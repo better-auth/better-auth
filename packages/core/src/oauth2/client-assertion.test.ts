@@ -3,6 +3,7 @@ import {
 	decodeJwt,
 	decodeProtectedHeader,
 	exportJWK,
+	exportPKCS8,
 	generateKeyPair,
 	jwtVerify,
 } from "jose";
@@ -11,6 +12,11 @@ import {
 	createPrivateKeyJwtClientAssertionGetter,
 	signPrivateKeyJwtClientAssertion,
 } from "./client-assertion";
+
+const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
+	() => true,
+	() => false,
+);
 
 describe("signPrivateKeyJwtClientAssertion", () => {
 	const clientId = "test-client-id";
@@ -65,6 +71,85 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 
 		expect(payload.iss).toBe(clientId);
 		expect(payload.sub).toBe(clientId);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11348
+	 */
+	describe("Ed25519 (RFC 9864)", () => {
+		it("signs a valid JWT with Ed25519 JWK and explicit algorithm", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const privateJwk = await exportJWK(privateKey);
+			const publicJwk = await exportJWK(publicKey);
+
+			const assertion = await signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk: privateJwk,
+				algorithm: "Ed25519",
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("Ed25519");
+			const jwks = createLocalJWKSet({ keys: [publicJwk] });
+			const { payload } = await jwtVerify(assertion, jwks, {
+				algorithms: ["Ed25519"],
+			});
+
+			expect(payload.iss).toBe(clientId);
+			expect(payload.sub).toBe(clientId);
+		});
+
+		it("auto-extracts Ed25519 alg from the JWK", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const privateJwk = { ...(await exportJWK(privateKey)), alg: "Ed25519" };
+			const publicJwk = { ...(await exportJWK(publicKey)), alg: "Ed25519" };
+
+			const assertion = await signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk: privateJwk,
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("Ed25519");
+			const jwks = createLocalJWKSet({ keys: [publicJwk] });
+			const { payload } = await jwtVerify(assertion, jwks, {
+				algorithms: ["Ed25519"],
+			});
+			expect(payload.iss).toBe(clientId);
+		});
+
+		it("rejects EdDSA/Ed25519 mismatch between JWK alg and explicit algorithm", async () => {
+			const { privateKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const rawJwk = await exportJWK(privateKey);
+
+			await expect(
+				signPrivateKeyJwtClientAssertion({
+					clientId,
+					tokenEndpoint,
+					privateKeyJwk: { ...rawJwk, alg: "EdDSA" },
+					algorithm: "Ed25519",
+				}),
+			).rejects.toThrow(
+				/JWK alg "EdDSA" does not match configured algorithm "Ed25519"/,
+			);
+
+			await expect(
+				signPrivateKeyJwtClientAssertion({
+					clientId,
+					tokenEndpoint,
+					privateKeyJwk: { ...rawJwk, alg: "Ed25519" },
+					algorithm: "EdDSA",
+				}),
+			).rejects.toThrow(
+				/JWK alg "Ed25519" does not match configured algorithm "EdDSA"/,
+			);
+		});
 	});
 
 	it("includes kid in JWT header when provided", async () => {
@@ -280,5 +365,52 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 		expect(payload.iss).toBe(clientId);
 		expect(payload.sub).toBe(clientId);
 		expect(payload.aud).toBe(tokenEndpoint);
+	});
+
+	/**
+	 * @see https://www.rfc-editor.org/rfc/rfc9964
+	 */
+	describe.skipIf(!mlDsaSupported)("ML-DSA", () => {
+		it("signs with the algorithm of an ML-DSA JWK", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("ML-DSA-65", {
+				extractable: true,
+			});
+			const privateKeyJwk = await exportJWK(privateKey);
+
+			const assertion = await signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk,
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("ML-DSA-65");
+			const { payload } = await jwtVerify(assertion, publicKey, {
+				algorithms: ["ML-DSA-65"],
+			});
+			expect(payload.iss).toBe(clientId);
+		});
+
+		it("signs with an ML-DSA PKCS#8 key", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("ML-DSA-87", {
+				extractable: true,
+			});
+			const privateKeyPem = await exportPKCS8(privateKey);
+
+			const getClientAssertion = createPrivateKeyJwtClientAssertionGetter({
+				privateKeyPem,
+				algorithm: "ML-DSA-87",
+			});
+			const assertion = await getClientAssertion({
+				clientId,
+				tokenEndpoint,
+				grantType: "authorization_code",
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("ML-DSA-87");
+			const { payload } = await jwtVerify(assertion, publicKey, {
+				algorithms: ["ML-DSA-87"],
+			});
+			expect(payload.sub).toBe(clientId);
+		});
 	});
 });

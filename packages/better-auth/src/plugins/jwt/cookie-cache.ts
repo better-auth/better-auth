@@ -12,7 +12,7 @@ import {
 	SESSION_COOKIE_JWT_ISSUER,
 	SESSION_COOKIE_JWT_TYPE,
 } from "../../cookies/jwt";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import { resolveSigningKey } from "./sign";
 import type { JwtOptions } from "./types";
 
@@ -36,14 +36,8 @@ async function importLocalPublicKey(
 	}
 
 	const adapter = getJwksAdapter(ctx.context.adapter, options);
-	const keys = await adapter.getAllKeys(ctx);
-	if (!keys?.length) {
-		ctx.context.logger.debug("No JWKS keys available for cookie-cache JWT");
-		return null;
-	}
-
-	const key = keys.find((entry) => entry.id === kid);
-	if (!key) {
+	const key = await adapter.getKeyById(ctx, kid);
+	if (!key || key.id !== kid) {
 		ctx.context.logger.debug(
 			`No JWKS key found for cookie-cache JWT kid: ${kid}`,
 		);
@@ -51,7 +45,7 @@ async function importLocalPublicKey(
 	}
 
 	// Never from the token header, so it matches the key the token was signed with.
-	const alg = key.alg ?? getDefaultKeyAlg(options);
+	const alg = getKeyAlg(key, options);
 
 	return {
 		alg,

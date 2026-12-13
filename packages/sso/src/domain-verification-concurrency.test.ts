@@ -77,7 +77,7 @@ async function createDomainVerificationHarness() {
 				domain,
 				samlConfig: {
 					entryPoint: `${issuer}/sso`,
-					cert: "test-certificate",
+					cert: "dGVzdENlcnRpZmljYXRl",
 					callbackUrl: `http://localhost:3000/api/auth/sso/saml2/sp/acs/${providerId}`,
 					audience: options.audience,
 					idpMetadata: {

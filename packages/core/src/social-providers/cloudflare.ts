@@ -213,9 +213,9 @@ export const cloudflare = (options: CloudflareOptions) => {
 			}
 
 			const profile = data.result;
-			const name =
-				[profile.first_name, profile.last_name].filter(Boolean).join(" ") ||
-				profile.email;
+			const name = [profile.first_name?.trim(), profile.last_name?.trim()]
+				.filter(Boolean)
+				.join(" ");
 			const userMap = await options.mapProfileToUser?.(profile);
 
 			return {

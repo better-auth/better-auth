@@ -43,7 +43,13 @@ export const twitch = (options: TwitchOptions) => {
 		id: "twitch",
 		name: "Twitch",
 		accountSubject: ({ profile }) => profile.sub,
-		createAuthorizationURL({ state, scopes, redirectURI, additionalParams }) {
+		createAuthorizationURL({
+			state,
+			scopes,
+			codeVerifier,
+			redirectURI,
+			additionalParams,
+		}) {
 			const _scopes = options.disableDefaultScope
 				? []
 				: ["user:read:email", "openid"];
@@ -56,6 +62,7 @@ export const twitch = (options: TwitchOptions) => {
 				authorizationEndpoint: "https://id.twitch.tv/oauth2/authorize",
 				scopes: _scopes,
 				state,
+				codeVerifier,
 				claims: options.claims || [
 					"email",
 					"email_verified",
@@ -65,9 +72,10 @@ export const twitch = (options: TwitchOptions) => {
 				additionalParams,
 			});
 		},
-		validateAuthorizationCode: async ({ code, redirectURI }) => {
+		validateAuthorizationCode: async ({ code, codeVerifier, redirectURI }) => {
 			return validateAuthorizationCode({
 				code,
+				codeVerifier,
 				redirectURI,
 				options,
 				tokenEndpoint,

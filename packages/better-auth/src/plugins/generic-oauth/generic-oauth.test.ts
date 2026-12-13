@@ -5,7 +5,7 @@ import type {
 	GenericEndpointContext,
 } from "@better-auth/core";
 import { runWithEndpointContext } from "@better-auth/core/context";
-import { APIError } from "@better-auth/core/error";
+import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { betterFetch } from "@better-fetch/fetch";
 import type { JWK } from "jose";
@@ -713,6 +713,7 @@ describe("oauth2", async () => {
 			expect(refreshCount).toBe(0);
 
 			// Past the synthesized expiry: the refresh that never used to fire now does.
+			issueIdTokenFor("exp-fallback");
 			vi.useFakeTimers({ toFake: ["Date"] });
 			try {
 				vi.setSystemTime(new Date(Date.now() + 2 * 60 * 60 * 1000));
@@ -1063,18 +1064,21 @@ describe("oauth2", async () => {
 
 				const ctxHeadersWithOrg = new Headers(ctxAccount.headers);
 				ctxHeadersWithOrg.set("x-active-org", "org-from-header");
+				issueIdTokenFor("refresh-params-ctx");
 				const ctxRefresh = await client.getAccessToken(
 					{ accountId: ctxAccount.accountId },
 					{ headers: ctxHeadersWithOrg },
 				);
 				expect(ctxRefresh.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-static");
 				const staticRefresh = await client.getAccessToken(
 					{ accountId: staticAccount.accountId },
 					{ headers: staticAccount.headers },
 				);
 				expect(staticRefresh.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-dynamic");
 				const firstDynamic = await client.getAccessToken(
 					{ accountId: dynamicAccount.accountId },
 					{ headers: dynamicAccount.headers },
@@ -1083,18 +1087,21 @@ describe("oauth2", async () => {
 
 				dynamicScope = "urn:zitadel:iam:org:id:org-B";
 				vi.setSystemTime(new Date(Date.now() + 4 * 60 * 60 * 1000));
+				issueIdTokenFor("refresh-params-dynamic");
 				const secondDynamic = await client.getAccessToken(
 					{ accountId: dynamicAccount.accountId },
 					{ headers: dynamicAccount.headers },
 				);
 				expect(secondDynamic.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-noop");
 				const noopRefresh = await client.getAccessToken(
 					{ accountId: noopAccount.accountId },
 					{ headers: noopAccount.headers },
 				);
 				expect(noopRefresh.data?.accessToken).toBeTruthy();
 
+				issueIdTokenFor("refresh-params-protected");
 				const protectedRefresh = await client.getAccessToken(
 					{ accountId: protectedAccount.accountId },
 					{ headers: protectedAccount.headers },
@@ -1609,6 +1616,7 @@ describe("oauth2", async () => {
 			});
 			const accountId = accounts.data?.[0]?.id;
 			expect(accountId).toBeDefined();
+			issueIdTokenFor("refresh-headers");
 			const refreshed = await client.refreshToken({
 				accountId: accountId!,
 				fetchOptions: { headers: postCallbackHeaders },
@@ -2082,6 +2090,7 @@ describe("oauth2", async () => {
 				accessTokenExpiresAt: new Date(Date.now() - 60_000),
 				refreshToken: "stored-refresh-token",
 			});
+			issueIdTokenFor("id-token-subject");
 			const info = await auth.api.accountInfo({
 				query: {
 					accountId: account!.id,
@@ -4936,15 +4945,15 @@ describe("oauth2", async () => {
 		// The forged token carries valid iss/aud/exp claims; only its signing
 		// key is unknown to the provider JWKS, so a rejection isolates
 		// signature verification.
-		async function forgeIdToken() {
+		async function forgeIdToken(overrides?: { sub?: string; email?: string }) {
 			const { privateKey } = await generateKeyPair("RS256");
 			return new SignJWT({
-				email: "forged@test.com",
+				email: overrides?.email ?? "forged@test.com",
 				email_verified: true,
 				name: "Forged User",
 			})
 				.setProtectedHeader({ alg: "RS256" })
-				.setSubject("forged-user")
+				.setSubject(overrides?.sub ?? "forged-user")
 				.setIssuer(`http://localhost:${port}`)
 				.setAudience(clientId)
 				.setIssuedAt()
@@ -5434,7 +5443,7 @@ describe("oauth2", async () => {
 				expect(userInfo.count).toBe(0);
 			});
 
-			it("signs in from the verified ID token claims alone", async () => {
+			it("signs in from the verified ID token claims alone without persisting unproven access or refresh tokens", async () => {
 				const userInfo = countUserInfoRequests();
 				const res = await authClient.signIn.social({
 					provider: providerId,
@@ -5444,11 +5453,22 @@ describe("oauth2", async () => {
 							email_verified: true,
 						}),
 						accessToken: "access-token-for-oauth2",
+						refreshToken: "refresh-token-for-oauth2",
 					},
 				});
 				expect(res.error).toBeNull();
 				expect(res.data).toMatchObject({ token: expect.any(String) });
 				expect(userInfo.count).toBe(0);
+				const ctx = await auth.$context;
+				const account = await ctx.adapter.findOne<Account>({
+					model: "account",
+					where: [
+						{ field: "providerId", value: providerId },
+						{ field: "accountId", value: "id-token-claims-user" },
+					],
+				});
+				expect(account?.accessToken).toBeNull();
+				expect(account?.refreshToken).toBeNull();
 			});
 
 			/**
@@ -5518,6 +5538,116 @@ describe("oauth2", async () => {
 			);
 		});
 
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12152
+		 */
+		it("should reject a client-submitted id_token when disableIdTokenSignIn is set", async () => {
+			const discoveryUrl = `http://localhost:${port}/.well-known/openid-configuration`;
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "id-token-enabled",
+								discoveryUrl,
+								clientId,
+								clientSecret,
+								pkce: true,
+							},
+							{
+								providerId: "id-token-disabled",
+								discoveryUrl,
+								clientId,
+								clientSecret,
+								pkce: true,
+								disableIdTokenSignIn: true,
+							},
+						],
+					}),
+				],
+			});
+			const token = await server.issuer.buildToken({
+				scopesOrTransform: (_header, payload) => {
+					Object.assign(payload, {
+						aud: clientId,
+						sub: "disabled-id-token-user",
+						email: "disabled-id-token@test.com",
+						email_verified: true,
+						name: "Disabled Id Token",
+					});
+				},
+			});
+
+			const sessionHeaders = new Headers();
+			const enabled = await client.signIn.social({
+				provider: "id-token-enabled",
+				idToken: { token },
+				fetchOptions: { onSuccess: cookieSetter(sessionHeaders) },
+			});
+			expect(enabled.error).toBeNull();
+
+			const signIn = await client.signIn.social({
+				provider: "id-token-disabled",
+				idToken: { token },
+			});
+			expect(signIn.error?.status).toBe(404);
+			expect(signIn.error?.code).toBe("ID_TOKEN_NOT_SUPPORTED");
+
+			const link = await client.linkSocial(
+				{
+					provider: "id-token-disabled",
+					idToken: { token },
+				},
+				{ headers: sessionHeaders },
+			);
+			expect(link.error?.status).toBe(404);
+			expect(link.error?.code).toBe("ID_TOKEN_NOT_SUPPORTED");
+
+			// The redirect flow still verifies the token endpoint's id_token.
+			let wrongNonce = false;
+			const addClaims = (token: { payload: Record<string, unknown> }) => {
+				Object.assign(token.payload, {
+					email: "disabled-id-token-redirect@test.com",
+					email_verified: true,
+					name: "Disabled Id Token Redirect",
+					...(wrongNonce ? { nonce: "wrong-nonce" } : {}),
+				});
+			};
+			server.service.on("beforeTokenSigning", addClaims);
+			try {
+				const runRedirect = async () => {
+					const stateHeaders = new Headers();
+					const redirect = await client.signIn.social({
+						provider: "id-token-disabled",
+						callbackURL: "http://localhost:3000/dashboard",
+						newUserCallbackURL: "http://localhost:3000/new_user",
+						fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
+					});
+					expect(redirect.error).toBeNull();
+					return simulateOAuthFlow(
+						redirect.data?.url || "",
+						stateHeaders,
+						customFetchImpl,
+					);
+				};
+
+				const callback = await runRedirect();
+				expect(callback.callbackURL).toBe("http://localhost:3000/new_user");
+				const session = await client.getSession({
+					fetchOptions: { headers: callback.headers },
+				});
+				expect(session.data?.user.email).toBe(
+					"disabled-id-token-redirect@test.com",
+				);
+
+				wrongNonce = true;
+				const rejected = await runRedirect();
+				expect(rejected.callbackURL).toContain("error=unable_to_get_user_info");
+			} finally {
+				server.service.off("beforeTokenSigning", addClaims);
+			}
+		});
+
 		it("should keep the decode posture for providers without discovery", async () => {
 			const forged = await forgeIdToken();
 			const { customFetchImpl, cookieSetter } = await getTestInstance({
@@ -5562,6 +5692,207 @@ describe("oauth2", async () => {
 				fetchOptions: { headers: sessionHeaders },
 			});
 			expect(session.data?.user.email).toBe("forged@test.com");
+		});
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse
+		 */
+		it("rejects ID token and userinfo sub mismatch even without discovery jwks_uri", async () => {
+			const { privateKey } = await generateKeyPair("RS256");
+			const idTokenWithoutEmail = await new SignJWT({
+				name: "ID Token Only Sub",
+			})
+				.setProtectedHeader({ alg: "RS256" })
+				.setSubject("id-token-sub")
+				.setIssuer(`http://localhost:${port}`)
+				.setAudience(clientId)
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			mockUserInfo({
+				sub: "different-userinfo-sub",
+				id: "plain-oauth-id",
+				email: "mismatch-no-disc@test.com",
+				name: "Mismatch No Discovery",
+				email_verified: true,
+			});
+			const { customFetchImpl, cookieSetter, auth, client } =
+				await getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "no-disc-sub-mismatch",
+									authorizationUrl: `http://localhost:${port}/authorize`,
+									tokenUrl: `http://localhost:${port}/token`,
+									userInfoUrl: `http://localhost:${port}/userinfo`,
+									clientId,
+									clientSecret,
+									pkce: true,
+									getToken: async () => ({
+										accessToken: "opaque-access-token",
+										idToken: idTokenWithoutEmail,
+										tokenType: "bearer",
+									}),
+								},
+							],
+						}),
+					],
+				});
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "no-disc-sub-mismatch",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+			expect(callbackURL).toContain("error=unable_to_get_user_info");
+			const ctx = await auth.$context;
+			expect(
+				await ctx.adapter.count({
+					model: "account",
+					where: [{ field: "providerId", value: "no-disc-sub-mismatch" }],
+				}),
+			).toBe(0);
+		});
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation
+		 */
+		it("keeps manual-endpoint setups signing in under the ID token sub when the ID token carries email", async () => {
+			const idToken = await forgeIdToken({
+				sub: "manual-oidc-sub",
+				email: "manual-oidc@test.com",
+			});
+			mockUserInfo({
+				sub: "manual-oidc-sub",
+				email: "manual-oidc@test.com",
+				name: "Manual OIDC",
+				email_verified: true,
+			});
+			const { customFetchImpl, cookieSetter, auth, client } =
+				await getTestInstance({
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "manual-with-userinfo-sub-only",
+									authorizationUrl: `http://localhost:${port}/authorize`,
+									tokenUrl: `http://localhost:${port}/token`,
+									userInfoUrl: `http://localhost:${port}/userinfo`,
+									clientId,
+									clientSecret,
+									pkce: true,
+									getToken: async () => ({
+										accessToken: "opaque-access-token",
+										idToken,
+										tokenType: "bearer",
+									}),
+								},
+							],
+						}),
+					],
+				});
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "manual-with-userinfo-sub-only",
+				callbackURL: "http://localhost:3000/dashboard",
+				newUserCallbackURL: "http://localhost:3000/new_user",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+			expect(callbackURL).toBe("http://localhost:3000/new_user");
+			const ctx = await auth.$context;
+			const account = await ctx.adapter.findOne<Account>({
+				model: "account",
+				where: [
+					{ field: "providerId", value: "manual-with-userinfo-sub-only" },
+				],
+			});
+			expect(account?.accountId).toBe("manual-oidc-sub");
+		});
+
+		/**
+		 * @see https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse
+		 */
+		it("rejects a refreshed ID token that fails JWKS verification on a discovery provider", async () => {
+			const forgedRefreshIdToken = await forgeIdToken({
+				sub: "refresh-jwks-check",
+			});
+			const tamperRefreshIdToken = (
+				tokenEndpointResponse: { body: Record<string, unknown> },
+				req: { body?: { grant_type?: string } },
+			) => {
+				if (req.body?.grant_type === "refresh_token") {
+					tokenEndpointResponse.body.id_token = forgedRefreshIdToken;
+				}
+			};
+			server.service.on("beforeResponse", tamperRefreshIdToken);
+			mockUserInfo({
+				sub: "refresh-jwks-check",
+				email: "refresh-jwks-check@test.com",
+				name: "Refresh JWKS Check",
+				email_verified: true,
+			});
+			try {
+				const { customFetchImpl, cookieSetter, auth, client } =
+					await getTestInstance({
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "refresh-jwks-check",
+										discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+										clientId,
+										clientSecret,
+										pkce: true,
+									},
+								],
+							}),
+						],
+					});
+				const headers = new Headers();
+				const signInRes = await client.signIn.social({
+					provider: "refresh-jwks-check",
+					callbackURL: "http://localhost:3000/dashboard",
+					fetchOptions: { onSuccess: cookieSetter(headers) },
+				});
+				const { headers: sessionHeaders } = await simulateOAuthFlow(
+					signInRes.data?.url || "",
+					headers,
+					customFetchImpl,
+				);
+				const ctx = await auth.$context;
+				const before = await ctx.adapter.findOne<Account>({
+					model: "account",
+					where: [{ field: "providerId", value: "refresh-jwks-check" }],
+				});
+				assert(before, "expected linked account");
+
+				const refreshed = await client.refreshToken({
+					accountId: before.id,
+					fetchOptions: { headers: sessionHeaders },
+				});
+				expect(refreshed.data).toBeNull();
+				expect(refreshed.error?.code).toBe("FAILED_TO_REFRESH_ACCESS_TOKEN");
+
+				const after = await ctx.adapter.findOne<Account>({
+					model: "account",
+					where: [{ field: "providerId", value: "refresh-jwks-check" }],
+				});
+				expect(after?.idToken).toBe(before.idToken);
+				expect(after?.accessToken).toBe(before.accessToken);
+			} finally {
+				server.service.off("beforeResponse", tamperRefreshIdToken);
+			}
 		});
 
 		it("skips a provider when required ID token verification metadata is unavailable", async () => {
@@ -6129,6 +6460,926 @@ describe("oauth2", async () => {
 			for (const instance of [first, second]) {
 				expect((await signIn(instance)).url).toContain(authorizeUrl);
 			}
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12277
+	 */
+	describe("ID token algorithms that change after startup", () => {
+		// Serves discovery for `${providerId}.test` listing `idp.algorithms`, and a JWKS
+		// that already holds every key, as a provider does ahead of a move. Set `gate`
+		// to hold the next discovery fetch until it resolves.
+		async function rotatingProvider(providerId: string) {
+			const origin = `https://${providerId}.test`;
+			const idp = {
+				algorithms: ["ES256"],
+				issuer: origin,
+				fetches: 0,
+				gate: undefined as Promise<void> | undefined,
+			};
+			const keys = await Promise.all(
+				["ES256", "RS256"].map(async (alg) => {
+					const { publicKey, privateKey } = await generateKeyPair(alg);
+					return {
+						alg,
+						privateKey,
+						jwk: { ...(await exportJWK(publicKey)), alg, kid: alg },
+					};
+				}),
+			);
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, async () => {
+					idp.fetches++;
+					const gate = idp.gate;
+					idp.gate = undefined;
+					await gate;
+					return HttpResponse.json({
+						issuer: idp.issuer,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+						jwks_uri: `${origin}/jwks`,
+						id_token_signing_alg_values_supported: idp.algorithms,
+					});
+				}),
+				http.get(`${origin}/jwks`, () =>
+					HttpResponse.json({ keys: keys.map((key) => key.jwk) }),
+				),
+			);
+			const { auth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId,
+									clientId,
+									clientSecret,
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			const provider = (await auth.$context).socialProviders.find(
+				(p) => p.id === providerId,
+			);
+			assert(provider);
+			const issueIdToken = (alg: string) => {
+				const key = keys.find((k) => k.alg === alg)!;
+				return new SignJWT({
+					email: "rotating@test.com",
+					email_verified: true,
+					name: "Rotating",
+				})
+					.setProtectedHeader({ alg, kid: alg })
+					.setSubject("rotating-user")
+					.setIssuer(origin)
+					.setAudience(clientId)
+					.setIssuedAt()
+					.setExpirationTime("5m")
+					.sign(key.privateKey);
+			};
+			// The OAuth callback verifies the token response's ID token here.
+			const verify = (idToken: string) =>
+				provider.getUserInfo({ accessToken: "access-token", idToken });
+			const signInWith = async (alg: string) => verify(await issueIdToken(alg));
+			return { auth, idp, issueIdToken, verify, signInWith };
+		}
+
+		it("follows a provider that moves to a newly listed ID token algorithm", async () => {
+			const { idp, signInWith } = await rotatingProvider("rotating-idp");
+			expect((await signInWith("ES256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(1);
+
+			idp.algorithms = ["RS256"];
+			expect((await signInWith("RS256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(2);
+
+			// The provider no longer lists ES256, and discovery is not read again
+			// within the cooldown.
+			expect(await signInWith("ES256")).toBeNull();
+			expect(idp.fetches).toBe(2);
+
+			// After the cooldown, an unlisted algorithm reads discovery again.
+			idp.algorithms = ["ES256", "RS256"];
+			const now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now + 31_000);
+			onTestFinished(() => clock.mockRestore());
+			expect((await signInWith("ES256"))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(3);
+		});
+
+		it("accepts a client-submitted ID token signed with a newly listed algorithm", async () => {
+			const { auth, idp, issueIdToken } =
+				await rotatingProvider("submitted-idp");
+			idp.algorithms = ["RS256"];
+			const res = await auth.api.signInSocial({
+				body: {
+					provider: "submitted-idp",
+					idToken: { token: await issueIdToken("RS256") },
+				},
+			});
+			expect(res).toMatchObject({ redirect: false, token: expect.any(String) });
+			expect(idp.fetches).toBe(2);
+		});
+
+		it.each([
+			["names another issuer", "issuer-idp", { issuer: "https://other.test" }],
+			["lists no algorithms", "empty-idp", { algorithms: [] }],
+		])(
+			"keeps the algorithm list when refreshed discovery %s",
+			async (_, providerId, change) => {
+				const { idp, signInWith } = await rotatingProvider(providerId);
+				Object.assign(idp, { algorithms: ["RS256"] }, change);
+				expect(await signInWith("RS256")).toBeNull();
+				expect(idp.fetches).toBe(2);
+				expect((await signInWith("ES256"))?.user.email).toBe(
+					"rotating@test.com",
+				);
+			},
+		);
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/10315
+		 */
+		it("does not wait on another request's refresh", async () => {
+			const { idp, issueIdToken, verify } =
+				await rotatingProvider("concurrent-idp");
+			const [first, second, later] = await Promise.all([
+				issueIdToken("RS256"),
+				issueIdToken("RS256"),
+				issueIdToken("RS256"),
+			]);
+			idp.algorithms = ["RS256"];
+			const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+			idp.gate = gate;
+			let firstSettled = false;
+			const firstResult = verify(first).finally(() => {
+				firstSettled = true;
+			});
+			await vi.waitFor(() => expect(idp.fetches).toBe(2));
+
+			// The first request's refresh is still running; this one fails at once.
+			expect(await verify(second)).toBeNull();
+			expect(firstSettled).toBe(false);
+
+			release();
+			expect((await firstResult)?.user.email).toBe("rotating@test.com");
+			expect((await verify(later))?.user.email).toBe("rotating@test.com");
+			expect(idp.fetches).toBe(2);
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11121
+	 */
+	describe("HMAC-signed ID tokens", () => {
+		const hmacSecret = "client-secret-of-thirty-two-bytes";
+
+		// Serves discovery for `${providerId}.test`, a token endpoint, a userinfo
+		// endpoint, and an optional JWKS with an RS256 key, counting fetches.
+		async function setupPinnedProvider(
+			providerId: string,
+			options: {
+				config?: Partial<GenericOAuthConfig>;
+				discovery?: Record<string, unknown>;
+				tokenResponse?: (params: {
+					nonce: string | null;
+					issueHmac: (
+						alg?: string,
+						overrides?: {
+							secret?: string;
+							iss?: string;
+							aud?: string | string[];
+							azp?: unknown;
+							sub?: string;
+							nonce?: string | undefined;
+							email?: string | undefined;
+						},
+					) => Promise<string>;
+				}) => Promise<Record<string, unknown>>;
+				userInfo?: Record<string, unknown>;
+				enableEmailAndPassword?: boolean;
+			} = {},
+		) {
+			const origin = `https://${providerId}.test`;
+			const idp = {
+				discoveryFetches: 0,
+				jwksFetches: 0,
+				userInfoFetches: 0,
+				lastAuthorizeUrl: null as URL | null,
+				discovery: {
+					issuer: origin,
+					authorization_endpoint: `${origin}/oauth2/authorize`,
+					token_endpoint: `${origin}/oauth2/token`,
+					userinfo_endpoint: `${origin}/oauth2/userinfo`,
+					jwks_uri: `${origin}/jwks`,
+					id_token_signing_alg_values_supported: ["RS256", "HS256"],
+					...options.discovery,
+				} as Record<string, unknown>,
+			};
+			const rs = await generateKeyPair("RS256");
+			const jwks = [
+				{ ...(await exportJWK(rs.publicKey)), alg: "RS256", kid: "rs" },
+			];
+			const issueToken = (
+				alg: string,
+				key: CryptoKey | Uint8Array,
+				opts: {
+					kid?: string;
+					iss?: string;
+					aud?: string | string[];
+					azp?: unknown;
+					sub?: string;
+					nonce?: string | undefined;
+					email?: string | undefined;
+				} = {},
+			) => {
+				const claims: Record<string, unknown> = {
+					email_verified: true,
+					name: "HMAC",
+				};
+				if (!("email" in opts)) {
+					claims.email = "hmac@test.com";
+				} else if (opts.email !== undefined) {
+					claims.email = opts.email;
+				}
+				if (opts.nonce !== undefined) {
+					claims.nonce = opts.nonce;
+				}
+				if ("azp" in opts && opts.azp !== undefined) {
+					claims.azp = opts.azp;
+				}
+				return new SignJWT(claims)
+					.setProtectedHeader(opts.kid ? { alg, kid: opts.kid } : { alg })
+					.setSubject(opts.sub ?? "hmac-user")
+					.setIssuer(opts.iss ?? origin)
+					.setAudience(opts.aud ?? clientId)
+					.setIssuedAt()
+					.setExpirationTime("5m")
+					.sign(key);
+			};
+			const issueHmac = (
+				alg = "HS256",
+				opts: {
+					secret?: string;
+					iss?: string;
+					aud?: string | string[];
+					azp?: unknown;
+					sub?: string;
+					nonce?: string | undefined;
+					email?: string | undefined;
+				} = {},
+			) =>
+				issueToken(
+					alg,
+					new TextEncoder().encode(
+						opts.secret ?? options.config?.clientSecret ?? hmacSecret,
+					),
+					opts,
+				);
+			const rs256 = () => issueToken("RS256", rs.privateKey, { kid: "rs" });
+
+			let lastNonce: string | null = null;
+
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, () => {
+					idp.discoveryFetches++;
+					const body = Object.fromEntries(
+						Object.entries(idp.discovery).filter(([, v]) => v !== undefined),
+					);
+					return HttpResponse.json(body);
+				}),
+				http.get(`${origin}/jwks`, () => {
+					idp.jwksFetches++;
+					return HttpResponse.json({ keys: jwks });
+				}),
+				http.post(`${origin}/oauth2/token`, async () => {
+					if (options.tokenResponse) {
+						return HttpResponse.json(
+							await options.tokenResponse({
+								nonce: lastNonce,
+								issueHmac,
+							}),
+						);
+					}
+					return HttpResponse.json({
+						access_token: "access-token",
+						token_type: "Bearer",
+						expires_in: 3600,
+						id_token: await issueHmac("HS256", {
+							nonce: lastNonce ?? undefined,
+						}),
+					});
+				}),
+				http.get(`${origin}/oauth2/userinfo`, () => {
+					idp.userInfoFetches++;
+					return HttpResponse.json(
+						options.userInfo ?? {
+							id: "profile-id-different",
+							sub: "hmac-user",
+							email: "hmac@test.com",
+							email_verified: true,
+							name: "HMAC User",
+						},
+					);
+				}),
+			);
+
+			const log = vi.fn();
+			const testInstance = await getTestInstance(
+				{
+					logger: { log },
+					...(options.enableEmailAndPassword
+						? { emailAndPassword: { enabled: true } }
+						: {}),
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId,
+									clientId,
+									clientSecret: hmacSecret,
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+									...options.config,
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: !options.enableEmailAndPassword },
+			);
+			const { auth, client, customFetchImpl, cookieSetter } = testInstance;
+			const provider = (await auth.$context).socialProviders.find(
+				(p) => p.id === providerId,
+			);
+			const hs256 = (secret = hmacSecret) => issueHmac("HS256", { secret });
+			const verify = (idToken: string, expectedIdTokenNonce?: string) => {
+				assert(provider);
+				return provider.getUserInfo({
+					accessToken: "access-token",
+					idToken,
+					expectedIdTokenNonce,
+				});
+			};
+			const signInWithIdToken = (token: string) =>
+				auth.api.signInSocial({
+					body: { provider: providerId, idToken: { token } },
+				});
+
+			async function runAuthorizationCodeCallback() {
+				const headers = new Headers();
+				const start = await client.signIn.social({
+					provider: providerId,
+					callbackURL: "http://localhost:3000/dashboard",
+					fetchOptions: {
+						onSuccess: cookieSetter(headers),
+					},
+				});
+				if (!start.data?.url) {
+					return { start, location: null, session: null, authorizeUrl: null };
+				}
+				const authorizeUrl = new URL(start.data.url);
+				idp.lastAuthorizeUrl = authorizeUrl;
+				lastNonce = authorizeUrl.searchParams.get("nonce");
+				const state = authorizeUrl.searchParams.get("state");
+				const callbackUrl = new URL(
+					`http://localhost:3000/api/auth/callback/${providerId}`,
+				);
+				callbackUrl.searchParams.set("code", "auth-code-123");
+				if (state) {
+					callbackUrl.searchParams.set("state", state);
+				}
+				let location: string | null = null;
+				const sessionHeaders = new Headers();
+				await betterFetch(callbackUrl.toString(), {
+					customFetchImpl,
+					headers,
+					redirect: "manual",
+					onResponse({ response }) {
+						location = response.headers.get("location");
+						cookieSetter(sessionHeaders)({ response });
+					},
+				});
+				const session = await client.getSession({
+					fetchOptions: { headers: sessionHeaders },
+				});
+				return {
+					start,
+					location,
+					session: session.data,
+					authorizeUrl,
+					sessionHeaders,
+				};
+			}
+
+			return {
+				origin,
+				idp,
+				log,
+				auth,
+				client,
+				provider,
+				issueHmac,
+				hs256,
+				rs256,
+				verify,
+				signInWithIdToken,
+				runAuthorizationCodeCallback,
+				testUser: testInstance.testUser,
+				signInWithTestUser: testInstance.signInWithTestUser,
+			};
+		}
+
+		it("verifies HS256 ID tokens end-to-end against an oauthProvider(disableJwtPlugin) style IdP with no jwks_uri", async () => {
+			const { idp, auth, runAuthorizationCodeCallback } =
+				await setupPinnedProvider("ba-oauth-provider-hs256", {
+					config: {
+						idTokenSignedResponseAlg: "HS256",
+					},
+					discovery: {
+						// Matches packages/oauth-provider/src/metadata.ts with disableJwtPlugin: true
+						jwks_uri: undefined,
+						id_token_signing_alg_values_supported: ["HS256"],
+					},
+					tokenResponse: async ({ nonce, issueHmac }) => ({
+						access_token: "oauth-provider-access-token",
+						token_type: "Bearer",
+						expires_in: 3600,
+						scope: "openid email profile",
+						id_token: await issueHmac("HS256", {
+							sub: "oidc-sub-42",
+							nonce: nonce ?? undefined,
+							email: undefined,
+						}),
+					}),
+					userInfo: {
+						id: "userinfo-id-99",
+						sub: "oidc-sub-42",
+						email: "hs256-e2e@test.com",
+						email_verified: true,
+						name: "HS256 User",
+					},
+				});
+
+			const { location, session, authorizeUrl } =
+				await runAuthorizationCodeCallback();
+			expect(authorizeUrl?.searchParams.get("scope")?.split(" ")).toContain(
+				"openid",
+			);
+			expect(authorizeUrl?.searchParams.get("nonce")).toBeTruthy();
+			expect(location).toBe("http://localhost:3000/dashboard");
+			expect(session?.user.email).toBe("hs256-e2e@test.com");
+			expect(idp.jwksFetches).toBe(0);
+
+			const ctx = await auth.$context;
+			const accounts = await ctx.internalAdapter.findAccounts(session!.user.id);
+			expect(accounts).toHaveLength(1);
+			expect(accounts[0]?.accountId).toBe("oidc-sub-42");
+		});
+
+		it("rejects HS256 ID tokens without idTokenSignedResponseAlg, even when discovery lists HS256", async () => {
+			const { idp, hs256, rs256, verify, signInWithIdToken } =
+				await setupPinnedProvider("listed-idp");
+			expect(await verify(await hs256())).toBeNull();
+			await expect(signInWithIdToken(await hs256())).rejects.toThrow(
+				BASE_ERROR_CODES.INVALID_TOKEN.message,
+			);
+			expect(idp.jwksFetches).toBe(0);
+
+			expect((await verify(await rs256()))?.user.email).toBe("hmac@test.com");
+			expect(idp.jwksFetches).toBe(1);
+		});
+
+		it("refuses client-submitted HS256 ID tokens on signIn.social and linkSocial, while redirect callback signs in", async () => {
+			const {
+				auth,
+				hs256,
+				signInWithIdToken,
+				runAuthorizationCodeCallback,
+				signInWithTestUser,
+			} = await setupPinnedProvider("hs256-no-client-submit", {
+				config: {
+					idTokenSignedResponseAlg: "HS256",
+				},
+				discovery: {
+					jwks_uri: undefined,
+					id_token_signing_alg_values_supported: ["HS256"],
+				},
+				enableEmailAndPassword: true,
+			});
+
+			const validToken = await hs256();
+			await expect(signInWithIdToken(validToken)).rejects.toThrow(
+				BASE_ERROR_CODES.ID_TOKEN_NOT_SUPPORTED.message,
+			);
+
+			const { headers } = await signInWithTestUser();
+			await expect(
+				auth.api.linkSocialAccount({
+					headers,
+					body: {
+						provider: "hs256-no-client-submit",
+						idToken: { token: validToken },
+					},
+				}),
+			).rejects.toThrow(BASE_ERROR_CODES.ID_TOKEN_NOT_SUPPORTED.message);
+
+			const { location, session } = await runAuthorizationCodeCallback();
+			expect(location).toBe("http://localhost:3000/dashboard");
+			expect(session?.user.email).toBe("hmac@test.com");
+		});
+
+		it("rejects HS256 ID tokens signed with another secret", async () => {
+			const { hs256, verify } = await setupPinnedProvider("wrong-secret-idp", {
+				config: { idTokenSignedResponseAlg: "HS256" },
+			});
+			expect(
+				await verify(await hs256("another-secret-of-thirty-two-bytes")),
+			).toBeNull();
+		});
+
+		it("rejects ID tokens with a wrong issuer, wrong algorithm, or mismatched nonce", async () => {
+			const { idp, issueHmac, rs256, verify, runAuthorizationCodeCallback } =
+				await setupPinnedProvider("claims-check-idp", {
+					config: { idTokenSignedResponseAlg: "HS256" },
+					tokenResponse: async ({ issueHmac }) => ({
+						access_token: "access-token",
+						token_type: "Bearer",
+						id_token: await issueHmac("HS256", { nonce: "wrong-nonce" }),
+					}),
+				});
+
+			expect(await verify(await rs256())).toBeNull();
+			expect(
+				await verify(await issueHmac("HS256", { iss: "https://other.test" })),
+			).toBeNull();
+			expect(
+				await verify(
+					await issueHmac("HS256", { nonce: "wrong-nonce" }),
+					"expected-nonce",
+				),
+			).toBeNull();
+			expect(idp.jwksFetches).toBe(0);
+
+			const { location, session } = await runAuthorizationCodeCallback();
+			expect(location).toContain("error=unable_to_get_user_info");
+			expect(session).toBeNull();
+		});
+
+		it("enforces exact single client audience and azp in HMAC mode", async () => {
+			const hmacCase = await setupPinnedProvider("hmac-aud-idp", {
+				config: { idTokenSignedResponseAlg: "HS256" },
+			});
+			expect(
+				(
+					await hmacCase.verify(
+						await hmacCase.issueHmac("HS256", { aud: clientId }),
+					)
+				)?.user.email,
+			).toBe("hmac@test.com");
+			expect(
+				(
+					await hmacCase.verify(
+						await hmacCase.issueHmac("HS256", { aud: [clientId] }),
+					)
+				)?.user.email,
+			).toBe("hmac@test.com");
+			expect(
+				(
+					await hmacCase.verify(
+						await hmacCase.issueHmac("HS256", {
+							aud: clientId,
+							azp: clientId,
+						}),
+					)
+				)?.user.email,
+			).toBe("hmac@test.com");
+			// OIDC Core §3.1.3.7 step 8 leaves HMAC behavior unspecified when aud is
+			// multi-valued; reject any multi-valued aud even when azp matches clientId.
+			expect(
+				await hmacCase.verify(
+					await hmacCase.issueHmac("HS256", {
+						aud: [clientId, "other-client"],
+						azp: clientId,
+					}),
+				),
+			).toBeNull();
+			// Mismatched azp is rejected even with single-valued aud
+			expect(
+				await hmacCase.verify(
+					await hmacCase.issueHmac("HS256", {
+						aud: clientId,
+						azp: "other-client",
+					}),
+				),
+			).toBeNull();
+		});
+
+		it.each([
+			["HS256", 32],
+			["HS384", 48],
+			["HS512", 64],
+		] as const)(
+			"throws at init without fetching discovery for a short %s secret, and verifies with the required key size",
+			async (alg, bytes) => {
+				let discoveryFetches = 0;
+				const shortOrigin = `https://short-${alg.toLowerCase()}.test`;
+				mswServer.use(
+					http.get(`${shortOrigin}/.well-known/openid-configuration`, () => {
+						discoveryFetches++;
+						return HttpResponse.json({
+							issuer: shortOrigin,
+							authorization_endpoint: `${shortOrigin}/authorize`,
+							token_endpoint: `${shortOrigin}/token`,
+						});
+					}),
+				);
+				const { auth: shortAuth } = await getTestInstance(
+					{
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: `short-${alg.toLowerCase()}`,
+										clientId,
+										clientSecret: "s".repeat(bytes - 1),
+										discoveryUrl: `${shortOrigin}/.well-known/openid-configuration`,
+										idTokenSignedResponseAlg: alg,
+									},
+								],
+							}),
+						],
+					},
+					{ disableTestUser: true },
+				);
+				await expect(shortAuth.$context).rejects.toThrow(
+					new RegExp(`short-${alg.toLowerCase()}.*at least ${bytes} bytes`),
+				);
+				expect(discoveryFetches).toBe(0);
+
+				const secret = "s".repeat(bytes);
+				const enough = await setupPinnedProvider(
+					`enough-${alg.toLowerCase()}`,
+					{
+						config: { idTokenSignedResponseAlg: alg, clientSecret: secret },
+						discovery: {
+							jwks_uri: undefined,
+							id_token_signing_alg_values_supported: [alg],
+						},
+					},
+				);
+				const idToken = await enough.issueHmac(alg, { secret });
+				expect((await enough.verify(idToken))?.user.email).toBe(
+					"hmac@test.com",
+				);
+			},
+		);
+
+		it("throws at init without fetching discovery when an HMAC provider has no clientSecret", async () => {
+			let discoveryFetches = 0;
+			const origin = "https://no-secret-idp.test";
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, () => {
+					discoveryFetches++;
+					return HttpResponse.json({
+						issuer: origin,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+					});
+				}),
+			);
+			const { auth: noSecretAuth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "no-secret-idp",
+									clientId,
+									clientSecret: undefined,
+									discoveryUrl: `${origin}/.well-known/openid-configuration`,
+									idTokenSignedResponseAlg: "HS256",
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			await expect(noSecretAuth.$context).rejects.toThrow(
+				/no-secret-idp.*clientSecret/,
+			);
+			expect(discoveryFetches).toBe(0);
+		});
+
+		it("throws at init when idTokenSignedResponseAlg is set without discoveryUrl", async () => {
+			const { auth: staticAuth } = await getTestInstance(
+				{
+					plugins: [
+						genericOAuth({
+							config: [
+								{
+									providerId: "static-hs256-idp",
+									clientId,
+									clientSecret: hmacSecret,
+									authorizationUrl: "https://static-idp.test/authorize",
+									tokenUrl: "https://static-idp.test/token",
+									idTokenSignedResponseAlg: "HS256",
+								},
+							],
+						}),
+					],
+				},
+				{ disableTestUser: true },
+			);
+			await expect(staticAuth.$context).rejects.toThrow(
+				/static-hs256-idp.*discoveryUrl/,
+			);
+		});
+
+		it("warns and still verifies with the pinned algorithm when discovery omits it from the listed algorithms", async () => {
+			const { idp, log, provider, hs256, rs256, verify } =
+				await setupPinnedProvider("unlisted-pin-idp", {
+					config: { idTokenSignedResponseAlg: "HS256" },
+					discovery: {
+						jwks_uri: undefined,
+						id_token_signing_alg_values_supported: ["RS256", "ES256"],
+					},
+				});
+			expect(provider).toBeDefined();
+			expect(log).toHaveBeenCalledWith(
+				"warn",
+				expect.stringMatching(/unlisted-pin-idp.*RS256, ES256/),
+			);
+			expect((await verify(await hs256()))?.user.email).toBe("hmac@test.com");
+			expect(await verify(await rs256())).toBeNull();
+			expect(idp.discoveryFetches).toBe(1);
+			expect(idp.jwksFetches).toBe(0);
+		});
+
+		it("treats a pinned provider as OIDC even when discovery lists no algorithms, adding openid scope and using token sub", async () => {
+			const { auth, runAuthorizationCodeCallback } = await setupPinnedProvider(
+				"no-list-oidc-idp",
+				{
+					config: {
+						idTokenSignedResponseAlg: "HS256",
+						getUserInfo: async () => ({
+							id: "different-profile-id",
+							email: "no-list@test.com",
+							emailVerified: true,
+							name: "No List",
+						}),
+					},
+					discovery: {
+						jwks_uri: undefined,
+						id_token_signing_alg_values_supported: undefined,
+					},
+					tokenResponse: async ({ nonce, issueHmac }) => ({
+						access_token: "access-token",
+						token_type: "Bearer",
+						id_token: await issueHmac("HS256", {
+							sub: "token-sub-77",
+							nonce: nonce ?? undefined,
+						}),
+					}),
+				},
+			);
+
+			const { location, session, authorizeUrl } =
+				await runAuthorizationCodeCallback();
+			expect(authorizeUrl?.searchParams.get("scope")?.split(" ")).toContain(
+				"openid",
+			);
+			expect(location).toBe("http://localhost:3000/dashboard");
+			expect(session?.user.email).toBe("no-list@test.com");
+
+			const ctx = await auth.$context;
+			const accounts = await ctx.internalAdapter.findAccounts(session!.user.id);
+			expect(accounts[0]?.accountId).toBe("token-sub-77");
+		});
+
+		it("preserves explicit accountSubject precedence on a pinned provider", async () => {
+			const { auth, runAuthorizationCodeCallback } = await setupPinnedProvider(
+				"custom-subject-pin-idp",
+				{
+					config: {
+						idTokenSignedResponseAlg: "HS256",
+						accountSubject: ({ profile }) => String(profile.id),
+						getUserInfo: async () => ({
+							id: "operator-subject-88",
+							email: "custom-sub@test.com",
+							emailVerified: true,
+							name: "Custom Sub",
+						}),
+					},
+					discovery: {
+						jwks_uri: undefined,
+						id_token_signing_alg_values_supported: undefined,
+					},
+					tokenResponse: async ({ nonce, issueHmac }) => ({
+						access_token: "access-token",
+						token_type: "Bearer",
+						id_token: await issueHmac("HS256", {
+							sub: "token-sub-ignored",
+							nonce: nonce ?? undefined,
+						}),
+					}),
+				},
+			);
+
+			const { session } = await runAuthorizationCodeCallback();
+			const ctx = await auth.$context;
+			const accounts = await ctx.internalAdapter.findAccounts(session!.user.id);
+			expect(accounts[0]?.accountId).toBe("operator-subject-88");
+		});
+
+		it("skips an HMAC provider when discovery has no issuer, naming issuer in the log", async () => {
+			const { provider, log } = await setupPinnedProvider("hs-no-issuer-idp", {
+				config: { idTokenSignedResponseAlg: "HS256" },
+				discovery: { issuer: undefined },
+			});
+			expect(provider).toBeUndefined();
+			expect(log).toHaveBeenCalledWith(
+				"error",
+				expect.stringMatching(/hs-no-issuer-idp.*usable issuer\./),
+			);
+		});
+
+		it("rejects a callback with no id_token when idTokenSignedResponseAlg is set even if userinfo is available", async () => {
+			const { idp, log, runAuthorizationCodeCallback } =
+				await setupPinnedProvider("missing-id-token-hs256", {
+					config: { idTokenSignedResponseAlg: "HS256" },
+					discovery: { jwks_uri: undefined },
+					tokenResponse: async () => ({
+						access_token: "valid-access-token",
+						token_type: "Bearer",
+					}),
+					userInfo: {
+						id: "userinfo-id",
+						sub: "userinfo-sub",
+						email: "userinfo-only@test.com",
+						email_verified: true,
+						name: "UserInfo Only",
+					},
+				});
+
+			const { location, session } = await runAuthorizationCodeCallback();
+			expect(location).toContain("error=unable_to_get_user_info");
+			expect(session).toBeNull();
+			expect(idp.userInfoFetches).toBe(0);
+			expect(log).toHaveBeenCalledWith(
+				"error",
+				expect.stringContaining("requires an id_token"),
+			);
+		});
+
+		it("rejects non-HMAC idTokenSignedResponseAlg values in types and at init", async () => {
+			let discoveryFetches = 0;
+			const origin = "https://unsupported-alg-idp.test";
+			mswServer.use(
+				http.get(`${origin}/.well-known/openid-configuration`, () => {
+					discoveryFetches++;
+					return HttpResponse.json({
+						issuer: origin,
+						authorization_endpoint: `${origin}/authorize`,
+						token_endpoint: `${origin}/token`,
+					});
+				}),
+			);
+			const unsupported: GenericOAuthConfig["idTokenSignedResponseAlg"][] = [
+				// @ts-expect-error only HS256, HS384, and HS512 are accepted
+				"RS256",
+				// @ts-expect-error an empty string is not an algorithm
+				"",
+			];
+			for (const idTokenSignedResponseAlg of unsupported) {
+				const { auth: unsupportedAuth } = await getTestInstance(
+					{
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "unsupported-alg-idp",
+										clientId,
+										clientSecret: hmacSecret,
+										discoveryUrl: `${origin}/.well-known/openid-configuration`,
+										idTokenSignedResponseAlg,
+									},
+								],
+							}),
+						],
+					},
+					{ disableTestUser: true },
+				);
+				await expect(unsupportedAuth.$context).rejects.toThrow(
+					/unsupported-alg-idp.*not supported/,
+				);
+			}
+			expect(discoveryFetches).toBe(0);
 		});
 	});
 

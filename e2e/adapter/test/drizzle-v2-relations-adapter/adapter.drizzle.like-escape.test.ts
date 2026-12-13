@@ -1,8 +1,8 @@
 /**
- * `contains`/`starts_with`/`ends_with` backslash-escape `%` and `_`, but the
- * `LIKE` clause omitted `ESCAPE`. SQLite has no default escape character, so
- * the backslash matched literally and a value with `_` or `%` returned the
- * wrong rows.
+ * `contains`/`starts_with`/`ends_with` escape `%`, `_`, and `!` with an
+ * explicit `ESCAPE '!'` clause. SQLite has no default escape character, so
+ * omitting `ESCAPE` leaves `%` and `_` active as wildcards or causes escape
+ * prefixes to match literally.
  *
  * @see https://www.sqlite.org/lang_expr.html
  */
@@ -102,8 +102,8 @@ describe("drizzle relations-v2 adapter: LIKE wildcard escaping", () => {
 
 	it("contains treats a backslash as a literal character", async () => {
 		const nowTs = Date.now();
-		// "a\\b" in source is the three-character string a, backslash, b. The
-		// backslash is the escape character, so it must itself be escaped.
+		// "a\\b" in source is the three-character string a, backslash, b. With
+		// `ESCAPE '!'`, a backslash matches as a literal character.
 		sqliteDb
 			.prepare(
 				"INSERT INTO user (id, name, email, emailVerified, image, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?)",

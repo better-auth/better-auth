@@ -1,5 +1,43 @@
 /**
- * Splits a role value into a list of trimmed, non-empty role names.
+ * Splits a role value into distinct trimmed, non-empty role names in first-seen
+ * order, stopping early if the distinct count exceeds `maxDistinct`.
+ */
+export function parseBoundedRoleList(
+	roles: string | readonly string[],
+	maxDistinct: number,
+): { roles: string[]; overflow: boolean } {
+	const entries = Array.isArray(roles) ? roles : [roles];
+	const seen = new Set<string>();
+	const result: string[] = [];
+
+	for (const entry of entries) {
+		if (typeof entry !== "string" || entry.length === 0) {
+			continue;
+		}
+		let start = 0;
+		while (start <= entry.length) {
+			const commaIndex = entry.indexOf(",", start);
+			const end = commaIndex === -1 ? entry.length : commaIndex;
+			const role = entry.slice(start, end).trim();
+			if (role.length > 0 && !seen.has(role)) {
+				if (seen.size >= maxDistinct) {
+					return { roles: result, overflow: true };
+				}
+				seen.add(role);
+				result.push(role);
+			}
+			if (commaIndex === -1) {
+				break;
+			}
+			start = commaIndex + 1;
+		}
+	}
+
+	return { roles: result, overflow: false };
+}
+
+/**
+ * Splits a role value into a deduplicated list of trimmed, non-empty role names.
  *
  * Roles are stored as a comma separated string (`"admin,owner"`), and may be
  * submitted either as that string or as an array. Any whitespace around a
@@ -11,17 +49,13 @@
  * form that one check matches and another does not.
  */
 export function parseRoleList(roles: string | string[]): string[] {
-	const list = Array.isArray(roles) ? roles : [roles];
-	return list
-		.flatMap((role) => role.split(","))
-		.map((role) => role.trim())
-		.filter(Boolean);
+	return parseBoundedRoleList(roles, Number.POSITIVE_INFINITY).roles;
 }
 
 /**
- * Normalizes a role value into the comma separated string that is stored in
- * the database. Whitespace around each role name is removed and empty entries
- * are dropped.
+ * Normalizes a role value into the deduplicated comma separated string that is
+ * stored in the database. Whitespace around each role name is removed and empty
+ * entries are dropped.
  */
 export function parseRoles(roles: string | string[]): string {
 	return parseRoleList(roles).join(",");

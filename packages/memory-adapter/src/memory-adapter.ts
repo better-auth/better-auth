@@ -211,7 +211,7 @@ export const memoryAdapter = (
 						}
 						// Handle string comparison
 						else if (typeof aValue === "string" && typeof bValue === "string") {
-							comparison = aValue.localeCompare(bValue);
+							comparison = aValue < bValue ? -1 : aValue > bValue ? 1 : 0;
 						}
 						// Handle date comparison
 						else if (aValue instanceof Date && bValue instanceof Date) {
@@ -230,7 +230,9 @@ export const memoryAdapter = (
 						}
 						// Fallback to string comparison
 						else {
-							comparison = String(aValue).localeCompare(String(bValue));
+							const aString = String(aValue);
+							const bString = String(bValue);
+							comparison = aString < bString ? -1 : aString > bString ? 1 : 0;
 						}
 
 						return sortBy.direction === "asc" ? comparison : -comparison;

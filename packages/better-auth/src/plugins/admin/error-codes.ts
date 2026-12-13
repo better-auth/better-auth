@@ -36,4 +36,8 @@ export const ADMIN_ERROR_CODES = defineErrorCodes({
 	PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER:
 		"Password cannot be updated through update-user. Use the set-user-password endpoint instead",
 	USER_ID_CANNOT_BE_UPDATED: "User id cannot be updated",
+	YOU_ARE_NOT_ALLOWED_TO_USE_AN_ADMIN_USER_ID:
+		"You are not allowed to create a user with an admin user id",
+	INVALID_BAN_VALUE:
+		"Invalid ban value. `banned` must be a boolean, `banReason` a string, and `banExpires` a valid date",
 });

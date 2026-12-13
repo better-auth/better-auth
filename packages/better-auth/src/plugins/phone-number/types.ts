@@ -1,6 +1,7 @@
 import type { Awaitable, GenericEndpointContext } from "@better-auth/core";
 import type { User } from "../../types";
 import type { InferOptionSchema } from "../../types/plugins";
+import type { StoreOTPOption } from "../../utils/otp-storage";
 import type { schema } from "./schema";
 
 export interface UserWithPhoneNumber extends User {
@@ -62,6 +63,25 @@ export interface PhoneNumberOptions {
 	 * @default 300
 	 */
 	expiresIn?: number | undefined;
+	/**
+	 * How the OTP code is stored in the verification table. The code sent to
+	 * the user is the same in every mode.
+	 *
+	 * - `"plain"`: stores the code as is.
+	 * - `"hashed"`: stores an unsalted SHA-256 hash. A short numeric code can
+	 *   be recovered from its hash by trying every value, so prefer
+	 *   `"encrypted"` to keep codes unreadable to someone who can read the
+	 *   database but not the auth secret.
+	 * - `"encrypted"`: encrypts the code with the auth secret.
+	 * - `{ hash }`: stores the result of a deterministic hash function.
+	 * - `{ encrypt, decrypt }`: stores the result of a reversible function.
+	 *
+	 * Codes stored under one mode do not verify after switching to another.
+	 * Users with a pending code request a new one.
+	 *
+	 * @default "plain"
+	 */
+	storeOTP?: StoreOTPOption | undefined;
 	/**
 	 * Function to validate phone number
 	 *

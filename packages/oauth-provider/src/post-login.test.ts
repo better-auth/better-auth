@@ -43,7 +43,7 @@ async function createPostLoginTestInstance() {
 		{ clientOptions: { plugins: [oauthProviderClient()] } },
 	);
 	const { auth, signInWithTestUser } = instance;
-	const { headers } = await signInWithTestUser();
+	const { headers, user } = await signInWithTestUser();
 	const organizations = [];
 
 	for (const slug of ["first", "second"]) {
@@ -92,7 +92,14 @@ async function createPostLoginTestInstance() {
 		return new URL(response.headers.get("location") ?? "", baseURL);
 	}
 
-	return { ...instance, headers, organizations, shouldRedirect, authorize };
+	return {
+		...instance,
+		headers,
+		user,
+		organizations,
+		shouldRedirect,
+		authorize,
+	};
 }
 
 /** @see https://github.com/better-auth/better-auth/issues/11093 */
@@ -299,5 +306,157 @@ describe.each([
 			"read",
 			"write",
 		]);
+	});
+});
+
+describe("post-login gate re-evaluation on continuation", () => {
+	it("re-runs postLogin on consent accept after membership loss and withholds consent and code", async () => {
+		const {
+			auth,
+			client,
+			headers,
+			user,
+			organizations,
+			shouldRedirect,
+			authorize,
+		} = await createPostLoginTestInstance();
+		const selection = await authorize();
+		expect(selection.pathname).toBe("/select-organization");
+
+		await auth.api.setActiveOrganization({
+			headers,
+			body: { organizationId: organizations[1]!.id },
+		});
+		const continuation = await client.oauth2.continue({
+			postLogin: true,
+			oauth_query: selection.search.slice(1),
+			fetchOptions: { headers, throw: true },
+		});
+		const consent = new URL(continuation.url, baseURL);
+		expect(consent.pathname).toBe("/consent");
+		expect(consent.searchParams.get(postLoginClearedParam)).toBeTruthy();
+
+		// Remove the user's membership in the active organization while sitting on /consent
+		const { adapter } = await auth.$context;
+		await adapter.deleteMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: organizations[1]!.id },
+				{ field: "userId", value: user.id },
+			],
+		});
+
+		shouldRedirect.mockClear();
+		const result = await client.oauth2.consent({
+			accept: true,
+			oauth_query: consent.search.slice(1),
+			fetchOptions: { headers, throw: true },
+		});
+		const redirected = new URL(result.url, baseURL);
+
+		expect(redirected.pathname).toBe("/select-organization");
+		expect(redirected.searchParams.get("code")).toBeNull();
+		expect(shouldRedirect).toHaveBeenCalledWith(
+			expect.objectContaining({ isContinuation: true }),
+		);
+
+		const savedConsent = await adapter.findOne({
+			model: "oauthConsent",
+			where: [{ field: "referenceId", value: organizations[1]!.id }],
+		});
+		expect(savedConsent).toBeNull();
+	});
+
+	it("re-runs postLogin on /oauth2/continue even when given a consent-page query", async () => {
+		const {
+			auth,
+			client,
+			headers,
+			user,
+			organizations,
+			shouldRedirect,
+			authorize,
+		} = await createPostLoginTestInstance();
+		const selection = await authorize();
+		await auth.api.setActiveOrganization({
+			headers,
+			body: { organizationId: organizations[1]!.id },
+		});
+		const continuation = await client.oauth2.continue({
+			postLogin: true,
+			oauth_query: selection.search.slice(1),
+			fetchOptions: { headers, throw: true },
+		});
+		const consent = new URL(continuation.url, baseURL);
+		expect(consent.pathname).toBe("/consent");
+		expect(consent.searchParams.get(postLoginClearedParam)).toBeTruthy();
+
+		const { adapter } = await auth.$context;
+		await adapter.deleteMany({
+			model: "member",
+			where: [
+				{ field: "organizationId", value: organizations[1]!.id },
+				{ field: "userId", value: user.id },
+			],
+		});
+
+		shouldRedirect.mockClear();
+		const replay = await client.oauth2.continue({
+			postLogin: true,
+			oauth_query: consent.search.slice(1),
+			fetchOptions: { headers, throw: true },
+		});
+		const redirected = new URL(replay.url, baseURL);
+
+		expect(redirected.pathname).toBe("/select-organization");
+		expect(redirected.searchParams.get("code")).toBeNull();
+		expect(shouldRedirect).toHaveBeenCalledWith(
+			expect.objectContaining({ isContinuation: true }),
+		);
+	});
+
+	it("passes isContinuation: false when consent is submitted from a different session", async () => {
+		const {
+			auth,
+			client,
+			headers,
+			organizations,
+			shouldRedirect,
+			authorize,
+			signInWithTestUser,
+		} = await createPostLoginTestInstance();
+		const selection = await authorize();
+		await auth.api.setActiveOrganization({
+			headers,
+			body: { organizationId: organizations[1]!.id },
+		});
+		const continuation = await client.oauth2.continue({
+			postLogin: true,
+			oauth_query: selection.search.slice(1),
+			fetchOptions: { headers, throw: true },
+		});
+		const consent = new URL(continuation.url, baseURL);
+		expect(consent.pathname).toBe("/consent");
+
+		// Sign in a second session for the same user and select an organization on it
+		const { headers: otherSessionHeaders } = await signInWithTestUser();
+		await auth.api.setActiveOrganization({
+			headers: otherSessionHeaders,
+			body: { organizationId: organizations[0]!.id },
+		});
+
+		shouldRedirect.mockClear();
+		const result = await client.oauth2.consent({
+			accept: true,
+			oauth_query: consent.search.slice(1),
+			fetchOptions: { headers: otherSessionHeaders, throw: true },
+		});
+		const redirected = new URL(result.url, baseURL);
+
+		expect(redirected.pathname).toBe("/select-organization");
+		expect(redirected.searchParams.get("code")).toBeNull();
+		expect(shouldRedirect).toHaveBeenCalledWith(
+			expect.objectContaining({ isContinuation: false }),
+		);
 	});
 });

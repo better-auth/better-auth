@@ -1,5 +1,8 @@
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
+import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
 import { getSessionFromCtx, requestOnlySessionMiddleware } from "../../../api";
 import { setSessionCookie } from "../../../cookies";
@@ -135,10 +138,15 @@ export const createOrganization = <O extends OrganizationOptions>(
 			}
 			const adapter = getOrgAdapter<O>(ctx.context, options as O);
 
-			const userOrganizations = await adapter.listOrganizations(user.id);
+			const organizationCount = await (
+				await getCurrentAdapter(ctx.context.adapter)
+			).count({
+				model: "member",
+				where: [{ field: "userId", value: user.id }],
+			});
 			const hasReachedOrgLimit =
 				typeof options.organizationLimit === "number"
-					? userOrganizations.length >= options.organizationLimit
+					? organizationCount >= options.organizationLimit
 					: typeof options.organizationLimit === "function"
 						? await options.organizationLimit(user)
 						: false;
@@ -300,7 +308,9 @@ export const createOrganization = <O extends OrganizationOptions>(
 					organization.metadata && typeof organization.metadata === "string"
 						? JSON.parse(organization.metadata)
 						: organization.metadata,
-				members: [member],
+				members: [
+					filterOutputFields(member, options?.schema?.member?.additionalFields),
+				],
 			});
 		},
 	);
@@ -610,13 +620,37 @@ export const deleteOrganization = <O extends OrganizationOptions>(
 					ctx,
 				);
 			}
-			await adapter.deleteOrganization(organizationId);
-			if (organizationId === session.session.activeOrganizationId) {
-				/**
-				 * If the organization is deleted, we set the active organization to null
-				 */
-				await adapter.setActiveOrganization(session.session.token, null, ctx);
+			const needsPerUserSessionCleanup = Boolean(
+				ctx.context.options.secondaryStorage &&
+					!ctx.context.options.session?.storeSessionInDatabase,
+			);
+			let affectedUserIds: string[] = [session.user.id];
+			if (needsPerUserSessionCleanup) {
+				const defaultPageSize =
+					ctx.context.options.advanced?.database?.defaultFindManyLimit;
+				const orgMembers = await findAllPages<Member>(
+					await getCurrentAdapter(ctx.context.adapter),
+					{
+						model: "member",
+						where: [{ field: "organizationId", value: organizationId }],
+					},
+					{ defaultPageSize },
+				);
+				affectedUserIds = [
+					...new Set([
+						session.user.id,
+						...orgMembers.map((orgMember) => orgMember.userId),
+					]),
+				];
 			}
+			await adapter.deleteOrganization(organizationId);
+			await adapter.clearActiveOrganizationFromSessions(
+				affectedUserIds,
+				organizationId,
+				ctx,
+				session,
+				true,
+			);
 			if (options?.organizationHooks?.afterDeleteOrganization) {
 				await options.organizationHooks.afterDeleteOrganization(
 					{
@@ -704,7 +738,6 @@ export const getOrganization = <O extends OrganizationOptions>(options: O) =>
 				organizationId: organization.id,
 			});
 			if (!isMember) {
-				await adapter.setActiveOrganization(session.session.token, null, ctx);
 				throw APIError.from(
 					"FORBIDDEN",
 					ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION,
@@ -801,7 +834,6 @@ export const getFullOrganization = <O extends OrganizationOptions>(
 				organizationId: organization.id,
 			});
 			if (!isMember) {
-				await adapter.setActiveOrganization(session.session.token, null, ctx);
 				throw APIError.from(
 					"FORBIDDEN",
 					ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION,
@@ -835,7 +867,18 @@ export const getFullOrganization = <O extends OrganizationOptions>(
 						members: InferMember<O>[];
 						invitations: InferInvitation<O>[];
 					} & InferOrganization<O>;
-			return ctx.json(organization as unknown as OrganizationReturn);
+			return ctx.json({
+				...organization,
+				members: organization.members.map((member) =>
+					filterOutputFields(member, options?.schema?.member?.additionalFields),
+				),
+				invitations: organization.invitations.map((invitation) =>
+					filterOutputFields(
+						invitation,
+						options?.schema?.invitation?.additionalFields,
+					),
+				),
+			} as unknown as OrganizationReturn);
 		},
 	);
 

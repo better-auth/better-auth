@@ -1,7 +1,89 @@
+import type Redis from "ioredis";
 import { describe, expect, it, vi } from "vitest";
 import { redisStorage } from "../src/redis-storage";
 
 describe("redisStorage", () => {
+	it("compares and sets in one script with the prefixed key and whole-second TTL", async () => {
+		const evalScript = vi
+			.fn()
+			.mockResolvedValueOnce(1)
+			.mockResolvedValueOnce(0);
+		const storage = redisStorage({
+			client: { eval: evalScript } as unknown as Redis,
+		});
+
+		await expect(
+			storage.compareAndSet("generation", null, "next", 0.1),
+		).resolves.toBe(true);
+		await expect(
+			storage.compareAndSet("generation", "current", "next"),
+		).resolves.toBe(false);
+		expect(evalScript.mock.calls).toEqual([
+			[expect.any(String), 1, "better-auth:generation", "0", "", "next", 1],
+			[expect.any(String), 1, "better-auth:generation", "1", "current", "next"],
+		]);
+		await expect(
+			storage.compareAndSet("generation", null, "next", NaN),
+		).rejects.toThrow(TypeError);
+		expect(evalScript).toHaveBeenCalledTimes(2);
+	});
+
+	it("reads string script results from clients with stringNumbers enabled", async () => {
+		const evalScript = vi
+			.fn()
+			.mockResolvedValueOnce("1")
+			.mockResolvedValueOnce("0");
+		const storage = redisStorage({
+			client: { eval: evalScript } as unknown as Redis,
+		});
+
+		await expect(
+			storage.compareAndSet("generation", null, "next"),
+		).resolves.toBe(true);
+		await expect(
+			storage.compareAndSet("generation", "current", "next"),
+		).resolves.toBe(false);
+	});
+
+	it("sets a bounded TTL for fractional seconds and preserves an omitted TTL", async () => {
+		const set = vi.fn();
+		const setex = vi.fn();
+		const storage = redisStorage({
+			client: { set, setex } as unknown as Redis,
+		});
+
+		await storage.set("session", "cached", 0.1);
+		await storage.set("persistent", "value");
+
+		expect(setex).toHaveBeenCalledWith("better-auth:session", 1, "cached");
+		expect(set).toHaveBeenCalledExactlyOnceWith(
+			"better-auth:persistent",
+			"value",
+		);
+	});
+
+	it("stores non-positive TTLs without an expiry and rejects non-finite TTLs", async () => {
+		const set = vi.fn();
+		const setex = vi.fn();
+		const storage = redisStorage({
+			client: { set, setex } as unknown as Redis,
+		});
+
+		await storage.set("session", "cached", 0);
+		await storage.set("session", "cached", -1);
+		for (const ttl of [NaN, Infinity, -Infinity]) {
+			await expect(storage.set("session", "cached", ttl)).rejects.toThrow(
+				TypeError,
+			);
+		}
+
+		expect(set.mock.calls).toEqual([
+			["better-auth:session", "cached"],
+			["better-auth:session", "cached"],
+		]);
+		expect(setex).not.toHaveBeenCalled();
+	});
+
 	it("uses GETDEL when it is supported", async () => {
 		const callMock = vi.fn().mockResolvedValue("stored-value");
 		const evalMock = vi.fn();

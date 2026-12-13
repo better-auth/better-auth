@@ -788,4 +788,457 @@ describe("SCIM User concurrency", () => {
 		).rejects.toMatchObject({ statusCode: 409 });
 		expect(getIdentityRevisions(data)).toEqual(revisionsBeforeRace);
 	});
+
+	it("validates create, link, reprovision, and replace conflicts before acquiring subject locks", async () => {
+		const data = createData();
+		let transactions = 0;
+		let subjectIncrements = 0;
+		let onNextTransactionStart: (() => void) | undefined;
+		let resolveMode:
+			| { action: "create" }
+			| { action: "link"; userId: string; profile: "manage" | "preserve" } = {
+			action: "create",
+		};
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) => {
+					transactions += 1;
+					const hook = onNextTransactionStart;
+					onNextTransactionStart = undefined;
+					hook?.();
+					return adapter.transaction(async (transaction) => {
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							input: IncrementOneInput,
+						) => {
+							if (input.model === "scimSubject") {
+								subjectIncrements += 1;
+							}
+							return transaction.incrementOne<Row>(input);
+						};
+						return callback({ ...transaction, incrementOne });
+					});
+				},
+			};
+		};
+		const auth = betterAuth({
+			baseURL: BASE_URL,
+			database,
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce-a",
+							credentials: [
+								{ type: "bearer", id: "token-a", token: "token-a" },
+							],
+						},
+						{
+							id: "workforce-b",
+							credentials: [
+								{ type: "bearer", id: "token-b", token: "token-b" },
+							],
+						},
+					],
+					identity: {
+						resolveUser: () => resolveMode,
+					},
+				}),
+			],
+		});
+		const headersA = { authorization: "Bearer token-a" };
+		const headersB = { authorization: "Bearer token-b" };
+
+		const ada = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "ada@example.com",
+				externalId: "ext-ada",
+			},
+			headers: headersA,
+		});
+		const grace = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "grace@example.com",
+				externalId: "ext-grace",
+			},
+			headers: headersA,
+		});
+		const adaUserId = data.scimUser.find((row) => row.id === ada.id)?.userId;
+		if (!adaUserId) throw new Error("Expected Ada Better Auth userId");
+
+		const resetCounters = () => {
+			transactions = 0;
+			subjectIncrements = 0;
+		};
+
+		// 1. POST create with taken Better Auth email fails before opening a transaction.
+		resolveMode = { action: "create" };
+		resetCounters();
+		await expect(
+			auth.api.createSCIMUser({
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "different@example.com",
+					emails: [{ value: "ada@example.com", type: "work", primary: true }],
+				},
+				headers: headersA,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(0);
+		expect(subjectIncrements).toBe(0);
+
+		// 2. POST link to missing Better Auth user fails before opening a transaction.
+		resolveMode = {
+			action: "link",
+			userId: "missing-user-id",
+			profile: "preserve",
+		};
+		resetCounters();
+		await expect(
+			auth.api.createSCIMUser({
+				body: { schemas: [USER_SCHEMA], userName: "missing@example.com" },
+				headers: headersB,
+			}),
+		).rejects.toMatchObject({ statusCode: 409 });
+		expect(transactions).toBe(0);
+		expect(subjectIncrements).toBe(0);
+
+		// 3. POST link to already-linked user on same connection fails before opening a transaction.
+		resolveMode = { action: "link", userId: adaUserId, profile: "preserve" };
+		resetCounters();
+		await expect(
+			auth.api.createSCIMUser({
+				body: { schemas: [USER_SCHEMA], userName: "dup-link@example.com" },
+				headers: headersA,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(0);
+		expect(subjectIncrements).toBe(0);
+
+		// 4. POST link+manage when another source already manages profile fails before opening a transaction.
+		resolveMode = { action: "link", userId: adaUserId, profile: "manage" };
+		resetCounters();
+		await expect(
+			auth.api.createSCIMUser({
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "second-manager@example.com",
+				},
+				headers: headersB,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(0);
+		expect(subjectIncrements).toBe(0);
+
+		// 5. PUT with colliding managed email fails before opening a transaction.
+		resetCounters();
+		await expect(
+			auth.api.replaceSCIMUser({
+				params: { userId: grace.id },
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "grace@example.com",
+					emails: [{ value: "ada@example.com", type: "work", primary: true }],
+				},
+				headers: headersA,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(0);
+		expect(subjectIncrements).toBe(0);
+
+		// 6. PUT where a conflicting email commits right before trx starts fails before locking scimSubject.
+		resetCounters();
+		onNextTransactionStart = () => {
+			const now = new Date();
+			data.user.push({
+				id: "raced-user",
+				name: "Raced User",
+				email: "raced-email@example.com",
+				emailVerified: false,
+				image: null,
+				createdAt: now,
+				updatedAt: now,
+			});
+		};
+		await expect(
+			auth.api.replaceSCIMUser({
+				params: { userId: grace.id },
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "grace@example.com",
+					emails: [
+						{ value: "raced-email@example.com", type: "work", primary: true },
+					],
+				},
+				headers: headersA,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(1);
+		expect(subjectIncrements).toBe(0);
+
+		// 6b. PATCH where a conflicting email commits right before trx starts also fails before locking scimSubject.
+		resetCounters();
+		onNextTransactionStart = () => {
+			const now = new Date();
+			data.user.push({
+				id: "raced-patch-user",
+				name: "Raced Patch User",
+				email: "raced-patch-email@example.com",
+				emailVerified: false,
+				image: null,
+				createdAt: now,
+				updatedAt: now,
+			});
+		};
+		await expect(
+			auth.api.patchSCIMUser({
+				params: { userId: grace.id },
+				body: {
+					schemas: [PATCH_SCHEMA],
+					Operations: [
+						{
+							op: "replace",
+							path: "emails",
+							value: [
+								{
+									value: "raced-patch-email@example.com",
+									type: "work",
+									primary: true,
+								},
+							],
+						},
+					],
+				},
+				headers: headersA,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(1);
+		expect(subjectIncrements).toBe(0);
+
+		// 7. Reprovisioning an inactive User with a colliding userName fails before opening a transaction.
+		await auth.api.patchSCIMUser({
+			params: { userId: grace.id },
+			body: {
+				schemas: [PATCH_SCHEMA],
+				Operations: [{ op: "replace", path: "active", value: false }],
+			},
+			headers: headersA,
+		});
+		resetCounters();
+		await expect(
+			auth.api.createSCIMUser({
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "ada@example.com",
+					externalId: "ext-grace",
+				},
+				headers: headersA,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 409,
+			body: expect.objectContaining({ scimType: "uniqueness" }),
+		});
+		expect(transactions).toBe(0);
+		expect(subjectIncrements).toBe(0);
+	});
+
+	it("aborts replaceSCIMUser with 404 when the SCIM User is deleted before subject lock acquisition", async () => {
+		const data = createData();
+		let deleteBeforeLock = false;
+		let userUpdateCalls = 0;
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) =>
+					adapter.transaction(async (transaction) => {
+						let subjectLocked = false;
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							input: IncrementOneInput,
+						) => {
+							const result = await transaction.incrementOne<Row>(input);
+							if (input.model === "scimSubject" && deleteBeforeLock && result) {
+								subjectLocked = true;
+							}
+							return result;
+						};
+						const findOne: DBTransactionAdapter["findOne"] = async <Row>(
+							input: FindOneInput,
+						) => {
+							if (subjectLocked && input.model === "scimUser") return null;
+							return transaction.findOne<Row>(input);
+						};
+						const update: DBTransactionAdapter["update"] = async (input) => {
+							if (input.model === "user") userUpdateCalls += 1;
+							return transaction.update(input);
+						};
+						return callback({ ...transaction, incrementOne, findOne, update });
+					}),
+			};
+		};
+		const auth = createAuth(database);
+		const created = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "vanishing@example.com",
+				displayName: "Original Name",
+			},
+			headers,
+		});
+		const originalEmail = data.user[0]?.email;
+		const originalName = data.user[0]?.name;
+		deleteBeforeLock = true;
+
+		await expect(
+			auth.api.replaceSCIMUser({
+				params: { userId: created.id },
+				body: {
+					schemas: [USER_SCHEMA],
+					userName: "vanishing@example.com",
+					displayName: "Updated Name",
+					emails: [
+						{ value: "updated@example.com", type: "work", primary: true },
+					],
+				},
+				headers,
+			}),
+		).rejects.toMatchObject({ statusCode: 404 });
+
+		expect(userUpdateCalls).toBe(0);
+		expect(data.user[0]?.email).toBe(originalEmail);
+		expect(data.user[0]?.name).toBe(originalName);
+	});
+
+	it("does not reject a displayName-only PATCH when a concurrent rename frees and reassigns the old userName", async () => {
+		const data = createData();
+		let simulateConcurrentRenameAndClaim = false;
+		let renameTriggered = false;
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) =>
+					adapter.transaction(async (transaction) => {
+						const findOne: DBTransactionAdapter["findOne"] = async <Row>(
+							input: FindOneInput,
+						) => {
+							if (
+								renameTriggered &&
+								input.model === "scimUser" &&
+								findWhereValue(input.where, "userNameKey") !== undefined
+							) {
+								const key = findWhereValue(input.where, "userNameKey");
+								const liveMatch = data.scimUser.find(
+									(candidate) => candidate.userNameKey === key,
+								);
+								return (liveMatch ?? null) as Row | null;
+							}
+							const row = await transaction.findOne<Row>(input);
+							if (
+								simulateConcurrentRenameAndClaim &&
+								!renameTriggered &&
+								input.model === "scimSubject"
+							) {
+								renameTriggered = true;
+								const target = data.scimUser[0];
+								const subject = data.scimSubject[0];
+								if (!target || !subject) {
+									throw new Error("Expected initial SCIM User and subject");
+								}
+								// Simulate another transaction renaming user A and a new user B claiming the old userName.
+								const oldKey = target.userNameKey;
+								target.userName = "renamed@example.com";
+								target.userNameKey = `${oldKey}-renamed`;
+								target.updatedAt = new Date(target.updatedAt.getTime() + 1000);
+								subject.revision += 1;
+								data.scimUser.push({
+									...target,
+									id: "claiming-scim-user",
+									userId: "claiming-user",
+									connectionUserKey: "claiming-connection-user",
+									userName: "original@example.com",
+									userNameKey: oldKey,
+									orderKey: `${target.orderKey}-z`,
+								});
+							}
+							return row;
+						};
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							input: IncrementOneInput,
+						) => {
+							if (input.model === "scimSubject") {
+								const expectedRevision = findWhereValue(
+									input.where,
+									"revision",
+								);
+								const liveSubject = data.scimSubject[0];
+								if (liveSubject && liveSubject.revision !== expectedRevision) {
+									return null;
+								}
+							}
+							return transaction.incrementOne<Row>(input);
+						};
+						return callback({ ...transaction, findOne, incrementOne });
+					}),
+			};
+		};
+		const auth = createAuth(database);
+		const created = await auth.api.createSCIMUser({
+			body: {
+				schemas: [USER_SCHEMA],
+				userName: "original@example.com",
+				displayName: "Before",
+			},
+			headers,
+		});
+		simulateConcurrentRenameAndClaim = true;
+
+		const updated = await auth.api.patchSCIMUser({
+			params: { userId: created.id },
+			body: {
+				schemas: [PATCH_SCHEMA],
+				Operations: [{ op: "replace", path: "displayName", value: "After" }],
+			},
+			headers,
+		});
+
+		expect(renameTriggered).toBe(true);
+		expect(updated).toMatchObject({
+			userName: "renamed@example.com",
+			displayName: "After",
+		});
+	});
 });

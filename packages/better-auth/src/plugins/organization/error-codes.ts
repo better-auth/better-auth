@@ -95,5 +95,11 @@ export const ORGANIZATION_ERROR_CODES = defineErrorCodes({
 	CANNOT_DELETE_A_PRE_DEFINED_ROLE: "Cannot delete a pre-defined role",
 	ROLE_IS_ASSIGNED_TO_MEMBERS:
 		"Cannot delete a role that is assigned to members. Please reassign the members to a different role first",
+	CONFLICTING_DUPLICATE_ROLE_DEFINITIONS:
+		"Cannot rename a role that has conflicting duplicate definitions. Update the role's permissions by role name first, then rename it",
 	INVALID_TEAM_ID: "Team id contains a reserved character",
+	TOO_MANY_MEMBER_ROLES: "Member has too many roles assigned",
+	PERMISSION_CHECK_LIMIT_EXCEEDED:
+		"Too many permissions requested in a single check",
+	INVALID_PERMISSION_REQUEST: "Invalid permission check request",
 });

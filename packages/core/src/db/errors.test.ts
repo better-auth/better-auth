@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isUniqueViolation } from "./errors";
+import { isUniqueViolation, isValueTooLong } from "./errors";
 
 /**
  * @see https://github.com/better-auth/better-auth/issues/12314
@@ -343,5 +343,68 @@ describe("isUniqueViolation with a driver code", () => {
 				),
 			),
 		).toBe(true);
+	});
+});
+
+describe("isValueTooLong", () => {
+	it.each([
+		["MySQL", { code: "ER_DATA_TOO_LONG", errno: 1406 }],
+		["SQL Server", { number: 8152 }],
+		["SQL Server 2019", { number: 2628 }],
+		["PostgreSQL", { code: "22001" }],
+		["Prisma", { code: "P2000" }],
+		["a wrapped driver error", { cause: { errno: 1406 } }],
+		["a MySQL SQLSTATE", { sqlState: "22001" }],
+		[
+			"Kysely's SQL Server error array",
+			[
+				{ number: 2628, message: "String or binary data would be truncated" },
+				{ number: 3621, message: "The statement has been terminated." },
+			],
+		],
+		[
+			"an AggregateError",
+			new AggregateError([{ number: 3621 }, { number: 8152 }]),
+		],
+		["a node-mssql RequestError", { originalError: { number: 2628 } }],
+		[
+			"PlanetScale",
+			new Error(
+				'target: app.-.primary: vttablet: rpc error: code = InvalidArgument desc = Data too long for column \'id\' at row 1 (errno 1406) (sqlstate 22001) (CallerID: app): Sql: "insert into verification(id) values (:vtg1)", BindVars: {vtg1: "type:VARCHAR value:\\"x\\""}',
+			),
+		],
+		[
+			"a Vitess error with a null code",
+			Object.assign(
+				new Error(
+					"vttablet: rpc error: code = InvalidArgument desc = Data too long for column 'id' at row 1 (errno 1406) (sqlstate 22001)",
+				),
+				{ code: null },
+			),
+		],
+	])("detects %s", (_, error) => {
+		expect(isValueTooLong(error)).toBe(true);
+	});
+
+	it.each([
+		["a duplicate key", { code: "ER_DUP_ENTRY", errno: 1062 }],
+		["a busy SQLite database", { code: "SQLITE_BUSY" }],
+		["a plain error", new Error("Data too long for column 'id'")],
+		[
+			"an error number inside a bound value",
+			new Error(
+				'target: app.-.primary: vttablet: rpc error: code = Unavailable desc = connection reset (CallerID: app): Sql: "insert into verification(identifier) values (:vtg1)", BindVars: {vtg1: "(errno 1406)"}',
+			),
+		],
+		[
+			"a driver code with an error number in its message",
+			Object.assign(new Error("lost connection (errno 1406)"), {
+				code: "ECONNRESET",
+			}),
+		],
+		["a non-object", "1406"],
+		["an array of other errors", [{ number: 3621 }, { code: "SQLITE_BUSY" }]],
+	])("ignores %s", (_, error) => {
+		expect(isValueTooLong(error)).toBe(false);
 	});
 });

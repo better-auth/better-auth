@@ -66,3 +66,66 @@ function hasUniqueViolation(error: unknown, seen: Set<object>): boolean {
 export function isUniqueViolation(error: unknown): boolean {
 	return hasUniqueViolation(error, new Set());
 }
+
+const VALUE_TOO_LONG_CODES = new Set([
+	"1406",
+	"2628",
+	"8152",
+	"22001",
+	"ER_DATA_TOO_LONG",
+	"P2000",
+]);
+
+// Vitess, which PlanetScale runs, reports the MySQL error number only in its
+// message, ahead of the quoted statement and its bound values. Matching before
+// the first double quote keeps a bound value from imitating the error.
+const VITESS_VALUE_TOO_LONG_PATTERN = /^[^"]*\(errno 1406\)/;
+
+function hasValueTooLong(error: unknown, seen: Set<object>): boolean {
+	if (typeof error !== "object" || error === null || seen.has(error)) {
+		return false;
+	}
+	seen.add(error);
+	// Kysely's SQL Server driver rejects with a plain array when the driver
+	// reports several errors as an AggregateError.
+	if (Array.isArray(error)) {
+		return error.some((entry) => hasValueTooLong(entry, seen));
+	}
+	const {
+		code,
+		errno,
+		number,
+		sqlState,
+		message,
+		cause,
+		errors,
+		originalError,
+	} = error as Record<string, unknown>;
+	if (
+		[code, errno, number, sqlState].some((identifier) =>
+			VALUE_TOO_LONG_CODES.has(String(identifier)),
+		)
+	) {
+		return true;
+	}
+	const nested = [cause, errors, originalError].filter(
+		(value) => typeof value === "object" && value !== null,
+	);
+	if (nested.length > 0) {
+		return nested.some((value) => hasValueTooLong(value, seen));
+	}
+	return (
+		(code === undefined || code === null) &&
+		typeof message === "string" &&
+		VITESS_VALUE_TOO_LONG_PATTERN.test(message)
+	);
+}
+
+/**
+ * Whether a write failed because a value is longer than its column allows,
+ * such as a MySQL `varchar(36)` id. Follows `cause`, `originalError`, and the
+ * errors of an `AggregateError` or an array of errors.
+ */
+export function isValueTooLong(error: unknown): boolean {
+	return hasValueTooLong(error, new Set());
+}

@@ -28,7 +28,6 @@ import {
 	is,
 	isNotNull,
 	isNull,
-	like,
 	lt,
 	lte,
 	ne,
@@ -43,11 +42,13 @@ import {
 	getOneToOneRelationKey,
 } from "./join-relation-key";
 import {
+	escapedLike,
+	escapeLikePattern,
 	insensitiveEq,
-	insensitiveIlike,
 	insensitiveInArray,
 	insensitiveNe,
 	insensitiveNotInArray,
+	normalizeLikeValue,
 } from "./query-builders";
 import { findDrizzleSchemaProblems } from "./schema-check";
 
@@ -127,6 +128,15 @@ function readDriverRowCount(result: unknown): unknown {
 
 function hasDriverRowCount(result: unknown): boolean {
 	return readDriverRowCount(result) !== undefined;
+}
+
+function getMySqlAffectedRows(result: unknown): number | undefined {
+	const header = Array.isArray(result) ? result[0] : result;
+	if (!header || typeof header !== "object") return undefined;
+	const record = header as Record<string, unknown>;
+	if (typeof record.affectedRows === "number") return record.affectedRows;
+	if (typeof record.rowsAffected === "number") return record.rowsAffected;
+	return undefined;
 }
 
 export interface DrizzleAdapterConfig {
@@ -227,6 +237,34 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				}
 				return schemaModel;
 			}
+			// A MySQL driver that reports changed rows (`-FOUND_ROWS`, PlanetScale)
+			// returns 0 when the predicate matched but every assignment already
+			// held. Return a row only when it still satisfies the predicate and
+			// holds the assigned values, so a missed guard stays null. The read
+			// locks so it sees the current row, as the UPDATE did, rather than an
+			// older REPEATABLE READ snapshot.
+			const findUnchangedRow = async (
+				model: string,
+				modelKey: string,
+				where: Where[],
+				data: Record<string, unknown>,
+			) => {
+				const table = getSchema(model);
+				const conditions = [...convertWhereClause(where, model, modelKey)];
+				for (const [column, value] of Object.entries(data)) {
+					if (value === undefined || !table[column]) continue;
+					conditions.push(
+						value === null ? isNull(table[column]) : eq(table[column], value),
+					);
+				}
+				const rows = await db
+					.select()
+					.from(table)
+					.where(and(...conditions))
+					.for("update")
+					.limit(1);
+				return rows[0] ?? null;
+			};
 			const withReturning = async (
 				model: string,
 				modelKey: string,
@@ -249,12 +287,45 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const table = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					const updatedWhere = where.map((w) => {
-						if (data[w.field] !== undefined) {
-							return { ...w, value: data[w.field] };
-						}
-						return w;
-					});
+					// mysql2 wraps the result header in an array. A driver whose
+					// result carries no count keeps the read-back below.
+					const affectedRows = getMySqlAffectedRows(insertResult);
+					if (affectedRows === 0) {
+						return findUnchangedRow(model, modelKey, where, data);
+					}
+
+					// For AND-only predicates, omit non-equality guards on updated fields
+					// (e.g. `expiresAt > now`) from the follow-up SELECT: the UPDATE
+					// already enforced them, and re-comparing with `eq` can miss when
+					// MySQL truncates/rounds sub-second precision on `timestamp`/`datetime`
+					// columns. Fall back to `eq` rewrites if there is an OR connector or
+					// if omitting guards would leave no predicates.
+					const hasOrConnector = where.some((w) => w.connector === "OR");
+					const filteredWhere = hasOrConnector
+						? []
+						: where.flatMap((w) => {
+								if (data[w.field] === undefined) {
+									return [w];
+								}
+								if (w.operator === undefined || w.operator === "eq") {
+									return [{ ...w, value: data[w.field] }];
+								}
+								return [];
+							});
+
+					const updatedWhere =
+						filteredWhere.length > 0
+							? filteredWhere
+							: where.map((w) => {
+									if (data[w.field] !== undefined) {
+										return {
+											...w,
+											operator: "eq" as const,
+											value: data[w.field],
+										};
+									}
+									return w;
+								});
 
 					const clause = convertWhereClause(updatedWhere, model, modelKey);
 					const res = await db
@@ -358,13 +429,16 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				where: Where[],
 				model: string,
 				modelKey: string,
+				fieldsAlreadyMapped = false,
 			) {
 				const schemaModel = getSchema(model);
 				const resolveFieldName = (where: Where) => {
-					const field = getFieldName({
-						model: modelKey,
-						field: where.field,
-					});
+					const field = fieldsAlreadyMapped
+						? where.field
+						: getFieldName({
+								model: modelKey,
+								field: where.field,
+							});
 					if (!is(schemaModel[field], Column)) {
 						throw new BetterAuthError(
 							`The field "${where.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
@@ -412,41 +486,30 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						}
 						return [notInArray(schemaModel[field], w.value)];
 					}
-					if (w.operator === "contains") {
-						if (isInsensitive && typeof w.value === "string") {
-							return [
-								insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}%`,
-									config.provider,
-								),
-							];
-						}
-						return [like(schemaModel[field], `%${w.value}%`)];
-					}
-					if (w.operator === "starts_with") {
-						if (isInsensitive && typeof w.value === "string") {
-							return [
-								insensitiveIlike(
-									schemaModel[field],
-									`${w.value}%`,
-									config.provider,
-								),
-							];
-						}
-						return [like(schemaModel[field], `${w.value}%`)];
-					}
-					if (w.operator === "ends_with") {
-						if (isInsensitive && typeof w.value === "string") {
-							return [
-								insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}`,
-									config.provider,
-								),
-							];
-						}
-						return [like(schemaModel[field], `%${w.value}`)];
+					if (
+						w.operator === "contains" ||
+						w.operator === "starts_with" ||
+						w.operator === "ends_with"
+					) {
+						const escaped = escapeLikePattern(
+							normalizeLikeValue(w.value, w.field, w.operator),
+						);
+						const pattern =
+							w.operator === "contains"
+								? `%${escaped}%`
+								: w.operator === "starts_with"
+									? `${escaped}%`
+									: `%${escaped}`;
+						return [
+							escapedLike(
+								schemaModel[field],
+								pattern,
+								config.provider,
+								isInsensitive && typeof w.value === "string"
+									? "insensitive"
+									: "sensitive",
+							),
+						];
 					}
 
 					if (w.operator === "lt") {
@@ -528,35 +591,28 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							return notInArray(schemaModel[field], w.value);
 						}
-						if (w.operator === "contains") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}%`);
-						}
-						if (w.operator === "starts_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `${w.value}%`);
-						}
-						if (w.operator === "ends_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}`);
+						if (
+							w.operator === "contains" ||
+							w.operator === "starts_with" ||
+							w.operator === "ends_with"
+						) {
+							const escaped = escapeLikePattern(
+								normalizeLikeValue(w.value, w.field, w.operator),
+							);
+							const pattern =
+								w.operator === "contains"
+									? `%${escaped}%`
+									: w.operator === "starts_with"
+										? `${escaped}%`
+										: `%${escaped}`;
+							return escapedLike(
+								schemaModel[field],
+								pattern,
+								config.provider,
+								isInsensitive && typeof w.value === "string"
+									? "insensitive"
+									: "sensitive",
+							);
 						}
 						if (w.operator === "lt") {
 							return lt(schemaModel[field], w.value);
@@ -631,35 +687,28 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							return notInArray(schemaModel[field], w.value);
 						}
-						if (w.operator === "contains") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}%`);
-						}
-						if (w.operator === "starts_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`${w.value}%`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `${w.value}%`);
-						}
-						if (w.operator === "ends_with") {
-							if (isInsensitive && typeof w.value === "string") {
-								return insensitiveIlike(
-									schemaModel[field],
-									`%${w.value}`,
-									config.provider,
-								);
-							}
-							return like(schemaModel[field], `%${w.value}`);
+						if (
+							w.operator === "contains" ||
+							w.operator === "starts_with" ||
+							w.operator === "ends_with"
+						) {
+							const escaped = escapeLikePattern(
+								normalizeLikeValue(w.value, w.field, w.operator),
+							);
+							const pattern =
+								w.operator === "contains"
+									? `%${escaped}%`
+									: w.operator === "starts_with"
+										? `${escaped}%`
+										: `%${escaped}`;
+							return escapedLike(
+								schemaModel[field],
+								pattern,
+								config.provider,
+								isInsensitive && typeof w.value === "string"
+									? "insensitive"
+									: "sensitive",
+							);
 						}
 						if (w.operator === "lt") {
 							return lt(schemaModel[field], w.value);
@@ -1100,7 +1149,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							const delRes = await tx
 								.delete(table)
-								.where(eq(idColumn, targetId))
+								.where(and(...clause, eq(idColumn, targetId)))
 								.execute();
 							const count = getAffectedRowCount(delRes, "consumeOne", {
 								model,
@@ -1121,42 +1170,49 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						.from(table)
 						.where(...clause)
 						.limit(1);
+					// Repeat the guard on the DELETE itself. Under READ COMMITTED,
+					// PostgreSQL re-checks a waiting DELETE's own WHERE against the new
+					// row version, but not an uncorrelated subquery's, so a guard that
+					// lives only in `targetIds` would consume a row a concurrent writer
+					// had just moved out of the guard.
 					const deleted = await db
 						.delete(table)
-						.where(inArray(idColumn, targetIds))
+						.where(and(...clause, inArray(idColumn, targetIds)))
 						.returning();
 					return (deleted[0] as any) ?? null;
 				},
 				async incrementOne({ model, modelKey = model, where, increment, set }) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey);
+					const clause = convertWhereClause(where, model, modelKey, true);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 
-					// Build `field = field + delta` for each increment plus the absolute
-					// `set` assignments. The where clause selects and guards the row, but
-					// the mutation is pinned to a single id so a non-unique guard cannot
-					// touch more than one row (single-row contract, like consumeOne).
+					// Build `field = COALESCE(field, 0) + delta` for each increment, so a
+					// NULL counter starts from 0, plus the absolute `set` assignments. The
+					// where clause selects and guards the row, but the mutation is pinned
+					// to a single id so a non-unique guard cannot touch more than one row
+					// (single-row contract, like consumeOne). The factory already mapped
+					// the keys to column names; mapping them again could redirect a
+					// column to another field whose name it shares.
 					const assignments: Record<string, unknown> = {};
 					for (const [field, delta] of Object.entries(increment)) {
-						const columnName = getFieldName({ model: modelKey, field });
-						const column = table[columnName];
+						const column = table[field];
 						if (!column) {
 							throw new BetterAuthError(
 								`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 							);
 						}
-						assignments[columnName] = sql`${column} + ${sql.param(delta)}`;
+						assignments[field] =
+							sql`COALESCE(${column}, 0) + ${sql.param(delta)}`;
 					}
 					if (set) {
 						for (const [field, value] of Object.entries(set)) {
-							const columnName = getFieldName({ model: modelKey, field });
-							if (!table[columnName]) {
+							if (!table[field]) {
 								throw new BetterAuthError(
 									`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 								);
 							}
-							assignments[columnName] = value;
+							assignments[field] = value;
 						}
 					}
 
@@ -1180,7 +1236,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							await tx
 								.update(table)
 								.set(assignments)
-								.where(eq(idColumn, targetId))
+								.where(and(...clause, eq(idColumn, targetId)))
 								.execute();
 							const updated = await tx
 								.select()

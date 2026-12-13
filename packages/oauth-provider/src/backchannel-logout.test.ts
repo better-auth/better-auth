@@ -32,7 +32,22 @@ import {
 } from "vitest";
 import * as z from "zod";
 import { oauthProviderClient } from "./client";
+import { checkBackchannelLogoutTarget } from "./logout";
 import { oauthProvider } from "./oauth";
+
+const { lookupMock } = vi.hoisted(() => ({
+	lookupMock:
+		vi.fn<
+			(
+				hostname: string,
+				options?: { all?: boolean },
+			) => Promise<Array<{ address: string; family: number }>>
+		>(),
+}));
+
+vi.mock("node:dns/promises", () => ({
+	lookup: lookupMock,
+}));
 
 interface ReceivedLogoutRequest {
 	contentType: string | undefined;
@@ -108,6 +123,7 @@ describe("oauth back-channel logout", async () => {
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: baseUrl,
+		trustedOrigins: ["https://trusted-rp.example.com"],
 		database: memoryAdapter(database),
 		databaseHooks: {
 			session: {
@@ -232,6 +248,8 @@ describe("oauth back-channel logout", async () => {
 	});
 	beforeEach(async () => {
 		shouldVetoSessionDeletion = false;
+		lookupMock.mockReset();
+		lookupMock.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
 		rp = await startMockRp();
 		const networkFetch = globalThis.fetch.bind(globalThis);
 		vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
@@ -241,11 +259,17 @@ describe("oauth back-channel logout", async () => {
 					: input instanceof URL
 						? input.href
 						: input.url;
-			if (requestedUrl.startsWith(rp.publicUrl)) {
-				return networkFetch(
-					`${rp.url}${requestedUrl.slice(rp.publicUrl.length)}`,
-					init,
-				);
+			for (const prefix of [
+				rp.publicUrl,
+				"https://93.184.216.34",
+				"https://trusted-rp.example.com",
+			]) {
+				if (requestedUrl.startsWith(prefix)) {
+					return networkFetch(
+						`${rp.url}${requestedUrl.slice(prefix.length)}`,
+						init,
+					);
+				}
 			}
 			return networkFetch(input, init);
 		});
@@ -268,7 +292,7 @@ describe("oauth back-channel logout", async () => {
 		const response = await auth.api.adminCreateOAuthClient({
 			headers,
 			body: {
-				redirect_uris: [`${rp.url}/callback`],
+				redirect_uris: [`${rp.publicUrl}/callback`],
 				application_type: "native",
 				token_endpoint_auth_method: "client_secret_post",
 				skip_consent: true,
@@ -288,7 +312,8 @@ describe("oauth back-channel logout", async () => {
 		requestScopes?: string[];
 	}) {
 		const { client: oauthClient, requestScopes = scopes } = params;
-		const redirectUri = `${rp.url}/callback`;
+		const redirectUri =
+			oauthClient.redirect_uris?.[0] ?? `${rp.publicUrl}/callback`;
 		const codeVerifier = generateRandomString(32);
 		const authUrl = await createAuthorizationURL({
 			id: "test",
@@ -727,6 +752,83 @@ describe("oauth back-channel logout", async () => {
 			}
 		}
 	});
+
+	it("skips delivery when the host resolves to a loopback or private address and still revokes tokens", async () => {
+		lookupMock.mockResolvedValue([
+			{ address: "93.184.216.34", family: 4 },
+			{ address: "127.0.0.1", family: 4 },
+		]);
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(0);
+		const tokens = await readClientTokenRevocation(oauthClient.client_id);
+		expect(tokens.accessTokens.length).toBeGreaterThan(0);
+		for (const token of tokens.accessTokens) {
+			expect(token.revoked).toBeInstanceOf(Date);
+		}
+	});
+
+	it("skips delivery when DNS lookup fails", async () => {
+		lookupMock.mockRejectedValue(
+			Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }),
+		);
+		const oauthClient = await registerClient();
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+
+		expect(rp.received).toHaveLength(0);
+		const tokens = await readClientTokenRevocation(oauthClient.client_id);
+		expect(tokens.accessTokens.length).toBeGreaterThan(0);
+		for (const token of tokens.accessTokens) {
+			expect(token.revoked).toBeInstanceOf(Date);
+		}
+	});
+
+	it("delivers normally to a public IP literal without DNS lookup", async () => {
+		const oauthClient = await registerClient({
+			backchannel_logout_uri: "https://93.184.216.34/logout/backchannel",
+		});
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+		await waitForDispatches();
+
+		expect(rp.received).toHaveLength(1);
+		expect(lookupMock).not.toHaveBeenCalled();
+	});
+
+	it("skips cleanly without hanging when the abort signal is already aborted", async () => {
+		lookupMock.mockImplementation(() => new Promise(() => {}));
+		const ctx = await auth.$context;
+
+		const rejection = await checkBackchannelLogoutTarget(
+			"https://rp.example.com/logout/backchannel",
+			ctx,
+			AbortSignal.abort(),
+		);
+
+		expect(rejection).toContain("aborted");
+		expect(lookupMock).not.toHaveBeenCalled();
+	});
+
+	it("skips DNS resolution for a trusted origin", async () => {
+		lookupMock.mockResolvedValue([{ address: "10.0.0.1", family: 4 }]);
+		const oauthClient = await registerClient({
+			backchannel_logout_uri:
+				"https://trusted-rp.example.com/logout/backchannel",
+		});
+		await issueTokens({ client: oauthClient });
+
+		await client.signOut({ fetchOptions: { headers } });
+		await waitForDispatches();
+
+		expect(rp.received).toHaveLength(1);
+		expect(lookupMock).not.toHaveBeenCalled();
+	});
 });
 
 describe("oauth back-channel logout (jwt plugin disabled)", async () => {
@@ -958,5 +1060,430 @@ describe("oauth back-channel logout - secondaryStorage + preserveSessionInDataba
 			where: [{ field: "clientId", value: oauthClient.client_id }],
 		});
 		for (const t of after) expect(t.revoked).toBeInstanceOf(Date);
+	});
+});
+
+describe("oauth back-channel logout pagination and batching", () => {
+	it("paginates access tokens, refresh tokens, and chunks updateMany batches past 100 rows", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid", "offline_access"],
+				}),
+				jwt(),
+			],
+		});
+		const { headers, user } = await signInWithTestUser();
+		const currentSession = await auth.api.getSession({ headers });
+		expect(currentSession).not.toBeNull();
+		const session = currentSession!.session;
+		const ctx = await auth.$context;
+
+		const clientId = "paginated-token-client";
+		await ctx.adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId,
+				name: "Paginated Token Client",
+				redirectUris: ["https://rp.example.com/callback"],
+				public: true,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const future = new Date(Date.now() + 3_600_000);
+		const past = new Date(Date.now() - 60_000);
+
+		const accessIds: string[] = [];
+		for (let i = 0; i < 115; i++) {
+			const id = `at-${String(i).padStart(3, "0")}`;
+			accessIds.push(id);
+			await ctx.adapter.create({
+				model: "oauthAccessToken",
+				forceAllowId: true,
+				data: {
+					id,
+					token: `access-token-${id}`,
+					clientId,
+					sessionId: session.id,
+					userId: user.id,
+					scopes: ["openid"],
+					expiresAt: future,
+					createdAt: new Date(),
+					revoked: null,
+				},
+			});
+		}
+
+		// 105 already-revoked rotated refresh rows fill the first 100-row page;
+		// 5 live non-offline_access rows and 2 live offline_access rows sit past row 100.
+		for (let i = 0; i < 105; i++) {
+			const id = `rt-rot-${String(i).padStart(3, "0")}`;
+			await ctx.adapter.create({
+				model: "oauthRefreshToken",
+				forceAllowId: true,
+				data: {
+					id,
+					token: `refresh-token-${id}`,
+					clientId,
+					sessionId: session.id,
+					userId: user.id,
+					scopes: ["openid"],
+					expiresAt: future,
+					createdAt: past,
+					revoked: past,
+				},
+			});
+		}
+		const liveNonOfflineIds: string[] = [];
+		for (let i = 0; i < 5; i++) {
+			const id = `rt-z-live-${String(i).padStart(3, "0")}`;
+			liveNonOfflineIds.push(id);
+			await ctx.adapter.create({
+				model: "oauthRefreshToken",
+				forceAllowId: true,
+				data: {
+					id,
+					token: `refresh-token-${id}`,
+					clientId,
+					sessionId: session.id,
+					userId: user.id,
+					scopes: ["openid"],
+					expiresAt: future,
+					createdAt: new Date(),
+					revoked: null,
+				},
+			});
+		}
+		const liveOfflineIds: string[] = [];
+		for (let i = 0; i < 2; i++) {
+			const id = `rt-z-offline-${String(i).padStart(3, "0")}`;
+			liveOfflineIds.push(id);
+			await ctx.adapter.create({
+				model: "oauthRefreshToken",
+				forceAllowId: true,
+				data: {
+					id,
+					token: `refresh-token-${id}`,
+					clientId,
+					sessionId: session.id,
+					userId: user.id,
+					scopes: ["openid", "offline_access"],
+					expiresAt: future,
+					createdAt: new Date(),
+					revoked: null,
+				},
+			});
+		}
+
+		const updateBatchSizes: number[] = [];
+		const originalUpdateMany = ctx.adapter.updateMany.bind(ctx.adapter);
+		const updateSpy = vi
+			.spyOn(ctx.adapter, "updateMany")
+			.mockImplementation(async (args) => {
+				if (args.model === "oauthAccessToken") {
+					const inClause = args.where.find((w) => w.operator === "in");
+					if (Array.isArray(inClause?.value)) {
+						updateBatchSizes.push(inClause.value.length);
+					}
+				}
+				return originalUpdateMany(args);
+			});
+
+		await client.signOut({ fetchOptions: { headers } });
+		updateSpy.mockRestore();
+
+		// 115 access tokens are chunked into updateMany batches of at most 90 IDs.
+		expect(updateBatchSizes).toEqual([90, 25]);
+
+		for (const id of accessIds) {
+			const row = await ctx.adapter.findOne<{ revoked?: Date | null }>({
+				model: "oauthAccessToken",
+				where: [{ field: "id", value: id }],
+			});
+			expect(row?.revoked).toBeInstanceOf(Date);
+		}
+		for (const id of liveNonOfflineIds) {
+			const row = await ctx.adapter.findOne<{ revoked?: Date | null }>({
+				model: "oauthRefreshToken",
+				where: [{ field: "id", value: id }],
+			});
+			expect(row?.revoked).toBeInstanceOf(Date);
+		}
+		for (const id of liveOfflineIds) {
+			const row = await ctx.adapter.findOne<{ revoked?: Date | null }>({
+				model: "oauthRefreshToken",
+				where: [{ field: "id", value: id }],
+			});
+			expect(row?.revoked ?? null).toBeNull();
+		}
+	});
+
+	it("discovers clients past the 100-row boundary and delivers logout tokens", async () => {
+		const rp = await startMockRp();
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const rawUrl =
+					typeof input === "string"
+						? input
+						: input instanceof URL
+							? input.toString()
+							: input.url;
+				if (rawUrl.startsWith(rp.publicUrl)) {
+					return originalFetch(rawUrl.replace(rp.publicUrl, rp.url), init);
+				}
+				return originalFetch(input, init);
+			});
+		lookupMock.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
+
+		try {
+			const { auth, client, signInWithTestUser } = await getTestInstance({
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						scopes: ["openid"],
+					}),
+					jwt(),
+				],
+			});
+			const { headers, user } = await signInWithTestUser();
+			const currentSession = await auth.api.getSession({ headers });
+			expect(currentSession).not.toBeNull();
+			const session = currentSession!.session;
+			const ctx = await auth.$context;
+			const future = new Date(Date.now() + 3_600_000);
+
+			for (let i = 0; i < 115; i++) {
+				const clientId = `client-${String(i).padStart(3, "0")}`;
+				await ctx.adapter.create({
+					model: "oauthClient",
+					data: {
+						clientId,
+						name: `Client ${i}`,
+						redirectUris: [`https://client-${i}.example.com/callback`],
+						public: true,
+						backchannelLogoutUri:
+							i === 114 ? `${rp.publicUrl}/backchannel-logout` : undefined,
+						createdAt: new Date(),
+						updatedAt: new Date(),
+					},
+				});
+				await ctx.adapter.create({
+					model: "oauthAccessToken",
+					forceAllowId: true,
+					data: {
+						id: `client-at-${String(i).padStart(3, "0")}`,
+						token: `client-token-${i}`,
+						clientId,
+						sessionId: session.id,
+						userId: user.id,
+						scopes: ["openid"],
+						expiresAt: future,
+						createdAt: new Date(),
+						revoked: null,
+					},
+				});
+			}
+
+			await client.signOut({ fetchOptions: { headers } });
+
+			expect(rp.received).toHaveLength(1);
+			expect(rp.received[0]?.logoutToken).toBeDefined();
+		} finally {
+			fetchSpy.mockRestore();
+			await rp.close();
+		}
+	});
+
+	it("revokes OAuth tokens on sessions past row 100 during bulk revokeSessions", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid"],
+				}),
+				jwt(),
+			],
+		});
+		const { headers, user } = await signInWithTestUser();
+		const ctx = await auth.$context;
+		const future = new Date(Date.now() + 3_600_000);
+
+		const clientId = "bulk-session-client";
+		await ctx.adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId,
+				name: "Bulk Session Client",
+				redirectUris: ["https://rp.example.com/callback"],
+				public: true,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		let lateSessionId = "";
+		for (let i = 0; i < 115; i++) {
+			const row = await ctx.adapter.create<{ id: string }>({
+				model: "session",
+				forceAllowId: true,
+				data: {
+					id: `sess-${String(i).padStart(3, "0")}`,
+					userId: user.id,
+					token: `bulk-sess-token-${String(i).padStart(3, "0")}`,
+					expiresAt: future,
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+			if (i === 112) {
+				lateSessionId = row.id;
+			}
+		}
+
+		await ctx.adapter.create({
+			model: "oauthAccessToken",
+			forceAllowId: true,
+			data: {
+				id: "late-session-at",
+				token: "late-session-access-token",
+				clientId,
+				sessionId: lateSessionId,
+				userId: user.id,
+				scopes: ["openid"],
+				expiresAt: future,
+				createdAt: new Date(),
+				revoked: null,
+			},
+		});
+
+		const res = await client.revokeSessions({ fetchOptions: { headers } });
+		expect(res.error).toBeNull();
+		expect(res.data?.status).toBe(true);
+
+		const tokenAfter = await ctx.adapter.findOne<{ revoked?: Date | null }>({
+			model: "oauthAccessToken",
+			where: [{ field: "id", value: "late-session-at" }],
+		});
+		expect(tokenAfter?.revoked).toBeInstanceOf(Date);
+	});
+
+	it("fails closed without deleting the session when token pagination makes no progress", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			advanced: {
+				database: {
+					defaultFindManyLimit: 2,
+				},
+			},
+			plugins: [
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid"],
+				}),
+				jwt(),
+			],
+		});
+		const { headers, user } = await signInWithTestUser();
+		const currentSession = await auth.api.getSession({ headers });
+		expect(currentSession).not.toBeNull();
+		const session = currentSession!.session;
+		const ctx = await auth.$context;
+		const future = new Date(Date.now() + 3_600_000);
+
+		await ctx.adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId: "stalled-client",
+				name: "Stalled Client",
+				redirectUris: ["https://rp.example.com/callback"],
+				public: true,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		for (let i = 0; i < 3; i++) {
+			await ctx.adapter.create({
+				model: "oauthAccessToken",
+				forceAllowId: true,
+				data: {
+					id: `stalled-at-${i}`,
+					token: `stalled-token-${i}`,
+					clientId: "stalled-client",
+					sessionId: session.id,
+					userId: user.id,
+					scopes: ["openid"],
+					expiresAt: future,
+					createdAt: new Date(),
+					revoked: null,
+				},
+			});
+		}
+
+		const originalFindMany = ctx.adapter.findMany.bind(ctx.adapter);
+		const findManySpy = vi
+			.spyOn(ctx.adapter, "findMany")
+			.mockImplementation(async (args) => {
+				if (args.model === "oauthAccessToken") {
+					// Simulate an adapter that ignores offset and repeats page 0.
+					return originalFindMany({ ...args, offset: 0 });
+				}
+				return originalFindMany(args);
+			});
+
+		const res = await client.revokeSession({
+			token: session.token,
+			fetchOptions: { headers },
+		});
+		findManySpy.mockRestore();
+
+		expect(res.error).not.toBeNull();
+		// Session must still exist because planning failed before deletion.
+		expect(await ctx.internalAdapter.findSession(session.token)).not.toBeNull();
+	});
+
+	it("still allows session deletion when back-channel logout planning hits a non-pagination error", async () => {
+		const { auth, client, signInWithTestUser } = await getTestInstance({
+			plugins: [
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid"],
+				}),
+				jwt(),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		const currentSession = await auth.api.getSession({ headers });
+		expect(currentSession).not.toBeNull();
+		const session = currentSession!.session;
+		const ctx = await auth.$context;
+
+		const originalFindMany = ctx.adapter.findMany.bind(ctx.adapter);
+		const findManySpy = vi
+			.spyOn(ctx.adapter, "findMany")
+			.mockImplementation(async (args) => {
+				if (args.model === "oauthAccessToken") {
+					throw new Error("transient read failure");
+				}
+				return originalFindMany(args);
+			});
+
+		const res = await client.revokeSession({
+			token: session.token,
+			fetchOptions: { headers },
+		});
+		findManySpy.mockRestore();
+
+		expect(res.error).toBeNull();
+		expect(res.data?.status).toBe(true);
+		expect(await ctx.internalAdapter.findSession(session.token)).toBeNull();
 	});
 });

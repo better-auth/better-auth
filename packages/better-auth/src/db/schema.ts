@@ -264,10 +264,20 @@ export function parseSessionInput(
 	return parseInputData(session, { fields: schema, action });
 }
 
-export function getSessionDefaultFields(options: BetterAuthOptions) {
+export function getSessionDefaultFields(
+	options: BetterAuthOptions,
+	override?: Record<string, unknown>,
+) {
 	const fields = getFields(options, "session", "input");
 	const defaults: Record<string, any> = {};
 	for (const key in fields) {
+		if (
+			override &&
+			Object.hasOwn(override, key) &&
+			override[key] !== undefined
+		) {
+			continue;
+		}
 		const field = fields[key];
 		if (field?.defaultValue !== undefined) {
 			defaults[key] = resolveDefaultValue(field);
