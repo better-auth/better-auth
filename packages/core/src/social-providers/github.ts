@@ -157,6 +157,9 @@ export const github = (options: GithubOptions) => {
 						}),
 				);
 				if (error || !data) {
+					if (error) {
+						logger.warn("Failed to fetch GitHub user profile:", error);
+					}
 					return null;
 				}
 				profile = data;

@@ -257,10 +257,14 @@ export const facebook = (options: FacebookOptions) => {
 						),
 				);
 				if (error || !data) {
+					if (error) {
+						logger.warn("Failed to fetch Facebook user profile:", error);
+					}
 					return null;
 				}
 				profile = data;
-			} catch {
+			} catch (err) {
+				logger.warn("Failed to fetch Facebook user profile:", err);
 				return null;
 			}
 			// Bind the validated token to the profile it returned.
