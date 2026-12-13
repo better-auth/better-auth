@@ -175,25 +175,56 @@ export const facebook = (options: FacebookOptions) => {
 					});
 				},
 		async getUserInfo(token) {
-			if (options.getUserInfo) {
-				// On the client sign-in path the access token, or an opaque `idToken`, reaches
-				// here unverified, so bind it to this app before a custom getUserInfo resolves
-				// identity from it.
-				const isOpaqueIdToken =
-					!!token.idToken && token.idToken.split(".").length !== 3;
-				const clientToken =
-					token.accessToken || (isOpaqueIdToken ? token.idToken : undefined);
+			const { accessToken, idToken } = token;
+			const isJwt = idToken && idToken.split(".").length === 3;
+			const graphCredentials = new Set([
+				accessToken,
+				isJwt ? undefined : idToken,
+			]);
+			let subject: string | undefined;
+			for (const credential of graphCredentials) {
+				if (!credential) continue;
+				const userId = await verifyFacebookAccessToken(credential, options);
+				if (!userId || (subject !== undefined && subject !== userId)) {
+					return null;
+				}
+				subject = userId;
+			}
+
+			// Limited Login JWTs use the ID-token verifier. Graph only inspects access tokens.
+			const jwtProfile = isJwt
+				? (decodeJwt(idToken) as FacebookLimitedLoginProfile)
+				: undefined;
+			if (jwtProfile) {
 				if (
-					clientToken &&
-					!(await verifyFacebookAccessToken(clientToken, options))
+					typeof jwtProfile.sub !== "string" ||
+					!jwtProfile.sub ||
+					(subject !== undefined && jwtProfile.sub !== subject)
 				) {
 					return null;
 				}
-				return options.getUserInfo(token);
+				subject = jwtProfile.sub;
 			}
 
-			if (token.idToken && token.idToken.split(".").length === 3) {
-				const profile = decodeJwt(token.idToken) as FacebookLimitedLoginProfile;
+			if (options.getUserInfo) {
+				const result = await options.getUserInfo(token);
+				if (result && subject !== undefined) {
+					const profile = result.data;
+					if (
+						!profile ||
+						("sub" in profile
+							? profile.sub !== subject
+							: profile.id !== subject) ||
+						("id" in profile && profile.id !== subject)
+					) {
+						return null;
+					}
+				}
+				return result;
+			}
+
+			if (jwtProfile) {
+				const profile = jwtProfile;
 
 				// https://developers.facebook.com/docs/facebook-login/limited-login/permissions
 				// Facebook ID token does not include email_verified claim.
@@ -212,18 +243,7 @@ export const facebook = (options: FacebookOptions) => {
 				};
 			}
 
-			// The profile is fetched with `accessToken`, which is the credential
-			// that actually proves identity here. It is a separate request field
-			// from the `idToken` checked by the shared id_token verifier via the
-			// declarative `idToken` config. Since an opaque token is not app-bound
-			// at `/me`, validate this exact token against the configured app
-			// before trusting the profile it returns.
-			const accessToken = token.accessToken;
 			if (!accessToken) {
-				return null;
-			}
-			const tokenUserId = await verifyFacebookAccessToken(accessToken, options);
-			if (!tokenUserId) {
 				return null;
 			}
 
@@ -247,7 +267,7 @@ export const facebook = (options: FacebookOptions) => {
 				return null;
 			}
 			// Bind the validated token to the profile it returned.
-			if (profile.id !== tokenUserId) {
+			if (profile.id !== subject) {
 				return null;
 			}
 			const userMap = await options.mapProfileToUser?.(profile);

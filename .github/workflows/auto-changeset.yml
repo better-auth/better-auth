@@ -6,32 +6,55 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: auto-changeset-${{ github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
-  # /changeset slash command — maintainers only.
+  # /changeset slash command — maintainers with write/maintain/admin permission.
   # Uses issue_comment which runs base-branch YAML with full secrets,
   # making it safe for both team and fork PRs.
-  changeset:
-    if: >
+  authorize-changeset:
+    if: >-
+      github.repository == 'better-auth/better-auth' &&
       github.event.action == 'created' &&
       github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/changeset') &&
-      github.repository == 'better-auth/better-auth' &&
-      contains(fromJSON('["MEMBER", "OWNER", "COLLABORATOR"]'), github.event.comment.author_association)
+      startsWith(github.event.comment.body, '/changeset')
+    permissions: {}
+    uses: ./.github/workflows/_authorize-collaborator.yml
+    with:
+      principal: ${{ github.event.comment.user.login }}
+      principal_id: ${{ format('{0}', github.event.comment.user.id) }}
+      expected_sender: ${{ github.event.sender.login }}
+
+  changeset:
+    needs: authorize-changeset
+    if: >-
+      needs.authorize-changeset.outputs.authorized == 'true' &&
+      needs.authorize-changeset.outputs.run_attempt == format('{0}', github.run_attempt)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: auto-changeset-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
       pull-requests: read
     steps:
+      - name: Validate command
+        id: command
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          if [[ "${COMMENT_BODY//$'\r'/}" =~ ^/changeset[[:space:]]*$ ]]; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Ignoring comment that is not a standalone /changeset command."
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Generate App Token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        if: vars.RELEASE_APP_ID != ''
+        if: steps.command.outputs.valid == 'true' && vars.RELEASE_APP_ID != ''
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -40,16 +63,23 @@ jobs:
           permission-pull-requests: read
 
       - name: React to comment
+        if: steps.command.outputs.valid == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           COMMENT_ID: ${{ github.event.comment.id }}
         run: |
+          set -euo pipefail
+          if [[ ! "$COMMENT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid comment ID."
+            exit 1
+          fi
           gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" \
             -f content='+1' --silent || true
 
       # issue_comment resolves to the default branch SHA. Never execute PR or
       # fork code with secrets.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.command.outputs.valid == 'true'
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -57,17 +87,21 @@ jobs:
           token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.command.outputs.valid == 'true'
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.command.outputs.valid == 'true'
         with:
           node-version-file: '.nvmrc'
           cache: pnpm
 
       - name: Install release tooling
+        if: steps.command.outputs.valid == 'true'
         run: pnpm install --frozen-lockfile --filter @better-auth/release-tooling
 
       - name: Analyze PR
         id: analyze
+        if: steps.command.outputs.valid == 'true'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
@@ -76,28 +110,33 @@ jobs:
         run: pnpm --filter @better-auth/release-tooling auto-changeset
 
       - name: Clean up previous bot comments
+        if: steps.command.outputs.valid == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
+          set -euo pipefail
           MARKER="<!-- auto-changeset -->"
           gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
             --jq ".[] | select((.body | startswith(\"${MARKER}\")) and (.user.login == \"better-release[bot]\" or .user.login == \"github-actions[bot]\")) | .id" \
             | xargs -r -I{} gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/{}" 2>/dev/null || true
 
       - name: Post skip explanation
-        if: steps.analyze.outputs.skip == 'true'
+        if: steps.command.outputs.valid == 'true' && steps.analyze.outputs.skip == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.issue.number }}
           SKIP_REASON: ${{ steps.analyze.outputs.skip_reason }}
         run: |
+          set -euo pipefail
+          TMPFILE=$(mktemp)
+          printf '%s\n' "<!-- auto-changeset -->" "**No changeset generated:** ${SKIP_REASON}" > "$TMPFILE"
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            -f body="<!-- auto-changeset -->
-          **No changeset generated:** ${SKIP_REASON}" >/dev/null
+            --input <(jq -n --rawfile body "$TMPFILE" '{body: $body}') >/dev/null
+          rm -f "$TMPFILE"
 
       - name: Post changeset comment
-        if: steps.analyze.outputs.skip != 'true'
+        if: steps.command.outputs.valid == 'true' && steps.analyze.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.issue.number }}
@@ -105,6 +144,7 @@ jobs:
           DESCRIPTION: ${{ steps.analyze.outputs.description }}
           HAS_EXISTING: ${{ steps.analyze.outputs.has_existing }}
         run: |
+          set -euo pipefail
           CHANGESET=$(printf '%s\n' "---" "$FRONTMATTER" "---" "" "$DESCRIPTION")
 
           EXISTING_NOTE=""
@@ -124,22 +164,175 @@ jobs:
             "- [ ] **Commit this changeset** to the PR" > "$TMPFILE"
 
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            -f body="$(cat "$TMPFILE")" >/dev/null
+            --input <(jq -n --rawfile body "$TMPFILE" '{body: $body}') >/dev/null
           rm -f "$TMPFILE"
           echo "Posted changeset recommendation on PR #${PR_NUMBER}"
 
-  # Apply changeset — triggered when someone checks the commit checkbox
-  # on a bot-posted changeset recommendation comment.
-  apply:
-    if: >
+  require-fresh-changeset-authorization:
+    needs: [authorize-changeset, changeset]
+    if: >-
+      !cancelled() &&
+      needs.authorize-changeset.result == 'success' &&
+      needs.authorize-changeset.outputs.authorized == 'true' &&
+      needs.authorize-changeset.outputs.run_attempt != format('{0}', github.run_attempt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Reject stale rerun authorization
+        run: |
+          echo "::error::Use 'Re-run all jobs'; collaborator authorization is bound to the workflow run attempt."
+          exit 1
+
+  # Apply changeset — triggered when an authorized maintainer checks the commit
+  # checkbox on a bot-posted changeset recommendation comment.
+  authorize-apply:
+    if: >-
+      github.repository == 'better-auth/better-auth' &&
       github.event.action == 'edited' &&
       github.event.issue.pull_request &&
       contains(github.event.comment.body, '<!-- auto-changeset -->') &&
-      contains(github.event.comment.body, '- [x] **Commit this changeset**') &&
-      (github.event.comment.user.login == 'better-release[bot]' || github.event.comment.user.login == 'github-actions[bot]') &&
-      github.repository == 'better-auth/better-auth'
+      contains(github.event.comment.body, '- [x] **Commit this changeset** to the PR') &&
+      contains(github.event.changes.body.from, '- [ ] **Commit this changeset** to the PR') &&
+      !contains(github.event.changes.body.from, '- [x] **Commit this changeset** to the PR') &&
+      (github.event.comment.user.login == 'better-release[bot]' || github.event.comment.user.login == 'github-actions[bot]')
+    permissions: {}
+    uses: ./.github/workflows/_authorize-collaborator.yml
+    with:
+      principal: ${{ github.event.sender.login }}
+      principal_id: ${{ format('{0}', github.event.sender.id) }}
+
+  inspect-apply:
+    needs: authorize-apply
+    if: >-
+      needs.authorize-apply.outputs.authorized == 'true' &&
+      needs.authorize-apply.outputs.run_attempt == format('{0}', github.run_attempt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+    outputs:
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      blocked: ${{ steps.pr.outputs.blocked }}
+      blocked_reason: ${{ steps.pr.outputs.blocked_reason }}
+    steps:
+      - name: Get PR details
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number."
+            exit 1
+          fi
+
+          PR_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          PR_STATE=$(jq -r '.state // empty' <<< "$PR_JSON")
+          HEAD_REF=$(jq -r '.head.ref // empty' <<< "$PR_JSON")
+          HEAD_SHA=$(jq -r '.head.sha // empty' <<< "$PR_JSON")
+          HEAD_REPO=$(jq -r '.head.repo.full_name // empty' <<< "$PR_JSON")
+
+          BLOCKED="false"
+          BLOCKED_REASON=""
+
+          if [ "$PR_STATE" != "open" ]; then
+            BLOCKED="true"
+            BLOCKED_REASON="Cannot commit to a closed or merged PR."
+          elif [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            BLOCKED="true"
+            BLOCKED_REASON="Cannot auto-commit to fork PRs — please copy the changeset manually."
+          elif [[ ! "$HEAD_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$HEAD_REF" == *".."* ]] || [[ "$HEAD_REF" == -* ]] || [[ "$HEAD_REF" == /* ]] || [[ "$HEAD_REF" == */ ]]; then
+            BLOCKED="true"
+            BLOCKED_REASON="Refusing to commit to branch with unsupported characters — only letters, digits, '.', '_', '/', and '-' are allowed."
+          elif [[ "$HEAD_REF" == "main" || "$HEAD_REF" == "next" || "$HEAD_REF" == v*.*.x ]]; then
+            BLOCKED="true"
+            BLOCKED_REASON="Cannot commit to protected branch (${HEAD_REF}) — this would trigger release automation."
+          elif [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid PR head commit SHA."
+            exit 1
+          fi
+
+          if [ "$BLOCKED" = "true" ]; then
+            HEAD_REF=""
+            HEAD_SHA=""
+          fi
+
+          {
+            echo "head_ref=${HEAD_REF}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "blocked=${BLOCKED}"
+            echo "blocked_reason=${BLOCKED_REASON}"
+          } >> "$GITHUB_OUTPUT"
+
+  report-blocked:
+    needs: [authorize-apply, inspect-apply]
+    if: >-
+      needs.authorize-apply.outputs.authorized == 'true' &&
+      needs.authorize-apply.outputs.run_attempt == format('{0}', github.run_attempt) &&
+      needs.inspect-apply.outputs.blocked == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    concurrency:
+      group: auto-changeset-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      issues: write
+    steps:
+      - name: Generate App Token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: vars.RELEASE_APP_ID != ''
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-issues: write
+
+      - name: Abort if blocked
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          BLOCKED_REASON: ${{ needs.inspect-apply.outputs.blocked_reason }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$COMMENT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid comment ID."
+            exit 1
+          fi
+
+          COMMENT_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}")
+          TARGET='- [x] **Commit this changeset** to the PR'
+          REPLACEMENT=$(printf '%s\n\n> ⚠️ %s' '- [ ] **Commit this changeset** to the PR' "$BLOCKED_REASON")
+
+          gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" \
+            -X PATCH --input <(
+              jq --arg target "$TARGET" --arg repl "$REPLACEMENT" '
+                (.body // "") as $body
+                | ($body | index($target)) as $idx
+                | {
+                    body: (
+                      if $idx == null then $body
+                      else ($body[0:$idx] + $repl + $body[$idx + ($target | length):])
+                      end
+                    )
+                  }
+              ' <<< "$COMMENT_JSON"
+            ) >/dev/null
+          echo "::warning::${BLOCKED_REASON}"
+
+  apply:
+    needs: [authorize-apply, inspect-apply]
+    if: >-
+      needs.authorize-apply.outputs.authorized == 'true' &&
+      needs.authorize-apply.outputs.run_attempt == format('{0}', github.run_attempt) &&
+      needs.inspect-apply.outputs.blocked == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: auto-changeset-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: write
       issues: write
@@ -156,157 +349,161 @@ jobs:
           permission-issues: write
           permission-pull-requests: read
 
-      - name: Verify sender authorization
-        id: auth
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          SENDER: ${{ github.event.sender.login }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          # Match the /changeset command's MEMBER/OWNER/COLLABORATOR gate.
-          # author_association is role-based (not permission-based), so we
-          # check repo collaborator status and org membership separately.
-          if gh api "repos/${GITHUB_REPOSITORY}/collaborators/${SENDER}" --silent 2>/dev/null; then
-            echo "authorized=true" >> "$GITHUB_OUTPUT"
-          elif gh api "orgs/${GITHUB_REPOSITORY_OWNER}/members/${SENDER}" --silent 2>/dev/null; then
-            echo "authorized=true" >> "$GITHUB_OUTPUT"
-          else
-            PR_AUTHOR=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-              --json author --jq '.author.login' 2>/dev/null || echo "")
-            if [[ -n "$PR_AUTHOR" && "$SENDER" == "$PR_AUTHOR" ]]; then
-              echo "authorized=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "::warning::${SENDER} is not authorized"
-              echo "authorized=false" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-
-      - name: Get PR details
-        if: steps.auth.outputs.authorized == 'true'
-        id: pr
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          PR_JSON=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --json headRefName,isCrossRepository)
-          HEAD_REF=$(echo "$PR_JSON" | jq -r '.headRefName')
-          IS_FORK=$(echo "$PR_JSON" | jq -r '.isCrossRepository')
-          echo "head_ref=$HEAD_REF" >> "$GITHUB_OUTPUT"
-
-          # The ref is later interpolated into REST API paths
-          # (git/ref/heads/${HEAD_REF}). URI-reserved characters such as '#' or
-          # '%' can pass the protected-branch string checks below but resolve to
-          # a DIFFERENT ref once placed in a URL ('#' truncates as a fragment,
-          # '%2F' decodes to '/'). Reject anything outside a conservative
-          # branch-name allowlist so the guards operate on the literal ref.
-          if [[ ! "$HEAD_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "blocked=true" >> "$GITHUB_OUTPUT"
-            echo "blocked_reason=Refusing to commit to branch with unsupported characters (${HEAD_REF}) — only letters, digits, '.', '_', '/', and '-' are allowed." >> "$GITHUB_OUTPUT"
-          elif [[ "$HEAD_REF" == "main" || "$HEAD_REF" == "next" || "$HEAD_REF" == v*.*.x ]]; then
-            echo "blocked=true" >> "$GITHUB_OUTPUT"
-            echo "blocked_reason=Cannot commit to protected branch (${HEAD_REF}) — this would trigger release automation." >> "$GITHUB_OUTPUT"
-          elif [[ "$IS_FORK" == "true" ]]; then
-            echo "blocked=true" >> "$GITHUB_OUTPUT"
-            echo "blocked_reason=Cannot auto-commit to fork PRs — please copy the changeset manually." >> "$GITHUB_OUTPUT"
-          else
-            echo "blocked=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Abort if blocked
-        if: steps.auth.outputs.authorized == 'true' && steps.pr.outputs.blocked == 'true'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          COMMENT_ID: ${{ github.event.comment.id }}
-          BLOCKED_REASON: ${{ steps.pr.outputs.blocked_reason }}
-        run: |
-          BODY=$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" --jq '.body')
-          TMPFILE=$(mktemp)
-          awk -v reason="$BLOCKED_REASON" '{
-            sub(/- \[x\] \*\*Commit this changeset\*\* to the PR/,
-                "- [ ] **Commit this changeset** to the PR\n\n> ⚠️ " reason)
-            print
-          }' <<< "$BODY" > "$TMPFILE"
-          gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" \
-            -X PATCH --input <(jq -n --rawfile body "$TMPFILE" '{body: $body}')
-          rm -f "$TMPFILE"
-          echo "::warning::${BLOCKED_REASON}"
-
       - name: Commit changeset
-        if: steps.auth.outputs.authorized == 'true' && steps.pr.outputs.blocked != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.issue.number }}
           COMMENT_ID: ${{ github.event.comment.id }}
-          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          EVENT_COMMENT_BODY: ${{ github.event.comment.body }}
+          EVENT_COMMENT_UPDATED_AT: ${{ github.event.comment.updated_at }}
+          HEAD_REF: ${{ needs.inspect-apply.outputs.head_ref }}
+          EXPECTED_HEAD_SHA: ${{ needs.inspect-apply.outputs.head_sha }}
           SENDER: ${{ github.event.sender.login }}
         run: |
           set -euo pipefail
 
-          # Fetch comment body via API (safer than env var for special characters)
-          BODY=$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" --jq '.body')
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || [[ ! "$COMMENT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR or comment identifier."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid expected PR head SHA."
+            exit 1
+          fi
+          if [[ ! "$HEAD_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$HEAD_REF" == *".."* ]] || [[ "$HEAD_REF" == -* ]] || [[ "$HEAD_REF" == /* ]] || [[ "$HEAD_REF" == */ ]]; then
+            echo "::error::Invalid PR head branch name."
+            exit 1
+          fi
 
-          # Extract changeset from the ```md code block
-          CHANGESET=$(awk '/^```md$/{found=1;next} found && /^```$/{exit} found{print}' <<< "$BODY")
+          # Fetch the live comment and compare inside jq so trailing newlines are preserved.
+          COMMENT_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}")
+          COMMENT_AUTHOR=$(jq -r '.user.login // empty' <<< "$COMMENT_JSON")
+          if [ "$COMMENT_AUTHOR" != "better-release[bot]" ] && [ "$COMMENT_AUTHOR" != "github-actions[bot]" ]; then
+            echo "::error::Comment author is not a recognized release bot."
+            exit 1
+          fi
+          if ! jq -e --arg body "$EVENT_COMMENT_BODY" --arg updated_at "$EVENT_COMMENT_UPDATED_AT" \
+            '.body == $body and ($updated_at == "" or .updated_at == $updated_at)' <<< "$COMMENT_JSON" >/dev/null; then
+            echo "::error::Comment changed after authorization; aborting commit."
+            exit 1
+          fi
+
+          # Extract the first ```md code block.
+          CHANGESET=$(jq -r '.body // empty' <<< "$COMMENT_JSON" | awk '
+            { sub(/\r$/, "") }
+            /^```md$/ && !found { found = 1; next }
+            found && /^```$/ { closed = 1; exit }
+            found { print }
+            END { if (!found || !closed) exit 2 }
+          ') || {
+            echo "::error::Could not extract changeset content from comment."
+            exit 1
+          }
 
           if [ -z "$CHANGESET" ]; then
-            echo "::error::Could not extract changeset content from comment"
+            echo "::error::Extracted changeset content is empty."
+            exit 1
+          fi
+
+          BYTE_LEN=$(printf '%s\n' "$CHANGESET" | wc -c)
+          if [ "$BYTE_LEN" -gt 16384 ]; then
+            echo "::error::Extracted changeset exceeds maximum allowed size (16384 bytes)."
+            exit 1
+          fi
+
+          # Validate the first YAML frontmatter block strictly before committing.
+          FM_STATUS=0
+          FM=$(awk '
+            { sub(/\r$/, "") }
+            NR == 1 { if ($0 != "---") exit 2; in_fm = 1; next }
+            in_fm && $0 == "---" { closed = 1; exit 0 }
+            in_fm { print }
+            END { if (in_fm && !closed) exit 3 }
+          ' <<< "$CHANGESET") || FM_STATUS=$?
+          if [ "$FM_STATUS" -ne 0 ]; then
+            echo "::error::Extracted changeset is missing valid YAML frontmatter fences."
+            exit 1
+          fi
+
+          ENTRY_COUNT=0
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            if [[ ! "$line" =~ ^\"[^\"]+\"[[:space:]]*:[[:space:]]*(major|minor|patch|none)[[:space:]]*$ ]]; then
+              echo "::error::Extracted changeset contains an invalid frontmatter entry."
+              exit 1
+            fi
+            ENTRY_COUNT=$((ENTRY_COUNT + 1))
+          done <<< "$FM"
+          if [ "$ENTRY_COUNT" -eq 0 ]; then
+            echo "::error::Extracted changeset has no package entries in frontmatter."
+            exit 1
+          fi
+
+          # Re-verify PR state and head identity immediately before mutating the branch.
+          PR_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          PR_STATE=$(jq -r '.state // empty' <<< "$PR_JSON")
+          CURRENT_HEAD_REF=$(jq -r '.head.ref // empty' <<< "$PR_JSON")
+          CURRENT_HEAD_SHA=$(jq -r '.head.sha // empty' <<< "$PR_JSON")
+          CURRENT_HEAD_REPO=$(jq -r '.head.repo.full_name // empty' <<< "$PR_JSON")
+          CHANGED_FILES=$(jq -r '.changed_files // 0' <<< "$PR_JSON")
+
+          if [ "$PR_STATE" != "open" ] || \
+             [ "$CURRENT_HEAD_REPO" != "$GITHUB_REPOSITORY" ] || \
+             [ "$CURRENT_HEAD_REF" != "$HEAD_REF" ] || \
+             [ "$CURRENT_HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "::error::PR state or head changed before commit; aborting."
+            exit 1
+          fi
+          if [ "$CHANGED_FILES" -gt 3000 ]; then
+            echo "::error::PR touches more than 3000 files; cannot enumerate superseded changesets safely."
             exit 1
           fi
 
           FILE_PATH=".changeset/pr-${PR_NUMBER}.md"
 
-          # ── Use Git Data API for an atomic single commit ──
-          # This adds pr-N.md and deletes any superseded changeset files
-          # in one commit, preventing duplicate changesets on the branch.
-
-          # Get branch head. Verify the API resolved the EXACT ref we asked for:
-          # if URL semantics caused the path to resolve to a different branch
-          # (e.g. a fragment or decoded slash), `.ref` won't match and we abort
-          # before mutating anything. This is an additional check on top of the
-          # branch-name allowlist enforced in the "Get PR details" step.
+          # Verify the API resolved the exact ref and expected commit SHA.
           REF_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_REF}")
-          RESOLVED_REF=$(echo "$REF_JSON" | jq -r '.ref')
+          RESOLVED_REF=$(jq -r '.ref // empty' <<< "$REF_JSON")
           if [ "$RESOLVED_REF" != "refs/heads/${HEAD_REF}" ]; then
             echo "::error::Ref mismatch: requested 'refs/heads/${HEAD_REF}' but API resolved '${RESOLVED_REF}'. Aborting."
             exit 1
           fi
-          COMMIT_SHA=$(echo "$REF_JSON" | jq -r '.object.sha')
+          COMMIT_SHA=$(jq -r '.object.sha // empty' <<< "$REF_JSON")
+          if [ "$COMMIT_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "::error::Branch head moved before commit; aborting."
+            exit 1
+          fi
           TREE_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${COMMIT_SHA}" --jq '.tree.sha')
 
-          # Create blob for the new changeset
+          # Create blob for the new changeset.
           BLOB_SHA=$(jq -n --arg content "$(printf '%s\n' "$CHANGESET" | base64 -w 0)" \
             '{content: $content, encoding: "base64"}' | \
             gh api "repos/${GITHUB_REPOSITORY}/git/blobs" --input - --jq '.sha')
 
-          # Start tree with the new changeset entry
-          TREE_FILE=$(mktemp)
-          jq -n --arg path "$FILE_PATH" --arg sha "$BLOB_SHA" \
-            '[{path: $path, mode: "100644", type: "blob", sha: $sha}]' > "$TREE_FILE"
-
-          # Only supersede changeset files that THIS PR introduced —
-          # never touch files inherited from parent branches (stacked PRs).
-          SUPERSEDED=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
-            --paginate --jq '.[] | select(.filename | startswith(".changeset/")) |
-              select(.filename | endswith(".md")) |
-              select(.filename | endswith("README.md") | not) |
-              .filename' 2>/dev/null \
-            | grep -v "^${FILE_PATH}$" || true)
-
-          if [ -n "$SUPERSEDED" ]; then
-            while IFS= read -r old_path; do
-              [ -z "$old_path" ] && continue
-              # Setting sha to null tells the Git tree API to delete the file
-              jq --arg path "$old_path" \
-                '. + [{path: $path, mode: "100644", type: "blob", sha: null}]' \
-                "$TREE_FILE" > "${TREE_FILE}.tmp" && mv "${TREE_FILE}.tmp" "$TREE_FILE"
-              echo "Superseding: ${old_path}"
-            done <<< "$SUPERSEDED"
+          # Build the atomic tree strictly in JSON so filenames are never line-split.
+          # Only supersede direct-child changesets added by this PR.
+          FILES_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --paginate | jq -s 'add // []')
+          RETURNED_COUNT=$(jq 'length' <<< "$FILES_JSON")
+          if [ "$RETURNED_COUNT" -lt "$CHANGED_FILES" ]; then
+            echo "::error::Incomplete PR file list (${RETURNED_COUNT}/${CHANGED_FILES}); aborting."
+            exit 1
           fi
 
-          # Create tree, commit, and update ref
-          NEW_TREE_SHA=$(jq -n --arg base "$TREE_SHA" --argjson tree "$(cat "$TREE_FILE")" \
-            '{base_tree: $base, tree: $tree}' | \
+          TREE_FILE=$(mktemp)
+          jq --arg path "$FILE_PATH" --arg sha "$BLOB_SHA" '
+            [{path: $path, mode: "100644", type: "blob", sha: $sha}] +
+            [
+              .[]
+              | select(.status == "added")
+              | select(.filename | test("^\\.changeset/[^/]+\\.md$"))
+              | select(.filename != ".changeset/README.md")
+              | select(.filename != $path)
+              | {path: .filename, mode: "100644", type: "blob", sha: null}
+            ]
+          ' <<< "$FILES_JSON" > "$TREE_FILE"
+
+          NEW_TREE_SHA=$(jq -n --arg base "$TREE_SHA" --slurpfile tree "$TREE_FILE" \
+            '{base_tree: $base, tree: $tree[0]}' | \
             gh api "repos/${GITHUB_REPOSITORY}/git/trees" --input - --jq '.sha')
           rm -f "$TREE_FILE"
 
@@ -318,17 +515,40 @@ jobs:
             gh api "repos/${GITHUB_REPOSITORY}/git/commits" --input - --jq '.sha')
 
           gh api "repos/${GITHUB_REPOSITORY}/git/refs/heads/${HEAD_REF}" \
-            -X PATCH -f sha="$NEW_COMMIT_SHA"
+            -X PATCH -f sha="$NEW_COMMIT_SHA" >/dev/null
 
-          # Update comment: replace checkbox with committed confirmation
-          TMPFILE=$(mktemp)
-          awk -v sender="$SENDER" '{
-            sub(/- \[x\] \*\*Commit this changeset\*\* to the PR/,
-                "✅ Committed by @" sender)
-            print
-          }' <<< "$BODY" > "$TMPFILE"
+          # Update comment with literal replacement inside jq so trailing newlines and metacharacters are preserved.
+          TARGET='- [x] **Commit this changeset** to the PR'
+          REPLACEMENT="✅ Committed by @${SENDER}"
           gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" \
-            -X PATCH --input <(jq -n --rawfile body "$TMPFILE" '{body: $body}')
-          rm -f "$TMPFILE"
+            -X PATCH --input <(
+              jq --arg target "$TARGET" --arg repl "$REPLACEMENT" '
+                (.body // "") as $body
+                | ($body | index($target)) as $idx
+                | {
+                    body: (
+                      if $idx == null then $body
+                      else ($body[0:$idx] + $repl + $body[$idx + ($target | length):])
+                      end
+                    )
+                  }
+              ' <<< "$COMMENT_JSON"
+            ) >/dev/null
 
           echo "Committed ${FILE_PATH} to ${HEAD_REF}"
+
+  require-fresh-apply-authorization:
+    needs: [authorize-apply, inspect-apply, report-blocked, apply]
+    if: >-
+      !cancelled() &&
+      needs.authorize-apply.result == 'success' &&
+      needs.authorize-apply.outputs.authorized == 'true' &&
+      needs.authorize-apply.outputs.run_attempt != format('{0}', github.run_attempt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Reject stale rerun authorization
+        run: |
+          echo "::error::Use 'Re-run all jobs'; collaborator authorization is bound to the workflow run attempt."
+          exit 1

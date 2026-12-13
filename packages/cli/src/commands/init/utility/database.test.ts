@@ -159,7 +159,7 @@ describe("init CLI - database generation", () => {
                             options: {
                                 database: 'some_db',
                                 port: 1433,
-                                trustServerCertificate: true,
+                                trustServerCertificate: false,
                             },
                             server: 'localhost',
                         }),

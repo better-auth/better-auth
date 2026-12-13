@@ -10,11 +10,15 @@ import type {
 } from "./authenticate";
 import { authenticate, requestAuth } from "./authenticate";
 import { setupMain, withGetWindowFallback } from "./browser";
+import type { StoredCookie, StoredCookieMap } from "./cookies";
 import {
 	getCookie,
 	getSetCookie,
 	hasBetterAuthCookies,
 	hasSessionCookieChanged,
+	isAuthEndpointPath,
+	parseStoredCookies,
+	splitStoredCookies,
 } from "./cookies";
 import type { ExposedBridges } from "./preload";
 import type { ElectronClientOptions, Storage } from "./types/client";
@@ -25,40 +29,248 @@ import {
 } from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
-const { app, safeStorage, webContents } = electron;
+const { app, webContents } = electron;
 
-const storageAdapter = (storage: Storage, sessionKeys: Set<string>) => {
-	const memory = new Map<string, string>();
+const createCookieJar = (
+	storage: Storage,
+	cookieName: string,
+	legacyLocalCacheName: string,
+) => {
+	// Session-only cookies (`expires === null`, e.g. `rememberMe: false`) stay
+	// strictly in process memory and are never written to disk.
+	const sessionCookies = new Map<string, StoredCookie>();
+	// Fallback store for persistent cookies only when OS encryption is unavailable.
+	const volatilePersistentCookies = new Map<string, StoredCookie>();
+	// Keys deleted or superseded by session-only cookies while encryption was unavailable.
+	const evictedPersistentKeys = new Set<string>();
+	let purgedLegacyCookies = false;
+
+	const getSafeStorage = () => electron?.safeStorage;
+	const isEncryptionAvailable = () =>
+		Boolean(getSafeStorage()?.isEncryptionAvailable?.());
+
+	const clearLegacyLocalCache = () => {
+		try {
+			if (storage.getItem(legacyLocalCacheName) !== null) {
+				storage.setItem(legacyLocalCacheName, null);
+			}
+		} catch {
+			// Ignore storage errors during best-effort legacy cleanup.
+		}
+	};
+
+	const decryptStoredBlob = (): string | null => {
+		const safeStorage = getSafeStorage();
+		if (!safeStorage?.isEncryptionAvailable?.()) {
+			return null;
+		}
+		const item = storage.getItem(cookieName);
+		if (!item || typeof item !== "string") {
+			return null;
+		}
+		try {
+			return safeStorage.decryptString(Buffer.from(base64.decode(item)));
+		} catch {
+			return null;
+		}
+	};
+
+	const encryptAndWritePersistent = (persistent: StoredCookieMap): boolean => {
+		const safeStorage = getSafeStorage();
+		if (!safeStorage?.encryptString) {
+			return false;
+		}
+		try {
+			storage.setItem(
+				cookieName,
+				base64.encode(safeStorage.encryptString(JSON.stringify(persistent))),
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	const purgePersistedSessionCookies = () => {
+		const safeStorage = getSafeStorage();
+		if (purgedLegacyCookies || !safeStorage?.isEncryptionAvailable?.()) {
+			return;
+		}
+		const item = storage.getItem(cookieName);
+		if (!item || typeof item !== "string") {
+			purgedLegacyCookies = true;
+			return;
+		}
+		let decrypted: string;
+		try {
+			decrypted = safeStorage.decryptString(Buffer.from(base64.decode(item)));
+		} catch {
+			return;
+		}
+		purgedLegacyCookies = true;
+		const parsed = parseStoredCookies(decrypted);
+		let hasSessionOnly = false;
+		for (const entry of Object.values(parsed)) {
+			if (entry.expires === null) {
+				hasSessionOnly = true;
+				break;
+			}
+		}
+		if (hasSessionOnly) {
+			const { persistent } = splitStoredCookies(parsed);
+			encryptAndWritePersistent(persistent);
+		}
+	};
+
+	const migrateVolatilePersistentCookies = (): StoredCookieMap => {
+		const diskPersistent = splitStoredCookies(
+			parseStoredCookies(decryptStoredBlob()),
+		).persistent;
+		let diskChanged = false;
+		for (const key of Object.keys(diskPersistent)) {
+			if (sessionCookies.has(key) || evictedPersistentKeys.has(key)) {
+				delete diskPersistent[key];
+				diskChanged = true;
+			}
+		}
+		if (volatilePersistentCookies.size === 0) {
+			if (!diskChanged || encryptAndWritePersistent(diskPersistent)) {
+				evictedPersistentKeys.clear();
+			}
+			return diskPersistent;
+		}
+		const volatilePersistent = splitStoredCookies(
+			Object.fromEntries(volatilePersistentCookies),
+		).persistent;
+		const merged: StoredCookieMap = {
+			...diskPersistent,
+			...volatilePersistent,
+		};
+		if (
+			(Object.keys(volatilePersistent).length === 0 && !diskChanged) ||
+			encryptAndWritePersistent(merged)
+		) {
+			volatilePersistentCookies.clear();
+			evictedPersistentKeys.clear();
+		}
+		return merged;
+	};
+
+	const readPersistedCookies = (): StoredCookieMap => {
+		purgePersistedSessionCookies();
+		if (isEncryptionAvailable()) {
+			return migrateVolatilePersistentCookies();
+		}
+		return splitStoredCookies(Object.fromEntries(volatilePersistentCookies))
+			.persistent;
+	};
+
+	const readJson = (): string => {
+		const persisted = readPersistedCookies();
+		const merged: StoredCookieMap = {
+			...persisted,
+			...Object.fromEntries(sessionCookies),
+		};
+		return JSON.stringify(merged);
+	};
+
+	const applySetCookieHeaders = (
+		setCookieHeaders: string[],
+		cookiePrefix: string | string[],
+	): boolean => {
+		const hasRelevantCookie = setCookieHeaders.some((header) =>
+			hasBetterAuthCookies(header, cookiePrefix),
+		);
+		if (!hasRelevantCookie) {
+			return false;
+		}
+
+		const prevPersisted = readPersistedCookies();
+		const prevJson = JSON.stringify({
+			...prevPersisted,
+			...Object.fromEntries(sessionCookies),
+		});
+
+		let nextJson = prevJson;
+		for (const header of setCookieHeaders) {
+			nextJson = getSetCookie(header, nextJson);
+		}
+
+		const { persistent, session } = splitStoredCookies(
+			parseStoredCookies(nextJson),
+		);
+
+		sessionCookies.clear();
+		for (const [key, entry] of Object.entries(session)) {
+			sessionCookies.set(key, entry);
+		}
+
+		if (isEncryptionAvailable()) {
+			if (JSON.stringify(persistent) !== JSON.stringify(prevPersisted)) {
+				encryptAndWritePersistent(persistent);
+			}
+		} else {
+			for (const key of Object.keys(prevPersisted)) {
+				if (!(key in persistent)) {
+					evictedPersistentKeys.add(key);
+				}
+			}
+			for (const key of Object.keys(session)) {
+				evictedPersistentKeys.add(key);
+			}
+			volatilePersistentCookies.clear();
+			for (const [key, entry] of Object.entries(persistent)) {
+				evictedPersistentKeys.delete(key);
+				volatilePersistentCookies.set(key, entry);
+			}
+		}
+
+		return hasSessionCookieChanged(prevJson, readJson());
+	};
+
+	const clear = () => {
+		sessionCookies.clear();
+		volatilePersistentCookies.clear();
+		evictedPersistentKeys.clear();
+		if (storage.getItem(cookieName) !== null) {
+			if (isEncryptionAvailable()) {
+				encryptAndWritePersistent({});
+			} else {
+				try {
+					storage.setItem(cookieName, null);
+				} catch {
+					// Ignore storage errors when clearing without encryption.
+				}
+			}
+		}
+		clearLegacyLocalCache();
+	};
+
+	if (isProcessType("browser")) {
+		clearLegacyLocalCache();
+		purgePersistedSessionCookies();
+		if (!purgedLegacyCookies) {
+			app
+				?.whenReady?.()
+				.then(() => {
+					purgePersistedSessionCookies();
+					if (
+						isEncryptionAvailable() &&
+						(volatilePersistentCookies.size > 0 ||
+							evictedPersistentKeys.size > 0 ||
+							sessionCookies.size > 0)
+					) {
+						migrateVolatilePersistentCookies();
+					}
+				})
+				.catch(() => {});
+		}
+	}
 
 	return {
-		...storage,
-		getDecrypted: (name: string) => {
-			if (sessionKeys.has(name) && memory.has(name)) {
-				return memory.get(name) ?? null;
-			}
-
-			if (!safeStorage.isEncryptionAvailable()) return null;
-			const item = storage.getItem(name);
-			if (!item || typeof item !== "string") return null;
-			try {
-				return safeStorage.decryptString(Buffer.from(base64.decode(item)));
-			} catch {
-				return null;
-			}
-		},
-		setEncrypted: (name: string, value: string) => {
-			if (!safeStorage.isEncryptionAvailable()) {
-				if (sessionKeys.has(name)) {
-					memory.set(name, value);
-				}
-				return;
-			}
-			try {
-				storage.setItem(name, base64.encode(safeStorage.encryptString(value)));
-			} catch {
-				return;
-			}
-		},
+		readJson,
+		applySetCookieHeaders,
+		clear,
 	};
 };
 
@@ -75,20 +287,20 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 
 	let store: ClientStore | null = null;
 	const cookieName = `${opts.storagePrefix}.cookie`;
-	const localCacheName = `${opts.storagePrefix}.local_cache`;
-	const { getDecrypted, setEncrypted } = storageAdapter(
+	const legacyLocalCacheName = `${opts.storagePrefix}.local_cache`;
+	const cookieJar = createCookieJar(
 		opts.storage,
-		new Set([cookieName, localCacheName]),
+		cookieName,
+		legacyLocalCacheName,
 	);
 	const clearSessionCache = () => {
-		setEncrypted(cookieName, "{}");
+		cookieJar.clear();
 		store?.atoms.session?.set({
 			...store.atoms.session.get(),
 			data: null,
 			error: null,
 			isPending: false,
 		});
-		setEncrypted(localCacheName, "{}");
 	};
 
 	if (
@@ -114,8 +326,8 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 							"Requests must be made from the Electron main process",
 						);
 					}
-					const storedCookie = getDecrypted(cookieName);
-					const cookie = getCookie(storedCookie || "{}");
+					const storedCookie = cookieJar.readJson();
+					const cookie = getCookie(storedCookie);
 					options ||= {};
 					options.credentials = "omit";
 					options.headers = {
@@ -126,7 +338,7 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 						"x-skip-oauth-proxy": "true",
 					};
 
-					if (url.endsWith("/sign-out")) {
+					if (isAuthEndpointPath(url, options.baseURL, "/sign-out")) {
 						clearSessionCache();
 					}
 
@@ -137,33 +349,27 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 				},
 				hooks: {
 					onSuccess: async (context) => {
-						const setCookie = context.response.headers.get("set-cookie");
+						const setCookies =
+							typeof context.response.headers.getSetCookie === "function"
+								? context.response.headers.getSetCookie()
+								: [context.response.headers.get("set-cookie")].filter(
+										(header): header is string => Boolean(header),
+									);
 
-						if (setCookie) {
-							if (hasBetterAuthCookies(setCookie, opts.cookiePrefix)) {
-								const prevCookie = getDecrypted(cookieName);
-								const toSetCookie = getSetCookie(
-									setCookie || "{}",
-									prevCookie ?? undefined,
-								);
-
-								if (hasSessionCookieChanged(prevCookie, toSetCookie)) {
-									setEncrypted(cookieName, toSetCookie);
-									store?.notify("$sessionSignal");
-								} else {
-									setEncrypted(cookieName, toSetCookie);
-								}
-							}
+						if (
+							setCookies.length > 0 &&
+							cookieJar.applySetCookieHeaders(setCookies, opts.cookiePrefix)
+						) {
+							store?.notify("$sessionSignal");
 						}
 
 						if (
-							context.request.url.toString().includes("/get-session") &&
-							!opts.disableCache
+							isAuthEndpointPath(
+								context.request.url,
+								context.request.baseURL,
+								"/sign-out",
+							)
 						) {
-							const data = context.data;
-							setEncrypted(localCacheName, JSON.stringify(data));
-						}
-						if (context.request.url.toString().includes("/sign-out")) {
 							clearSessionCache();
 						}
 					},
@@ -187,8 +393,7 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 				null;
 
 			const getCookieFn = () => {
-				const cookie = getDecrypted(cookieName);
-				return getCookie(cookie || "{}");
+				return getCookie(cookieJar.readJson());
 			};
 
 			return {

@@ -12,6 +12,7 @@ import {
 	resolveDatabaseTableIndexes,
 } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
+import { BetterAuthError } from "@better-auth/core/error";
 import type { ClientSession, Db, Document, MongoClient } from "mongodb";
 import {
 	MongoError,
@@ -35,12 +36,76 @@ import {
 
 class MongoAdapterError extends Error {
 	constructor(
-		public code: "INVALID_ID" | "UNSUPPORTED_OPERATOR",
+		public code: "INVALID_ID" | "INVALID_WHERE_VALUE" | "UNSUPPORTED_OPERATOR",
 		message: string,
 	) {
 		super(message);
 		this.name = "MongoAdapterError";
 	}
+}
+
+const SUPPORTED_WHERE_OPERATORS = new Set([
+	"eq",
+	"in",
+	"not_in",
+	"gt",
+	"gte",
+	"lt",
+	"lte",
+	"ne",
+	"contains",
+	"starts_with",
+	"ends_with",
+]);
+
+function isPublicScalarWhereValue(value: unknown) {
+	return (
+		value === null ||
+		typeof value === "string" ||
+		typeof value === "number" ||
+		typeof value === "boolean" ||
+		value instanceof Date
+	);
+}
+
+function isValidWhereValue(
+	operator: string,
+	value: unknown,
+	isArrayField: boolean,
+	isIdOrIdReference: boolean,
+	isIdValue: (value: unknown) => boolean,
+) {
+	if (
+		operator === "contains" ||
+		operator === "starts_with" ||
+		operator === "ends_with"
+	) {
+		return typeof value === "string";
+	}
+	if (!Array.isArray(value)) {
+		return (
+			isPublicScalarWhereValue(value) || (isIdOrIdReference && isIdValue(value))
+		);
+	}
+	const isPublicArray =
+		value.every((item) => typeof item === "string") ||
+		value.every((item) => typeof item === "number");
+	const isTransformedIdArray =
+		isIdOrIdReference &&
+		value.every((item) => typeof item === "string" || isIdValue(item));
+	if (
+		isArrayField &&
+		(operator === "eq" ||
+			operator === "ne" ||
+			operator === "gt" ||
+			operator === "gte" ||
+			operator === "lt" ||
+			operator === "lte")
+	) {
+		return isPublicArray || isTransformedIdArray;
+	}
+	if (operator !== "in" && operator !== "not_in") return false;
+	return isPublicArray || isTransformedIdArray;
 }
 
 /**
@@ -441,56 +506,47 @@ export const mongodbAdapter = (
 			}
 
 			function serializeID({
-				field,
+				isIdOrIdReference,
 				value,
-				model,
 			}: {
-				field: string;
+				isIdOrIdReference: boolean;
 				value: any;
-				model: string;
 			}) {
-				if (customIdGen) {
+				if (customIdGen || !isIdOrIdReference) {
 					return value;
 				}
-				if (
-					field === "id" ||
-					field === "_id" ||
-					schema[model]!.fields[field]?.references?.field === "id"
-				) {
-					if (value === null || value === undefined) {
-						return value;
-					}
-					if (typeof value !== "string") {
-						if (isIdInstance(value)) {
-							return value;
-						}
-						if (Array.isArray(value)) {
-							return value.map((v) => {
-								if (v === null || v === undefined) {
-									return v;
-								}
-								if (typeof v === "string") {
-									try {
-										return coerceToIdType(v);
-									} catch {
-										return v;
-									}
-								}
-								if (isIdInstance(v)) {
-									return v;
-								}
-								throw new MongoAdapterError("INVALID_ID", "Invalid id value");
-							});
-						}
-						throw new MongoAdapterError("INVALID_ID", "Invalid id value");
-					}
-					try {
-						return coerceToIdType(value);
-					} catch {
-						return value;
-					}
+				if (value === null || value === undefined) {
+					return value;
 				}
-				return value;
+				if (typeof value !== "string") {
+					if (isIdInstance(value)) {
+						return value;
+					}
+					if (Array.isArray(value)) {
+						return value.map((v) => {
+							if (v === null || v === undefined) {
+								return v;
+							}
+							if (typeof v === "string") {
+								try {
+									return coerceToIdType(v);
+								} catch {
+									return v;
+								}
+							}
+							if (isIdInstance(v)) {
+								return v;
+							}
+							throw new MongoAdapterError("INVALID_ID", "Invalid id value");
+						});
+					}
+					throw new MongoAdapterError("INVALID_ID", "Invalid id value");
+				}
+				try {
+					return coerceToIdType(value);
+				} catch {
+					return value;
+				}
 			}
 
 			function convertWhereClause({
@@ -525,17 +581,43 @@ export const mongodbAdapter = (
 							(Array.isArray(value) &&
 								value.every((v) => typeof v === "string")));
 
-					switch (operator.toLowerCase()) {
+					const normalizedOperator = operator.toLowerCase();
+					if (!SUPPORTED_WHERE_OPERATORS.has(normalizedOperator)) {
+						throw new MongoAdapterError(
+							"UNSUPPORTED_OPERATOR",
+							`Unsupported operator: ${operator}`,
+						);
+					}
+					const fieldType = fieldAttributes?.type;
+					const isArrayField =
+						typeof fieldType === "string" && fieldType.endsWith("[]");
+					if (
+						!isValidWhereValue(
+							normalizedOperator,
+							value,
+							isArrayField,
+							isIdOrIdReference,
+							isIdInstance,
+						)
+					) {
+						throw new MongoAdapterError(
+							"INVALID_WHERE_VALUE",
+							`Invalid where value for field "${field_}" with operator "${operator}"`,
+						);
+					}
+
+					switch (normalizedOperator) {
 						case "eq":
 							if (isInsensitive && typeof value === "string") {
 								condition = insensitiveEq(field, value);
 							} else {
 								condition = {
-									[field]: serializeID({
-										field,
-										value,
-										model: modelKey,
-									}),
+									[field]: {
+										$eq: serializeID({
+											isIdOrIdReference,
+											value,
+										}),
+									},
 								};
 							}
 							break;
@@ -547,9 +629,9 @@ export const mongodbAdapter = (
 									[field]: {
 										$in: Array.isArray(value)
 											? value.map((v) =>
-													serializeID({ field, value: v, model: modelKey }),
+													serializeID({ isIdOrIdReference, value: v }),
 												)
-											: [serializeID({ field, value, model: modelKey })],
+											: [serializeID({ isIdOrIdReference, value })],
 									},
 								};
 							}
@@ -562,9 +644,9 @@ export const mongodbAdapter = (
 									[field]: {
 										$nin: Array.isArray(value)
 											? value.map((v) =>
-													serializeID({ field, value: v, model: modelKey }),
+													serializeID({ isIdOrIdReference, value: v }),
 												)
-											: [serializeID({ field, value, model: modelKey })],
+											: [serializeID({ isIdOrIdReference, value })],
 									},
 								};
 							}
@@ -573,9 +655,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$gt: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -584,9 +665,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$gte: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -595,9 +675,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$lt: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -606,9 +685,8 @@ export const mongodbAdapter = (
 							condition = {
 								[field]: {
 									$lte: serializeID({
-										field,
+										isIdOrIdReference,
 										value,
-										model: modelKey,
 									}),
 								},
 							};
@@ -620,9 +698,8 @@ export const mongodbAdapter = (
 								condition = {
 									[field]: {
 										$ne: serializeID({
-											field,
+											isIdOrIdReference,
 											value,
-											model: modelKey,
 										}),
 									},
 								};
@@ -982,7 +1059,9 @@ export const mongodbAdapter = (
 						},
 						{ session },
 					);
-					return res.modifiedCount;
+					// Report matched documents, like the SQL adapters. `modifiedCount` is
+					// 0 when a matched document already held the assigned values.
+					return res.matchedCount;
 				},
 				async delete({ model, modelKey = model, where }) {
 					retryFieldIndexSetup();
@@ -1010,21 +1089,39 @@ export const mongodbAdapter = (
 					retryFieldIndexSetup();
 					await ensureModelIndexes(model, modelKey);
 					const clause = convertWhereClause({ where, modelKey });
-					// Only include operators that carry fields. An empty `$inc: {}`
-					// errors on MongoDB server < 5.0, and a set-only guarded
-					// transition passes an empty `increment`.
-					const update: {
-						$inc?: Record<string, number>;
-						$set?: Record<string, unknown>;
-					} = {};
-					if (Object.keys(increment).length > 0) {
-						update.$inc = increment;
-					}
-					if (set && Object.keys(set).length > 0) {
-						update.$set = set;
-					}
-					if (!update.$inc && !update.$set) {
+					const assignments = set ?? {};
+					const increments = Object.entries(increment);
+					if (
+						increments.length === 0 &&
+						Object.keys(assignments).length === 0
+					) {
 						return db.collection(model).findOne(clause, { session });
+					}
+					// A set-only guarded transition keeps a plain `$set`, which every
+					// server supports, including those without pipeline updates. `$inc`
+					// fails on an explicit null, so increments use a one-stage pipeline
+					// that treats a null or missing counter as 0. Pipeline updates need
+					// MongoDB 4.2 or later, as the adapter docs state. Pipeline values
+					// are expressions, so every absolute value is wrapped in `$literal`.
+					let update: Document | Document[];
+					if (increments.length === 0) {
+						update = { $set: assignments };
+					} else {
+						const setExpressions: Document = {};
+						for (const [field, value] of Object.entries(assignments)) {
+							setExpressions[field] = { $literal: value };
+						}
+						for (const [field, delta] of increments) {
+							if (field.startsWith("$")) {
+								throw new BetterAuthError(
+									`incrementOne cannot increment the field "${field}" on MongoDB.`,
+								);
+							}
+							setExpressions[field] = {
+								$add: [{ $ifNull: [`$${field}`, 0] }, delta],
+							};
+						}
+						update = [{ $set: setExpressions }];
 					}
 					const res = await db
 						.collection(model)

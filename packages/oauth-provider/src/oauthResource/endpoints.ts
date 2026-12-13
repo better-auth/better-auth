@@ -1,6 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { isUniqueViolation } from "@better-auth/core/db/internal";
-import { APIError, getSessionFromCtx } from "better-auth/api";
+import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
+import { APIError, getAuthoritativeSessionFromCtx } from "better-auth/api";
 import { assertIdentifierValid, invalidateResourceCache } from "../resources";
 import type {
 	OAuthOptions,
@@ -79,7 +79,7 @@ export async function createResourceEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "create");
 
 	const input = ctx.body as OAuthResourceInput;
@@ -116,7 +116,7 @@ export async function createResourceEndpoint(
 			error_description: `resource ${input.identifier} could not be created`,
 		});
 	}
-	invalidateResourceCache(created.identifier);
+	invalidateResourceCache(opts, created.identifier);
 	return ctx.json(created, { status: 201 });
 }
 
@@ -124,12 +124,19 @@ export async function listResourcesEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "list");
 	// TODO(#11725): include configured resources that have no row yet.
-	const rows = await ctx.context.adapter.findMany<OAuthResource>({
-		model: resourceModel(opts),
-	});
+	const rows = await findAllPages<OAuthResource>(
+		ctx.context.adapter,
+		{
+			model: resourceModel(opts),
+		},
+		{
+			defaultPageSize:
+				ctx.context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
 	return ctx.json(rows ?? []);
 }
 
@@ -138,7 +145,7 @@ export async function getResourceByIdentifierEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const identifier = decodePathParam(ctx.params.identifier);
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "read", identifier);
 	const row = await ctx.context.adapter.findOne<OAuthResource>({
 		model: resourceModel(opts),
@@ -161,7 +168,7 @@ export async function updateResourceEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const identifier = decodePathParam(ctx.params.identifier);
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "update", identifier);
 
 	const existing = await ctx.context.adapter.findOne<OAuthResource>({
@@ -201,7 +208,7 @@ export async function updateResourceEndpoint(
 		where: [{ field: "identifier", value: identifier }],
 		update,
 	});
-	invalidateResourceCache(identifier);
+	invalidateResourceCache(opts, identifier);
 	// `adapter.update` may return `null` or non-fresh data (see the Adapter
 	// contract). Re-fetch the row so the response always reflects what was
 	// persisted rather than serializing a `null` body for a row that exists.
@@ -225,7 +232,7 @@ export async function deleteResourceEndpoint(
 	opts: OAuthOptions<Scope[]>,
 ) {
 	const identifier = decodePathParam(ctx.params.identifier);
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "delete", identifier);
 
 	// Verify the row exists so we can return a clean 404 (vs. an opaque
@@ -248,7 +255,7 @@ export async function deleteResourceEndpoint(
 	// Hard-invalidate the cache on delete — RFC open question §1 says
 	// existing tokens for a deleted resource should be cascade-rejected on
 	// next verify, which depends on `getResource` returning null promptly.
-	invalidateResourceCache(identifier);
+	invalidateResourceCache(opts, identifier);
 	return ctx.json({ deleted: true });
 }
 
@@ -265,7 +272,7 @@ export async function linkClientResourceEndpoint(
 	},
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	const resourceId = decodePathParam(ctx.params.identifier);
 	const clientId = decodePathParam(ctx.params.client_id);
 	await assertResourcePrivileges(ctx, session, opts, "link", resourceId);
@@ -324,7 +331,7 @@ export async function unlinkClientResourceEndpoint(
 	},
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	const resourceId = decodePathParam(ctx.params.identifier);
 	const clientId = decodePathParam(ctx.params.client_id);
 	await assertResourcePrivileges(ctx, session, opts, "unlink", resourceId);

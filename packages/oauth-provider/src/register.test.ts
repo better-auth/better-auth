@@ -487,6 +487,7 @@ describe("oauth register", async () => {
 		{ kty: "EC", crv: "P-256", x: "x", y: "y", alg: "RS256" },
 		{ kty: "EC", crv: "P-256", x: "x", y: "y", alg: "ES384" },
 		{ kty: "OKP", crv: "Ed448", x: "x", alg: "EdDSA" },
+		{ kty: "OKP", crv: "Ed448", x: "x", alg: "Ed25519" },
 	])("should reject malformed jwks public keys", async (key) => {
 		const response = await serverClient.oauth2.register({
 			redirect_uris: [redirectUri],

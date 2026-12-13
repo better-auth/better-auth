@@ -346,17 +346,6 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
-		name: "@amank-root/better-auth-razorpay",
-		url: "https://github.com/Amank-root/better-auth-razorpay",
-		description:
-			"Full Razorpay integration plugin for Better Auth — subscriptions, one-time payments, invoices, refunds, customers, add-ons, items, and webhook handling.",
-		author: {
-			name: "Aman Kushwaha",
-			github: "Amank-root",
-			avatar: "https://github.com/Amank-root.png",
-		},
-	},
-	{
 		name: "better-auth-instagram",
 		url: "https://github.com/rajatsandeepsen/better-auth-instagram",
 		description: "Instagram Provider for Better Auth",
@@ -581,6 +570,28 @@ export const communityPlugins: CommunityPlugin[] = [
 			name: "SeeReal",
 			github: "SeeReal-email",
 			avatar: "https://github.com/SeeReal-email.png",
+		},
+	},
+	{
+		name: "vpndetection-better-auth",
+		url: "https://github.com/vpndetection-io/sdk-nodejs-better-auth",
+		description:
+			"Checks the address behind each sign-up with the VPNDetection API and refuses the kinds of address you choose (VPN, Tor, relay, proxy or hosting) with a 403 before the user is created. Fails open if the API is slow or down.",
+		author: {
+			name: "VPNDetection",
+			github: "vpndetection-io",
+			avatar: "https://github.com/vpndetection-io.png",
+		},
+	},
+	{
+		name: "@agentregistrar/better-auth-wag",
+		url: "https://github.com/agentregistrar/better-auth-wag",
+		description:
+			"OAuth Provider companion plugin for Workload Authorization Grant (WAG / RFC 7523 jwt-bearer) and MCP Enterprise-Managed Authorization (ID-JAG).",
+		author: {
+			name: "Agent Registrar",
+			github: "agentregistrar",
+			avatar: "https://github.com/agentregistrar.png",
 		},
 	},
 ];

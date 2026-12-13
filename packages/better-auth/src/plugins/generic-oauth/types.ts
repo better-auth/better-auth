@@ -65,6 +65,24 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 */
 	requireIdTokenVerification?: boolean | undefined;
 	/**
+	 * The HMAC algorithm (`HS256`, `HS384`, or `HS512`) the provider signs this
+	 * client's ID tokens with, matching the client's
+	 * `id_token_signed_response_alg` registration (OpenID Connect Dynamic Client
+	 * Registration 1.0 §2). Requires `discoveryUrl`.
+	 *
+	 * Verifies ID tokens with the UTF-8 bytes of `clientSecret` (OIDC Core 1.0
+	 * §10.1), which must be at least 32, 48, or 64 bytes long (RFC 7518 §3.2),
+	 * and requires only a valid discovery `issuer` (no `jwks_uri` is required or
+	 * fetched). When set, the provider is treated as OIDC (`openid` scope added,
+	 * account subject derived from the verified ID token `sub`), the callback
+	 * requires an `id_token`, tokens signed with any other algorithm are
+	 * rejected, `aud` must match only `clientId` with no mismatched `azp`, and
+	 * client-submitted ID tokens on `signIn.social` and `linkSocial` are refused
+	 * with `ID_TOKEN_NOT_SUPPORTED`. Symmetric ID tokens are rejected when this
+	 * option is not set, even if discovery lists them.
+	 */
+	idTokenSignedResponseAlg?: ("HS256" | "HS384" | "HS512") | undefined;
+	/**
 	 * URL for the authorization endpoint.
 	 * Optional if using discoveryUrl.
 	 */
@@ -240,6 +258,13 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 * Disable sign up for new users.
 	 */
 	disableSignUp?: boolean | undefined;
+	/**
+	 * Reject client-submitted `idToken` sign-in and account linking for this
+	 * provider with `ID_TOKEN_NOT_SUPPORTED`, while keeping redirect flows
+	 * working.
+	 * @default false
+	 */
+	disableIdTokenSignIn?: boolean | undefined;
 	/**
 	 * Authentication method for token requests.
 	 * "basic" requires clientSecret.

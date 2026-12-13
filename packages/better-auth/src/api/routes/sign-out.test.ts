@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
 import { parseSetCookieHeader } from "../../cookies";
+import { symmetricEncrypt } from "../../crypto";
 import type { GenericOAuthConfig } from "../../plugins/generic-oauth";
 import { genericOAuth } from "../../plugins/generic-oauth";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -121,6 +122,44 @@ describe("sign-out", async () => {
 		);
 		expect(locationHeader).toBe(res.data!.url);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10757
+	 */
+	it.for([
+		{ stored: "encrypted", encrypt: true },
+		{ stored: "plain text", encrypt: false },
+	])(
+		"should send the decrypted id_token_hint when the ID token is stored $stored",
+		async ({ encrypt }) => {
+			const { client, headers, user, auth } = await setupGenericOAuthSignOut(
+				{ endSessionEndpoint: "https://idp.example.com/logout" },
+				{ account: { encryptOAuthTokens: true } },
+			);
+			const context = await auth.$context;
+			const account = (
+				await context.internalAdapter.findAccounts(user.id)
+			).find(
+				(candidate) => candidate.providerId === baseOAuthConfig.providerId,
+			);
+			assert(account, "expected the linked OAuth account");
+			const stored = encrypt
+				? await symmetricEncrypt({
+						key: context.secretConfig,
+						data: "id-token",
+					})
+				: "id-token";
+			await context.internalAdapter.updateAccount(account.id, {
+				idToken: stored,
+			});
+
+			const res = await client.signOut({ fetchOptions: { headers } });
+
+			expect(new URL(res.data!.url!).searchParams.get("id_token_hint")).toBe(
+				"id-token",
+			);
+		},
+	);
 
 	it("should keep local-only sign out when provider has no logout endpoint", async () => {
 		const { client, headers } = await setupGenericOAuthSignOut();

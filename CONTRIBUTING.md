@@ -96,7 +96,7 @@ and integration.
 
 ### Regression Tests
 
-When writing a test for a specific GitHub issue, add a `@see` comment:
+When writing a test for a specific GitHub issue, security advisory, or external specification, add a `@see` comment. Do not reference pull requests or Better Auth's own documentation pages:
 
 ```typescript
 /**
@@ -117,7 +117,7 @@ To run the docs locally:
 pnpm -F docs dev
 ```
 
-When making changes to public APIs, please update the relevant documentation.
+When making changes to public APIs, please update the relevant documentation. Keep docs focused on user-facing behavior, configuration, defaults, and caveats rather than internal implementation details. Update or link the existing canonical page for a topic instead of creating parallel pages or repeating plugin guides for every framework.
 
 ## Issue Guidelines
 
@@ -165,6 +165,11 @@ maintainer, supported Better Auth versions, and relevant tests. Helpers must use
 Better Auth's public APIs and document their callback URL, scopes, and token
 endpoint authentication.
 
+Community plugin, adapter, and integration listings should link to the original
+maintainer's repository or official site (with clear provenance if submitted by
+a third party), rely on Better Auth's public APIs, and avoid duplicating an
+existing official integration.
+
 ### Security Reports
 
 Do not open a public issue for security vulnerabilities.
@@ -200,11 +205,15 @@ Run `pnpm typecheck` and make sure it passes before opening your PR.
 - **`main` is the stable track.** It ships bug fixes, security work, additive
   improvements, and behavior changes that do not require user action. New
   capabilities can land here too as long as they are well-tested, non-breaking,
-  and safe to adopt immediately.
-- **`next` is the beta track.** It ships new features, refactors, and breaking
-  changes, after a beta cycle that gives users a window to adapt. Target
-  `next` directly when fixing behavior that exists only on that branch. Such
-  a fix can carry a patch changeset.
+  and safe to adopt immediately. Preserve previously accepted inputs, config
+  fallbacks, and stored data formats on `main`; tightening an accepted input is
+  breaking when existing users must adapt.
+- **`next` is the beta track.** It ships new features, refactors, new
+  database-adapter contract methods, new public modules, and breaking changes,
+  after a beta cycle that gives users a window to adapt. Minor releases act as
+  milestones that may include breaking changes backed by a migration guide.
+  Target `next` directly when fixing behavior that exists only on that branch.
+  Such a fix can carry a patch changeset.
 
 Automation moves PRs with `minor` or `major` changesets from `main` to `next`
 for you.
@@ -232,11 +241,18 @@ A good description:
   changeset for each.
 
 If you're not sure whether your change needs one, a maintainer will handle
-it before merge.
+it before merge. Docs-only PRs do not need a changeset. Test-only and internal
+chore PRs under `packages/**` also omit a changeset, but require a maintainer
+to apply the `skip-changeset` label so `Verify Changesets` passes; when a
+follow-up PR adjusts an unreleased feature on `next`, fold it into that
+feature's existing changeset when appropriate.
 
 ### Submitting a PR
 
-1. Open a pull request against the branch selected under [Branch Targeting](#branch-targeting).
+1. Search open issues and pull requests on `main` and `next` before starting to
+   avoid duplicating in-progress work, and keep bug-fix PRs focused on a single
+   concern. Open your pull request against the branch selected under
+   [Branch Targeting](#branch-targeting).
 
 2. PR titles must follow the [Conventional Commits](https://www.conventionalcommits.org/)
    format, with an optional scope for the affected package or feature:
@@ -320,7 +336,9 @@ issue or PR and reference the locked one.
 We welcome AI-assisted contributions, whether code or issue reports, as long
 as they solve a real problem. Code must follow our coding standards and
 include appropriate tests and documentation. You should also review and
-understand what you're submitting well enough to discuss it. PRs and issues
+understand what you're submitting well enough to discuss it, and independently
+verify automated review-bot suggestions against the actual code and contracts
+before applying them. PRs and issues
 that do not meet these guidelines will be closed. AI can reduce implementation
 effort, but it does not reduce the cost of review, long-term maintenance,
 compatibility, or support. We prioritize changes that align with the project's

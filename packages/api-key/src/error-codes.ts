@@ -33,6 +33,8 @@ export const API_KEY_ERROR_CODES = defineErrorCodes({
 	SERVER_ONLY_PROPERTY:
 		"The property you're trying to set can only be set from the server auth instance only.",
 	FAILED_TO_UPDATE_API_KEY: "Failed to update API key",
+	FAILED_TO_DELETE_API_KEY: "Failed to delete API key",
+	FAILED_TO_DELETE_EXPIRED_API_KEYS: "Failed to delete expired API keys",
 	NAME_REQUIRED: "API Key name is required.",
 	ORGANIZATION_ID_REQUIRED:
 		"Organization ID is required for organization-owned API keys.",

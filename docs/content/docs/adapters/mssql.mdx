@@ -39,15 +39,15 @@ const dialect = new MssqlDialect({
       options: {
         database: 'some_db',
         port: 1433,
-        trustServerCertificate: true,
+        trustServerCertificate: false,
       },
       server: 'localhost',
     }),
+    TYPES: {
+      ...Tedious.TYPES,
+      DateTime: Tedious.TYPES.DateTime2,
+    },
   },
-  TYPES: {
-		...Tedious.TYPES,
-		DateTime: Tedious.TYPES.DateTime2,
-	},
 })
 
 export const auth = betterAuth({
@@ -61,6 +61,8 @@ export const auth = betterAuth({
 ```
 
 <Callout>
+  Keep `trustServerCertificate: false` in production so Tedious verifies the server's TLS certificate. Set it to `true` only when connecting to a local development SQL Server instance that uses a self-signed certificate.
+
   For more information, read Kysely's documentation to the [MssqlDialect](https://kysely-org.github.io/kysely-apidoc/classes/MssqlDialect.html).
 </Callout>
 

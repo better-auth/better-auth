@@ -97,6 +97,57 @@ describe("createAdapterFactory model identity", () => {
 	});
 });
 
+describe("createAdapterFactory findMany select", () => {
+	it("omits unselected fields and skips their output transforms, including mapped ids", async () => {
+		const fieldTransformOutput = vi.fn((value: unknown) => {
+			if (value === undefined) {
+				throw new Error("transform.output should not run on unselected fields");
+			}
+			return String(value);
+		});
+		const customTransformOutput = vi.fn(({ data }) => data);
+		const adapter = createAdapterFactory<BetterAuthOptions>({
+			config: {
+				adapterId: "test-adapter",
+				mapKeysTransformOutput: { _id: "id" },
+				customTransformOutput,
+			},
+			adapter: () =>
+				createCustomAdapter({
+					findMany: async <T>() =>
+						[{ _id: "user-1", email: "ada@example.com" }] as T[],
+				}),
+		})({
+			user: {
+				additionalFields: {
+					secret: {
+						type: "string",
+						required: false,
+						transform: {
+							output: fieldTransformOutput,
+						},
+					},
+				},
+			},
+		});
+
+		const rows = await adapter.findMany({
+			model: "user",
+			select: ["id"],
+		});
+
+		expect(rows).toStrictEqual([{ id: "user-1" }]);
+		expect(fieldTransformOutput).not.toHaveBeenCalled();
+		expect(customTransformOutput).toHaveBeenCalledTimes(1);
+		expect(customTransformOutput).toHaveBeenCalledWith(
+			expect.objectContaining({
+				field: "id",
+				select: ["id"],
+			}),
+		);
+	});
+});
+
 describe("createAdapterFactory fallback join", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/12064
@@ -283,6 +334,81 @@ describe("createAdapterFactory atomic primitives", () => {
 			}),
 		).rejects.toThrow(/resolved to an empty update/);
 	});
+
+	it("rejects incrementing and setting the same field before writing", async () => {
+		const incrementOne = vi.fn(async () => null);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ incrementOne }),
+		});
+
+		await expect(
+			adapter.incrementOne({
+				model: "verification",
+				where: [{ field: "identifier", value: "token" }],
+				increment: { attempts: 1 },
+				set: { attempts: 5 },
+			}),
+		).rejects.toThrow(/cannot both increment and set "attempts"/);
+		expect(incrementOne).not.toHaveBeenCalled();
+	});
+
+	it("increments a field whose onUpdate value would set the same column", async () => {
+		const incrementOne = vi.fn(async () => null);
+		const adapter = createTestAdapter({
+			adapter: createCustomAdapter({ incrementOne }),
+			options: {
+				verification: {
+					additionalFields: {
+						attempts: {
+							type: "number",
+							required: false,
+							fieldName: "attempt_count",
+							onUpdate: () => 0,
+						},
+					},
+				},
+			},
+		});
+
+		await adapter.incrementOne({
+			model: "verification",
+			where: [{ field: "identifier", value: "token" }],
+			increment: { attempts: 1 },
+			set: { value: "next" },
+		});
+
+		expect(incrementOne).toHaveBeenCalledOnce();
+		expect(incrementOne).toHaveBeenCalledWith(
+			expect.objectContaining({
+				increment: { attempt_count: 1 },
+				set: expect.not.objectContaining({ attempt_count: expect.anything() }),
+			}),
+		);
+		expect(incrementOne).toHaveBeenCalledWith(
+			expect.objectContaining({
+				set: expect.objectContaining({ value: "next" }),
+			}),
+		);
+	});
+
+	it.for([Number.POSITIVE_INFINITY, Number.NaN])(
+		"rejects a non-finite delta (%s) before writing",
+		async (delta) => {
+			const incrementOne = vi.fn(async () => null);
+			const adapter = createTestAdapter({
+				adapter: createCustomAdapter({ incrementOne }),
+			});
+
+			await expect(
+				adapter.incrementOne({
+					model: "verification",
+					where: [{ field: "identifier", value: "token" }],
+					increment: { attempts: delta },
+				}),
+			).rejects.toThrow(/finite increments, but "attempts"/);
+			expect(incrementOne).not.toHaveBeenCalled();
+		},
+	);
 
 	it("throws a clear error when updateMany does not return a finite count", async () => {
 		const adapter = createTestAdapter({
@@ -666,6 +792,22 @@ describe("legacy adapter atomic fallbacks", () => {
 		await expect(
 			first.incrementOne({ ...request, increment: { attempts: 1 } }),
 		).rejects.toThrow(/contention/);
+	});
+	it("returns null when the guard stops matching during the last attempt", async ({
+		onTestFinished,
+	}) => {
+		const { db, raw, first } = setup(onTestFinished);
+		let writes = 0;
+		raw.updateMany = async () => {
+			writes++;
+			// Every write loses; the final one loses because the row is gone.
+			if (writes === 5) db.exec("DELETE FROM verification");
+			return 0;
+		};
+		await expect(
+			first.incrementOne({ ...request, increment: { attempts: 1 } }),
+		).resolves.toBeNull();
+		expect(writes).toBe(5);
 	});
 	it.for([2, -1, 0.5, Number.NaN])(
 		"rejects invalid affected counts (%s)",

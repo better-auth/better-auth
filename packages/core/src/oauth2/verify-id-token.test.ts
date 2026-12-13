@@ -57,6 +57,32 @@ describe("verifyProviderIdToken", () => {
 		expect(await verifyProviderIdToken(provider, token, "n1")).toBe(true);
 	});
 
+	it.each([
+		[[AUDIENCE, "other"], "foreign-client", false],
+		[[AUDIENCE, "other"], undefined, false],
+		[[AUDIENCE, "other"], "configured-client", true],
+		[[AUDIENCE], "mobile-client", true],
+		[AUDIENCE, "mobile-client", true],
+	] as const)(
+		"validates azp for audience %j and party %s",
+		async (aud, azp, valid) => {
+			const { jwks, privateKey } = await makeKeyset();
+			const token = await new SignJWT({ sub: "u1", azp })
+				.setProtectedHeader({ alg: "RS256", kid: "test-key" })
+				.setIssuer(ISSUER)
+				.setAudience(typeof aud === "string" ? aud : [...aud])
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			const provider = providerWith({
+				jwks,
+				issuer: ISSUER,
+				audience: [AUDIENCE, "configured-client"],
+			});
+			expect(await verifyProviderIdToken(provider, token)).toBe(valid);
+		},
+	);
+
 	it("accepts a signed token without a kid header when the JWKS resolves it", async () => {
 		const { jwks, privateKey } = await makeKeyset();
 		const token = await new SignJWT({ sub: "u1" })

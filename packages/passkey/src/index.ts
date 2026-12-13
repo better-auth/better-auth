@@ -9,10 +9,12 @@ import {
 	deletePasskey,
 	generatePasskeyAuthenticationOptions,
 	generatePasskeyRegistrationOptions,
+	generatePasskeyStepUpOptions,
 	listPasskeys,
 	updatePasskey,
 	verifyPasskeyAuthentication,
 	verifyPasskeyRegistration,
+	verifyPasskeyStepUp,
 } from "./routes";
 import { schema } from "./schema";
 import type { Passkey, PasskeyOptions } from "./types";
@@ -59,8 +61,50 @@ function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
 	}
 }
 
+function assertRPIDOptions(options: PasskeyOptions | undefined) {
+	const { rpID, expectedRPID, allowedRPIDs } = options ?? {};
+	const isRPID = (value: unknown) =>
+		typeof value === "string" && !!value.trim();
+	const isRPIDList = (value: unknown) =>
+		Array.isArray(value) && value.length > 0 && value.every(isRPID);
+	// The verifier skips the RP ID check for an empty value.
+	if (
+		expectedRPID !== undefined &&
+		!isRPID(expectedRPID) &&
+		!isRPIDList(expectedRPID)
+	) {
+		throw new BetterAuthError(
+			"passkey: expectedRPID must be a non-empty RP ID or a list of non-empty RP IDs",
+		);
+	}
+	if (allowedRPIDs !== undefined && !isRPIDList(allowedRPIDs)) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs must list one or more non-empty RP IDs",
+		);
+	}
+	if (typeof rpID === "function" && allowedRPIDs === undefined) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs must list every RP ID that the rpID function can return",
+		);
+	}
+	if (typeof rpID !== "function" && allowedRPIDs !== undefined) {
+		throw new BetterAuthError(
+			"passkey: allowedRPIDs applies only when rpID is a function. To accept responses bound to other RP IDs, use expectedRPID",
+		);
+	}
+}
+
 export const passkey = (options?: PasskeyOptions | undefined) => {
 	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
+	assertRPIDOptions(options);
+	if (
+		options?.stepUp?.enabled &&
+		typeof options.stepUp.authorizeFirstPasskey !== "function"
+	) {
+		throw new BetterAuthError(
+			"passkey: stepUp.authorizeFirstPasskey is required when stepUp.enabled is true. It decides whether a signed-in user may add their first passkey.",
+		);
+	}
 	const opts = {
 		origin: null,
 		...options,
@@ -78,6 +122,10 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 			return {
 				context: {
 					passkeyBaseURLFromRequest: !ctx.options.baseURL,
+					passkeyDynamicBaseURL:
+						ctx.options.baseURL && typeof ctx.options.baseURL === "object"
+							? ctx.options.baseURL
+							: undefined,
 					passkeyWildcardCoversRpID: wildcardHostCoversRpID(
 						opts,
 						ctx.options.baseURL,
@@ -96,8 +144,12 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 				}),
 			verifyPasskeyRegistration: verifyPasskeyRegistration(opts),
 			verifyPasskeyAuthentication: verifyPasskeyAuthentication(opts),
+			generatePasskeyStepUpOptions: generatePasskeyStepUpOptions(opts, {
+				maxAgeInSeconds: MAX_AGE_IN_SECONDS,
+			}),
+			verifyPasskeyStepUp: verifyPasskeyStepUp(opts),
 			listPasskeys,
-			deletePasskey,
+			deletePasskey: deletePasskey(opts),
 			updatePasskey,
 		},
 		schema: mergeSchema(schema, options?.schema),

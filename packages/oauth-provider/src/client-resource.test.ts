@@ -2,7 +2,13 @@ import { DPOP_SIGNING_ALGORITHMS, deriveDpopAth } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { Auth, BetterAuthOptions } from "better-auth/types";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import {
+	decodeJwt,
+	decodeProtectedHeader,
+	exportJWK,
+	generateKeyPair,
+	SignJWT,
+} from "jose";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { oauthProviderResourceClient } from "./client-resource";
 import { oauthProvider } from "./oauth";
@@ -184,3 +190,31 @@ describe("resource client defaults with an origin-only baseURL", async () => {
 		expect(metadata.authorization_servers).toEqual([issuer]);
 	});
 });
+
+it.each([
+	[undefined, "http://localhost:4123/api/auth"],
+	["/", "http://localhost:4123"],
+])(
+	"resolves the session JWT and resource audience with basePath %s",
+	async (basePath, resourceAudience) => {
+		const origin = "http://localhost:4123";
+		const { auth, testUser } = await getTestInstance({
+			baseURL: origin,
+			basePath,
+			plugins: [jwt()],
+		});
+		const response = await auth.api.signInEmail({
+			body: { email: testUser.email, password: testUser.password },
+			asResponse: true,
+		});
+		const cookie = response.headers.get("set-cookie");
+		expect(cookie).toBeTruthy();
+		const headers = new Headers({ cookie: cookie ?? "" });
+		const { token } = await auth.api.getToken({ headers });
+		expect(decodeJwt(token)).toMatchObject({ iss: origin, aud: origin });
+		expect((await auth.$context).baseURL).toBe(resourceAudience);
+		expect((await auth.api.getJwks()).keys.map(({ kid }) => kid)).toContain(
+			decodeProtectedHeader(token).kid,
+		);
+	},
+);

@@ -1,3 +1,4 @@
+import { runWithTransaction } from "@better-auth/core/context";
 import type {
 	BetterAuthOptions,
 	DBAdapter,
@@ -1372,5 +1373,382 @@ describe("SCIM role projection", () => {
 		expect(data.scimProjectionGrant).toEqual([]);
 		expect(data.scimSubject[0]?.profileSourceId).toBeNull();
 		expect(data.scimUser).toHaveLength(1);
+	});
+
+	it("retries transient subject conflicts during projection replay and decommission", async () => {
+		const createdAt = new Date("2026-01-01T00:00:00.000Z");
+		const scimUsers = Array.from({ length: 51 }, (_, index) => {
+			const suffix = index.toString().padStart(3, "0");
+			return {
+				id: `scim-user-${suffix}`,
+				connectionId: "workforce",
+				provisioningDomainId: "workspace-acme",
+				userId: `user-${suffix}`,
+				active: true,
+			};
+		});
+		const data = {
+			user: [] as User[],
+			session: [] as Session[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [
+				{
+					id: "binding",
+					connectionId: "workforce",
+					connectionKey: createSCIMConnectionKey("workforce"),
+					provisioningDomainId: "workspace-acme",
+					createdAt,
+					decommissionStatus: "active" as const,
+					decommissionReconciledUserCount: 0,
+					decommissionBatchCount: 0,
+					decommissionRevision: 0,
+				},
+			] satisfies SCIMConnectionBindingRow[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: scimUsers.map((scimUser, index) => ({
+				id: `subject-${index.toString().padStart(3, "0")}`,
+				userId: scimUser.userId,
+				revision: 0,
+				createdAt,
+				updatedAt: createdAt,
+			})),
+			scimUser: scimUsers,
+			scimGroup: [] as SCIMGroupRow[],
+			scimGroupMember: [] as SCIMGroupMemberRow[],
+			scimProjectionGrant: [] as ProjectionGrantRow[],
+		};
+		let remainingConflicts = 0;
+		let conflictTargetSubjectId: string | undefined;
+		let transactionCount = 0;
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) => {
+					transactionCount += 1;
+					return adapter.transaction(async (transaction) => {
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							request: IncrementOneRequest,
+						) => {
+							if (
+								request.model === "scimSubject" &&
+								remainingConflicts > 0 &&
+								(!conflictTargetSubjectId ||
+									request.where.some(
+										(clause) =>
+											clause.field === "id" &&
+											clause.value === conflictTargetSubjectId,
+									))
+							) {
+								remainingConflicts -= 1;
+								return null;
+							}
+							return transaction.incrementOne<Row>(request);
+						};
+						return callback({ ...transaction, incrementOne });
+					});
+				},
+			};
+		};
+		const reconciledByUserId = new Map<string, number>();
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			database,
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+							provisioningDomainId: "workspace-acme",
+						},
+					],
+					projection: {
+						reconcileUser: ({ userId }: ReconcileUserInput) => {
+							reconciledByUserId.set(
+								userId,
+								(reconciledByUserId.get(userId) ?? 0) + 1,
+							);
+						},
+					},
+				}),
+			],
+		});
+
+		// Inject one conflict on batch 2 (user-050): batch 1 must not replay.
+		remainingConflicts = 1;
+		conflictTargetSubjectId = "subject-050";
+		const replayResult = await auth.api.reconcileSCIMProjection({
+			body: { provisioningDomainId: "workspace-acme" },
+		});
+		expect(replayResult).toEqual({
+			provisioningDomainId: "workspace-acme",
+			reconciledUsers: 51,
+			batches: 2,
+		});
+		expect(reconciledByUserId.get("user-000")).toBe(1);
+		expect(reconciledByUserId.get("user-050")).toBe(1);
+		expect(transactionCount).toBe(3);
+
+		// Persistent conflicts exhaust all 3 attempts and return 409 CONFLICT.
+		transactionCount = 0;
+		remainingConflicts = 10;
+		conflictTargetSubjectId = "subject-000";
+		await expect(
+			auth.api.reconcileSCIMProjection({
+				body: { provisioningDomainId: "workspace-acme" },
+			}),
+		).rejects.toMatchObject({ statusCode: 409 });
+		expect(transactionCount).toBe(3);
+
+		// Decommission retries transient conflict on batch 2 without double-counting,
+		// and releases its lease if a batch exhausts all 3 attempts.
+		transactionCount = 0;
+		remainingConflicts = 10;
+		conflictTargetSubjectId = "subject-050";
+		await expect(
+			auth.api.decommissionSCIMConnection({
+				body: { connectionId: "workforce" },
+			}),
+		).rejects.toMatchObject({ statusCode: 409 });
+		expect(data.scimConnectionBinding[0]).toMatchObject({
+			decommissionStatus: "reconciling",
+			decommissionCursorUserId: "user-049",
+			decommissionReconciledUserCount: 50,
+			decommissionBatchCount: 1,
+			decommissionLeaseId: null,
+		});
+
+		// Resuming with a single transient conflict completes cleanly.
+		remainingConflicts = 1;
+		conflictTargetSubjectId = "subject-050";
+		const resumed = await auth.api.decommissionSCIMConnection({
+			body: { connectionId: "workforce" },
+		});
+		expect(resumed).toMatchObject({
+			status: "complete",
+			reconciledUsers: 51,
+			batches: 2,
+		});
+	});
+
+	it("rediscovers a user's remaining SCIM source on retry when the first source is deleted concurrently", async () => {
+		const createdAt = new Date("2026-01-01T00:00:00.000Z");
+		const data = {
+			user: [] as User[],
+			session: [] as Session[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as SCIMConnectionBindingRow[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [
+				{
+					id: "subject-1",
+					userId: "user-1",
+					revision: 0,
+					createdAt,
+					updatedAt: createdAt,
+				},
+			],
+			scimUser: [
+				{
+					id: "scim-user-a",
+					connectionId: "workforce-a",
+					provisioningDomainId: "workspace-acme",
+					userId: "user-1",
+					active: true,
+				},
+				{
+					id: "scim-user-b",
+					connectionId: "workforce-b",
+					provisioningDomainId: "workspace-acme",
+					userId: "user-1",
+					active: true,
+				},
+			],
+			scimGroup: [] as SCIMGroupRow[],
+			scimGroupMember: [] as SCIMGroupMemberRow[],
+			scimProjectionGrant: [] as ProjectionGrantRow[],
+		};
+		let simulatedRace = false;
+		const reconciledSources: ReconcileUserInput["sources"][] = [];
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) =>
+					adapter.transaction(async (transaction) => {
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							request: IncrementOneRequest,
+						) => {
+							if (request.model === "scimSubject" && !simulatedRace) {
+								simulatedRace = true;
+								// Simulate the first source being deleted concurrently while the second remains.
+								data.scimUser = data.scimUser.filter(
+									(row) => row.id !== "scim-user-a",
+								);
+								return null;
+							}
+							return transaction.incrementOne<Row>(request);
+						};
+						return callback({ ...transaction, incrementOne });
+					}),
+			};
+		};
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			database,
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce-a",
+							credentials: [
+								{ type: "bearer", id: "token-a", token: "token-a" },
+							],
+							provisioningDomainId: "workspace-acme",
+						},
+						{
+							id: "workforce-b",
+							credentials: [
+								{ type: "bearer", id: "token-b", token: "token-b" },
+							],
+							provisioningDomainId: "workspace-acme",
+						},
+					],
+					projection: {
+						reconcileUser: (state: ReconcileUserInput) => {
+							reconciledSources.push(state.sources);
+						},
+					},
+				}),
+			],
+		});
+
+		const result = await auth.api.reconcileSCIMProjection({
+			body: { provisioningDomainId: "workspace-acme" },
+		});
+		expect(result).toEqual({
+			provisioningDomainId: "workspace-acme",
+			reconciledUsers: 1,
+			batches: 1,
+		});
+		expect(reconciledSources).toEqual([
+			[
+				{
+					id: "scim-user-b",
+					connectionId: "workforce-b",
+					provisioningDomainId: "workspace-acme",
+					active: true,
+				},
+			],
+		]);
+	});
+
+	it("does not retry inside an ambient transaction so the outer transaction rolls back cleanly", async () => {
+		const createdAt = new Date("2026-01-01T00:00:00.000Z");
+		const data = {
+			user: [] as User[],
+			session: [] as Session[],
+			verification: [] as { id: string }[],
+			account: [] as { id: string }[],
+			scimConnectionBinding: [] as SCIMConnectionBindingRow[],
+			scimIdentityTombstone: [] as { id: string }[],
+			scimSubject: [
+				{
+					id: "subject-1",
+					userId: "user-1",
+					revision: 0,
+					createdAt,
+					updatedAt: createdAt,
+				},
+			],
+			scimUser: [
+				{
+					id: "scim-user-1",
+					connectionId: "workforce",
+					provisioningDomainId: "workspace-acme",
+					userId: "user-1",
+					active: true,
+				},
+			],
+			scimGroup: [] as SCIMGroupRow[],
+			scimGroupMember: [] as SCIMGroupMemberRow[],
+			scimProjectionGrant: [] as ProjectionGrantRow[],
+		};
+		let subjectIncrementAttempts = 0;
+		const database = (options: BetterAuthOptions): DBAdapter => {
+			const adapter = memoryAdapter(data)(options);
+			return {
+				...adapter,
+				transaction: async <Result>(
+					callback: (transaction: DBTransactionAdapter) => Promise<Result>,
+				) =>
+					adapter.transaction(async (transaction) => {
+						const incrementOne: DBTransactionAdapter["incrementOne"] = async <
+							Row,
+						>(
+							request: IncrementOneRequest,
+						) => {
+							if (request.model === "scimSubject") {
+								subjectIncrementAttempts += 1;
+								return null;
+							}
+							return transaction.incrementOne<Row>(request);
+						};
+						return callback({ ...transaction, incrementOne });
+					}),
+			};
+		};
+		const auth = betterAuth({
+			baseURL: "http://localhost:3000",
+			database,
+			plugins: [
+				scim({
+					connections: [
+						{
+							id: "workforce",
+							credentials: [
+								{
+									type: "bearer",
+									id: "test-scim-token",
+									token: "test-scim-token",
+								},
+							],
+							provisioningDomainId: "workspace-acme",
+						},
+					],
+					projection: {
+						reconcileUser: () => {},
+					},
+				}),
+			],
+		});
+		const ctx = await auth.$context;
+
+		await expect(
+			runWithTransaction(ctx.adapter, () =>
+				auth.api.reconcileSCIMProjection({
+					body: { provisioningDomainId: "workspace-acme" },
+				}),
+			),
+		).rejects.toMatchObject({ statusCode: 409 });
+
+		expect(subjectIncrementAttempts).toBe(1);
 	});
 });

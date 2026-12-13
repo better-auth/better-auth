@@ -374,6 +374,43 @@ describe("matchesHostPattern", () => {
 		});
 	});
 
+	describe("IPv4 range patterns", () => {
+		it.for([
+			["192.168.1.20", "192.168.*.*", true],
+			["192.168.example.com", "192.168.*.*", false],
+			["192.168.1.example.com", "192.168.*.*", false],
+			["192.168.999.1", "192.168.*.*", false],
+			["192.168.1.20:3000", "192.168.*.*", false],
+			["192.168.1.20:3000", "192.168.*.*:*", true],
+			["192.168.1.20", "192.168.*.*:*", false],
+			["10.0.0.1", "10.*", true],
+			["10.example.com", "10.*", false],
+			["192.168.example.com", "http://192.168.*.*/**", false],
+		] as const)("matches %s against %s (%s)", ([host, pattern, expected]) => {
+			expect(matchesHostPattern(host, pattern)).toBe(expected);
+		});
+	});
+
+	it.for([
+		["192.168.example.com", "192.168.*.*\\"],
+		["192.168.example.com", "\\192.168.*.*"],
+		["192.168.1.20", "\\192.168.*.*"],
+		["192.168.example.tax", "192.168.*.*\\x"],
+		["api.example.comx", "*.example.com\\x"],
+		["[2001:db8::1]", "[2001:db8::*\\]"],
+	] as const)(
+		"never matches a wildcard pattern whose host contains a backslash for %s and %s",
+		([host, pattern]) => {
+			expect(matchesHostPattern(host, pattern)).toBe(false);
+		},
+	);
+
+	it("should not match an overlong host against a wildcard", () => {
+		expect(
+			matchesHostPattern(`${"a".repeat(5_000)}.vercel.app`, "*.vercel.app"),
+		).toBe(false);
+	});
+
 	describe("edge cases", () => {
 		it("should return false for empty strings", () => {
 			expect(matchesHostPattern("", "myapp.com")).toBe(false);

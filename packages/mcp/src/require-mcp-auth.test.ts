@@ -348,6 +348,68 @@ describe("requireMcpAuth", () => {
 		).rejects.toThrow("invalid challenge scope");
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-7.1
+	 */
+	it("derives dpop.required from the configured MCP resource policy and allows explicit override", async () => {
+		verifyAccessTokenRequest.mockResolvedValue({
+			sub: "user-dpop",
+		} satisfies JWTPayload);
+		const dpopAuth = {
+			options: {
+				baseURL: "https://app.example.com",
+				plugins: [
+					{
+						id: "oauth-provider",
+						options: {
+							resources: [
+								{
+									identifier: "https://app.example.com/mcp",
+									dpopBoundAccessTokensRequired: true,
+								},
+							],
+						},
+					},
+				],
+			},
+			$context: Promise.resolve({
+				baseURL: "https://app.example.com/api/auth",
+				internalAdapter: internalAdapterStub,
+				options: {},
+				getPlugin: () => null,
+			}),
+		};
+
+		await requireMcpAuth(dpopAuth, async () => Response.json({ ok: true }), {
+			resource: "https://app.example.com/mcp",
+		})(
+			new Request("https://app.example.com/mcp", {
+				headers: { Authorization: "DPoP access-token" },
+			}),
+		);
+		expect(verifyAccessTokenRequest).toHaveBeenLastCalledWith(
+			expect.anything(),
+			expect.objectContaining({
+				dpop: expect.objectContaining({ required: true }),
+			}),
+		);
+
+		await requireMcpAuth(dpopAuth, async () => Response.json({ ok: true }), {
+			resource: "https://app.example.com/mcp",
+			dpop: { required: false },
+		})(
+			new Request("https://app.example.com/mcp", {
+				headers: { Authorization: "Bearer access-token" },
+			}),
+		);
+		expect(verifyAccessTokenRequest).toHaveBeenLastCalledWith(
+			expect.anything(),
+			expect.objectContaining({
+				dpop: expect.objectContaining({ required: false }),
+			}),
+		);
+	});
+
 	it("derives the challenge scope hint from enforced scopes when no hint is set", async () => {
 		verifyAccessTokenRequest.mockRejectedValue(
 			new APIError("UNAUTHORIZED", {

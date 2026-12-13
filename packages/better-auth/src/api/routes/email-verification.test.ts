@@ -724,6 +724,41 @@ describe("Email Verification - Timing-safe unauthenticated path", () => {
 		const elapsed = Date.now() - start;
 		expect(elapsed).toBeGreaterThanOrEqual(450);
 	});
+
+	it("rejects malformed callbackURL identically before branching on user existence", async () => {
+		const mockSendEmail = vi.fn();
+		const { auth, testUser } = await getTestInstance({
+			emailAndPassword: {
+				enabled: true,
+				requireEmailVerification: true,
+			},
+			emailVerification: {
+				sendVerificationEmail: mockSendEmail,
+			},
+		});
+		mockSendEmail.mockClear();
+		const malformedCallback = "/verify?\uD800";
+
+		const existingErr = await auth.api
+			.sendVerificationEmail({
+				body: { email: testUser.email, callbackURL: malformedCallback },
+			})
+			.catch((e) => e);
+		const missingErr = await auth.api
+			.sendVerificationEmail({
+				body: {
+					email: "missing-verify-surrogate@example.com",
+					callbackURL: malformedCallback,
+				},
+			})
+			.catch((e) => e);
+
+		expect(existingErr?.statusCode).toBe(400);
+		expect(missingErr?.statusCode).toBe(400);
+		expect(existingErr?.body?.code).toBe("INVALID_CALLBACK_URL");
+		expect(missingErr?.body?.code).toBe("INVALID_CALLBACK_URL");
+		expect(mockSendEmail).not.toHaveBeenCalled();
+	});
 });
 
 describe("Email Verification Secondary Storage", async () => {

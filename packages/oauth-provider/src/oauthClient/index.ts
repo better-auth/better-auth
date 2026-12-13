@@ -1,4 +1,8 @@
-import { createAuthEndpoint, sessionMiddleware } from "better-auth/api";
+import {
+	createAuthEndpoint,
+	sensitiveSessionMiddleware,
+	sessionMiddleware,
+} from "better-auth/api";
 import * as z from "zod";
 import { publicSessionMiddleware } from "../middleware";
 import { createOAuthEndpoint } from "../oauth-endpoint";
@@ -236,7 +240,7 @@ export const createOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/create-client",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			body: z.object({
 				redirect_uris: z.array(RedirectUriSyntaxSchema).min(1).optional(),
 				scope: z.string().optional(),
@@ -421,7 +425,7 @@ export const getOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/get-client",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			query: z.object({
 				client_id: z.string(),
 			}),
@@ -484,7 +488,7 @@ export const getOAuthClients = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/get-clients",
 		{
 			method: "GET",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			metadata: {
 				openapi: {
 					description:
@@ -559,7 +563,7 @@ export const updateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/update-client",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			body: z.object({
 				client_id: z.string(),
 				update: z.object({
@@ -603,7 +607,7 @@ export const rotateClientSecret = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/client/rotate-secret",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			body: z.object({
 				client_id: z.string(),
 			}),
@@ -656,7 +660,7 @@ export const deleteOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 		"/oauth2/delete-client",
 		{
 			method: "POST",
-			use: [sessionMiddleware],
+			use: [sensitiveSessionMiddleware],
 			body: z.object({
 				client_id: z.string(),
 			}),

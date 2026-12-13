@@ -66,6 +66,34 @@ test("Redis secondary storage integration", async (t) => {
 		mswServer.resetHandlers();
 	});
 
+	await t.test("compares and sets a value atomically", async (t) => {
+		const keyPrefix = `${id}|`;
+		const storage = redisStorage({ client: redisClient, keyPrefix });
+		const key = "compare-and-set";
+		const redisKey = `${keyPrefix}${key}`;
+
+		t.assert.equal(await storage.compareAndSet(key, null, "first", 60), true);
+		t.assert.equal(await storage.compareAndSet(key, null, "other", 60), false);
+		t.assert.equal(
+			await storage.compareAndSet(key, "stale", "other", 60),
+			false,
+		);
+		t.assert.equal(await storage.get(key), "first");
+		const ttl = await redisClient.ttl(redisKey);
+		t.assert.ok(ttl > 0 && ttl <= 60);
+
+		t.assert.equal(await storage.compareAndSet(key, "first", "second"), true);
+		t.assert.equal(await storage.get(key), "second");
+		t.assert.equal(await redisClient.ttl(redisKey), -1);
+
+		const results = await Promise.all(
+			Array.from({ length: 10 }, (_, i) =>
+				storage.compareAndSet(key, "second", `racer-${i}`, 60),
+			),
+		);
+		t.assert.equal(results.filter(Boolean).length, 1);
+	});
+
 	await t.test(
 		"should store session data in Redis after email signup",
 		async (t: TestContext) => {

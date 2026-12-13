@@ -1,5 +1,6 @@
 import type { SecretConfig } from "@better-auth/core";
 import type { createLogger } from "@better-auth/core/env";
+import { isProduction } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import { DEFAULT_SECRET } from "../utils/constants";
 
@@ -25,8 +26,12 @@ export function parseSecretsEnv(
 				`Invalid BETTER_AUTH_SECRETS entry at position ${index + 1}. Expected format: "<version>:<secret>"`,
 			);
 		}
-		const version = parseInt(entry.slice(0, colonIdx), 10);
-		if (!Number.isInteger(version) || version < 0) {
+		const rawVersion = entry.slice(0, colonIdx).trim();
+		const version = Number(rawVersion);
+		if (
+			!/^(?:0|[1-9]\d*)$/.test(rawVersion) ||
+			!Number.isSafeInteger(version)
+		) {
 			throw new BetterAuthError(
 				`Invalid version in BETTER_AUTH_SECRETS entry at position ${index + 1}. Version must be a non-negative integer.`,
 			);
@@ -53,11 +58,11 @@ export function validateSecretsArray(
 	}
 	const seen = new Set<number>();
 	for (const s of secrets) {
-		const version = parseInt(String(s.version), 10);
+		const rawVersion = String(s.version).trim();
+		const version = Number(rawVersion);
 		if (
-			!Number.isInteger(version) ||
-			version < 0 ||
-			String(version) !== String(s.version).trim()
+			!/^(?:0|[1-9]\d*)$/.test(rawVersion) ||
+			!Number.isSafeInteger(version)
 		) {
 			throw new BetterAuthError(
 				`Invalid version ${s.version} in \`secrets\`. Version must be a non-negative integer.`,
@@ -66,6 +71,11 @@ export function validateSecretsArray(
 		if (!s.value) {
 			throw new BetterAuthError(
 				`Empty secret value for version ${version} in \`secrets\`.`,
+			);
+		}
+		if (isProduction && s.value === DEFAULT_SECRET) {
+			throw new BetterAuthError(
+				`You are using the default secret for version ${version}. Replace it in \`secrets\` or \`BETTER_AUTH_SECRETS\`.`,
 			);
 		}
 		if (seen.has(version)) {

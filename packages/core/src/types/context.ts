@@ -109,6 +109,51 @@ export type CookieCacheSigner = {
 	} | null>;
 };
 
+export type UserWriteOptions = {
+	/**
+	 * Runs after every `before` database hook has merged its changes and
+	 * immediately before the user row is written. Throwing aborts the write;
+	 * returning an object replaces the write payload with the normalized data.
+	 */
+	validateWrite?:
+		| ((
+				data: Record<string, unknown>,
+		  ) =>
+				| Record<string, unknown>
+				| void
+				| Promise<Record<string, unknown> | void>)
+		| undefined;
+};
+
+/**
+ * The outcome of `InternalAdapter.verifyVerificationValue`.
+ *
+ * - `"verified"`: the guess matched.
+ * - `"invalid"`: the guess did not match, or the stored code was expired and
+ *   either had no remaining attempts or did not match.
+ * - `"missing"`: no code is stored.
+ * - `"expired"`: the guess matched a stored code that had expired (with
+ *   remaining attempt budget).
+ * - `"exhausted"`: every allowed attempt was used. The code stays stored, so
+ *   later attempts are refused until it expires or is replaced.
+ * - `"superseded"`: another request consumed or replaced the code during
+ *   this attempt, or a `verification.delete.before` database hook blocked
+ *   consuming it.
+ * - `"vetoed"`: a `verification.update.before` database hook blocked
+ *   counting the attempt or returning it.
+ */
+export type VerificationAttemptResult =
+	| { status: "verified"; verification: Verification }
+	| {
+			status:
+				| "invalid"
+				| "missing"
+				| "expired"
+				| "exhausted"
+				| "superseded"
+				| "vetoed";
+	  };
+
 export interface InternalAdapter<
 	_Options extends BetterAuthOptions = BetterAuthOptions,
 > {
@@ -127,6 +172,7 @@ export interface InternalAdapter<
 		 * runs the `user.validateUserInfo` gate.
 		 */
 		source: UserProvisioningSource,
+		options?: UserWriteOptions | undefined,
 	): Promise<T & User>;
 
 	createAccount<T extends Record<string, any>>(
@@ -159,12 +205,11 @@ export interface InternalAdapter<
 		storageOptions?:
 			| {
 					/**
-					 * Write the secondary-storage copy only after the current
-					 * transaction commits, so a rollback can't leave it cached.
-					 * Ignored when secondary storage is the session store
-					 * (`storeSessionInDatabase` off or `preserveSessionInDatabase`
-					 * on): the write then stays inside the transaction so a failure
-					 * rolls it back.
+					 * Inside a transaction, the secondary-storage copy is always
+					 * published after commit, so a rollback can't leave it cached.
+					 * This option also makes a failed copy non-fatal when the
+					 * database can serve the session (`storeSessionInDatabase` on
+					 * and `preserveSessionInDatabase` off).
 					 */
 					deferSecondaryStorageWrites?: boolean | undefined;
 			  }
@@ -239,6 +284,7 @@ export interface InternalAdapter<
 	updateUser<T extends Record<string, any>>(
 		userId: string,
 		data: Partial<User> & Record<string, any>,
+		options?: UserWriteOptions | undefined,
 	): Promise<User & T>;
 
 	updateUserByEmail<T extends Record<string, any>>(
@@ -289,6 +335,44 @@ export interface InternalAdapter<
 	consumeVerificationValue(identifier: string): Promise<Verification | null>;
 
 	/**
+	 * Check a guess against the single-use code stored under `identifier`,
+	 * such as a one-time password, counting the attempt before the guess is
+	 * compared.
+	 *
+	 * The stored value is the code followed by `:<attempts>`. A guess is
+	 * compared only once it has claimed one of `allowedAttempts`, so
+	 * concurrent guesses can never compare more often than that. A wrong guess
+	 * leaves the code stored with the attempt counted. By default, a matching
+	 * guess consumes the code, so exactly one concurrent caller receives
+	 * `"verified"`. With `keep`, a matching guess leaves the code stored and
+	 * returns its attempt, so a follow-up call can use the code, and several
+	 * concurrent matching calls can each receive `"verified"`.
+	 *
+	 * With secondary storage only, attempts are counted beside the stored
+	 * value rather than in it, so callers must not rewrite an existing code's
+	 * value or expiry. Secondary storage has no conditional delete, so a code
+	 * stored between a matching guess's last read and its consume is removed
+	 * as well, and that guess receives `"superseded"`.
+	 */
+	verifyVerificationValue(
+		identifier: string,
+		options: {
+			allowedAttempts: number;
+			/**
+			 * Compare the guess with the stored code, which excludes the attempt
+			 * count.
+			 */
+			matches: (storedCode: string) => Awaitable<boolean>;
+			/**
+			 * Leave a matching code stored for a follow-up call.
+			 *
+			 * @default false
+			 */
+			keep?: boolean | undefined;
+		},
+	): Promise<VerificationAttemptResult>;
+
+	/**
 	 * First-writer-wins create keyed by a deterministic primary key derived from
 	 * `identifier`. Returns `true` when this caller created the row and `false`
 	 * when a row for the same identifier already existed.
@@ -299,6 +383,12 @@ export interface InternalAdapter<
 	 * wins. The database path is atomic via the primary key. Secondary-storage-only
 	 * verification is not supported for reservation and runtime implementations
 	 * should fail closed unless verification is backed by the database.
+	 *
+	 * The marker commits outside any transaction opened with
+	 * `runWithTransaction`, so a rollback of the caller's work does not release
+	 * it. Reserve before opening a transaction: on a store with a single
+	 * connection, a reservation inside a transaction waits for the connection
+	 * that transaction holds.
 	 */
 	reserveVerificationValue(data: {
 		identifier: string;
@@ -375,7 +465,13 @@ export type AuthContext<Options extends BetterAuthOptions = BetterAuthOptions> =
 	PluginContext<Options> &
 		InfoContext & {
 			options: Options;
+			/** @internal */
+			baseURLSource: "configured" | "dynamic-allowed" | "inferred";
 			trustedOrigins: string[];
+			/** @internal */
+			configuredTrustedOrigins: string[];
+			/** @internal Checks origins authorized by configuration. */
+			isConfiguredTrustedOrigin: (url: string) => boolean;
 			/**
 			 * Resolved list of trusted providers for account linking.
 			 * Populated from "account.accountLinking.trustedProviders" (supports static array or async function).

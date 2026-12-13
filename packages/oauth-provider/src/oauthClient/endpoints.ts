@@ -1,8 +1,12 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { APIError, getSessionFromCtx } from "better-auth/api";
+import { findAllPages } from "@better-auth/core/db/internal";
+import { APIError } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
-import { assertValidClientJwks } from "../client-jwks";
+import {
+	assertValidClientJwks,
+	getAssertionSigningAlgorithms,
+} from "../client-jwks";
 import { getEndpointUrl } from "../dpop";
 import type { OAuthClientRegistrationMetadata } from "../register";
 import { checkOAuthClient, oauthToSchema, schemaToOAuth } from "../register";
@@ -20,7 +24,11 @@ import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
 } from "./client-credentials";
-import { assertClientPrivileges } from "./privileges";
+import {
+	assertClientPrivileges,
+	ownsClient,
+	resolveClientSessionAuthority,
+} from "./privileges";
 
 type OAuthClientUpdate = Omit<
 	OAuthClientRegistrationMetadata,
@@ -34,9 +42,12 @@ export async function getClientEndpoint(
 	ctx: GenericEndpointContext & { query: { client_id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
-	await assertClientPrivileges(ctx, session, opts, "read", ctx.query.client_id);
-	if (!session) throw new APIError("UNAUTHORIZED");
+	const authority = await resolveClientSessionAuthority(
+		ctx,
+		opts,
+		"read",
+		ctx.query.client_id,
+	);
 
 	const client = await getClient(ctx, opts, ctx.query.client_id);
 	if (!client) {
@@ -46,12 +57,7 @@ export async function getClientEndpoint(
 		});
 	}
 
-	if (client.userId) {
-		if (client.userId !== session.user.id) throw new APIError("UNAUTHORIZED");
-	} else if (client.referenceId && opts.clientReference) {
-		if (client.referenceId !== (await opts.clientReference(session)))
-			throw new APIError("UNAUTHORIZED");
-	} else {
+	if (!(await ownsClient(opts, authority, client))) {
 		throw new APIError("UNAUTHORIZED");
 	}
 
@@ -100,40 +106,46 @@ export async function getClientsEndpoint(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
-	await assertClientPrivileges(ctx, session, opts, "list");
-	if (!session) throw new APIError("UNAUTHORIZED");
+	const authority = await resolveClientSessionAuthority(ctx, opts, "list");
 
-	const referenceId = await opts.clientReference?.(session);
+	const referenceId = await authority.getReferenceId();
 	if (referenceId) {
-		const dbClients = await ctx.context.adapter
-			.findMany<SchemaClient<Scope[]>>({
+		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
+			ctx.context.adapter,
+			{
 				model: "oauthClient",
 				where: [{ field: "referenceId", value: referenceId }],
-			})
-			.then((res) => {
-				if (!res) return null;
-				return res.map((v) => {
-					const res = schemaToOAuth(v);
-					res.client_secret = undefined;
-					return res;
-				});
+			},
+			{
+				defaultPageSize:
+					ctx.context.options.advanced?.database?.defaultFindManyLimit,
+			},
+		).then((res) => {
+			return res.map((v) => {
+				const res = schemaToOAuth(v);
+				res.client_secret = undefined;
+				return res;
 			});
+		});
 		return dbClients;
-	} else if (session.user.id) {
-		const dbClients = await ctx.context.adapter
-			.findMany<SchemaClient<Scope[]>>({
+	} else if (authority.session.user.id) {
+		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
+			ctx.context.adapter,
+			{
 				model: "oauthClient",
-				where: [{ field: "userId", value: session.user.id }],
-			})
-			.then((res) => {
-				if (!res) return null;
-				return res.map((v) => {
-					const res = schemaToOAuth(v);
-					res.client_secret = undefined;
-					return res;
-				});
+				where: [{ field: "userId", value: authority.session.user.id }],
+			},
+			{
+				defaultPageSize:
+					ctx.context.options.advanced?.database?.defaultFindManyLimit,
+			},
+		).then((res) => {
+			return res.map((v) => {
+				const res = schemaToOAuth(v);
+				res.client_secret = undefined;
+				return res;
 			});
+		});
 		return dbClients;
 	} else {
 		throw new APIError("BAD_REQUEST", {
@@ -146,15 +158,12 @@ export async function deleteClientEndpoint(
 	ctx: GenericEndpointContext & { body: { client_id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
-	await assertClientPrivileges(
+	const authority = await resolveClientSessionAuthority(
 		ctx,
-		session,
 		opts,
 		"delete",
 		ctx.body.client_id,
 	);
-	if (!session) throw new APIError("UNAUTHORIZED");
 
 	const clientId = ctx.body.client_id;
 	assertNotTrustedClient(opts, clientId);
@@ -167,12 +176,7 @@ export async function deleteClientEndpoint(
 		});
 	}
 
-	if (client.userId) {
-		if (client.userId !== session.user.id) throw new APIError("UNAUTHORIZED");
-	} else if (client.referenceId && opts.clientReference) {
-		if (client.referenceId !== (await opts.clientReference(session)))
-			throw new APIError("UNAUTHORIZED");
-	} else {
+	if (!(await ownsClient(opts, authority, client))) {
 		throw new APIError("UNAUTHORIZED");
 	}
 
@@ -219,15 +223,12 @@ export async function updateClientEndpoint(
 ): Promise<
 	OAuthClientAdministrativeResponse | OAuthClientRegistrationResponse
 > {
-	const session = await getSessionFromCtx(ctx);
-	await assertClientPrivileges(
+	const authority = await resolveClientSessionAuthority(
 		ctx,
-		session,
 		opts,
 		"update",
 		ctx.body.client_id,
 	);
-	if (!session) throw new APIError("UNAUTHORIZED");
 
 	const clientId = ctx.body.client_id;
 	assertNotTrustedClient(opts, clientId);
@@ -242,26 +243,23 @@ export async function updateClientEndpoint(
 
 	const { client_credentials_scopes: rawClientCredentialsScopes, ...updates } =
 		ctx.body.update;
-	const ownsClient = client.userId
-		? client.userId === session.user.id
-		: client.referenceId && opts.clientReference
-			? client.referenceId === (await opts.clientReference(session))
-			: false;
+	const isOwner = await ownsClient(opts, authority, client);
 	const isCrossOwnerScopeConfiguration =
-		!ownsClient &&
+		!isOwner &&
 		settings?.admin &&
 		rawClientCredentialsScopes !== undefined &&
 		Object.keys(updates).length === 0;
-	if (!ownsClient && !isCrossOwnerScopeConfiguration) {
+	if (!isOwner && !isCrossOwnerScopeConfiguration) {
 		throw new APIError("UNAUTHORIZED");
 	}
 	if (isCrossOwnerScopeConfiguration) {
 		await assertClientPrivileges(
 			ctx,
-			session,
+			authority.session,
 			opts,
 			"configure-client-credentials-scopes",
 			clientId,
+			authority.headers,
 		);
 	}
 
@@ -300,13 +298,24 @@ export async function updateClientEndpoint(
 		if (clientCredentialsScopes.length > 0 && !isCrossOwnerScopeConfiguration) {
 			await assertClientPrivileges(
 				ctx,
-				session,
+				authority.session,
 				opts,
 				"configure-client-credentials-scopes",
 				clientId,
+				authority.headers,
 			);
 		}
 	}
+
+	const redirectUrisChanged =
+		updates.redirect_uris !== undefined &&
+		(updates.redirect_uris.length !== (client.redirectUris?.length ?? 0) ||
+			updates.redirect_uris.some(
+				(uri: string, index: number) => uri !== client.redirectUris?.[index],
+			));
+	const subjectTypeChanged =
+		updates.subject_type !== undefined &&
+		updates.subject_type !== client.subjectType;
 
 	// A discovered client is checked against the rules it registered under, so
 	// its jwks_uri may stay on its client_id origin or one its discovery allows.
@@ -322,6 +331,12 @@ export async function updateClientEndpoint(
 				? "clientMetadataDocument"
 				: undefined,
 			clientDiscoveryId: client.clientDiscoveryId ?? undefined,
+			// Updates cannot change jwks or the auth method, so the stored keys
+			// keep working even after assertionSigningAlgorithms narrows.
+			checkKeyAlgorithms: false,
+			// Grandfather existing pairwise clients on unrelated updates (including
+			// full-object updates that preserve redirect_uris and subject_type).
+			checkPairwiseSectorHost: redirectUrisChanged || subjectTypeChanged,
 		},
 	);
 
@@ -401,15 +416,12 @@ export async function rotateClientSecretEndpoint(
 	ctx: GenericEndpointContext & { body: { client_id: string } },
 	opts: OAuthOptions<Scope[]>,
 ) {
-	const session = await getSessionFromCtx(ctx);
-	await assertClientPrivileges(
+	const authority = await resolveClientSessionAuthority(
 		ctx,
-		session,
 		opts,
 		"rotate",
 		ctx.body.client_id,
 	);
-	if (!session) throw new APIError("UNAUTHORIZED");
 
 	const clientId = ctx.body.client_id;
 	assertNotTrustedClient(opts, clientId);
@@ -422,12 +434,7 @@ export async function rotateClientSecretEndpoint(
 		});
 	}
 
-	if (client.userId) {
-		if (client.userId !== session.user.id) throw new APIError("UNAUTHORIZED");
-	} else if (client.referenceId && opts.clientReference) {
-		if (client.referenceId !== (await opts.clientReference(session)))
-			throw new APIError("UNAUTHORIZED");
-	} else {
+	if (!(await ownsClient(opts, authority, client))) {
 		throw new APIError("UNAUTHORIZED");
 	}
 
@@ -497,7 +504,7 @@ export async function rotateClientKeysEndpoint(
 		});
 	}
 	const { body } = ctx;
-	assertValidClientJwks(body.jwks);
+	assertValidClientJwks(body.jwks, getAssertionSigningAlgorithms(opts));
 
 	const { client } = await verifyClientAssertion(
 		ctx,

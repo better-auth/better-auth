@@ -10,8 +10,10 @@ import type { JSONWebKeySet } from "jose";
 import {
 	createLocalJWKSet,
 	decodeJwt,
+	decodeProtectedHeader,
 	exportJWK,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
 	SignJWT,
 } from "jose";
@@ -68,6 +70,30 @@ describe("jwt", async () => {
 		});
 
 		expect(token.length).toBeGreaterThan(10);
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+	 */
+	it("sets no-store cache headers on GET /token but leaves /jwks cacheable", async () => {
+		const tokenRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/token", {
+				headers: { cookie: headers.get("cookie") || "" },
+			}),
+		);
+
+		expect(tokenRes.status).toBe(200);
+		const tokenBody = (await tokenRes.json()) as { token?: string };
+		expect(tokenBody.token?.split(".")).toHaveLength(3);
+		expect(tokenRes.headers.get("cache-control")).toBe("no-store");
+		expect(tokenRes.headers.get("pragma")).toBe("no-cache");
+
+		const jwksRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/jwks"),
+		);
+		expect(jwksRes.status).toBe(200);
+		expect(jwksRes.headers.get("cache-control")).toBeNull();
+		expect(jwksRes.headers.get("pragma")).toBeNull();
 	});
 
 	it("does not issue a token for an expired session", async () => {
@@ -255,6 +281,17 @@ describe("jwt", async () => {
 		},
 		{
 			keyPairConfig: {
+				alg: "Ed25519",
+			},
+			expectedOutcome: {
+				ec: "OKP",
+				length: 43,
+				crv: "Ed25519",
+				alg: "Ed25519",
+			},
+		},
+		{
+			keyPairConfig: {
 				alg: "ES256",
 			},
 			expectedOutcome: {
@@ -286,13 +323,18 @@ describe("jwt", async () => {
 				alg: "ES512",
 			},
 		},
+		/**
+		 * `n` lengths are the base64url form of a 3072-bit modulus.
+		 *
+		 * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+		 */
 		{
 			keyPairConfig: {
 				alg: "PS256",
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "PS256",
 			},
 		},
@@ -302,7 +344,7 @@ describe("jwt", async () => {
 			},
 			expectedOutcome: {
 				ec: "RSA",
-				length: 342,
+				length: 512,
 				alg: "RS256",
 			},
 		},
@@ -491,6 +533,9 @@ describe.for([
 	{
 		alg: "EdDSA",
 		crv: "Ed25519",
+	},
+	{
+		alg: "Ed25519",
 	},
 	{
 		alg: "ES256",
@@ -1164,13 +1209,16 @@ describe("jwt - signing algorithm comes from the key", async () => {
 		if (!token) {
 			throw new Error("Cookie-cache JWT not found");
 		}
+		// The stored RSA key signs RS256, so a PS256 header must not be honored.
+		const { alg: _, ...rsaPrivateJwk } = await exportJWK(rsaKey.privateKey);
+		const pssKey = await importJWK(rsaPrivateJwk, "PS256");
 		const headerSigned = await new SignJWT(decodeJwt(token))
 			.setProtectedHeader({
-				alg: "RS256",
+				alg: "PS256",
 				kid: "rsa-key-without-alg",
 				typ: SESSION_COOKIE_JWT_TYPE,
 			})
-			.sign(rsaKey.privateKey);
+			.sign(pssKey);
 		const ctx = { context: await auth.$context } as GenericEndpointContext;
 		const signer = createCookieCacheSigner(jwtOptions);
 
@@ -1206,6 +1254,70 @@ describe("jwt - JWKS output", async () => {
 			alg: "EdDSA",
 			crv: "Ed25519",
 		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11348
+ * @see https://www.rfc-editor.org/rfc/rfc9864.html
+ */
+describe("jwt - fully specified Ed25519 algorithm", async () => {
+	const { auth } = await getTestInstance({
+		plugins: [
+			jwt({
+				jwks: {
+					keyPairConfig: { alg: "Ed25519" },
+					disablePrivateKeyEncryption: true,
+				},
+			}),
+		],
+	});
+
+	it("signs with alg Ed25519 and publishes an Ed25519 key", async () => {
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+		const jwks = await auth.api.getJwks();
+
+		expect(jwks.keys).toHaveLength(1);
+		expect(jwks.keys[0]).toMatchObject({
+			alg: "Ed25519",
+			kty: "OKP",
+			crv: "Ed25519",
+		});
+		const { protectedHeader } = await jwtVerify(
+			token,
+			createLocalJWKSet(jwks),
+			{ algorithms: ["Ed25519"] },
+		);
+		expect(protectedHeader).toMatchObject({
+			alg: "Ed25519",
+			kid: jwks.keys[0]!.kid,
+		});
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "u1" } });
+	});
+
+	it("verifyJWT rejects an EdDSA-labelled token signed by an Ed25519 key", async () => {
+		const { token } = await auth.api.signJWT({
+			body: { payload: { sub: "u1" } },
+		});
+		const kid = decodeProtectedHeader(token).kid!;
+		const ctx = await auth.$context;
+		const stored = await ctx.adapter.findOne<Jwk>({
+			model: "jwks",
+			where: [{ field: "id", value: kid }],
+		});
+		const privateKey = await importJWK(JSON.parse(stored!.privateKey), "EdDSA");
+		const relabeled = await new SignJWT(decodeJwt(token))
+			.setProtectedHeader({ alg: "EdDSA", kid })
+			.sign(privateKey);
+
+		expect(stored?.alg).toBe("Ed25519");
+		await expect(
+			auth.api.verifyJWT({ body: { token: relabeled } }),
+		).resolves.toEqual({ payload: null });
 	});
 });
 
@@ -1290,4 +1402,22 @@ describe("jwt - unresolved issuer and audience", async () => {
 			expect.stringContaining("verifying a JWT without checking its issuer"),
 		);
 	});
+});
+
+/**
+ * @see https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf
+ */
+it.each<[JWKOptions, number]>([
+	[{ alg: "RS256" }, 3072],
+	[{ alg: "PS256", modulusLength: undefined }, 3072],
+	[{ alg: "RS256", modulusLength: 2048 }, 2048],
+])("generates %o with a %i-bit modulus", async (keyPairConfig, bits) => {
+	const { publicWebKey } = await generateExportedKeyPair({
+		jwks: {
+			keyPairConfig,
+		},
+	});
+	expect(Buffer.from(publicWebKey.n ?? "", "base64url").byteLength * 8).toBe(
+		bits,
+	);
 });
