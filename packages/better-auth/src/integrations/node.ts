@@ -9,7 +9,25 @@ export const toNodeHandler = (
 		  }
 		| Auth["handler"],
 ) => {
-	return "handler" in auth ? toNode(auth.handler) : toNode(auth);
+	const handler = "handler" in auth ? auth.handler : auth;
+	return toNode(async (request) => {
+		const response = await handler(request);
+		if (response.status === 413 && request.body && !request.body.locked) {
+			// Ending the response mid-upload can stall a backpressured Node client.
+			// Give pending writes a second to finish before closing the connection.
+			try {
+				await request.body.pipeTo(new WritableStream(), {
+					signal: AbortSignal.timeout(1_000),
+					preventCancel: true,
+				});
+			} catch {
+				const closing = new Response(response.body, response);
+				closing.headers.set("connection", "close");
+				return closing;
+			}
+		}
+		return response;
+	});
 };
 
 export function fromNodeHeaders(nodeHeaders: IncomingHttpHeaders): Headers {
