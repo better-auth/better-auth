@@ -675,6 +675,8 @@ jwt({
 })
 ```
 
+`createJwk` must return the new key with an `id` and with `privateKey` exactly as it was passed in `data`: Better Auth's encrypted form by default, or the plain JWK JSON when [`disablePrivateKeyEncryption`](#disable-private-key-encryption) is `true`. The plugin signs the first token with the returned key right away, so it fails if `privateKey` comes back in another form, such as the value your store encrypted itself. `getJwks` must return keys in that same form. If your store encrypts private keys on its own, decrypt them before you return them from either function.
+
 When a verifier in the same process reads the keys, `getJwks` receives the request being verified in `ctx.request` and `ctx.headers`. That applies to introspection, revocation, end-session, and `requireMcpAuth`. `oauthProviderResourceClient(auth)` does not pass its request to `getJwks`, so there `ctx` carries only the auth context in `ctx.context`.
 
 Because `getJwks` can return different keys for each request, such as per tenant, these verifiers do not cache its result. They call it on every verification, so cache inside your store if reads are expensive. Keep any such cache keyed by whatever your store selects keys by.

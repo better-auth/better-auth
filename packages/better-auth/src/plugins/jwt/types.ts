@@ -201,7 +201,8 @@ export interface JwtOptions {
 		 * This will override the default getJwks from the database
 		 *
 		 * @param ctx - The context of the request
-		 * @returns The JWKS
+		 * @returns The JWKS, with each `privateKey` in the same form
+		 * `createJwk` received it
 		 */
 		getJwks?: (
 			ctx: GenericEndpointContext,
@@ -213,7 +214,10 @@ export interface JwtOptions {
 		 * This will override the default createJwk from the database
 		 *
 		 * @param data - The key to create
-		 * @returns The created key
+		 * @param ctx - The context of the request
+		 * @returns The created key, with `privateKey` exactly as it was
+		 * passed in `data`. The plugin signs with the returned key right
+		 * away, so do not return a value your store encrypted itself.
 		 */
 		createJwk?: (
 			data: Omit<Jwk, "id">,
