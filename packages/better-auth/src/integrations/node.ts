@@ -12,7 +12,7 @@ export const toNodeHandler = (
 	const handler = "handler" in auth ? auth.handler : auth;
 	return toNode(async (request) => {
 		const response = await handler(request);
-		if (response.status === 413 && request.body && !request.body.locked) {
+		if (response.status === 413 && request.body) {
 			// Ending the response mid-upload can stall a backpressured Node client.
 			// Give pending writes a second to finish before closing the connection.
 			try {
@@ -21,6 +21,7 @@ export const toNodeHandler = (
 					preventCancel: true,
 				});
 			} catch {
+				// A locked, stalled, or errored stream cannot be drained for reuse.
 				const closing = new Response(response.body, response);
 				closing.headers.set("connection", "close");
 				return closing;
