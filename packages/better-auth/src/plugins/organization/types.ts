@@ -571,9 +571,11 @@ export interface OrganizationOptions {
 				 */
 
 				/**
-				 * A callback that runs before an invitation is created
+				 * A callback that runs before an invitation is created, and before a
+				 * pending invitation is resent with `resend: true`
 				 *
-				 * You can return a `data` object to override the default data.
+				 * You can return a `data` object to override the default data. On a
+				 * resend only `expiresAt` from it is used.
 				 *
 				 * @example
 				 * ```ts

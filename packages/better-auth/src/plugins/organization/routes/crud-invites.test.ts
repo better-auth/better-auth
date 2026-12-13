@@ -1,4 +1,5 @@
 import type { BetterAuthOptions, GenerateIdFn } from "@better-auth/core";
+import { APIError } from "@better-auth/core/error";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../../test-utils/test-instance";
 import { createAccessControl } from "../../access";
@@ -1537,6 +1538,139 @@ describe("creator-role invitations are limited to the creator role", async () =>
 			fetchOptions: { headers: ownerHeaders },
 		});
 		expect(byOwner.data?.id).toBe(ownerInvitationId);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13369
+ */
+describe("resending an invitation runs beforeCreateInvitation", async () => {
+	const INVITEE = "sam@acme.example";
+
+	async function setup(
+		beforeCreateInvitation: NonNullable<
+			NonNullable<
+				OrganizationOptions["organizationHooks"]
+			>["beforeCreateInvitation"]
+		>,
+	) {
+		const sendInvitationEmail = vi.fn(async () => {});
+		const hook = vi.fn(beforeCreateInvitation);
+		const helpers = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						sendInvitationEmail,
+						organizationHooks: { beforeCreateInvitation: hook },
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [organizationClient()] } },
+		);
+		const { client, signInWithTestUser } = helpers;
+		const { headers } = await signInWithTestUser();
+		const org = await client.organization.create({
+			name: "Acme",
+			slug: "acme-resend-hook",
+			fetchOptions: { headers },
+		});
+		const orgId = org.data!.id;
+		const invite = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE,
+			role: "member",
+			fetchOptions: { headers },
+		});
+		expect(invite.data?.id).toBeDefined();
+		hook.mockClear();
+		sendInvitationEmail.mockClear();
+		return {
+			...helpers,
+			headers,
+			orgId,
+			invitation: invite.data!,
+			hook,
+			sendInvitationEmail,
+		};
+	}
+
+	it("lets the hook refuse a resend before anything is written or sent", async () => {
+		let refuse = false;
+		const { client, db, headers, orgId, invitation, hook, sendInvitationEmail } =
+			await setup(async () => {
+				if (refuse) {
+					throw new APIError("FORBIDDEN", { message: "Refused by the app" });
+				}
+			});
+		refuse = true;
+
+		const resend = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE,
+			role: "member",
+			resend: true,
+			fetchOptions: { headers },
+		});
+
+		expect(resend.data).toBeNull();
+		expect(resend.error?.status).toBe(403);
+		expect(hook).toHaveBeenCalledOnce();
+		expect(sendInvitationEmail).not.toHaveBeenCalled();
+		const stored = await db.findOne<{ expiresAt: Date }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitation.id }],
+		});
+		expect(new Date(stored!.expiresAt).getTime()).toBe(
+			new Date(invitation.expiresAt).getTime(),
+		);
+	});
+
+	it("passes the pending invitation to the hook and resends when it allows", async () => {
+		const { client, headers, orgId, invitation, hook, sendInvitationEmail } =
+			await setup(async () => {});
+
+		const resend = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE,
+			role: "member",
+			resend: true,
+			fetchOptions: { headers },
+		});
+
+		expect(resend.data?.id).toBe(invitation.id);
+		expect(hook).toHaveBeenCalledOnce();
+		expect(hook.mock.calls[0]![0].invitation).toMatchObject({
+			email: INVITEE,
+			role: "member",
+			organizationId: orgId,
+		});
+		expect(sendInvitationEmail).toHaveBeenCalledOnce();
+	});
+
+	it("uses an expiresAt the hook returns", async () => {
+		const sevenDays = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7);
+		const { client, db, headers, orgId, invitation } = await setup(
+			async ({ invitation }) => ({
+				data: { ...invitation, expiresAt: sevenDays },
+			}),
+		);
+
+		const resend = await client.organization.inviteMember({
+			organizationId: orgId,
+			email: INVITEE,
+			role: "member",
+			resend: true,
+			fetchOptions: { headers },
+		});
+
+		expect(new Date(resend.data!.expiresAt).getTime()).toBe(
+			sevenDays.getTime(),
+		);
+		const stored = await db.findOne<{ expiresAt: Date }>({
+			model: "invitation",
+			where: [{ field: "id", value: invitation.id }],
+		});
+		expect(new Date(stored!.expiresAt).getTime()).toBe(sevenDays.getTime());
 	});
 });
 
