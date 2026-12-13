@@ -400,18 +400,18 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 					);
 				}
 
-				// Update the invitation's expiration date using the same logic as createInvitation
+				// Extend the expiration date using the same default as createInvitation
 				const defaultExpiration = 60 * 60 * 48; // 48 hours in seconds
 				let newExpiresAt = getDate(
 					ctx.context.orgOptions.invitationExpiresIn || defaultExpiration,
 					"sec",
 				);
 
-				// A resend extends the invitation and sends it again, so the hook
-				// that can refuse an invitation runs before anything is written.
-				// Only an `expiresAt` it returns applies: the rest already exists.
+				// The hook that can refuse an invitation also runs before a resend
+				// writes anything or sends the email again.
 				if (option?.organizationHooks?.beforeCreateInvitation) {
 					const existingTeamIds =
+						ctx.context.orgOptions.teams?.enabled &&
 						"teamId" in existingInvitation &&
 						typeof existingInvitation.teamId === "string" &&
 						existingInvitation.teamId
@@ -420,12 +420,12 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 					const response =
 						await option.organizationHooks.beforeCreateInvitation({
 							invitation: {
-								email: existingInvitation.email,
-								role: existingInvitation.role,
+								...existingInvitation,
 								organizationId,
 								teamIds: existingTeamIds,
 								inviterId: session.user.id,
 								teamId: existingTeamIds[0],
+								expiresAt: newExpiresAt,
 							},
 							inviter: session.user,
 							organization,

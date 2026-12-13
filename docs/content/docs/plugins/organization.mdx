@@ -926,9 +926,10 @@ To invite users to an organization, you can use the `invite` function provided b
     canceled.
   * If the user is already invited to the organization, unless `resend` is set
     to `true`, the invitation will not be sent again.
-  * When `resend` is `true`, `beforeCreateInvitation` runs before the pending
-    invitation's expiry is extended and the email is sent again. Throwing from
-    it refuses the resend, and only an `expiresAt` it returns is used.
+  * With `resend: true`, `beforeCreateInvitation` also runs and receives the
+    stored invitation, including its `id`. Throwing from it refuses the resend,
+    and only an `expiresAt` it returns is applied. `afterCreateInvitation` does
+    not run on a resend.
   * If `cancelPendingInvitationsOnReInvite` is set to `true`, the invitation will
     be canceled if the user is already invited to the organization and a new
     invitation is sent.
