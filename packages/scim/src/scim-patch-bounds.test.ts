@@ -368,8 +368,8 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 				const body =
 					JSON.stringify({ schemas: [SCIM_PATCH_SCHEMA], Operations: [] }) +
 					" ".repeat(1_048_576);
-				const users = `${server.url}/api/auth/scim/v2/Users`;
-				const response = await fetch(`${users}/example`, {
+				const usersURL = `${server.url}/api/auth/scim/v2/Users`;
+				const response = await fetch(`${usersURL}/example`, {
 					method: "PATCH",
 					headers: RW_HEADERS,
 					body: transfer === "declared" ? body : new Blob([body]).stream(),
@@ -377,9 +377,10 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 				} as RequestInit);
 				const error = await expectSCIMError(response, 413);
 				expect(error.detail).toContain("32 bytes");
+				expect(response.headers.get("connection")).toBe("keep-alive");
 				// Fetch can alternate between two pooled connections.
 				for (let i = 0; i < 2; i++) {
-					const next = await fetch(users, { headers: RW_HEADERS });
+					const next = await fetch(usersURL, { headers: RW_HEADERS });
 					expect(next.status).toBe(200);
 					expect(await next.json()).toMatchObject({ totalResults: 0 });
 				}
