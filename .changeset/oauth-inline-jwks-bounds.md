@@ -2,4 +2,6 @@
 "@better-auth/oauth-provider": patch
 ---
 
-Cap client `jwks` (both inline and fetched from `jwks_uri`) at 100 keys and 64 KiB serialized UTF-8 bytes across client registration, updates, key rotation, and assertion lookup, and return `400 invalid_client` instead of a 500 error when stored inline `jwks` JSON is malformed or over the limit. Existing clients with stored inline `jwks` exceeding 100 keys or 64 KiB will fail authentication with `400 invalid_client` until their stored key set is replaced or the client is recreated.
+Limit client key sets to 100 keys and 64 KiB of UTF-8 JSON, both for inline `jwks` and for keys fetched from `jwks_uri`. A malformed or oversized stored inline set now returns `400 invalid_client`.
+
+Reduce oversized inline sets before upgrading. An affected client cannot authenticate to rotate its keys, and the client update endpoints ignore `jwks`. After upgrading, migrate the stored set or recreate the registration.
