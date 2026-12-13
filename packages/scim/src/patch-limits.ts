@@ -96,10 +96,9 @@ export async function readBoundedSCIMRequestBody(
 	const contentLength = parseContentLength(
 		request.headers.get("content-length"),
 	);
+	// Stop reading at the limit. Cancelling the body can close the Node
+	// request socket before the SCIM 413 response is written.
 	if (contentLength !== undefined && contentLength > maxBytes) {
-		if (request.body) {
-			await request.body.cancel().catch(() => {});
-		}
 		throw payloadTooLargeError(maxBytes);
 	}
 
@@ -121,7 +120,6 @@ export async function readBoundedSCIMRequestBody(
 			if (!value || value.byteLength === 0) continue;
 			totalBytes += value.byteLength;
 			if (totalBytes > maxBytes) {
-				await reader.cancel().catch(() => {});
 				throw payloadTooLargeError(maxBytes);
 			}
 			chunks.push(value);
