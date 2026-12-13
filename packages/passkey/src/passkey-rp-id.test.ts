@@ -1,8 +1,10 @@
 import { getTestInstance } from "better-auth/test";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createAuthenticator } from "../test/webauthn";
-import type { PasskeyOptions } from ".";
+import type { DynamicPasskeyOptions, PasskeyOptions } from ".";
 import { PASSKEY_ERROR_CODES, passkey } from ".";
+import type { passkeyClient } from "./client";
+import type { PasskeyPluginOptions } from "./types";
 
 const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
 const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
@@ -19,7 +21,7 @@ const errorCode = (error: unknown) =>
  * RP ID hash check is exercised rather than mocked.
  */
 async function setup(
-	options: PasskeyOptions,
+	options: PasskeyPluginOptions,
 	{
 		coreOriginCheck,
 		log,
@@ -299,7 +301,7 @@ describe("passkey rpID function", () => {
 				? EXTENSION_ID
 				: "localhost",
 		allowedRPIDs: ["localhost", EXTENSION_ID],
-	} satisfies PasskeyOptions;
+	} satisfies DynamicPasskeyOptions;
 
 	it("serves a Chrome extension and a website from one server", async () => {
 		const { register, authenticate, user } = await setup(
@@ -487,31 +489,63 @@ describe("passkey rpID function", () => {
 		},
 	);
 
+	// The first three also fail type checking; the runtime check covers
+	// JavaScript callers and lists loaded at runtime.
 	it.for([
 		{
 			label: "an rpID function without allowedRPIDs",
-			options: { rpID: () => "localhost" },
+			// @ts-expect-error
+			create: () => passkey({ rpID: () => "localhost" }),
 		},
 		{
 			label: "allowedRPIDs without an rpID",
-			options: { allowedRPIDs: ["localhost"] },
+			// @ts-expect-error
+			create: () => passkey({ allowedRPIDs: ["localhost"] }),
 		},
 		{
 			label: "allowedRPIDs with a static rpID",
-			options: { rpID: "localhost", allowedRPIDs: ["localhost"] },
+			// @ts-expect-error
+			create: () => passkey({ rpID: "localhost", allowedRPIDs: ["localhost"] }),
 		},
 		{
 			label: "an empty allowedRPIDs",
-			options: { rpID: () => "localhost", allowedRPIDs: [] },
+			create: () => passkey({ rpID: () => "localhost", allowedRPIDs: [] }),
 		},
 		{
 			label: "an empty allowedRPIDs entry",
-			options: { rpID: () => "localhost", allowedRPIDs: ["localhost", ""] },
+			create: () =>
+				passkey({ rpID: () => "localhost", allowedRPIDs: ["localhost", ""] }),
 		},
-	] satisfies { label: string; options: PasskeyOptions }[])(
-		"throws at plugin creation for $label",
-		({ options }) => {
-			expect(() => passkey(options)).toThrow(/allowedRPIDs/);
-		},
-	);
+	])("throws at plugin creation for $label", ({ create }) => {
+		expect(create).toThrow(/allowedRPIDs/);
+	});
+
+	it("keeps PasskeyOptions a static configuration that reads rpID as a string", () => {
+		const options: PasskeyOptions = { rpID: "localhost" };
+		const getRelyingParty = (settings: PasskeyOptions): string =>
+			settings.rpID ?? "example.test";
+		expectTypeOf<PasskeyOptions["rpID"]>().toEqualTypeOf<string | undefined>();
+		type Server = ReturnType<typeof passkey>;
+		type InferredServer = ReturnType<
+			typeof passkeyClient
+		>["$InferServerPlugin"];
+		expectTypeOf<Server["options"]>().toEqualTypeOf<
+			PasskeyOptions | undefined
+		>();
+		expectTypeOf<InferredServer["options"]>().toEqualTypeOf<
+			Server["options"]
+		>();
+		expect(getRelyingParty(options)).toBe("localhost");
+		const withList = { ...options, allowedRPIDs: ["localhost"] };
+		expectTypeOf(withList).not.toExtend<PasskeyOptions>();
+		const configured = passkey(options);
+		expect(configured.options).toBe(options);
+		expectTypeOf(configured.options?.rpID).toEqualTypeOf<string | undefined>();
+		expectTypeOf(passkey().options?.rpID).toEqualTypeOf<string | undefined>();
+
+		const plugin = passkey(rpIDPerClient);
+		expectTypeOf(plugin.options).toEqualTypeOf<DynamicPasskeyOptions>();
+		expect(plugin.options?.rpID).toBe(rpIDPerClient.rpID);
+		expectTypeOf(plugin.options.rpID).toBeFunction();
+	});
 });
