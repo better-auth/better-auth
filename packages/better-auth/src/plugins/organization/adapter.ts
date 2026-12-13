@@ -1283,20 +1283,29 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			// Documented default when `membershipLimit` is omitted. A function
 			// limit is per user and is applied when members are added, so this
 			// read keeps the adapter page size unless `membersLimit` is passed.
+			// `membershipLimit || 100` on member and invitation writes treats a
+			// non-positive number as unset, so this read does the same.
 			const defaultMemberReadLimit = 100;
-			const memberReadLimit =
+			const explicitMembersLimit =
 				typeof membersLimit === "number" && Number.isFinite(membersLimit)
 					? membersLimit
+					: undefined;
+			const numericMembershipLimit =
+				typeof options?.membershipLimit === "number" &&
+				Number.isFinite(options.membershipLimit) &&
+				options.membershipLimit > 0
+					? options.membershipLimit
+					: undefined;
+			const memberReadLimit =
+				explicitMembersLimit !== undefined
+					? explicitMembersLimit
 					: typeof options?.membershipLimit === "function"
 						? undefined
-						: typeof options?.membershipLimit === "number" &&
-								Number.isFinite(options.membershipLimit)
-							? options.membershipLimit
-							: defaultMemberReadLimit;
-			// `0` must not be handed to the adapter. MongoDB skips `$limit` when
-			// the value is not positive, including with `joins: true`, and then
-			// loads every member.
-			const skipMembers = memberReadLimit === 0;
+						: (numericMembershipLimit ?? defaultMemberReadLimit);
+			// An explicit `0` must not be handed to the adapter. MongoDB skips
+			// `$limit` when the value is not positive, including with `joins: true`,
+			// and then loads every member.
+			const skipMembers = explicitMembersLimit === 0;
 			const result = await adapter.findOne<
 				InferOrganization<O, false> & {
 					invitation: InferInvitation<O, false>[];

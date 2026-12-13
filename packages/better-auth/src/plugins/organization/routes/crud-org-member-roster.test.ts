@@ -11,9 +11,41 @@ import { organization } from "../organization";
  * adapter page size instead, and a later user lookup could be smaller than
  * the member rows that were loaded.
  */
+type OrganizationSeedAuth = {
+	api: {
+		createOrganization: (input: {
+			body: { name: string; slug: string };
+			headers: Headers;
+		}) => Promise<{ id: string }>;
+	};
+	$context: Promise<{
+		internalAdapter: {
+			createUser: (
+				data: {
+					email: string;
+					name: string;
+					emailVerified: boolean;
+				},
+				source: { method: string },
+			) => Promise<{ id: string }>;
+		};
+		adapter: {
+			create: (data: {
+				model: string;
+				data: {
+					organizationId: string;
+					userId: string;
+					role: string;
+					createdAt: Date;
+				};
+			}) => Promise<unknown>;
+		};
+	}>;
+};
+
 describe("getFullOrganization member roster", () => {
 	async function seedMembers(
-		auth: Awaited<ReturnType<typeof getTestInstance>>["auth"],
+		auth: OrganizationSeedAuth,
 		headers: Headers,
 		slug: string,
 		extraMembers: number,
@@ -24,11 +56,14 @@ describe("getFullOrganization member roster", () => {
 		});
 		const ctx = await auth.$context;
 		for (let i = 0; i < extraMembers; i++) {
-			const user = await ctx.internalAdapter.createUser({
-				email: `${slug}-${i}@example.com`,
-				name: `${slug} ${i}`,
-				emailVerified: true,
-			});
+			const user = await ctx.internalAdapter.createUser(
+				{
+					email: `${slug}-${i}@example.com`,
+					name: `${slug} ${i}`,
+					emailVerified: true,
+				},
+				{ method: "email-password" },
+			);
 			await ctx.adapter.create({
 				model: "member",
 				data: {
@@ -90,6 +125,23 @@ describe("getFullOrganization member roster", () => {
 		});
 
 		expect(full?.members).toHaveLength(2);
+	});
+
+	it("treats a non-positive membershipLimit as the default of 100", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			advanced: { database: { defaultFindManyLimit: 2 } },
+			plugins: [organization({ membershipLimit: 0 })],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await seedMembers(auth, headers, "zero-membership-limit", 3);
+
+		const full = await auth.api.getFullOrganization({
+			query: { organizationId: org.id },
+			headers,
+		});
+
+		expect(full?.members).toHaveLength(4);
+		expect(full?.members.every((member) => member.user.email)).toBe(true);
 	});
 
 	it("returns no members when membersLimit is 0", async () => {
