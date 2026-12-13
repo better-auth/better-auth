@@ -576,8 +576,9 @@ export interface OrganizationOptions {
 				 *
 				 * You can return a `data` object to override the default data.
 				 *
-				 * On a resend, `invitation` is the stored invitation (with its `id`)
-				 * plus the new `expiresAt`, `inviterId` is the user resending it, and
+				 * On a resend, `invitation` is the stored invitation (with its `id`
+				 * and its `teamIds`, empty unless teams are enabled) plus the new
+				 * `expiresAt`, `inviterId` is the id of the user resending it, and
 				 * only `expiresAt` from the returned `data` is used.
 				 * `afterCreateInvitation` does not run on a resend.
 				 *
