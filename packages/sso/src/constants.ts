@@ -34,12 +34,6 @@ export const LOGOUT_REQUEST_KEY_PREFIX = "saml-logout-request:";
 export const DEFAULT_AUTHN_REQUEST_TTL_MS = 5 * 60 * 1000;
 
 /**
- * Default TTL for used assertion records (15 minutes).
- * This should match the maximum expected NotOnOrAfter window plus clock skew.
- */
-export const DEFAULT_ASSERTION_TTL_MS = 15 * 60 * 1000;
-
-/**
  * Default TTL for LogoutRequest records (5 minutes).
  * Should be sufficient for IdP to process and respond.
  */

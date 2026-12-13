@@ -97,6 +97,25 @@ export function configIdMatches(
 
 let lastChecked: Date | null = null;
 
+async function deleteExpiredApiKeys(ctx: AuthContext): Promise<void> {
+	lastChecked = new Date();
+	await ctx.adapter.deleteMany({
+		model: API_KEY_TABLE_NAME,
+		where: [
+			{
+				field: "expiresAt" satisfies keyof ApiKey,
+				operator: "lt",
+				value: new Date(),
+			},
+			{
+				field: "expiresAt",
+				operator: "ne",
+				value: null,
+			},
+		],
+	});
+}
+
 export async function deleteAllExpiredApiKeys(
 	ctx: AuthContext,
 	byPassLastCheckTime = false,
@@ -108,26 +127,11 @@ export async function deleteAllExpiredApiKeys(
 			return;
 		}
 	}
-	lastChecked = new Date();
-	await ctx.adapter
-		.deleteMany({
-			model: API_KEY_TABLE_NAME,
-			where: [
-				{
-					field: "expiresAt" satisfies keyof ApiKey,
-					operator: "lt",
-					value: new Date(),
-				},
-				{
-					field: "expiresAt",
-					operator: "ne",
-					value: null,
-				},
-			],
-		})
-		.catch((error) => {
-			ctx.logger.error(`Failed to delete expired API keys:`, error);
-		});
+	try {
+		await deleteExpiredApiKeys(ctx);
+	} catch (error) {
+		ctx.logger.error(`Failed to delete expired API keys:`, error);
+	}
 }
 
 export function createApiKeyRoutes({
@@ -171,7 +175,7 @@ export function createApiKeyRoutes({
 			deleteAllExpiredApiKeys,
 		}),
 		deleteAllExpiredApiKeys: deleteAllExpiredApiKeysEndpoint({
-			deleteAllExpiredApiKeys,
+			deleteExpiredApiKeys,
 		}),
 	};
 }

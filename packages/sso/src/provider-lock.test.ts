@@ -71,7 +71,9 @@ describe("SSO provider account-link locking", () => {
 		};
 		const update = vi.fn(async () => ({
 			...provider,
-			samlConfig: JSON.stringify(samlConfig("rotated-signing-certificate")),
+			samlConfig: JSON.stringify(
+				samlConfig("cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ=="),
+			),
 		}));
 		const context = {
 			adapter: { update } as unknown as AuthContext["adapter"],
@@ -80,7 +82,10 @@ describe("SSO provider account-link locking", () => {
 		await expect(
 			lockSSOProviderForAccountLink(
 				{ context },
-				{ ...provider, samlConfig: samlConfig("original-signing-certificate") },
+				{
+					...provider,
+					samlConfig: samlConfig("b3JpZ2luYWxTaWduaW5nQ2VydGlmaWNhdGU="),
+				},
 			),
 		).rejects.toThrow(
 			"SSO provider changed while account linking was in progress",

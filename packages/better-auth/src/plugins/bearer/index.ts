@@ -1,9 +1,19 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthMiddleware } from "@better-auth/core/api";
-import { createHMAC } from "@better-auth/utils/hmac";
-import { serializeSignedCookie } from "better-call";
+import { APIError } from "@better-auth/core/error";
+import { serializeSignedCookie, verifySignedCookieValue } from "better-call";
+import { asCredentialNormalizer } from "../../api/dispatch";
+import { hasServerSessionStore } from "../../context/store-capabilities";
 import { parseSetCookieHeader } from "../../cookies";
-import { setRequestCookie } from "../../cookies/cookie-utils";
+import {
+	cookieNameRegex,
+	HOST_COOKIE_PREFIX,
+	parseCookies,
+	SECURE_COOKIE_PREFIX,
+	stripSecureCookiePrefix,
+} from "../../cookies/cookie-utils";
+import { getVerificationSecrets } from "../../crypto/secrets";
+import { isRequestLike } from "../../utils/url";
 import { PACKAGE_VERSION } from "../../version";
 
 declare module "@better-auth/core" {
@@ -36,6 +46,19 @@ function tryDecode(str: string): string {
 	}
 }
 
+function getEffectiveHeaders(ctx: {
+	headers?: Headers | undefined;
+	request?: Request | undefined;
+}): Headers | undefined {
+	if (ctx.headers) {
+		return ctx.headers;
+	}
+	if (isRequestLike(ctx.request)) {
+		return ctx.request.headers;
+	}
+	return undefined;
+}
+
 /**
  * Converts bearer token to session cookie
  */
@@ -45,18 +68,18 @@ export const bearer = (options?: BearerOptions | undefined) => {
 		version: PACKAGE_VERSION,
 		hooks: {
 			before: [
-				{
+				asCredentialNormalizer({
 					matcher(context) {
-						return Boolean(
-							context.request?.headers.get("authorization") ||
-								context.headers?.get("authorization"),
-						);
+						return Boolean(getEffectiveHeaders(context)?.get("authorization"));
 					},
 					handler: createAuthMiddleware(async (c) => {
-						const authHeader =
-							c.request?.headers.get("authorization") ||
-							c.headers?.get("Authorization");
-						if (!authHeader) {
+						// Preserve an already-established session on resumed dispatches.
+						if (c.context.session) {
+							return;
+						}
+						const requestHeaders = getEffectiveHeaders(c);
+						const authHeader = requestHeaders?.get("authorization");
+						if (!authHeader || !requestHeaders) {
 							return;
 						}
 						if (
@@ -70,43 +93,120 @@ export const bearer = (options?: BearerOptions | undefined) => {
 							return;
 						}
 
+						const secrets = getVerificationSecrets(c.context.secretConfig);
 						let decodedToken: string;
+						let bearerSessionToken: string;
 
 						if (token.includes(".")) {
 							decodedToken = token.includes("%") ? tryDecode(token) : token;
+							const verifiedBearer = await verifySignedCookieValue(
+								decodedToken,
+								secrets,
+							);
+							if (!verifiedBearer) {
+								return;
+							}
+							bearerSessionToken = verifiedBearer.value;
 						} else {
 							if (options?.requireSignature) {
 								return;
 							}
 							const signed = (
 								await serializeSignedCookie("", token, c.context.secret)
-							).replace("=", "");
+							).slice(1);
 							decodedToken = tryDecode(signed);
+							bearerSessionToken = token;
 						}
-						try {
-							const isValid = await createHMAC(
-								"SHA-256",
-								"base64urlnopad",
-							).verify(
-								c.context.secret,
-								decodedToken.split(".")[0]!,
-								decodedToken.split(".")[1]!,
+
+						const sessionCookieName = c.context.authCookies.sessionToken.name;
+						const cookieMap = parseCookies(requestHeaders.get("cookie") || "");
+						const rawCookieValue = cookieMap.get(sessionCookieName);
+						let verifiedCookieToken: string | undefined;
+
+						if (rawCookieValue) {
+							const verifiedCookie = await verifySignedCookieValue(
+								rawCookieValue,
+								secrets,
 							);
-							if (!isValid) {
-								return;
+							if (verifiedCookie) {
+								verifiedCookieToken = verifiedCookie.value;
 							}
-						} catch {
+						}
+
+						if (verifiedCookieToken === bearerSessionToken) {
+							if (!c.headers) {
+								return {
+									context: {
+										headers: new Headers(requestHeaders),
+									},
+								};
+							}
 							return;
 						}
-						const existingHeaders = (c.request?.headers ||
-							c.headers) as Headers;
-						const headers = new Headers({
-							...Object.fromEntries(existingHeaders?.entries()),
-						});
-						setRequestCookie(
-							headers,
-							c.context.authCookies.sessionToken.name,
-							decodedToken,
+
+						if (
+							verifiedCookieToken &&
+							hasServerSessionStore(c.context.options)
+						) {
+							const activeSessions =
+								await c.context.internalAdapter.findSessions(
+									[verifiedCookieToken, bearerSessionToken],
+									{ onlyActiveSessions: true },
+								);
+							const activeTokens = new Set(
+								activeSessions.map((entry) => entry.session.token),
+							);
+							const cookieLive = activeTokens.has(verifiedCookieToken);
+							const bearerLive = activeTokens.has(bearerSessionToken);
+
+							if (cookieLive && bearerLive) {
+								throw new APIError("BAD_REQUEST", {
+									code: "CONFLICTING_SESSION_CREDENTIALS",
+									message:
+										"Conflicting session credentials in Cookie and Authorization headers",
+								});
+							}
+							if (cookieLive && !bearerLive) {
+								return;
+							}
+						}
+
+						const headers = new Headers(requestHeaders);
+						const sessionDataName = c.context.authCookies.sessionData.name;
+						const sessionDataChunkPrefix = `${sessionDataName}.`;
+						const dontRememberName =
+							c.context.authCookies.dontRememberToken.name;
+						const strippedSessionTokenName =
+							stripSecureCookiePrefix(sessionCookieName);
+
+						cookieMap.delete(sessionDataName);
+						cookieMap.delete(dontRememberName);
+						for (const alternateName of [
+							strippedSessionTokenName,
+							`${SECURE_COOKIE_PREFIX}${strippedSessionTokenName}`,
+							`${HOST_COOKIE_PREFIX}${strippedSessionTokenName}`,
+						]) {
+							if (alternateName !== sessionCookieName) {
+								cookieMap.delete(alternateName);
+							}
+						}
+						for (const key of Array.from(cookieMap.keys())) {
+							if (
+								key.startsWith(sessionDataChunkPrefix) &&
+								/^\d+$/.test(key.slice(sessionDataChunkPrefix.length))
+							) {
+								cookieMap.delete(key);
+							}
+						}
+						if (cookieNameRegex.test(sessionCookieName)) {
+							cookieMap.set(sessionCookieName, decodedToken);
+						}
+						headers.set(
+							"cookie",
+							Array.from(
+								cookieMap,
+								([k, v]) => `${k}=${encodeURIComponent(v)}`,
+							).join("; "),
 						);
 						return {
 							context: {
@@ -114,7 +214,7 @@ export const bearer = (options?: BearerOptions | undefined) => {
 							},
 						};
 					}),
-				},
+				}),
 			],
 			after: [
 				{

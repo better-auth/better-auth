@@ -1,5 +1,37 @@
 # @better-auth/oauth-provider
 
+## 1.7.30
+
+### Patch Changes
+
+- [#13127](https://github.com/better-auth/better-auth/pull/13127) [`8ef56c6`](https://github.com/better-auth/better-auth/commit/8ef56c6d96cb984c0ba75a0255d2e62a46e57981) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - When the verifier allows the DPoP proof's algorithm, a proof whose header JWK contains an ML-DSA (`AKP`) private seed (`priv`) now returns `invalid_dpop_proof` with "DPoP proof jwk must not contain private key material". Client registration and key rotation already rejected `AKP` keys; a key that carries `priv` now gets the private key error instead of the unsupported key error.
+
+- [#13091](https://github.com/better-auth/better-auth/pull/13091) [`fd72b12`](https://github.com/better-auth/better-auth/commit/fd72b12a4999e4e69c48b92eab363db6d8bf63d5) Thanks [@bytaesu](https://github.com/bytaesu)! - A rotated DPoP-bound refresh token presented without a valid proof for its key now gets `invalid_dpop_proof` and no longer revokes the user's other refresh tokens for the client.
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The authorization endpoint no longer redirects with an authorization code when a `verification.create.before` database hook returns `false` for the code record. It now redirects to the client with `error=server_error`, as RFC 6749 §4.1.2.1 defines, instead of a code that the token endpoint would reject.
+
+- [#12951](https://github.com/better-auth/better-auth/pull/12951) [`1e05684`](https://github.com/better-auth/better-auth/commit/1e05684af9f0f7fc226651d2453283f5b06dc740) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Fix the resource admin endpoints returning a 500 with the Drizzle adapter when a resource or client-resource link already exists. Creating a duplicate resource now returns the 400 "already exists" error, and linking an already linked client returns `alreadyLinked: true`. Other database errors are no longer reported as "already exists" when the resource identifier or client ID contains words such as "duplicate" or "unique".
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12789](https://github.com/better-auth/better-auth/pull/12789) [`f62411e`](https://github.com/better-auth/better-auth/commit/f62411e874cd4ec88ece36b1612381bd696e3e56) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The `WWW-Authenticate: Basic` challenge on a failed client authentication now includes the `realm` parameter that [RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2) requires. Paths that sent a bare `Basic` now send `Basic realm="oauth"`. Challenges for other schemes are unchanged.
+
+- [#12853](https://github.com/better-auth/better-auth/pull/12853) [`2ba7622`](https://github.com/better-auth/better-auth/commit/2ba762276c39db0ed5e5de3e8180fd3f85039921) Thanks [@bytaesu](https://github.com/bytaesu)! - Fix Client ID Metadata Document registration treating a failed insert as a registration race when the query parameters in the wrapped error message contain words such as "duplicate". The original database error is now returned.
+
+- [#12850](https://github.com/better-auth/better-auth/pull/12850) [`ddec4d7`](https://github.com/better-auth/better-auth/commit/ddec4d7c4630681eb18fec2284fd80ea02f50291) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Client assertion verification now uses the most recently cached key set when overlapping JWKS refreshes finish out of order.
+
+- [#12863](https://github.com/better-auth/better-auth/pull/12863) [`dd557b6`](https://github.com/better-auth/better-auth/commit/dd557b6a5739181980aa33a0b2858efb258544ac) Thanks [@bytaesu](https://github.com/bytaesu)! - Fix `oauthProviderClient` requests without a body failing with a 415 error on pages with a signed OAuth query. The `oauth_query` body it adds is now sent as `application/json`.
+
+- [#12854](https://github.com/better-auth/better-auth/pull/12854) [`c870302`](https://github.com/better-auth/better-auth/commit/c87030213b959e86c416896f6c7beeeae080e490) Thanks [@bytaesu](https://github.com/bytaesu)! - A client ID with characters outside the range RFC 6749 allows, such as NUL, now gets the same `invalid_client` response as any unknown client, instead of a 500 on PostgreSQL.
+
+- [#12854](https://github.com/better-auth/better-auth/pull/12854) [`c870302`](https://github.com/better-auth/better-auth/commit/c87030213b959e86c416896f6c7beeeae080e490) Thanks [@bytaesu](https://github.com/bytaesu)! - Requesting an OAuth device code without a `resource` no longer fails with a 500 on Prisma with PostgreSQL, CockroachDB or MongoDB, which cannot store `null` in a list column.
+
 ## 1.7.27
 
 ### Patch Changes
@@ -26,7 +58,7 @@
 
 - [#12721](https://github.com/better-auth/better-auth/pull/12721) [`7db8d0b`](https://github.com/better-auth/better-auth/commit/7db8d0b563f09b0742d26f9b5aa7cb12d4152708) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Concurrent `private_key_jwt` assertions for one `jwks_uri` now share a single fetch of the client's key set. Previously each assertion that needed the key set, including each one naming a key missing from the cached set, made its own request to the client's `jwks_uri`.
 
-- [#12824](https://github.com/better-auth/better-auth/pull/12824) [`32b8b6e`](https://github.com/better-auth/better-auth/commit/32b8b6e7448a5715a3588e23c3c62fc5eadeade1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - A client discovery can now set `jwksStaleIfError` to keep verifying its clients' assertions with cached `jwks_uri` keys, for up to that many seconds (at most 24 hours), while refetching them fails transiently. Discoveries that don't set it are unchanged. An administrator's edit of a discovered client no longer changes its `updatedAt`, which records when its metadata was last validated.
+- [#12824](https://github.com/better-auth/better-auth/pull/12824) [`32b8b6e`](https://github.com/better-auth/better-auth/commit/32b8b6e7448a5715a3588e23c3c62fc5eadeade1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - A client discovery can now set `jwksStaleIfError` to extend the existing ten-minute fallback for cached `jwks_uri` keys when a refetch fails transiently. The configured limit is measured from the last successful fetch, up to 24 hours. Shorter values leave the existing fallback in place. An administrator's edit of a discovered client no longer changes its `updatedAt`, which records when its metadata was last validated.
 
 - [#12729](https://github.com/better-auth/better-auth/pull/12729) [`3a7e13c`](https://github.com/better-auth/better-auth/commit/3a7e13c5ed47e224d29ce2b64495f95e4b1212c9) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Added the `requireOpenId` option to `oauthProvider`. When it is `true`, a request to `/oauth2/authorize` that leaves out the `openid` scope, or sends no `scope`, is redirected to the client's validated `redirect_uri` with `invalid_scope`, so the provider serves only OpenID Connect requests there. The option does not apply to device authorization requests. It defaults to `false`, which keeps the current behavior, and `openid` must be in `scopes`.
 

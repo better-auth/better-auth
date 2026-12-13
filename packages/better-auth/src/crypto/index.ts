@@ -9,6 +9,9 @@ import {
 	utf8ToBytes,
 } from "@noble/ciphers/utils.js";
 
+import { getHmacKey } from "./hmac-key";
+
+export { deriveEncryptionKey } from "./purpose";
 export type { SecretConfig };
 
 const algorithm = { name: "HMAC", hash: "SHA-256" };
@@ -22,8 +25,10 @@ export function parseEnvelope(
 	const firstSep = ENVELOPE_PREFIX.length;
 	const secondSep = data.indexOf("$", firstSep);
 	if (secondSep === -1) return null;
-	const version = parseInt(data.slice(firstSep, secondSep), 10);
-	if (!Number.isInteger(version) || version < 0) return null;
+	const rawVersion = data.slice(firstSep, secondSep);
+	if (!/^(?:0|[1-9]\d*)$/.test(rawVersion)) return null;
+	const version = Number(rawVersion);
+	if (!Number.isSafeInteger(version)) return null;
 	const ciphertext = data.slice(secondSep + 1);
 	return { version, ciphertext };
 }
@@ -98,15 +103,7 @@ export const symmetricDecrypt = async ({
 };
 
 export const getCryptoKey = async (secret: string | BufferSource) => {
-	const secretBuf =
-		typeof secret === "string" ? new TextEncoder().encode(secret) : secret;
-	return await getWebcryptoSubtle().importKey(
-		"raw",
-		secretBuf,
-		algorithm,
-		false,
-		["sign", "verify"],
-	);
+	return await getHmacKey(secret);
 };
 
 export const makeSignature = async (
@@ -127,3 +124,4 @@ export * from "./buffer";
 export * from "./jwt";
 export * from "./password";
 export * from "./random";
+export { verifyWithSecrets } from "./secrets";

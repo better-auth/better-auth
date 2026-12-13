@@ -219,6 +219,43 @@ describe("resource admin CRUD", () => {
 		expect(ids).toContain("https://api.example.com/a");
 		expect(ids).toContain("https://api.example.com/b");
 	});
+
+	it("list returns every resource beyond defaultFindManyLimit", async () => {
+		const opts = {
+			loginPage: "/login",
+			consentPage: "/consent",
+		} as OAuthOptions<Scope[]>;
+		const instance = await getTestInstance({
+			advanced: {
+				database: {
+					defaultFindManyLimit: 2,
+				},
+			},
+			plugins: [jwt(), oauthProvider(opts)],
+		});
+		resetSeedStateForTests();
+		const ctx = await instance.auth.$context;
+		await seedResourcesOnce(ctx as unknown as AuthContext, opts);
+		const { headers } = await instance.signInWithTestUser();
+
+		const expected = [
+			"https://api.example.com/r1",
+			"https://api.example.com/r2",
+			"https://api.example.com/r3",
+		];
+		for (const identifier of expected) {
+			await instance.auth.api.adminCreateOAuthResource({
+				body: { identifier },
+				headers,
+			});
+		}
+
+		const list = (await instance.auth.api.adminListOAuthResources({
+			headers,
+		})) as OAuthResource[];
+		expect(list).toHaveLength(3);
+		expect(list.map((r) => r.identifier).sort()).toEqual(expected);
+	});
 });
 
 describe("resourcePrivileges gate", () => {
@@ -449,6 +486,121 @@ describe("client/resource linking", () => {
 	});
 });
 
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12357
+ * @see https://github.com/better-auth/better-auth/issues/12314
+ */
+describe("ORM-wrapped database errors", () => {
+	// Drizzle wraps the driver error and puts the query params in its own
+	// message, so the driver's error code lives on `cause`.
+	const wrappedError = (params: string, cause: Error) =>
+		new Error(
+			`Failed query: insert into "oauth_resource" ("identifier") values ($1)\nparams: ${params}`,
+			{ cause },
+		);
+	const uniqueViolation = () =>
+		Object.assign(
+			new Error('duplicate key value violates unique constraint "pk"'),
+			{ code: "23505" },
+		);
+
+	const seedLinkTargets = async (
+		instance: Awaited<ReturnType<typeof boot>>,
+		headers: Headers,
+		identifier: string,
+		clientId: string,
+	) => {
+		await instance.ctx.adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId,
+				redirectUris: ["https://example.com/callback"],
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			} as never,
+		});
+		await instance.auth.api.adminCreateOAuthResource({
+			body: { identifier },
+			headers,
+		});
+	};
+
+	it("create maps a unique violation on the error cause to already exists", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		const identifier = "https://api.example.com/wrapped-dup";
+		vi.spyOn(instance.ctx.adapter, "create").mockRejectedValueOnce(
+			wrappedError(identifier, uniqueViolation()),
+		);
+
+		await expect(
+			instance.auth.api.adminCreateOAuthResource({
+				body: { identifier },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: expect.objectContaining({
+				error: "invalid_request",
+				error_description: `resource ${identifier} already exists`,
+			}),
+		});
+	});
+
+	it("create rethrows a non-unique failure whose query params contain collision words", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		const identifier = "https://api.example.com/duplicate-key";
+		const failure = wrappedError(
+			identifier,
+			new Error("Connection terminated unexpectedly"),
+		);
+		vi.spyOn(instance.ctx.adapter, "create").mockRejectedValueOnce(failure);
+
+		await expect(
+			instance.auth.api.adminCreateOAuthResource({
+				body: { identifier },
+				headers,
+			}),
+		).rejects.toBe(failure);
+	});
+
+	it("link maps a unique violation on the error cause to alreadyLinked", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		const identifier = "https://api.example.com/wrapped-link";
+		await seedLinkTargets(instance, headers, identifier, "wrapped-client");
+		vi.spyOn(instance.ctx.adapter, "create").mockRejectedValueOnce(
+			wrappedError(`wrapped-client,${identifier}`, uniqueViolation()),
+		);
+
+		const result = await instance.auth.api.adminLinkClientResource({
+			params: { identifier, client_id: "wrapped-client" },
+			headers,
+		});
+		expect(result).toEqual({ linked: true, alreadyLinked: true });
+	});
+
+	it("link rethrows a non-unique failure whose query params contain collision words", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		const identifier = "https://api.example.com/unique-link";
+		await seedLinkTargets(instance, headers, identifier, "duplicate-client");
+		const failure = wrappedError(
+			`duplicate-client,${identifier}`,
+			new Error("Connection terminated unexpectedly"),
+		);
+		vi.spyOn(instance.ctx.adapter, "create").mockRejectedValueOnce(failure);
+
+		await expect(
+			instance.auth.api.adminLinkClientResource({
+				params: { identifier, client_id: "duplicate-client" },
+				headers,
+			}),
+		).rejects.toBe(failure);
+	});
+});
+
 describe("resource admin CRUD — signingAlgorithm validation (bug #10)", () => {
 	it("rejects bad signingAlgorithm at create time, not at sign time", async () => {
 		const instance = await boot();
@@ -484,7 +636,18 @@ describe("resource admin CRUD — signingAlgorithm validation (bug #10)", () => 
 	it("accepts every supported JWS asymmetric algorithm", async () => {
 		const instance = await boot();
 		const headers = await signedInHeaders(instance);
-		const algs = ["EdDSA", "ES256", "ES512", "PS256", "RS256"] as const;
+		const algs = [
+			"EdDSA",
+			"Ed25519",
+			"ES256",
+			"ES384",
+			"ES512",
+			"ML-DSA-44",
+			"ML-DSA-65",
+			"ML-DSA-87",
+			"PS256",
+			"RS256",
+		] as const;
 		for (const alg of algs) {
 			const id = `https://api.example.com/alg-${alg.toLowerCase()}`;
 			await expect(

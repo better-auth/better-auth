@@ -210,17 +210,20 @@ export const createAdapterFactory =
 				forceAllowId: forceAllowId && "id" in data,
 			});
 			for (const field in fields) {
-				let value = data[field];
 				const fieldAttributes = fields[field];
+				if (!fieldAttributes) {
+					continue;
+				}
+				let value = data[field];
 
 				const newFieldName: string =
-					newMappedKeys[field] || fields[field]!.fieldName || field;
+					newMappedKeys[field] || fieldAttributes.fieldName || field;
 				if (
 					value === undefined &&
-					((fieldAttributes!.defaultValue === undefined &&
-						!fieldAttributes!.transform?.input &&
-						!(action === "update" && fieldAttributes!.onUpdate)) ||
-						(action === "update" && !fieldAttributes!.onUpdate))
+					((fieldAttributes.defaultValue === undefined &&
+						!fieldAttributes.transform?.input &&
+						!(action === "update" && fieldAttributes.onUpdate)) ||
+						(action === "update" && !fieldAttributes.onUpdate))
 				) {
 					continue;
 				}
@@ -229,7 +232,6 @@ export const createAdapterFactory =
 				// we might receive a date as a string (this is because of the client converting the Date to a string
 				// when sending to the server). Because of this, we'll convert the string to a Date.
 				if (
-					fieldAttributes &&
 					fieldAttributes.type === "date" &&
 					!(value instanceof Date) &&
 					typeof value === "string"
@@ -245,15 +247,15 @@ export const createAdapterFactory =
 				}
 
 				// If the value is undefined, but the fieldAttr provides a `defaultValue`, then we'll use that.
-				let newValue = withApplyDefault(value, fieldAttributes!, action);
+				let newValue = withApplyDefault(value, fieldAttributes, action);
 
 				// If the field attr provides a custom transform input, then we'll let it handle the value transformation.
 				// Afterwards, we'll continue to apply the default transformations just to make sure it saves in the correct format.
-				if (fieldAttributes!.transform?.input) {
-					newValue = await fieldAttributes!.transform.input(newValue);
+				if (fieldAttributes.transform?.input) {
+					newValue = await fieldAttributes.transform.input(newValue);
 				}
 
-				if (fieldAttributes!.references?.field === "id" && useNumberId) {
+				if (fieldAttributes.references?.field === "id" && useNumberId) {
 					if (Array.isArray(newValue)) {
 						newValue = newValue.map((x) => (x !== null ? Number(x) : null));
 					} else {
@@ -262,20 +264,20 @@ export const createAdapterFactory =
 				} else if (
 					config.supportsJSON === false &&
 					typeof newValue === "object" &&
-					fieldAttributes!.type === "json"
+					fieldAttributes.type === "json"
 				) {
 					newValue = JSON.stringify(newValue);
 				} else if (
 					config.supportsArrays === false &&
 					Array.isArray(newValue) &&
-					(fieldAttributes!.type === "string[]" ||
-						fieldAttributes!.type === "number[]")
+					(fieldAttributes.type === "string[]" ||
+						fieldAttributes.type === "number[]")
 				) {
 					newValue = JSON.stringify(newValue);
 				} else if (
 					config.supportsDates === false &&
 					newValue instanceof Date &&
-					fieldAttributes!.type === "date"
+					fieldAttributes.type === "date"
 				) {
 					newValue = newValue.toISOString();
 				} else if (
@@ -290,7 +292,7 @@ export const createAdapterFactory =
 						data: newValue,
 						action,
 						field: newFieldName,
-						fieldAttributes: fieldAttributes!,
+						fieldAttributes,
 						model: getModelName(defaultModelName),
 						schema,
 						options,
@@ -328,7 +330,12 @@ export const createAdapterFactory =
 					type: useNumberId ? "number" : "string",
 				};
 				for (const key in tableSchema) {
-					if (select.length && !select.includes(key)) {
+					const newFieldName: string = newMappedKeys[key] || key;
+					if (
+						select.length &&
+						!select.includes(key) &&
+						!select.includes(newFieldName)
+					) {
 						continue;
 					}
 					const field = tableSchema[key];
@@ -346,8 +353,6 @@ export const createAdapterFactory =
 						if (field.transform?.output) {
 							newValue = await field.transform.output(newValue);
 						}
-
-						const newFieldName: string = newMappedKeys[key] || key;
 
 						if (originalKey === "id" || field.references?.field === "id") {
 							// Even if `useNumberId` is true, we must always return a string `id` output.
@@ -1277,7 +1282,7 @@ export const createAdapterFactory =
 				if (!config.disableTransformOutput) {
 					transformed = await Promise.all(
 						res.map(async (r: Record<string, any>) => {
-							return await transformOutput(r, modelKey, undefined, join);
+							return await transformOutput(r, modelKey, select, join);
 						}),
 					);
 				}
@@ -1462,6 +1467,13 @@ export const createAdapterFactory =
 						"incrementOne requires a non-empty `increment` or `set`; both were empty.",
 					);
 				}
+				for (const [field, delta] of Object.entries(unsafeIncrement)) {
+					if (typeof delta !== "number" || !Number.isFinite(delta)) {
+						throw new BetterAuthError(
+							`incrementOne requires finite increments, but "${field}" is not a finite number.`,
+						);
+					}
+				}
 				transactionId++;
 				const thisTransactionId = transactionId;
 				const modelKey = getDefaultModelName(inputModel);
@@ -1480,14 +1492,42 @@ export const createAdapterFactory =
 
 				const mappedKeys = config.mapKeysTransformInput ?? {};
 				const increment: Record<string, number> = {};
+				const callerFieldByColumn: Record<string, string> = {};
 				for (const [field, delta] of Object.entries(unsafeIncrement)) {
-					increment[
-						mappedKeys[field] || getFieldName({ model: modelKey, field })
-					] = delta;
+					const column =
+						mappedKeys[field] || getFieldName({ model: modelKey, field });
+					increment[column] = delta;
+					callerFieldByColumn[column] = field;
+				}
+				// Adapters disagree on which assignment wins when one column is both
+				// incremented and set, so the caller cannot request both. Check the
+				// caller's own fields before `onUpdate` adds generated values.
+				const modelFields = schema[modelKey]?.fields ?? {};
+				const overlappingColumn = Object.entries(unsafeSet ?? {})
+					.flatMap(([field, value]) => {
+						if (value === undefined) return [];
+						if (config.disableTransformInput) return [field];
+						// `transformInput` drops fields the schema does not know.
+						const attributes = modelFields[field];
+						return attributes
+							? [mappedKeys[field] || attributes.fieldName || field]
+							: [];
+					})
+					.find((column) => column in callerFieldByColumn);
+				if (overlappingColumn !== undefined) {
+					throw new BetterAuthError(
+						`incrementOne cannot both increment and set "${callerFieldByColumn[overlappingColumn]}" in one call.`,
+					);
 				}
 				let set: Record<string, unknown> | undefined;
 				if (unsafeSet && !config.disableTransformInput) {
-					set = await transformInput(unsafeSet, modelKey, "update");
+					// The increment replaces an `onUpdate` value generated for the
+					// same column.
+					set = Object.fromEntries(
+						Object.entries(
+							await transformInput(unsafeSet, modelKey, "update"),
+						).filter(([column]) => !(column in increment)),
+					);
 				} else {
 					set = unsafeSet;
 				}

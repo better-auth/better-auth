@@ -22,11 +22,21 @@ rules:
       # Intentional: runs trusted code from main and validates the triggering
       # branch and commit before creating a token. It never executes that revision.
       - sync-version-docs.yml
-      # Intentional: /changeset and /release-notes gate on author_association
-      # and check out the default branch, reading the PR only as git data or
-      # through the GitHub API. The changeset apply job never checks out code.
+      # Intentional: /changeset gates on effective collaborator permission and
+      # checks out the default branch, reading the PR only as git data or through
+      # the GitHub API. The changeset apply job never checks out code.
       - auto-changeset.yml
+      # Intentional: /release-notes gates on effective collaborator permission
+      # and checks out the default branch, reading the PR only as git data or
+      # through the GitHub API.
       - release-notes-command.yml
+  self-repository:
+    ignore:
+      # actionlint 1.7.12 does not yet recognize the '$/...' self-repository
+      # syntax for reusable workflows and rejects it under [workflow-call].
+      - auto-changeset.yml
+      - backport.yml
+      - claude.yml
   use-trusted-publishing:
     ignore:
       # Intentional: pkg.pr.new publishes ephemeral PR preview packages, not npm

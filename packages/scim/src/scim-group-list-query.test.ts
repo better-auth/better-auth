@@ -33,6 +33,7 @@ function createData(): GroupListData {
 
 function createQueryCountingAdapter(data: GroupListData) {
 	const findManyCalls = new Map<string, number>();
+	const findManySelects = new Map<string, (string[] | undefined)[]>();
 	return {
 		database: (options: BetterAuthOptions): DBAdapter => {
 			const adapter = memoryAdapter(data)(options);
@@ -43,6 +44,9 @@ function createQueryCountingAdapter(data: GroupListData) {
 						input.model,
 						(findManyCalls.get(input.model) ?? 0) + 1,
 					);
+					const selects = findManySelects.get(input.model) ?? [];
+					selects.push(input.select);
+					findManySelects.set(input.model, selects);
 					return adapter.findMany(input);
 				},
 			};
@@ -50,8 +54,12 @@ function createQueryCountingAdapter(data: GroupListData) {
 		countFindManyCalls(model: string) {
 			return findManyCalls.get(model) ?? 0;
 		},
+		getFindManySelects(model: string) {
+			return findManySelects.get(model) ?? [];
+		},
 		reset() {
 			findManyCalls.clear();
+			findManySelects.clear();
 		},
 	};
 }
@@ -114,6 +122,33 @@ describe("SCIM Group collection queries", () => {
 		]);
 		expect(queries.countFindManyCalls("scimGroupMember")).toBe(1);
 		expect(queries.countFindManyCalls("scimUser")).toBe(1);
+		expect(queries.getFindManySelects("scimUser")).toEqual([
+			["id", "displayName"],
+		]);
+
+		queries.reset();
+		const excluded = await auth.api.listSCIMGroups({
+			query: { excludedAttributes: "members" },
+			headers,
+		});
+		expect(excluded.Resources).toHaveLength(2);
+		expect(queries.countFindManyCalls("scimGroupMember")).toBe(0);
+		expect(queries.countFindManyCalls("scimUser")).toBe(0);
+
+		queries.reset();
+		const emptyPage = await auth.api.listSCIMGroups({
+			query: { startIndex: 10 },
+			headers,
+		});
+		expect(emptyPage).toMatchObject({
+			totalResults: 2,
+			startIndex: 10,
+			itemsPerPage: 0,
+			Resources: [],
+		});
+		expect(queries.countFindManyCalls("scimGroup")).toBe(0);
+		expect(queries.countFindManyCalls("scimGroupMember")).toBe(0);
+		expect(queries.countFindManyCalls("scimUser")).toBe(0);
 	});
 
 	it("rejects an over-limit Group in a batched collection response", async () => {

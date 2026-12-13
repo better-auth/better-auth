@@ -112,7 +112,7 @@ export type FieldSchema = {
 	type?: DBFieldType | "array" | undefined;
 	/** Element schema for `type: "array"` (JSON Schema / OpenAPI array shape). */
 	items?: { type: string };
-	/** Allowed values for enum fields. */
+	/** Allowed values of an enum field. */
 	enum?: string[] | undefined;
 	default?: DBFieldAttributeConfig["defaultValue"] | undefined;
 	readOnly?: boolean | undefined;
@@ -127,17 +127,17 @@ export type OpenAPIModelSchema = {
 
 function getFieldSchema(field: DBFieldAttribute) {
 	// Array DB field types ("string[]"/"number[]") map to a JSON Schema array,
-	// not the literal type string (which is not a valid OpenAPI type keyword).
-	// Enum and json fields are mapped the same way as in request bodies
-	// (see `dbFieldToRequestBodyProperty`).
+	// and the enum form (a list of literals) to a string `enum`: neither type
+	// value is a valid OpenAPI type keyword. `json` fields accept any JSON
+	// value, so they get an empty schema (as in `dbFieldToRequestBodyProperty`).
 	const arrayMatch =
 		typeof field.type === "string"
 			? /^(string|number)\[\]$/.exec(field.type)
 			: null;
-	const schema: FieldSchema = arrayMatch
-		? { type: "array", items: { type: arrayMatch[1]! } }
-		: Array.isArray(field.type)
-			? { type: "string", enum: field.type }
+	const schema: FieldSchema = Array.isArray(field.type)
+		? { type: "string", enum: [...field.type] }
+		: arrayMatch
+			? { type: "array", items: { type: arrayMatch[1]! } }
 			: field.type === "json"
 				? {}
 				: {

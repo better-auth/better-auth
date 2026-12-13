@@ -250,7 +250,15 @@ export const auth = betterAuth({
   * Use `disableCookieCache: true` for sensitive operations
 </Callout>
 
-When sessions are stored in a database or secondary storage, passkey registration, device authorization, two-factor verification, social account linking, and phone number changes always check the session there, so a revoked session can't use them even while its cookie cache is valid.
+When sessions are stored in a database or secondary storage, some routes always check the session there, so a revoked session can't use them even while its cookie cache is valid:
+
+* Updating the user, listing sessions, and unlinking an account
+* Issuing a JWT from `/token`, and attaching the `set-auth-jwt` header to `getSession`
+* Inviting an organization member
+* Creating, updating, and deleting API keys
+* Passkey registration, device authorization, two-factor verification, social account linking, and phone number changes
+
+A cached `getSession` response for a revoked session still returns the cached session, but without the `set-auth-jwt` header.
 
 #### Cookie Cache Strategies
 
@@ -347,13 +355,17 @@ betterAuth({
 });
 ```
 
+Better Auth preserves the exact spelling of custom user IDs and session tokens even if your secondary storage parses ISO timestamps as dates. Two strings that represent the same instant can identify different users or sessions.
+
+If an older cached session has an ambiguous user ID, Better Auth can recover the ID from a matching, unexpired database session when `storeSessionInDatabase` is enabled. If Better Auth cannot verify the exact user ID or session token, the user must sign in again.
+
 ### Storing Sessions in the Database
 
 By default, Better Auth already stores sessions in the database, however if you provide a secondary storage,
 Better Auth will store sessions in the secondary storage instead of the database.
 
 Set `storeSessionInDatabase: true` to store sessions in both the database and secondary storage.
-Session token lookups check secondary storage first, then fall back to the database for missing entries unless `preserveSessionInDatabase` is enabled.
+Session token lookups check secondary storage first, then fall back to the database for missing or expired entries unless `preserveSessionInDatabase` is enabled.
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth";

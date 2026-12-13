@@ -7,7 +7,9 @@ export {
 	KeyEncryptionAlgorithm,
 	SignatureAlgorithm,
 	validateConfigAlgorithms,
-	validateSAMLAlgorithms,
+	validateSAMLEncryptionAlgorithms,
+	validateSAMLSignatureAlgorithm,
+	validateSAMLXmlSignatureAlgorithms,
 } from "./algorithms";
 export {
 	validateSingleAssertion,

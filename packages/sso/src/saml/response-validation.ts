@@ -25,12 +25,33 @@ function errorRedirectUrl(
 
 export interface InResponseToValidationContext {
 	extract: SAMLAssertionExtract;
+	/**
+	 * `InResponseTo` extracted from the accepted bearer `SubjectConfirmationData`.
+	 * When `null`, the accepted bearer confirmation carried no `InResponseTo` and
+	 * validation falls back to `extract.response?.inResponseTo`. When omitted,
+	 * falls back to `extract.subjectConfirmation` before `extract.response?.inResponseTo`.
+	 */
+	inResponseTo?: string | null;
 	providerId: string;
 	options: {
 		enableInResponseToValidation?: boolean;
 		allowIdpInitiated?: boolean;
 	};
 	redirectUrl: string;
+}
+
+function getExtractSubjectInResponseTo(
+	extract: SAMLAssertionExtract,
+): string | undefined {
+	const confirmation = extract.subjectConfirmation;
+	if (!confirmation) return undefined;
+	const entries = Array.isArray(confirmation) ? confirmation : [confirmation];
+	for (const entry of entries) {
+		if (entry?.inResponseTo) {
+			return entry.inResponseTo;
+		}
+	}
+	return undefined;
 }
 
 /**
@@ -40,8 +61,8 @@ export interface InResponseToValidationContext {
  * preventing replay attacks, unsolicited response injection, and
  * cross-provider assertion swaps.
  *
- * The InResponseTo value lives at `extract.response.inResponseTo` in
- * samlify's parsed output (not at the top level).
+ * Prefers the signed bearer `SubjectConfirmationData/@InResponseTo` from the
+ * verified assertion extract over the outer `Response/@InResponseTo`.
  */
 export async function validateInResponseTo(
 	c: GenericEndpointContext,
@@ -51,7 +72,13 @@ export async function validateInResponseTo(
 		return null;
 	}
 
-	const inResponseTo = ctx.extract.response?.inResponseTo;
+	const inResponseTo =
+		typeof ctx.inResponseTo === "string" && ctx.inResponseTo
+			? ctx.inResponseTo
+			: ctx.inResponseTo === null
+				? ctx.extract.response?.inResponseTo
+				: (getExtractSubjectInResponseTo(ctx.extract) ??
+					ctx.extract.response?.inResponseTo);
 	const allowIdpInitiated = ctx.options.allowIdpInitiated ?? false;
 
 	if (inResponseTo) {

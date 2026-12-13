@@ -1,11 +1,12 @@
-import type { BetterAuthPlugin } from "@better-auth/core";
-import { createAuthMiddleware } from "@better-auth/core/api";
-import { generateRandomString } from "../../crypto";
-import { getDate } from "../../utils/date";
-import { getEndpointResponse } from "../../utils/plugin-helper";
+import type {
+	BetterAuthOptions,
+	BetterAuthPlugin,
+	GenericEndpointContext,
+} from "@better-auth/core";
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { PACKAGE_VERSION } from "../../version";
 import { EMAIL_OTP_ERROR_CODES } from "./error-codes";
-import { storeOTP } from "./otp-token";
+import { defaultOTPGenerator, issueOTP } from "./otp-token";
 import {
 	changeEmailEmailOTP,
 	checkVerificationOTP,
@@ -15,6 +16,7 @@ import {
 	requestEmailChangeEmailOTP,
 	requestPasswordResetEmailOTP,
 	resetPasswordEmailOTP,
+	sendEmailVerificationOTPForUser,
 	sendVerificationOTP,
 	signInEmailOTP,
 	verifyEmailOTP,
@@ -32,9 +34,6 @@ declare module "@better-auth/core" {
 
 export type { EmailOTPOptions } from "./types";
 
-const defaultOTPGenerator = (options: EmailOTPOptions) =>
-	generateRandomString(options.otpLength ?? 6, "0-9");
-
 export const emailOTP = (options: EmailOTPOptions) => {
 	const opts = {
 		expiresIn: 5 * 60,
@@ -49,28 +48,84 @@ export const emailOTP = (options: EmailOTPOptions) => {
 		id: "email-otp",
 		version: PACKAGE_VERSION,
 		init(ctx) {
-			if (!opts.overrideDefaultEmailVerification) {
+			const pluginOptions: Partial<BetterAuthOptions> = {};
+			if (opts.overrideDefaultEmailVerification) {
+				pluginOptions.emailVerification = {
+					async sendVerificationEmail(data, request) {
+						const activeCtx = tryGetCurrentAuthEndpointContext();
+						const endpointCtx = (activeCtx ?? {
+							context: ctx,
+							request,
+						}) as GenericEndpointContext;
+						await sendEmailVerificationOTPForUser(
+							endpointCtx,
+							opts,
+							data.user.email,
+						);
+					},
+				};
+			} else if (opts.sendVerificationOnSignUp) {
+				pluginOptions.databaseHooks = {
+					user: {
+						create: {
+							async after(user, hookCtx) {
+								if (
+									!hookCtx?.path?.startsWith("/sign-up") ||
+									user.emailVerified
+								) {
+									return;
+								}
+								try {
+									// Guard against non-transactional cleanup if account linking failed.
+									const persisted =
+										await hookCtx.context.internalAdapter.findUserById(user.id);
+									if (!persisted) {
+										return;
+									}
+									const otp = await issueOTP(
+										hookCtx,
+										opts,
+										toOTPIdentifier("email-verification", user.email),
+										{
+											email: user.email,
+											type: "email-verification",
+										},
+									);
+									// Like a failed verification email in core sign-up, a vetoed code
+									// is logged and sign-up still succeeds, so the user can request
+									// a new code.
+									if (otp === null) {
+										hookCtx.context.logger.error(
+											"Email OTP: a verification hook vetoed the sign-up verification code",
+										);
+										return;
+									}
+									await hookCtx.context.runInBackgroundOrAwait(
+										options.sendVerificationOTP(
+											{
+												email: user.email,
+												otp,
+												type: "email-verification",
+											},
+											hookCtx,
+										),
+									);
+								} catch (error) {
+									hookCtx.context.logger.error(
+										"Failed to send the sign-up verification OTP",
+										error,
+									);
+								}
+							},
+						},
+					},
+				};
+			}
+			if (Object.keys(pluginOptions).length === 0) {
 				return;
 			}
 			return {
-				options: {
-					emailVerification: {
-						async sendVerificationEmail(data, request) {
-							await ctx.runInBackgroundOrAwait(
-								sendVerificationOTPAction({
-									context: ctx,
-									request: request,
-									body: {
-										email: data.user.email,
-										type: "email-verification",
-									},
-									//@ts-expect-error
-									ctx,
-								}),
-							);
-						},
-					},
-				},
+				options: pluginOptions,
 			};
 		},
 		endpoints: {
@@ -85,46 +140,6 @@ export const emailOTP = (options: EmailOTPOptions) => {
 			resetPasswordEmailOTP: resetPasswordEmailOTP(opts),
 			requestEmailChangeEmailOTP: requestEmailChangeEmailOTP(opts),
 			changeEmailEmailOTP: changeEmailEmailOTP(opts),
-		},
-		hooks: {
-			after: [
-				{
-					matcher(context) {
-						return !!(
-							context.path?.startsWith("/sign-up") &&
-							opts.sendVerificationOnSignUp &&
-							!opts.overrideDefaultEmailVerification
-						);
-					},
-					handler: createAuthMiddleware(async (ctx) => {
-						const response = await getEndpointResponse<{
-							user: { email: string };
-						}>(ctx);
-						const email = response?.user.email;
-						if (email) {
-							const otp =
-								opts.generateOTP({ email, type: "email-verification" }, ctx) ||
-								defaultOTPGenerator(opts);
-							const storedOTP = await storeOTP(ctx, opts, otp);
-							await ctx.context.internalAdapter.createVerificationValue({
-								value: `${storedOTP}:0`,
-								identifier: toOTPIdentifier("email-verification", email),
-								expiresAt: getDate(opts.expiresIn, "sec"),
-							});
-							await ctx.context.runInBackgroundOrAwait(
-								options.sendVerificationOTP(
-									{
-										email,
-										otp,
-										type: "email-verification",
-									},
-									ctx,
-								),
-							);
-						}
-					}),
-				},
-			],
 		},
 
 		rateLimit: [

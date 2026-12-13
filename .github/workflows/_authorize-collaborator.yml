@@ -1,0 +1,152 @@
+name: Authorize Collaborator
+
+on:
+  workflow_call:
+    inputs:
+      principal:
+        description: Primary GitHub login to authorize
+        required: true
+        type: string
+      principal_id:
+        description: Optional numeric GitHub user ID that must match the principal
+        required: false
+        default: ''
+        type: string
+      expected_sender:
+        description: Optional event sender login that must match the principal
+        required: false
+        default: ''
+        type: string
+    outputs:
+      authorized:
+        description: "'true' only when the principal (and rerun actor, if any) have write, maintain, or admin permission"
+        value: ${{ jobs.authorize.outputs.authorized }}
+      run_attempt:
+        description: Workflow run attempt bound to this authorization decision
+        value: ${{ jobs.authorize.outputs.run_attempt }}
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: github.repository == 'better-auth/better-auth'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      authorized: ${{ steps.check.outputs.authorized }}
+      run_attempt: ${{ steps.check.outputs.run_attempt }}
+    steps:
+      - name: Check effective collaborator permission
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRINCIPAL: ${{ inputs.principal }}
+          PRINCIPAL_ID: ${{ inputs.principal_id }}
+          EXPECTED_SENDER: ${{ inputs.expected_sender }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+
+          deny() {
+            echo "::notice::$1"
+            {
+              echo "authorized=false"
+              echo "run_attempt=${RUN_ATTEMPT}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          check_user() {
+            local user="$1"
+            local expected_id="$2"
+            local encoded body_file err_file perm
+
+            if [[ ! "$user" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]]; then
+              return 1
+            fi
+
+            encoded=$(jq -rn --arg u "$user" '$u | @uri')
+            body_file=$(mktemp)
+            err_file=$(mktemp)
+
+            if ! gh api "repos/${GITHUB_REPOSITORY}/collaborators/${encoded}/permission" >"$body_file" 2>"$err_file"; then
+              if grep -q 'HTTP 404' "$err_file"; then
+                rm -f "$body_file" "$err_file"
+                return 1
+              fi
+              echo "::error::Failed to query repository collaborator permission."
+              cat "$err_file" >&2
+              rm -f "$body_file" "$err_file"
+              exit 1
+            fi
+
+            if [ -n "$expected_id" ]; then
+              if ! jq -e --arg id "$expected_id" '(.user.id | tostring) == $id and .user.type == "User"' "$body_file" >/dev/null; then
+                rm -f "$body_file" "$err_file"
+                return 1
+              fi
+            else
+              if ! jq -e '.user.type == "User"' "$body_file" >/dev/null; then
+                rm -f "$body_file" "$err_file"
+                return 1
+              fi
+            fi
+
+            perm=$(jq -r '.permission // empty' "$body_file")
+            rm -f "$body_file" "$err_file"
+
+            case "$perm" in
+              admin|maintain|write)
+                return 0
+                ;;
+              read|none)
+                return 1
+                ;;
+              *)
+                echo "::error::Unexpected collaborator permission response."
+                exit 1
+                ;;
+            esac
+          }
+
+          if [[ ! "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid workflow run attempt."
+            exit 1
+          fi
+
+          if [ -z "$PRINCIPAL" ]; then
+            deny "No authorizing principal supplied."
+          fi
+
+          if [ -n "$PRINCIPAL_ID" ] && [[ ! "$PRINCIPAL_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid principal user ID."
+            exit 1
+          fi
+
+          if [ -n "$EXPECTED_SENDER" ] && [ "$PRINCIPAL" != "$EXPECTED_SENDER" ]; then
+            deny "Principal does not match event sender."
+          fi
+
+          if ! check_user "$PRINCIPAL" "$PRINCIPAL_ID"; then
+            deny "Principal lacks write, maintain, or admin permission."
+          fi
+
+          if [ "$RUN_ATTEMPT" -gt 1 ]; then
+            if [ -z "$TRIGGERING_ACTOR" ]; then
+              echo "::error::Missing triggering actor for workflow rerun."
+              exit 1
+            fi
+            if [ "$TRIGGERING_ACTOR" != "$PRINCIPAL" ]; then
+              if ! check_user "$TRIGGERING_ACTOR" ""; then
+                deny "Rerun actor lacks write, maintain, or admin permission."
+              fi
+            fi
+          fi
+
+          echo "Authorized principal for run attempt ${RUN_ATTEMPT}."
+          {
+            echo "authorized=true"
+            echo "run_attempt=${RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"

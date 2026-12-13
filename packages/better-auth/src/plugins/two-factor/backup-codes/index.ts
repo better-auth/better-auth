@@ -2,7 +2,10 @@ import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import * as z from "zod";
-import { sessionMiddleware } from "../../../api";
+import {
+	getAuthoritativeSessionFromCtx,
+	sessionMiddleware,
+} from "../../../api";
 import type { SecretConfig } from "../../../crypto";
 import { symmetricDecrypt, symmetricEncrypt } from "../../../crypto";
 import { generateRandomString } from "../../../crypto/random";
@@ -324,7 +327,8 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					},
 				},
 				async (ctx) => {
-					const { session, valid, beginAttempt } = await verifyTwoFactor(ctx);
+					const { session, valid, beginAttempt, completeChallenge } =
+						await verifyTwoFactor(ctx);
 					const user = session.user as UserWithTwoFactor;
 					const isSignIn = !session.session;
 					const twoFactor = await ctx.context.adapter.findOne<TwoFactorTable>({
@@ -375,30 +379,37 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 							TWO_FACTOR_ERROR_CODES.INVALID_BACKUP_CODE,
 						);
 					}
-					const updatedBackupCodes = await encodeBackupCodes(
-						validate.updated,
-						ctx.context.secretConfig,
-						opts,
-					);
+					let updated: TwoFactorTable | null;
+					try {
+						const updatedBackupCodes = await encodeBackupCodes(
+							validate.updated,
+							ctx.context.secretConfig,
+							opts,
+						);
 
-					const updated = await ctx.context.adapter.incrementOne({
-						model: twoFactorTable,
-						where: [
-							{
-								field: "id",
-								value: twoFactor.id,
+						updated = await ctx.context.adapter.incrementOne<TwoFactorTable>({
+							model: twoFactorTable,
+							where: [
+								{
+									field: "id",
+									value: twoFactor.id,
+								},
+								{
+									field: "backupCodes",
+									value: twoFactor.backupCodes,
+								},
+							],
+							increment: {},
+							set: {
+								backupCodes: updatedBackupCodes,
 							},
-							{
-								field: "backupCodes",
-								value: twoFactor.backupCodes,
-							},
-						],
-						increment: {},
-						set: {
-							backupCodes: updatedBackupCodes,
-						},
-					});
+						});
+					} catch (error) {
+						await attempt?.restore();
+						throw error;
+					}
 					if (!updated) {
+						await attempt?.restore();
 						throw APIError.fromStatus("CONFLICT", {
 							message: "Failed to verify backup code. Please try again.",
 						});
@@ -410,6 +421,7 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					if (!ctx.body.disableSession) {
 						return valid(ctx);
 					}
+					await completeChallenge(ctx);
 					return ctx.json({
 						token: session.session?.token,
 						user: parseUserOutput(ctx.context.options, session.user),
@@ -472,7 +484,18 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 					},
 				},
 				async (ctx) => {
-					const user = ctx.context.session.user as UserWithTwoFactor;
+					// A cached session can predate enrollment, so read the user from the
+					// store. API-key sessions have no store row to re-read.
+					const session = await getAuthoritativeSessionFromCtx(ctx, {
+						allowOutsideStore: true,
+					});
+					if (!session) {
+						throw APIError.from("UNAUTHORIZED", {
+							message: "Unauthorized",
+							code: "UNAUTHORIZED",
+						});
+					}
+					const user = session.user as UserWithTwoFactor;
 					if (!user.twoFactorEnabled) {
 						throw APIError.from(
 							"BAD_REQUEST",

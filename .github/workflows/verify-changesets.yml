@@ -15,6 +15,7 @@ permissions: {}
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
@@ -27,6 +28,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           UPSTREAM_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           exempt=false
           reason=""
 
@@ -73,7 +75,11 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
-          if git diff --diff-filter=d --name-only "origin/$BASE_REF"...HEAD | grep -q '^\.changeset/pre\.json$'; then
+          set -euo pipefail
+          set -f
+          PRE_FILE="$RUNNER_TEMP/pre-json.z"
+          git diff -z --no-renames --diff-filter=d --name-only "origin/$BASE_REF"...HEAD -- '.changeset/pre.json' > "$PRE_FILE"
+          if [ -s "$PRE_FILE" ]; then
             echo "::error::.changeset/pre.json must not be committed to main. Pre-release mode belongs on the 'next' branch only."
             exit 1
           fi
@@ -84,12 +90,27 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
-          FILES=$(git diff --diff-filter=dr --name-only "origin/$BASE_REF"...HEAD -- '.changeset/*.md' | grep -v 'README.md' || true)
-          COUNT=$(echo "$FILES" | grep -c '.' || true)
+          set -euo pipefail
+          set -f
+
+          RAW_LIST="$RUNNER_TEMP/changesets-raw.z"
+          LIST_FILE="$RUNNER_TEMP/changesets.z"
+
+          # Use --diff-filter=d (exclude deleted only) and --no-renames so renamed
+          # changesets are always validated, and keep the list NUL-delimited in $RUNNER_TEMP.
+          git diff -z --no-renames --diff-filter=d --name-only "origin/$BASE_REF"...HEAD -- '.changeset/*.md' > "$RAW_LIST"
+
+          : > "$LIST_FILE"
+          COUNT=0
+          while IFS= read -r -d '' f; do
+            if [ "$f" = ".changeset/README.md" ]; then
+              continue
+            fi
+            printf '%s\0' "$f" >> "$LIST_FILE"
+            COUNT=$((COUNT + 1))
+          done < "$RAW_LIST"
+
           {
-            echo "files<<EOF"
-            echo "$FILES"
-            echo "EOF"
             echo "count=$COUNT"
             echo "has_changesets=$( [ "$COUNT" -gt 0 ] && echo true || echo false )"
           } >> "$GITHUB_OUTPUT"
@@ -97,19 +118,21 @@ jobs:
       - name: Check package changes require changeset
         if: steps.gate.outputs.exempt == 'false' && steps.changed.outputs.has_changesets == 'false'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_REF: ${{ github.base_ref }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          LABELS=$(gh pr view "$PR_NUMBER" --json labels --jq '.labels[].name' 2>/dev/null || echo "")
-          if echo "$LABELS" | grep -q "skip-changeset"; then
+          set -euo pipefail
+          set -f
+
+          if jq -e 'type == "array" and any(. == "skip-changeset")' <<< "$PR_LABELS_JSON" >/dev/null 2>&1; then
             echo "Changeset not required (skip-changeset label present)"
             exit 0
           fi
 
-          PKG_CHANGES=$(git diff --name-only "origin/$BASE_REF"...HEAD -- \
-            'packages/' ':(exclude)packages/release-tooling/**' | grep -c '.' || true)
-          if [ "$PKG_CHANGES" -eq 0 ]; then
+          PKG_LIST="$RUNNER_TEMP/pkg-changes.z"
+          git diff -z --name-only "origin/$BASE_REF"...HEAD -- \
+            'packages/' ':(exclude)packages/release-tooling/**' > "$PKG_LIST"
+          if [ ! -s "$PKG_LIST" ]; then
             echo "Changeset not required (no package changes)"
             exit 0
           fi
@@ -120,61 +143,98 @@ jobs:
       - name: Validate changeset files
         if: steps.gate.outputs.exempt == 'false' && steps.changed.outputs.has_changesets == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_REF: ${{ github.base_ref }}
-          CHANGESET_FILES: ${{ steps.changed.outputs.files }}
         run: |
+          set -euo pipefail
+          set -f
+
+          LIST_FILE="$RUNNER_TEMP/changesets.z"
           HAS_ERROR=0
+          REQUIRE_PATCH_ONLY=0
+          if [ "$BASE_REF" = "main" ] || [[ "$BASE_REF" =~ ^v[0-9]+\.[0-9]+\.x$ ]]; then
+            REQUIRE_PATCH_ONLY=1
+          fi
 
-          for f in $CHANGESET_FILES; do
+          while IFS= read -r -d '' f; do
+            SAFE_F=$(printf '%q' "$f")
+
             if [ -L "$f" ]; then
-              echo "::error::Changeset $f is a symlink, which is not allowed."
+              echo "::error::Changeset ${SAFE_F} is a symlink, which is not allowed."
               HAS_ERROR=1
               continue
             fi
 
-            BASENAME=$(basename "$f")
-            if ! echo "$BASENAME" | grep -qE '^[a-z][a-z0-9-]*\.md$'; then
-              echo "::error::Changeset $f has an invalid filename. Use only lowercase letters, digits, and hyphens."
+            if [ ! -f "$f" ]; then
+              echo "::error::Changeset ${SAFE_F} is not a regular file."
               HAS_ERROR=1
               continue
             fi
 
-            if ! head -1 "$f" | grep -q '^---$'; then
-              echo "::error::Changeset $f is missing YAML frontmatter opening fence."
+            if [[ ! "$f" =~ ^\.changeset/[a-z][a-z0-9-]*\.md$ ]]; then
+              echo "::error::Changeset ${SAFE_F} has an invalid path or filename. Place directly under .changeset/ using only lowercase letters, digits, and hyphens."
               HAS_ERROR=1
               continue
             fi
-            if ! sed -n '2,$ p' "$f" | grep -q '^---$'; then
-              echo "::error::Changeset $f is missing YAML frontmatter closing fence."
+
+            FM_STATUS=0
+            FM=$(awk '
+              { sub(/\r$/, "") }
+              NR == 1 { if ($0 != "---") exit 2; in_fm = 1; next }
+              in_fm && $0 == "---" { closed = 1; exit 0 }
+              in_fm { print }
+              END { if (in_fm && !closed) exit 3 }
+            ' < "$f") || FM_STATUS=$?
+
+            if [ "$FM_STATUS" -eq 2 ]; then
+              echo "::error::Changeset ${SAFE_F} is missing YAML frontmatter opening fence."
+              HAS_ERROR=1
+              continue
+            elif [ "$FM_STATUS" -ne 0 ]; then
+              echo "::error::Changeset ${SAFE_F} is missing YAML frontmatter closing fence."
               HAS_ERROR=1
               continue
             fi
-            BODY=$(sed -n '2,/^---$/p' "$f" | head -n -1)
+
+            ENTRY_COUNT=0
+            FILE_HAS_MAJOR=0
+            FILE_HAS_MINOR=0
             while IFS= read -r line; do
               [ -z "$line" ] && continue
-              if ! echo "$line" | grep -qE '^"[^"]+"\s*:\s*(major|minor|patch|none)\s*$'; then
-                echo "::error::Changeset $f has invalid entry: $line (expected '\"package-name\": patch|minor|major|none')"
+              if [[ ! "$line" =~ ^\"([^\"]+)\"[[:space:]]*:[[:space:]]*(major|minor|patch|none)[[:space:]]*$ ]]; then
+                echo "::error::Changeset ${SAFE_F} has an invalid frontmatter entry (expected '\"package-name\": patch|minor|major|none')."
+                HAS_ERROR=1
+                continue
+              fi
+              ENTRY_COUNT=$((ENTRY_COUNT + 1))
+              BUMP="${BASH_REMATCH[2]}"
+              if [ "$BUMP" = "major" ]; then
+                FILE_HAS_MAJOR=1
+              elif [ "$BUMP" = "minor" ]; then
+                FILE_HAS_MINOR=1
+              fi
+            done <<< "$FM"
+
+            if [ "$ENTRY_COUNT" -eq 0 ]; then
+              echo "::error::Changeset ${SAFE_F} has no package entries in frontmatter."
+              HAS_ERROR=1
+              continue
+            fi
+
+            if [ "$REQUIRE_PATCH_ONLY" -eq 1 ]; then
+              if [ "$FILE_HAS_MAJOR" -eq 1 ]; then
+                echo "::error::Changeset ${SAFE_F} contains a 'major' bump. Only 'patch' bumps are allowed on '${BASE_REF}'. PRs with minor/major bumps should target 'next' (auto-retarget may not have run yet)."
                 HAS_ERROR=1
               fi
-            done <<< "$BODY"
-          done
+              if [ "$FILE_HAS_MINOR" -eq 1 ]; then
+                echo "::error::Changeset ${SAFE_F} contains a 'minor' bump. Only 'patch' bumps are allowed on '${BASE_REF}'. PRs with minor/major bumps should target 'next' (auto-retarget may not have run yet)."
+                HAS_ERROR=1
+              fi
+            fi
+          done < "$LIST_FILE"
 
           [ "$HAS_ERROR" -ne 0 ] && exit 1
 
-          if [ "$BASE_REF" = "main" ] || [[ "$BASE_REF" =~ ^v[0-9]+\.[0-9]+\.x$ ]]; then
-            for f in $CHANGESET_FILES; do
-              BUMPS=$(sed -n '/^---$/,/^---$/p' "$f" | grep -oE '(major|minor|patch)' | sort -u)
-              if echo "$BUMPS" | grep -q "major"; then
-                echo "::error::Changeset $f contains a 'major' bump. Only 'patch' bumps are allowed on '$BASE_REF'. PRs with minor/major bumps should target 'next' (auto-retarget may not have run yet)."
-                exit 1
-              fi
-              if echo "$BUMPS" | grep -q "minor"; then
-                echo "::error::Changeset $f contains a 'minor' bump. Only 'patch' bumps are allowed on '$BASE_REF'. PRs with minor/major bumps should target 'next' (auto-retarget may not have run yet)."
-                exit 1
-              fi
-            done
+          if [ "$REQUIRE_PATCH_ONLY" -eq 1 ]; then
             echo "All changesets are patch-only ($BASE_REF branch policy)"
           else
             echo "Target is $BASE_REF, all bump types allowed"

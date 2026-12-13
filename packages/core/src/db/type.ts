@@ -341,6 +341,25 @@ export interface SecondaryStorage {
 	 * in one distributed-safe operation.
 	 */
 	increment: (key: string, ttl: number) => Awaitable<number>;
+	/**
+	 * Atomically stores `value` at `key` only if the key currently holds
+	 * `expected`, or is absent when `expected` is `null`. Returns `true` when
+	 * the value was stored and `false` when the current value did not match.
+	 *
+	 * `expected` is the string previously stored at `key`. `ttl` has the same
+	 * meaning as in `set`.
+	 *
+	 * Optional. When implemented, Better Auth uses it for read-modify-write
+	 * updates that must stay ordered across processes sharing the store, such
+	 * as bulk session revocation. Without it, those updates are serialized only
+	 * within each process.
+	 */
+	compareAndSet?: (
+		key: string,
+		expected: string | null,
+		value: string,
+		ttl?: number | undefined,
+	) => Awaitable<boolean>;
 	set: (
 		/**
 		 * Key to store
@@ -351,7 +370,7 @@ export interface SecondaryStorage {
 		 */
 		value: string,
 		/**
-		 * Time to live in seconds
+		 * Time to live in seconds. Omit it to store the value without an expiry.
 		 */
 		ttl?: number | undefined,
 	) => Awaitable<void | null | unknown>;

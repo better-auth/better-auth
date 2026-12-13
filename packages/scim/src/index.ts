@@ -1,16 +1,13 @@
 import { BetterAuthError } from "@better-auth/core/error";
 import type { BetterAuthPlugin, Status } from "better-auth";
-import { createAuthMiddleware, isAPIError } from "better-auth/api";
+import { createAuthMiddleware } from "better-auth/api";
 import { statusCodes } from "better-call";
 import { normalizeSCIMUserEntraCompatibilityRequestBody } from "./active-normalization";
-import {
-	canonicalizeSCIMPatchRequestBody,
-	canonicalizeSCIMResourceAttributeNames,
-} from "./attribute-names";
+import { canonicalizeSCIMResourceAttributeNames } from "./attribute-names";
 import type { SCIMOptions } from "./configuration";
 import {
 	areValidSCIMScopes,
-	createSCIMConnectionMiddleware,
+	createSCIMConnectionAuthenticator,
 	isValidSCIMConnectionIdentifier,
 	isValidSCIMCredentialId,
 } from "./connection-authentication";
@@ -23,12 +20,12 @@ import {
 	getSCIMServiceProviderConfig,
 } from "./discovery";
 import {
-	canonicalizeSCIMGroupPatchValue,
 	createSCIMGroup,
 	deleteSCIMGroup,
 	getSCIMGroup,
 	listSCIMGroups,
 	patchSCIMGroup,
+	prepareSCIMGroupPatchBody,
 	replaceSCIMGroup,
 } from "./group-provisioning";
 import { normalizeMicrosoftEntraGroupSchema } from "./group-schemas";
@@ -44,16 +41,22 @@ import {
 } from "./managed-connections";
 import { stripSCIMResourceNullAttributes } from "./null-attributes";
 import {
+	assertBoundedPatchJsonBytes,
+	readBoundedSCIMRequestBody,
+	resolveSCIMPatchOptions,
+	SCIM_MIN_RESOURCE_DOCUMENT_BYTES,
+} from "./patch-limits";
+import {
 	createReconcileSCIMProjectionEndpoint,
 	createSCIMProjectionCoordinator,
 } from "./projection";
-import { createSCIMError } from "./scim-error";
+import { createSCIMError, SCIM_RESPONSE_MARKER } from "./scim-error";
 import { SCIM_MEDIA_TYPE } from "./scim-metadata";
 import {
 	SCIM_NATIVE_TRANSACTION_MESSAGE,
 	supportsNativeSCIMTransactions,
 } from "./transaction";
-import { canonicalizeSCIMUserPatchValue } from "./user-patch";
+import { prepareSCIMUserPatchBody } from "./user-patch";
 import {
 	createSCIMUser,
 	deleteSCIMUser,
@@ -64,8 +67,87 @@ import {
 } from "./user-provisioning";
 import { PACKAGE_VERSION } from "./version";
 
-const SCIM_RESPONSE_MARKER = "x-better-auth-scim-response";
 const SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
+
+function isSCIMRoutePath(path: string | undefined): path is string {
+	return path === "/scim/v2" || path?.startsWith("/scim/v2/") === true;
+}
+
+function resolveSCIMBasePath(ctx: {
+	baseURL?: string;
+	options?: { basePath?: string };
+}): string {
+	if (ctx.baseURL) {
+		try {
+			return new URL(ctx.baseURL).pathname.replace(/\/+$/, "");
+		} catch {
+			// Fall back to options.basePath when ctx.baseURL is not an absolute URL.
+		}
+	}
+	const configured = ctx.options?.basePath ?? "/api/auth";
+	const prefixed = configured.startsWith("/") ? configured : `/${configured}`;
+	return prefixed.replace(/\/+$/, "");
+}
+
+function resolveSCIMRelativeRequestPath(
+	requestUrl: string,
+	ctx: { baseURL?: string; options?: { basePath?: string } },
+): string | undefined {
+	let pathname: string;
+	try {
+		pathname = new URL(requestUrl).pathname;
+	} catch {
+		return undefined;
+	}
+	const basePath = resolveSCIMBasePath(ctx);
+	if (basePath === "") return pathname;
+	if (pathname === basePath) return "/";
+	if (pathname.startsWith(`${basePath}/`)) {
+		return pathname.slice(basePath.length);
+	}
+	return undefined;
+}
+
+const SCIM_PUBLIC_DISCOVERY_PATHS = new Set([
+	"/scim/v2/ServiceProviderConfig",
+	"/scim/v2/Schemas",
+	"/scim/v2/Schemas/:schemaId",
+	"/scim/v2/ResourceTypes",
+	"/scim/v2/ResourceTypes/:resourceTypeId",
+]);
+
+const SCIM_METHOD_BY_OPERATION_ID: Readonly<Record<string, string>> = {
+	createSCIMUser: "POST",
+	listSCIMUsers: "GET",
+	getSCIMUser: "GET",
+	replaceSCIMUser: "PUT",
+	patchSCIMUser: "PATCH",
+	deleteSCIMUser: "DELETE",
+	createSCIMGroup: "POST",
+	listSCIMGroups: "GET",
+	getSCIMGroup: "GET",
+	replaceSCIMGroup: "PUT",
+	patchSCIMGroup: "PATCH",
+	deleteSCIMGroup: "DELETE",
+	getSCIMServiceProviderConfig: "GET",
+	getSCIMSchemas: "GET",
+	getSCIMSchema: "GET",
+	getSCIMResourceTypes: "GET",
+	getSCIMResourceType: "GET",
+};
+
+function resolveSCIMHookMethod(ctx: {
+	method?: string;
+	request?: Request;
+	operationId?: unknown;
+}): string {
+	const mappedMethod =
+		typeof ctx.operationId === "string"
+			? SCIM_METHOD_BY_OPERATION_ID[ctx.operationId]
+			: undefined;
+	const raw = mappedMethod ?? ctx.request?.method ?? ctx.method ?? "";
+	return raw.toUpperCase();
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -252,7 +334,9 @@ function validateConnections(options: SCIMOptions): void {
  * provisioned identity as an authentication account.
  */
 function createSCIMPlugin(options: SCIMOptions) {
-	const connectionMiddleware = createSCIMConnectionMiddleware(options);
+	const patchLimits = resolveSCIMPatchOptions(options.patch);
+	const authenticator = createSCIMConnectionAuthenticator(options);
+	const connectionMiddleware = authenticator.middleware;
 	const identity = createSCIMIdentityCoordinator(options);
 	const projection = createSCIMProjectionCoordinator(options);
 	const managedConnectionEndpoints = createSCIMManagedConnectionEndpoints(
@@ -273,8 +357,9 @@ function createSCIMPlugin(options: SCIMOptions) {
 			);
 		},
 		async onRequest(request, ctx) {
-			const path = new URL(request.url).pathname;
-			if (!path.includes("/scim/v2/")) return;
+			if (!isSCIMRoutePath(resolveSCIMRelativeRequestPath(request.url, ctx))) {
+				return;
+			}
 			if (!supportsNativeSCIMTransactions(ctx.adapter)) {
 				return {
 					response: createSCIMErrorResponse(
@@ -292,108 +377,7 @@ function createSCIMPlugin(options: SCIMOptions) {
 					}),
 				};
 			}
-			if (!["POST", "PUT", "PATCH"].includes(request.method)) return;
-
-			const mediaType = request.headers
-				.get("content-type")
-				?.split(";", 1)[0]
-				?.trim()
-				.toLowerCase();
-			if (mediaType !== "application/json" && mediaType !== SCIM_MEDIA_TYPE) {
-				return {
-					response: createSCIMErrorResponse(
-						"UNSUPPORTED_MEDIA_TYPE",
-						"SCIM requests must use application/scim+json or application/json",
-					),
-				};
-			}
-			let body: unknown;
-			try {
-				body = JSON.parse(await request.clone().text());
-			} catch {
-				return {
-					response: createSCIMErrorResponse(
-						"BAD_REQUEST",
-						"SCIM request body must contain valid JSON",
-						"invalidSyntax",
-					),
-				};
-			}
-			const isUserMutation =
-				/\/scim\/v2\/Users(?:\/[^/]+)?$/.test(path) &&
-				((request.method === "POST" && path.endsWith("/Users")) ||
-					(["PUT", "PATCH"].includes(request.method) &&
-						!path.endsWith("/Users")));
-			const isGroupCreate =
-				request.method === "POST" && /\/scim\/v2\/Groups$/.test(path);
-			const isGroupMutation =
-				/\/scim\/v2\/Groups(?:\/[^/]+)?$/.test(path) &&
-				(isGroupCreate ||
-					(["PUT", "PATCH"].includes(request.method) &&
-						!path.endsWith("/Groups")));
-			let normalizedBody = body;
-			if (isUserMutation || isGroupMutation) {
-				try {
-					normalizedBody =
-						request.method === "PATCH"
-							? canonicalizeSCIMPatchRequestBody(
-									body,
-									isUserMutation
-										? canonicalizeSCIMUserPatchValue
-										: canonicalizeSCIMGroupPatchValue,
-								)
-							: stripSCIMResourceNullAttributes(
-									canonicalizeSCIMResourceAttributeNames(
-										isUserMutation ? "User" : "Group",
-										body,
-									),
-								);
-				} catch (error) {
-					if (!isAPIError(error)) throw error;
-					return {
-						response: createSCIMErrorResponse(
-							"BAD_REQUEST",
-							error.message,
-							"invalidSyntax",
-						),
-					};
-				}
-			}
-			if (isGroupMutation) {
-				const groupNormalization = normalizeMicrosoftEntraGroupSchema(
-					normalizedBody,
-					isGroupCreate &&
-						options.compatibility?.microsoftEntra?.acceptLegacyGroupSchema ===
-							true,
-				);
-				if (!groupNormalization.ok) {
-					return {
-						response: createSCIMErrorResponse(
-							"BAD_REQUEST",
-							groupNormalization.detail,
-							"invalidValue",
-						),
-					};
-				}
-				normalizedBody = groupNormalization.body;
-			}
-			if (isUserMutation) {
-				normalizedBody = normalizeSCIMUserEntraCompatibilityRequestBody(
-					request.method,
-					normalizedBody,
-				);
-			}
-			if (normalizedBody === body) return;
-			const headers = new Headers(request.headers);
-			headers.delete("content-length");
-			return {
-				request: new Request(request.url, {
-					method: request.method,
-					headers,
-					body: JSON.stringify(normalizedBody),
-					signal: request.signal,
-				}),
-			};
+			return;
 		},
 		endpoints: {
 			...managedConnectionEndpoints,
@@ -409,7 +393,11 @@ function createSCIMPlugin(options: SCIMOptions) {
 			deleteSCIMGroup: deleteSCIMGroup(connectionMiddleware, projection),
 			getSCIMGroup: getSCIMGroup(connectionMiddleware),
 			listSCIMGroups: listSCIMGroups(connectionMiddleware),
-			patchSCIMGroup: patchSCIMGroup(connectionMiddleware, projection),
+			patchSCIMGroup: patchSCIMGroup(
+				connectionMiddleware,
+				projection,
+				patchLimits,
+			),
 			replaceSCIMGroup: replaceSCIMGroup(connectionMiddleware, projection),
 			createSCIMUser: createSCIMUser(
 				connectionMiddleware,
@@ -423,7 +411,12 @@ function createSCIMPlugin(options: SCIMOptions) {
 			),
 			getSCIMUser: getSCIMUser(connectionMiddleware),
 			listSCIMUsers: listSCIMUsers(connectionMiddleware),
-			patchSCIMUser: patchSCIMUser(connectionMiddleware, identity, projection),
+			patchSCIMUser: patchSCIMUser(
+				connectionMiddleware,
+				identity,
+				projection,
+				patchLimits,
+			),
 			replaceSCIMUser: replaceSCIMUser(
 				connectionMiddleware,
 				identity,
@@ -451,18 +444,147 @@ function createSCIMPlugin(options: SCIMOptions) {
 		hooks: {
 			before: [
 				{
-					matcher: (context) => context.path?.startsWith("/scim/v2") === true,
+					matcher: (context) => isSCIMRoutePath(context.path),
 					handler: createAuthMiddleware(async (ctx) => {
-						if (supportsNativeSCIMTransactions(ctx.context.adapter)) return;
-						throw createSCIMError("NOT_IMPLEMENTED", {
-							detail: SCIM_NATIVE_TRANSACTION_MESSAGE,
+						if (!supportsNativeSCIMTransactions(ctx.context.adapter)) {
+							throw createSCIMError("NOT_IMPLEMENTED", {
+								detail: SCIM_NATIVE_TRANSACTION_MESSAGE,
+							});
+						}
+						const routePath = ctx.path;
+						if (SCIM_PUBLIC_DISCOVERY_PATHS.has(routePath)) return;
+
+						const method = resolveSCIMHookMethod(
+							ctx as {
+								method?: string;
+								request?: Request;
+								operationId?: unknown;
+							},
+						);
+						await authenticator.authenticate({
+							path: routePath,
+							method,
+							headers: ctx.headers,
+							setHeader: ctx.setHeader,
+							context: ctx.context,
 						});
+
+						if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
+							return;
+						}
+
+						const isUserRoute =
+							routePath === "/scim/v2/Users" ||
+							routePath === "/scim/v2/Users/:userId";
+						const isGroupRoute =
+							routePath === "/scim/v2/Groups" ||
+							routePath === "/scim/v2/Groups/:groupId";
+						if (!isUserRoute && !isGroupRoute) return;
+
+						const httpRequest = ctx.request;
+						const readFromHttpRequest =
+							httpRequest !== undefined && ctx.body === undefined;
+						let rawBody: unknown = ctx.body;
+						if (readFromHttpRequest) {
+							const mediaType = httpRequest.headers
+								.get("content-type")
+								?.split(";", 1)[0]
+								?.trim()
+								.toLowerCase();
+							if (
+								mediaType !== "application/json" &&
+								mediaType !== SCIM_MEDIA_TYPE
+							) {
+								throw createSCIMError("UNSUPPORTED_MEDIA_TYPE", {
+									detail:
+										"SCIM requests must use application/scim+json or application/json",
+								});
+							}
+							const maxBytes =
+								method === "PATCH"
+									? patchLimits.maxDocumentBytes
+									: Math.max(
+											patchLimits.maxDocumentBytes,
+											SCIM_MIN_RESOURCE_DOCUMENT_BYTES,
+										);
+							rawBody = await readBoundedSCIMRequestBody(httpRequest, maxBytes);
+						} else if (method === "PATCH") {
+							assertBoundedPatchJsonBytes(
+								rawBody,
+								patchLimits.maxDocumentBytes,
+							);
+						}
+
+						let normalizedBody = rawBody;
+						if (method === "PATCH") {
+							if (isGroupRoute) {
+								const groupNormalization = normalizeMicrosoftEntraGroupSchema(
+									normalizedBody,
+									false,
+								);
+								if (!groupNormalization.ok) {
+									throw createSCIMError("BAD_REQUEST", {
+										detail: groupNormalization.detail,
+										scimType: "invalidValue",
+									});
+								}
+								normalizedBody = groupNormalization.body;
+							}
+							normalizedBody = isUserRoute
+								? prepareSCIMUserPatchBody(normalizedBody, patchLimits, {
+										canonicalize: readFromHttpRequest,
+									})
+								: prepareSCIMGroupPatchBody(normalizedBody, patchLimits, {
+										canonicalize: readFromHttpRequest,
+									});
+							if (readFromHttpRequest && isUserRoute) {
+								normalizedBody = normalizeSCIMUserEntraCompatibilityRequestBody(
+									method,
+									normalizedBody,
+								);
+							}
+						} else if (readFromHttpRequest) {
+							normalizedBody = stripSCIMResourceNullAttributes(
+								canonicalizeSCIMResourceAttributeNames(
+									isUserRoute ? "User" : "Group",
+									normalizedBody,
+								),
+							);
+							if (isGroupRoute) {
+								const groupNormalization = normalizeMicrosoftEntraGroupSchema(
+									normalizedBody,
+									method === "POST" &&
+										options.compatibility?.microsoftEntra
+											?.acceptLegacyGroupSchema === true,
+								);
+								if (!groupNormalization.ok) {
+									throw createSCIMError("BAD_REQUEST", {
+										detail: groupNormalization.detail,
+										scimType: "invalidValue",
+									});
+								}
+								normalizedBody = groupNormalization.body;
+							} else {
+								normalizedBody = normalizeSCIMUserEntraCompatibilityRequestBody(
+									method,
+									normalizedBody,
+								);
+							}
+						}
+
+						if (readFromHttpRequest || normalizedBody !== rawBody) {
+							return {
+								context: {
+									body: normalizedBody,
+								},
+							};
+						}
 					}),
 				},
 			],
 			after: [
 				{
-					matcher: (context) => context.path?.startsWith("/scim/v2") === true,
+					matcher: (context) => isSCIMRoutePath(context.path),
 					handler: createAuthMiddleware(async (ctx) => {
 						ctx.setHeader(SCIM_RESPONSE_MARKER, "1");
 						const returned: unknown = ctx.context.returned;
@@ -906,6 +1028,7 @@ export type SCIMEndpoints = SCIMPlugin["endpoints"];
  */
 export function scim(options: SCIMOptions): SCIMPlugin {
 	validateConnections(options);
+	resolveSCIMPatchOptions(options.patch);
 	return createSCIMPlugin(options);
 }
 
@@ -944,6 +1067,7 @@ export type {
 	SCIMName,
 	SCIMOAuthBearerPrincipal,
 	SCIMOptions,
+	SCIMPatchOptions,
 	SCIMPrincipal,
 	SCIMProjectedRoleGrant,
 	SCIMProjectedUserState,

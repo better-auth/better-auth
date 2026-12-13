@@ -3,7 +3,7 @@ import { getCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { base64 } from "@better-auth/utils/base64";
 import type { JWTPayload } from "jose";
 import { importJWK, jwtVerify } from "jose";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import type { JwtOptions } from "./types";
 
 /**
@@ -25,28 +25,20 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 		const header = JSON.parse(headerStr);
 		const kid = header.kid;
 
-		if (!kid) {
-			ctx.context.logger.debug("JWT missing kid in header");
+		if (!kid || typeof kid !== "string") {
+			ctx.context.logger.debug("JWT header has no string kid");
 			return null;
 		}
 
-		// Get all JWKS keys
 		const adapter = getJwksAdapter(ctx.context.adapter, options);
-		const keys = await adapter.getAllKeys(ctx as GenericEndpointContext);
-
-		if (!keys || keys.length === 0) {
-			ctx.context.logger.debug("No JWKS keys available");
-			return null;
-		}
-
-		const key = keys.find((k) => k.id === kid);
-		if (!key) {
+		const key = await adapter.getKeyById(ctx as GenericEndpointContext, kid);
+		if (!key || key.id !== kid) {
 			ctx.context.logger.debug(`No JWKS key found for kid: ${kid}`);
 			return null;
 		}
 
 		const publicKey = JSON.parse(key.publicKey);
-		const alg = key.alg ?? getDefaultKeyAlg(options);
+		const alg = getKeyAlg(key, options);
 		const cryptoKey = await importJWK(publicKey, alg);
 
 		const baseURLOrigin =

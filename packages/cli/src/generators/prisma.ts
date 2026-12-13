@@ -15,6 +15,7 @@ import {
 } from "@better-auth/core/db/internal";
 import { BetterAuthError } from "@better-auth/core/error";
 import { capitalizeFirstLetter } from "@better-auth/core/utils/string";
+import type { KeyValue, Model } from "@mrleebo/prisma-ast";
 import {
 	getSchema as parsePrismaSchema,
 	produceSchema,
@@ -27,6 +28,32 @@ import type { SchemaGenerator } from "./types";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
+}
+
+/**
+ * Each field of a Prisma model with its `@relation` name and, on the side that
+ * stores the foreign key, its `fields`. Prisma pairs the two sides by name.
+ */
+function readRelations(model: Model | null | undefined) {
+	return (model?.properties ?? []).flatMap((property) => {
+		if (property.type !== "field") return [];
+		const args =
+			property.attributes
+				?.find((attribute) => attribute.name === "relation")
+				?.args?.map((arg) => arg.value) ?? [];
+		const keyed = (key: string) =>
+			args.find((arg): arg is KeyValue => isRecord(arg) && arg.key === key)
+				?.value;
+		const fields = keyed("fields");
+		return {
+			type: property.fieldType,
+			name: args.find((arg) => typeof arg === "string") ?? keyed("name"),
+			fields:
+				typeof fields === "object" && fields !== null && "args" in fields
+					? fields.args
+					: [],
+		};
+	});
 }
 
 function parsePrismaStringLiteral(value: unknown) {
@@ -149,8 +176,11 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	options,
 	file,
 }) => {
-	const provider: "sqlite" | "postgresql" | "mysql" | "mongodb" =
+	const provider: "sqlite" | "mysql" | "postgresql" | "sqlserver" | "mongodb" =
 		adapter.options?.provider || "postgresql";
+	// These providers store lists and JSON as JSON text in a String column.
+	const storesListAsText =
+		provider === "sqlite" || provider === "mysql" || provider === "sqlserver";
 	const tables = getAuthTables(options);
 	const filePath = file || "./prisma/schema.prisma";
 	// `generate` may pass an absolute path resolved against `--cwd`. Do not
@@ -250,8 +280,7 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 			continue;
 		}
 		const fields = tables[table]?.fields;
-		for (const field in fields) {
-			const attr = fields[field]!;
+		for (const attr of Object.values(fields ?? {})) {
 			if (attr.references) {
 				const referencedOriginalModel = attr.references.model;
 				if (isMigrationDisabled(referencedOriginalModel)) {
@@ -286,8 +315,7 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 		const modelName = capitalizeFirstLetter(getModelName(customModelName));
 		indexedFields.set(modelName, []);
 
-		for (const field in fields) {
-			const attr = fields[field]!;
+		for (const [field, attr] of Object.entries(fields ?? {})) {
 			if (attr.index && !attr.unique) {
 				const fieldName = attr.fieldName || field;
 				indexedFields.get(modelName)!.push(fieldName);
@@ -334,24 +362,20 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					return isOptional ? "DateTime?" : "DateTime";
 				}
 				if (type === "json") {
-					if (provider === "sqlite" || provider === "mysql") {
+					if (storesListAsText) {
 						return isOptional ? "String?" : "String";
 					}
 					return isOptional ? "Json?" : "Json";
 				}
 				if (type === "string[]") {
-					// SQLite and MySQL don't support array of strings, so we use string instead
-					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (provider === "sqlite" || provider === "mysql") {
+					if (storesListAsText) {
 						return isOptional ? "String?" : "String";
 					}
 					return "String[]";
 				}
 				if (type === "number[]") {
-					// SQLite and MySQL don't support array of numbers, so we use int instead
-					// adapter should handle JSON.stringify and JSON.parse conversion for these fields
-					if (provider === "sqlite" || provider === "mysql") {
-						return "String";
+					if (storesListAsText) {
+						return isOptional ? "String?" : "String";
 					}
 					return "Int[]";
 				}
@@ -401,8 +425,7 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 				}
 			}
 
-			for (const field in fields) {
-				const attr = fields[field]!;
+			for (const [field, attr] of Object.entries(fields ?? {})) {
 				const fieldName = attr.fieldName || field;
 				const useUUIDs = options.advanced?.database?.generateId === "uuid";
 				const useNumberId = options.advanced?.database?.generateId === "serial";
@@ -423,6 +446,33 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 											: "string"
 										: attr.type,
 							});
+
+				// A bare String is NVARCHAR(1000), too short for encrypted tokens
+				// and JSON. SQL Server cannot index NVARCHAR(MAX), so key and
+				// indexed columns stay bounded, as do sortable ones.
+				const isIndexKey =
+					field === "id" ||
+					!!attr.unique ||
+					!!attr.index ||
+					!!attr.references ||
+					resolvedTableIndexes.some((index) =>
+						index.columns.includes(fieldName),
+					);
+				const usesNVarCharMax =
+					provider === "sqlserver" &&
+					!!fieldType &&
+					getFieldTypeParts(fieldType).fieldType === "String" &&
+					!isIndexKey &&
+					!attr.sortable;
+				// A bare String is VARCHAR(191) on MySQL, too short for lists and
+				// JSON. MySQL rejects defaults on TEXT, and Better Auth applies the
+				// default itself when it creates a row.
+				const usesMySqlText =
+					provider === "mysql" &&
+					(attr.type === "string[]" ||
+						attr.type === "number[]" ||
+						attr.type === "json") &&
+					!isIndexKey;
 
 				if (prismaModel) {
 					const isAlreadyExist = builder.findByType("field", {
@@ -449,6 +499,57 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 								isAlreadyExist.array = fieldTypeParts.isArray || undefined;
 							}
 						}
+						// Earlier versions emitted list and Json fields that SQL Server
+						// rejects, and list literal defaults that text columns reject.
+						// Neither schema validated, so rewriting them loses nothing.
+						if (
+							storesListAsText &&
+							fieldType &&
+							(attr.type === "string[]" ||
+								attr.type === "number[]" ||
+								attr.type === "json")
+						) {
+							if (
+								provider === "sqlserver" &&
+								(isAlreadyExist.array || isAlreadyExist.fieldType === "Json")
+							) {
+								isAlreadyExist.fieldType = "String";
+								isAlreadyExist.array = false;
+								isAlreadyExist.optional =
+									getFieldTypeParts(fieldType).isOptional;
+								if (usesNVarCharMax) {
+									builder
+										.model(modelName)
+										.field(fieldName)
+										.attribute("db.NVarChar(Max)");
+								}
+							}
+							const listLiteralDefault = isAlreadyExist.attributes?.find(
+								(attribute) =>
+									attribute.name === "default" &&
+									attribute.args?.[0]?.value instanceof Object &&
+									"type" in attribute.args[0].value &&
+									attribute.args[0].value.type === "array",
+							);
+							if (
+								listLiteralDefault &&
+								!isAlreadyExist.array &&
+								isAlreadyExist.fieldType === "String" &&
+								Array.isArray(attr.defaultValue)
+							) {
+								isAlreadyExist.attributes = isAlreadyExist.attributes?.filter(
+									(attribute) => attribute !== listLiteralDefault,
+								);
+								if (provider !== "mysql") {
+									builder
+										.model(modelName)
+										.field(fieldName)
+										.attribute(
+											`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+										);
+								}
+							}
+						}
 						if (
 							provider === "mysql" &&
 							(attr.type === "string" || Array.isArray(attr.type)) &&
@@ -471,6 +572,16 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 									.attribute(`db.VarChar(${tableIndexStringLength})`);
 							}
 						}
+						if (provider === "sqlserver" && isIndexKey) {
+							isAlreadyExist.attributes = isAlreadyExist.attributes?.filter(
+								(attribute) =>
+									!(
+										attribute.group === "db" &&
+										attribute.name === "NVarChar" &&
+										attribute.args?.[0]?.value === "Max"
+									),
+							);
+						}
 						continue;
 					}
 				}
@@ -491,11 +602,18 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					}
 				}
 
+				if (usesNVarCharMax) {
+					fieldBuilder.attribute("db.NVarChar(Max)");
+				}
+				if (usesMySqlText) {
+					fieldBuilder.attribute("db.Text");
+				}
+
 				if (attr.unique) {
 					builder.model(modelName).blockAttribute(`unique([${fieldName}])`);
 				}
 
-				if (attr.defaultValue !== undefined) {
+				if (attr.defaultValue !== undefined && !usesMySqlText) {
 					if (Array.isArray(attr.defaultValue)) {
 						// for json objects and array of object
 
@@ -514,6 +632,21 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 							fieldBuilder.attribute(
 								`default("${JSON.stringify(jsonArray).replace(/"/g, '\\"')}")`,
 							);
+							continue;
+						}
+
+						// List fields stored as JSON text need a JSON string default.
+						// On MySQL they get none, like plain strings, because MySQL
+						// rejects defaults on TEXT. Better Auth applies it on create.
+						if (
+							(attr.type === "string[]" || attr.type === "number[]") &&
+							storesListAsText
+						) {
+							if (provider !== "mysql") {
+								fieldBuilder.attribute(
+									`default(${JSON.stringify(JSON.stringify(attr.defaultValue))})`,
+								);
+							}
 							continue;
 						}
 
@@ -684,8 +817,9 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					// Find the FK field on the related model that points to this model
 					const relatedTableName = Object.keys(tables).find(
 						(key) =>
-							capitalizeFirstLetter(tables[key]?.modelName || key) ===
-							relatedModel,
+							capitalizeFirstLetter(
+								getModelName(tables[key]?.modelName || key),
+							) === relatedModel,
 					);
 					const relatedFields = relatedTableName
 						? tables[relatedTableName]?.fields
@@ -696,7 +830,7 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 							getModelName(fieldAttr.references.model) ===
 								getModelName(originalTableName),
 					);
-					const [_fieldKey, fkFieldAttr] = fkField || [];
+					const [fkFieldKey, fkFieldAttr] = fkField || [];
 					const isUnique = fkFieldAttr?.unique === true;
 
 					const fieldName =
@@ -707,10 +841,53 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 						name: fieldName,
 						within: prismaModel?.properties,
 					});
-					if (!existingField) {
-						builder
-							.model(modelName)
-							.field(fieldName, `${relatedModel}${isUnique ? "?" : "[]"}`);
+					// Users may name the back-relation anything, so pair it by relation
+					// name with the field that stores this foreign key. A missing one
+					// takes that relation name, or Prisma cannot pair the two sides.
+					const foreignKey = fkFieldAttr?.fieldName || fkFieldKey;
+					const relationsToThisModel = readRelations(
+						builder.findByType("model", { name: relatedModel }),
+					).filter(
+						(relation) =>
+							relation.type === modelName &&
+							relation.fields.some((field) => field === foreignKey),
+					);
+					// Better Auth writes `fields: [foreignKey]`, so a compound relation
+					// only counts when the schema has no such relation.
+					const exactRelations = relationsToThisModel.filter(
+						(relation) => relation.fields.length === 1,
+					);
+					const relationNames = (
+						exactRelations.length ? exactRelations : relationsToThisModel
+					).map((relation) => relation.name);
+					const backRelationNames = readRelations(prismaModel)
+						.filter(
+							(relation) =>
+								relation.type === relatedModel && relation.fields.length === 0,
+						)
+						.map((relation) => relation.name);
+					// With no relation in the schema yet, this run generates an unnamed one.
+					const unpairedNames = (
+						relationNames.length ? relationNames : [undefined]
+					).filter((name) => !backRelationNames.includes(name));
+					if (!unpairedNames.length) continue;
+					if (unpairedNames.length > 1) {
+						throw new BetterAuthError(
+							`Model "${relatedModel}" has several relations to "${modelName}" through "${foreignKey}" without a back-relation: ${unpairedNames.map((name) => name ?? "an unnamed relation").join(", ")}.`,
+						);
+					}
+					const [relationName] = unpairedNames;
+					if (existingField) {
+						throw new BetterAuthError(
+							`Model "${modelName}" needs a back-relation for ${relationName ?? "the unnamed relation"} from "${relatedModel}", but its field "${fieldName}" is already taken.`,
+						);
+					}
+					const backRelation = builder
+						.model(modelName)
+						.field(fieldName, `${relatedModel}${isUnique ? "?" : "[]"}`);
+					if (relationName !== undefined) {
+						// The parsed name is the quoted literal from the schema.
+						backRelation.attribute(`relation(${relationName})`);
 					}
 				}
 			}

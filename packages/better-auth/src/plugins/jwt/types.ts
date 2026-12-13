@@ -235,20 +235,39 @@ export type JWKOptions =
 			crv?: "Ed25519" | undefined;
 	  }
 	| {
+			/**
+			 * EdDSA with an Ed25519 key, under its fully specified name. Tokens
+			 * and the published JWK carry `alg: "Ed25519"`, which verifiers do
+			 * not treat as interchangeable with `EdDSA`.
+			 *
+			 * @see https://www.rfc-editor.org/rfc/rfc9864.html
+			 */
+			alg: "Ed25519";
+			crv?: never | undefined; // The curve is implied by the alg
+	  }
+	| {
 			alg: "ES256"; // ECDSA with P-256 curve
 			crv?: never | undefined; // Only one valid option, no need for crv
+	  }
+	| {
+			alg: "ES384"; // ECDSA with P-384 curve
+			crv?: never | undefined; // Only P-384 for ES384
 	  }
 	| {
 			alg: "ES512"; // ECDSA with P-521 curve
 			crv?: never | undefined; // Only P-521 for ES512
 	  }
 	| {
+			alg: "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87"; // ML-DSA (FIPS 204), AKP key
+			crv?: never | undefined; // AKP keys have no curve
+	  }
+	| {
 			alg: "PS256"; // RSA-PSS with SHA-256
-			modulusLength?: number | undefined; // Default to 2048 or higher
+			modulusLength?: number | undefined; // Defaults to 3072, at least 2048
 	  }
 	| {
 			alg: "RS256"; // RSA with SHA-256
-			modulusLength?: number | undefined; // Default to 2048 or higher
+			modulusLength?: number | undefined; // Defaults to 3072, at least 2048
 	  };
 
 export type JWSAlgorithms = JWKOptions["alg"];
@@ -260,7 +279,7 @@ export interface Jwk {
 	createdAt: Date;
 	expiresAt?: Date;
 	alg?: JWSAlgorithms | undefined;
-	crv?: ("Ed25519" | "P-256" | "P-521") | undefined;
+	crv?: ("Ed25519" | "P-256" | "P-384" | "P-521") | undefined;
 }
 
 /**

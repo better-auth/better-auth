@@ -11,6 +11,7 @@ import {
 	vi,
 } from "vitest";
 import { logger } from "../env";
+import { deriveDpopAth, deriveDpopJkt } from "./dpop";
 import {
 	createInsufficientScopeError,
 	isInsufficientScopeError,
@@ -1565,6 +1566,108 @@ describe("verifyBearerToken", () => {
 				return { verify, token, options, fetchedAt, currentKey };
 			}
 
+			/**
+			 * @see https://github.com/better-auth/better-auth/pull/12722
+			 */
+			it("keeps a newer key set available after an older refresh times out", async () => {
+				vi.resetModules();
+				const { verifyBearerToken: verify } = await import("./verify");
+				const oldKey = await createTestJWKS();
+				const currentKey = await createTestJWKS();
+				const rotatedKey = await createTestJWKS();
+				const oldToken = await createSignedToken(oldKey.privateKey, oldKey.kid);
+				const currentToken = await createSignedToken(
+					currentKey.privateKey,
+					currentKey.kid,
+				);
+				const rotatedToken = await createSignedToken(
+					rotatedKey.privateKey,
+					rotatedKey.kid,
+				);
+				const options = { jwksUrl, verifyOptions: { issuer, audience } };
+				mockedFetch.mockImplementationOnce(() =>
+					Promise.resolve(jwksResponse(oldKey.publicJWK)),
+				);
+				await expect(verify(oldToken, options)).resolves.toMatchObject({
+					sub: "user-123",
+				});
+
+				vi.useFakeTimers({ now: Date.now() + 5 * 60 * 1000 + 1 });
+				const slowRefresh = Promise.withResolvers<Response>();
+				mockedFetch.mockReturnValueOnce(slowRefresh.promise);
+				const currentVerification =
+					Promise.withResolvers<Awaited<ReturnType<typeof verify>>>();
+				setTimeout(() => {
+					currentVerification.resolve(verify(currentToken, options));
+				}, 5_000);
+				mockedFetch.mockReturnValueOnce(
+					Promise.resolve(jwksResponse(oldKey.publicJWK, currentKey.publicJWK)),
+				);
+				const oldVerification = verify(oldToken, options);
+
+				await vi.advanceTimersByTimeAsync(5_000);
+				await expect(currentVerification.promise).resolves.toMatchObject({
+					sub: "user-123",
+				});
+				await expect(oldVerification).resolves.toMatchObject({
+					sub: "user-123",
+				});
+
+				mockJWKSResponse(
+					oldKey.publicJWK,
+					currentKey.publicJWK,
+					rotatedKey.publicJWK,
+				);
+				await expect(verify(rotatedToken, options)).resolves.toMatchObject({
+					sub: "user-123",
+				});
+			});
+
+			/**
+			 * @see https://github.com/better-auth/better-auth/issues/12847
+			 */
+			it("allows a key-miss refresh after a newer fetch succeeds during the failure cooldown", async () => {
+				const { verify, token, options, fetchedAt, currentKey } =
+					await seedKeySet();
+				const currentToken = await createSignedToken(
+					currentKey.privateKey,
+					currentKey.kid,
+				);
+				const rotatedKey = await createTestJWKS();
+				const rotatedToken = await createSignedToken(
+					rotatedKey.privateKey,
+					rotatedKey.kid,
+				);
+				const expiredAt = fetchedAt + 5 * 60 * 1000 + 1_000;
+				vi.useFakeTimers({ now: expiredAt });
+				mockedFetch.mockReturnValueOnce(new Promise(() => {}));
+				const oldVerification = verify(token, options);
+				await vi.advanceTimersByTimeAsync(1);
+
+				// A replacement can start once the first fetch's lease has expired,
+				// before the first wait's timeout callback runs.
+				vi.setSystemTime(expiredAt + 5_000);
+				const newerFetch = Promise.withResolvers<Response>();
+				mockedFetch.mockReturnValueOnce(newerFetch.promise);
+				const currentVerification = verify(currentToken, options);
+				await vi.advanceTimersByTimeAsync(4_999);
+				await expect(oldVerification).resolves.toMatchObject({
+					sub: "user-123",
+				});
+				expect(mockedFetch).toHaveBeenCalledTimes(3);
+
+				newerFetch.resolve(jwksResponse(currentKey.publicJWK));
+				await expect(currentVerification).resolves.toMatchObject({
+					sub: "user-123",
+				});
+
+				mockJWKSResponse(currentKey.publicJWK, rotatedKey.publicJWK);
+				await expect(verify(rotatedToken, options)).resolves.toMatchObject({
+					sub: "user-123",
+				});
+				expect(mockedFetch).toHaveBeenCalledTimes(4);
+			});
+
 			it("should reject a key the landed set dropped as an invalid token while that set is fresh", async () => {
 				const { verify, token, options, fetchedAt, currentKey } =
 					await seedKeySet();
@@ -2043,6 +2146,288 @@ describe("verifyBearerToken", () => {
 			);
 			expect(mockedFetch).toHaveBeenCalledOnce();
 			expect(requestUrl(mockedFetch.mock.calls[0]?.[0])).toBe(jwksUrl);
+		});
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-7.1
+	 */
+	describe("verifyAccessTokenRequest DPoP introspection merge and required policy", () => {
+		const introspectUrl = `${issuer}/oauth2/introspect`;
+		const remoteVerify = {
+			introspectUrl,
+			clientId: "rs-client",
+			clientSecret: "rs-secret",
+		};
+
+		async function createDpopKeyPair() {
+			const { publicKey, privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			const publicJWK = await exportJWK(publicKey);
+			const jkt = await deriveDpopJkt(publicJWK);
+			return { publicJWK, privateKey, jkt };
+		}
+
+		async function createDpopProof(params: {
+			privateKey: CryptoKey;
+			publicJWK: JWK;
+			token: string;
+			jti?: string;
+		}) {
+			return new SignJWT({
+				htm: "GET",
+				htu: audience,
+				jti: params.jti ?? `jti-${Math.random().toString(36).slice(2)}`,
+				ath: await deriveDpopAth(params.token),
+			})
+				.setProtectedHeader({
+					alg: "ES256",
+					typ: "dpop+jwt",
+					jwk: params.publicJWK,
+				})
+				.setIssuedAt()
+				.sign(params.privateKey);
+		}
+
+		async function createAccessToken(extraClaims?: Record<string, unknown>) {
+			const { publicJWK, privateKey, kid } = await createTestJWKS();
+			const token = await new SignJWT({
+				sub: "user-123",
+				azp: "client-123",
+				scope: "read",
+				...extraClaims,
+			})
+				.setProtectedHeader({ alg: "RS256", kid, typ: "at+jwt" })
+				.setIssuer(issuer)
+				.setAudience(audience)
+				.setIssuedAt()
+				.setExpirationTime("1h")
+				.sign(privateKey);
+			return { publicJWK, token };
+		}
+
+		it("preserves locally verified cnf.jkt when remote introspection omits cnf", async () => {
+			const dpopKey = await createDpopKeyPair();
+			const { publicJWK, token } = await createAccessToken({
+				cnf: { jkt: dpopKey.jkt },
+			});
+
+			// Bearer presentation must fail because local cnf.jkt is preserved
+			mockJWKSResponse(publicJWK);
+			mockJSONResponse({
+				active: true,
+				iss: issuer,
+				aud: audience,
+				sub: "user-123",
+				client_id: "client-123",
+				scope: "read",
+			});
+			await expectUnauthorized(
+				verifyAccessTokenRequest(
+					{
+						authorizationHeader: `Bearer ${token}`,
+						method: "GET",
+						url: audience,
+					},
+					{
+						jwksUrl,
+						verifyOptions: { issuer, audience },
+						remoteVerify,
+					},
+				),
+				"DPoP-bound access token requires the DPoP authorization scheme",
+			);
+
+			// verifyBearerToken also rejects it
+			mockJSONResponse({
+				active: true,
+				iss: issuer,
+				aud: audience,
+				sub: "user-123",
+				client_id: "client-123",
+				scope: "read",
+			});
+			await expectUnauthorized(
+				verifyBearerToken(token, {
+					jwksUrl,
+					verifyOptions: { issuer, audience },
+					remoteVerify,
+				}),
+				"DPoP-bound access token requires verifyAccessTokenRequest",
+			);
+
+			// Matching DPoP proof succeeds and returns the preserved cnf.jkt
+			mockJSONResponse({
+				active: true,
+				iss: issuer,
+				aud: audience,
+				sub: "user-123",
+				client_id: "client-123",
+				scope: "read",
+			});
+			const proof = await createDpopProof({
+				privateKey: dpopKey.privateKey,
+				publicJWK: dpopKey.publicJWK,
+				token,
+			});
+			await expect(
+				verifyAccessTokenRequest(
+					{
+						authorizationHeader: `DPoP ${token}`,
+						dpopProofJwt: proof,
+						method: "GET",
+						url: audience,
+					},
+					{
+						jwksUrl,
+						verifyOptions: { issuer, audience },
+						remoteVerify,
+					},
+				),
+			).resolves.toMatchObject({
+				sub: "user-123",
+				cnf: { jkt: dpopKey.jkt },
+			});
+		});
+
+		it.each([
+			["mismatched jkt", { jkt: "different-thumbprint" }],
+			["empty jkt", { jkt: "" }],
+			["null cnf", null],
+		])(
+			"rejects a locally DPoP-bound JWT when remote introspection returns %s",
+			async (_label, remoteCnf) => {
+				const dpopKey = await createDpopKeyPair();
+				const { publicJWK, token } = await createAccessToken({
+					cnf: { jkt: dpopKey.jkt },
+				});
+				mockJWKSResponse(publicJWK);
+				mockJSONResponse({
+					active: true,
+					iss: issuer,
+					aud: audience,
+					sub: "user-123",
+					cnf: remoteCnf,
+				});
+				const proof = await createDpopProof({
+					privateKey: dpopKey.privateKey,
+					publicJWK: dpopKey.publicJWK,
+					token,
+				});
+
+				await expectUnauthorized(
+					verifyAccessTokenRequest(
+						{
+							authorizationHeader: `DPoP ${token}`,
+							dpopProofJwt: proof,
+							method: "GET",
+							url: audience,
+						},
+						{
+							jwksUrl,
+							verifyOptions: { issuer, audience },
+							remoteVerify,
+						},
+					),
+					"conflicting DPoP confirmation in introspection response",
+				);
+			},
+		);
+
+		it("enforces remote-only cnf.jkt monotonically when local JWT has no cnf", async () => {
+			const dpopKey = await createDpopKeyPair();
+			const { publicJWK, token } = await createAccessToken();
+			mockJWKSResponse(publicJWK);
+			mockJSONResponse({
+				active: true,
+				iss: issuer,
+				aud: audience,
+				sub: "user-123",
+				cnf: { jkt: dpopKey.jkt },
+			});
+
+			await expectUnauthorized(
+				verifyAccessTokenRequest(
+					{
+						authorizationHeader: `Bearer ${token}`,
+						method: "GET",
+						url: audience,
+					},
+					{
+						jwksUrl,
+						verifyOptions: { issuer, audience },
+						remoteVerify,
+					},
+				),
+				"DPoP-bound access token requires the DPoP authorization scheme",
+			);
+		});
+
+		it("rejects unbound bearer tokens when dpop.required is true while keeping default permissive", async () => {
+			const { publicJWK, token } = await createAccessToken();
+			mockJWKSResponse(publicJWK);
+
+			// Default (dpop.required omitted) accepts bearer tokens
+			await expect(
+				verifyAccessTokenRequest(
+					{
+						authorizationHeader: `Bearer ${token}`,
+						method: "GET",
+						url: audience,
+					},
+					{
+						jwksUrl,
+						verifyOptions: { issuer, audience },
+					},
+				),
+			).resolves.toMatchObject({ sub: "user-123" });
+
+			// Mandatory DPoP rejects unbound bearer tokens
+			await expectUnauthorized(
+				verifyAccessTokenRequest(
+					{
+						authorizationHeader: `Bearer ${token}`,
+						method: "GET",
+						url: audience,
+					},
+					{
+						jwksUrl,
+						verifyOptions: { issuer, audience },
+						dpop: { required: true },
+					},
+				),
+				"DPoP-bound access token is required",
+			);
+
+			// Mandatory DPoP accepts DPoP-bound token with valid proof
+			const dpopKey = await createDpopKeyPair();
+			const bound = await createAccessToken({ cnf: { jkt: dpopKey.jkt } });
+			jwksCache.clear();
+			mockJWKSResponse(bound.publicJWK);
+			const proof = await createDpopProof({
+				privateKey: dpopKey.privateKey,
+				publicJWK: dpopKey.publicJWK,
+				token: bound.token,
+			});
+			await expect(
+				verifyAccessTokenRequest(
+					{
+						authorizationHeader: `DPoP ${bound.token}`,
+						dpopProofJwt: proof,
+						method: "GET",
+						url: audience,
+					},
+					{
+						jwksUrl,
+						verifyOptions: { issuer, audience },
+						dpop: { required: true },
+					},
+				),
+			).resolves.toMatchObject({
+				sub: "user-123",
+				cnf: { jkt: dpopKey.jkt },
+			});
 		});
 	});
 });

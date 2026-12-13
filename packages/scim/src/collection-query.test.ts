@@ -10,6 +10,12 @@ import {
 
 const SCIM_ENTERPRISE_USER_SCHEMA =
 	"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+const MAX_START_INDEX = 100_000;
+const MAX_FILTER_LENGTH = 4_096;
+const MAX_FILTER_EXPRESSIONS = 10;
+const MAX_ATTRIBUTE_LIST_LENGTH = 8_192;
+const MAX_ATTRIBUTE_PATHS = 128;
+const MAX_ATTRIBUTE_PATH_LENGTH = 256;
 
 describe("parseSCIMCollectionQuery", () => {
 	it("defaults classic pagination to the first page capped at 100 resources", () => {
@@ -80,8 +86,12 @@ describe("collection pagination", () => {
 	it.each([
 		["startIndex", "1.5", "invalid-start-index"],
 		["startIndex", "next", "invalid-start-index"],
+		["startIndex", MAX_START_INDEX + 1, "invalid-start-index"],
+		["startIndex", Number.MAX_SAFE_INTEGER, "invalid-start-index"],
+		["startIndex", `${"0".repeat(64)}1`, "invalid-start-index"],
 		["count", Number.POSITIVE_INFINITY, "invalid-count"],
 		["count", "2e2", "invalid-count"],
+		["count", `${"0".repeat(64)}1`, "invalid-count"],
 	] as const)(
 		"returns a typed failure for invalid %s values",
 		(parameter, value, code) => {
@@ -93,6 +103,33 @@ describe("collection pagination", () => {
 			});
 		},
 	);
+
+	it("accepts startIndex at the configured maximum and rejects values above it", () => {
+		expect(
+			parseSCIMCollectionQuery("User", { startIndex: MAX_START_INDEX }),
+		).toMatchObject({
+			ok: true,
+			value: {
+				pagination: {
+					startIndex: MAX_START_INDEX,
+					offset: MAX_START_INDEX - 1,
+					count: 100,
+				},
+			},
+		});
+		expect(
+			parseSCIMCollectionQuery("User", {
+				startIndex: MAX_START_INDEX + 1,
+			}),
+		).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid-start-index",
+				parameter: "startIndex",
+				scimType: "invalidValue",
+			},
+		});
+	});
 });
 
 describe("collection filters", () => {
@@ -270,6 +307,49 @@ describe("collection filters", () => {
 			},
 		});
 	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc7644#section-3.4.2.2
+	 */
+	it("bounds filter length and equality expression counts", () => {
+		const prefix = 'userName eq "';
+		const maxLengthFilter = `${prefix}${"a".repeat(MAX_FILTER_LENGTH - prefix.length - 1)}"`;
+		expect(maxLengthFilter).toHaveLength(MAX_FILTER_LENGTH);
+		expect(
+			parseSCIMCollectionQuery("User", { filter: maxLengthFilter }),
+		).toMatchObject({ ok: true });
+
+		expect(
+			parseSCIMCollectionQuery("User", { filter: `${maxLengthFilter} ` }),
+		).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid-filter-syntax",
+				parameter: "filter",
+				scimType: "invalidFilter",
+			},
+		});
+
+		const maxExpressions = Array.from(
+			{ length: MAX_FILTER_EXPRESSIONS },
+			(_, index) => `userName eq "u${index}"`,
+		).join(" and ");
+		expect(
+			parseSCIMCollectionQuery("User", { filter: maxExpressions }),
+		).toMatchObject({ ok: true });
+
+		const tooManyExpressions = `${maxExpressions} and userName eq "overflow"`;
+		expect(
+			parseSCIMCollectionQuery("User", { filter: tooManyExpressions }),
+		).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid-filter-syntax",
+				parameter: "filter",
+				scimType: "invalidFilter",
+			},
+		});
+	});
 });
 
 describe("parseSCIMAttributeProjection", () => {
@@ -349,6 +429,80 @@ describe("parseSCIMAttributeProjection", () => {
 			error: {
 				code: "invalid-attribute-list",
 				parameter: "attributes",
+			},
+		});
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc7644#section-3.4.2.5
+	 */
+	it("bounds attribute list length, item count, and single path length", () => {
+		const maxItems = Array.from(
+			{ length: MAX_ATTRIBUTE_PATHS },
+			() => "id",
+		).join(",");
+		expect(
+			parseSCIMAttributeProjection("User", { attributes: maxItems }),
+		).toMatchObject({ ok: true });
+
+		expect(
+			parseSCIMAttributeProjection("User", { attributes: `${maxItems},id` }),
+		).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid-attribute-list",
+				parameter: "attributes",
+				scimType: "invalidValue",
+			},
+		});
+
+		expect(
+			parseSCIMAttributeProjection("User", {
+				excludedAttributes: Array.from(
+					{ length: MAX_ATTRIBUTE_PATHS + 1 },
+					() => "",
+				),
+			}),
+		).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid-attribute-list",
+				parameter: "excludedAttributes",
+				scimType: "invalidValue",
+			},
+		});
+
+		const overCumulativeLength = Array.from(
+			{ length: 33 },
+			(_, index) => `p${index.toString().padStart(2, "0")}${"a".repeat(247)}`,
+		).join(",");
+		expect(overCumulativeLength.length).toBeGreaterThan(
+			MAX_ATTRIBUTE_LIST_LENGTH,
+		);
+		expect(
+			parseSCIMAttributeProjection("User", {
+				excludedAttributes: overCumulativeLength,
+			}),
+		).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid-attribute-list",
+				parameter: "excludedAttributes",
+				scimType: "invalidValue",
+				detail: expect.stringContaining(String(MAX_ATTRIBUTE_LIST_LENGTH)),
+			},
+		});
+
+		expect(
+			parseSCIMAttributeProjection("User", {
+				attributes: "a".repeat(MAX_ATTRIBUTE_PATH_LENGTH + 1),
+			}),
+		).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid-attribute-list",
+				parameter: "attributes",
+				scimType: "invalidValue",
 			},
 		});
 	});

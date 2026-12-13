@@ -18,11 +18,14 @@ import {
 	vi,
 } from "vitest";
 import * as z from "zod";
+import { createAuthMiddleware } from "../api";
+import { getSessionFromCtx } from "../api/routes/session";
 import { betterAuth } from "../auth/full";
 import { createAuthClient } from "../client";
 import { parseSetCookieHeader, setCookieToHeader } from "../cookies";
 import { signJWT } from "../crypto";
 import { getMigrations } from "../db/get-migration";
+import type { StateData } from "../state";
 import { getTestInstance } from "../test-utils/test-instance";
 import type { User } from "../types";
 import { DEFAULT_SECRET } from "../utils/constants";
@@ -2781,5 +2784,1752 @@ describe("oauth2 - account-linking logs use the configured logger", async () => 
 			"Unable to link account",
 			expect.anything(),
 		);
+	});
+});
+
+describe("oauth2 - account.create.before veto aborts new-user registration", () => {
+	it("rolls back user creation and redirects with unable_to_create_user without logging an error", async () => {
+		const log = vi.fn();
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				logger: { log },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+						enabled: true,
+					},
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							async before() {
+								return false;
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "oauth-account-veto@example.com";
+		server.use(
+			http.post("https://oauth2.googleapis.com/token", async () => {
+				const profile = {
+					sub: "google_account_veto_sub",
+					email,
+					email_verified: true,
+					name: "Vetoed OAuth Account",
+				} as GoogleProfile;
+				return HttpResponse.json({
+					access_token: "test_token",
+					id_token: await signJWT(profile, DEFAULT_SECRET),
+				});
+			}),
+		);
+
+		const headers = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/",
+			fetchOptions: { onSuccess: cookieSetter(headers) },
+		});
+		const state = new URL(signInRes.data!.url!).searchParams.get("state") || "";
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			query: { state, code: "test_code" },
+			method: "GET",
+			headers,
+			onError(context) {
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(redirectLocation).toContain("error=unable_to_create_user");
+		expect(log).not.toHaveBeenCalledWith(
+			"error",
+			"Unable to create OAuth user",
+			expect.anything(),
+		);
+
+		const ctx = await auth.$context;
+		expect(await ctx.internalAdapter.findUserByEmail(email)).toBeNull();
+		expect(await ctx.adapter.findMany({ model: "account" })).toHaveLength(0);
+		expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+	});
+});
+
+describe("oauth2 - persistence fence on live session and user snapshot", () => {
+	function mockGoogleToken(profile: Partial<GoogleProfile>) {
+		server.use(
+			http.post("https://oauth2.googleapis.com/token", async () => {
+				const fullProfile: GoogleProfile = {
+					sub: "google_fence_sub",
+					email: "fence@example.com",
+					email_verified: true,
+					name: "Fence User",
+					picture: "https://example.com/photo.jpg",
+					exp: 1234567890,
+					iat: 1234567890,
+					aud: "test",
+					azp: "test",
+					nbf: 1234567890,
+					iss: "test",
+					locale: "en",
+					jti: "test",
+					given_name: "Fence",
+					family_name: "User",
+					...profile,
+				};
+				return HttpResponse.json({
+					access_token: "fresh_access_token",
+					refresh_token: "fresh_refresh_token",
+					id_token: await signJWT(fullProfile, DEFAULT_SECRET),
+				});
+			}),
+		);
+	}
+
+	function mergeCookieHeaders(...cookieStrings: (string | null | undefined)[]) {
+		const map = new Map<string, string>();
+		for (const raw of cookieStrings) {
+			if (!raw) continue;
+			for (const part of raw.split(";")) {
+				const trimmed = part.trim();
+				const eq = trimmed.indexOf("=");
+				if (eq <= 0) continue;
+				map.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+			}
+		}
+		return Array.from(map.entries())
+			.map(([k, v]) => `${k}=${v}`)
+			.join("; ");
+	}
+
+	it("aborts account linking when the initiating session is revoked mid-flow despite cookie cache and memoized context session", async () => {
+		let onValidate: (() => Promise<void>) | undefined;
+		let validateCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				session: {
+					cookieCache: {
+						enabled: true,
+						maxAge: 60,
+					},
+				},
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				user: {
+					validateUserInfo: async ({ source }) => {
+						if (source.action === "link-account") {
+							validateCalls++;
+							if (onValidate) await onValidate();
+						}
+					},
+				},
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						if (ctx.path === "/callback/:id") {
+							(ctx as { responseHeaders?: Headers }).responseHeaders ??=
+								new Headers();
+							await getSessionFromCtx(ctx);
+						}
+					}),
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const sessionHeaders = new Headers();
+		const signUpRes = await client.signUp.email(
+			{
+				email: "link-revoke@example.com",
+				password: "password123",
+				name: "Link Revoke",
+			},
+			{ onSuccess: cookieSetter(sessionHeaders) },
+		);
+		const userId = signUpRes.data!.user.id;
+		const sessionToken = signUpRes.data!.token!;
+
+		const stateHeaders = new Headers();
+		const linkRes = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/linked",
+			},
+			{
+				headers: sessionHeaders,
+				onSuccess: cookieSetter(stateHeaders),
+			},
+		);
+		const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+		mockGoogleToken({
+			sub: "google_revoke_mid_flow",
+			email: "link-revoke@example.com",
+			email_verified: true,
+		});
+
+		onValidate = async () => {
+			await ctx.internalAdapter.deleteSession(sessionToken);
+		};
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: {
+				cookie: mergeCookieHeaders(
+					sessionHeaders.get("cookie"),
+					stateHeaders.get("cookie"),
+				),
+			},
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(validateCalls).toBe(1);
+		expect(redirectLocation).toContain("error=unable_to_link_account");
+		const accounts = await ctx.internalAdapter.findAccounts(userId);
+		expect(accounts.find((a) => a.providerId === "google")).toBeUndefined();
+	});
+
+	it("aborts account linking when user emailVerified or updatedAt changes mid-flow even without an encrypted session token", async () => {
+		let onValidate: (() => Promise<void>) | undefined;
+		let validateCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				user: {
+					validateUserInfo: async ({ source }) => {
+						if (source.action === "link-account") {
+							validateCalls++;
+							if (onValidate) await onValidate();
+						}
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		for (const mode of ["emailVerified", "updatedAt"] as const) {
+			validateCalls = 0;
+			const email = `tokenless-${mode}@example.com`;
+			const sessionHeaders = new Headers();
+			const signUpRes = await client.signUp.email(
+				{
+					email,
+					password: "password123",
+					name: "Tokenless User",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUpRes.data!.user.id;
+			await ctx.adapter.update({
+				model: "user",
+				where: [{ field: "id", value: userId }],
+				update: { emailVerified: true },
+			});
+
+			let stateCookie = "";
+			const linkRes = await client.linkSocial(
+				{
+					provider: "google",
+					callbackURL: "/linked",
+				},
+				{
+					headers: sessionHeaders,
+					onSuccess(context) {
+						const cookies = parseSetCookieHeader(
+							context.response.headers.get("set-cookie") || "",
+						);
+						stateCookie = `better-auth.state=${cookies.get("better-auth.state")?.value}`;
+					},
+				},
+			);
+			const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+			const storedState = await ctx.internalAdapter.findVerificationValue(
+				`auth-state:${state}`,
+			);
+			const stateData = JSON.parse(storedState!.value) as StateData;
+			assert(stateData.link);
+			const { encryptedSessionToken: _, ...tokenlessLink } = stateData.link;
+			await ctx.internalAdapter.updateVerificationByIdentifier(
+				`auth-state:${state}`,
+				{
+					value: JSON.stringify({
+						...stateData,
+						link: tokenlessLink,
+					}),
+				},
+			);
+
+			mockGoogleToken({
+				sub: `google_tokenless_${mode}`,
+				email,
+				email_verified: true,
+			});
+
+			onValidate = async () => {
+				if (mode === "emailVerified") {
+					await ctx.adapter.update({
+						model: "user",
+						where: [{ field: "id", value: userId }],
+						update: { emailVerified: false },
+					});
+				} else {
+					const existing = await ctx.internalAdapter.findUserById(userId);
+					const nextUpdatedAt = new Date(
+						new Date(existing!.updatedAt).getTime() + 10_000,
+					);
+					await ctx.adapter.update({
+						model: "user",
+						where: [{ field: "id", value: userId }],
+						update: { updatedAt: nextUpdatedAt },
+					});
+				}
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: { cookie: stateCookie },
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+
+			expect(validateCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			const accounts = await ctx.internalAdapter.findAccounts(userId);
+			expect(accounts.find((a) => a.providerId === "google")).toBeUndefined();
+		}
+	});
+
+	it("aborts tokenless link callback when a request session cookie is revoked mid-flow", async () => {
+		let onValidate: (() => Promise<void>) | undefined;
+		let validateCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				user: {
+					validateUserInfo: async ({ source }) => {
+						if (source.action === "link-account") {
+							validateCalls++;
+							if (onValidate) await onValidate();
+						}
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const sessionHeaders = new Headers();
+		const signUpRes = await client.signUp.email(
+			{
+				email: "tokenless-cookie-revoke@example.com",
+				password: "password123",
+				name: "Tokenless Cookie",
+			},
+			{ onSuccess: cookieSetter(sessionHeaders) },
+		);
+		const userId = signUpRes.data!.user.id;
+		const sessionToken = signUpRes.data!.token!;
+
+		const stateHeaders = new Headers();
+		const linkRes = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/linked",
+			},
+			{
+				headers: sessionHeaders,
+				onSuccess: cookieSetter(stateHeaders),
+			},
+		);
+		const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+		const storedState = await ctx.internalAdapter.findVerificationValue(
+			`auth-state:${state}`,
+		);
+		const stateData = JSON.parse(storedState!.value) as StateData;
+		assert(stateData.link);
+		const { encryptedSessionToken: _, ...tokenlessLink } = stateData.link;
+		await ctx.internalAdapter.updateVerificationByIdentifier(
+			`auth-state:${state}`,
+			{
+				value: JSON.stringify({
+					...stateData,
+					link: tokenlessLink,
+				}),
+			},
+		);
+
+		mockGoogleToken({
+			sub: "google_tokenless_cookie_revoke",
+			email: "tokenless-cookie-revoke@example.com",
+			email_verified: true,
+		});
+
+		onValidate = async () => {
+			await ctx.internalAdapter.deleteSession(sessionToken);
+		};
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: {
+				cookie: mergeCookieHeaders(
+					sessionHeaders.get("cookie"),
+					stateHeaders.get("cookie"),
+				),
+			},
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(validateCalls).toBe(1);
+		expect(redirectLocation).toContain("error=unable_to_link_account");
+		const accounts = await ctx.internalAdapter.findAccounts(userId);
+		expect(accounts.find((a) => a.providerId === "google")).toBeUndefined();
+	});
+
+	it("aborts updating an existing linked account when the initiating session is revoked mid-flow", async () => {
+		let onValidate: (() => Promise<void>) | undefined;
+		let validateCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				user: {
+					validateUserInfo: async ({ source }) => {
+						if (source.action === "link-account") {
+							validateCalls++;
+							if (onValidate) await onValidate();
+						}
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const sessionHeaders = new Headers();
+		const signUpRes = await client.signUp.email(
+			{
+				email: "relink-revoke@example.com",
+				password: "password123",
+				name: "Relink User",
+			},
+			{ onSuccess: cookieSetter(sessionHeaders) },
+		);
+		const userId = signUpRes.data!.user.id;
+		const sessionToken = signUpRes.data!.token!;
+
+		await ctx.internalAdapter.createAccount({
+			userId,
+			providerId: "google",
+			accountId: "google_relink_sub",
+			accessToken: "original_access_token",
+			scope: "openid",
+		});
+
+		const stateHeaders = new Headers();
+		const linkRes = await client.linkSocial(
+			{
+				provider: "google",
+				callbackURL: "/linked",
+			},
+			{
+				headers: sessionHeaders,
+				onSuccess: cookieSetter(stateHeaders),
+			},
+		);
+		const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+		mockGoogleToken({
+			sub: "google_relink_sub",
+			email: "relink-revoke@example.com",
+			email_verified: true,
+		});
+
+		onValidate = async () => {
+			await ctx.internalAdapter.deleteSession(sessionToken);
+		};
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: { cookie: stateHeaders.get("cookie") || "" },
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(validateCalls).toBe(1);
+		expect(redirectLocation).toContain("error=unable_to_link_account");
+		const existing = await ctx.internalAdapter.findAccountByKey({
+			providerId: "google",
+			accountId: "google_relink_sub",
+		});
+		expect(existing?.accessToken).toBe("original_access_token");
+	});
+
+	it("aborts implicit OAuth link and session creation when user state changes before linkAccount", async () => {
+		let onValidate: (() => Promise<void>) | undefined;
+		let validateCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				user: {
+					validateUserInfo: async ({ source }) => {
+						if (source.action === "link-account") {
+							validateCalls++;
+							if (onValidate) await onValidate();
+						}
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const email = "implicit-race@example.com";
+		const signUpRes = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "Implicit Race",
+		});
+		const userId = signUpRes.data!.user.id;
+		await ctx.adapter.update({
+			model: "user",
+			where: [{ field: "id", value: userId }],
+			update: { emailVerified: true },
+		});
+		await ctx.internalAdapter.deleteSession(signUpRes.data!.token!);
+
+		mockGoogleToken({
+			sub: "google_implicit_race",
+			email,
+			email_verified: true,
+		});
+
+		onValidate = async () => {
+			await ctx.adapter.update({
+				model: "user",
+				where: [{ field: "id", value: userId }],
+				update: { emailVerified: false },
+			});
+		};
+
+		const oAuthHeaders = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/dashboard",
+			fetchOptions: { onSuccess: cookieSetter(oAuthHeaders) },
+		});
+		const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: oAuthHeaders,
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(validateCalls).toBe(1);
+		expect(redirectLocation).toContain("error=unable_to_link_account");
+		const accounts = await ctx.internalAdapter.findAccounts(userId);
+		expect(accounts.find((a) => a.providerId === "google")).toBeUndefined();
+		const sessions = await ctx.internalAdapter.listSessions(userId);
+		expect(sessions).toHaveLength(0);
+	});
+
+	it("aborts session creation when the initiating session is revoked or emailVerified changes after account update", async () => {
+		let onAccountUpdateAfter: (() => Promise<void>) | undefined;
+		let afterCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				session: {
+					cookieCache: { enabled: true, maxAge: 60 },
+				},
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					storeAccountCookie: true,
+				},
+				databaseHooks: {
+					account: {
+						update: {
+							after: async () => {
+								afterCalls++;
+								if (onAccountUpdateAfter) await onAccountUpdateAfter();
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		for (const mode of ["revokeSession", "flipEmailVerified"] as const) {
+			afterCalls = 0;
+			const email = `pre-session-${mode}@example.com`;
+			const sessionHeaders = new Headers();
+			const signUpRes = await client.signUp.email(
+				{
+					email,
+					password: "password123",
+					name: "Pre Session User",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUpRes.data!.user.id;
+			const initiatingToken = signUpRes.data!.token!;
+			await ctx.adapter.update({
+				model: "user",
+				where: [{ field: "id", value: userId }],
+				update: { emailVerified: true },
+			});
+			const sub = `google_pre_session_${mode}`;
+
+			await ctx.internalAdapter.createAccount({
+				userId,
+				providerId: "google",
+				accountId: sub,
+				accessToken: "old_token",
+			});
+
+			mockGoogleToken({ sub, email, email_verified: true });
+
+			onAccountUpdateAfter = async () => {
+				if (mode === "revokeSession") {
+					await ctx.internalAdapter.deleteSession(initiatingToken);
+				} else {
+					await ctx.adapter.update({
+						model: "user",
+						where: [{ field: "id", value: userId }],
+						update: {
+							emailVerified: false,
+						},
+					});
+				}
+			};
+
+			const oAuthHeaders = new Headers();
+			const signInRes = await client.signIn.social({
+				provider: "google",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					headers: sessionHeaders,
+					onSuccess: cookieSetter(oAuthHeaders),
+				},
+			});
+			const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+			let redirectLocation = "";
+			let callbackSetCookie = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: {
+					cookie: mergeCookieHeaders(
+						sessionHeaders.get("cookie"),
+						oAuthHeaders.get("cookie"),
+					),
+				},
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+					callbackSetCookie = context.response.headers.get("set-cookie") || "";
+				},
+			});
+
+			expect(afterCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			expect(callbackSetCookie).not.toContain("better-auth.session_token=");
+			expect(callbackSetCookie).not.toContain("better-auth.account_data=");
+			const remainingSessions = await ctx.internalAdapter.listSessions(userId);
+			expect(remainingSessions).toHaveLength(mode === "revokeSession" ? 0 : 1);
+		}
+	});
+
+	it("rolls back new-user OAuth registration when an initiating session is revoked mid-flow", async () => {
+		let onUserCreateBefore: (() => Promise<void>) | undefined;
+		let beforeCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							before: async (user) => {
+								if (user.email === "new-oauth-race@example.com") {
+									beforeCalls++;
+									if (onUserCreateBefore) await onUserCreateBefore();
+								}
+								return { data: user };
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const sessionHeaders = new Headers();
+		const existingRes = await client.signUp.email(
+			{
+				email: "initiator@example.com",
+				password: "password123",
+				name: "Initiator",
+			},
+			{ onSuccess: cookieSetter(sessionHeaders) },
+		);
+		const initiatingToken = existingRes.data!.token!;
+
+		mockGoogleToken({
+			sub: "google_new_user_race",
+			email: "new-oauth-race@example.com",
+			email_verified: true,
+		});
+
+		onUserCreateBefore = async () => {
+			await ctx.internalAdapter.deleteSession(initiatingToken);
+		};
+
+		const stateHeaders = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/dashboard",
+			fetchOptions: {
+				headers: sessionHeaders,
+				onSuccess: cookieSetter(stateHeaders),
+			},
+		});
+		const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: {
+				cookie: mergeCookieHeaders(
+					sessionHeaders.get("cookie"),
+					stateHeaders.get("cookie"),
+				),
+			},
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(beforeCalls).toBe(1);
+		expect(redirectLocation).toContain("error=unable_to_link_account");
+		expect(
+			await ctx.internalAdapter.findUserByEmail("new-oauth-race@example.com"),
+		).toBeNull();
+		expect(
+			await ctx.internalAdapter.findAccountByKey({
+				providerId: "google",
+				accountId: "google_new_user_race",
+			}),
+		).toBeNull();
+	});
+
+	it("allows unauthenticated OAuth sign-in when the browser carries a revoked cached session and a before hook reads getSessionFromCtx", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				session: {
+					cookieCache: { enabled: true, maxAge: 60 },
+				},
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				hooks: {
+					before: createAuthMiddleware(async (ctx) => {
+						if (ctx.path === "/callback/:id") {
+							(ctx as { responseHeaders?: Headers }).responseHeaders ??=
+								new Headers();
+							await getSessionFromCtx(ctx);
+						}
+					}),
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const email = "stale-cookie-signin@example.com";
+		const staleSessionHeaders = new Headers();
+		const signUpRes = await client.signUp.email(
+			{
+				email,
+				password: "password123",
+				name: "Stale Cookie User",
+			},
+			{ onSuccess: cookieSetter(staleSessionHeaders) },
+		);
+		const userId = signUpRes.data!.user.id;
+		await ctx.adapter.update({
+			model: "user",
+			where: [{ field: "id", value: userId }],
+			update: { emailVerified: true },
+		});
+		await ctx.internalAdapter.deleteSession(signUpRes.data!.token!);
+
+		mockGoogleToken({
+			sub: "google_stale_cookie",
+			email,
+			email_verified: true,
+		});
+
+		const stateHeaders = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/welcome",
+			fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
+		});
+		const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+		let redirectLocation = "";
+		const nextHeaders = new Headers();
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: {
+				cookie: mergeCookieHeaders(
+					staleSessionHeaders.get("cookie"),
+					stateHeaders.get("cookie"),
+				),
+			},
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+				setCookieToHeader(nextHeaders)({ response: context.response });
+			},
+		});
+
+		expect(redirectLocation).toBe("/welcome");
+		const freshSession = await client.getSession({
+			fetchOptions: { headers: nextHeaders },
+		});
+		expect(freshSession.data?.user.email).toBe(email);
+	});
+
+	it("enforces session revocation and direct DB user updates with secondaryStorage enabled", async () => {
+		const kv = new Map<string, string>();
+		let onValidate: (() => Promise<void>) | undefined;
+		let validateCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				secondaryStorage: {
+					get: async (key) => kv.get(key) ?? null,
+					set: async (key, value) => {
+						kv.set(key, value);
+					},
+					delete: async (key) => {
+						kv.delete(key);
+					},
+					getAndDelete: async (key) => {
+						const value = kv.get(key) ?? null;
+						kv.delete(key);
+						return value;
+					},
+					increment: async (key) => {
+						const next = Number(kv.get(key) ?? "0") + 1;
+						kv.set(key, String(next));
+						return next;
+					},
+				},
+				session: {
+					cookieCache: { enabled: true, maxAge: 60 },
+				},
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				user: {
+					validateUserInfo: async ({ source }) => {
+						if (source.action === "link-account") {
+							validateCalls++;
+							if (onValidate) await onValidate();
+						}
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		for (const mode of ["revokeSecondary", "directDbUserUpdate"] as const) {
+			validateCalls = 0;
+			const email = `secondary-${mode}@example.com`;
+			const sessionHeaders = new Headers();
+			const signUpRes = await client.signUp.email(
+				{
+					email,
+					password: "password123",
+					name: "Secondary User",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUpRes.data!.user.id;
+			const sessionToken = signUpRes.data!.token!;
+
+			const stateHeaders = new Headers();
+			const linkRes = await client.linkSocial(
+				{
+					provider: "google",
+					callbackURL: "/linked",
+				},
+				{
+					headers: sessionHeaders,
+					onSuccess: cookieSetter(stateHeaders),
+				},
+			);
+			const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+			mockGoogleToken({
+				sub: `google_secondary_${mode}`,
+				email,
+				email_verified: true,
+			});
+
+			onValidate = async () => {
+				if (mode === "revokeSecondary") {
+					await ctx.internalAdapter.deleteSession(sessionToken);
+				} else {
+					// Direct adapter write bypasses refreshUserSessions, leaving
+					// the cached user inside secondaryStorage stale.
+					const existing = await ctx.internalAdapter.findUserById(userId);
+					await ctx.adapter.update({
+						model: "user",
+						where: [{ field: "id", value: userId }],
+						update: {
+							updatedAt: new Date(
+								new Date(existing!.updatedAt).getTime() + 10_000,
+							),
+						},
+					});
+				}
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: {
+					cookie: mergeCookieHeaders(
+						sessionHeaders.get("cookie"),
+						stateHeaders.get("cookie"),
+					),
+				},
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+
+			expect(validateCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			const accounts = await ctx.internalAdapter.findAccounts(userId);
+			expect(accounts.find((a) => a.providerId === "google")).toBeUndefined();
+		}
+	});
+
+	it("does not false-positive when intentional in-flow user updates run with a live initiating session", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+						overrideUserInfoOnSignIn: true,
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+						requireLocalEmailVerified: false,
+						updateUserInfoOnLink: true,
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const email = "inflow-updates@example.com";
+		const sessionHeaders = new Headers();
+		const signUpRes = await client.signUp.email(
+			{
+				email,
+				password: "password123",
+				name: "Old Name",
+			},
+			{ onSuccess: cookieSetter(sessionHeaders) },
+		);
+		const userId = signUpRes.data!.user.id;
+
+		mockGoogleToken({
+			sub: "google_inflow_updates",
+			email,
+			email_verified: true,
+			name: "Fresh Provider Name",
+		});
+
+		const stateHeaders = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/done",
+			fetchOptions: {
+				headers: sessionHeaders,
+				onSuccess: cookieSetter(stateHeaders),
+			},
+		});
+		const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+		let redirectLocation = "";
+		const nextHeaders = new Headers();
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: {
+				cookie: mergeCookieHeaders(
+					sessionHeaders.get("cookie"),
+					stateHeaders.get("cookie"),
+				),
+			},
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+				setCookieToHeader(nextHeaders)({ response: context.response });
+			},
+		});
+
+		expect(redirectLocation).toBe("/done");
+		const updatedUser = await ctx.internalAdapter.findUserById(userId);
+		expect(updatedUser?.emailVerified).toBe(true);
+		expect(updatedUser?.name).toBe("Fresh Provider Name");
+		const session = await client.getSession({
+			fetchOptions: { headers: nextHeaders },
+		});
+		expect(session.data?.user.id).toBe(userId);
+	});
+
+	it("allows user.create.after and account.update.after hooks that update non-identity user fields", async () => {
+		let userCreateAfterCalls = 0;
+		let accountUpdateAfterCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				databaseHooks: {
+					user: {
+						create: {
+							after: async (user, hookCtx) => {
+								userCreateAfterCalls++;
+								await hookCtx?.context.internalAdapter.updateUser(user.id, {
+									name: `${user.name} (provisioned)`,
+								});
+							},
+						},
+					},
+					account: {
+						update: {
+							after: async (account, hookCtx) => {
+								accountUpdateAfterCalls++;
+								await hookCtx?.context.internalAdapter.updateUser(
+									account.userId,
+									{
+										name: "Synced On Sign-In",
+									},
+								);
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const email = "hook-update-user@example.com";
+		mockGoogleToken({
+			sub: "google_hook_update_user",
+			email,
+			email_verified: true,
+			name: "Hook User",
+		});
+
+		// 1. New OAuth sign-up triggers user.create.after -> updateUser
+		const signUpStateHeaders = new Headers();
+		const signUpInit = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/signed-up",
+			fetchOptions: { onSuccess: cookieSetter(signUpStateHeaders) },
+		});
+		const signUpState = new URL(signUpInit.data!.url!).searchParams.get(
+			"state",
+		)!;
+
+		let signUpRedirect = "";
+		const signUpSessionHeaders = new Headers();
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state: signUpState, code: "test_code" },
+			headers: signUpStateHeaders,
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				signUpRedirect = context.response.headers.get("location") || "";
+				setCookieToHeader(signUpSessionHeaders)({
+					response: context.response,
+				});
+			},
+		});
+
+		expect(userCreateAfterCalls).toBe(1);
+		expect(signUpRedirect).toBe("/signed-up");
+		const firstSession = await client.getSession({
+			fetchOptions: { headers: signUpSessionHeaders },
+		});
+		expect(firstSession.data?.user.name).toBe("Hook User (provisioned)");
+
+		// 2. Returning OAuth sign-in triggers account.update.after -> updateUser
+		const signInStateHeaders = new Headers();
+		const signInInit = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/signed-in",
+			fetchOptions: { onSuccess: cookieSetter(signInStateHeaders) },
+		});
+		const signInState = new URL(signInInit.data!.url!).searchParams.get(
+			"state",
+		)!;
+
+		let signInRedirect = "";
+		const signInSessionHeaders = new Headers();
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state: signInState, code: "test_code" },
+			headers: signInStateHeaders,
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				signInRedirect = context.response.headers.get("location") || "";
+				setCookieToHeader(signInSessionHeaders)({
+					response: context.response,
+				});
+			},
+		});
+
+		expect(accountUpdateAfterCalls).toBe(1);
+		expect(signInRedirect).toBe("/signed-in");
+		const secondSession = await client.getSession({
+			fetchOptions: { headers: signInSessionHeaders },
+		});
+		expect(secondSession.data?.user.name).toBe("Synced On Sign-In");
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.listSessions(secondSession.data!.user.id),
+		).toHaveLength(2);
+	});
+
+	it("aborts session creation when user updatedAt changes during verification email dispatch", async () => {
+		let sendCalls = 0;
+		let ctxRef: Awaited<typeof auth.$context> | undefined;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				emailVerification: {
+					sendOnSignUp: true,
+					sendVerificationEmail: async ({ user }) => {
+						sendCalls++;
+						const existing = await ctxRef!.internalAdapter.findUserById(
+							user.id,
+						);
+						await ctxRef!.adapter.update({
+							model: "user",
+							where: [{ field: "id", value: user.id }],
+							update: {
+								updatedAt: new Date(
+									new Date(existing!.updatedAt).getTime() + 10_000,
+								),
+							},
+						});
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		ctxRef = await auth.$context;
+
+		const email = "dispatch-email-race@example.com";
+		mockGoogleToken({
+			sub: "google_dispatch_email_race",
+			email,
+			email_verified: false,
+		});
+
+		const stateHeaders = new Headers();
+		const signInRes = await client.signIn.social({
+			provider: "google",
+			callbackURL: "/welcome",
+			fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
+		});
+		const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: stateHeaders,
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(sendCalls).toBe(1);
+		expect(redirectLocation).toContain("error=unable_to_link_account");
+		const created = await ctxRef.internalAdapter.findUserByEmail(email);
+		expect(created).not.toBeNull();
+		expect(
+			await ctxRef.internalAdapter.listSessions(created!.user.id),
+		).toHaveLength(0);
+	});
+
+	it("aborts account and session writes when database before-hooks revoke the initiating session", async () => {
+		let onAccountCreateBefore: (() => Promise<void>) | undefined;
+		let onAccountUpdateBefore: (() => Promise<void>) | undefined;
+		let onSessionCreateBefore: (() => Promise<void>) | undefined;
+		let hookCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+					},
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							before: async (account) => {
+								if (account.providerId === "google" && onAccountCreateBefore) {
+									hookCalls++;
+									await onAccountCreateBefore();
+								}
+								return { data: account };
+							},
+						},
+						update: {
+							before: async (account) => {
+								if (onAccountUpdateBefore) {
+									hookCalls++;
+									await onAccountUpdateBefore();
+								}
+								return { data: account };
+							},
+						},
+					},
+					session: {
+						create: {
+							before: async (session) => {
+								if (onSessionCreateBefore) {
+									hookCalls++;
+									await onSessionCreateBefore();
+								}
+								return { data: session };
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		// 1. account.create.before revokes initiating session during linkSocial
+		{
+			hookCalls = 0;
+			const sessionHeaders = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: "before-hook-create@example.com",
+					password: "password123",
+					name: "Before Hook Create",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUp.data!.user.id;
+			const token = signUp.data!.token!;
+			const stateHeaders = new Headers();
+			const linkRes = await client.linkSocial(
+				{ provider: "google", callbackURL: "/linked" },
+				{ headers: sessionHeaders, onSuccess: cookieSetter(stateHeaders) },
+			);
+			const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+			mockGoogleToken({
+				sub: "google_before_create",
+				email: "before-hook-create@example.com",
+				email_verified: true,
+			});
+			onAccountCreateBefore = async () => {
+				await ctx.internalAdapter.deleteSession(token);
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: stateHeaders,
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+			onAccountCreateBefore = undefined;
+
+			expect(hookCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			expect(
+				await ctx.internalAdapter.findAccountByKey({
+					providerId: "google",
+					accountId: "google_before_create",
+				}),
+			).toBeNull();
+			expect(
+				(await ctx.internalAdapter.findAccounts(userId)).find(
+					(a) => a.providerId === "google",
+				),
+			).toBeUndefined();
+		}
+
+		// 2. account.update.before revokes initiating session during relink
+		{
+			hookCalls = 0;
+			const sessionHeaders = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: "before-hook-update@example.com",
+					password: "password123",
+					name: "Before Hook Update",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUp.data!.user.id;
+			const token = signUp.data!.token!;
+			await ctx.internalAdapter.createAccount({
+				userId,
+				providerId: "google",
+				accountId: "google_before_update",
+				accessToken: "keep_original_token",
+			});
+			const stateHeaders = new Headers();
+			const linkRes = await client.linkSocial(
+				{ provider: "google", callbackURL: "/linked" },
+				{ headers: sessionHeaders, onSuccess: cookieSetter(stateHeaders) },
+			);
+			const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+			mockGoogleToken({
+				sub: "google_before_update",
+				email: "before-hook-update@example.com",
+				email_verified: true,
+			});
+			onAccountUpdateBefore = async () => {
+				await ctx.internalAdapter.deleteSession(token);
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: stateHeaders,
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+			onAccountUpdateBefore = undefined;
+
+			expect(hookCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			const acc = await ctx.internalAdapter.findAccountByKey({
+				providerId: "google",
+				accountId: "google_before_update",
+			});
+			expect(acc?.accessToken).toBe("keep_original_token");
+		}
+
+		// 3. session.create.before revokes initiating session during OAuth sign-in
+		{
+			hookCalls = 0;
+			const sessionHeaders = new Headers();
+			const signUp = await client.signUp.email(
+				{
+					email: "before-hook-session@example.com",
+					password: "password123",
+					name: "Before Hook Session",
+				},
+				{ onSuccess: cookieSetter(sessionHeaders) },
+			);
+			const userId = signUp.data!.user.id;
+			const token = signUp.data!.token!;
+			await ctx.internalAdapter.createAccount({
+				userId,
+				providerId: "google",
+				accountId: "google_before_session",
+				accessToken: "old_token",
+			});
+			mockGoogleToken({
+				sub: "google_before_session",
+				email: "before-hook-session@example.com",
+				email_verified: true,
+			});
+			const stateHeaders = new Headers();
+			const signInRes = await client.signIn.social({
+				provider: "google",
+				callbackURL: "/dashboard",
+				fetchOptions: {
+					headers: sessionHeaders,
+					onSuccess: cookieSetter(stateHeaders),
+				},
+			});
+			const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+			onSessionCreateBefore = async () => {
+				await ctx.internalAdapter.deleteSession(token);
+			};
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: {
+					cookie: mergeCookieHeaders(
+						sessionHeaders.get("cookie"),
+						stateHeaders.get("cookie"),
+					),
+				},
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+			onSessionCreateBefore = undefined;
+
+			expect(hookCalls).toBe(1);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			expect(await ctx.internalAdapter.listSessions(userId)).toHaveLength(0);
+		}
+	});
+
+	it("rejects concurrent external user updatedAt changes during account update without absorbing them", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const email = "concurrent-external-update@example.com";
+		const signUp = await client.signUp.email({
+			email,
+			password: "password123",
+			name: "External Race User",
+		});
+		const userId = signUp.data!.user.id;
+		await ctx.internalAdapter.deleteSession(signUp.data!.token!);
+		await ctx.internalAdapter.createAccount({
+			userId,
+			providerId: "google",
+			accountId: "google_external_race",
+			accessToken: "old_token",
+		});
+
+		const originalUpdate = ctx.adapter.update.bind(ctx.adapter);
+		let concurrentMutationRan = false;
+		const updateSpy = vi
+			.spyOn(ctx.adapter, "update")
+			.mockImplementation(async (payload) => {
+				const result = await originalUpdate(payload);
+				if (payload.model === "account" && !concurrentMutationRan) {
+					concurrentMutationRan = true;
+					// Simulate an external request updating the user while account write
+					// is in flight (outside this request's after-hook flow).
+					const existing = await ctx.internalAdapter.findUserById(userId);
+					await originalUpdate({
+						model: "user",
+						where: [{ field: "id", value: userId }],
+						update: {
+							updatedAt: new Date(
+								new Date(existing!.updatedAt).getTime() + 10_000,
+							),
+						},
+					});
+				}
+				return result;
+			});
+
+		try {
+			mockGoogleToken({
+				sub: "google_external_race",
+				email,
+				email_verified: true,
+			});
+
+			const stateHeaders = new Headers();
+			const signInRes = await client.signIn.social({
+				provider: "google",
+				callbackURL: "/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(stateHeaders) },
+			});
+			const state = new URL(signInRes.data!.url!).searchParams.get("state")!;
+
+			let redirectLocation = "";
+			await client.$fetch("/callback/google", {
+				method: "GET",
+				query: { state, code: "test_code" },
+				headers: stateHeaders,
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					redirectLocation = context.response.headers.get("location") || "";
+				},
+			});
+
+			expect(concurrentMutationRan).toBe(true);
+			expect(redirectLocation).toContain("error=unable_to_link_account");
+			expect(await ctx.internalAdapter.listSessions(userId)).toHaveLength(0);
+		} finally {
+			updateSpy.mockRestore();
+		}
+	});
+
+	it("skips updateUserInfoOnLink in linkOAuthAccount if the initiating session is revoked after account creation", async () => {
+		let onAccountCreateAfter: (() => Promise<void>) | undefined;
+		let afterCalls = 0;
+
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				emailAndPassword: { enabled: true },
+				socialProviders: {
+					google: {
+						clientId: "test",
+						clientSecret: "test",
+					},
+				},
+				account: {
+					accountLinking: {
+						enabled: true,
+						trustedProviders: ["google"],
+						updateUserInfoOnLink: true,
+					},
+				},
+				databaseHooks: {
+					account: {
+						create: {
+							after: async (account) => {
+								if (account.providerId === "google" && onAccountCreateAfter) {
+									afterCalls++;
+									await onAccountCreateAfter();
+								}
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const ctx = await auth.$context;
+
+		const sessionHeaders = new Headers();
+		const signUp = await client.signUp.email(
+			{
+				email: "skip-profile-sync@example.com",
+				password: "password123",
+				name: "Original Name",
+			},
+			{ onSuccess: cookieSetter(sessionHeaders) },
+		);
+		const userId = signUp.data!.user.id;
+		const token = signUp.data!.token!;
+
+		const stateHeaders = new Headers();
+		const linkRes = await client.linkSocial(
+			{ provider: "google", callbackURL: "/linked" },
+			{ headers: sessionHeaders, onSuccess: cookieSetter(stateHeaders) },
+		);
+		const state = new URL(linkRes.data!.url!).searchParams.get("state")!;
+		mockGoogleToken({
+			sub: "google_skip_profile_sync",
+			email: "skip-profile-sync@example.com",
+			email_verified: true,
+			name: "Provider Name",
+		});
+
+		onAccountCreateAfter = async () => {
+			await ctx.internalAdapter.deleteSession(token);
+		};
+
+		let redirectLocation = "";
+		await client.$fetch("/callback/google", {
+			method: "GET",
+			query: { state, code: "test_code" },
+			headers: stateHeaders,
+			onError(context) {
+				expect(context.response.status).toBe(302);
+				redirectLocation = context.response.headers.get("location") || "";
+			},
+		});
+
+		expect(afterCalls).toBe(1);
+		expect(redirectLocation).toBe("/linked");
+		const user = await ctx.internalAdapter.findUserById(userId);
+		expect(user?.name).toBe("Original Name");
+		expect(
+			await ctx.internalAdapter.findAccountByKey({
+				providerId: "google",
+				accountId: "google_skip_profile_sync",
+			}),
+		).not.toBeNull();
 	});
 });

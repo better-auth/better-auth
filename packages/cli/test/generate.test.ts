@@ -255,6 +255,445 @@ model Account {
 		});
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12134
+	 */
+	describe("prisma back-relations that already exist under another name", () => {
+		const existing = ({
+			sessionModel = "Session",
+			userRelations,
+			sessionRelations = `userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)`,
+			extraModels = "",
+		}: {
+			sessionModel?: string;
+			userRelations: string;
+			sessionRelations?: string;
+			extraModels?: string;
+		}) => `generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id            String   @id
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  ${userRelations}
+
+  @@map("user")
+}
+
+model ${sessionModel} {
+  id        String   @id
+  expiresAt DateTime
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ipAddress String?
+  userAgent String?
+  ${sessionRelations}
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
+${extraModels}`;
+		const generate = async (
+			schemaPrisma: string,
+			options: Partial<BetterAuthOptions> = {},
+			usePlural = false,
+		) => {
+			const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ba-prisma-"));
+			const file = path.join(tmpDir, "schema.prisma");
+			fs.writeFileSync(file, schemaPrisma);
+			const database = prismaAdapter(
+				{},
+				{
+					provider: "postgresql",
+					usePlural,
+				},
+			);
+			try {
+				return await generatePrismaSchema({
+					file,
+					adapter: database({} as BetterAuthOptions),
+					options: {
+						database,
+						...options,
+					},
+				});
+			} finally {
+				fs.rmSync(tmpDir, { recursive: true, force: true });
+			}
+		};
+		const userFieldsOfType = (code: string | undefined, type: string) => {
+			const user = code?.match(/model User \{([\s\S]*?)\n\}/)?.[1] ?? "";
+			return user.match(new RegExp(`^\\s*\\w+\\s+${type}[[?]`, "gm")) ?? [];
+		};
+
+		it("keeps a camelCase back-relation instead of adding a second one", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: `userSessions  Session[]
+  userAccounts  Account[]`,
+				}),
+			);
+
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+			expect(userFieldsOfType(code, "Account")).toHaveLength(1);
+		});
+
+		it("keeps a back-relation to a custom model name with uppercase letters", async () => {
+			const { code } = await generate(
+				existing({
+					sessionModel: "UserSession",
+					userRelations: `userSessions  UserSession[]
+  accounts      Account[]`,
+				}),
+				{ session: { modelName: "UserSession" } },
+			);
+
+			expect(userFieldsOfType(code, "UserSession")).toHaveLength(1);
+			expect(userFieldsOfType(code, "Account")).toHaveLength(1);
+		});
+
+		it("leaves a schema with the generated back-relation names unchanged", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: `sessions      Session[]
+  accounts      Account[]`,
+				}),
+			);
+			const { code: again } = await generate(code!);
+
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+			expect(userFieldsOfType(code, "Account")).toHaveLength(1);
+			// An unchanged schema comes back as empty code, so nothing is written.
+			expect(again).toBe("");
+		});
+
+		it("keeps an unnamed back-relation that carries an empty @relation()", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: `userSessions  Session[] @relation()
+  accounts      Account[]`,
+				}),
+			);
+
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+		});
+
+		it("keeps a back-relation paired with the owning side by relation name", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: `userSessions  Session[] @relation("UserSessions")
+  accounts      Account[]`,
+					sessionRelations: `userId    String
+  user      User     @relation("UserSessions", fields: [userId], references: [id], onDelete: Cascade)`,
+				}),
+			);
+
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+		});
+
+		it("adds a missing back-relation under the relation name of the owning side", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: "accounts      Account[]",
+					sessionRelations: `userId    String
+  user      User     @relation("UserSessions", fields: [userId], references: [id], onDelete: Cascade)`,
+				}),
+			);
+
+			expect(code).toMatch(
+				/^\s*sessions\s+Session\[\]\s+@relation\("UserSessions"\)\s*$/m,
+			);
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+		});
+
+		it("adds a missing optional back-relation under the relation name of a unique foreign key", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: `accounts      Account[]
+  sessions      Session[]`,
+					extraModels: `
+model Profile {
+  id     String @id
+  userId String @unique
+  user   User   @relation("User \\"Profile\\"", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("profile")
+}
+`,
+				}),
+				{
+					plugins: [
+						{
+							id: "profile",
+							schema: {
+								profile: {
+									fields: {
+										userId: {
+											type: "string",
+											required: true,
+											unique: true,
+											references: {
+												model: "user",
+												field: "id",
+											},
+										},
+									},
+								},
+							},
+						},
+					],
+				},
+			);
+
+			expect(code).toMatch(
+				/^\s*profile\s+Profile\?\s+@relation\("User \\"Profile\\""\)\s*$/m,
+			);
+			expect(userFieldsOfType(code, "Profile")).toHaveLength(1);
+		});
+
+		it("takes the relation name from the relation to this model when a composite key shares the foreign key", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: "accounts      Account[]",
+					sessionRelations: `tenantId     String?
+  tenantMember TenantMember? @relation("SessionTenantMember", fields: [tenantId, userId], references: [tenantId, userId])
+  userId       String
+  user         User          @relation("UserSessions", fields: [userId], references: [id], onDelete: Cascade)`,
+					extraModels: `
+model TenantMember {
+  tenantId String
+  userId   String
+  sessions Session[] @relation("SessionTenantMember")
+
+  @@id([tenantId, userId])
+}
+`,
+				}),
+			);
+
+			expect(code).toMatch(
+				/^\s*sessions\s+Session\[\]\s+@relation\("UserSessions"\)\s*$/m,
+			);
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+		});
+
+		it("keeps a named back-relation paired with a composite foreign key", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: `tenantId      String
+  userSessions  Session[] @relation("UserSessions")
+  accounts      Account[]
+
+  @@unique([tenantId, id])`,
+					sessionRelations: `tenantId  String
+  userId    String
+  user      User     @relation("UserSessions", fields: [tenantId, userId], references: [tenantId, id], onDelete: Cascade)`,
+				}),
+			);
+
+			expect(code).not.toMatch(/^\s*sessions\s+Session\[\]/m);
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+		});
+
+		const twoCompoundUsers = (userBackRelations: string) =>
+			existing({
+				userRelations: `tenantId      String
+  orgId         String
+  ${userBackRelations}
+  accounts      Account[]
+
+  @@unique([tenantId, id])
+  @@unique([orgId, id])`,
+				sessionRelations: `tenantId  String
+  orgId     String
+  userId    String
+  tenantUser User    @relation("TenantSessions", fields: [tenantId, userId], references: [tenantId, id])
+  orgUser    User    @relation("OrgSessions", fields: [orgId, userId], references: [orgId, id])`,
+			});
+
+		it("names the back-relation after the only compound relation still missing one", async () => {
+			const { code } = await generate(
+				twoCompoundUsers(
+					'tenantSessions Session[] @relation("TenantSessions")',
+				),
+			);
+
+			expect(code).toMatch(
+				/^\s*sessions\s+Session\[\]\s+@relation\("OrgSessions"\)\s*$/m,
+			);
+			expect(userFieldsOfType(code, "Session")).toHaveLength(2);
+		});
+
+		it("refuses to add a back-relation when its field name belongs to another relation", async () => {
+			await expect(
+				generate(
+					twoCompoundUsers(
+						'sessions      Session[] @relation("TenantSessions")',
+					),
+				),
+			).rejects.toThrow(/"OrgSessions".*"sessions"/);
+		});
+
+		it("refuses to guess between compound relations that all lack a back-relation", async () => {
+			await expect(generate(twoCompoundUsers(""))).rejects.toThrow(
+				/"TenantSessions".*"OrgSessions"/,
+			);
+		});
+
+		const singleAndCompoundUser = existing({
+			userRelations: `tenantId      String
+  accounts      Account[]
+
+  @@unique([tenantId, id])`,
+			sessionRelations: `tenantId   String
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenantUser User     @relation("TenantSessions", fields: [tenantId, userId], references: [tenantId, id])`,
+		});
+
+		it("adds only the back-relation of the single-column relation when a compound one also lacks it", async () => {
+			const { code } = await generate(singleAndCompoundUser);
+
+			expect(code).toMatch(/^\s*sessions\s+Session\[\]\s*$/m);
+			expect(userFieldsOfType(code, "Session")).toHaveLength(1);
+		});
+
+		const revokedBy = `revokedById String?
+  revokedBy   User?    @relation("RevokedBy", fields: [revokedById], references: [id])`;
+		const ownedSession = `userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)`;
+
+		it.each([
+			[
+				"after the owning side of the foreign key",
+				`${ownedSession}\n  ${revokedBy}`,
+			],
+			[
+				"before the owning side of the foreign key",
+				`${revokedBy}\n  ${ownedSession}`,
+			],
+			["while the foreign key is still missing", revokedBy],
+		])(
+			"adds the back-relation when another named relation exists %s",
+			async (_, sessionRelations) => {
+				const { code } = await generate(
+					existing({
+						userRelations: `revokedSessions Session[] @relation("RevokedBy")
+  accounts        Account[]`,
+						sessionRelations,
+					}),
+				);
+
+				expect(code).toMatch(/^\s*sessions\s+Session\[\]\s*$/m);
+				expect(userFieldsOfType(code, "Session")).toHaveLength(2);
+			},
+		);
+
+		it("keeps a back-relation paired by relation name when usePlural is enabled", async () => {
+			const { code } = await generate("", {}, true);
+			const named = code!
+				.replace(
+					"sessions      Sessions[]",
+					'userSessions  Sessions[] @relation("UserSessions")',
+				)
+				.replace(
+					"users     Users    @relation(fields: [userId]",
+					'users     Users    @relation("UserSessions", fields: [userId]',
+				);
+			const { code: again } = await generate(named, {}, true);
+
+			expect(named).toContain('@relation("UserSessions", fields: [userId]');
+			expect(again || named).not.toMatch(/^\s*sessions\s+Sessions\[\]/m);
+		});
+
+		it("keeps an optional back-relation to a unique foreign key", async () => {
+			const { code } = await generate(
+				existing({
+					userRelations: `accounts       Account[]
+  sessions       Session[]
+  currentProfile Profile?`,
+					extraModels: `
+model Profile {
+  id     String @id
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("profile")
+}
+`,
+				}),
+				{
+					plugins: [
+						{
+							id: "profile",
+							schema: {
+								profile: {
+									fields: {
+										userId: {
+											type: "string",
+											required: true,
+											unique: true,
+											references: {
+												model: "user",
+												field: "id",
+											},
+										},
+									},
+								},
+							},
+						},
+					],
+				},
+			);
+
+			expect(userFieldsOfType(code, "Profile")).toHaveLength(1);
+		});
+	});
+
 	it("should generate prisma schema", async () => {
 		const schema = await generatePrismaSchema({
 			file: "test.prisma",
@@ -2756,5 +3195,393 @@ describe("generate: declined confirmation", () => {
 
 		expect(exit).toHaveBeenCalledWith(130);
 		expect(fs.readdirSync(cwd)).toEqual([]);
+	});
+});
+
+/**
+ * @see https://www.prisma.io/docs/orm/prisma-client/special-fields-and-types/working-with-scalar-lists-arrays
+ */
+describe("Prisma scalar list fields by provider", () => {
+	const listFieldsOptions = (
+		provider: "sqlite" | "mysql" | "sqlserver",
+	): BetterAuthOptions => ({
+		database: prismaAdapter({}, { provider }),
+		user: {
+			additionalFields: {
+				tags: { type: "string[]", required: true },
+				optionalTags: { type: "string[]", required: false },
+				scores: { type: "number[]", required: true },
+				optionalScores: { type: "number[]", required: false },
+			},
+		},
+	});
+
+	it("emits String/String? instead of scalar lists for sqlserver", async () => {
+		const options = listFieldsOptions("sqlserver");
+		const schema = await generatePrismaSchema({
+			file: "sqlserver-lists.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/tags\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalTags\s+String\?/);
+		expect(schema.code).toMatch(/scores\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalScores\s+String\?/);
+		expect(schema.code).not.toContain("String[]");
+		expect(schema.code).not.toContain("Int[]");
+	});
+
+	it.each(["sqlite", "mysql"] as const)(
+		"keeps optional number lists nullable for %s",
+		async (provider) => {
+			const options = listFieldsOptions(provider);
+			const schema = await generatePrismaSchema({
+				file: `${provider}-lists.prisma`,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+
+			expect(schema.code).toMatch(/scores\s+String(?![?[])/);
+			expect(schema.code).toMatch(/optionalScores\s+String\?/);
+		},
+	);
+
+	it("omits list defaults for mysql", async () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "mysql" }),
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", defaultValue: ["a"] },
+					scores: { type: "number[]", defaultValue: [1, 2] },
+				},
+			},
+		};
+		const schema = await generatePrismaSchema({
+			file: "mysql-list-defaults.prisma",
+			adapter: prismaAdapter({}, { provider: "mysql" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/tags\s+String(?:\s+@db\.Text)?\s*\n/);
+		expect(schema.code).toMatch(/scores\s+String(?:\s+@db\.Text)?\s*\n/);
+	});
+
+	it.each(["sqlite", "sqlserver"] as const)(
+		"writes list defaults as JSON strings for %s",
+		async (provider) => {
+			const options: BetterAuthOptions = {
+				database: prismaAdapter({}, { provider }),
+				user: {
+					additionalFields: {
+						emptyTags: { type: "string[]", defaultValue: [] },
+						tags: { type: "string[]", defaultValue: ["a", 'b"c'] },
+						scores: { type: "number[]", defaultValue: [1, 2] },
+					},
+				},
+			};
+			const schema = await generatePrismaSchema({
+				file: `${provider}-list-defaults.prisma`,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+
+			expect(schema.code).toMatch(
+				/emptyTags\s+String\s+(?:@db\.NVarChar\(Max\)\s+)?@default\("\[\]"\)/,
+			);
+			expect(schema.code).toContain('@default("[\\"a\\",\\"b\\\\\\"c\\"]")');
+			expect(schema.code).toMatch(
+				/scores\s+String\s+(?:@db\.NVarChar\(Max\)\s+)?@default\("\[1,2\]"\)/,
+			);
+		},
+	);
+
+	it("emits String for JSON fields on sqlserver", async () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+			user: {
+				additionalFields: {
+					settings: { type: "json", required: true },
+					optionalSettings: { type: "json", required: false },
+				},
+			},
+		};
+		const schema = await generatePrismaSchema({
+			file: "sqlserver-json.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+
+		expect(schema.code).toMatch(/settings\s+String(?![?[])/);
+		expect(schema.code).toMatch(/optionalSettings\s+String\?/);
+		expect(schema.code).not.toMatch(/\bJson\b/);
+	});
+});
+
+describe("Prisma list and JSON fields from earlier generated schemas", () => {
+	const fieldsOptions = (
+		provider: "sqlite" | "mysql" | "sqlserver",
+	): BetterAuthOptions => ({
+		database: prismaAdapter({}, { provider }),
+		user: {
+			additionalFields: {
+				tags: { type: "string[]", defaultValue: ["a", "b"] },
+				scores: { type: "number[]", required: false },
+				settings: { type: "json", required: false },
+			},
+		},
+	});
+
+	const regenerateFrom = async (
+		provider: "sqlite" | "mysql" | "sqlserver",
+		toEarlierOutput: (code: string) => string,
+	) => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-lists-"));
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const options = fieldsOptions(provider);
+		const generate = () =>
+			generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider })(options),
+				options,
+			});
+		try {
+			const current = await generate();
+			const earlier = toEarlierOutput(current.code!);
+			expect(earlier).not.toBe(current.code);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), earlier);
+			return await generate();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	};
+
+	it("replaces sqlserver list and Json fields with String", async () => {
+		const updated = await regenerateFrom("sqlserver", (code) =>
+			code
+				.replace(/(\btags\s+)String[^\n]*/, '$1String[] @default(["a", "b"])')
+				.replace(/(\bscores\s+)String\?[^\n]*/, "$1Int[]")
+				.replace(/(\bsettings\s+)String\?[^\n]*/, "$1Json?"),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(
+			/tags\s+String\s+@db\.NVarChar\(Max\)\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+		);
+		expect(updated.code).toMatch(/scores\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(updated.code).toMatch(/settings\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(updated.code).not.toMatch(/String\[\]|Int\[\]|\bJson\b/);
+	});
+
+	it("replaces list literal defaults with JSON strings for sqlite", async () => {
+		const updated = await regenerateFrom("sqlite", (code) =>
+			code.replace(
+				/(\btags\s+String)\s+@default\([^\n]*\)/,
+				'$1 @default(["a", "b"])',
+			),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(
+			/tags\s+String\s+@default\("\[\\"a\\",\\"b\\"\]"\)/,
+		);
+	});
+
+	it("removes list literal defaults for mysql", async () => {
+		const updated = await regenerateFrom("mysql", (code) =>
+			code.replace(/(\btags\s+String)[^\n]*/, '$1 @default(["a", "b"])'),
+		);
+
+		expect(updated.overwrite).toBe(true);
+		expect(updated.code).toMatch(/tags\s+String\s*\n/);
+	});
+});
+
+/**
+ * @see https://learn.microsoft.com/en-us/sql/t-sql/data-types/nchar-and-nvarchar-transact-sql
+ */
+describe("Prisma SQL Server string lengths", () => {
+	const generateSqlServerSchema = () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+			plugins: [compoundIndexPlugin()],
+			user: {
+				additionalFields: {
+					tags: { type: "string[]", defaultValue: [] },
+					settings: { type: "json", required: false },
+				},
+			},
+		};
+		return generatePrismaSchema({
+			file: "sqlserver-lengths.prisma",
+			adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+			options,
+		});
+	};
+
+	it("emits NVarChar(Max) for unindexed string, list, and JSON fields", async () => {
+		const { code } = await generateSqlServerSchema();
+
+		expect(code).toMatch(/accessToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/refreshToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/idToken\s+String\?\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(/value\s+String\s+@db\.NVarChar\(Max\)/);
+		expect(code).toMatch(
+			/tags\s+String\s+@db\.NVarChar\(Max\)\s+@default\("\[\]"\)/,
+		);
+		expect(code).toMatch(/settings\s+String\?\s+@db\.NVarChar\(Max\)/);
+	});
+
+	it("keeps key, indexed, and sortable fields bounded", async () => {
+		const { code } = await generateSqlServerSchema();
+		const line = (name: string) =>
+			code!.split("\n").find((l) => new RegExp(`^\\s+${name}\\s`).test(l));
+
+		// SQL Server cannot index NVARCHAR(MAX) columns.
+		for (const name of [
+			"id",
+			"email",
+			"userId",
+			"identifier",
+			"name",
+			"connection_id",
+			"external_id",
+			"provisioning_status",
+		]) {
+			expect(line(name)).toBeDefined();
+			expect(line(name)).not.toContain("@db.");
+		}
+	});
+
+	it("leaves an existing bare token field unchanged", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prisma-mssql-bare-"));
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "sqlserver" }),
+		};
+		const generate = () =>
+			generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		try {
+			const current = await generate();
+			const earlier = current.code!.replace(
+				/(\baccessToken\s+String\?)\s+@db\.NVarChar\(Max\)/,
+				"$1",
+			);
+			expect(earlier).not.toBe(current.code);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), earlier);
+
+			const updated = await generate();
+			// An empty result means the schema needs no changes.
+			expect(updated.code).toBe("");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+
+	it("bounds an existing NVarChar(Max) field when a table index adds it", async () => {
+		const tmpDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "prisma-mssql-index-"),
+		);
+		const file = path.relative(
+			process.cwd(),
+			path.join(tmpDir, "schema.prisma"),
+		);
+		const generate = (indexed: boolean) => {
+			const options: BetterAuthOptions = {
+				database: prismaAdapter({}, { provider: "sqlserver" }),
+				plugins: [
+					{
+						id: "audit",
+						schema: {
+							auditEvent: {
+								fields: {
+									actorId: { type: "string", fieldName: "actor_id" },
+									detail: { type: "string" },
+								},
+								...(indexed ? { indexes: [{ fields: ["actorId"] }] } : {}),
+							},
+						},
+					},
+				],
+			};
+			return generatePrismaSchema({
+				file,
+				adapter: prismaAdapter({}, { provider: "sqlserver" })(options),
+				options,
+			});
+		};
+		try {
+			const first = await generate(false);
+			expect(first.code).toMatch(/actor_id\s+String\s+@db\.NVarChar\(Max\)/);
+			fs.writeFileSync(path.join(tmpDir, "schema.prisma"), first.code!);
+
+			const updated = await generate(true);
+			expect(updated.code).toMatch(/@@index\(\[actor_id\]/);
+			expect(updated.code).toMatch(/actor_id\s+String\s*\n/);
+			expect(updated.code).toMatch(/detail\s+String\s+@db\.NVarChar\(Max\)/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true });
+		}
+	});
+});
+
+/**
+ * @see https://dev.mysql.com/doc/refman/8.4/en/blob.html
+ */
+describe("Prisma MySQL list and JSON fields", () => {
+	const generateMySqlSchema = () => {
+		const options: BetterAuthOptions = {
+			database: prismaAdapter({}, { provider: "mysql" }),
+			plugins: [
+				{
+					id: "clients",
+					schema: {
+						oauthClient: {
+							fields: {
+								redirectUris: { type: "string[]", required: true },
+								clientCredentialsScopes: {
+									type: "string[]",
+									required: false,
+									defaultValue: [],
+								},
+								scores: { type: "number[]", defaultValue: [1, 2] },
+								metadata: { type: "json", required: false },
+								settings: { type: "json", defaultValue: {} },
+								labels: { type: "string[]", index: true },
+							},
+						},
+					},
+				},
+			],
+		};
+		return generatePrismaSchema({
+			file: "mysql-lists.prisma",
+			adapter: prismaAdapter({}, { provider: "mysql" })(options),
+			options,
+		});
+	};
+
+	it("types list and JSON fields as Text without a database default", async () => {
+		const { code } = await generateMySqlSchema();
+		const line = (name: string) =>
+			code!.split("\n").find((l) => new RegExp(`^\\s+${name}\\s`).test(l));
+
+		// MySQL rejects a default on a TEXT column (error 1101).
+		expect(line("redirectUris")).toMatch(/String\s+@db\.Text\s*$/);
+		expect(line("clientCredentialsScopes")).toMatch(/String\?\s+@db\.Text\s*$/);
+		expect(line("scores")).toMatch(/String\s+@db\.Text\s*$/);
+		expect(line("metadata")).toMatch(/String\?\s+@db\.Text\s*$/);
+		expect(line("settings")).toMatch(/String\s+@db\.Text\s*$/);
+		expect(line("labels")).not.toContain("@db.");
 	});
 });

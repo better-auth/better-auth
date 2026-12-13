@@ -52,12 +52,9 @@ interface JwksCacheEntry {
 	jwks?: JSONWebKeySet | undefined;
 	/** Start time of the fetch that produced `jwks`. */
 	fetchedAt: number;
-	/**
-	 * Completion timestamp of the last failed expired-cache refetch attempt, or
-	 * start time of the last refetch for a key missing from `jwks`, whatever
-	 * its outcome.
-	 */
+	/** Start time of the last key-miss refetch, regardless of outcome. */
 	refetchedAt: number;
+	failedRefresh?: { startedAt: number; failedAt: number } | undefined;
 	pending?: { promise: Promise<JSONWebKeySet>; startedAt: number } | undefined;
 }
 
@@ -147,6 +144,7 @@ function isFetching(entry: JwksCacheEntry, now: number): boolean {
 async function loadJwks(
 	entry: JwksCacheEntry,
 	jwksFetch: JwksFetchOptions["jwksFetch"],
+	recordExpiredRefreshFailure = false,
 ): Promise<JSONWebKeySet> {
 	const now = Date.now();
 	if (!entry.pending || !isFetching(entry, now)) {
@@ -157,6 +155,9 @@ async function loadJwks(
 					if (now >= entry.fetchedAt) {
 						entry.jwks = jwks;
 						entry.fetchedAt = now;
+						if (entry.failedRefresh && now >= entry.failedRefresh.startedAt) {
+							entry.failedRefresh = undefined;
+						}
 					}
 					return jwks;
 				})
@@ -178,9 +179,26 @@ async function loadJwks(
 				);
 			}),
 		]);
+	} catch (error) {
+		if (
+			recordExpiredRefreshFailure &&
+			entry.fetchedAt < startedAt &&
+			startedAt >= (entry.failedRefresh?.startedAt ?? 0)
+		) {
+			entry.failedRefresh = { startedAt, failedAt: Date.now() };
+		}
+		throw error;
 	} finally {
 		clearTimeout(timeout);
 	}
+}
+
+function isInJwksRefetchCooldown(entry: JwksCacheEntry, now: number): boolean {
+	const lastRefetch = Math.max(
+		entry.refetchedAt,
+		entry.failedRefresh?.failedAt ?? 0,
+	);
+	return now - lastRefetch < JWKS_REFETCH_COOLDOWN_MS;
 }
 
 /**
@@ -198,7 +216,7 @@ async function refreshJwks(
 	if (entry.jwks !== current) return entry.jwks;
 	const now = Date.now();
 	if (!isFetching(entry, now)) {
-		if (now - entry.refetchedAt < JWKS_REFETCH_COOLDOWN_MS) return undefined;
+		if (isInJwksRefetchCooldown(entry, now)) return undefined;
 		entry.refetchedAt = now;
 	}
 	return loadJwks(entry, jwksFetch);
@@ -332,6 +350,12 @@ export interface VerifyAccessTokenRequestOptions
 		 */
 		replayStore?: DpopReplayStore;
 		signingAlgorithms?: readonly string[];
+		/**
+		 * Require DPoP-bound access tokens and reject unbound bearer tokens.
+		 *
+		 * @default false
+		 */
+		required?: boolean;
 	};
 }
 
@@ -518,7 +542,7 @@ async function getJwksForVerification(
 	};
 
 	const expired = getStaleJwks(now);
-	if (expired && now - entry.refetchedAt < JWKS_REFETCH_COOLDOWN_MS) {
+	if (expired && isInJwksRefetchCooldown(entry, now)) {
 		if (expired.canUse) {
 			return { jwks: expired.stale, kid, refresh: refreshStale };
 		}
@@ -529,10 +553,9 @@ async function getJwksForVerification(
 	}
 
 	try {
-		return { jwks: await loadJwks(entry, opts.jwksFetch), kid };
+		return { jwks: await loadJwks(entry, opts.jwksFetch, true), kid };
 	} catch (error) {
 		const failedAt = Date.now();
-		entry.refetchedAt = failedAt;
 		// An earlier fetch that outlived its wait can land while this one fails.
 		// Its set replaces the one read above, which may still hold a key the
 		// issuer has since dropped, so the entry is read again and each set is
@@ -548,20 +571,63 @@ async function getJwksForVerification(
 	}
 }
 
+/**
+ * Merges a validated remote introspection payload with a locally verified JWT
+ * payload without weakening sender-constraint confirmation (`cnf.jkt`).
+ */
+function mergeIntrospectionPayload(
+	localPayload: JWTPayload | undefined,
+	remotePayload: JWTPayload,
+): JWTPayload {
+	if (!localPayload) return remotePayload;
+	const localJkt = getDpopJktFromPayload(localPayload);
+	if (localJkt === undefined) return remotePayload;
+
+	const remoteCnf = remotePayload.cnf;
+	if (remoteCnf !== undefined) {
+		if (
+			!remoteCnf ||
+			typeof remoteCnf !== "object" ||
+			Array.isArray(remoteCnf)
+		) {
+			throw invalidTokenError(
+				"conflicting DPoP confirmation in introspection response",
+			);
+		}
+		const remoteJkt = getDpopJktFromPayload(remotePayload);
+		if ("jkt" in remoteCnf && remoteJkt !== localJkt) {
+			throw invalidTokenError(
+				"conflicting DPoP confirmation in introspection response",
+			);
+		}
+	}
+
+	return {
+		...remotePayload,
+		cnf: {
+			...(localPayload.cnf as Record<string, unknown>),
+			...(remoteCnf as Record<string, unknown> | undefined),
+			jkt: localJkt,
+		},
+	};
+}
+
 async function verifyAccessTokenPayload(
 	token: string,
 	opts: VerifyAccessTokenOptions,
 ) {
+	let localPayload: JWTPayload | undefined;
 	let payload: JWTPayload | undefined;
 	// Locally verify
 	const jwksFetch = opts.jwksFetch ?? opts.jwksUrl;
 	if (jwksFetch && !opts?.remoteVerify?.force) {
 		try {
-			payload = await verifyJwsAccessToken(token, {
+			localPayload = await verifyJwsAccessToken(token, {
 				jwksFetch,
 				jwksCacheKey: opts.jwksCacheKey,
 				verifyOptions: opts.verifyOptions,
 			});
+			payload = localPayload;
 		} catch (error) {
 			if (error instanceof Error) {
 				if (error.name === "TypeError" || error.name === "JWSInvalid") {
@@ -620,6 +686,7 @@ async function verifyAccessTokenPayload(
 		// opted in via `remoteVerify.allowMissingAudience`.
 		// `typ` checks the JWT header (RFC 9068 §4). An introspection response is
 		// a claim set with no header, so only the local check can enforce it.
+		let remotePayload: JWTPayload;
 		try {
 			const unsecuredJwt = new UnsecuredJWT(introspect).encode();
 			const { typ: _typ, audience, ...claimOptions } = opts.verifyOptions;
@@ -629,7 +696,7 @@ async function verifyAccessTokenPayload(
 				unsecuredJwt,
 				skipAudience ? claimOptions : { ...claimOptions, audience },
 			);
-			payload = verify.payload;
+			remotePayload = verify.payload;
 		} catch (error) {
 			if (error instanceof joseErrors.JWTExpired) {
 				throw invalidTokenError("token expired");
@@ -642,6 +709,7 @@ async function verifyAccessTokenPayload(
 			}
 			throw new Error(error as unknown as string);
 		}
+		payload = mergeIntrospectionPayload(localPayload, remotePayload);
 	}
 
 	if (!payload) throw invalidTokenError("no token payload");
@@ -841,6 +909,7 @@ export async function verifyAccessTokenRequest(
 			replayStore: opts.dpop?.replayStore ?? defaultDpopReplayStore,
 			proofMaxAgeSeconds: opts.dpop?.proofMaxAgeSeconds,
 			signingAlgorithms: opts.dpop?.signingAlgorithms,
+			required: opts.dpop?.required,
 		});
 	} catch (error) {
 		if (isDpopBindingError(error)) {

@@ -1,5 +1,6 @@
 import type { BetterAuthPlugin, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import { BetterAuthError } from "@better-auth/core/error";
 import { APIError } from "../../api";
 import { HIDE_METADATA } from "../../utils";
 import { PACKAGE_VERSION } from "../../version";
@@ -30,12 +31,104 @@ type ScalarTheme =
 	| "laserwave"
 	| "none";
 
+const DEFAULT_SCALAR_SCRIPT_URL =
+	"https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.87.1/dist/browser/standalone.js";
+const DEFAULT_SCALAR_SCRIPT_INTEGRITY =
+	"sha384-YfnkC9iq1snsT68j3AW/rvMG5aX/CARjtg3Tou/l5rhf1PlV3S0vObPxeocU4ksK";
+
+const HTML_ATTR_ESCAPES: Record<string, string> = {
+	"&": "&amp;",
+	"<": "&lt;",
+	">": "&gt;",
+	'"': "&quot;",
+	"'": "&#39;",
+};
+
+const escapeHtmlAttr = (value: string): string =>
+	value.replace(/[&<>"']/g, (ch) => HTML_ATTR_ESCAPES[ch]!);
+
+const serializeJsonForScript = (value: unknown): string =>
+	JSON.stringify(value)
+		.replace(/</g, "\\u003c")
+		.replace(/>/g, "\\u003e")
+		.replace(/&/g, "\\u0026")
+		.replace(/\u2028/g, "\\u2028")
+		.replace(/\u2029/g, "\\u2029");
+
+interface ResolvedScalarScript {
+	url: string;
+	integrity?: string | undefined;
+}
+
+const resolveScalarScript = (
+	scriptUrl: OpenAPIOptions["scriptUrl"],
+): ResolvedScalarScript => {
+	if (scriptUrl === undefined) {
+		return {
+			url: DEFAULT_SCALAR_SCRIPT_URL,
+			integrity: DEFAULT_SCALAR_SCRIPT_INTEGRITY,
+		};
+	}
+
+	if (
+		typeof scriptUrl !== "string" ||
+		scriptUrl.length === 0 ||
+		scriptUrl.trim() !== scriptUrl
+	) {
+		throw new BetterAuthError(
+			"options.scriptUrl must be a non-empty root-relative path or http(s) URL",
+		);
+	}
+
+	const isRootRelative = /^\/(?![\\/])/.test(scriptUrl);
+	if (!isRootRelative) {
+		let parsed: URL;
+		try {
+			parsed = new URL(scriptUrl);
+		} catch {
+			throw new BetterAuthError(
+				"options.scriptUrl must be a root-relative path or an http(s) URL",
+			);
+		}
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+			throw new BetterAuthError(
+				"options.scriptUrl must use the http: or https: protocol",
+			);
+		}
+	}
+
+	return { url: scriptUrl };
+};
+
 const getHTML = (
 	apiReference: Record<string, any>,
+	script: ResolvedScalarScript,
 	theme?: ScalarTheme | undefined,
 	nonce?: string | undefined,
 ) => {
-	const nonceAttr = nonce ? `nonce="${nonce}"` : "";
+	const configuration = {
+		favicon: `data:image/svg+xml;utf8,${encodeURIComponent(logo)}`,
+		theme: theme || "default",
+		metaData: {
+			title: "Better Auth API",
+			description: "API Reference for your Better Auth Instance",
+		},
+	};
+	const escapedNonce = nonce ? escapeHtmlAttr(nonce) : undefined;
+	const nonceMeta = escapedNonce
+		? `\n    <meta property="csp-nonce" content="${escapedNonce}" />`
+		: "";
+	const scriptAttrs = [
+		`src="${escapeHtmlAttr(script.url)}"`,
+		...(script.integrity
+			? [
+					`integrity="${escapeHtmlAttr(script.integrity)}"`,
+					'crossorigin="anonymous"',
+				]
+			: []),
+		...(escapedNonce ? [`nonce="${escapedNonce}"`] : []),
+	].join(" ");
+
 	return `<!doctype html>
 <html>
   <head>
@@ -43,28 +136,16 @@ const getHTML = (
     <meta charset="utf-8" />
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1" />
+      content="width=device-width, initial-scale=1" />${nonceMeta}
   </head>
   <body>
     <script
       id="api-reference"
-      type="application/json">
-    ${JSON.stringify(apiReference)}
+      type="application/json"
+      data-configuration="${escapeHtmlAttr(JSON.stringify(configuration))}">
+    ${serializeJsonForScript(apiReference)}
     </script>
-	 <script ${nonceAttr}>
-      var configuration = {
-	  	favicon: "data:image/svg+xml;utf8,${encodeURIComponent(logo)}",
-	   	theme: "${theme || "default"}",
-        metaData: {
-			title: "Better Auth API",
-			description: "API Reference for your Better Auth Instance",
-		}
-      }
-
-      document.getElementById('api-reference').dataset.configuration =
-        JSON.stringify(configuration)
-    </script>
-	  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference" ${nonceAttr}></script>
+    <script ${scriptAttrs}></script>
   </body>
 </html>`;
 };
@@ -92,15 +173,26 @@ export interface OpenAPIOptions {
 	 */
 	theme?: ScalarTheme | undefined;
 	/**
-	 * A 'nonce' string to be attached to inline scripts
+	 * A 'nonce' string to be attached to scripts and the CSP nonce metadata tag
 	 * for Content Security Policy (CSP) compliance.
 	 * @default undefined
 	 */
 	nonce?: string | undefined;
+	/**
+	 * Custom URL for the Scalar API reference browser bundle, such as a
+	 * self-hosted `/scalar.js` asset. Accepts a root-relative path or an
+	 * absolute `http:`/`https:` URL.
+	 *
+	 * Defaults to the pinned `@scalar/api-reference` bundle on jsDelivr with
+	 * Subresource Integrity. When set, the default integrity hash and
+	 * `crossorigin` attribute are omitted.
+	 */
+	scriptUrl?: string | undefined;
 }
 
 export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
 	const path = options?.path ?? "/reference";
+	const script = resolveScalarScript(options?.scriptUrl);
 	return {
 		id: "open-api",
 		version: PACKAGE_VERSION,
@@ -126,11 +218,15 @@ export const openAPI = <O extends OpenAPIOptions>(options?: O | undefined) => {
 						throw new APIError("NOT_FOUND");
 					}
 					const schema = await generator(ctx.context, ctx.context.options);
-					return new Response(getHTML(schema, options?.theme, options?.nonce), {
-						headers: {
-							"Content-Type": "text/html",
+					return new Response(
+						getHTML(schema, script, options?.theme, options?.nonce),
+						{
+							headers: {
+								"Content-Type": "text/html; charset=utf-8",
+								"X-Content-Type-Options": "nosniff",
+							},
 						},
-					});
+					);
 				},
 			),
 		},

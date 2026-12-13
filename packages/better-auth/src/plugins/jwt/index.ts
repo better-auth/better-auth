@@ -1,21 +1,71 @@
-import type { BetterAuthPlugin } from "@better-auth/core";
+import type {
+	BetterAuthPlugin,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { JSONWebKeySet, JWTPayload } from "jose";
 import * as z from "zod";
-import { APIError, sessionMiddleware } from "../../api";
+import {
+	APIError,
+	getAuthoritativeSessionFromCtx,
+	isStateful,
+} from "../../api";
+import { getSessionSource } from "../../api/state/session-source";
 import { mergeSchema } from "../../db/schema";
 import { PACKAGE_VERSION } from "../../version";
-import { getDefaultKeyAlg, getJwksAdapter } from "./adapter";
+import { getJwksAdapter, getKeyAlg } from "./adapter";
 import { createCookieCacheSigner } from "./cookie-cache";
 import { schema } from "./schema";
 import { getJwtToken, signJWT } from "./sign";
 import type { JwtOptions } from "./types";
 import { createJwk } from "./utils";
 import { verifyJWT as verifyJWTHelper } from "./verify";
+
+/**
+ * A token outlives the session it was signed from, so issuing one requires a
+ * session read from the store. API-key sessions are verified on every request.
+ */
+const tokenSessionMiddleware = createAuthMiddleware(async (ctx) => {
+	const session = await getAuthoritativeSessionFromCtx(ctx, {
+		allowOutsideStore: true,
+	});
+	if (!session?.session) {
+		throw APIError.from("UNAUTHORIZED", {
+			message: "Unauthorized",
+			code: "UNAUTHORIZED",
+		});
+	}
+	return {
+		session,
+	};
+});
+
+/**
+ * Whether the session `/get-session` returned can still be signed into a
+ * token. A cookie-cache snapshot can outlive a revocation, so it must still
+ * exist in the store.
+ */
+async function canSignRequestSession(
+	ctx: GenericEndpointContext,
+	session: { session: { token: string; expiresAt: Date | string } },
+) {
+	if (!isStateful(ctx)) {
+		return true;
+	}
+	const source = await getSessionSource(session.session.token);
+	if (source === "store" || source === "plugin-synthetic") {
+		return true;
+	}
+	const stored = await ctx.context.internalAdapter
+		.findSession(session.session.token)
+		.catch(() => null);
+	return !!stored && new Date(stored.session.expiresAt) > new Date();
+}
 
 export { resolveSigningKey, signJWT } from "./sign";
 export type * from "./types";
@@ -136,7 +186,7 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 																kty: {
 																	type: "string",
 																	description:
-																		"Key type (e.g., 'RSA', 'EC', 'OKP')",
+																		"Key type (e.g., 'RSA', 'EC', 'OKP', 'AKP')",
 																},
 																alg: {
 																	type: "string",
@@ -180,6 +230,12 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 																		"Y coordinate for elliptic curve keys (base64url-encoded)",
 																	nullable: true,
 																},
+																pub: {
+																	type: "string",
+																	description:
+																		"Public key for AKP keys such as ML-DSA (base64url-encoded)",
+																	nullable: true,
+																},
 															},
 															required: ["kid", "kty", "alg"],
 														},
@@ -200,44 +256,51 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 						throw new APIError("NOT_FOUND");
 					}
 
-					const adapter = getJwksAdapter(ctx.context.adapter, options);
-
-					let keySets = await adapter.getAllKeys(ctx);
-
-					if (!keySets || keySets?.length === 0) {
-						await createJwk(ctx, options);
-						keySets = await adapter.getAllKeys(ctx);
-					}
-
-					if (!keySets?.length) {
-						throw new BetterAuthError(
-							"No key sets found. Make sure you have a key in your database.",
-						);
-					}
-
 					const now = Date.now();
 					const DEFAULT_GRACE_PERIOD = 60 * 60 * 24 * 30;
 					const gracePeriod =
 						(options?.jwks?.gracePeriod ?? DEFAULT_GRACE_PERIOD) * 1000;
+					const cutoff = new Date(now - gracePeriod);
 
-					const keys = keySets.filter((key) => {
+					const adapter = getJwksAdapter(ctx.context.adapter, options);
+
+					let keySets = await adapter.getPublishableKeys(ctx, cutoff);
+
+					if (!keySets || keySets.length === 0) {
+						const isEmpty = options?.adapter?.getJwks
+							? true
+							: (
+									await (
+										await getCurrentAdapter(ctx.context.adapter)
+									).findMany<{ id: string }>({
+										model: "jwks",
+										select: ["id"],
+										limit: 1,
+									})
+								).length === 0;
+						if (isEmpty) {
+							await createJwk(ctx, options);
+						}
+						// Also covers a key inserted concurrently after the first read.
+						keySets = await adapter.getPublishableKeys(ctx, cutoff);
+						if (isEmpty && !keySets?.length) {
+							throw new BetterAuthError(
+								"No key sets found. Make sure you have a key in your database.",
+							);
+						}
+					}
+
+					const keys = (keySets ?? []).filter((key) => {
 						if (!key.expiresAt) {
 							return true;
 						}
 						return key.expiresAt.getTime() + gracePeriod > now;
 					});
 
-					const keyPairConfig = options?.jwks?.keyPairConfig;
-					const defaultCrv = keyPairConfig
-						? "crv" in keyPairConfig
-							? (keyPairConfig as { crv: string }).crv
-							: undefined
-						: undefined;
 					return ctx.json({
 						keys: keys.map((keySet) => {
 							return {
-								alg: keySet.alg ?? getDefaultKeyAlg(options),
-								crv: keySet.crv ?? defaultCrv,
+								alg: getKeyAlg(keySet, options),
 								...JSON.parse(keySet.publicKey),
 								kid: keySet.id,
 							};
@@ -251,8 +314,9 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 				{
 					method: "GET",
 					requireHeaders: true,
-					use: [sessionMiddleware],
+					use: [tokenSessionMiddleware],
 					metadata: {
+						noStore: true,
 						openapi: {
 							operationId: "getJSONWebToken",
 							description: "Get a JWT token",
@@ -359,7 +423,11 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 						}
 
 						const session = ctx.context.session || ctx.context.newSession;
-						if (session && session.session) {
+						if (
+							session?.session &&
+							(!ctx.context.session ||
+								(await canSignRequestSession(ctx, session)))
+						) {
 							const jwt = await getJwtToken(ctx, options);
 							const exposedHeaders =
 								ctx.context.responseHeaders?.get(

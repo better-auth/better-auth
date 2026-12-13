@@ -37,7 +37,7 @@ export function countAssertions(xml: string): AssertionCounts {
 	};
 }
 
-export function validateSingleAssertion(samlResponse: string): void {
+export function validateSingleAssertion(samlResponse: string): string {
 	let xml: string;
 	try {
 		xml = new TextDecoder().decode(
@@ -68,6 +68,8 @@ export function validateSingleAssertion(samlResponse: string): void {
 			code: "SAML_MULTIPLE_ASSERTIONS",
 		});
 	}
+
+	return xml;
 }
 
 function assertionSignatureFailure(): APIError {
@@ -80,11 +82,13 @@ function assertionSignatureFailure(): APIError {
 /**
  * Verifies that the sole plaintext SAML Assertion, rather than only its
  * enclosing Response, is authenticated by an XML signature from the IdP.
+ * Returns the authenticated Assertion ID so callers can bind it to the
+ * extracted assertion.
  */
 export function verifySAMLAssertionSignature(
 	samlContent: string,
 	verificationOptions: Parameters<typeof saml.SamlLib.verifySignature>[1],
-): void {
+): string {
 	try {
 		const document = new DOMParser({
 			onError: (_level, message) => {
@@ -152,6 +156,7 @@ export function verifySAMLAssertionSignature(
 		) {
 			throw assertionSignatureFailure();
 		}
+		return assertionId;
 	} catch (error) {
 		if (
 			isAPIError(error) &&
