@@ -143,9 +143,11 @@ The calculation assumes that user IDs contain no dot. [OIDC Core §8.1](https://
 
 All `redirect_uris` of a pairwise client must share one non-loopback host and port. Better Auth rejects hostless redirects such as `com.example.app:/callback`, loopback hosts such as `localhost`, `127.0.0.1`, or `[::1]`, and custom schemes such as `app://rp.example.com/callback`. Any app can claim a custom scheme or loopback port. New registrations and changes to redirect URIs that violate these rules fail with `invalid_client_metadata`.
 
-Existing loopback clients retain their subjects across unrelated updates. For clients registered on 1.7.30 or earlier, check the first redirect URI. If it has no host, token issuance and UserInfo requests that need a pairwise subject will fail after the upgrade.
+Existing loopback clients retain their subjects across unrelated updates. Both [client update endpoints](/docs/plugins/oauth-provider/clients#manage-clients) ignore `subject_type`, so you cannot switch a client to or from `pairwise` through an update.
 
-Before upgrading, replace all hostless redirects with HTTPS URLs on the same host and port. A native app cannot keep its custom scheme alongside the new URLs. Changing the hostname or port changes every user's `sub`, so coordinate the change with the client to migrate its account mappings. Changing only the path preserves the subject.
+For clients registered on 1.7.30 or earlier, check the first redirect URI. If it has no host, token issuance and UserInfo requests that need a pairwise subject will fail after the upgrade.
+
+Before upgrading a hostless client, choose one non-loopback hostname and port. Replace the entire redirect list with HTTPS URLs that use that hostname and port. A native app cannot keep its custom scheme alongside the new URLs. Changing the hostname or port changes every user's `sub`, so coordinate the change with the client to migrate its account mappings. Changing only the path preserves the subject.
 
 Better Auth does not support `sector_identifier_uri` and rejects registrations that would need it. See [OIDC Core §8.1](https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg) and [OIDC Registration §2](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata).
 
