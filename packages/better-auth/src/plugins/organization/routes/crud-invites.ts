@@ -411,9 +411,12 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 				// that can refuse an invitation runs before anything is written.
 				// Only an `expiresAt` it returns applies: the rest already exists.
 				if (option?.organizationHooks?.beforeCreateInvitation) {
-					const existingTeamIds = existingInvitation.teamId
-						? existingInvitation.teamId.split(",")
-						: [];
+					const existingTeamIds =
+						"teamId" in existingInvitation &&
+						typeof existingInvitation.teamId === "string" &&
+						existingInvitation.teamId
+							? existingInvitation.teamId.split(",")
+							: [];
 					const response =
 						await option.organizationHooks.beforeCreateInvitation({
 							invitation: {

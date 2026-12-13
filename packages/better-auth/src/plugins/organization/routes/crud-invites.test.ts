@@ -1596,12 +1596,19 @@ describe("resending an invitation runs beforeCreateInvitation", async () => {
 
 	it("lets the hook refuse a resend before anything is written or sent", async () => {
 		let refuse = false;
-		const { client, db, headers, orgId, invitation, hook, sendInvitationEmail } =
-			await setup(async () => {
-				if (refuse) {
-					throw new APIError("FORBIDDEN", { message: "Refused by the app" });
-				}
-			});
+		const {
+			client,
+			db,
+			headers,
+			orgId,
+			invitation,
+			hook,
+			sendInvitationEmail,
+		} = await setup(async () => {
+			if (refuse) {
+				throw new APIError("FORBIDDEN", { message: "Refused by the app" });
+			}
+		});
 		refuse = true;
 
 		const resend = await client.organization.inviteMember({
