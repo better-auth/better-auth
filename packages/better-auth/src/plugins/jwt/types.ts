@@ -201,8 +201,8 @@ export interface JwtOptions {
 		 * This will override the default getJwks from the database
 		 *
 		 * @param ctx - The context of the request
-		 * @returns The JWKS, with each `privateKey` in the same form
-		 * `createJwk` received it
+		 * @returns The JWKS, with each `privateKey` in the same form as the
+		 * `data.privateKey` passed to `createJwk`
 		 */
 		getJwks?: (
 			ctx: GenericEndpointContext,
