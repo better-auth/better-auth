@@ -1,4 +1,5 @@
 import { getCurrentAdapter } from "@better-auth/core/context";
+import type { BetterAuthPluginDBSchema } from "@better-auth/core/db";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { createHMAC } from "@better-auth/utils/hmac";
 import type { DBAdapter, DBTransactionAdapter } from "better-auth";
@@ -1194,7 +1195,7 @@ export function createSCIMManagedConnectionEndpoints(
 	};
 }
 
-export const managedSCIMSchema = {
+export const managedSCIMSchema: BetterAuthPluginDBSchema = {
 	scimManagedConnection: {
 		fields: {
 			creationRequestId: {
