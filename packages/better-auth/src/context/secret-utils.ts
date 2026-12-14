@@ -26,12 +26,8 @@ export function parseSecretsEnv(
 				`Invalid BETTER_AUTH_SECRETS entry at position ${index + 1}. Expected format: "<version>:<secret>"`,
 			);
 		}
-		const rawVersion = entry.slice(0, colonIdx).trim();
-		const version = Number(rawVersion);
-		if (
-			!/^(?:0|[1-9]\d*)$/.test(rawVersion) ||
-			!Number.isSafeInteger(version)
-		) {
+		const version = parseInt(entry.slice(0, colonIdx), 10);
+		if (!Number.isInteger(version) || version < 0) {
 			throw new BetterAuthError(
 				`Invalid version in BETTER_AUTH_SECRETS entry at position ${index + 1}. Version must be a non-negative integer.`,
 			);
@@ -58,11 +54,11 @@ export function validateSecretsArray(
 	}
 	const seen = new Set<number>();
 	for (const s of secrets) {
-		const rawVersion = String(s.version).trim();
-		const version = Number(rawVersion);
+		const version = parseInt(String(s.version), 10);
 		if (
-			!/^(?:0|[1-9]\d*)$/.test(rawVersion) ||
-			!Number.isSafeInteger(version)
+			!Number.isInteger(version) ||
+			version < 0 ||
+			String(version) !== String(s.version).trim()
 		) {
 			throw new BetterAuthError(
 				`Invalid version ${s.version} in \`secrets\`. Version must be a non-negative integer.`,

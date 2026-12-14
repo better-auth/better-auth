@@ -248,38 +248,6 @@ function createIdTokenKeyResolver(options: {
 	};
 }
 
-function normalizeOAuthSubject(value: unknown): string | undefined {
-	if (typeof value === "string") {
-		return value.trim().length > 0 ? value : undefined;
-	}
-	if (typeof value === "number" && Number.isSafeInteger(value)) {
-		return String(value);
-	}
-	return undefined;
-}
-
-function buildProfileFromIdTokenClaims(
-	claims: JWTPayload | null,
-): GenericOAuthUserInfo | null {
-	const subject = normalizeOAuthSubject(claims?.sub);
-	if (
-		!claims ||
-		!subject ||
-		typeof claims.email !== "string" ||
-		!claims.email
-	) {
-		return null;
-	}
-	return {
-		...claims,
-		id: subject,
-		email: claims.email,
-		emailVerified: parseStringBoolean(claims.email_verified) ?? false,
-		image: typeof claims.picture === "string" ? claims.picture : undefined,
-		name: typeof claims.name === "string" ? claims.name : undefined,
-	};
-}
-
 async function fetchUserInfo(
 	tokens: OAuth2Tokens,
 	userInfoUrl: string | undefined,
@@ -291,12 +259,21 @@ async function fetchUserInfo(
 	// verification is the OIDC Core 1.0 §3.1.3.7 posture for tokens received
 	// over the TLS-protected token-endpoint channel.
 	if (tokens.idToken) {
-		// Malformed ID token or missing email — fall through to userinfo endpoint
-		const idTokenProfile = buildProfileFromIdTokenClaims(
-			idTokenClaims ?? readIdTokenClaims(tokens.idToken),
-		);
-		if (idTokenProfile) {
-			return idTokenProfile;
+		// Malformed ID token — fall through to userinfo endpoint
+		const decoded = (idTokenClaims ?? readIdTokenClaims(tokens.idToken)) as {
+			sub: string;
+			email_verified: boolean;
+			email: string;
+			name: string;
+			picture: string;
+		} | null;
+		if (decoded?.sub && decoded?.email) {
+			return {
+				id: decoded.sub,
+				emailVerified: parseStringBoolean(decoded.email_verified) ?? false,
+				image: decoded.picture,
+				...decoded,
+			};
 		}
 	}
 
@@ -538,39 +515,21 @@ export const genericOAuth = <const ID extends string>(
 
 			const resolveUserInfo = async (
 				tokens: OAuth2Tokens,
-				verifiedIdTokenClaims?: JWTPayload,
-				unverifiedIdTokenClaims?: JWTPayload,
+				idTokenClaims?: JWTPayload,
 			) => {
 				const raw = c.getUserInfo
 					? await c.getUserInfo(tokens)
-					: await fetchUserInfo(tokens, userInfoUrl, verifiedIdTokenClaims);
+					: await fetchUserInfo(tokens, userInfoUrl, idTokenClaims);
 				if (!raw) return null;
 
-				const hasProfileSub = raw.sub !== undefined && raw.sub !== null;
-				if (verifiedIdTokenClaims) {
-					const verifiedSub = normalizeOAuthSubject(verifiedIdTokenClaims.sub);
-					if (!verifiedSub) {
-						return null;
-					}
-					if (hasProfileSub) {
-						if (normalizeOAuthSubject(raw.sub) !== verifiedSub) {
-							return null;
-						}
-					} else if (!c.getUserInfo) {
-						// Default userinfo responses must carry a matching `sub` when a
-						// verified ID token is present (OIDC Core 1.0 §5.3.2 & §5.3.4).
-						return null;
-					}
-				} else if (
-					unverifiedIdTokenClaims &&
-					unverifiedIdTokenClaims.sub !== undefined &&
-					unverifiedIdTokenClaims.sub !== null &&
-					hasProfileSub
+				// Custom profiles may use a different identifier and omit `sub`.
+				const requiresSubjectMatch = !c.getUserInfo || raw.sub != null;
+				if (
+					idTokenClaims?.sub !== undefined &&
+					requiresSubjectMatch &&
+					String(raw.sub) !== idTokenClaims.sub
 				) {
-					const idTokenSub = normalizeOAuthSubject(unverifiedIdTokenClaims.sub);
-					if (!idTokenSub || normalizeOAuthSubject(raw.sub) !== idTokenSub) {
-						return null;
-					}
+					return null;
 				}
 
 				const mapped = c.mapProfileToUser ? await c.mapProfileToUser(raw) : {};
@@ -724,8 +683,10 @@ export const genericOAuth = <const ID extends string>(
 					return applyDefaultAccessTokenExpiry(tokens, c.accessTokenExpiresIn);
 				},
 				async getUserInfoFromIdToken(idToken) {
-					const claims = readIdTokenClaims(idToken);
-					if (!claims || !normalizeOAuthSubject(claims.sub)) return null;
+					const claims = provider.idToken
+						? readIdTokenClaims(idToken)
+						: undefined;
+					if (claims === null) return null;
 					return resolveUserInfo({ idToken }, claims);
 				},
 				async getUserInfo(tokens) {
@@ -740,9 +701,7 @@ export const genericOAuth = <const ID extends string>(
 						return resolveUserInfo(oauthTokens);
 					}
 					if (!callbackIdTokenConfig) {
-						const unverifiedClaims =
-							readIdTokenClaims(oauthTokens.idToken) ?? undefined;
-						return resolveUserInfo(oauthTokens, undefined, unverifiedClaims);
+						return resolveUserInfo(oauthTokens);
 					}
 
 					// Omit `options` so `disableIdTokenSignIn` only gates client-submitted tokens.
@@ -752,7 +711,7 @@ export const genericOAuth = <const ID extends string>(
 						expectedIdTokenNonce,
 					);
 					const claims = valid ? readIdTokenClaims(oauthTokens.idToken) : null;
-					if (!claims || !normalizeOAuthSubject(claims.sub)) {
+					if (!claims) {
 						ctx.logger.error(
 							hmacKey
 								? `Provider "${c.providerId}": id_token failed HMAC verification or expected nonce check`
@@ -788,21 +747,6 @@ export const genericOAuth = <const ID extends string>(
 						extraParams: resolvedRefreshParams,
 						headers: c.authorizationHeaders,
 					});
-					if (tokens.idToken && callbackIdTokenConfig) {
-						const valid = await verifyProviderIdToken(
-							{ id: provider.id, idToken: callbackIdTokenConfig },
-							tokens.idToken,
-						);
-						const claims = valid ? readIdTokenClaims(tokens.idToken) : null;
-						if (!claims || !normalizeOAuthSubject(claims.sub)) {
-							ctx.logger.error(
-								hmacKey
-									? `Provider "${c.providerId}": refreshed id_token failed HMAC verification`
-									: `Provider "${c.providerId}": refreshed id_token failed verification against the discovery JWKS`,
-							);
-							throw new Error("Refreshed id_token failed verification");
-						}
-					}
 					return applyDefaultAccessTokenExpiry(tokens, c.accessTokenExpiresIn);
 				},
 				disableImplicitSignUp: c.disableImplicitSignUp,
