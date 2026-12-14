@@ -199,6 +199,195 @@ describe("organization membership logical uniqueness", () => {
 		expect(storedMembers[0]!.role).toBe("admin");
 	});
 
+	it.each([
+		{
+			label: "missing session with functional team limit",
+			maximumMembersPerTeam: async () => 1,
+			seedOwnerInTeam: false,
+			expectedError: { status: "UNAUTHORIZED" },
+		},
+		{
+			label: "zero numeric team limit",
+			maximumMembersPerTeam: 0,
+			seedOwnerInTeam: false,
+			expectedError: teamLimitReached,
+		},
+		{
+			label: "already-full numeric team limit",
+			maximumMembersPerTeam: 1,
+			seedOwnerInTeam: true,
+			expectedError: teamLimitReached,
+		},
+	])(
+		"rejects server-only addMember before member insert on $label",
+		async ({ maximumMembersPerTeam, seedOwnerInTeam, expectedError }) => {
+			const { auth, signInWithTestUser, db } = await getTestInstance({
+				plugins: [
+					organization({ teams: { enabled: true, maximumMembersPerTeam } }),
+				],
+			});
+			const { headers, user: owner } = await signInWithTestUser();
+			const org = await auth.api.createOrganization({
+				headers,
+				body: { name: "Server Gate Org", slug: "server-gate-org" },
+			});
+			const team = await auth.api.createTeam({
+				headers,
+				body: { name: "Server Gate Team", organizationId: org!.id },
+			});
+			if (seedOwnerInTeam) {
+				await auth.api.addTeamMember({
+					headers,
+					body: {
+						teamId: team.id,
+						userId: owner.id,
+						organizationId: org!.id,
+					},
+				});
+			}
+			const { user: target } = await auth.api.signUpEmail({
+				body: {
+					email: "server-gate@example.com",
+					password: "password123",
+					name: "Server Gate",
+				},
+			});
+			const ctx = await auth.$context;
+			const createSpy = vi.spyOn(ctx.adapter, "create");
+			try {
+				await expect(
+					auth.api.addMember({
+						body: {
+							organizationId: org!.id,
+							userId: target.id,
+							role: "member",
+							teamId: team.id,
+						},
+					}),
+				).rejects.toMatchObject(expectedError);
+				expect(
+					createSpy.mock.calls.filter(([args]) => args.model === "member"),
+				).toHaveLength(0);
+			} finally {
+				createSpy.mockRestore();
+			}
+			expect(await findMemberRows(db, org!.id, target.id)).toEqual([]);
+			expect(await findTeamMemberRows(db, team.id, target.id)).toEqual([]);
+		},
+	);
+
+	it("resolves functional team limit and checks full teams before publishing membership in addMember", async () => {
+		let visibilityError: unknown = null;
+		let limitCalls = 0;
+		let afterAddMemberCount = 0;
+		let orgId = "";
+		let targetHeaders!: Headers;
+
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				plugins: [
+					organization({
+						schema: {
+							member: {
+								additionalFields: {
+									department: { type: "string", required: false },
+								},
+							},
+						},
+						teams: {
+							enabled: true,
+							maximumMembersPerTeam: async ({ organizationId }) => {
+								if (organizationId === orgId && targetHeaders) {
+									limitCalls++;
+									try {
+										await expect(
+											auth.api.listMembers({
+												headers: targetHeaders,
+												query: { organizationId },
+											}),
+										).rejects.toMatchObject({ status: "FORBIDDEN" });
+									} catch (error) {
+										visibilityError = error;
+									}
+								}
+								return 1;
+							},
+						},
+						organizationHooks: {
+							afterAddMember: async () => {
+								afterAddMemberCount++;
+							},
+						},
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders, user: owner } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "AddMember Cap Org", slug: "addmember-cap-org" },
+		});
+		orgId = org!.id;
+		const fullTeam = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Full Team", organizationId: orgId },
+		});
+		await auth.api.addTeamMember({
+			headers: ownerHeaders,
+			body: { teamId: fullTeam.id, userId: owner.id, organizationId: orgId },
+		});
+		const openTeam = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Open Team", organizationId: orgId },
+		});
+		const { user: target } = await auth.api.signUpEmail({
+			body: {
+				email: "addmember-target@example.com",
+				password: "password123",
+				name: "Target",
+			},
+		});
+		targetHeaders = (
+			await signInWithUser("addmember-target@example.com", "password123")
+		).headers;
+
+		limitCalls = 0;
+		afterAddMemberCount = 0;
+		await expect(
+			auth.api.addMember({
+				headers: ownerHeaders,
+				body: {
+					organizationId: orgId,
+					userId: target.id,
+					role: "member",
+					teamId: fullTeam.id,
+				},
+			}),
+		).rejects.toMatchObject(teamLimitReached);
+		expect(limitCalls).toBe(1);
+		if (visibilityError) throw visibilityError;
+		expect(afterAddMemberCount).toBe(0);
+		expect(await findMemberRows(db, orgId, target.id)).toEqual([]);
+
+		limitCalls = 0;
+		const added = await auth.api.addMember({
+			headers: ownerHeaders,
+			body: {
+				organizationId: orgId,
+				userId: target.id,
+				role: "member",
+				teamId: openTeam.id,
+				department: "engineering",
+			},
+		});
+		expect(limitCalls).toBe(1);
+		expect((added as { department?: string }).department).toBe("engineering");
+		expect(afterAddMemberCount).toBe(1);
+		expect(await findTeamMemberRows(db, openTeam.id, target.id)).toHaveLength(
+			1,
+		);
+	});
+
 	it("deletes all losing transactional createMember inserts after commit even when multiple users conflict", async () => {
 		const { auth, signInWithTestUser, db } = await getTestInstance({
 			database: memoryAdapter(emptyStore(), { debugLogs: false }),

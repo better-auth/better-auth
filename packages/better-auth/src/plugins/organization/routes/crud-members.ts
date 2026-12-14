@@ -293,34 +293,51 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				};
 			}
 
+			let maximumMembersPerTeam: number | undefined;
+			if (
+				teamId &&
+				typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
+					"undefined"
+			) {
+				const configuredMaximumMembersPerTeam =
+					ctx.context.orgOptions.teams.maximumMembersPerTeam;
+				if (typeof configuredMaximumMembersPerTeam === "function") {
+					if (!session) {
+						throw APIError.fromStatus("UNAUTHORIZED");
+					}
+					maximumMembersPerTeam = await configuredMaximumMembersPerTeam({
+						teamId,
+						session: {
+							user: session.user,
+							session: session.session,
+						},
+						organizationId: orgId,
+					});
+				} else {
+					maximumMembersPerTeam = configuredMaximumMembersPerTeam;
+				}
+				const existingTeamMember = await adapter.findTeamMember({
+					teamId,
+					userId: user.id,
+				});
+				if (!existingTeamMember) {
+					const teamMemberCount = await adapter.countTeamMembers({ teamId });
+					if (teamMemberCount >= maximumMembersPerTeam) {
+						throw APIError.from(
+							"FORBIDDEN",
+							ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
+						);
+					}
+				}
+			}
+
 			const createdMember = await adapter.createMember(memberData, {
 				maxMembers: limit,
 			});
 
 			if (teamId) {
 				try {
-					if (
-						typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
-						"undefined"
-					) {
-						const configuredMaximumMembersPerTeam =
-							ctx.context.orgOptions.teams.maximumMembersPerTeam;
-						let maximumMembersPerTeam: number;
-						if (typeof configuredMaximumMembersPerTeam === "function") {
-							if (!session) {
-								throw APIError.fromStatus("UNAUTHORIZED");
-							}
-							maximumMembersPerTeam = await configuredMaximumMembersPerTeam({
-								teamId,
-								session: {
-									user: session.user,
-									session: session.session,
-								},
-								organizationId: orgId,
-							});
-						} else {
-							maximumMembersPerTeam = configuredMaximumMembersPerTeam;
-						}
+					if (typeof maximumMembersPerTeam !== "undefined") {
 						const result = await adapter.addTeamMemberWithLimit({
 							userId: user.id,
 							teamId,
