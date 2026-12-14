@@ -2,6 +2,7 @@ import type { GenerateIdFn, LiteralString } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
+	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
@@ -12,7 +13,11 @@ import {
 	getSessionFromCtx,
 	sensitiveSessionMiddleware,
 } from "../../../api/routes";
-import { setSessionCookie } from "../../../cookies";
+import {
+	createSessionStore,
+	expireCookie,
+	setSessionCookie,
+} from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
 import { getDate } from "../../../utils/date";
@@ -846,6 +851,10 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				let acquiredTeams: Array<{ teamId: string; teamMemberId: string }> = [];
 				let createdMemberId: string | undefined;
 				let rollbackCompleted = false;
+				let postCommitTargetAdapter: DBTransactionAdapter | undefined;
+				const inCallerTransaction =
+					(await getCurrentAdapter(ctx.context.adapter)) !==
+					ctx.context.adapter;
 				const previousActiveOrganizationId =
 					session.session.activeOrganizationId ?? null;
 				const previousActiveTeamId =
@@ -864,50 +873,78 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					}
 					rollbackCompleted = true;
 					const afterCommit = rollbackOptions?.afterCommit === true;
-					let latestSession:
-						| {
-								activeOrganizationId?: string | null;
-								activeTeamId?: string | null;
-						  }
-						| undefined;
+					type SessionSelection = {
+						activeOrganizationId?: string | null;
+						activeTeamId?: string | null;
+					};
+					const hasMirroredCache = Boolean(
+						ctx.context.secondaryStorage &&
+							ctx.context.options.session?.storeSessionInDatabase,
+					);
+					let currentSelection: SessionSelection | undefined;
+					let cachedSelection: SessionSelection | undefined;
 					if (afterCommit && (activeTeamUpdated || activeOrgUpdated)) {
-						try {
-							latestSession = (
-								await ctx.context.internalAdapter.findSession(
+						if (hasMirroredCache) {
+							try {
+								currentSelection =
+									(await (
+										rollbackOptions?.targetAdapter ?? ctx.context.adapter
+									).findOne<SessionSelection>({
+										model: "session",
+										where: [{ field: "token", value: session.session.token }],
+									})) ?? undefined;
+							} catch {}
+							try {
+								cachedSelection = (
+									await ctx.context.internalAdapter.findSession(
+										session.session.token,
+									)
+								)?.session as SessionSelection | undefined;
+							} catch {}
+						} else {
+							try {
+								currentSelection = (
+									await ctx.context.internalAdapter.findSession(
+										session.session.token,
+									)
+								)?.session as SessionSelection | undefined;
+							} catch {}
+						}
+					}
+					for (const [updated, field, assignedValue, previousValue, apply] of [
+						[
+							activeTeamUpdated,
+							"activeTeamId",
+							assignedActiveTeamId,
+							previousActiveTeamId,
+							(value: string | null) =>
+								adapter.setActiveTeam(session.session.token, value, ctx),
+						],
+						[
+							activeOrgUpdated,
+							"activeOrganizationId",
+							acceptedI.organizationId,
+							previousActiveOrganizationId,
+							(value: string | null) =>
+								adapter.setActiveOrganization(
 									session.session.token,
-								)
-							)?.session as
-								| {
-										activeOrganizationId?: string | null;
-										activeTeamId?: string | null;
-								  }
-								| undefined;
-						} catch {}
-					}
-					if (
-						activeTeamUpdated &&
-						(!afterCommit ||
-							latestSession?.activeTeamId === assignedActiveTeamId)
-					) {
+									value,
+									ctx,
+								),
+						],
+					] as const) {
+						if (!updated) continue;
+						const nextValue =
+							!afterCommit || currentSelection?.[field] === assignedValue
+								? previousValue
+								: hasMirroredCache &&
+										currentSelection &&
+										cachedSelection?.[field] === assignedValue
+									? (currentSelection[field] ?? null)
+									: undefined;
+						if (nextValue === undefined) continue;
 						try {
-							await adapter.setActiveTeam(
-								session.session.token,
-								previousActiveTeamId,
-								ctx,
-							);
-						} catch {}
-					}
-					if (
-						activeOrgUpdated &&
-						(!afterCommit ||
-							latestSession?.activeOrganizationId === acceptedI.organizationId)
-					) {
-						try {
-							await adapter.setActiveOrganization(
-								session.session.token,
-								previousActiveOrganizationId,
-								ctx,
-							);
+							await apply(nextValue);
 						} catch {}
 					}
 					if (acquiredTeams.length > 0) {
@@ -1040,8 +1077,9 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 						},
 						{
 							maxMembers: limit,
-							onAfterCommitRejection: (targetAdapter) =>
-								rollbackAcceptance({ targetAdapter, afterCommit: true }),
+							onAfterCommitRejection: async (targetAdapter) => {
+								postCommitTargetAdapter = targetAdapter;
+							},
 						},
 					);
 					createdMemberId = createdMember.id;
@@ -1065,6 +1103,40 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 						ctx,
 					);
 					activeOrgUpdated = true;
+
+					// Run after setActiveTeam/setActiveOrganization cache mirrors so both
+					// DB and secondaryStorage settle on the rolled-back state.
+					if (inCallerTransaction) {
+						await queueAfterTransactionHook(
+							async () => {
+								if (!postCommitTargetAdapter) {
+									return;
+								}
+								await rollbackAcceptance({
+									targetAdapter: postCommitTargetAdapter,
+									afterCommit: true,
+								});
+							},
+							{
+								onError: (error) => {
+									throw error;
+								},
+							},
+						);
+						if (
+							updatedTeamSession &&
+							ctx.context.options.session?.cookieCache?.enabled
+						) {
+							expireCookie(ctx, ctx.context.authCookies.sessionData);
+							const sessionStore = createSessionStore(
+								ctx.context.authCookies.sessionData.name,
+								ctx.context.authCookies.sessionData.attributes,
+								ctx,
+							);
+							sessionStore.setCookies(sessionStore.clean());
+							return createdMember;
+						}
+					}
 
 					if (updatedTeamSession) {
 						await setSessionCookie(ctx, {

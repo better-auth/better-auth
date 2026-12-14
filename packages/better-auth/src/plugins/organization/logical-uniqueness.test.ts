@@ -1,9 +1,12 @@
 import type { BetterAuthOptions } from "@better-auth/core";
 import { runWithTransaction } from "@better-auth/core/context";
+import type { SecondaryStorage } from "@better-auth/core/db";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
+import { parseSetCookieHeader } from "../../cookies";
+import { createSecondaryStorage } from "../../test-utils/fixtures/verification";
 import { createAccessControl } from "../access";
 import { defaultStatements } from "./access/statement";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
@@ -1181,12 +1184,23 @@ describe("organization membership logical uniqueness", () => {
 		expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
 	});
 
-	it("cleans up invitation claim, acquired team seat, and active selection when post-commit reconcile rejects acceptInvitation inside an outer transaction", async () => {
-		const { auth, signInWithTestUser, signInWithUser, db } =
+	const setupOuterTxOrg = async (opts?: {
+		secondaryStorage?: SecondaryStorage;
+		cookieCache?: boolean;
+	}) => {
+		const { auth, signInWithTestUser, signInWithUser, db, cookieSetter } =
 			await getTestInstance({
 				database: memoryAdapter(emptyStore("team", "teamMember"), {
 					debugLogs: false,
 				}),
+				...(opts?.secondaryStorage
+					? {
+							secondaryStorage: opts.secondaryStorage,
+							session: { storeSessionInDatabase: true },
+						}
+					: opts?.cookieCache
+						? { session: { cookieCache: { enabled: true, maxAge: 300 } } }
+						: {}),
 				databaseHooks: verifyNewUsers,
 				plugins: [
 					organization({
@@ -1199,7 +1213,7 @@ describe("organization membership logical uniqueness", () => {
 		const { headers: ownerHeaders, user: owner } = await signInWithTestUser();
 		const org = await auth.api.createOrganization({
 			headers: ownerHeaders,
-			body: { name: "Outer Tx Limit Org", slug: "outer-tx-limit-org" },
+			body: { name: "Outer Tx Org", slug: "outer-tx-org" },
 		});
 		const team = await auth.api.createTeam({
 			headers: ownerHeaders,
@@ -1245,14 +1259,18 @@ describe("organization membership logical uniqueness", () => {
 				organizationId: priorOrg!.id,
 			},
 		});
-		await auth.api.setActiveOrganization({
+		const setOrgRes = await auth.api.setActiveOrganization({
 			headers: inviteeHeaders,
 			body: { organizationId: priorOrg!.id },
+			asResponse: true,
 		});
-		await auth.api.setActiveTeam({
+		cookieSetter(inviteeHeaders)({ response: setOrgRes });
+		const setTeamRes = await auth.api.setActiveTeam({
 			headers: inviteeHeaders,
 			body: { teamId: priorTeam.id },
+			asResponse: true,
 		});
+		cookieSetter(inviteeHeaders)({ response: setTeamRes });
 		const invitation = await auth.api.createInvitation({
 			headers: ownerHeaders,
 			body: {
@@ -1262,128 +1280,225 @@ describe("organization membership logical uniqueness", () => {
 				teamId: team.id,
 			},
 		});
-
 		const ctx = await auth.$context;
-		const accepted = Promise.withResolvers<void>();
-		const commit = Promise.withResolvers<void>();
-		const txPromise = runWithTransaction(ctx.adapter, async () => {
-			await auth.api.acceptInvitation({
-				headers: inviteeHeaders,
-				body: { invitationId: invitation.id },
+		const runCompetingAccept = async () => {
+			const accepted = Promise.withResolvers<void>();
+			const commit = Promise.withResolvers<void>();
+			let response: Response | undefined;
+			const txPromise = runWithTransaction(ctx.adapter, async () => {
+				response = await auth.api.acceptInvitation({
+					headers: inviteeHeaders,
+					body: { invitationId: invitation.id },
+					asResponse: true,
+				});
+				accepted.resolve();
+				await commit.promise;
 			});
-			accepted.resolve();
-			await commit.promise;
-		});
-		await accepted.promise;
-
-		await auth.api.addMember({
-			body: {
-				organizationId: org!.id,
-				userId: competitor.id,
-				role: "member",
-			},
-		});
-		commit.resolve();
-
-		await expect(txPromise).rejects.toMatchObject(orgLimitReached);
-
-		expect(await findMemberRows(db, org!.id, invitee.id)).toEqual([]);
-		expect(await findMemberRows(db, org!.id, competitor.id)).toHaveLength(1);
-		expect(await findTeamMemberRows(db, team.id, invitee.id)).toEqual([]);
-		expect(
-			(await findTeamMemberRows(db, team.id, owner.id)).map((r) => r.id),
-		).toEqual([preExistingSeat.id]);
-		expect(await findTeamMemberCount(db, team.id)).toBe(1);
-		expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
-		const currentSession = await auth.api.getSession({
-			headers: inviteeHeaders,
-		});
-		expect(currentSession?.session.activeOrganizationId).toBe(priorOrg!.id);
-		expect(
-			(currentSession?.session as { activeTeamId?: string | null })
-				?.activeTeamId,
-		).toBe(priorTeam.id);
-
-		// A second attempt commits while a concurrent session switch clears active
-		// selection right before post-commit rollback; cleanup must not clobber it.
-		const competitor2 = (
-			await auth.api.signUpEmail({
+			await accepted.promise;
+			await auth.api.addMember({
 				body: {
-					email: "outer-tx-competitor2@example.com",
-					password: "password123",
-					name: "Outer Tx Competitor 2",
+					organizationId: org!.id,
+					userId: competitor.id,
+					role: "member",
 				},
-			})
-		).user;
-		await auth.api.setActiveOrganization({
-			headers: inviteeHeaders,
-			body: { organizationId: priorOrg!.id },
+			});
+			commit.resolve();
+			await expect(txPromise).rejects.toMatchObject(orgLimitReached);
+			return response!;
+		};
+		return {
+			auth,
+			ctx,
+			db,
+			cookieSetter,
+			owner,
+			ownerHeaders,
+			invitee,
+			inviteeHeaders,
+			competitor,
+			org: org!,
+			team,
+			priorOrg: priorOrg!,
+			priorTeam,
+			preExistingSeat,
+			invitation,
+			runCompetingAccept,
+		};
+	};
+
+	it.each([false, true])(
+		"cleans up invitation claim, acquired team seat, and active selection when post-commit reconcile rejects acceptInvitation inside an outer transaction (mirroredSession=%s)",
+		async (mirroredSession) => {
+			const secondaryStore = new Map<string, string>();
+			const {
+				auth,
+				ctx,
+				db,
+				owner,
+				ownerHeaders,
+				invitee,
+				inviteeHeaders,
+				competitor,
+				org,
+				team,
+				priorOrg,
+				priorTeam,
+				preExistingSeat,
+				invitation,
+				runCompetingAccept,
+			} = await setupOuterTxOrg({
+				secondaryStorage: mirroredSession
+					? createSecondaryStorage(secondaryStore)
+					: undefined,
+			});
+
+			await runCompetingAccept();
+
+			expect(await findMemberRows(db, org.id, invitee.id)).toEqual([]);
+			expect(await findMemberRows(db, org.id, competitor.id)).toHaveLength(1);
+			expect(await findTeamMemberRows(db, team.id, invitee.id)).toEqual([]);
+			expect(
+				(await findTeamMemberRows(db, team.id, owner.id)).map((r) => r.id),
+			).toEqual([preExistingSeat.id]);
+			expect(await findTeamMemberCount(db, team.id)).toBe(1);
+			expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
+			const expectActiveSelection = async (expected: {
+				activeOrganizationId: string | null;
+				activeTeamId: string | null;
+			}) => {
+				const currentSession = await auth.api.getSession({
+					headers: inviteeHeaders,
+				});
+				expect(currentSession?.session).toMatchObject(expected);
+				const dbSession = await db.findOne({
+					model: "session",
+					where: [{ field: "token", value: currentSession!.session.token }],
+				});
+				expect(dbSession).toMatchObject(expected);
+				if (mirroredSession) {
+					expect(
+						JSON.parse(
+							secondaryStore.get(currentSession!.session.token) ?? "null",
+						),
+					).toMatchObject({ session: expected });
+				}
+			};
+			await expectActiveSelection({
+				activeOrganizationId: priorOrg.id,
+				activeTeamId: priorTeam.id,
+			});
+
+			// A second attempt commits while a concurrent session switch clears active
+			// selection right before post-commit rollback; cleanup must not clobber it.
+			await auth.api.removeMember({
+				headers: ownerHeaders,
+				body: {
+					memberIdOrEmail: competitor.email,
+					organizationId: org.id,
+				},
+			});
+			const originalDeleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
+			let switchedSession = false;
+			const sessionSwitchSpy = vi
+				.spyOn(ctx.adapter, "deleteMany")
+				.mockImplementation(async (query) => {
+					const deleted = await originalDeleteMany(query);
+					if (query.model === "member" && !switchedSession) {
+						switchedSession = true;
+						await auth.api.setActiveTeam({
+							headers: inviteeHeaders,
+							body: { teamId: null },
+						});
+						await auth.api.setActiveOrganization({
+							headers: inviteeHeaders,
+							body: { organizationId: null },
+						});
+					}
+					return deleted;
+				});
+			try {
+				await runCompetingAccept();
+			} finally {
+				sessionSwitchSpy.mockRestore();
+			}
+			expect(switchedSession).toBe(true);
+			await expectActiveSelection({
+				activeOrganizationId: null,
+				activeTeamId: null,
+			});
+			expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
+			expect(await findTeamMemberCount(db, team.id)).toBe(1);
+		},
+	);
+
+	it("does not emit a provisional session_data cookie with rejected team selection inside an outer transaction", async () => {
+		const {
+			auth,
+			ctx,
+			cookieSetter,
+			ownerHeaders,
+			inviteeHeaders,
+			competitor,
+			org,
+			team,
+			priorOrg,
+			priorTeam,
+			invitation,
+			runCompetingAccept,
+		} = await setupOuterTxOrg({ cookieCache: true });
+
+		// Include a chunked session_data cookie so chunk expiry is verified too.
+		const existingCookie = inviteeHeaders.get("cookie") ?? "";
+		inviteeHeaders.set(
+			"cookie",
+			existingCookie
+				? `${existingCookie}; better-auth.session_data.0=stale-chunk`
+				: "better-auth.session_data.0=stale-chunk",
+		);
+
+		const txResponse = await runCompetingAccept();
+		const rejectedCookies = parseSetCookieHeader(
+			txResponse.headers.get("set-cookie") ?? "",
+		);
+		expect(rejectedCookies.get("better-auth.session_data.0")?.["max-age"]).toBe(
+			0,
+		);
+		const liveRejectedCookies = [...rejectedCookies.entries()]
+			.filter(([, c]) => c.value !== "" && c["max-age"] !== 0)
+			.map(([name]) => name);
+		expect(liveRejectedCookies).not.toContain("better-auth.session_data");
+		expect(liveRejectedCookies).not.toContain("better-auth.session_token");
+
+		cookieSetter(inviteeHeaders)({ response: txResponse });
+		expect(
+			(await auth.api.getSession({ headers: inviteeHeaders }))?.session,
+		).toMatchObject({
+			activeOrganizationId: priorOrg.id,
+			activeTeamId: priorTeam.id,
 		});
-		await auth.api.setActiveTeam({
-			headers: inviteeHeaders,
-			body: { teamId: priorTeam.id },
-		});
+
 		await auth.api.removeMember({
 			headers: ownerHeaders,
 			body: {
 				memberIdOrEmail: competitor.email,
-				organizationId: org!.id,
+				organizationId: org.id,
 			},
 		});
-		const retryAccepted = Promise.withResolvers<void>();
-		const retryCommit = Promise.withResolvers<void>();
-		const retryPromise = runWithTransaction(ctx.adapter, async () => {
-			await auth.api.acceptInvitation({
+		let okResponse: Response | undefined;
+		await runWithTransaction(ctx.adapter, async () => {
+			okResponse = await auth.api.acceptInvitation({
 				headers: inviteeHeaders,
 				body: { invitationId: invitation.id },
+				asResponse: true,
 			});
-			retryAccepted.resolve();
-			await retryCommit.promise;
 		});
-		await retryAccepted.promise;
-		await auth.api.addMember({
-			body: {
-				organizationId: org!.id,
-				userId: competitor2.id,
-				role: "member",
-			},
-		});
-		const originalDeleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
-		let switchedSession = false;
-		const sessionSwitchSpy = vi
-			.spyOn(ctx.adapter, "deleteMany")
-			.mockImplementation(async (query) => {
-				const deleted = await originalDeleteMany(query);
-				if (query.model === "member" && !switchedSession) {
-					switchedSession = true;
-					await auth.api.setActiveTeam({
-						headers: inviteeHeaders,
-						body: { teamId: null },
-					});
-					await auth.api.setActiveOrganization({
-						headers: inviteeHeaders,
-						body: { organizationId: null },
-					});
-				}
-				return deleted;
-			});
-		retryCommit.resolve();
-		try {
-			await expect(retryPromise).rejects.toMatchObject(orgLimitReached);
-		} finally {
-			sessionSwitchSpy.mockRestore();
-		}
-		expect(switchedSession).toBe(true);
-		const afterConcurrentSwitch = await auth.api.getSession({
-			headers: inviteeHeaders,
-		});
-		expect(afterConcurrentSwitch?.session.activeOrganizationId).toBeNull();
+		cookieSetter(inviteeHeaders)({ response: okResponse! });
 		expect(
-			(afterConcurrentSwitch?.session as { activeTeamId?: string | null })
-				?.activeTeamId,
-		).toBeNull();
-		expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
-		expect(await findTeamMemberCount(db, team.id)).toBe(1);
+			(await auth.api.getSession({ headers: inviteeHeaders }))?.session,
+		).toMatchObject({
+			activeOrganizationId: org.id,
+			activeTeamId: team.id,
+		});
 	});
 
 	it("resolves repeated invitation team IDs once on acceptInvitation without relaxing empty segment validation", async () => {
