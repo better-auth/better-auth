@@ -11,55 +11,13 @@ import {
 } from "../../utils/otp-storage";
 import type { EmailOTPOptions, RequiredEmailOTPOptions } from "./types";
 
-const DUMMY_OTP_PREFIX = "$dummy$:";
-const ESCAPED_REAL_OTP_PREFIX = "$real$:";
-
-function canRevealStoredOTP(storeOTP: EmailOTPOptions["storeOTP"]): boolean {
-	if (!storeOTP || storeOTP === "plain" || storeOTP === "encrypted") {
-		return true;
-	}
-	return typeof storeOTP === "object" && "decrypt" in storeOTP;
-}
-
-export function isDummyStoredOTP(storedOtp: string): boolean {
-	return storedOtp.startsWith(DUMMY_OTP_PREFIX);
-}
-
-export function unwrapRealStoredOTP(storedOtp: string): string {
-	return storedOtp.startsWith(ESCAPED_REAL_OTP_PREFIX)
-		? storedOtp.slice(ESCAPED_REAL_OTP_PREFIX.length)
-		: storedOtp;
-}
-
-function wrapRealStoredOTP(encodedOtp: string): string {
-	return encodedOtp.startsWith(DUMMY_OTP_PREFIX) ||
-		encodedOtp.startsWith(ESCAPED_REAL_OTP_PREFIX)
-		? `${ESCAPED_REAL_OTP_PREFIX}${encodedOtp}`
-		: encodedOtp;
-}
-
 export async function verifyStoredOTP(
 	ctx: GenericEndpointContext,
 	opts: EmailOTPOptions,
 	storedOtp: string,
 	otp: string,
 ): Promise<boolean> {
-	if (isDummyStoredOTP(storedOtp)) {
-		// Execute the same storage comparison path for timing parity, then reject.
-		await matchesStoredOTP(
-			ctx,
-			opts.storeOTP,
-			storedOtp.slice(DUMMY_OTP_PREFIX.length),
-			otp,
-		);
-		return false;
-	}
-	return matchesStoredOTP(
-		ctx,
-		opts.storeOTP,
-		unwrapRealStoredOTP(storedOtp),
-		otp,
-	);
+	return matchesStoredOTP(ctx, opts.storeOTP, storedOtp, otp);
 }
 
 /**
@@ -71,23 +29,17 @@ export async function tryReuseOTP(
 	opts: RequiredEmailOTPOptions,
 	identifier: string,
 ): Promise<string | null> {
-	if (!canRevealStoredOTP(opts.storeOTP)) return null;
 	const existing =
 		await ctx.context.internalAdapter.findVerificationValue(identifier);
 	if (!existing || existing.expiresAt < new Date()) return null;
 
 	const [storedOtpValue] = splitAtLastColon(existing.value);
-	if (isDummyStoredOTP(storedOtpValue)) return null;
 	const allowedAttempts = opts.allowedAttempts || 3;
 	if ((await countVerificationAttempts(ctx, existing)) >= allowedAttempts) {
 		return null;
 	}
 
-	const plainOtp = await revealStoredOTP(
-		ctx,
-		opts.storeOTP,
-		unwrapRealStoredOTP(storedOtpValue),
-	);
+	const plainOtp = await revealStoredOTP(ctx, opts.storeOTP, storedOtpValue);
 	if (!plainOtp) return null;
 
 	// Secondary storage has no conditional update, so rewriting the record
@@ -118,11 +70,8 @@ export async function issueOTP(
 	data: Parameters<RequiredEmailOTPOptions["generateOTP"]>[0],
 ): Promise<string | null> {
 	const otp = opts.generateOTP(data, ctx) || defaultOTPGenerator(opts);
-	const encodedOtp = wrapRealStoredOTP(
-		await encodeOTP(ctx, opts.storeOTP, otp),
-	);
 	const verification = {
-		value: `${encodedOtp}:0`,
+		value: `${await encodeOTP(ctx, opts.storeOTP, otp)}:0`,
 		identifier,
 		expiresAt: getDate(opts.expiresIn, "sec"),
 	};
@@ -145,59 +94,4 @@ export async function issueOTP(
 		);
 	// A verification.update.before hook can veto the replacement by returning false.
 	return replaced ? otp : null;
-}
-
-/**
- * Stores an unmatchable placeholder verification record for non-send branches
- * so pre-proof verification attempts follow the same attempt budget and error
- * codes (`INVALID_OTP` -> `TOO_MANY_ATTEMPTS`) regardless of account existence.
- */
-export async function issueDummyOTP(
-	ctx: GenericEndpointContext,
-	opts: RequiredEmailOTPOptions,
-	identifier: string,
-): Promise<void> {
-	if (opts.resendStrategy === "reuse" && canRevealStoredOTP(opts.storeOTP)) {
-		const existing =
-			await ctx.context.internalAdapter.findVerificationValue(identifier);
-		if (existing && existing.expiresAt >= new Date()) {
-			const [storedOtpValue] = splitAtLastColon(existing.value);
-			const allowedAttempts = opts.allowedAttempts || 3;
-			if (
-				isDummyStoredOTP(storedOtpValue) &&
-				(await countVerificationAttempts(ctx, existing)) < allowedAttempts
-			) {
-				if (
-					ctx.context.secondaryStorage &&
-					!ctx.context.options.verification?.storeInDatabase
-				) {
-					return;
-				}
-				const extended =
-					await ctx.context.internalAdapter.updateVerificationByIdentifier(
-						identifier,
-						{ expiresAt: getDate(opts.expiresIn, "sec") },
-					);
-				if (extended) return;
-			}
-		}
-	}
-
-	const dummyPlain = defaultOTPGenerator(opts);
-	const encodedDummy = await encodeOTP(ctx, opts.storeOTP, dummyPlain);
-	const verification = {
-		value: `${DUMMY_OTP_PREFIX}${encodedDummy}:0`,
-		identifier,
-		expiresAt: getDate(opts.expiresIn, "sec"),
-	};
-	await ctx.context.internalAdapter.deleteVerificationByIdentifier(identifier);
-	const stored = await createOrFindVerification(ctx, verification);
-	if (!stored || stored.value === verification.value) return;
-	const [storedOtpValue] = splitAtLastColon(stored.value);
-	if (!isDummyStoredOTP(storedOtpValue)) return;
-	await ctx.context.internalAdapter.updateVerificationByIdentifier(identifier, {
-		value: verification.value,
-		expiresAt: verification.expiresAt,
-		createdAt: new Date(),
-	});
 }

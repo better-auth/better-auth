@@ -10,15 +10,6 @@ const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
 const RELATIVE_URL_PARSER_ORIGIN = "https://better-auth.invalid";
 const ENCODED_PATH_SEPARATOR_PATTERN = /%2[fF]|%5[cC]/;
 
-const isWellFormedURIString = (value: string): boolean => {
-	try {
-		encodeURIComponent(value);
-		return true;
-	} catch {
-		return false;
-	}
-};
-
 /**
  * Resolves `.` and `..` segments in a path after percent-decoding so a
  * path-pinned pattern cannot be bypassed with traversal: e.g.
@@ -138,9 +129,6 @@ export const matchesOriginPattern = (
 	pattern: string,
 	settings?: { allowRelativePaths: boolean },
 ): boolean => {
-	if (!isWellFormedURIString(url)) {
-		return false;
-	}
 	if (url.startsWith("/")) {
 		return settings?.allowRelativePaths === true && isSafeRelativeURL(url);
 	}
