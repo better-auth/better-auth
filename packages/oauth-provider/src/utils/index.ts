@@ -1248,26 +1248,18 @@ export function parsePrompt(prompt: string) {
 	return new Set(set);
 }
 
+export const PAIRWISE_SECTOR_ERROR =
+	"A pairwise client's first registered redirect URI must have a host.";
+
 /**
- * Extracts the sector identifier (hostname) from a client's first redirect URI.
+ * Keep the original host and port for existing clients, including loopback clients.
  *
  * @see https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg
  * @internal
  */
-function getSectorIdentifier(client: SchemaClient<Scope[]>): string {
+export function getSectorIdentifier(client: SchemaClient<Scope[]>) {
 	const uri = client.redirectUris?.[0];
-	if (!uri) {
-		throw new BetterAuthError(
-			"Client has no redirect URIs for sector identifier",
-		);
-	}
-	const host = new URL(uri).host;
-	if (!host) {
-		throw new BetterAuthError(
-			"Client redirect URI has no host for sector identifier",
-		);
-	}
-	return host;
+	return uri && URL.canParse(uri) ? new URL(uri).host : undefined;
 }
 
 /**
@@ -1282,6 +1274,7 @@ async function computePairwiseSub(
 	secret: string,
 ): Promise<string> {
 	const sectorId = getSectorIdentifier(client);
+	if (!sectorId) throwInvalidAuthenticationRequest(PAIRWISE_SECTOR_ERROR);
 	return makeSignature(`${sectorId}.${userId}`, secret);
 }
 

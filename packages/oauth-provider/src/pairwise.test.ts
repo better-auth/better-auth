@@ -904,7 +904,60 @@ describe("pairwise sector host validation", async () => {
 		);
 	});
 
-	it("throws when resolving a pairwise subject for a stored client with an empty redirect host", async () => {
+	it("reports a missing sector before issuing an OpenID code to a legacy client", async () => {
+		const { adapter } = await auth.$context;
+		const clientId = generateRandomString(20);
+		const redirect = "com.example.app:/callback";
+		await adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId,
+				userId: user.id,
+				redirectUris: [redirect],
+				applicationType: "native",
+				tokenEndpointAuthMethod: "none",
+				grantTypes: ["authorization_code"],
+				responseTypes: ["code"],
+				subjectType: "pairwise",
+				skipConsent: true,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		const authorize = async (scope: string) => {
+			const query = new URLSearchParams({
+				client_id: clientId,
+				response_type: "code",
+				redirect_uri: redirect,
+				scope,
+				state: "state-1",
+				code_challenge: "a".repeat(43),
+				code_challenge_method: "S256",
+			});
+			const response = await auth.handler(
+				new Request(`${baseURL}/api/auth/oauth2/authorize?${query}`, {
+					headers,
+				}),
+			);
+			return new URL(response.headers.get("location")!);
+		};
+
+		const callback = await authorize("openid");
+		expect(callback.href.split("?")[0]).toBe(redirect);
+		expect(callback.searchParams.get("error")).toBe("invalid_request");
+		expect(callback.searchParams.get("error_description")).toContain(
+			"first registered redirect URI",
+		);
+		expect(callback.searchParams.get("state")).toBe("state-1");
+		expect(callback.searchParams.get("iss")).toBe(`${baseURL}/api/auth`);
+		expect(callback.searchParams.has("code")).toBe(false);
+
+		const oauthOnly = await authorize("profile");
+		expect(oauthOnly.searchParams.get("code")).toBeTruthy();
+	});
+
+	it("returns an OAuth client error if a stored redirect has no host at subject resolution", async () => {
 		const { resolveSubjectIdentifier } = await import("./utils");
 		await expect(
 			resolveSubjectIdentifier(
@@ -916,6 +969,14 @@ describe("pairwise sector host validation", async () => {
 				},
 				{ loginPage: "/login", consentPage: "/consent", pairwiseSecret },
 			),
-		).rejects.toThrow("no host");
+		).rejects.toMatchObject({
+			statusCode: 400,
+			body: {
+				error: "invalid_request",
+				error_description: expect.stringContaining(
+					"first registered redirect URI",
+				),
+			},
+		});
 	});
 });

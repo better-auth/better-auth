@@ -39,8 +39,10 @@ import {
 	getClient,
 	getConsentReferenceId,
 	getJwtPlugin,
+	getSectorIdentifier,
 	isPKCERequired,
 	isRedirectUriTransportAllowed,
+	PAIRWISE_SECTOR_ERROR,
 	parsePrompt,
 	storeToken,
 	toResourceList,
@@ -713,6 +715,23 @@ export async function authorizeEndpoint(
 		query.scope = requestedScopes.join(" ");
 	}
 	const openidRequested = requestedScopes.includes("openid");
+	if (
+		openidRequested &&
+		client.subjectType === "pairwise" &&
+		opts.pairwiseSecret &&
+		!getSectorIdentifier(client)
+	) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				query.redirect_uri,
+				"invalid_request",
+				PAIRWISE_SECTOR_ERROR,
+				query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
 	if (query.claims !== undefined && !openidRequested) {
 		return handleRedirect(
 			ctx,

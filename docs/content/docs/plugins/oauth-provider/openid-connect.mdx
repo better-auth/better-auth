@@ -145,7 +145,7 @@ All `redirect_uris` of a pairwise client must share one non-loopback host and po
 
 Existing loopback clients retain their subjects across unrelated updates. Both [client update endpoints](/docs/plugins/oauth-provider/clients#manage-clients) ignore `subject_type`, so you cannot switch a client to or from `pairwise` through an update.
 
-For clients registered on 1.7.30 or earlier, check the first redirect URI. If it has no host, token issuance and UserInfo requests that need a pairwise subject will fail after the upgrade.
+For pairwise clients registered on 1.7.30 or earlier, check the first redirect URI. If it has no host, authorization requests that include `openid` return `invalid_request` to the registered callback before issuing a code. Token and UserInfo requests that need a pairwise subject also return `invalid_request`.
 
 Before upgrading a hostless client, choose one non-loopback hostname and port. Replace the entire redirect list with HTTPS URLs that use that hostname and port. A native app cannot keep its custom scheme alongside the new URLs. Changing the hostname or port changes every user's `sub`, so coordinate the change with the client to migrate its account mappings. Changing only the path preserves the subject.
 
