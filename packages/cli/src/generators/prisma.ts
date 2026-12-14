@@ -447,24 +447,6 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 										: attr.type,
 							});
 
-				// A bare String is NVARCHAR(1000), too short for encrypted tokens
-				// and JSON. SQL Server cannot index NVARCHAR(MAX), so key and
-				// indexed columns stay bounded, as do sortable ones.
-				const isIndexKey =
-					field === "id" ||
-					!!attr.unique ||
-					!!attr.index ||
-					!!attr.references ||
-					resolvedTableIndexes.some((index) =>
-						index.columns.includes(fieldName),
-					);
-				const usesNVarCharMax =
-					provider === "sqlserver" &&
-					!!fieldType &&
-					getFieldTypeParts(fieldType).fieldType === "String" &&
-					!isIndexKey &&
-					!attr.sortable;
-
 				if (prismaModel) {
 					const isAlreadyExist = builder.findByType("field", {
 						name: fieldName,
@@ -508,12 +490,6 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 								isAlreadyExist.array = false;
 								isAlreadyExist.optional =
 									getFieldTypeParts(fieldType).isOptional;
-								if (usesNVarCharMax) {
-									builder
-										.model(modelName)
-										.field(fieldName)
-										.attribute("db.NVarChar(Max)");
-								}
 							}
 							const listLiteralDefault = isAlreadyExist.attributes?.find(
 								(attribute) =>
@@ -563,16 +539,6 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 									.attribute(`db.VarChar(${tableIndexStringLength})`);
 							}
 						}
-						if (provider === "sqlserver" && isIndexKey) {
-							isAlreadyExist.attributes = isAlreadyExist.attributes?.filter(
-								(attribute) =>
-									!(
-										attribute.group === "db" &&
-										attribute.name === "NVarChar" &&
-										attribute.args?.[0]?.value === "Max"
-									),
-							);
-						}
 						continue;
 					}
 				}
@@ -591,10 +557,6 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					if (provider === "mongodb") {
 						fieldBuilder.attribute(`map("_id")`);
 					}
-				}
-
-				if (usesNVarCharMax) {
-					fieldBuilder.attribute("db.NVarChar(Max)");
 				}
 
 				if (attr.unique) {
