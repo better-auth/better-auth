@@ -957,6 +957,28 @@ describe("pairwise sector host validation", async () => {
 		expect(oauthOnly.searchParams.get("code")).toBeTruthy();
 	});
 
+	it("keeps the redirect port in the subject without URL.canParse", async () => {
+		const { resolveSubjectIdentifier } = await import("./utils");
+		const descriptor = Object.getOwnPropertyDescriptor(URL, "canParse");
+		try {
+			Reflect.deleteProperty(URL, "canParse");
+			const sub = await resolveSubjectIdentifier(
+				user.id,
+				{
+					clientId: "legacy-host",
+					redirectUris: ["https://rp.example.com:8443/callback"],
+					subjectType: "pairwise",
+				},
+				{ loginPage: "/login", consentPage: "/consent", pairwiseSecret },
+			);
+			expect(sub).toBe(
+				await makeSignature(`rp.example.com:8443.${user.id}`, pairwiseSecret),
+			);
+		} finally {
+			if (descriptor) Object.defineProperty(URL, "canParse", descriptor);
+		}
+	});
+
 	it("returns an OAuth client error if a stored redirect has no host at subject resolution", async () => {
 		const { resolveSubjectIdentifier } = await import("./utils");
 		await expect(

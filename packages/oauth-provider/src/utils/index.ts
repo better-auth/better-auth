@@ -1259,7 +1259,12 @@ export const PAIRWISE_SECTOR_ERROR =
  */
 export function getSectorIdentifier(client: SchemaClient<Scope[]>) {
 	const uri = client.redirectUris?.[0];
-	return uri && URL.canParse(uri) ? new URL(uri).host : undefined;
+	if (!uri) return undefined;
+	try {
+		return new URL(uri).host || undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
