@@ -1471,9 +1471,9 @@ const canCreateProjectAndCreateSale =
 
 Members can have more than 64 configured or dynamic roles. Each permission check counts distinct roles and deduplicates actions within each resource. A single role must grant the requested permissions.
 
-A check can include up to 64 unrecognized role names, 64 resources, and 256 actions. For large checks, multiply the number of recognized roles by the sum of the resource and action counts. If the result exceeds 20,480, request fewer resources or actions at a time. For example, a member with 65 roles can check one action on one resource, but a check for 64 resources and 256 actions exceeds the limit.
+A check can include up to 64 unrecognized role names, 64 resources, and 256 actions. For large checks, multiply the number of recognized roles by the sum of the resource and action counts. If the result exceeds 20,480, request fewer resources or actions at a time. For example, a request with 64 resources and 256 actions fits the limit for a member with 64 recognized roles. A member with 65 recognized roles can still check a single action, but must split that larger request.
 
-The server returns `400` with `TOO_MANY_MEMBER_ROLES` for excess unrecognized roles or `PERMISSION_CHECK_LIMIT_EXCEEDED` for oversized checks. The client helper `checkRolePermission` returns `false` when a check exceeds a limit.
+The `/organization/has-permission` endpoint returns `400` with `TOO_MANY_MEMBER_ROLES` for excess unrecognized roles or `PERMISSION_CHECK_LIMIT_EXCEEDED` for oversized checks. The client helper `checkRolePermission` returns `false` when a check exceeds a limit.
 
 ***
 

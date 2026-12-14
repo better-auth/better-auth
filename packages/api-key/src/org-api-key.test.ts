@@ -638,9 +638,6 @@ describe("organization API keys", async () => {
 		});
 	});
 
-	/**
-	 * @see https://www.better-auth.com/docs/plugins/organization#access-control-usage
-	 */
 	describe("organization key creation with more than 64 roles", () => {
 		const ac = createAccessControl({
 			...defaultStatements,

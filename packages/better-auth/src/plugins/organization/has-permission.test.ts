@@ -533,9 +533,6 @@ describe("hasPermission canonicalization and bounds", () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/plugins/organization#access-control-usage
- */
 describe("members with more than 64 roles", () => {
 	const customStatements = {
 		...defaultStatements,
@@ -756,20 +753,18 @@ describe("members with more than 64 roles", () => {
 		const ctx = { context } as unknown as GenericEndpointContext;
 		const findManySpy = vi.spyOn(context.adapter, "findMany");
 
-		const maxActionsPerCheck = Array.from(
-			{ length: 256 },
-			(_, i) => `act-${i}`,
+		const maxCheckPermissions: Record<string, string[]> = Object.fromEntries(
+			Array.from({ length: 64 }, (_, i) => [
+				`res-${i}`,
+				["view", "edit", "publish", "delete"],
+			]),
 		);
-		const maxCheckPermissions: Record<string, string[]> = {
-			"res-0": maxActionsPerCheck,
-		};
-		for (let i = 1; i < 64; i++) {
-			maxCheckPermissions[`res-${i}`] = [];
-		}
+		const memberRoles = (count: number) =>
+			Array.from({ length: count }, (_, i) => `custom-${i + 1}`);
 
 		const headers64 = await createMemberWithRoles(
 			"budget-64@example.com",
-			Array.from({ length: 64 }, (_, i) => `custom-${i + 1}`),
+			memberRoles(64),
 		);
 		const withinBudgetRes = await client.organization.hasPermission({
 			organizationId: org.id,
@@ -781,7 +776,7 @@ describe("members with more than 64 roles", () => {
 
 		const headers65 = await createMemberWithRoles(
 			"budget-65@example.com",
-			Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`),
+			memberRoles(65),
 		);
 		findManySpy.mockClear();
 		const overBudgetRes = await client.organization.hasPermission({
@@ -800,27 +795,22 @@ describe("members with more than 64 roles", () => {
 			),
 		).toBe(false);
 
-		expect(
+		const permitted =
+			createAccessControl(maxCheckPermissions).newRole(maxCheckPermissions);
+		const checkClient = (count: number) =>
 			clientSideHasPermission({
-				role: Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`).join(","),
-				permissions: {
-					document: ["view"],
-					...Object.fromEntries(
-						Array.from({ length: 63 }, (_, i) => [`res-${i}`, []]),
-					),
-					"res-63": Array.from({ length: 255 }, (_, i) => `act-${i}`),
-				},
-				options: staticOptions,
-			}),
-		).toBe(false);
+				role: memberRoles(count).join(","),
+				permissions: maxCheckPermissions,
+				options: { roles: { ...configuredRoles, "custom-1": permitted } },
+			});
+		expect(checkClient(64)).toBe(true);
+		expect(checkClient(65)).toBe(false);
 
 		await expect(
 			hasPermission(
 				{
 					organizationId: org.id,
-					role: Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`).join(
-						",",
-					),
+					role: memberRoles(65).join(","),
 					permissions: maxCheckPermissions,
 					options: {
 						...staticOptions,
