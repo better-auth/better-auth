@@ -121,18 +121,6 @@ export const createInternalAdapter = (
 		generateId: AuthContext["generateId"];
 	},
 ): InternalAdapter => {
-	const findAccountsByUserId = async (userId: string) =>
-		findAllPages<Account>(
-			await getCurrentAdapter(adapter),
-			{
-				model: "account",
-				where: [{ field: "userId", value: userId }],
-			},
-			{
-				defaultPageSize: ctx.options.advanced?.database?.defaultFindManyLimit,
-			},
-		);
-
 	const logger = ctx.logger;
 	const options = ctx.options;
 	const secondaryStorage = options.secondaryStorage;
@@ -1627,7 +1615,20 @@ export const createInternalAdapter = (
 				undefined,
 			);
 		},
-		findAccounts: findAccountsByUserId,
+		findAccounts: async (userId: string) => {
+			const accounts = await (
+				await getCurrentAdapter(adapter)
+			).findMany<Account>({
+				model: "account",
+				where: [
+					{
+						field: "userId",
+						value: userId,
+					},
+				],
+			});
+			return accounts;
+		},
 		findCredentialAccount: async (userId: string) => {
 			return (await getCurrentAdapter(adapter)).findOne<Account>({
 				model: "account",
@@ -1645,7 +1646,20 @@ export const createInternalAdapter = (
 				{ logger },
 			);
 		},
-		findAccountByUserId: findAccountsByUserId,
+		findAccountByUserId: async (userId: string) => {
+			const account = await (
+				await getCurrentAdapter(adapter)
+			).findMany<Account>({
+				model: "account",
+				where: [
+					{
+						field: "userId",
+						value: userId,
+					},
+				],
+			});
+			return account;
+		},
 		updateAccount: async (id: string, data: Partial<Account>) => {
 			const account = await updateWithHooks<Account>(
 				data,
