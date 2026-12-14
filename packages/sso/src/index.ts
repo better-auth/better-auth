@@ -3,7 +3,6 @@ import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { XMLValidator } from "fast-xml-parser";
 import { SAML_SESSION_BY_ID_PREFIX } from "./constants";
 import { assignOrganizationByDomain } from "./linking";
-import { createOIDCJWKSCache } from "./oidc";
 import {
 	requestDomainVerification,
 	verifyDomain,
@@ -12,7 +11,6 @@ import {
 	deleteSSOProvider,
 	getSSOProvider,
 	listSSOProviders,
-	migrateSSOClientSecrets,
 	updateSSOProvider,
 } from "./routes/providers";
 import {
@@ -147,7 +145,6 @@ type SSOEndpoints<O extends SSOOptions> = {
 	getSSOProvider: ReturnType<typeof getSSOProvider>;
 	updateSSOProvider: ReturnType<typeof updateSSOProvider>;
 	deleteSSOProvider: ReturnType<typeof deleteSSOProvider>;
-	migrateSSOClientSecrets: ReturnType<typeof migrateSSOClientSecrets>;
 };
 
 export type SSOPlugin<O extends SSOOptions> = {
@@ -360,7 +357,6 @@ export function sso<O extends SSOOptions>(
 		getSSOProvider: getSSOProvider(optionsWithStore),
 		updateSSOProvider: updateSSOProvider(optionsWithStore),
 		deleteSSOProvider: deleteSSOProvider(optionsWithStore),
-		migrateSSOClientSecrets: migrateSSOClientSecrets(optionsWithStore),
 	};
 
 	if (options?.domainVerification?.enabled) {
@@ -382,15 +378,14 @@ export function sso<O extends SSOOptions>(
 			const existing = ctx.skipOriginCheck;
 			const existingPaths = Array.isArray(existing) ? existing : [];
 			return {
-				context: {
-					...(existing !== true && {
+				...(existing !== true && {
+					context: {
 						skipOriginCheck: [
 							...existingPaths,
 							...SAML_SKIP_ORIGIN_CHECK_PATHS,
 						],
-					}),
-					ssoOIDCJWKSCache: createOIDCJWKSCache(),
-				},
+					},
+				}),
 				options: {
 					databaseHooks: {
 						session: {

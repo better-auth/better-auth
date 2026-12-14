@@ -1,6 +1,9 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { encodeDeterministicId } from "@better-auth/core/db/internal";
-import { CLIENT_ASSERTION_TYPE } from "@better-auth/core/oauth2";
+import {
+	CLIENT_ASSERTION_TYPE,
+	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+} from "@better-auth/core/oauth2";
 import { isPublicRoutableHost } from "@better-auth/core/utils/host";
 import { createHash } from "@better-auth/utils/hash";
 import { APIError } from "better-call";
@@ -12,12 +15,7 @@ import {
 	jwtVerify,
 } from "jose";
 import { getIssuer } from "../authorize";
-import {
-	exceedsMaxClientJwksStringBytes,
-	getAssertionSigningAlgorithms,
-	MAX_CLIENT_JWKS_BYTES,
-	validatePublicClientJwks,
-} from "../client-jwks";
+import { validatePublicClientJwks } from "../client-jwks";
 import { getClientDiscoveries } from "../extensions";
 import type {
 	ClientDiscovery,
@@ -31,7 +29,6 @@ import {
 	challengeHeaders,
 	getAuthEndpointUrl,
 	getClient,
-	MAX_CLIENT_ID_LENGTH,
 } from "./index";
 import {
 	isLocalCapacityRefusal,
@@ -78,7 +75,7 @@ const JWKS_FETCH_TIMEOUT_MS = 5_000;
 // its classification of the timeout wins. The backstop settles one that ignores
 // the signal.
 const JWKS_FETCH_SETTLE_DEADLINE_MS = JWKS_FETCH_TIMEOUT_MS + 1_000;
-const MAX_JWKS_RESPONSE_BYTES = MAX_CLIENT_JWKS_BYTES;
+const MAX_JWKS_RESPONSE_BYTES = 64 * 1024;
 const JSON_CONTENT_TYPE = /^application\/(?:[-\w.]+\+)?json\s*(?:;|$)/i;
 const MAX_JWKS_STALE_IF_ERROR_SECONDS = 24 * 60 * 60;
 const JWKS_STALE_REFETCH_INTERVAL_MS = 60_000;
@@ -355,6 +352,7 @@ async function loadJwks(
 function getJwksCacheKey(client: SchemaClient<Scope[]>): string {
 	return `${client.clientDiscoveryId ?? "managed"}:${client.jwksUri ?? ""}`;
 }
+const ALGORITHMS_LIST: string[] = [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS];
 
 // RFC 7519 §4.1.4 allows leeway "usually no more than a few minutes". Raising
 // this cap later is compatible; lowering it would not be.
@@ -597,32 +595,7 @@ async function fetchClientJwks(
 	client: SchemaClient<Scope[]>,
 ): Promise<JSONWebKeySet> {
 	if (client.jwks) {
-		let parsedJwks: unknown = client.jwks;
-		if (typeof client.jwks === "string") {
-			if (exceedsMaxClientJwksStringBytes(client.jwks)) {
-				throw new APIError("BAD_REQUEST", {
-					error_description: "jwks must not exceed 64 KiB",
-					error: "invalid_client",
-				});
-			}
-			try {
-				parsedJwks = JSON.parse(client.jwks);
-			} catch {
-				throw new APIError("BAD_REQUEST", {
-					error_description:
-						"jwks must be an RFC 7517 JWK Set object with a non-empty keys array",
-					error: "invalid_client",
-				});
-			}
-		}
-		const result = validatePublicClientJwks(parsedJwks);
-		if (!result.valid) {
-			throw new APIError("BAD_REQUEST", {
-				error_description: result.error,
-				error: "invalid_client",
-			});
-		}
-		return result.jwks;
+		return JSON.parse(client.jwks) as JSONWebKeySet;
 	}
 
 	if (!client.jwksUri) {
@@ -935,8 +908,7 @@ export async function verifyClientAssertion(
 			error: "invalid_client",
 		});
 	}
-	const algorithms: string[] = [...getAssertionSigningAlgorithms(opts)];
-	if (!header.alg || !algorithms.includes(header.alg)) {
+	if (!header.alg || !ALGORITHMS_LIST.includes(header.alg)) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: `unsupported assertion signing algorithm: ${header.alg}`,
 			error: "invalid_client",
@@ -953,26 +925,17 @@ export async function verifyClientAssertion(
 			error: "invalid_client",
 		});
 	}
-	const { sub, iss } = unverified;
-	if (
-		typeof sub !== "string" ||
-		typeof iss !== "string" ||
-		sub.length === 0 ||
-		iss.length === 0 ||
-		sub.length > MAX_CLIENT_ID_LENGTH ||
-		iss.length > MAX_CLIENT_ID_LENGTH ||
-		sub !== iss
-	) {
+	const clientId = (unverified.sub as string) ?? (unverified.iss as string);
+	if (!clientId) {
 		throw new APIError("BAD_REQUEST", {
 			error_description:
-				"client assertion must contain matching non-empty sub and iss claims",
+				"client assertion must contain sub or iss claim identifying the client",
 			error: "invalid_client",
 		});
 	}
-	const clientId = sub;
 
 	// Validate consistency with body client_id if provided
-	if (clientIdHint !== undefined && clientIdHint !== clientId) {
+	if (clientIdHint && clientIdHint !== clientId) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: "client_id in body does not match assertion sub/iss",
 			error: "invalid_client",
@@ -1014,7 +977,7 @@ export async function verifyClientAssertion(
 		issuer: clientId,
 		subject: clientId,
 		audience: acceptedAudiences,
-		algorithms,
+		algorithms: ALGORITHMS_LIST,
 		clockTolerance: getAssertionClockTolerance(opts),
 	};
 

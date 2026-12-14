@@ -1,4 +1,3 @@
-import type { SecretConfig } from "@better-auth/core";
 import type {
 	AuthMethod,
 	ClientRegistrationRequest,
@@ -21,11 +20,11 @@ type ClientPrivilegeContext = Parameters<
 >[0];
 
 describe("public oauth-provider types", () => {
-	it("exports the signed-query verifier with server-side secrets", () => {
+	it("exports the signed-query verifier with a server-side secret", () => {
 		expectTypeOf<
 			typeof import("@better-auth/oauth-provider").verifyOAuthQueryParams
 		>().toEqualTypeOf<
-			(oauth_query: string, secret: string | SecretConfig) => Promise<boolean>
+			(oauth_query: string, secret: string) => Promise<boolean>
 		>();
 	});
 

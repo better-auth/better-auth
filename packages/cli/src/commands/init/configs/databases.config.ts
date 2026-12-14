@@ -405,7 +405,7 @@ export const databasesConfig = [
                         options: {
                             database: 'some_db',
                             port: 1433,
-                            trustServerCertificate: false,
+                            trustServerCertificate: true,
                         },
                         server: 'localhost',
                         }),

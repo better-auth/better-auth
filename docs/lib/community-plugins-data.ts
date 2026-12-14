@@ -595,6 +595,28 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
+		name: "better-auth-claude-billing",
+		url: "https://github.com/uziiuzair/better-auth-claude-billing",
+		description:
+			"Claude Platform linked billing: users link their own Claude organization, and the Claude API calls you make for them are billed to it, not you. No API key changes hands.",
+		author: {
+			name: "Uzair Hayat",
+			github: "uziiuzair",
+			avatar: "https://github.com/uziiuzair.png",
+		},
+	},
+	{
+		name: "better-auth-nitro-ui",
+		url: "https://github.com/rohanskalkat/better-auth-nitro-ui",
+		description:
+			"Server and client plugins that run Better Auth in NitroUI apps on iOS, Android, and macOS — secure cookie storage, browser OAuth sessions, deep links, and session refetch.",
+		author: {
+			name: "rohanskalkat",
+			github: "rohanskalkat",
+			avatar: "https://github.com/rohanskalkat.png",
+		},
+	},
+	{
 		name: "better-auth-rebac",
 		url: "https://github.com/JonasLaux/better-auth-rebac",
 		description:

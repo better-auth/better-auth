@@ -161,7 +161,7 @@ describe("oauth logout", async () => {
 		expect(confirmation.response.status).toBe(200);
 		expect(confirmation.response.headers.get("cache-control")).toBe("no-store");
 		expect(confirmation.response.headers.get("content-security-policy")).toBe(
-			"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+			"default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
 		);
 		expect(confirmation.body).toContain("Confirm logout");
 		const completed = await requestConfirmation({
@@ -506,6 +506,10 @@ describe("oauth logout", async () => {
 		expect(confirmation.response.status).toBe(200);
 		expect(confirmation.response.headers.get("location")).toBeNull();
 		expect(confirmation.body).toContain("data-oidc-logout-confirmation");
+		// form-action would also govern the redirect below and block it.
+		expect(
+			confirmation.response.headers.get("content-security-policy"),
+		).not.toContain("form-action");
 
 		const completed = await requestConfirmation({ accept: "text/html" });
 		expect(completed.response.status).toBe(302);

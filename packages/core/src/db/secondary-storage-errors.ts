@@ -23,7 +23,6 @@ const STORAGE_METHODS = new Set<PropertyKey>([
 	"get",
 	"getAndDelete",
 	"increment",
-	"compareAndSet",
 	"set",
 	"delete",
 ] satisfies StorageMethod[]);

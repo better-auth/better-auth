@@ -19,7 +19,7 @@ import {
 import { resolveSigningKey, signJWT, toExpJWT } from "better-auth/plugins";
 import type { Session, User } from "better-auth/types";
 import type { JWTPayload } from "jose";
-import { decodeProtectedHeader, SignJWT } from "jose";
+import { base64url, decodeProtectedHeader, SignJWT } from "jose";
 import {
 	LEVEL_0_ACR,
 	stripReservedIdTokenClaims,
@@ -36,7 +36,6 @@ import { isUserDelegatedScope } from "./oauthClient/client-credentials";
 import type { ResolvedResourcePolicy } from "./resources";
 import { resolveResourcePolicy } from "./resources";
 import { getSupportedClaims, STANDARD_CLAIM_NAMES } from "./standard-claims";
-import { computeTokenHash, resolveTokenHashDigest } from "./token-hash";
 import type {
 	Confirmation,
 	OAuthAuthenticatedClient,
@@ -56,14 +55,12 @@ import type { GrantType } from "./types/oauth";
 import { verificationValueSchema } from "./types/zod";
 import { pickClaims } from "./userinfo";
 import {
-	canSignIdTokens,
 	clientAllowsGrant,
 	decryptStoredClientSecret,
 	destructureCredentials,
 	extractClientCredentials,
 	getAuthEndpointUrl,
 	getClient,
-	getClientSecretStorage,
 	getJwtPlugin,
 	getStoredToken,
 	isInvalidJwtError,
@@ -306,6 +303,31 @@ async function createJwtAccessToken(
 }
 
 /**
+ * Computes an OIDC hash (at_hash, c_hash) per OIDC Core §3.1.3.6.
+ * Hashes the token, takes the left half, and base64url-encodes it.
+ */
+async function computeOidcHash(
+	token: string,
+	signingAlg: string,
+): Promise<string> {
+	let hashAlg: string;
+	if (signingAlg === "EdDSA") {
+		hashAlg = "SHA-512";
+	} else if (signingAlg.endsWith("384")) {
+		hashAlg = "SHA-384";
+	} else if (signingAlg.endsWith("512")) {
+		hashAlg = "SHA-512";
+	} else {
+		hashAlg = "SHA-256";
+	}
+
+	const digest = new Uint8Array(
+		await crypto.subtle.digest(hashAlg, new TextEncoder().encode(token)),
+	);
+	return base64url.encode(digest.slice(0, digest.length / 2));
+}
+
+/**
  * Creates a user id token in code_authorization with scope of 'openid'
  * and hybrid/implicit (not yet implemented) flows
  */
@@ -352,7 +374,7 @@ async function createIdToken(
 		? "HS256"
 		: (resolvedKey?.alg ?? jwtPluginOptions?.jwks?.keyPairConfig?.alg!);
 	const atHash = accessToken
-		? await computeTokenHash(accessToken, resolveTokenHashDigest(signingAlg))
+		? await computeOidcHash(accessToken, signingAlg)
 		: undefined;
 
 	const emitSid = Boolean(
@@ -391,7 +413,7 @@ async function createIdToken(
 					new TextEncoder().encode(
 						await decryptStoredClientSecret(
 							ctx,
-							getClientSecretStorage(opts),
+							opts.storeClientSecret,
 							client.clientSecret!,
 						),
 					),
@@ -1283,13 +1305,6 @@ async function createUserTokens(
 		});
 	}
 	const isJwtAccessToken = audienceClaim && !opts.disableJwtPlugin;
-	if (user && effectiveScopes.includes("openid") && !canSignIdTokens(opts)) {
-		throw new APIError("BAD_REQUEST", {
-			error_description:
-				"openid scope is not supported when ID tokens cannot be signed",
-			error: "invalid_scope",
-		});
-	}
 	const isIdToken = user && effectiveScopes.includes("openid");
 	const metadata = parseClientMetadata(client.metadata);
 	const additionalIdTokenClaims =
