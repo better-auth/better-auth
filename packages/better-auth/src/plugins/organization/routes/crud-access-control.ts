@@ -2,7 +2,6 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import type { Where } from "@better-auth/core/db/adapter";
-import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
@@ -498,29 +497,22 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			// Check if any members are assigned to this role
 			const roleToDelete = existingRoleInDB.role;
-			const members = await findAllPages<Member>(
-				ctx.context.adapter,
-				{
-					model: "member",
-					where: [
-						{
-							field: "organizationId",
-							value: organizationId,
-							operator: "eq",
-							connector: "AND",
-						},
-						{
-							field: "role",
-							value: roleToDelete,
-							operator: "contains",
-						},
-					],
-				},
-				{
-					defaultPageSize:
-						ctx.context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			const members = await ctx.context.adapter.findMany<Member>({
+				model: "member",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					{
+						field: "role",
+						value: roleToDelete,
+						operator: "contains",
+					},
+				],
+			});
 			const memberWithRole = members.find((member) => {
 				return parseRoleList(member.role).includes(roleToDelete);
 			});
@@ -651,24 +643,19 @@ export const listOrgRoles = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
-			let roles = await findAllPages<OrganizationRole & ReturnAdditionalFields>(
-				ctx.context.adapter,
-				{
-					model: "organizationRole",
-					where: [
-						{
-							field: "organizationId",
-							value: organizationId,
-							operator: "eq",
-							connector: "AND",
-						},
-					],
-				},
-				{
-					defaultPageSize:
-						ctx.context.options.advanced?.database?.defaultFindManyLimit,
-				},
-			);
+			let roles = await ctx.context.adapter.findMany<
+				OrganizationRole & ReturnAdditionalFields
+			>({
+				model: "organizationRole",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+				],
+			});
 
 			roles = roles.map(
 				(x) =>

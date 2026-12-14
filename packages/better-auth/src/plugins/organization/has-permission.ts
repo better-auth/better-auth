@@ -1,6 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState, hasRequestState } from "@better-auth/core/context";
-import { findAllPages } from "@better-auth/core/db/internal";
 import * as z from "zod";
 import { APIError } from "../../api";
 import { defaultRoles } from "./access";
@@ -73,24 +72,17 @@ export const hasPermission = async (
 	}
 
 	// Load roles from database
-	const roles = await findAllPages<
+	const roles = await ctx.context.adapter.findMany<
 		Omit<OrganizationRole, "permission"> & { permission: string }
-	>(
-		ctx.context.adapter,
-		{
-			model: "organizationRole",
-			where: [
-				{
-					field: "organizationId",
-					value: input.organizationId,
-				},
-			],
-		},
-		{
-			defaultPageSize:
-				ctx.context.options.advanced?.database?.defaultFindManyLimit,
-		},
-	);
+	>({
+		model: "organizationRole",
+		where: [
+			{
+				field: "organizationId",
+				value: input.organizationId,
+			},
+		],
+	});
 
 	for (const { role, permission: permissionsString } of roles) {
 		const permissions: unknown = JSON.parse(permissionsString);
