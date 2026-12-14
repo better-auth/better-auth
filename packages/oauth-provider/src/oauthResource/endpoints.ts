@@ -116,7 +116,7 @@ export async function createResourceEndpoint(
 			error_description: `resource ${input.identifier} could not be created`,
 		});
 	}
-	invalidateResourceCache(opts, created.identifier);
+	invalidateResourceCache(created.identifier);
 	return ctx.json(created, { status: 201 });
 }
 
@@ -201,7 +201,7 @@ export async function updateResourceEndpoint(
 		where: [{ field: "identifier", value: identifier }],
 		update,
 	});
-	invalidateResourceCache(opts, identifier);
+	invalidateResourceCache(identifier);
 	// `adapter.update` may return `null` or non-fresh data (see the Adapter
 	// contract). Re-fetch the row so the response always reflects what was
 	// persisted rather than serializing a `null` body for a row that exists.
@@ -248,7 +248,7 @@ export async function deleteResourceEndpoint(
 	// Hard-invalidate the cache on delete — RFC open question §1 says
 	// existing tokens for a deleted resource should be cascade-rejected on
 	// next verify, which depends on `getResource` returning null promptly.
-	invalidateResourceCache(opts, identifier);
+	invalidateResourceCache(identifier);
 	return ctx.json({ deleted: true });
 }
 

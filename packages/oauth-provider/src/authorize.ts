@@ -664,10 +664,8 @@ export async function authorizeEndpoint(
 		);
 	}
 	// Check for invalid scopes if requested from query
-	let requestedScopes = query.scope?.split(" ").filter(Boolean);
+	let requestedScopes = query.scope?.split(" ").filter((s) => s);
 	if (requestedScopes) {
-		requestedScopes = Array.from(new Set(requestedScopes));
-		query.scope = requestedScopes.join(" ");
 		const validScopes = new Set(client.scopes ?? opts.scopes);
 		const invalidScopes = requestedScopes.filter((scope) => {
 			return !validScopes?.has(scope);
@@ -699,7 +697,7 @@ export async function authorizeEndpoint(
 	}
 	// Always set default scopes if not originally sent
 	if (!requestedScopes) {
-		requestedScopes = Array.from(new Set(client.scopes ?? opts.scopes ?? []));
+		requestedScopes = client.scopes ?? opts.scopes ?? [];
 		query.scope = requestedScopes.join(" ");
 	}
 	const openidRequested = requestedScopes.includes("openid");
@@ -836,9 +834,7 @@ export async function authorizeEndpoint(
 
 	// `resource` was already validated above via resolveResourcePolicy (entity
 	// + legacy fallback aware). Just normalize it for downstream consent/binding.
-	const requestedResources = Array.from(
-		new Set(toResourceList(query.resource) ?? []),
-	);
+	const requestedResources = toResourceList(query.resource) ?? [];
 
 	// Check for session
 	const session = await getSessionFromCtx(ctx);
@@ -991,15 +987,11 @@ export async function authorizeEndpoint(
 		referenceId,
 	);
 
-	const consentScopeSet = consent ? new Set(consent.scopes) : undefined;
-	const consentUserInfoClaimSet = consent
-		? new Set(consent.requestedUserInfoClaims ?? [])
-		: undefined;
 	if (
 		!consent ||
-		!requestedScopes.every((val) => consentScopeSet!.has(val)) ||
+		!requestedScopes.every((val) => consent.scopes.includes(val)) ||
 		!requestedUserInfoClaims.every((claim) =>
-			consentUserInfoClaimSet!.has(claim),
+			(consent.requestedUserInfoClaims ?? []).includes(claim),
 		)
 	) {
 		if (promptNone) {
@@ -1017,10 +1009,10 @@ export async function authorizeEndpoint(
 	}
 
 	// Prompt again whenever a requested resource is not covered by stored consent.
-	const consentedResourceSet = new Set(consent.resources ?? []);
+	const consentedResources = consent?.resources ?? [];
 	if (
 		requestedResources.some(
-			(requestedResource) => !consentedResourceSet.has(requestedResource),
+			(requestedResource) => !consentedResources.includes(requestedResource),
 		)
 	) {
 		if (promptNone) {

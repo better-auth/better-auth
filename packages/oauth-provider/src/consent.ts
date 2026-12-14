@@ -39,17 +39,11 @@ export async function consentEndpoint<Result>(
 		});
 	}
 	const query = new URLSearchParams(_query);
-	const originalRequestedScopeSet = new Set(
-		query.get("scope")?.split(" ").filter(Boolean) ?? [],
-	);
-	const originalRequestedScopes = Array.from(originalRequestedScopeSet);
+	const originalRequestedScopes = query.get("scope")?.split(" ") ?? [];
 	const supportedClaims = getSupportedClaims(opts);
 	const originalRequestedUserInfoClaims = getRequestedUserInfoClaims(
 		query.get("claims"),
 		supportedClaims,
-	);
-	const originalRequestedUserInfoClaimSet = new Set(
-		originalRequestedUserInfoClaims,
 	);
 	const clientId = query.get("client_id");
 	if (!clientId) {
@@ -60,14 +54,9 @@ export async function consentEndpoint<Result>(
 	}
 
 	// Check scopes if received (can only be equal or lesser than originally requested scopes)
-	const rawRequestedScopes = (ctx.body.scope as string | undefined)
-		?.split(" ")
-		.filter(Boolean);
-	const requestedScopes = rawRequestedScopes
-		? Array.from(new Set(rawRequestedScopes))
-		: undefined;
+	const requestedScopes = (ctx.body.scope as string | undefined)?.split(" ");
 	if (requestedScopes) {
-		if (!requestedScopes.every((sc) => originalRequestedScopeSet.has(sc))) {
+		if (!requestedScopes.every((sc) => originalRequestedScopes?.includes(sc))) {
 			throw new APIError("BAD_REQUEST", {
 				error_description: "Scope not originally requested",
 				error: "invalid_request",
@@ -82,7 +71,7 @@ export async function consentEndpoint<Result>(
 	if (
 		acceptedClaims !== undefined &&
 		!acceptedUserInfoClaims.every((claim) =>
-			originalRequestedUserInfoClaimSet.has(claim),
+			originalRequestedUserInfoClaims.includes(claim),
 		)
 	) {
 		throw new APIError("BAD_REQUEST", {
@@ -142,7 +131,7 @@ export async function consentEndpoint<Result>(
 		referenceId,
 	);
 	const iat = Math.floor(Date.now() / 1000);
-	const resource = Array.from(new Set(query.getAll("resource")));
+	const resource = query.getAll("resource");
 	const consent: Omit<OAuthConsent<Scope[]>, "id"> = {
 		clientId: clientId,
 		userId: session?.user.id!,
