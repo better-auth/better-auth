@@ -69,6 +69,7 @@ const fakeEndpointCtx = (
  */
 const bootCodeFlowHarness = async (
 	options: Partial<OAuthOptions<Scope[]>> = {},
+	rotationInterval?: number,
 ) => {
 	// Module-level resource cache + seed-completion flag persist across tests
 	// in this file. Reset both before each harness boot so a stale cached row
@@ -94,7 +95,10 @@ const bootCodeFlowHarness = async (
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: authServerBaseUrl,
-		plugins: [jwt({ jwt: { issuer: authServerBaseUrl } }), oauthProvider(opts)],
+		plugins: [
+			jwt({ jwt: { issuer: authServerBaseUrl }, jwks: { rotationInterval } }),
+			oauthProvider(opts),
+		],
 	});
 	// Force the seed to run now (lazy-seed normally defers until first resource
 	// access, which is after migrations have run).
@@ -239,6 +243,60 @@ const bootCodeFlowHarness = async (
 		exchangeCode,
 	};
 };
+
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+ */
+describe("resource signing during JWT key rotation", () => {
+	it.each([true, false])(
+		"preserves a legacy key when the resource pins it: %s",
+		async (pinned) => {
+			const resource = "https://api.example.com/resource";
+			const harness = await bootCodeFlowHarness({ resources: [resource] }, 60);
+			const ctx = await harness.auth.$context;
+			const [original] = (await harness.auth.api.getJwks()).keys;
+			const legacyId = original?.kid;
+			if (!legacyId) throw new Error("Missing initial JWKS key ID");
+			await ctx.adapter.update({
+				model: "jwks",
+				where: [{ field: "id", value: legacyId }],
+				update: { createdAt: new Date(Date.now() - 120_000), expiresAt: null },
+			});
+			if (pinned) {
+				await ctx.adapter.update({
+					model: "oauthResource",
+					where: [{ field: "identifier", value: resource }],
+					update: { signingKeyId: legacyId },
+				});
+			}
+
+			const { token } = await harness.auth.api.signJWT({
+				body: { payload: { sub: "user" } },
+			});
+			const replacement = decodeProtectedHeader(token).kid;
+			expect(replacement).toBeDefined();
+			expect(replacement).not.toBe(legacyId);
+			const { tokens } = await harness.runCodeFlow({
+				authorizeResource: resource,
+				tokenResource: resource,
+			});
+			expect(tokens?.error).toBeNull();
+			expect(decodeProtectedHeader(tokens!.data!.access_token!).kid).toBe(
+				pinned ? legacyId : replacement,
+			);
+			expect(decodeProtectedHeader(tokens!.data!.id_token!).kid).toBe(
+				replacement,
+			);
+			const stored = await ctx.adapter.findOne<{ expiresAt?: Date | null }>({
+				model: "jwks",
+				where: [{ field: "id", value: legacyId }],
+			});
+			expect(stored).not.toBeNull();
+			if (pinned) expect(stored!.expiresAt ?? null).toBeNull();
+			else expect(stored!.expiresAt).toBeInstanceOf(Date);
+		},
+	);
+});
 
 // ────────────────────────────────────────────────────────────────────────────
 // Introspection of entity-issued JWTs

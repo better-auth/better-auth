@@ -1,6 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
+import { getSessionAuthentication } from "@better-auth/core/db/internal";
 import { BetterAuthError } from "@better-auth/core/error";
+import { registerSigningKeyPinCheck } from "@better-auth/core/oauth2/internal";
 import type { DispatchContext } from "better-auth/api";
 import {
 	APIError,
@@ -9,6 +11,7 @@ import {
 	createAuthMiddleware,
 	dispatchAuthEndpoint,
 	getOAuthState,
+	isAPIError,
 	sessionMiddleware,
 } from "better-auth/api";
 import { parseSetCookieHeader } from "better-auth/cookies";
@@ -42,9 +45,11 @@ import { createOAuthEndpoint } from "./oauth-endpoint";
 import * as oauthClientEndpoints from "./oauthClient";
 import * as oauthConsentEndpoints from "./oauthConsent";
 import * as oauthResourceEndpoints from "./oauthResource";
+import { getPostLoginQuery } from "./post-login-query";
 import { registerEndpoint } from "./register";
 import {
 	extractRepeatedResourceFromForm,
+	isKeyPinnedByOAuthResource,
 	logEnforcePerClientResourcesResolution,
 	logStartupSeedFailure,
 	seedResourcesOnce,
@@ -63,10 +68,7 @@ import { userInfoEndpoint } from "./userinfo";
 import {
 	getJwtPlugin,
 	getSignedQueryIssuedAt,
-	isSessionFreshForSignedQuery,
 	postLoginClearedParam,
-	removeMaxAgeFromQuery,
-	removePromptFromQuery,
 	searchParamsToQuery,
 	signedQueryIssuedAtParam,
 	verifyOAuthQueryParams,
@@ -121,6 +123,7 @@ const backchannelLogoutPlansByContext = new WeakMap<
 	GenericEndpointContext,
 	Map<string, BackchannelLogoutPlan>
 >();
+
 const signedQueryIssuedAtMsKey = "signedQueryIssuedAtMs";
 
 function getServerContextSignedQueryIssuedAt(value: unknown) {
@@ -519,7 +522,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		} as DispatchContext &
 			OAuth2AuthorizeContext) as Promise<OAuth2AuthorizeResult>;
 
-	return {
+	const plugin = {
 		id: "oauth-provider",
 		version: PACKAGE_VERSION,
 		options: opts as NoInfer<O>,
@@ -696,11 +699,26 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 			],
 			after: [
 				{
-					// Should only capture when session cookie is set (ie after login)
 					matcher(ctx) {
-						return parseSetCookieHeader(
-							ctx.context.responseHeaders?.get("set-cookie") || "",
-						).has(ctx.context.authCookies.sessionToken.name);
+						if (
+							ctx.path === "/get-session" ||
+							ctx.path === "/oauth2/authorize" ||
+							ctx.path === "/oauth2/consent" ||
+							ctx.path === "/oauth2/continue"
+						) {
+							return false;
+						}
+						const returned = ctx.context.returned;
+						if (returned instanceof Response) {
+							return false;
+						}
+						if (
+							isAPIError(returned) &&
+							(returned.statusCode < 300 || returned.statusCode >= 400)
+						) {
+							return false;
+						}
+						return Boolean(ctx.context.newSession?.session);
 					},
 					handler: createAuthMiddleware(async (ctx) => {
 						// Check if session cookie is being set and obtain its session (needed in context)
@@ -709,9 +727,14 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						)
 							.get(ctx.context.authCookies.sessionToken.name)
 							?.value.split(".")[0];
-						if (!sessionToken) return;
+						if (
+							!sessionToken ||
+							sessionToken !== ctx.context.newSession?.session.token
+						) {
+							return;
+						}
 						// Continue with authorization request by using the initial prompt
-						// but clearing the login prompt cookie if forced login prompt
+						// but clearing the login prompt only after a fresh authentication.
 						const oauthRequest = await oAuthState.get();
 						const oauthState = await getOAuthState();
 						const serverContext = oauthState?.serverContext;
@@ -724,6 +747,17 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						const session =
 							await ctx.context.internalAdapter.findSession(sessionToken);
 						if (!session) return;
+
+						const authorizationQuery = getPostLoginQuery(
+							query,
+							await getSessionAuthentication(sessionToken),
+							session.session.createdAt,
+							oauthRequest?.signedQueryIssuedAt ??
+								getServerContextSignedQueryIssuedAt(
+									serverContext?.[signedQueryIssuedAtMsKey],
+								),
+						);
+						if (!authorizationQuery) return;
 						ctx.context.session = session;
 
 						const secFetchMode = ctx.request?.headers
@@ -738,20 +772,6 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 									acceptHeader.includes("application/xhtml+xml")));
 						if (!isNavigationRequest) {
 							ctx.headers?.set("accept", "application/json");
-						}
-						const signedQueryIssuedAt =
-							oauthRequest?.signedQueryIssuedAt ??
-							getServerContextSignedQueryIssuedAt(
-								serverContext?.[signedQueryIssuedAtMsKey],
-							);
-						let authorizationQuery = removePromptFromQuery(query, "login");
-						if (
-							isSessionFreshForSignedQuery(
-								session.session.createdAt,
-								signedQueryIssuedAt,
-							)
-						) {
-							authorizationQuery = removeMaxAgeFromQuery(authorizationQuery);
 						}
 						ctx.query = searchParamsToQuery(authorizationQuery);
 						return await runOAuth2Authorize(ctx);
@@ -1840,4 +1860,8 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				: []),
 		],
 	} satisfies BetterAuthPlugin;
+	registerSigningKeyPinCheck(plugin, (ctx, keyId, matchesKey) =>
+		isKeyPinnedByOAuthResource(ctx, opts, keyId, matchesKey),
+	);
+	return plugin;
 };

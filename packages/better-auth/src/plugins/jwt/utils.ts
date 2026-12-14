@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { getCurrentRequestState } from "@better-auth/core/context";
 import type { GenerateKeyPairOptions } from "jose";
 import { exportJWK, generateKeyPair } from "jose";
 import { symmetricEncrypt } from "../../crypto";
@@ -48,17 +49,55 @@ export async function generateExportedKeyPair(
 	return { publicWebKey, privateWebKey, alg, cfg };
 }
 
+const requestJwkMintLocks = {};
+
 /**
- * Creates a Jwk on the database
- *
- * @param ctx
- * @param options
- * @returns
+ * Access and ID tokens can mint concurrently within one request. A key
+ * writer can also call a different auth instance in the same request.
+ * @internal
  */
-export async function createJwk(
+export async function withJwkMintLock<T>(
+	keyring: object,
+	alg: string,
+	fn: (waited: boolean) => Promise<T>,
+): Promise<T> {
+	const store = await getCurrentRequestState().catch(() => null);
+	if (!store) return fn(false);
+	let keyrings: WeakMap<object, Map<string, Promise<void>>> | undefined =
+		store.get(requestJwkMintLocks);
+	if (!keyrings) {
+		keyrings = new WeakMap();
+		store.set(requestJwkMintLocks, keyrings);
+	}
+	let locks = keyrings.get(keyring);
+	if (!locks) {
+		locks = new Map();
+		keyrings.set(keyring, locks);
+	}
+	const previous = locks.get(alg);
+	let release!: () => void;
+	const current = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	locks.set(alg, current);
+	try {
+		if (previous) await previous;
+		return await fn(previous !== undefined);
+	} finally {
+		release();
+		if (locks.get(alg) === current) locks.delete(alg);
+	}
+}
+
+/**
+ * Generates and encrypts a JWK payload without persisting it.
+ *
+ * @internal
+ */
+export async function buildJwkPayload(
 	ctx: GenericEndpointContext,
 	options?: JwtOptions | undefined,
-) {
+): Promise<Omit<Jwk, "id" | "createdAt" | "expiresAt">> {
 	const { publicWebKey, privateWebKey, alg, cfg } =
 		await generateExportedKeyPair(options);
 
@@ -81,9 +120,9 @@ export async function createJwk(
 	const stringifiedPrivateWebKey = JSON.stringify(privateWebKey);
 	const privateKeyEncryptionEnabled =
 		!options?.jwks?.disablePrivateKeyEncryption;
-	const jwk: Omit<Jwk, "id"> = {
+	return {
 		alg,
-		...(crv ? { crv: crv as (typeof jwk)["crv"] } : {}),
+		...(crv ? { crv: crv as Jwk["crv"] } : {}),
 		publicKey: JSON.stringify(publicWebKey),
 		privateKey: privateKeyEncryptionEnabled
 			? JSON.stringify(
@@ -93,18 +132,57 @@ export async function createJwk(
 					}),
 				)
 			: stringifiedPrivateWebKey,
-		createdAt: new Date(),
-		...(options?.jwks?.rotationInterval
-			? {
-					expiresAt: new Date(
-						Date.now() + options.jwks.rotationInterval * 1000,
-					),
-				}
-			: {}),
 	};
+}
 
+/**
+ * Mints a new signing key only if no usable key was persisted concurrently.
+ *
+ * @internal
+ */
+export async function mintOrReuseJwk(
+	ctx: GenericEndpointContext,
+	options: JwtOptions | undefined,
+	lockKey: string,
+	findReusable: () => Promise<Jwk | undefined>,
+): Promise<Jwk> {
+	const canRecheck =
+		!options?.adapter?.createJwk || Boolean(options?.adapter?.getJwks);
+	return await withJwkMintLock(
+		options?.adapter ?? ctx.context.adapter,
+		lockKey,
+		async (waited) => {
+			if (waited && canRecheck) {
+				const existing = await findReusable();
+				if (existing) {
+					return existing;
+				}
+			}
+			const payload = await buildJwkPayload(ctx, options);
+			if (canRecheck) {
+				const existing = await findReusable();
+				if (existing) {
+					return existing;
+				}
+			}
+			const adapter = getJwksAdapter(ctx.context.adapter, options);
+			return adapter.createJwk(ctx, payload);
+		},
+	);
+}
+
+/**
+ * Creates a Jwk on the database
+ *
+ * @param ctx
+ * @param options
+ * @returns
+ */
+export async function createJwk(
+	ctx: GenericEndpointContext,
+	options?: JwtOptions | undefined,
+) {
+	const jwk = await buildJwkPayload(ctx, options);
 	const adapter = getJwksAdapter(ctx.context.adapter, options);
-	const key = await adapter.createJwk(ctx, jwk as Jwk);
-
-	return key;
+	return adapter.createJwk(ctx, jwk);
 }

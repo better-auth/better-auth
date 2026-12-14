@@ -6,7 +6,15 @@ import { generateRandomString, makeSignature } from "better-auth/crypto";
 import { createAuthorizationURL } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 import * as z from "zod";
 import { formatErrorURL, validateIssuerUrl } from "./authorize";
 import { oauthProviderClient } from "./client";
@@ -486,6 +494,262 @@ describe("oauth authorize - unauthenticated", async () => {
 		);
 		expect(callbackRedirectUrl).not.toContain("/login");
 	});
+});
+
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+ */
+describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const rpBaseUrl = "http://localhost:5000";
+	const sessionHookFields = vi.fn<() => Record<string, unknown> | undefined>();
+	const afterSessionCreate =
+		vi.fn<(session: { id: string; createdAt: Date }) => Promise<void>>();
+	const { auth, client, signInWithTestUser, testUser } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		// every read of the session refreshes it, as the first read after
+		// `updateAge` (one day by default) does
+		session: { updateAge: 0 },
+		databaseHooks: {
+			session: {
+				create: {
+					before: async () => {
+						const data = sessionHookFields();
+						if (data) return { data };
+					},
+					after: afterSessionCreate,
+				},
+			},
+		},
+		plugins: [
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+			}),
+			jwt(),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	let oauthClient: OAuthClient | null;
+	const redirectUri = `${rpBaseUrl}/api/auth/callback/test`;
+	beforeAll(async () => {
+		oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+	});
+
+	function authorizeURL() {
+		if (!oauthClient?.client_id) throw new Error("beforeAll not run properly");
+		const url = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		url.searchParams.set("client_id", oauthClient.client_id);
+		url.searchParams.set("redirect_uri", redirectUri);
+		url.searchParams.set("response_type", "code");
+		url.searchParams.set("scope", "openid");
+		url.searchParams.set("state", "123");
+		url.searchParams.set("code_challenge", generateRandomString(43));
+		url.searchParams.set("code_challenge_method", "S256");
+		url.searchParams.set("prompt", "login");
+
+		return url;
+	}
+
+	it("redirects to login when the existing session is refreshed during authorize", async () => {
+		let location = "";
+		let setCookie = "";
+		await client.$fetch(authorizeURL().toString(), {
+			headers: new Headers([...headers, ["sec-fetch-mode", "navigate"]]),
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+				setCookie = context.response.headers.get("set-cookie") || "";
+			},
+		});
+		// the session was refreshed, so its cookie was set again
+		expect(setCookie).toContain("better-auth.session_token=");
+		expect(new URL(location, authServerBaseUrl).pathname).toBe("/login");
+		expect(location).not.toContain("code=");
+	});
+
+	const staleInteractions = ["max_age=0", "max_age=30"];
+	const hookTimes: [
+		label: string,
+		hook: () => Record<string, unknown> | undefined,
+		loginInteractions?: string[],
+	][] = [
+		["unchanged", () => undefined],
+		["current Date", () => ({ createdAt: new Date() })],
+		["current ISO", () => ({ createdAt: new Date().toISOString() })],
+		["current epoch", () => ({ createdAt: Date.now() })],
+		[
+			"earlier Date",
+			() => ({ createdAt: new Date(Date.now() - 60_000) }),
+			staleInteractions,
+		],
+		[
+			"earlier ISO",
+			() => ({ createdAt: new Date(Date.now() - 60_000).toISOString() }),
+			staleInteractions,
+		],
+		[
+			"earlier epoch",
+			() => ({ createdAt: Date.now() - 60_000 }),
+			staleInteractions,
+		],
+		[
+			"rounded to seconds",
+			() => ({ createdAt: new Date(Math.floor(Date.now() / 1000) * 1000) }),
+		],
+		[
+			"later",
+			() => {
+				vi.setSystemTime(Date.now() + 1);
+				return { createdAt: new Date() };
+			},
+		],
+		["far future", () => ({ createdAt: new Date(Date.now() + 86_400_000) })],
+		["removed", () => ({ createdAt: undefined })],
+		["clock skew", () => undefined, ["max_age=0"]],
+	];
+	const cases = hookTimes.flatMap(([label, hook, loginInteractions = []]) => {
+		const interactions = ["prompt=login", "max_age=0", "max_age=30"];
+		if (label === "later") interactions.push("prompt=login&max_age=0");
+		return interactions.map((interaction) => ({
+			label,
+			hook,
+			interaction,
+			destination: loginInteractions.includes(interaction) ? "login" : "client",
+		}));
+	});
+
+	async function resumeSignIn(
+		interaction: string,
+		beforeSignIn: (issuedAt: number) => void,
+	) {
+		// Start with an existing session older than every requested max_age.
+		const issuedAt = Math.ceil(Date.now() / 1000) * 1000 + 60_100;
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(issuedAt);
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		const url = authorizeURL();
+		url.searchParams.delete("prompt");
+		for (const [key, value] of new URLSearchParams(interaction)) {
+			url.searchParams.set(key, value);
+		}
+		const response = await auth.handler(new Request(url, { headers }));
+		const login = new URL(
+			response.headers.get("location") ?? "",
+			authServerBaseUrl,
+		);
+		expect(login.pathname).toBe("/login");
+
+		beforeSignIn(issuedAt);
+		const signIn = await auth.handler(
+			new Request(new URL("/api/auth/sign-in/email", authServerBaseUrl), {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: testUser.email,
+					password: testUser.password,
+					oauth_query: login.search.slice(1),
+				}),
+			}),
+		);
+		expect(signIn.headers.get("set-cookie")).toContain(
+			"better-auth.session_token=",
+		);
+		const body = await signIn.json();
+		expect(body.redirect).toBe(true);
+		return new URL(body.url, authServerBaseUrl);
+	}
+
+	it.each(cases)(
+		"resumes sign-in with $label and $interaction at the $destination",
+		async ({ label, hook, interaction, destination }) => {
+			const callback = await resumeSignIn(interaction, (issuedAt) => {
+				// Rounding .400 down to .000 still places the sign-in after the request.
+				vi.setSystemTime(
+					label === "clock skew" ? issuedAt - 1 : issuedAt + 1300,
+				);
+				sessionHookFields.mockImplementationOnce(hook);
+			});
+			if (destination === "login") {
+				expect(callback.pathname).toBe("/login");
+				expect(callback.searchParams.get("max_age")).toBe(
+					new URLSearchParams(interaction).get("max_age"),
+				);
+				expect(callback.searchParams.has("code")).toBe(false);
+				return;
+			}
+			expect(callback.origin + callback.pathname).toBe(redirectUri);
+			expect(callback.searchParams.get("code")).toBeTruthy();
+		},
+	);
+
+	it("honors a session hook that sets the sign-in time before the max_age=0 request", async () => {
+		const callback = await resumeSignIn("max_age=0", (issuedAt) => {
+			vi.setSystemTime(issuedAt + 300);
+			sessionHookFields.mockImplementationOnce(() => ({
+				createdAt: new Date(Math.floor(Date.now() / 1000) * 1000),
+			}));
+		});
+		expect(callback.pathname).toBe("/login");
+		expect(callback.searchParams.get("max_age")).toBe("0");
+		expect(callback.searchParams.has("code")).toBe(false);
+	});
+
+	it("issues a code for max_age=0 when storage rounds a fresh sign-in down to seconds", async () => {
+		const { adapter } = await auth.$context;
+		const create = adapter.create;
+		let storedAt: Date | undefined;
+		const callback = await resumeSignIn("max_age=0", (issuedAt) => {
+			vi.setSystemTime(issuedAt + 300);
+			const insert = vi.spyOn(adapter, "create");
+			onTestFinished(() => insert.mockRestore());
+			insert.mockImplementation((input) => {
+				if (input.model !== "session") return create(input);
+				const createdAt = input.data.createdAt;
+				expect(createdAt).toEqual(new Date(issuedAt + 300));
+				storedAt = new Date(Math.floor(createdAt.getTime() / 1000) * 1000);
+				expect(storedAt.getTime()).toBeLessThan(issuedAt);
+				return create({
+					...input,
+					data: { ...input.data, createdAt: storedAt },
+				});
+			});
+		});
+		expect(storedAt).toBeDefined();
+		expect(callback.origin + callback.pathname).toBe(redirectUri);
+		expect(callback.searchParams.get("code")).toBeTruthy();
+	});
+	it.each([0, 30])(
+		"redirects to login for max_age=%i after a hook updates the stored session time",
+		async (maxAge) => {
+			const { adapter } = await auth.$context;
+			const callback = await resumeSignIn(`max_age=${maxAge}`, (issuedAt) => {
+				vi.setSystemTime(issuedAt + 300);
+				afterSessionCreate.mockImplementationOnce(async (session) => {
+					expect(session.createdAt).toEqual(new Date(issuedAt + 300));
+					session.createdAt.setMilliseconds(0);
+					await adapter.update({
+						model: "session",
+						where: [{ field: "id", value: session.id }],
+						update: { createdAt: session.createdAt },
+					});
+					vi.setSystemTime(issuedAt + 31_000);
+				});
+			});
+			expect(afterSessionCreate).toHaveBeenCalledOnce();
+			expect(callback.pathname).toBe("/login");
+			expect(callback.searchParams.get("max_age")).toBe(String(maxAge));
+			expect(callback.searchParams.has("code")).toBe(false);
+		},
+	);
 });
 
 describe("oauth authorize - max_age (OIDC Core 1.0 §3.1.2.1)", async () => {
