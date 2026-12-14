@@ -18,7 +18,6 @@ import type { Endpoint, Middleware } from "better-call";
 import { createRouter, toResponse } from "better-call";
 import type { OverrideMerge, UnionToIntersection } from "../types";
 import { isAPIError } from "../utils/is-api-error";
-import { mergeAPIErrorHeaders } from "./dispatch";
 import { originCheckMiddleware } from "./middlewares";
 import { onRequestRateLimit } from "./rate-limiter";
 import {
@@ -340,14 +339,12 @@ export const router = <Option extends BetterAuthOptions>(
 	// unexpected errors with console.error, bypassing the logger and onAPIError.
 	const onError = async (e: unknown): Promise<Response> => {
 		await reportError(e);
-		if (isAPIError(e)) {
-			const headers = mergeAPIErrorHeaders(e);
-			return toResponse(e, headers ? { headers } : undefined);
-		}
-		return new Response(null, {
-			status: 500,
-			statusText: "Internal Server Error",
-		});
+		return isAPIError(e)
+			? toResponse(e)
+			: new Response(null, {
+					status: 500,
+					statusText: "Internal Server Error",
+				});
 	};
 
 	return createRouter(api, {

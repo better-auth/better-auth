@@ -59,78 +59,6 @@ const hooksSourceWeakMap = new WeakMap<
 	`user` | `plugin:${string}`
 >();
 
-const credentialNormalizers = new WeakSet<AuthMiddleware>();
-
-/**
- * Runs a plugin `before` hook ahead of `options.hooks.before` and every other
- * plugin `before` hook so transport credentials resolve once before any hook
- * or handler inspects the session, regardless of plugin registration order.
- *
- * @internal
- */
-export function asCredentialNormalizer<H extends Hook>(hook: H): H {
-	credentialNormalizers.add(hook.handler);
-	return hook;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
-		return false;
-	}
-	const proto = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
-}
-
-function mergePlainPropertiesInPlace(
-	target: Record<string, unknown>,
-	patch: Record<string, unknown>,
-) {
-	for (const [key, value] of Object.entries(patch)) {
-		if (value === undefined || value === target[key]) {
-			continue;
-		}
-		const existing = target[key];
-		if (isPlainObject(existing) && isPlainObject(value)) {
-			target[key] = defuReplaceArrays(value, existing);
-		} else {
-			target[key] = value;
-		}
-	}
-}
-
-function applyBeforeHookContext(
-	target: InternalContext,
-	patch: Partial<InternalContext>,
-) {
-	const { headers, ...rest } = patch;
-	if (headers instanceof Headers && headers !== target.headers) {
-		target.headers ??= new Headers();
-		const requestHeaders = target.headers;
-		headers.forEach((value, key) => {
-			requestHeaders.set(key, value);
-		});
-	}
-	const targetRecord = target as Record<string, unknown>;
-	for (const [key, value] of Object.entries(rest)) {
-		if (value === undefined || value === targetRecord[key]) {
-			continue;
-		}
-		if (key === "context" && isPlainObject(value) && target.context) {
-			mergePlainPropertiesInPlace(
-				target.context as Record<string, unknown>,
-				value,
-			);
-			continue;
-		}
-		const existing = targetRecord[key];
-		if (isPlainObject(existing) && isPlainObject(value)) {
-			targetRecord[key] = defuReplaceArrays(value, existing);
-		} else {
-			targetRecord[key] = value;
-		}
-	}
-}
-
 /**
  * Resolves the operation id used for spans, preferring an explicit
  * `operationId`, then the OpenAPI one, then the caller's `fallback` (the
@@ -198,18 +126,6 @@ function mergeResponseHeaders(
 	});
 }
 
-const premergedAPIErrorHeaders = new WeakSet<Headers>();
-
-function attachAPIErrorHeaders(error: APIError, headers: Headers) {
-	premergedAPIErrorHeaders.add(headers);
-	Object.defineProperty(error, kAPIErrorHeaderSymbol, {
-		enumerable: false,
-		configurable: true,
-		writable: false,
-		value: headers,
-	});
-}
-
 /**
  * Combine the two header sources an `APIError` can carry into one set:
  * - `kAPIErrorHeaderSymbol`: `ctx.responseHeaders` accumulated via
@@ -222,16 +138,11 @@ function attachAPIErrorHeaders(error: APIError, headers: Headers) {
  * the identity check skips that copy. Explicit error headers override
  * accumulated ones, while cookies and exposed header names from both
  * accumulate.
- *
- * @internal
  */
-export function mergeAPIErrorHeaders(error: APIError): Headers | null {
+function mergeAPIErrorHeaders(error: APIError): Headers | null {
 	const ctxHeaders = (
 		error as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
 	)[kAPIErrorHeaderSymbol];
-	if (ctxHeaders && premergedAPIErrorHeaders.has(ctxHeaders)) {
-		return ctxHeaders;
-	}
 	const errHeaders =
 		error.headers && error.headers !== ctxHeaders
 			? new Headers(error.headers)
@@ -247,17 +158,14 @@ export function mergeAPIErrorHeaders(error: APIError): Headers | null {
 	return headers;
 }
 
-type BeforeHooksResult =
-	| { shortCircuited: false }
-	| { shortCircuited: true; response: unknown };
-
 async function runBeforeHooks(
 	context: InternalContext,
 	hooks: Hook[],
 	endpoint: Endpoint,
 	operationId: string,
-): Promise<BeforeHooksResult> {
+) {
 	const withSpan = createWithSpan(context.context.options);
+	let modifiedContext: Partial<InternalContext> = {};
 
 	for (const hook of hooks) {
 		let matched = false;
@@ -297,23 +205,11 @@ async function runBeforeHooks(
 					returnHeaders: true,
 				}),
 		).catch((e: unknown) => {
-			if (isAPIError(e)) {
-				if (shouldPublishLog(context.context.logger.level, "debug")) {
-					e.stack = e.errorStack;
-				}
-				mergeResponseHeaders(context.context, mergeAPIErrorHeaders(e));
-				if (
-					(endpoint.options as { metadata?: { noStore?: boolean } } | undefined)
-						?.metadata?.noStore === true
-				) {
-					context.context.responseHeaders ??= new Headers();
-					for (const [name, value] of Object.entries(NO_STORE_HEADERS)) {
-						context.context.responseHeaders.set(name, value);
-					}
-				}
-				if (context.context.responseHeaders) {
-					attachAPIErrorHeaders(e, context.context.responseHeaders);
-				}
+			if (
+				isAPIError(e) &&
+				shouldPublishLog(context.context.logger.level, "debug")
+			) {
+				e.stack = e.errorStack;
 			}
 			throw e;
 		})) as { response?: unknown; headers?: Headers | null } | undefined;
@@ -326,54 +222,34 @@ async function runBeforeHooks(
 				mergeResponseHeaders(context.context, result.headers);
 			}
 			mergeResponseHeaders(context.context, mergeAPIErrorHeaders(hookReturn));
-			return { shortCircuited: true, response: hookReturn };
+			return hookReturn;
 		}
 		mergeResponseHeaders(context.context, result?.headers);
 
 		if (hookReturn && typeof hookReturn === "object") {
-			if ("context" in hookReturn) {
-				if (
-					hookReturn.context !== null &&
-					typeof (hookReturn as { context?: unknown }).context === "object"
-				) {
-					applyBeforeHookContext(
-						context,
-						(hookReturn as { context: Partial<InternalContext> }).context,
-					);
+			if (
+				"context" in hookReturn &&
+				typeof (hookReturn as { context?: unknown }).context === "object"
+			) {
+				const { headers, ...rest } = (
+					hookReturn as { context: Partial<InternalContext> }
+				).context;
+				if (headers instanceof Headers) {
+					if (modifiedContext.headers) {
+						headers.forEach((value, key) => {
+							modifiedContext.headers?.set(key, value);
+						});
+					} else {
+						modifiedContext.headers = headers;
+					}
 				}
+				modifiedContext = defuReplaceArrays(rest, modifiedContext);
 				continue;
 			}
-			return { shortCircuited: true, response: hookReturn };
+			return hookReturn;
 		}
 	}
-	return { shortCircuited: false };
-}
-
-type MergedAPIErrorHeaderState = {
-	ctxHeaders: WeakSet<Headers>;
-	explicitErrorHeaders: WeakSet<APIError>;
-};
-
-function mergeUnseenAPIErrorHeaders(
-	target: InternalContext["context"],
-	error: APIError,
-	state: MergedAPIErrorHeaderState,
-) {
-	const ctxHeaders = (
-		error as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
-	)[kAPIErrorHeaderSymbol];
-	if (ctxHeaders && !state.ctxHeaders.has(ctxHeaders)) {
-		state.ctxHeaders.add(ctxHeaders);
-		mergeResponseHeaders(target, ctxHeaders);
-	}
-	if (
-		error.headers &&
-		error.headers !== ctxHeaders &&
-		!state.explicitErrorHeaders.has(error)
-	) {
-		state.explicitErrorHeaders.add(error);
-		mergeResponseHeaders(target, new Headers(error.headers));
-	}
+	return { context: modifiedContext };
 }
 
 async function runAfterHooks(
@@ -381,7 +257,6 @@ async function runAfterHooks(
 	hooks: Hook[],
 	endpoint: Endpoint,
 	operationId: string,
-	mergedHeaderState: MergedAPIErrorHeaderState,
 ) {
 	const withSpan = createWithSpan(context.context.options);
 	for (const hook of hooks) {
@@ -405,7 +280,7 @@ async function runAfterHooks(
 				}
 				return {
 					response: e,
-					headers: null,
+					headers: mergeAPIErrorHeaders(e),
 				};
 			}
 			throw e;
@@ -413,23 +288,6 @@ async function runAfterHooks(
 			response: unknown;
 			headers?: Headers | null;
 		};
-		if (isAPIError(result.response)) {
-			if (
-				result.headers &&
-				result.response.headers !== result.headers &&
-				!mergedHeaderState.ctxHeaders.has(result.headers)
-			) {
-				mergedHeaderState.ctxHeaders.add(result.headers);
-				mergeResponseHeaders(context.context, result.headers);
-			}
-			mergeUnseenAPIErrorHeaders(
-				context.context,
-				result.response,
-				mergedHeaderState,
-			);
-			context.context.returned = result.response;
-			continue;
-		}
 		mergeResponseHeaders(context.context, result.headers);
 		if (result.response !== undefined) {
 			context.context.returned = result.response;
@@ -443,23 +301,8 @@ async function runAfterHooks(
 
 function getHooks(authContext: AuthContext) {
 	const plugins = authContext.options.plugins || [];
-	const normalizerBeforeHooks: Hook[] = [];
 	const beforeHooks: Hook[] = [];
 	const afterHooks: Hook[] = [];
-	const pluginBeforeHooks: Hook[] = [];
-	for (const plugin of plugins) {
-		for (const hook of plugin.hooks?.before ?? []) {
-			hooksSourceWeakMap.set(hook.handler, `plugin:${plugin.id}`);
-			if (credentialNormalizers.has(hook.handler)) {
-				normalizerBeforeHooks.push(hook);
-			} else {
-				pluginBeforeHooks.push(hook);
-			}
-		}
-	}
-	if (normalizerBeforeHooks.length) {
-		beforeHooks.push(...normalizerBeforeHooks);
-	}
 	const beforeHookHandler = authContext.options.hooks?.before;
 	if (beforeHookHandler) {
 		hooksSourceWeakMap.set(beforeHookHandler, "user");
@@ -476,6 +319,12 @@ function getHooks(authContext: AuthContext) {
 			handler: afterHookHandler,
 		});
 	}
+	const pluginBeforeHooks = plugins.flatMap((plugin) =>
+		(plugin.hooks?.before ?? []).map((h) => {
+			hooksSourceWeakMap.set(h.handler, `plugin:${plugin.id}`);
+			return h;
+		}),
+	);
 	const pluginAfterHooks = plugins.flatMap((plugin) =>
 		(plugin.hooks?.after ?? []).map((h) => {
 			hooksSourceWeakMap.set(h.handler, `plugin:${plugin.id}`);
@@ -483,7 +332,7 @@ function getHooks(authContext: AuthContext) {
 		}),
 	);
 
-	// Ordinary plugin hooks run after the user-configured hooks.
+	// Plugin hooks run after the user-configured hooks.
 	if (pluginBeforeHooks.length) beforeHooks.push(...pluginBeforeHooks);
 	if (pluginAfterHooks.length) afterHooks.push(...pluginAfterHooks);
 
@@ -519,7 +368,7 @@ export async function dispatchAuthEndpoint(
 		input.method ?? input.request?.method ?? defaultMethod ?? "?";
 	const shouldReturnResponse = input.asResponse ?? isRequestLike(input.request);
 
-	const internalContext: InternalContext = {
+	let internalContext: InternalContext = {
 		...input,
 		context: {
 			...input.context,
@@ -548,7 +397,25 @@ export async function dispatchAuthEndpoint(
 					endpoint,
 					operationId,
 				);
-				if (before.shortCircuited) {
+				if (
+					"context" in before &&
+					before.context &&
+					typeof before.context === "object"
+				) {
+					const { headers, ...rest } = before.context as { headers: Headers };
+					// Request-header overrides from the hook merge into the request
+					// headers; response headers are already accumulated separately.
+					if (headers) {
+						if (!internalContext.headers) {
+							internalContext.headers = new Headers();
+						}
+						const requestHeaders = internalContext.headers;
+						headers.forEach((value, key) => {
+							requestHeaders.set(key, value);
+						});
+					}
+					internalContext = defuReplaceArrays(rest, internalContext);
+				} else if (before) {
 					// A before hook short-circuited. Serialize the response headers it
 					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
 					let responseHeaders = internalContext.context.responseHeaders;
@@ -565,19 +432,15 @@ export async function dispatchAuthEndpoint(
 						}
 					}
 					return shouldReturnResponse
-						? toResponse(before.response, { headers: responseHeaders })
+						? toResponse(before, { headers: responseHeaders })
 						: input.returnHeaders
-							? { headers: responseHeaders, response: before.response }
-							: before.response;
+							? { headers: responseHeaders, response: before }
+							: before;
 				}
 
 				internalContext.asResponse = false;
 				internalContext.returnHeaders = true;
 				internalContext.returnStatus = true;
-				const mergedHeaderState: MergedAPIErrorHeaderState = {
-					ctxHeaders: new WeakSet<Headers>(),
-					explicitErrorHeaders: new WeakSet<APIError>(),
-				};
 				const result = (await runWithEndpointContext(internalContext, () =>
 					withSpan(
 						`handler ${route}`,
@@ -589,15 +452,6 @@ export async function dispatchAuthEndpoint(
 					),
 				).catch((e: unknown) => {
 					if (isAPIError(e)) {
-						const ctxHeaders = (
-							e as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
-						)[kAPIErrorHeaderSymbol];
-						if (ctxHeaders) {
-							mergedHeaderState.ctxHeaders.add(ctxHeaders);
-						}
-						if (e.headers && e.headers !== ctxHeaders) {
-							mergedHeaderState.explicitErrorHeaders.add(e);
-						}
 						return {
 							response: e,
 							status: e.statusCode,
@@ -623,15 +477,11 @@ export async function dispatchAuthEndpoint(
 					afterHooks,
 					endpoint,
 					operationId,
-					mergedHeaderState,
 				);
 				if (after.response !== undefined) {
 					result.response = after.response;
 				}
 				result.headers = after.headers ?? result.headers;
-				if (isAPIError(result.response)) {
-					result.status = result.response.statusCode;
-				}
 
 				if (
 					isAPIError(result.response) &&
@@ -645,7 +495,12 @@ export async function dispatchAuthEndpoint(
 					// callers, attaching the merged headers so an outer pipeline sees
 					// the same set we would have written on a response.
 					if (result.headers) {
-						attachAPIErrorHeaders(result.response, result.headers);
+						Object.defineProperty(result.response, kAPIErrorHeaderSymbol, {
+							enumerable: false,
+							configurable: true,
+							writable: false,
+							value: result.headers,
+						});
 					}
 					throw result.response;
 				}
