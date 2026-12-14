@@ -66,6 +66,11 @@ it.each([
 			payload: { sub: "user" },
 		});
 		expect(decodeProtectedHeader(token).kid).not.toBe(keyId);
+		const pinnedKey = await db.findOne({
+			model: "jwks",
+			where: [{ field: "id", value: keyId }],
+		});
+		expect(pinnedKey).toMatchObject({ expiresAt: null });
 		expect(decodeProtectedHeader(await pinned()).kid).toBe(keyId);
 	},
 );

@@ -22,12 +22,12 @@ describe("post-login authorization query", () => {
 	);
 
 	it.each(["max_age=0", "max_age=30"])(
-		"passes an unsatisfied %s to authorization for recovery",
+		"preserves %s after sign-in when the session predates the request",
 		(search) => {
-			const query = new URLSearchParams(search);
-			expect(
-				getPostLoginQuery(query, undefined, earlier, now)?.toString(),
-			).toBe(search);
+			const query = new URLSearchParams(`prompt=login&${search}`);
+			expect(getPostLoginQuery(query, {}, earlier, now)?.toString()).toBe(
+				search,
+			);
 		},
 	);
 
@@ -78,9 +78,9 @@ describe("post-login authorization query", () => {
 		expect(query.get("prompt")).toBe("login consent");
 	});
 
-	it("allows an existing session to continue within the requested age", () => {
+	it("leaves the age check for an existing session to authorization", () => {
 		const query = new URLSearchParams("prompt=consent&max_age=60");
-		expect(getPostLoginQuery(query, undefined, earlier, now)?.toString()).toBe(
+		expect(getPostLoginQuery(query, undefined, now, now)?.toString()).toBe(
 			query.toString(),
 		);
 	});

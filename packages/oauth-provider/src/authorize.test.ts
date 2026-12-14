@@ -543,7 +543,7 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 		});
 	});
 
-	function authorizeURL() {
+	function authorizeUrl() {
 		if (!oauthClient?.client_id) throw new Error("beforeAll not run properly");
 		const url = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
 		url.searchParams.set("client_id", oauthClient.client_id);
@@ -561,7 +561,7 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 	it("redirects to login when the existing session is refreshed during authorize", async () => {
 		let location = "";
 		let setCookie = "";
-		await client.$fetch(authorizeURL().toString(), {
+		await client.$fetch(authorizeUrl().toString(), {
 			headers: new Headers([...headers, ["sec-fetch-mode", "navigate"]]),
 			onError(context) {
 				location = context.response.headers.get("Location") || "";
@@ -636,7 +636,7 @@ describe("oauth authorize - prompt=login (OIDC Core 1.0 §3.1.2.1)", async () =>
 		onTestFinished(() => {
 			vi.useRealTimers();
 		});
-		const url = authorizeURL();
+		const url = authorizeUrl();
 		url.searchParams.delete("prompt");
 		for (const [key, value] of new URLSearchParams(interaction)) {
 			url.searchParams.set(key, value);
