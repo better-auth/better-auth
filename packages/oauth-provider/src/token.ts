@@ -315,6 +315,7 @@ async function createIdToken(
 	user: User,
 	client: SchemaClient<Scope[]>,
 	scopes: string[],
+	resolvedSub: string,
 	nonce?: string,
 	sessionId?: string,
 	authTime?: Date,
@@ -323,7 +324,6 @@ async function createIdToken(
 ) {
 	const iat = Math.floor(Date.now() / 1000);
 	const exp = iat + (opts.idTokenExpiresIn ?? 36000);
-	const resolvedSub = await resolveSubjectIdentifier(user.id, client, opts);
 	const authTimeSec =
 		authTime != null ? Math.floor(authTime.getTime() / 1000) : undefined;
 
@@ -1290,10 +1290,13 @@ async function createUserTokens(
 			error: "invalid_scope",
 		});
 	}
-	const isIdToken = user && effectiveScopes.includes("openid");
+	const resolvedIdTokenSub =
+		user && effectiveScopes.includes("openid")
+			? await resolveSubjectIdentifier(user.id, client, opts)
+			: undefined;
 	const metadata = parseClientMetadata(client.metadata);
 	const additionalIdTokenClaims =
-		isIdToken && user
+		user && resolvedIdTokenSub !== undefined
 			? {
 					...(await collectExtensionIdTokenClaims(opts, {
 						ctx,
@@ -1450,20 +1453,22 @@ async function createUserTokens(
 	]);
 
 	// ID token created after access token so at_hash can be computed
-	const idToken = isIdToken
-		? await createIdToken(
-				ctx,
-				opts,
-				user,
-				client,
-				effectiveScopes,
-				nonce,
-				sessionId,
-				authTime,
-				accessToken,
-				additionalIdTokenClaims,
-			)
-		: undefined;
+	const idToken =
+		user && resolvedIdTokenSub !== undefined
+			? await createIdToken(
+					ctx,
+					opts,
+					user,
+					client,
+					effectiveScopes,
+					resolvedIdTokenSub,
+					nonce,
+					sessionId,
+					authTime,
+					accessToken,
+					additionalIdTokenClaims,
+				)
+			: undefined;
 
 	const responseBody: OAuthTokenResponse = {
 		...customFields,

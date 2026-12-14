@@ -1001,4 +1001,241 @@ describe("pairwise sector host validation", async () => {
 			},
 		});
 	});
+
+	async function authorizeCode(
+		clientId: string,
+		redirectUri: string,
+		scopes: string[],
+		clientSecret?: string,
+	) {
+		const verifier = generateRandomString(43);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: { clientId, clientSecret, redirectURI: redirectUri },
+			redirectURI: "",
+			authorizationEndpoint: `${baseURL}/api/auth/oauth2/authorize`,
+			state: "state-1",
+			scopes,
+			codeVerifier: verifier,
+		});
+		const response = await auth.handler(
+			new Request(url.toString(), { headers }),
+		);
+		return {
+			location: new URL(response.headers.get("location")!),
+			verifier,
+		};
+	}
+
+	async function exchangeCode(
+		clientId: string,
+		redirectUri: string,
+		code: string,
+		verifier: string,
+		clientSecret?: string,
+	) {
+		const req = await authorizationCodeRequest({
+			code,
+			codeVerifier: verifier,
+			redirectURI: redirectUri,
+			options: { clientId, clientSecret, redirectURI: redirectUri },
+		});
+		return auth.handler(
+			new Request(`${baseURL}/api/auth/oauth2/token`, {
+				method: "POST",
+				headers: req.headers,
+				body: req.body,
+			}),
+		);
+	}
+
+	async function createConfidentialLegacyHostlessClient(
+		initialRedirect: string,
+		hostlessRedirect = "com.example.app:/callback",
+	) {
+		const client = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [initialRedirect],
+				application_type: "native",
+				token_endpoint_auth_method: "client_secret_post",
+				grant_types: ["authorization_code", "refresh_token"],
+				scope: "openid profile offline_access",
+				skip_consent: true,
+				subject_type: "pairwise",
+			},
+		});
+		return {
+			client,
+			downgradeRedirect: async () => {
+				const { adapter } = await auth.$context;
+				await adapter.update({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: client.client_id }],
+					update: { redirectUris: [hostlessRedirect] },
+				});
+			},
+		};
+	}
+
+	it("allows non-openid authorization and token issuance for hostless pairwise clients while failing introspection", async () => {
+		const hostlessRedirect = "com.example.app:/callback";
+		const { client, downgradeRedirect } =
+			await createConfidentialLegacyHostlessClient(
+				"https://placeholder.example.com/callback",
+				hostlessRedirect,
+			);
+		await downgradeRedirect();
+
+		const { location, verifier } = await authorizeCode(
+			client.client_id,
+			hostlessRedirect,
+			["profile", "offline_access"],
+			client.client_secret,
+		);
+		const code = location.searchParams.get("code");
+		expect(code).toBeTruthy();
+
+		const tokenRes = await exchangeCode(
+			client.client_id,
+			hostlessRedirect,
+			code!,
+			verifier,
+			client.client_secret,
+		);
+		expect(tokenRes.status).toBe(200);
+		const tokens = (await tokenRes.json()) as {
+			access_token: string;
+			refresh_token: string;
+			id_token?: string;
+		};
+		expect(tokens.access_token).toBeTruthy();
+		expect(tokens.refresh_token).toBeTruthy();
+		expect(tokens.id_token).toBeUndefined();
+
+		for (const token of [tokens.access_token, tokens.refresh_token]) {
+			const introspectRes = await auth.handler(
+				new Request(`${baseURL}/api/auth/oauth2/introspect`, {
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({
+						token,
+						client_id: client.client_id,
+						client_secret: client.client_secret!,
+					}),
+				}),
+			);
+			expect(introspectRes.status).toBe(400);
+			expect(await introspectRes.json()).toMatchObject({
+				error: "invalid_request",
+				error_description: expect.stringContaining(
+					"first registered redirect URI",
+				),
+			});
+		}
+	});
+
+	it("rejects pre-upgrade OpenID token, userinfo, and refresh requests without revoking the refresh grant", async () => {
+		const httpsRedirect = "https://rp-preupgrade.example.com/callback";
+		const { client, downgradeRedirect } =
+			await createConfidentialLegacyHostlessClient(httpsRedirect);
+
+		const firstAuth = await authorizeCode(
+			client.client_id,
+			httpsRedirect,
+			["openid", "profile", "offline_access"],
+			client.client_secret,
+		);
+		const firstTokenRes = await exchangeCode(
+			client.client_id,
+			httpsRedirect,
+			firstAuth.location.searchParams.get("code")!,
+			firstAuth.verifier,
+			client.client_secret,
+		);
+		expect(firstTokenRes.status).toBe(200);
+		const preUpgradeTokens = (await firstTokenRes.json()) as {
+			access_token: string;
+			refresh_token: string;
+		};
+
+		const pendingAuth = await authorizeCode(
+			client.client_id,
+			httpsRedirect,
+			["openid", "profile"],
+			client.client_secret,
+		);
+		await downgradeRedirect();
+
+		const codeExchangeRes = await exchangeCode(
+			client.client_id,
+			httpsRedirect,
+			pendingAuth.location.searchParams.get("code")!,
+			pendingAuth.verifier,
+			client.client_secret,
+		);
+		expect(codeExchangeRes.status).toBe(400);
+		expect(await codeExchangeRes.json()).toMatchObject({
+			error: "invalid_request",
+			error_description: expect.stringContaining(
+				"first registered redirect URI",
+			),
+		});
+
+		const userinfoRes = await auth.handler(
+			new Request(`${baseURL}/api/auth/oauth2/userinfo`, {
+				headers: {
+					authorization: `Bearer ${preUpgradeTokens.access_token}`,
+				},
+			}),
+		);
+		expect(userinfoRes.status).toBe(400);
+		expect(await userinfoRes.json()).toMatchObject({
+			error: "invalid_request",
+			error_description: expect.stringContaining(
+				"first registered redirect URI",
+			),
+		});
+
+		const openidRefreshRes = await auth.handler(
+			new Request(`${baseURL}/api/auth/oauth2/token`, {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "refresh_token",
+					client_id: client.client_id,
+					client_secret: client.client_secret!,
+					refresh_token: preUpgradeTokens.refresh_token,
+				}),
+			}),
+		);
+		expect(openidRefreshRes.status).toBe(400);
+		expect(await openidRefreshRes.json()).toMatchObject({
+			error: "invalid_request",
+			error_description: expect.stringContaining(
+				"first registered redirect URI",
+			),
+		});
+
+		const narrowedRefreshRes = await auth.handler(
+			new Request(`${baseURL}/api/auth/oauth2/token`, {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "refresh_token",
+					client_id: client.client_id,
+					client_secret: client.client_secret!,
+					refresh_token: preUpgradeTokens.refresh_token,
+					scope: "profile offline_access",
+				}),
+			}),
+		);
+		expect(narrowedRefreshRes.status).toBe(200);
+		const narrowedTokens = (await narrowedRefreshRes.json()) as {
+			access_token?: string;
+			id_token?: string;
+		};
+		expect(narrowedTokens.access_token).toBeTruthy();
+		expect(narrowedTokens.id_token).toBeUndefined();
+	});
 });
