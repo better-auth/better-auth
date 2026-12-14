@@ -1,10 +1,16 @@
 import type { DBAdapter } from "@better-auth/core/db/adapter";
+import type { AuthContext, Verification } from "better-auth";
 import { APIError } from "better-auth/api";
 import { DEFAULT_CLOCK_SKEW_MS } from "../constants";
 import { resolveSigningCerts } from "../saml";
 import { parseSAMLServiceProviderMetadata } from "../saml/response-binding";
 import { saml } from "../samlify";
-import type { SAMLConfig, SSOOptions, SSOProvider } from "../types";
+import type {
+	SAMLConfig,
+	SAMLSessionRecord,
+	SSOOptions,
+	SSOProvider,
+} from "../types";
 import { normalizePem, safeJsonParse } from "../utils";
 
 /**
@@ -304,4 +310,116 @@ export function createSAMLPostForm(
 
 	const html = `<!DOCTYPE html><html><body onload="document.forms[0].submit();"><form method="POST" action="${safeAction}"><input type="hidden" name="${safeSamlParam}" value="${safeSamlValue}" />${safeRelayState ? `<input type="hidden" name="RelayState" value="${safeRelayState}" />` : ""}<noscript><input type="submit" value="Continue" /></noscript></form></body></html>`;
 	return new Response(html, { headers: { "Content-Type": "text/html" } });
+}
+
+const SAML_SESSION_RECORD_PAGE_SIZE = 100;
+
+/**
+ * Parses a serialized `SAMLSessionRecord` without throwing on malformed JSON
+ * so one corrupt verification row cannot break sibling SLO lookups.
+ */
+export function parseSAMLSessionRecord(
+	rawValue: string | null | undefined,
+): SAMLSessionRecord | null {
+	if (!rawValue) return null;
+	try {
+		const parsed = safeJsonParse<SAMLSessionRecord>(rawValue);
+		return parsed && typeof parsed === "object" ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+export function isSecondaryStorageOnly(
+	ctx: Pick<AuthContext, "options">,
+): boolean {
+	return Boolean(
+		ctx.options.secondaryStorage && !ctx.options.verification?.storeInDatabase,
+	);
+}
+
+/**
+ * Pages through all database `verification` rows for `identifier` using the
+ * same ordering and page size as #12424.
+ */
+export async function findSAMLSessionRecords(
+	ctx: Pick<AuthContext, "adapter">,
+	identifier: string,
+	predicate: (record: Verification) => boolean = () => true,
+	options?: { firstOnly?: boolean },
+): Promise<Verification[]> {
+	const matches: Verification[] = [];
+	for (let offset = 0; ; offset += SAML_SESSION_RECORD_PAGE_SIZE) {
+		const page = await ctx.adapter.findMany<Verification>({
+			model: "verification",
+			where: [{ field: "identifier", value: identifier }],
+			sortBy: { field: "createdAt", direction: "desc" },
+			limit: SAML_SESSION_RECORD_PAGE_SIZE,
+			offset,
+		});
+		for (const record of page) {
+			if (!predicate(record)) continue;
+			matches.push(record);
+			if (options?.firstOnly) return matches;
+		}
+		if (page.length < SAML_SESSION_RECORD_PAGE_SIZE) {
+			return matches;
+		}
+	}
+}
+
+export async function findSAMLSessionRecord(
+	ctx: Pick<AuthContext, "adapter">,
+	identifier: string,
+	isOwnRecord: (record: Verification) => boolean,
+): Promise<Verification | undefined> {
+	const [record] = await findSAMLSessionRecords(ctx, identifier, isOwnRecord, {
+		firstOnly: true,
+	});
+	return record;
+}
+
+/**
+ * Resolves the calling session's own `SAMLSessionRecord` when multiple sessions
+ * share the same `saml-session:${providerId}:${nameID}` identifier.
+ */
+export async function findOwnSAMLSessionRecord(
+	ctx: Pick<AuthContext, "adapter" | "internalAdapter" | "options">,
+	samlSessionKey: string,
+	sessionId: string,
+): Promise<Verification | undefined> {
+	const latest =
+		await ctx.internalAdapter.findVerificationValue(samlSessionKey);
+	if (!latest) {
+		return undefined;
+	}
+	const isOwnRecord = (record: Verification) =>
+		parseSAMLSessionRecord(record.value)?.sessionId === sessionId;
+	if (isSecondaryStorageOnly(ctx)) {
+		return isOwnRecord(latest) ? latest : undefined;
+	}
+	return findSAMLSessionRecord(ctx, latest.identifier, isOwnRecord);
+}
+
+/**
+ * Deletes a single SAML session verification record by row ID without removing
+ * sibling rows sharing the same identifier, and evicts any cached copy in
+ * secondary storage (database-backed reads fall back to remaining rows).
+ */
+export async function deleteSAMLSessionRecord(
+	ctx: Pick<AuthContext, "adapter" | "internalAdapter" | "options">,
+	plainKey: string,
+	record: Pick<Verification, "id" | "identifier">,
+): Promise<void> {
+	if (isSecondaryStorageOnly(ctx)) {
+		await ctx.internalAdapter.deleteVerificationByIdentifier(plainKey);
+		return;
+	}
+	await ctx.adapter.delete({
+		model: "verification",
+		where: [{ field: "id", value: record.id }],
+	});
+	await ctx.options.secondaryStorage?.delete(
+		`verification:${record.identifier}`,
+	);
 }

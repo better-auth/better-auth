@@ -7038,6 +7038,16 @@ describe("SAML user resolution HTTP", () => {
 			},
 		});
 
+		if (adapter === "mongodb") {
+			// MongoDB instances in this file share a database and a unique providerId.
+			deferredCleanups.push(async () => {
+				await context.adapter.delete({
+					model: "ssoProvider",
+					where: [{ field: "id", value: providerRecord.id }],
+				});
+			});
+		}
+
 		return Object.assign(instance, {
 			database,
 			providerOwner,
@@ -8209,113 +8219,241 @@ describe("SAML user resolution HTTP", () => {
 		});
 	});
 
+	function createExpiringStorage() {
+		const entries = new Map<string, { value: string; expiresAt?: number }>();
+		return {
+			get(key: string) {
+				const entry = entries.get(key);
+				if (!entry) return null;
+				if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+					entries.delete(key);
+					return null;
+				}
+				return entry.value;
+			},
+			set(key: string, value: string, ttl?: number) {
+				entries.set(key, {
+					value,
+					expiresAt: ttl ? Date.now() + ttl * 1000 : undefined,
+				});
+			},
+			delete(key: string) {
+				entries.delete(key);
+			},
+			getAndDelete(key: string) {
+				const value = this.get(key);
+				entries.delete(key);
+				return value;
+			},
+		};
+	}
+
+	// The adapter contract updates one row; Prisma and MongoDB write only the
+	// first match, while the Kysely and memory adapters write every match.
+	function updateOnlyFirstMatch(
+		adapter: Pick<DBAdapter, "findMany" | "update">,
+	) {
+		const update = adapter.update;
+		adapter.update = async <T>(data: Parameters<DBAdapter["update"]>[0]) => {
+			const [first] = await adapter.findMany<{ id: string }>({
+				model: data.model,
+				where: data.where,
+				limit: 1,
+			});
+			if (!first) return null;
+			return update<T>({
+				...data,
+				where: [{ field: "id", value: first.id }],
+			});
+		};
+	}
+
+	const sloStorages = [
+		{ name: "Kysely", adapter: "kysely" },
+		{ name: "the memory adapter", adapter: "memory" },
+		{ name: "MongoDB", adapter: "mongodb" },
+		{
+			name: "a first-match-only update",
+			adapter: "kysely",
+			singleRowUpdate: true,
+		},
+		{
+			name: "secondary storage and the database",
+			adapter: "kysely",
+			secondaryStorage: true,
+			storeInDatabase: true,
+			singleRowUpdate: true,
+		},
+		{
+			name: "more records for the NameID than one page",
+			adapter: "kysely",
+			singleRowUpdate: true,
+			newerRecords: 100,
+		},
+	] as const satisfies ReadonlyArray<{
+		name: string;
+		adapter: "kysely" | "memory" | "mongodb";
+		singleRowUpdate?: boolean;
+		secondaryStorage?: boolean;
+		storeInDatabase?: boolean;
+		newerRecords?: number;
+	}>;
+
+	type SLOStorageCase = (typeof sloStorages)[number];
+
+	async function createSLOInstance(storage: Partial<SLOStorageCase> = {}) {
+		const instance = await createSAMLUserResolutionInstance(
+			{ saml: { enableSingleLogout: true } },
+			{
+				...("secondaryStorage" in storage &&
+					storage.secondaryStorage && {
+						secondaryStorage: createExpiringStorage(),
+					}),
+				...("storeInDatabase" in storage &&
+					storage.storeInDatabase && {
+						verification: { storeInDatabase: true },
+					}),
+			},
+			{
+				...persistedSAMLConfiguration(),
+				idpMetadata: { metadata: idpMetadata },
+			},
+			storage.adapter ?? "kysely",
+		);
+		if ("singleRowUpdate" in storage && storage.singleRowUpdate) {
+			const context = await instance.auth.$context;
+			updateOnlyFirstMatch(context.adapter);
+		}
+		return instance;
+	}
+
+	async function signInWithSessionIndex(
+		baseURL: string,
+		sessionIndex?: string,
+	) {
+		const signIn = await initiateSAMLSignIn(baseURL);
+		if (!sessionIndex) {
+			const callback = await submitSAMLResponse(baseURL, signIn);
+			expect(callback.status).toBe(302);
+			return signIn.cookies;
+		}
+		const xml = Buffer.from(
+			signIn.identityProviderResponse.samlResponse,
+			"base64",
+		).toString("utf8");
+		const unsigned = removeResponseSignature(xml);
+		const now = new Date().toISOString();
+		const authnStatement = `<saml:AuthnStatement AuthnInstant="${now}" SessionIndex="${sessionIndex}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`;
+		const withIndex = unsigned.replace(
+			"</saml:Assertion>",
+			`${authnStatement}</saml:Assertion>`,
+		);
+		const signed = signSAMLContent(withIndex, false);
+		const callback = await submitSAMLResponse(
+			baseURL,
+			withSAMLResponse(signIn, signed),
+		);
+		expect(callback.status).toBe(302);
+		return signIn.cookies;
+	}
+
+	function buildLogoutRequestUrl(
+		sloLocation: string,
+		opts: {
+			sessionIndex?: string | string[];
+			rawSessionIndexXml?: string;
+		} = {},
+	) {
+		const identityProvider = saml.IdentityProvider({
+			metadata: idpMetadata,
+			privateKey: idPk,
+			privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+		});
+		const serviceProvider = saml.ServiceProvider({
+			entityID: "http://localhost:8081",
+			singleLogoutService: [
+				{
+					Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+					Location: sloLocation,
+				},
+			],
+		});
+		const customIndexXml =
+			opts.rawSessionIndexXml ??
+			(Array.isArray(opts.sessionIndex)
+				? opts.sessionIndex
+						.map((index) => `<samlp:SessionIndex>${index}</samlp:SessionIndex>`)
+						.join("")
+				: undefined);
+		const logoutRequest = identityProvider.createLogoutRequest(
+			serviceProvider,
+			saml.Constants.wording.binding.redirect,
+			{
+				logoutNameID: "test@email.com",
+				...(typeof opts.sessionIndex === "string"
+					? { sessionIndex: opts.sessionIndex }
+					: {}),
+			},
+			undefined,
+			customIndexXml !== undefined
+				? () => {
+						const id = `_${randomUUID()}`;
+						return {
+							id,
+							context: `<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${id}" Version="2.0" IssueInstant="${new Date().toISOString()}" Destination="${sloLocation}"><saml:Issuer>http://localhost:8081/api/sso/saml2/idp/metadata</saml:Issuer><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">test@email.com</saml:NameID>${customIndexXml}</samlp:LogoutRequest>`,
+						};
+					}
+				: undefined,
+		) as { context: string };
+		const samlRequest = new URL(logoutRequest.context).searchParams.get(
+			"SAMLRequest",
+		)!;
+		return `${sloLocation}?SAMLRequest=${encodeURIComponent(samlRequest)}`;
+	}
+
+	async function getSessionBody(baseURL: string, cookies: CookieJar) {
+		const res = await fetch(`${baseURL}/api/auth/get-session`, {
+			headers: { cookie: cookieHeader(cookies) },
+		});
+		expect(res.status).toBe(200);
+		return (await res.json()) as {
+			session: { id: string; token: string };
+		} | null;
+	}
+
+	async function postSPInitiatedSLO(baseURL: string, cookies: CookieJar) {
+		const response = await fetch(
+			`${baseURL}/api/auth/sso/saml2/logout/workforce-saml`,
+			{
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin: baseURL,
+					cookie: cookieHeader(cookies),
+				},
+				body: JSON.stringify({}),
+				redirect: "manual",
+			},
+		);
+		const location = response.headers.get("location");
+		const samlRequest = location
+			? new URL(location).searchParams.get("SAMLRequest")
+			: null;
+		const xml = samlRequest
+			? inflateRawSync(Buffer.from(samlRequest, "base64")).toString("utf8")
+			: null;
+		return { response, xml };
+	}
+
 	/**
 	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf SAML Profiles §4.4 (Single Logout Profile)
 	 */
 	describe("SAML Single Logout after refreshing one of several sessions for a NameID", () => {
-		function createExpiringStorage() {
-			const entries = new Map<string, { value: string; expiresAt?: number }>();
-			return {
-				get(key: string) {
-					const entry = entries.get(key);
-					if (!entry) return null;
-					if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
-						entries.delete(key);
-						return null;
-					}
-					return entry.value;
-				},
-				set(key: string, value: string, ttl?: number) {
-					entries.set(key, {
-						value,
-						expiresAt: ttl ? Date.now() + ttl * 1000 : undefined,
-					});
-				},
-				delete(key: string) {
-					entries.delete(key);
-				},
-				getAndDelete(key: string) {
-					const value = this.get(key);
-					entries.delete(key);
-					return value;
-				},
-			};
-		}
-
-		// The adapter contract updates one row; Prisma and MongoDB write only the
-		// first match, while the Kysely and memory adapters write every match.
-		function updateOnlyFirstMatch(
-			adapter: Pick<DBAdapter, "findMany" | "update">,
-		) {
-			const update = adapter.update;
-			adapter.update = async <T>(data: Parameters<DBAdapter["update"]>[0]) => {
-				const [first] = await adapter.findMany<{ id: string }>({
-					model: data.model,
-					where: data.where,
-					limit: 1,
-				});
-				if (!first) return null;
-				return update<T>({
-					...data,
-					where: [{ field: "id", value: first.id }],
-				});
-			};
-		}
-
-		const storages = [
-			{ name: "Kysely", adapter: "kysely" },
-			{ name: "the memory adapter", adapter: "memory" },
-			{ name: "MongoDB", adapter: "mongodb" },
-			{
-				name: "a first-match-only update",
-				adapter: "kysely",
-				singleRowUpdate: true,
-			},
-			{
-				name: "secondary storage and the database",
-				adapter: "kysely",
-				secondaryStorage: true,
-				storeInDatabase: true,
-				singleRowUpdate: true,
-			},
-			{
-				name: "more records for the NameID than one page",
-				adapter: "kysely",
-				singleRowUpdate: true,
-				newerRecords: 100,
-			},
-		] as const satisfies ReadonlyArray<{
-			name: string;
-			adapter: "kysely" | "memory" | "mongodb";
-			singleRowUpdate?: boolean;
-			secondaryStorage?: boolean;
-			storeInDatabase?: boolean;
-			newerRecords?: number;
-		}>;
-
-		it.each(storages)(
+		it.each(sloStorages)(
 			"revokes the refreshed session on IdP-initiated logout with $name",
 			async (storage) => {
-				const instance = await createSAMLUserResolutionInstance(
-					{ saml: { enableSingleLogout: true } },
-					{
-						...("secondaryStorage" in storage && {
-							secondaryStorage: createExpiringStorage(),
-						}),
-						...("storeInDatabase" in storage && {
-							verification: { storeInDatabase: true },
-						}),
-					},
-					{
-						...persistedSAMLConfiguration(),
-						idpMetadata: { metadata: idpMetadata },
-					},
-					storage.adapter,
-				);
+				const instance = await createSLOInstance(storage);
 				const context = await instance.auth.$context;
-				if ("singleRowUpdate" in storage) {
-					updateOnlyFirstMatch(context.adapter);
-				}
 
 				// Both sign-ins share the NameID, so they share the SLO record key.
 				const firstSignIn = await completeSAMLSignIn(instance.baseURL);
@@ -8339,13 +8477,10 @@ describe("SAML user resolution HTTP", () => {
 				}
 				const secondSignIn = await completeSAMLSignIn(instance.baseURL);
 				expect(secondSignIn.callback.status).toBe(302);
-				const current = await fetch(
-					`${instance.baseURL}/api/auth/get-session`,
-					{
-						headers: { cookie: cookieHeader(secondSignIn.cookies) },
-					},
-				);
-				const refreshedSessionId: string = (await current.json()).session.id;
+				const refreshedSessionId = (await getSessionBody(
+					instance.baseURL,
+					secondSignIn.cookies,
+				))!.session.id;
 
 				async function otherRecordExpiries() {
 					const records = await context.adapter.findMany<Verification>({
@@ -8371,11 +8506,10 @@ describe("SAML user resolution HTTP", () => {
 				const hour = 60 * 60 * 1000;
 				// Default session: 7 days, refreshed once it is older than 1 day.
 				vi.setSystemTime(Date.now() + 7 * 24 * hour - hour);
-				const refreshed = await fetch(
-					`${instance.baseURL}/api/auth/get-session`,
-					{ headers: { cookie: cookieHeader(secondSignIn.cookies) } },
-				);
-				expect((await refreshed.json())?.session).toBeTruthy();
+				expect(
+					(await getSessionBody(instance.baseURL, secondSignIn.cookies))
+						?.session,
+				).toBeTruthy();
 				// Refreshing one session leaves the other sessions' records alone.
 				expect(await otherRecordExpiries()).toEqual(otherExpiriesBeforeRefresh);
 
@@ -8384,41 +8518,386 @@ describe("SAML user resolution HTTP", () => {
 				await context.internalAdapter.findVerificationValue("unrelated");
 
 				const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
-				const identityProvider = saml.IdentityProvider({
-					metadata: idpMetadata,
-					privateKey: idPk,
-					privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				const slo = await fetch(buildLogoutRequestUrl(sloLocation), {
+					redirect: "manual",
 				});
-				const serviceProvider = saml.ServiceProvider({
-					entityID: "http://localhost:8081",
-					singleLogoutService: [
-						{
-							Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
-							Location: sloLocation,
-						},
-					],
-				});
-				const logoutRequest = identityProvider.createLogoutRequest(
-					serviceProvider,
-					saml.Constants.wording.binding.redirect,
-					{ logoutNameID: "test@email.com" },
-				) as { context: string };
-				const samlRequest = new URL(logoutRequest.context).searchParams.get(
-					"SAMLRequest",
-				)!;
-				const slo = await fetch(
-					`${sloLocation}?SAMLRequest=${encodeURIComponent(samlRequest)}`,
-					{ redirect: "manual" },
-				);
 				expect(slo.status).toBe(302);
-
-				const afterLogout = await fetch(
-					`${instance.baseURL}/api/auth/get-session`,
-					{ headers: { cookie: cookieHeader(secondSignIn.cookies) } },
-				);
-				expect(await afterLogout.json()).toBeNull();
+				expect(
+					await getSessionBody(instance.baseURL, secondSignIn.cookies),
+				).toBeNull();
 			},
 		);
+	});
+
+	/**
+	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-profiles-2.0-os.pdf SAML Profiles §4.4 (Single Logout Profile)
+	 */
+	describe("Targeted SAML Single Logout across multiple browser sessions", () => {
+		it.each(sloStorages)(
+			"targets only the matching older browser session on IdP-initiated SLO and lets the sibling log out later with $name",
+			async (storage) => {
+				const instance = await createSLOInstance(storage);
+				const context = await instance.auth.$context;
+				const browser1 = await signInWithSessionIndex(
+					instance.baseURL,
+					"idx-browser-1",
+				);
+				if ("newerRecords" in storage) {
+					const recordIdentifier = "saml-session:workforce-saml:test@email.com";
+					for (let index = 0; index < storage.newerRecords; index++) {
+						await context.adapter.create({
+							model: "verification",
+							data: {
+								identifier: recordIdentifier,
+								value: JSON.stringify({
+									sessionId: `other-${index}`,
+									sessionToken: `other-tok-${index}`,
+									sessionIndex: `idx-other-${index}`,
+								}),
+								expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+								createdAt: new Date(Date.now() + 60 * 60 * 1000 + index),
+								updatedAt: new Date(),
+							},
+						});
+					}
+				}
+				const browser2 = await signInWithSessionIndex(
+					instance.baseURL,
+					"idx-browser-2",
+				);
+
+				const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+				const slo1 = await fetch(
+					buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-browser-1" }),
+					{ redirect: "manual" },
+				);
+				expect(slo1.status).toBe(302);
+				expect(await getSessionBody(instance.baseURL, browser1)).toBeNull();
+				expect(
+					(await getSessionBody(instance.baseURL, browser2))?.session,
+				).toBeTruthy();
+
+				const { response: spLogout2, xml: xml2 } = await postSPInitiatedSLO(
+					instance.baseURL,
+					browser2,
+				);
+				expect(spLogout2.status).toBe(302);
+				expect(xml2).toContain("idx-browser-2");
+				expect(await getSessionBody(instance.baseURL, browser2)).toBeNull();
+			},
+		);
+
+		it("logs out a lone stored session whose IdP omitted SessionIndex at sign-in when LogoutRequest supplies one", async () => {
+			const instance = await createSLOInstance();
+			const browser = await signInWithSessionIndex(instance.baseURL);
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const slo = await fetch(
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-from-idp" }),
+				{ headers: { cookie: cookieHeader(browser) }, redirect: "manual" },
+			);
+			expect(slo.status).toBe(302);
+			const setCookies = slo.headers.getSetCookie?.() ?? [];
+			expect(
+				setCookies.some((c) => c.includes("Max-Age=0") || c.includes("=;")),
+			).toBe(true);
+			expect(await getSessionBody(instance.baseURL, browser)).toBeNull();
+		});
+
+		it("prioritizes exact SessionIndex matches over unindexed siblings and does not blanket-match multiple unindexed siblings", async () => {
+			const instance = await createSLOInstance();
+			const indexed = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-exact",
+			);
+			const unindexed = await signInWithSessionIndex(instance.baseURL);
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const sloExact = await fetch(
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-exact" }),
+				{ redirect: "manual" },
+			);
+			expect(sloExact.status).toBe(302);
+			expect(await getSessionBody(instance.baseURL, indexed)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, unindexed))?.session,
+			).toBeTruthy();
+
+			// A second unindexed sibling means targeted LogoutRequest must not blanket-match both.
+			const unindexed2 = await signInWithSessionIndex(instance.baseURL);
+			const sloTargeted = await fetch(
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-targeted" }),
+				{ redirect: "manual" },
+			);
+			expect(sloTargeted.status).toBe(302);
+			expect(
+				(await getSessionBody(instance.baseURL, unindexed))?.session,
+			).toBeTruthy();
+			expect(
+				(await getSessionBody(instance.baseURL, unindexed2))?.session,
+			).toBeTruthy();
+
+			// No-index LogoutRequest revokes all remaining sessions.
+			const sloNoIndex = await fetch(buildLogoutRequestUrl(sloLocation), {
+				redirect: "manual",
+			});
+			expect(sloNoIndex.status).toBe(302);
+			expect(await getSessionBody(instance.baseURL, unindexed)).toBeNull();
+			expect(await getSessionBody(instance.baseURL, unindexed2)).toBeNull();
+		});
+
+		it("handles multiple SessionIndex elements, distinguishes explicit empty SessionIndex from absent SessionIndex, and preserves mismatches", async () => {
+			const instance = await createSLOInstance();
+			const browser1 = await signInWithSessionIndex(instance.baseURL, "idx-1");
+			const browser2 = await signInWithSessionIndex(instance.baseURL, "idx-2");
+			const browser3 = await signInWithSessionIndex(instance.baseURL, "idx-3");
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const sloMulti = await fetch(
+				buildLogoutRequestUrl(sloLocation, {
+					sessionIndex: ["idx-1", "idx-3"],
+				}),
+				{ redirect: "manual" },
+			);
+			expect(sloMulti.status).toBe(302);
+			expect(await getSessionBody(instance.baseURL, browser1)).toBeNull();
+			expect(await getSessionBody(instance.baseURL, browser3)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, browser2))?.session,
+			).toBeTruthy();
+
+			// Explicit empty <SessionIndex/> and mismatched SessionIndex both preserve browser2 + cookie.
+			for (const url of [
+				buildLogoutRequestUrl(sloLocation, {
+					rawSessionIndexXml: "<samlp:SessionIndex/>",
+				}),
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-other" }),
+			]) {
+				const res = await fetch(url, {
+					headers: { cookie: cookieHeader(browser2) },
+					redirect: "manual",
+				});
+				expect(res.status).toBe(302);
+				const setCookies = res.headers.getSetCookie?.() ?? [];
+				expect(
+					setCookies.some((c) => c.includes("Max-Age=0") || c.includes("=;")),
+				).toBe(false);
+				expect(
+					(await getSessionBody(instance.baseURL, browser2))?.session,
+				).toBeTruthy();
+			}
+
+			// Absent SessionIndex revokes remaining session.
+			const sloAll = await fetch(buildLogoutRequestUrl(sloLocation), {
+				redirect: "manual",
+			});
+			expect(sloAll.status).toBe(302);
+			expect(await getSessionBody(instance.baseURL, browser2)).toBeNull();
+		});
+
+		it("uses each browser's own SessionIndex on SP-initiated SLO and isolates local /sign-out cleanup", async () => {
+			const instance = await createSLOInstance();
+			const browser1 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-sp-1",
+			);
+			const browser2 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-sp-2",
+			);
+
+			const { response: logout1, xml: xml1 } = await postSPInitiatedSLO(
+				instance.baseURL,
+				browser1,
+			);
+			expect(logout1.status).toBe(302);
+			expect(xml1).toContain("idx-sp-1");
+			expect(xml1).not.toContain("idx-sp-2");
+			expect(await getSessionBody(instance.baseURL, browser1)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, browser2))?.session,
+			).toBeTruthy();
+
+			const { response: logout2, xml: xml2 } = await postSPInitiatedSLO(
+				instance.baseURL,
+				browser2,
+			);
+			expect(logout2.status).toBe(302);
+			expect(xml2).toContain("idx-sp-2");
+			expect(await getSessionBody(instance.baseURL, browser2)).toBeNull();
+
+			// Local /sign-out deletes only the signing-out session's SLO record.
+			const local1 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-local-1",
+			);
+			const local2 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-local-2",
+			);
+			const signOut1 = await fetch(`${instance.baseURL}/api/auth/sign-out`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin: instance.baseURL,
+					cookie: cookieHeader(local1),
+				},
+				body: JSON.stringify({}),
+			});
+			expect(signOut1.status).toBe(200);
+			expect(await getSessionBody(instance.baseURL, local1)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, local2))?.session,
+			).toBeTruthy();
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const sloLocal2 = await fetch(
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-local-2" }),
+				{ redirect: "manual" },
+			);
+			expect(sloLocal2.status).toBe(302);
+			expect(await getSessionBody(instance.baseURL, local2)).toBeNull();
+		});
+
+		it("preserves secondaryStorage-only SLO and avoids sending another browser's SessionIndex when the older record was overwritten", async () => {
+			// Note: SAML ACS replay protection requires verification.storeInDatabase: true
+			// when secondaryStorage is configured, so this exercises the secondary-only
+			// SLO fallback directly via internalAdapter-stored sessions and SLO records.
+			const instance = await createSLOInstance({ secondaryStorage: true });
+			const context = await instance.auth.$context;
+			const user = await context.adapter.create<User>({
+				model: "user",
+				data: {
+					email: "test@email.com",
+					emailVerified: true,
+					name: "Test User",
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+			await context.adapter.create({
+				model: "account",
+				data: {
+					userId: user.id,
+					providerId: "workforce-saml",
+					accountId: "test@email.com",
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+			const cookieSecret = context.secret;
+			const { makeSignature } = await import("better-auth/crypto");
+
+			async function createSeededSAMLSession(sessionIndex: string) {
+				const session = await context.internalAdapter.createSession(user.id);
+				const samlSessionKey = "saml-session:workforce-saml:test@email.com";
+				await context.internalAdapter.createVerificationValue({
+					identifier: samlSessionKey,
+					value: JSON.stringify({
+						sessionId: session.id,
+						sessionToken: session.token,
+						providerId: "workforce-saml",
+						nameID: "test@email.com",
+						sessionIndex,
+					}),
+					expiresAt: session.expiresAt,
+				});
+				await context.internalAdapter.createVerificationValue({
+					identifier: `saml-session-by-id:${session.id}`,
+					value: samlSessionKey,
+					expiresAt: session.expiresAt,
+				});
+				const signature = await makeSignature(session.token, cookieSecret);
+				const jar: CookieJar = new Map([
+					[
+						"better-auth.session_token",
+						encodeURIComponent(`${session.token}.${signature}`),
+					],
+				]);
+				return jar;
+			}
+
+			// Two browsers share the single secondary-storage key; browser2 overwrites browser1.
+			const browser1 = await createSeededSAMLSession("idx-sec-1");
+			const browser2 = await createSeededSAMLSession("idx-sec-2");
+			const { response: spOut1, xml: spXml1 } = await postSPInitiatedSLO(
+				instance.baseURL,
+				browser1,
+			);
+			expect(spOut1.status).toBe(302);
+			expect(spXml1).toContain("test@email.com");
+			expect(spXml1).not.toContain("idx-sec-2");
+			expect(await getSessionBody(instance.baseURL, browser1)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, browser2))?.session,
+			).toBeTruthy();
+
+			// Browser2's stored record and SessionIndex remain intact.
+			const { response: spOut2, xml: spXml2 } = await postSPInitiatedSLO(
+				instance.baseURL,
+				browser2,
+			);
+			expect(spOut2.status).toBe(302);
+			expect(spXml2).toContain("idx-sec-2");
+			expect(await getSessionBody(instance.baseURL, browser2)).toBeNull();
+		});
+
+		it("preserves SLO retry records when session deletion fails during IdP-initiated or SP-initiated SLO", async () => {
+			const instance = await createSLOInstance();
+			const browser1 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-retry-1",
+			);
+			const browser2 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-retry-2",
+			);
+			const context = await instance.auth.$context;
+			const origDeleteSession = context.internalAdapter.deleteSession;
+			let failNext = true;
+			context.internalAdapter.deleteSession = async (token: string) => {
+				if (failNext) {
+					failNext = false;
+					throw new Error("Transient DB error");
+				}
+				return origDeleteSession(token);
+			};
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const firstAttempt = await fetch(
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-retry-1" }),
+				{ redirect: "manual" },
+			);
+			expect(firstAttempt.status).toBe(302);
+			expect(
+				(await getSessionBody(instance.baseURL, browser1))?.session,
+			).toBeTruthy();
+
+			const retryAttempt = await fetch(
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-retry-1" }),
+				{ redirect: "manual" },
+			);
+			expect(retryAttempt.status).toBe(302);
+			expect(await getSessionBody(instance.baseURL, browser1)).toBeNull();
+
+			failNext = true;
+			const { response: spFail } = await postSPInitiatedSLO(
+				instance.baseURL,
+				browser2,
+			);
+			expect(spFail.status).toBe(500);
+			expect(
+				(await getSessionBody(instance.baseURL, browser2))?.session,
+			).toBeTruthy();
+
+			const { response: spRetry, xml: xml2 } = await postSPInitiatedSLO(
+				instance.baseURL,
+				browser2,
+			);
+			expect(spRetry.status).toBe(302);
+			expect(xml2).toContain("idx-retry-2");
+			expect(await getSessionBody(instance.baseURL, browser2)).toBeNull();
+		});
 	});
 });
 

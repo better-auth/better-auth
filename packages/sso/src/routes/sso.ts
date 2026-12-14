@@ -77,7 +77,6 @@ import type {
 	OIDCConfig,
 	ResolvePrivateKeyResult,
 	SAMLConfig,
-	SAMLSessionRecord,
 	SSOOptions,
 	SSOProvider,
 	SSOProviderAdditionalFieldsInput,
@@ -99,7 +98,12 @@ import {
 	createIdP,
 	createSAMLPostForm,
 	createSP,
+	deleteSAMLSessionRecord,
+	findOwnSAMLSessionRecord,
 	findSAMLProvider,
+	findSAMLSessionRecords,
+	isSecondaryStorageOnly,
+	parseSAMLSessionRecord,
 } from "./helpers";
 import {
 	filterSSOProviderAdditionalFields,
@@ -2513,68 +2517,176 @@ async function handleLogoutRequest(
 		throw APIError.from("BAD_REQUEST", SAML_ERROR_CODES.INVALID_LOGOUT_REQUEST);
 	}
 
-	const { nameID } = parsed.extract;
-	// LogoutRequest SessionIndex is a plain string (unlike login response
-	// where samlify nests it as { sessionIndex: string } from AuthnStatement)
-	const sessionIndex = parsed.extract.sessionIndex as string | undefined;
+	const rawNameID: unknown = parsed.extract.nameID;
+	const nameID =
+		typeof rawNameID === "string" && rawNameID.length > 0
+			? rawNameID
+			: undefined;
+	// samlify returns null (absent), "" (empty element), string (single),
+	// string[] (multiple, dropping empty entries), or [] (all empty elements).
+	const rawSessionIndex: unknown = parsed.extract.sessionIndex;
+	const hasRequestedSessionIndex =
+		rawSessionIndex !== null && rawSessionIndex !== undefined;
+	const requestedSessionIndices = Array.isArray(rawSessionIndex)
+		? rawSessionIndex.filter(
+				(value): value is string =>
+					typeof value === "string" && value.length > 0,
+			)
+		: typeof rawSessionIndex === "string" && rawSessionIndex.length > 0
+			? [rawSessionIndex]
+			: [];
 
-	const key = `${constants.SAML_SESSION_KEY_PREFIX}${providerId}:${nameID}`;
-	const stored = await ctx.context.internalAdapter.findVerificationValue(key);
+	const currentSession = await getSessionFromCtx(ctx);
+	const key = nameID
+		? `${constants.SAML_SESSION_KEY_PREFIX}${providerId}:${nameID}`
+		: undefined;
+	const stored = key
+		? await ctx.context.internalAdapter.findVerificationValue(key)
+		: null;
+	const currentLookupKey = currentSession?.session
+		? `${constants.SAML_SESSION_BY_ID_PREFIX}${currentSession.session.id}`
+		: undefined;
+	const currentLookup = currentLookupKey
+		? await ctx.context.internalAdapter.findVerificationValue(currentLookupKey)
+		: null;
+	const currentBelongsToKey = Boolean(key && currentLookup?.value === key);
 
-	if (stored) {
-		const data = safeJsonParse<SAMLSessionRecord>(stored.value);
-		if (data) {
-			if (
-				!sessionIndex ||
-				!data.sessionIndex ||
-				sessionIndex === data.sessionIndex
+	const secondaryStorageOnly = isSecondaryStorageOnly(ctx.context);
+	const recordsToCheck =
+		key && stored
+			? secondaryStorageOnly
+				? [stored]
+				: await findSAMLSessionRecords(ctx.context, stored.identifier)
+			: [];
+
+	const validEntries: Array<{
+		record: (typeof recordsToCheck)[number];
+		data: NonNullable<ReturnType<typeof parseSAMLSessionRecord>>;
+	}> = [];
+	for (const record of recordsToCheck) {
+		const data = parseSAMLSessionRecord(record.value);
+		if (
+			!data ||
+			typeof data.sessionId !== "string" ||
+			!data.sessionId ||
+			typeof data.sessionToken !== "string" ||
+			!data.sessionToken ||
+			(data.providerId && data.providerId !== providerId) ||
+			(data.nameID && data.nameID !== nameID)
+		) {
+			ctx.context.logger.warn(
+				"Invalid SAML session record during SLO - skipping session deletion",
+				{ providerId },
+			);
+			continue;
+		}
+		validEntries.push({ record, data });
+	}
+
+	let targetEntries = validEntries;
+	if (hasRequestedSessionIndex) {
+		if (requestedSessionIndices.length === 0) {
+			targetEntries = [];
+		} else {
+			const exactMatches = validEntries.filter(
+				({ data }) =>
+					typeof data.sessionIndex === "string" &&
+					data.sessionIndex.length > 0 &&
+					requestedSessionIndices.includes(data.sessionIndex),
+			);
+			// A missing index identifies a session only when there is one record.
+			if (exactMatches.length > 0) {
+				targetEntries = exactMatches;
+			} else if (
+				validEntries.length === 1 &&
+				!validEntries[0]!.data.sessionIndex
 			) {
+				targetEntries = validEntries;
+			} else {
+				targetEntries = [];
+			}
+		}
+	}
+
+	const targetSet = new Set(targetEntries);
+	for (const entry of validEntries) {
+		if (!targetSet.has(entry)) {
+			ctx.context.logger.warn(
+				"SessionIndex mismatch in LogoutRequest - skipping session deletion",
+				{
+					providerId,
+					requestedSessionIndex: rawSessionIndex,
+					storedSessionIndex: entry.data.sessionIndex,
+				},
+			);
+		}
+	}
+
+	const deletedSessionTokens = new Set<string>();
+	let currentSessionDeleteFailed = false;
+
+	for (const { record, data } of targetEntries) {
+		const isCurrentRecord =
+			currentSession?.session?.token === data.sessionToken ||
+			currentSession?.session?.id === data.sessionId;
+		let sessionDeleted = false;
+		try {
+			await ctx.context.internalAdapter.deleteSession(data.sessionToken);
+			sessionDeleted = true;
+		} catch (e: unknown) {
+			ctx.context.logger.warn("Failed to delete session during SLO", {
+				error: e,
+			});
+			if (isCurrentRecord) {
+				currentSessionDeleteFailed = true;
+			}
+		}
+		if (!sessionDeleted) {
+			// Preserve lookup and SAML session records so a retried SLO can still revoke it.
+			continue;
+		}
+		deletedSessionTokens.add(data.sessionToken);
+		await ctx.context.internalAdapter
+			.deleteVerificationByIdentifier(
+				`${constants.SAML_SESSION_BY_ID_PREFIX}${data.sessionId}`,
+			)
+			.catch((e: unknown) =>
+				ctx.context.logger.warn(
+					"Failed to delete SAML session lookup during SLO",
+					e,
+				),
+			);
+		await deleteSAMLSessionRecord(ctx.context, key!, record).catch(
+			(e: unknown) =>
+				ctx.context.logger.warn(
+					"Failed to delete SAML session key during SLO",
+					e,
+				),
+		);
+	}
+
+	if (currentSession?.session) {
+		if (deletedSessionTokens.has(currentSession.session.token)) {
+			deleteSessionCookie(ctx);
+		} else if (!currentSessionDeleteFailed && !hasRequestedSessionIndex) {
+			await ctx.context.internalAdapter.deleteSession(
+				currentSession.session.token,
+			);
+			if (currentBelongsToKey && currentLookupKey) {
 				await ctx.context.internalAdapter
-					.deleteSession(data.sessionToken)
-					.catch((e: unknown) =>
-						ctx.context.logger.warn("Failed to delete session during SLO", {
-							error: e,
-						}),
-					);
-				await ctx.context.internalAdapter
-					.deleteVerificationByIdentifier(
-						`${constants.SAML_SESSION_BY_ID_PREFIX}${data.sessionId}`,
-					)
+					.deleteVerificationByIdentifier(currentLookupKey)
 					.catch((e: unknown) =>
 						ctx.context.logger.warn(
 							"Failed to delete SAML session lookup during SLO",
 							e,
 						),
 					);
-			} else {
-				ctx.context.logger.warn(
-					"SessionIndex mismatch in LogoutRequest - skipping session deletion",
-					{
-						providerId,
-						requestedSessionIndex: sessionIndex,
-						storedSessionIndex: data.sessionIndex,
-					},
-				);
 			}
+			deleteSessionCookie(ctx);
 		}
-		await ctx.context.internalAdapter
-			.deleteVerificationByIdentifier(key)
-			.catch((e: unknown) =>
-				ctx.context.logger.warn(
-					"Failed to delete SAML session key during SLO",
-					e,
-				),
-			);
+	} else if (!hasRequestedSessionIndex || targetEntries.length > 0) {
+		deleteSessionCookie(ctx);
 	}
-
-	const currentSession = await getSessionFromCtx(ctx);
-	if (currentSession?.session) {
-		await ctx.context.internalAdapter.deleteSession(
-			currentSession.session.token,
-		);
-	}
-
-	deleteSessionCookie(ctx);
 
 	// Pass the parsed request so samlify links `InResponseTo` and fills the
 	// response template (ID, Issuer, IssueInstant, Destination, StatusCode).
@@ -2665,19 +2777,19 @@ export const initiateSLO = (options?: SSOOptions) => {
 			let nameID: string | undefined;
 			let sessionIndex: string | undefined;
 			let samlSessionKey: string | undefined;
+			let ownRecord: Awaited<ReturnType<typeof findOwnSAMLSessionRecord>>;
 
-			if (sessionLookup) {
+			if (sessionLookup?.value) {
 				samlSessionKey = sessionLookup.value;
-				const stored =
-					await ctx.context.internalAdapter.findVerificationValue(
-						samlSessionKey,
-					);
-				if (stored) {
-					const data = safeJsonParse<SAMLSessionRecord>(stored.value);
-					if (data) {
-						nameID = data.nameID;
-						sessionIndex = data.sessionIndex;
-					}
+				ownRecord = await findOwnSAMLSessionRecord(
+					ctx.context,
+					samlSessionKey,
+					session.session.id,
+				);
+				const data = parseSAMLSessionRecord(ownRecord?.value);
+				if (data) {
+					nameID = data.nameID;
+					sessionIndex = data.sessionIndex;
 				}
 			}
 			if (!nameID) {
@@ -2709,15 +2821,19 @@ export const initiateSLO = (options?: SSOOptions) => {
 				expiresAt: new Date(Date.now() + ttl),
 			});
 
-			if (samlSessionKey) {
-				await ctx.context.internalAdapter
-					.deleteVerificationByIdentifier(samlSessionKey)
-					.catch((e) =>
-						ctx.context.logger.warn(
-							"Failed to delete SAML session key during logout",
-							e,
-						),
-					);
+			await ctx.context.internalAdapter.deleteSession(session.session.token);
+
+			if (samlSessionKey && ownRecord) {
+				await deleteSAMLSessionRecord(
+					ctx.context,
+					samlSessionKey,
+					ownRecord,
+				).catch((e) =>
+					ctx.context.logger.warn(
+						"Failed to delete SAML session key during logout",
+						e,
+					),
+				);
 			}
 			await ctx.context.internalAdapter
 				.deleteVerificationByIdentifier(sessionLookupKey)
@@ -2727,8 +2843,6 @@ export const initiateSLO = (options?: SSOOptions) => {
 						e,
 					),
 				);
-
-			await ctx.context.internalAdapter.deleteSession(session.session.token);
 
 			deleteSessionCookie(ctx);
 
