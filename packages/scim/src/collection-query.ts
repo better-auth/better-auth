@@ -164,33 +164,6 @@ export interface SCIMCollectionQuery<Attribute extends string> {
 
 type SCIMFilterAttribute = SCIMUserFilterAttribute | SCIMGroupFilterAttribute;
 
-type SCIMFilterErrorCode = Extract<
-	SCIMCollectionQueryError,
-	{ parameter: "filter" }
->["code"];
-
-const USER_FILTER_ATTRIBUTES: ReadonlyMap<string, SCIMUserFilterAttribute> =
-	new Map([
-		["id", "id"],
-		["externalid", "externalId"],
-		["username", "userName"],
-		["emails.value", "emails.value"],
-	]);
-
-const GROUP_FILTER_ATTRIBUTES: ReadonlyMap<string, SCIMGroupFilterAttribute> =
-	new Map([
-		["id", "id"],
-		["externalid", "externalId"],
-		["displayname", "displayName"],
-	]);
-
-const FILTER_ATTRIBUTES_BY_RESOURCE: Readonly<
-	Record<SCIMResourceType, ReadonlyMap<string, SCIMFilterAttribute>>
-> = {
-	User: USER_FILTER_ATTRIBUTES,
-	Group: GROUP_FILTER_ATTRIBUTES,
-};
-
 function invalidIntegerError(
 	parameter: "startIndex" | "count",
 	detail = `${parameter} must be an integer`,
@@ -296,9 +269,20 @@ function canonicalizeFilterAttribute(
 	) {
 		return undefined;
 	}
-	return FILTER_ATTRIBUTES_BY_RESOURCE[resourceType].get(
-		normalizedAttribute.toLowerCase(),
-	);
+	switch (normalizedAttribute.toLowerCase()) {
+		case "id":
+			return "id";
+		case "externalid":
+			return "externalId";
+		case "username":
+			return resourceType === "User" ? "userName" : undefined;
+		case "emails.value":
+			return resourceType === "User" ? "emails.value" : undefined;
+		case "displayname":
+			return resourceType === "Group" ? "displayName" : undefined;
+		default:
+			return undefined;
+	}
 }
 
 interface SCIMFilterOperation {
@@ -307,14 +291,11 @@ interface SCIMFilterOperation {
 	rawValue: string;
 }
 
-function filterError(
-	code: SCIMFilterErrorCode,
-	detail: string,
-): SCIMQueryParseResult<never> {
+function invalidFilterSyntax(detail: string): SCIMQueryParseResult<never> {
 	return {
 		ok: false,
 		error: {
-			code,
+			code: "invalid-filter-syntax",
 			parameter: "filter",
 			scimType: "invalidFilter",
 			detail,
@@ -368,8 +349,7 @@ function scanSCIMFilterTopLevel(
 		}
 		if (character === "]") {
 			if (bracketDepth === 0) {
-				return filterError(
-					"invalid-filter-syntax",
+				return invalidFilterSyntax(
 					"filter contains malformed quotes or brackets",
 				);
 			}
@@ -388,10 +368,7 @@ function scanSCIMFilterTopLevel(
 	}
 
 	if (quoted || bracketDepth !== 0) {
-		return filterError(
-			"invalid-filter-syntax",
-			"filter contains malformed quotes or brackets",
-		);
+		return invalidFilterSyntax("filter contains malformed quotes or brackets");
 	}
 	return { ok: true, value: undefined };
 }
@@ -421,52 +398,85 @@ function findTopLevelFilterOperation(
 	return { ok: true, value: operation };
 }
 
+function parseSCIMEqualityFilter(
+	resourceType: "User",
+	filter?: string,
+): SCIMQueryParseResult<
+	SCIMEqualityFilter<SCIMUserFilterAttribute> | undefined
+>;
+function parseSCIMEqualityFilter(
+	resourceType: "Group",
+	filter?: string,
+): SCIMQueryParseResult<
+	SCIMEqualityFilter<SCIMGroupFilterAttribute> | undefined
+>;
 /** Parse the deliberately small P0 equality-filter grammar. */
 function parseSCIMEqualityFilter(
 	resourceType: SCIMResourceType,
-	filter: string,
-): SCIMQueryParseResult<SCIMEqualityFilter<SCIMFilterAttribute>> {
-	const parsedOperation = findTopLevelFilterOperation(filter);
+	filter?: string,
+): SCIMQueryParseResult<SCIMEqualityFilter<SCIMFilterAttribute> | undefined> {
+	if (filter === undefined || filter.trim() === "") {
+		return { ok: true, value: undefined };
+	}
+
+	const parsedOperation = findTopLevelFilterOperation(filter.trim());
 	if (!parsedOperation.ok) return parsedOperation;
 	const operation = parsedOperation.value;
 	if (!operation) {
-		return filterError(
-			"invalid-filter-syntax",
-			'filter must use the form attribute eq "value"',
-		);
+		return invalidFilterSyntax('filter must use the form attribute eq "value"');
 	}
 
 	const { rawAttribute, rawOperator, rawValue } = operation;
 	if (rawOperator.toLowerCase() !== "eq") {
-		return filterError(
-			"unsupported-filter-operator",
-			`filter operator ${rawOperator} is not supported`,
-		);
+		return {
+			ok: false,
+			error: {
+				code: "unsupported-filter-operator",
+				parameter: "filter",
+				scimType: "invalidFilter",
+				detail: `filter operator ${rawOperator} is not supported`,
+			},
+		};
 	}
 
 	const attribute = canonicalizeFilterAttribute(resourceType, rawAttribute);
 	if (!attribute) {
-		return filterError(
-			"unsupported-filter-attribute",
-			`filter attribute ${rawAttribute} is not supported for ${resourceType}`,
-		);
+		return {
+			ok: false,
+			error: {
+				code: "unsupported-filter-attribute",
+				parameter: "filter",
+				scimType: "invalidFilter",
+				detail: `filter attribute ${rawAttribute} is not supported for ${resourceType}`,
+			},
+		};
 	}
 
 	let value: unknown;
 	try {
 		value = JSON.parse(rawValue);
 	} catch {
-		return filterError(
-			"invalid-filter-value",
-			"filter equality value must be a valid quoted JSON string",
-		);
+		return {
+			ok: false,
+			error: {
+				code: "invalid-filter-value",
+				parameter: "filter",
+				scimType: "invalidFilter",
+				detail: "filter equality value must be a valid quoted JSON string",
+			},
+		};
 	}
 
 	if (typeof value !== "string") {
-		return filterError(
-			"invalid-filter-value",
-			"filter equality value must be a quoted string",
-		);
+		return {
+			ok: false,
+			error: {
+				code: "invalid-filter-value",
+				parameter: "filter",
+				scimType: "invalidFilter",
+				detail: "filter equality value must be a quoted string",
+			},
+		};
 	}
 
 	return {
@@ -494,10 +504,7 @@ function splitFilterConjunction(
 
 		const expression = filter.slice(expressionStart, start).trim();
 		if (!expression) {
-			return filterError(
-				"invalid-filter-syntax",
-				"filter contains an invalid conjunction",
-			);
+			return invalidFilterSyntax("filter contains an invalid conjunction");
 		}
 		expressionStart = end;
 		if (expressions.length >= SCIM_MAX_FILTER_EXPRESSIONS - 1) {
@@ -511,14 +518,10 @@ function splitFilterConjunction(
 
 	const finalExpression = filter.slice(expressionStart).trim();
 	if (!finalExpression) {
-		return filterError(
-			"invalid-filter-syntax",
-			"filter contains an invalid conjunction",
-		);
+		return invalidFilterSyntax("filter contains an invalid conjunction");
 	}
 	if (tooManyExpressions) {
-		return filterError(
-			"invalid-filter-syntax",
+		return invalidFilterSyntax(
 			`filter supports at most ${SCIM_MAX_FILTER_EXPRESSIONS} equality expressions`,
 		);
 	}
@@ -526,6 +529,16 @@ function splitFilterConjunction(
 	return { ok: true, value: expressions };
 }
 
+function parseSCIMFilter(
+	resourceType: "User",
+	filter?: string,
+): SCIMQueryParseResult<readonly SCIMEqualityFilter<SCIMUserFilterAttribute>[]>;
+function parseSCIMFilter(
+	resourceType: "Group",
+	filter?: string,
+): SCIMQueryParseResult<
+	readonly SCIMEqualityFilter<SCIMGroupFilterAttribute>[]
+>;
 /** Parse the supported conjunction of case-insensitive equality expressions. */
 function parseSCIMFilter(
 	resourceType: SCIMResourceType,
@@ -535,8 +548,7 @@ function parseSCIMFilter(
 		return { ok: true, value: [] };
 	}
 	if (filter.length > SCIM_MAX_FILTER_LENGTH) {
-		return filterError(
-			"invalid-filter-syntax",
+		return invalidFilterSyntax(
 			`filter exceeds the maximum length of ${SCIM_MAX_FILTER_LENGTH} characters`,
 		);
 	}
@@ -548,9 +560,12 @@ function parseSCIMFilter(
 
 	const filters: SCIMEqualityFilter<SCIMFilterAttribute>[] = [];
 	for (const expression of expressions.value) {
-		const parsed = parseSCIMEqualityFilter(resourceType, expression);
+		const parsed =
+			resourceType === "User"
+				? parseSCIMEqualityFilter("User", expression)
+				: parseSCIMEqualityFilter("Group", expression);
 		if (!parsed.ok) return parsed;
-		filters.push(parsed.value);
+		if (parsed.value) filters.push(parsed.value);
 	}
 	return { ok: true, value: filters };
 }
@@ -705,7 +720,10 @@ export function parseSCIMCollectionQuery(
 	const pagination = parseSCIMClassicPagination(input);
 	if (!pagination.ok) return pagination;
 
-	const filters = parseSCIMFilter(resourceType, input.filter);
+	const filters =
+		resourceType === "User"
+			? parseSCIMFilter("User", input.filter)
+			: parseSCIMFilter("Group", input.filter);
 	if (!filters.ok) return filters;
 
 	const projection = parseSCIMAttributeProjection(resourceType, input);
