@@ -44,12 +44,7 @@ import type {
 	PasskeyRegistrationUser,
 	WebAuthnChallengeValue,
 } from "./types";
-import {
-	getBaseURLString,
-	getExpectedOrigins,
-	getExpectedRPID,
-	resolveRPID,
-} from "./utils";
+import { getExpectedOrigins, getExpectedRPID, resolveRPID } from "./utils";
 
 type PasskeyCeremony = "registration" | "authentication" | "step-up";
 
@@ -145,24 +140,6 @@ const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
 	);
 };
 
-function requireExpectedOrigins(
-	options: RequiredPassKeyOptions,
-	ctx: GenericEndpointContext,
-	clientDataJSON: unknown,
-	emptyOriginError: (typeof PASSKEY_ERROR_CODES)[
-		| "AUTHENTICATION_FAILED"
-		| "FAILED_TO_VERIFY_REGISTRATION"],
-) {
-	const expectedOrigin = getExpectedOrigins(options, ctx, clientDataJSON);
-	if (!expectedOrigin) {
-		throw expectedOriginUnavailable(ctx);
-	}
-	if (expectedOrigin.length === 0) {
-		throw APIError.from("BAD_REQUEST", emptyOriginError);
-	}
-	return expectedOrigin;
-}
-
 const rpIDNotAllowed = (ctx: GenericEndpointContext) => {
 	ctx.context.logger.error(PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED.message);
 	return APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED);
@@ -225,36 +202,6 @@ async function storeChallenge(
 			maxAge: maxAgeInSeconds,
 		},
 	);
-}
-
-/**
- * Consumes the challenge the signed cookie points at, which must have been
- * stored for `ceremony`.
- */
-async function consumeChallenge(
-	ctx: GenericEndpointContext,
-	options: RequiredPassKeyOptions,
-	ceremony: PasskeyCeremony,
-) {
-	const webAuthnCookie = ctx.context.createAuthCookie(
-		options.advanced.webAuthnChallengeCookie,
-	);
-	const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
-	if (!verificationToken) {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
-	}
-	const data =
-		await ctx.context.internalAdapter.consumeVerificationValue(
-			verificationToken,
-		);
-	if (!data) {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
-	}
-	const challenge = JSON.parse(data.value) as StoredChallengeValue;
-	if (challenge.type !== ceremony) {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
-	}
-	return challenge;
 }
 
 async function hasOtherPasskeyWithCredentialId(
@@ -344,13 +291,38 @@ async function verifyAssertion(
 		checkChallenge?: (challenge: StoredChallengeValue) => Promise<void>;
 	},
 ) {
-	const expectedOrigin = requireExpectedOrigins(
+	const expectedOrigin = getExpectedOrigins(
 		options,
 		ctx,
 		response?.response?.clientDataJSON,
-		PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
 	);
-	const challenge = await consumeChallenge(ctx, options, ceremony);
+	if (!expectedOrigin) {
+		throw expectedOriginUnavailable(ctx);
+	}
+	if (expectedOrigin.length === 0) {
+		throw APIError.from(
+			"BAD_REQUEST",
+			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+		);
+	}
+	const webAuthnCookie = ctx.context.createAuthCookie(
+		options.advanced.webAuthnChallengeCookie,
+	);
+	const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
+	if (!verificationToken) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	const data =
+		await ctx.context.internalAdapter.consumeVerificationValue(
+			verificationToken,
+		);
+	if (!data) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	const challenge = JSON.parse(data.value) as StoredChallengeValue;
+	if (challenge.type !== ceremony) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
 	await checkChallenge?.(challenge);
 	const passkey = await findPasskey(response.id);
 	if (!passkey) {
@@ -493,12 +465,20 @@ async function verifyRegistrationStepUp(
 	if (!response?.id) {
 		throw APIError.from("FORBIDDEN", PASSKEY_ERROR_CODES.STEP_UP_REQUIRED);
 	}
-	const expectedOrigin = requireExpectedOrigins(
+	const expectedOrigin = getExpectedOrigins(
 		options,
 		ctx,
 		response.response?.clientDataJSON,
-		PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
 	);
+	if (!expectedOrigin) {
+		throw expectedOriginUnavailable(ctx);
+	}
+	if (expectedOrigin.length === 0) {
+		throw APIError.from(
+			"BAD_REQUEST",
+			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+		);
+	}
 	const passkey = await findUniquePasskeyByCredentialId(
 		ctx,
 		response.id,
@@ -546,7 +526,11 @@ async function checkAssertion(
 	},
 ) {
 	try {
-		const expectedRPID = getExpectedRPID(options, ctx, storedRPID);
+		const authBaseURL =
+			typeof ctx.context.options.baseURL === "string"
+				? ctx.context.options.baseURL
+				: undefined;
+		const expectedRPID = getExpectedRPID(options, authBaseURL, storedRPID);
 		if (!expectedRPID) {
 			throw rpIDNotAllowed(ctx);
 		}
@@ -912,7 +896,11 @@ export const generatePasskeyRegistrationOptions = (
 				ctx,
 			);
 			const userID = await resolveUserHandle(opts, ctx, user);
-			const rpID = await resolveRPID(opts, ctx, getBaseURLString(ctx));
+			const baseURLString =
+				typeof ctx.context.options.baseURL === "string"
+					? ctx.context.options.baseURL
+					: undefined;
+			const rpID = await resolveRPID(opts, ctx, baseURLString);
 			if (!rpID) {
 				throw rpIDNotAllowed(ctx);
 			}
@@ -1107,7 +1095,10 @@ export const generatePasskeyAuthenticationOptions = (
 			if (session) {
 				userPasskeys = await listUserPasskeys(ctx.context, session.user.id);
 			}
-			const baseURLString = getBaseURLString(ctx);
+			const baseURLString =
+				typeof ctx.context.options.baseURL === "string"
+					? ctx.context.options.baseURL
+					: undefined;
 			const authenticationExtensions = await resolveExtensions(
 				opts.authentication?.extensions,
 				ctx,
@@ -1208,20 +1199,56 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 		},
 		async (ctx) => {
 			const resp = ctx.body.response;
-			const expectedOrigin = requireExpectedOrigins(
+			const expectedOrigin = getExpectedOrigins(
 				options,
 				ctx,
 				resp?.response?.clientDataJSON,
-				PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
 			);
+			if (!expectedOrigin) {
+				throw expectedOriginUnavailable(ctx);
+			}
+			if (expectedOrigin.length === 0) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
+				);
+			}
+			const webAuthnCookie = ctx.context.createAuthCookie(
+				options.advanced.webAuthnChallengeCookie,
+			);
+			const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
+			if (!verificationToken) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
+				);
+			}
+
+			const data =
+				await ctx.context.internalAdapter.consumeVerificationValue(
+					verificationToken,
+				);
+			if (!data) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
+				);
+			}
 			const {
+				type: ceremony,
 				registrationSource,
 				expectedChallenge,
 				userData,
 				context,
 				rpID: storedRPID,
 				stepUpChallenge,
-			} = await consumeChallenge(ctx, options, "registration");
+			} = JSON.parse(data.value) as StoredChallengeValue;
+			if (ceremony !== "registration") {
+				throw APIError.from(
+					"BAD_REQUEST",
+					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
+				);
+			}
 
 			const session = requireSession
 				? ctx.context.session
@@ -1255,7 +1282,15 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 			}
 
 			try {
-				const expectedRPID = getExpectedRPID(options, ctx, storedRPID);
+				const verifyBaseURL =
+					typeof ctx.context.options.baseURL === "string"
+						? ctx.context.options.baseURL
+						: undefined;
+				const expectedRPID = getExpectedRPID(
+					options,
+					verifyBaseURL,
+					storedRPID,
+				);
 				if (!expectedRPID) {
 					throw rpIDNotAllowed(ctx);
 				}
@@ -1720,7 +1755,11 @@ export const generatePasskeyStepUpOptions = (
 					PASSKEY_ERROR_CODES.NO_PASSKEYS_REGISTERED,
 				);
 			}
-			const rpID = await resolveRPID(opts, ctx, getBaseURLString(ctx));
+			const baseURLString =
+				typeof ctx.context.options.baseURL === "string"
+					? ctx.context.options.baseURL
+					: undefined;
+			const rpID = await resolveRPID(opts, ctx, baseURLString);
 			if (!rpID) {
 				throw rpIDNotAllowed(ctx);
 			}
