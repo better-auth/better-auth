@@ -1921,7 +1921,7 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 		expect(session.data?.user.name).toBe(user.name);
 	});
 
-	it("rejects immediate changeEmail when user.update.before vetoes without updating cookie or emailing", async () => {
+	it("returns opaque success for immediate changeEmail when user.update.before vetoes without updating cookie or emailing", async () => {
 		const sendVerificationEmail = vi.fn();
 		const { auth, client, cookieSetter } = await createCookieCacheInstance(
 			{
@@ -1948,6 +1948,7 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 		);
 
 		const originalEmail = "unverified-veto@example.com";
+		const registeredEmail = "already-registered@example.com";
 		const headers = new Headers();
 		await client.signUp.email(
 			{
@@ -1957,31 +1958,179 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 			},
 			{ onSuccess: cookieSetter(headers) },
 		);
-
-		const res = await client.changeEmail({
-			newEmail: "blocked-new@example.com",
-			fetchOptions: {
-				headers,
-				onSuccess: cookieSetter(headers),
-			},
+		await client.signUp.email({
+			email: registeredEmail,
+			password: "password123",
+			name: "Existing User",
 		});
 
-		expect(res.data).toBeNull();
-		expect(res.error).toMatchObject({
-			status: 400,
-			code: BASE_ERROR_CODES.FAILED_TO_UPDATE_USER.code,
-		});
+		const ctx = await auth.$context;
+		const errorSpy = vi.spyOn(ctx.logger, "error");
+
+		const existingRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/change-email", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ newEmail: registeredEmail }),
+			}),
+		);
+		const existingBody = await existingRes.json();
+
+		const vetoedRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/change-email", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ newEmail: "blocked-new@example.com" }),
+			}),
+		);
+		const vetoedBody = await vetoedRes.json();
+
+		expect(vetoedRes.status).toBe(200);
+		expect(vetoedRes.status).toBe(existingRes.status);
+		expect(vetoedBody).toEqual({ status: true });
+		expect(vetoedBody).toEqual(existingBody);
+		const cookieNames = (res: Response) =>
+			res.headers.getSetCookie().map((c) => c.split("=")[0]);
+		expect(cookieNames(vetoedRes)).toEqual(cookieNames(existingRes));
 		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
 
+		cookieSetter(headers)({ response: vetoedRes });
 		const session = await client.getSession({
 			fetchOptions: { headers },
 		});
 		expect(session.data?.user.email).toBe(originalEmail);
 
-		const ctx = await auth.$context;
 		expect(
 			await ctx.internalAdapter.findUserByEmail("blocked-new@example.com"),
 		).toBeNull();
+	});
+
+	it("returns opaque success for immediate changeEmail when user.update.before strips or resets email without writing or emailing", async () => {
+		let mode: "strip" | "reset" = "strip";
+		const sendVerificationEmail = vi.fn();
+		const userUpdateAfter = vi.fn();
+		const originalEmail = "unverified-strip@example.com";
+		const { auth, client, cookieSetter } = await createCookieCacheInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+				emailVerification: {
+					sendVerificationEmail,
+				},
+				databaseHooks: {
+					user: {
+						update: {
+							async before(user) {
+								if (mode === "strip") {
+									return { data: { ...user, email: undefined } };
+								}
+								return { data: { ...user, email: originalEmail } };
+							},
+							after: userUpdateAfter,
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: originalEmail,
+				password: "password123",
+				name: "Strip User",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		for (const nextMode of ["strip", "reset"] as const) {
+			mode = nextMode;
+			const res = await auth.handler(
+				new Request("http://localhost:3000/api/auth/change-email", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						cookie: headers.get("cookie") || "",
+					},
+					body: JSON.stringify({
+						newEmail: `suppressed-${nextMode}@example.com`,
+					}),
+				}),
+			);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ status: true });
+		}
+
+		expect(sendVerificationEmail).not.toHaveBeenCalled();
+		expect(userUpdateAfter).not.toHaveBeenCalled();
+		const session = await client.getSession({ fetchOptions: { headers } });
+		expect(session.data?.user.email).toBe(originalEmail);
+		const ctx = await auth.$context;
+		expect(
+			await ctx.internalAdapter.findUserByEmail("suppressed-strip@example.com"),
+		).toBeNull();
+		expect(
+			await ctx.internalAdapter.findUserByEmail("suppressed-reset@example.com"),
+		).toBeNull();
+	});
+
+	it("still propagates hook-thrown APIErrors in immediate changeEmail", async () => {
+		const { APIError } = await import("@better-auth/core/error");
+		const { client, cookieSetter } = await createCookieCacheInstance(
+			{
+				user: {
+					changeEmail: {
+						enabled: true,
+						updateEmailWithoutVerification: true,
+					},
+				},
+				databaseHooks: {
+					user: {
+						update: {
+							async before() {
+								throw APIError.from("BAD_REQUEST", {
+									code: "CUSTOM_EMAIL_CHANGE_ERROR",
+									message: "Domain blocked",
+								});
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const headers = new Headers();
+		await client.signUp.email(
+			{
+				email: "api-error-change@example.com",
+				password: "password123",
+				name: "Error User",
+			},
+			{ onSuccess: cookieSetter(headers) },
+		);
+
+		const res = await client.changeEmail({
+			newEmail: "rejected@example.com",
+			fetchOptions: { headers },
+		});
+		expect(res.data).toBeNull();
+		expect(res.error).toMatchObject({
+			status: 400,
+			code: "CUSTOM_EMAIL_CHANGE_ERROR",
+		});
 	});
 
 	it("rejects setPassword when account.create.before vetoes", async () => {

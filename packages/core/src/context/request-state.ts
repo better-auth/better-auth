@@ -77,17 +77,12 @@ export function defineRequestState(
 		},
 		async get() {
 			const store = await getCurrentRequestState();
-			if (store.has(ref)) return store.get(ref);
-			const initial = initFn();
-			store.set(ref, initial);
-			try {
-				const value = await initial;
-				if (store.get(ref) === initial) store.set(ref, value);
-				return value;
-			} catch (error) {
-				if (store.get(ref) === initial) store.delete(ref);
-				throw error;
+			if (!store.has(ref)) {
+				const initialValue = await initFn();
+				store.set(ref, initialValue);
+				return initialValue;
 			}
+			return store.get(ref);
 		},
 
 		async set(value) {

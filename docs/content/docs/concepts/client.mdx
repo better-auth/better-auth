@@ -460,6 +460,12 @@ if(error?.code){
 }
 ```
 
+### Use the client during SSR
+
+To read a session on the server, call `auth.api.getSession` with the incoming request's headers, as shown below. A module-level client shares its session state across requests.
+
+If you need to call client methods with a user's cookies during SSR, [create a client for that request](/docs/integrations/nuxt#use-the-client-during-ssr). Keep cookies and other user-specific headers off shared clients. A single-user client in the [Electron main process](/docs/integrations/electron) can stay at module level.
+
 ### SSR Hydration
 
 With SSR frameworks like Next.js, Nuxt, or SvelteKit, `useSession` fetches the session on the client, causing a loading flash. Pass the server-fetched session to `hydrateSession` and use it as a fallback so the first render has data on both the server and the client:

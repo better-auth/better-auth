@@ -10,6 +10,8 @@ import type { ResolvedSCIMPatchOptions, SCIMPatchBudget } from "./patch-limits";
 import {
 	createSCIMPatchBudget,
 	DEFAULT_SCIM_PATCH_OPTIONS,
+	inspectPathlessSCIMPatchValue,
+	prepareSCIMPatchBody,
 	SCIM_MAX_VALUE_DEPTH,
 } from "./patch-limits";
 import type { ParsedSCIMUserPatchPath } from "./patch-path";
@@ -89,12 +91,16 @@ function invalidPatchValue(detail: string): never {
 	});
 }
 
-function createComparableSCIMPatchValue(value: unknown, depth = 0): unknown {
+function checkPatchDepth(depth: number): void {
 	if (depth > SCIM_MAX_VALUE_DEPTH) {
-		return invalidPatchValue(
+		invalidPatchValue(
 			`SCIM PATCH value exceeds maximum nesting depth of ${SCIM_MAX_VALUE_DEPTH}`,
 		);
 	}
+}
+
+function createComparableSCIMPatchValue(value: unknown, depth = 0): unknown {
+	checkPatchDepth(depth);
 	if (Array.isArray(value)) {
 		return value.map((item) => createComparableSCIMPatchValue(item, depth + 1));
 	}
@@ -358,11 +364,7 @@ function replacePrimaryEmail(state: SCIMUserPatchState, value: unknown): void {
 }
 
 function clonePatchValue(value: unknown, depth = 0): unknown {
-	if (depth > SCIM_MAX_VALUE_DEPTH) {
-		return invalidPatchValue(
-			`SCIM PATCH value exceeds maximum nesting depth of ${SCIM_MAX_VALUE_DEPTH}`,
-		);
-	}
+	checkPatchDepth(depth);
 	if (Array.isArray(value)) {
 		return value.map((item) => clonePatchValue(item, depth + 1));
 	}
@@ -374,11 +376,7 @@ function clonePatchRecord(
 	value: Readonly<Record<string, unknown>>,
 	depth = 0,
 ): Record<string, unknown> {
-	if (depth > SCIM_MAX_VALUE_DEPTH) {
-		return invalidPatchValue(
-			`SCIM PATCH value exceeds maximum nesting depth of ${SCIM_MAX_VALUE_DEPTH}`,
-		);
-	}
+	checkPatchDepth(depth);
 	return Object.fromEntries(
 		Object.entries(value).map(([key, item]) => [
 			key,
@@ -512,92 +510,43 @@ export function prepareSCIMUserPatchBody(
 	limits: ResolvedSCIMPatchOptions,
 	options: { canonicalize: boolean },
 ): unknown {
-	if (!isRecord(body) || !Array.isArray(body.Operations)) return body;
-	const budget = createSCIMPatchBudget(limits);
-	budget.checkOperationsCount(body.Operations.length);
-
-	let changed = false;
-	const normalizedOperations: unknown[] = [];
-
-	for (const operation of body.Operations) {
-		if (!isRecord(operation)) {
-			budget.chargeTargets(1);
-			normalizedOperations.push(operation);
-			continue;
-		}
-		if (operation.path !== undefined && typeof operation.path !== "string") {
-			budget.chargeTargets(1);
-			normalizedOperations.push(operation);
-			continue;
-		}
-
-		const rawPath = operation.path;
-		if (rawPath !== undefined) {
-			budget.checkPathLength(rawPath);
-		}
-		const trimmedPath = rawPath?.trim();
-
-		if (trimmedPath) {
-			const parsed = parseSCIMUserPatchPath(trimmedPath, limits.maxPathLength);
-			budget.chargeTargets(
-				countOperationTargetCharge(
-					parsed.ok ? parsed.target : undefined,
-					operation.value,
-				),
-			);
-			if (operation.value !== undefined) {
-				budget.inspectValue(operation.value);
-			}
-			const nextValue =
-				options.canonicalize && parsed.ok
-					? canonicalizeParsedUserPatchValue(parsed.target, operation.value)
-					: operation.value;
-			if (nextValue !== operation.value) {
-				changed = true;
-				normalizedOperations.push({ ...operation, value: nextValue });
-			} else {
-				normalizedOperations.push(operation);
-			}
-			continue;
-		}
-
-		if (operation.value !== undefined) {
-			budget.inspectValue(operation.value);
-		}
-		if (!isRecord(operation.value)) {
-			budget.chargeTargets(1);
-			normalizedOperations.push(operation);
-			continue;
-		}
-
-		const rawEntries = Object.entries(operation.value);
-		if (rawEntries.length === 0) {
-			budget.chargeTargets(1);
-		} else {
-			for (const [key, entryValue] of rawEntries) {
-				budget.checkPathLength(key);
-				const parsed = parseSCIMUserPatchPath(key, limits.maxPathLength);
+	return prepareSCIMPatchBody(
+		body,
+		limits,
+		({ trimmedPath, value, budget }) => {
+			if (trimmedPath) {
+				const parsed = parseSCIMUserPatchPath(
+					trimmedPath,
+					limits.maxPathLength,
+				);
 				budget.chargeTargets(
 					countOperationTargetCharge(
 						parsed.ok ? parsed.target : undefined,
-						entryValue,
+						value,
 					),
 				);
+				if (value !== undefined) {
+					budget.inspectValue(value);
+				}
+				return options.canonicalize && parsed.ok
+					? canonicalizeParsedUserPatchValue(parsed.target, value)
+					: value;
 			}
-		}
-
-		const nextValue = options.canonicalize
-			? canonicalizePathlessUserPatchValue(operation.value)
-			: operation.value;
-		if (nextValue !== operation.value) {
-			changed = true;
-			normalizedOperations.push({ ...operation, value: nextValue });
-		} else {
-			normalizedOperations.push(operation);
-		}
-	}
-
-	return changed ? { ...body, Operations: normalizedOperations } : body;
+			if (
+				inspectPathlessSCIMPatchValue(value, budget, (entryValue, key) => {
+					const parsed = parseSCIMUserPatchPath(key, limits.maxPathLength);
+					return countOperationTargetCharge(
+						parsed.ok ? parsed.target : undefined,
+						entryValue,
+					);
+				}) &&
+				options.canonicalize
+			) {
+				return canonicalizePathlessUserPatchValue(value);
+			}
+			return value;
+		},
+	);
 }
 
 function getSCIMPatchContainer(

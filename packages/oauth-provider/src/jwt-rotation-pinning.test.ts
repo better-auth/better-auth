@@ -21,10 +21,51 @@ async function createLegacyKey(
 	return key;
 }
 
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+ */
 describe("jwt rotation preserves oauthResource.signingKeyId pinned legacy keys", () => {
 	afterEach(() => {
 		vi.useRealTimers();
 	});
+
+	it.each([true, false])(
+		"checks stored pins with a provider that predates pin registration (pinned: %s)",
+		async (pinned) => {
+			const resource = "https://api.example.com";
+			const provider = oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				resources: [resource],
+			});
+			// Older providers expose the same schema without a registered pin check.
+			const { auth } = await getTestInstance({
+				plugins: [jwt({ jwks: { rotationInterval: 3600 } }), { ...provider }],
+			});
+			const context = await auth.$context;
+			const key = await createLegacyKey(
+				{ context } as GenericEndpointContext,
+				"EdDSA",
+			);
+			if (pinned) {
+				await context.adapter.update({
+					model: "oauthResource",
+					where: [{ field: "identifier", value: resource }],
+					update: { signingKeyId: key.id },
+				});
+			}
+			const { token } = await auth.api.signJWT({
+				body: { payload: { sub: "member" } },
+			});
+			expect(decodeProtectedHeader(token).kid).not.toBe(key.id);
+			const previous = await context.adapter.findOne<{ expiresAt?: Date }>({
+				model: "jwks",
+				where: [{ field: "id", value: key.id }],
+			});
+			expect(previous).not.toBeNull();
+			expect(previous?.expiresAt == null).toBe(pinned);
+		},
+	);
 
 	it("keeps a due legacy key pinned by oauthResource.signingKeyId unretired while unpinned and signingAlgorithm callers rotate", async () => {
 		const jwtOptions = {

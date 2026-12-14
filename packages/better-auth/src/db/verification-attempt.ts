@@ -5,7 +5,7 @@ import type {
 } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import type { SecondaryStorage, Verification } from "@better-auth/core/db";
-import type { DBAdapter } from "@better-auth/core/db/adapter";
+import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
@@ -91,6 +91,13 @@ async function attemptKeys(key: string, verification: Verification) {
 	};
 }
 
+async function readAttemptCount(
+	storage: SecondaryStorage,
+	key: string,
+): Promise<number> {
+	return Number((await storage.get(key)) ?? 0) || 0;
+}
+
 async function verifyInSecondaryStorage(
 	storage: SecondaryStorage,
 	identifiers: string[],
@@ -109,16 +116,16 @@ async function verifyInSecondaryStorage(
 	const [code, attemptsInValue] = splitVerificationAttempts(stored.value);
 	const keys = await attemptKeys(key, stored);
 	const ttl = expiredAtStart ? 60 : attemptCountTtl(stored);
-	const readCount = async (key: string) =>
-		Number((await storage.get(key)) ?? 0) || 0;
 	// Read returned before claiming so a concurrent refund cannot admit an
 	// earlier claim that already incremented counted.
-	const returned = await readCount(keys.returned);
+	const returned = await readAttemptCount(storage, keys.returned);
 	// The code stays stored, since a request holding the last attempt may
 	// still be comparing a correct guess. Reading the count first keeps a
 	// refused attempt from taking an attempt such a check returns.
 	if (
-		attemptsInValue + (await readCount(keys.counted)) - returned >=
+		attemptsInValue +
+			(await readAttemptCount(storage, keys.counted)) -
+			returned >=
 		allowedAttempts
 	) {
 		return { status: expiredAtStart ? "invalid" : "exhausted" };
@@ -137,20 +144,17 @@ async function verifyInSecondaryStorage(
 	// expired records do not diverge from missing records.
 	if (expiredAtStart || isExpired(stored)) return { status: "expired" };
 
-	if (keep) {
-		const current = hydrateVerification(await storage.get(key));
-		if (!current || !isSameCode(current, stored)) {
-			return { status: "superseded" };
-		}
-		await storage.increment(keys.returned, ttl);
-		return { status: "verified", verification: stored };
-	}
-
 	// A code sent during the comparison replaced this one, so it stays.
 	const current = hydrateVerification(await storage.get(key));
 	if (!current || !isSameCode(current, stored)) {
 		return { status: "superseded" };
 	}
+
+	if (keep) {
+		await storage.increment(keys.returned, ttl);
+		return { status: "verified", verification: stored };
+	}
+
 	const taken = hydrateVerification(await storage.getAndDelete(key));
 	// Without a conditional delete, a code sent between these two calls is
 	// taken instead. It is dropped rather than written back, since writing back
@@ -173,27 +177,38 @@ async function verifyInDatabase(
 	invalidateCache: () => Promise<void>,
 ): Promise<VerificationAttemptResult> {
 	const db = await getCurrentAdapter(adapter);
-	const retries = allowedAttempts + CONTENTION_RETRIES;
-	const findById = (id: string) =>
-		db.findOne<Verification>({
+	let latest: Verification | undefined;
+	for (const identifier of identifiers) {
+		[latest] = await db.findMany<Verification>({
 			model: "verification",
-			where: [{ field: "id", value: id }],
+			where: [{ field: "identifier", value: identifier }],
+			sortBy: { field: "createdAt", direction: "desc" },
+			limit: 1,
 		});
+		if (latest) break;
+	}
+	if (!latest) return { status: "missing" };
+
+	const retries = allowedAttempts + CONTENTION_RETRIES;
+	const [code] = splitVerificationAttempts(latest.value);
+	// Some adapters read a write back by id alone, so a code sent under the
+	// same id since the write can come back in its place.
+	const holdsCode = (verification: Verification) =>
+		splitVerificationAttempts(verification.value)[0] === code;
 	// Re-reads a row after a guarded write missed, continuing only while the
 	// same code still lives under this id. Equal-value rereads are preserved so
 	// a caller can retry fresh state after expiry flips or check-only refunds.
-	const reread = async (row: Verification, code: string) => {
-		const current = await findById(row.id);
-		if (!current) return null;
-		return splitVerificationAttempts(current.value)[0] === code
-			? current
-			: null;
+	const reread = async (row: Verification) => {
+		const current = await db.findOne<Verification>({
+			model: "verification",
+			where: [{ field: "id", value: row.id }],
+		});
+		return current && holdsCode(current) ? current : null;
 	};
 	// Resolves to `false` when an `update.before` hook vetoes the write, so the
 	// caller can fail instead of retrying as if the guard had missed.
 	const writeAttempts = async (
 		row: Verification,
-		code: string,
 		attempts: number,
 		allowExpired = false,
 	) => {
@@ -205,11 +220,7 @@ async function verifyInDatabase(
 			{
 				fn: (set) => {
 					vetoed = false;
-					const where: Array<{
-						field: string;
-						operator?: "gt";
-						value: string | Date;
-					}> = [
+					const where: Where[] = [
 						{ field: "id", value: row.id },
 						{ field: "value", value: row.value },
 					];
@@ -234,7 +245,7 @@ async function verifyInDatabase(
 	};
 	// Consumes the row together with any older row of the identifier, which a
 	// lookup would otherwise return once this one is gone.
-	const consume = async (row: Verification, code: string) => {
+	const consume = async (row: Verification) => {
 		let current: Verification | null = row;
 		for (let retry = 0; current && retry <= retries; retry++) {
 			const target: Verification = current;
@@ -269,30 +280,13 @@ async function verifyInDatabase(
 				await invalidateCache();
 				return taken;
 			}
-			current = await reread(target, code);
+			current = await reread(target);
 			if (current && isExpired(current)) return null;
 		}
 		return null;
 	};
 
-	let latest: Verification | undefined;
-	for (const identifier of identifiers) {
-		[latest] = await db.findMany<Verification>({
-			model: "verification",
-			where: [{ field: "identifier", value: identifier }],
-			sortBy: { field: "createdAt", direction: "desc" },
-			limit: 1,
-		});
-		if (latest) break;
-	}
-	if (!latest) return { status: "missing" };
-
 	let row: Verification = latest;
-	const [code] = splitVerificationAttempts(row.value);
-	// Some adapters read a write back by id alone, so a code sent under the
-	// same id since the write can come back in its place.
-	const holdsCode = (verification: Verification) =>
-		splitVerificationAttempts(verification.value)[0] === code;
 	let claimed: Verification;
 	let claimedExpired = false;
 	for (let retry = 0; ; retry++) {
@@ -303,7 +297,7 @@ async function verifyInDatabase(
 		if (attempts >= allowedAttempts) {
 			return { status: expired ? "invalid" : "exhausted" };
 		}
-		const result = await writeAttempts(row, code, attempts + 1, expired);
+		const result = await writeAttempts(row, attempts + 1, expired);
 		if (result === false) return { status: "vetoed" };
 		if (result) {
 			claimed = result;
@@ -313,7 +307,7 @@ async function verifyInDatabase(
 		if (retry >= retries) {
 			return { status: "superseded" };
 		}
-		const current = await reread(row, code);
+		const current = await reread(row);
 		if (!current) {
 			return { status: "superseded" };
 		}
@@ -326,7 +320,7 @@ async function verifyInDatabase(
 	if (claimedExpired) return { status: "expired" };
 
 	if (!keep) {
-		const taken = await consume(claimed, code);
+		const taken = await consume(claimed);
 		if (taken) return { status: "verified", verification: taken };
 		return { status: isExpired(claimed) ? "expired" : "superseded" };
 	}
@@ -339,7 +333,7 @@ async function verifyInDatabase(
 				? { status: "expired" }
 				: { status: "verified", verification: current };
 		}
-		const returned = await writeAttempts(current, code, attempts - 1);
+		const returned = await writeAttempts(current, attempts - 1);
 		if (returned === false) return { status: "vetoed" };
 		if (returned) {
 			await invalidateCache();
@@ -348,7 +342,7 @@ async function verifyInDatabase(
 				: { status: "superseded" };
 		}
 		const previous: Verification = current;
-		current = await reread(previous, code);
+		current = await reread(previous);
 		if (current && isExpired(current)) return { status: "expired" };
 		if (!current && isExpired(previous)) return { status: "expired" };
 	}
@@ -406,11 +400,9 @@ export async function countVerificationAttempts(
 		`verification:${verification.identifier}`,
 		verification,
 	);
-	const readCount = async (key: string) =>
-		Number((await secondaryStorage.get(key)) ?? 0) || 0;
 	return (
 		attemptsInValue +
-		(await readCount(keys.counted)) -
-		(await readCount(keys.returned))
+		(await readAttemptCount(secondaryStorage, keys.counted)) -
+		(await readAttemptCount(secondaryStorage, keys.returned))
 	);
 }

@@ -5,16 +5,11 @@ import type {
 } from "@better-auth/core";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { createAuthClient } from "better-auth/client";
-import {
-	DPOP_SIGNING_ALGORITHMS,
-	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-} from "better-auth/oauth2";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { generateKeyPair } from "jose";
 import { describe, expect, it } from "vitest";
-import { oauthProviderClient } from "./client";
 import { oauthProviderResourceClient } from "./client-resource";
 import { extendOAuthProvider } from "./extensions";
 import {
@@ -75,17 +70,8 @@ describe("oauth metadata", async () => {
 			],
 		});
 
-		const unauthenticatedClient = createAuthClient({
-			plugins: [oauthProviderClient()],
-			baseURL: authServerBaseUrl,
-			fetchOptions: {
-				customFetchImpl,
-			},
-		});
-
 		return {
 			auth,
-			client: unauthenticatedClient,
 			customFetchImpl,
 		};
 	}
@@ -126,7 +112,14 @@ describe("oauth metadata", async () => {
 			],
 			code_challenge_methods_supported: ["S256"],
 			authorization_response_iss_parameter_supported: true,
-			dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGORITHMS],
+			dpop_signing_alg_values_supported: [
+				"EdDSA",
+				"Ed25519",
+				"ES256",
+				"ES512",
+				"PS256",
+				"RS256",
+			],
 			backchannel_logout_supported: true,
 			backchannel_logout_session_supported: true,
 			claims_supported: baseClaims,
@@ -469,7 +462,19 @@ describe("oauth metadata", async () => {
 			advertised: string[];
 		}>([
 			{
-				advertised: [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS],
+				advertised: [
+					"RS256",
+					"RS384",
+					"RS512",
+					"PS256",
+					"PS384",
+					"PS512",
+					"ES256",
+					"ES384",
+					"ES512",
+					"EdDSA",
+					"Ed25519",
+				],
 			},
 			{
 				assertionSigningAlgorithms: ["EdDSA", "ES256"],
@@ -491,23 +496,11 @@ describe("oauth metadata", async () => {
 			},
 		);
 
-		it("should reject an empty list at startup", () => {
-			expect(() =>
-				getTestInstance({
-					baseURL: authServerBaseUrl,
-					plugins: [
-						oauthProvider({
-							loginPage: "/login",
-							consentPage: "/consent",
-							assertionSigningAlgorithms: [],
-						}),
-						jwt(),
-					],
-				}),
-			).toThrowError("assertionSigningAlgorithms cannot be empty");
-		});
-
 		it.each([
+			{
+				algorithms: [],
+				error: "assertionSigningAlgorithms cannot be empty",
+			},
 			{
 				algorithms: ["none"],
 				error: "assertionSigningAlgorithms does not support none",
@@ -578,29 +571,14 @@ describe("oauth metadata", async () => {
 		/**
 		 * @see https://github.com/better-auth/better-auth/issues/11348
 		 */
-		it("should advertise Ed25519 by default for client assertions and DPoP proofs", async () => {
-			const { auth } = await createTestInstance();
-			const metadata = await auth.api.getOAuthServerConfig();
-			expect(metadata.dpop_signing_alg_values_supported).toContain("Ed25519");
-			expect(
-				metadata.token_endpoint_auth_signing_alg_values_supported,
-			).toContain("Ed25519");
-			expect(
-				metadata.introspection_endpoint_auth_signing_alg_values_supported,
-			).toContain("Ed25519");
-			expect(
-				metadata.revocation_endpoint_auth_signing_alg_values_supported,
-			).toContain("Ed25519");
-
-			const { auth: narrowAuth } = await createTestInstance({
+		it("should advertise configured Ed25519 DPoP signing algorithms", async () => {
+			const { auth } = await createTestInstance({
 				oauthProviderConfig: {
 					dpop: { signingAlgorithms: ["Ed25519"] },
 				},
 			});
-			const narrowMetadata = await narrowAuth.api.getOAuthServerConfig();
-			expect(narrowMetadata.dpop_signing_alg_values_supported).toEqual([
-				"Ed25519",
-			]);
+			const metadata = await auth.api.getOAuthServerConfig();
+			expect(metadata.dpop_signing_alg_values_supported).toEqual(["Ed25519"]);
 		});
 	});
 
@@ -1015,7 +993,14 @@ describe("oauth resource metadata", async () => {
 		expect(metadata).toMatchObject({
 			resource: validResource,
 			authorization_servers: [authServerBaseUrl],
-			dpop_signing_alg_values_supported: [...DPOP_SIGNING_ALGORITHMS],
+			dpop_signing_alg_values_supported: [
+				"EdDSA",
+				"Ed25519",
+				"ES256",
+				"ES512",
+				"PS256",
+				"RS256",
+			],
 		});
 	});
 

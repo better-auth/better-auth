@@ -19,11 +19,7 @@ import { mergeSchema } from "better-auth/db";
 import type { BetterAuthPlugin } from "better-auth/types";
 import * as z from "zod";
 import type { AuthorizeEndpointSettings } from "./authorize";
-import {
-	authorizeEndpoint,
-	authorizeRedirectOnError,
-	getPostLoginQuery,
-} from "./authorize";
+import { authorizeEndpoint, authorizeRedirectOnError } from "./authorize";
 import { claimsRequestParameterSchema } from "./claims-request";
 import { assertValidAssertionSigningAlgorithms } from "./client-jwks";
 import { consentEndpoint } from "./consent";
@@ -49,6 +45,7 @@ import { createOAuthEndpoint } from "./oauth-endpoint";
 import * as oauthClientEndpoints from "./oauthClient";
 import * as oauthConsentEndpoints from "./oauthConsent";
 import * as oauthResourceEndpoints from "./oauthResource";
+import { getPostLoginQuery } from "./post-login-query";
 import { registerEndpoint } from "./register";
 import {
 	extractRepeatedResourceFromForm,

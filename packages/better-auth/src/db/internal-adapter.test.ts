@@ -37,6 +37,9 @@ import type {
 } from "../types";
 import { getMigrations } from "./get-migration";
 
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+ */
 it("tracks a newly assigned authentication time separately from copied session timestamps", async () => {
 	const { auth, testUser } = await getTestInstance();
 	const { internalAdapter } = await auth.$context;

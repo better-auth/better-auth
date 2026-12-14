@@ -965,7 +965,7 @@ describe("operator-configured origins", () => {
 		},
 	);
 
-	it("includes static trustedOrigins added during plugin init in configuredTrustedOrigins", async () => {
+	it("includes static plugin origins and excludes request-only origins from configured authority", async () => {
 		const { auth } = await getTestInstance({
 			baseURL: "https://app.example",
 			trustedOrigins: () => ["https://dynamic.example"],
@@ -982,9 +982,6 @@ describe("operator-configured origins", () => {
 		});
 
 		const ctx = await auth.$context;
-		expect(ctx.configuredTrustedOrigins).toContain(
-			"https://plugin-configured.example",
-		);
 		expect(
 			ctx.isConfiguredTrustedOrigin("https://plugin-configured.example"),
 		).toBe(true);

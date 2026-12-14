@@ -68,7 +68,7 @@ A string uses the plugin defaults. An object sets per-resource policy:
 | `allowedScopes`                 | Requested scopes are narrowed to this list. If none remain, the request fails with `invalid_scope`.                                   |
 | `accessTokenTtl`                | Access token lifetime in seconds. Defaults to `accessTokenExpiresIn`.                                                                 |
 | `refreshTokenTtl`               | Refresh token lifetime in seconds. Defaults to `refreshTokenExpiresIn`.                                                               |
-| `signingAlgorithm`              | JWS algorithm for this resource's access tokens. Defaults to the JWT plugin's latest key.                                             |
+| `signingAlgorithm`              | JWS algorithm for this resource's access tokens. Defaults to the JWT plugin's primary algorithm.                                      |
 | `signingKeyId`                  | Key ID for this resource's access tokens. Rotation preserves a pinned key without an expiry. An expiring key stops signing at expiry. |
 | `customClaims`                  | Claims added to every access token for this resource. Reserved JWT claims are stripped.                                               |
 | `dpopBoundAccessTokensRequired` | Issue only [DPoP](#dpop)-bound tokens for this resource.                                                                              |

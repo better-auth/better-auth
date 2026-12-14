@@ -1560,9 +1560,6 @@ describe("seat-based billing", () => {
 			);
 
 			webhookMock.mockResolvedValue(mockUpdateEvent);
-			stripeMock.subscriptions.retrieve.mockResolvedValueOnce(
-				mockUpdateEvent.data.object,
-			);
 
 			const response = await auth.handler(
 				new Request("http://localhost:3000/api/auth/stripe/webhook", {

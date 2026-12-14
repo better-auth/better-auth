@@ -2,9 +2,12 @@ import type { BetterAuthOptions } from "@better-auth/core";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
-import { getPostLoginQuery } from "./authorize";
 import { oauthProvider } from "./oauth";
+import { getPostLoginQuery } from "./post-login-query";
 
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+ */
 describe("post-login authorization query", () => {
 	const now = new Date("2026-01-01T10:00:00Z");
 	const earlier = new Date(now.getTime() - 60_000);
@@ -73,6 +76,9 @@ describe("post-login authorization query", () => {
 	});
 });
 
+/**
+ * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
+ */
 it("distinguishes a renewed session cookie from a sign-in on the same server", async () => {
 	const oldSecret = {
 		version: 1,

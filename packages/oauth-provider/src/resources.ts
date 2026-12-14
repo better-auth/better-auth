@@ -1,7 +1,7 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
-import { getCurrentAdapter } from "@better-auth/core/context";
 import { chunkArray } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
+import { hasOAuthResourcePin } from "@better-auth/core/oauth2/internal";
 import { APIError } from "better-auth/api";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type {
@@ -1107,13 +1107,11 @@ export async function isKeyPinnedByOAuthResource(
 ): Promise<boolean> {
 	try {
 		await seedResourcesOnce(ctx.context, opts);
-		const adapter = await getCurrentAdapter(ctx.context.adapter);
-		const row = await adapter.findOne<{ id: string }>({
-			model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
-			where: [{ field: "signingKeyId", value: keyId }],
-			select: ["id"],
-		});
-		return row !== null;
+		return await hasOAuthResourcePin(
+			ctx,
+			keyId,
+			opts.schema?.oauthResource?.modelName,
+		);
 	} catch (error) {
 		if (isMissingTableError(error)) {
 			return collectResourceInputs(opts).some(

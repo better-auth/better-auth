@@ -4,17 +4,22 @@ import type {
 } from "@better-auth/core";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
-import type { PasskeyOptions } from "./types";
+import type { PasskeyPluginOptions } from "./types";
 
-function getRpID(options: PasskeyOptions, baseURL?: string | undefined) {
+function getRpID(options: PasskeyPluginOptions, baseURL?: string | undefined) {
 	return (
 		(typeof options.rpID === "string" && options.rpID) ||
 		(baseURL ? new URL(baseURL).hostname : "localhost") // default rpID
 	);
 }
 
+export const getBaseURLString = (ctx: GenericEndpointContext) =>
+	typeof ctx.context.options.baseURL === "string"
+		? ctx.context.options.baseURL
+		: undefined;
+
 const isAllowedRPID = (
-	options: PasskeyOptions,
+	options: PasskeyPluginOptions,
 	rpID: string | undefined,
 ): rpID is string => !!rpID && !!options.allowedRPIDs?.includes(rpID);
 
@@ -23,7 +28,7 @@ const isAllowedRPID = (
  * a value that `allowedRPIDs` does not list.
  */
 export async function resolveRPID(
-	options: PasskeyOptions,
+	options: PasskeyPluginOptions,
 	ctx: GenericEndpointContext,
 	baseURL: string | undefined,
 ): Promise<string | null> {
@@ -41,7 +46,7 @@ export async function resolveRPID(
  * `rpID` is resolved again.
  */
 function getIssuedRPID(
-	options: PasskeyOptions,
+	options: PasskeyPluginOptions,
 	baseURL: string | undefined,
 	storedRPID: string | undefined,
 ): string | null {
@@ -58,11 +63,11 @@ function getIssuedRPID(
  * verifier skips the RP ID check for an empty value.
  */
 export function getExpectedRPID(
-	options: PasskeyOptions,
-	baseURL: string | undefined,
+	options: PasskeyPluginOptions,
+	ctx: GenericEndpointContext,
 	storedRPID: string | undefined,
 ): string | string[] | null {
-	const issuedRPID = getIssuedRPID(options, baseURL, storedRPID);
+	const issuedRPID = getIssuedRPID(options, getBaseURLString(ctx), storedRPID);
 	const { expectedRPID } = options;
 	if (!issuedRPID || expectedRPID === undefined) {
 		return issuedRPID;
@@ -88,7 +93,7 @@ export function getExpectedRPID(
  * @see https://www.w3.org/TR/webauthn-3/#sctn-validating-origin
  */
 export function getExpectedOrigins(
-	options: PasskeyOptions,
+	options: PasskeyPluginOptions,
 	ctx: GenericEndpointContext,
 	clientDataJSON: unknown,
 ): string[] | null {
@@ -178,7 +183,7 @@ function matchesFixedWildcard(pattern: string, target: string) {
 }
 
 function isWildcardCoveringRpID(
-	options: PasskeyOptions,
+	options: PasskeyPluginOptions,
 	ctx: GenericEndpointContext,
 ) {
 	if (
@@ -197,12 +202,8 @@ function isWildcardCoveringRpID(
 	if (options.rpID || options.expectedRPID || options.allowedRPIDs) {
 		return false;
 	}
-	const baseURLString =
-		typeof ctx.context.options.baseURL === "string"
-			? ctx.context.options.baseURL
-			: undefined;
 	return wildcardHostCoversRpID(
-		{ rpID: getRpID(options, baseURLString) },
+		{ rpID: getRpID(options, getBaseURLString(ctx)) },
 		ctx.context.passkeyDynamicBaseURL as BetterAuthOptions["baseURL"],
 	);
 }
@@ -215,7 +216,7 @@ function isWildcardCoveringRpID(
  * `allowedRPIDs`, which bounds what an `rpID` function returns.
  */
 export function wildcardHostCoversRpID(
-	options: Pick<PasskeyOptions, "rpID" | "expectedRPID" | "allowedRPIDs">,
+	options: Pick<PasskeyPluginOptions, "rpID" | "expectedRPID" | "allowedRPIDs">,
 	baseURL: BetterAuthOptions["baseURL"],
 ) {
 	if (!baseURL || typeof baseURL !== "object") {

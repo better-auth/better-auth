@@ -84,7 +84,7 @@ export const createBetterAuth = <Options extends BetterAuthOptions>(
 				trustOptions = handlerCtx.options;
 			}
 
-			const { trustedOrigins, configuredTrustedOrigins } =
+			const { trustedOrigins, isConfiguredTrustedOrigin } =
 				await getTrustedOrigins(
 					ctx.baseURLSource === "inferred"
 						? { ...ctx.options, baseURL: undefined }
@@ -92,7 +92,7 @@ export const createBetterAuth = <Options extends BetterAuthOptions>(
 					request,
 				);
 			handlerCtx.trustedOrigins = trustedOrigins;
-			handlerCtx.configuredTrustedOrigins = configuredTrustedOrigins;
+			handlerCtx.isConfiguredTrustedOrigin = isConfiguredTrustedOrigin;
 			if (handlerCtx.baseURLSource === "inferred") {
 				handlerCtx.trustedOrigins.unshift(new URL(handlerCtx.baseURL).origin);
 			}

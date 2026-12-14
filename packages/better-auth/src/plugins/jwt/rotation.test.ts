@@ -1240,6 +1240,9 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 		expect(second.keys.length).toBe(MAX_PUBLISHED_KEYS);
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+	 */
 	it("keeps pre-burst grace keys verifiable across concurrent rotation bursts and coalesces within a single request", async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-06-01T00:00:00Z"));
@@ -1305,6 +1308,9 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 		}
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+	 */
 	it("handles concurrent empty-table /jwks bootstrap calls safely and coalesces within a single request", async () => {
 		const { auth } = await getTestInstance({
 			plugins: [
@@ -1327,6 +1333,9 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 		expect(kids.size).toBe(1);
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+	 */
 	it("re-checks after key generation and reuses a concurrently persisted key without inserting a duplicate", async () => {
 		const { auth: seedAuth } = await getTestInstance({
 			plugins: [jwt()],
@@ -1380,6 +1389,9 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 		expect(createJwkSpy).not.toHaveBeenCalled();
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+	 */
 	it("retains active grace-period verification keys in /jwks when live burst rows exceed MAX_PUBLISHED_KEYS", async () => {
 		const jwtOptions = {
 			jwks: {

@@ -26,20 +26,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function resolvePositiveSafeInteger(
-	value: unknown,
-	defaultValue: number,
-	optionName: keyof SCIMPatchOptions,
-): number {
-	if (value === undefined) return defaultValue;
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-		throw new BetterAuthError(
-			`SCIM patch.${optionName} must be a positive integer.`,
-		);
-	}
-	return value;
-}
-
 export function resolveSCIMPatchOptions(
 	options?: SCIMPatchOptions,
 ): ResolvedSCIMPatchOptions {
@@ -47,27 +33,25 @@ export function resolveSCIMPatchOptions(
 	if (!isRecord(options)) {
 		throw new BetterAuthError("SCIM patch options must be an object.");
 	}
+	const limit = (name: keyof SCIMPatchOptions): number => {
+		const value = options[name];
+		if (value === undefined) return DEFAULT_SCIM_PATCH_OPTIONS[name];
+		if (
+			typeof value !== "number" ||
+			!Number.isSafeInteger(value) ||
+			value < 1
+		) {
+			throw new BetterAuthError(
+				`SCIM patch.${name} must be a positive integer.`,
+			);
+		}
+		return value;
+	};
 	return {
-		maxDocumentBytes: resolvePositiveSafeInteger(
-			options.maxDocumentBytes,
-			DEFAULT_SCIM_PATCH_OPTIONS.maxDocumentBytes,
-			"maxDocumentBytes",
-		),
-		maxOperations: resolvePositiveSafeInteger(
-			options.maxOperations,
-			DEFAULT_SCIM_PATCH_OPTIONS.maxOperations,
-			"maxOperations",
-		),
-		maxTargets: resolvePositiveSafeInteger(
-			options.maxTargets,
-			DEFAULT_SCIM_PATCH_OPTIONS.maxTargets,
-			"maxTargets",
-		),
-		maxPathLength: resolvePositiveSafeInteger(
-			options.maxPathLength,
-			DEFAULT_SCIM_PATCH_OPTIONS.maxPathLength,
-			"maxPathLength",
-		),
+		maxDocumentBytes: limit("maxDocumentBytes"),
+		maxOperations: limit("maxOperations"),
+		maxTargets: limit("maxTargets"),
+		maxPathLength: limit("maxPathLength"),
 	};
 }
 
@@ -96,10 +80,9 @@ export async function readBoundedSCIMRequestBody(
 	const contentLength = parseContentLength(
 		request.headers.get("content-length"),
 	);
+	// Stop reading at the limit. Cancelling the body can close the Node
+	// request socket before the SCIM 413 response is written.
 	if (contentLength !== undefined && contentLength > maxBytes) {
-		if (request.body) {
-			await request.body.cancel().catch(() => {});
-		}
 		throw payloadTooLargeError(maxBytes);
 	}
 
@@ -121,7 +104,6 @@ export async function readBoundedSCIMRequestBody(
 			if (!value || value.byteLength === 0) continue;
 			totalBytes += value.byteLength;
 			if (totalBytes > maxBytes) {
-				await reader.cancel().catch(() => {});
 				throw payloadTooLargeError(maxBytes);
 			}
 			chunks.push(value);
@@ -356,24 +338,96 @@ export function createSCIMPatchBudget(
 						scimType: "invalidValue",
 					});
 				}
-				const nextDepth = frame.depth + 1;
-				if (Array.isArray(current)) {
-					if (visitedNodes + stack.length + current.length > maxVisitedNodes) {
-						throwTooManyValueEntries();
-					}
-					for (let index = current.length - 1; index >= 0; index--) {
-						stack.push({ value: current[index], depth: nextDepth });
-					}
-				} else {
-					const values = Object.values(current);
-					if (visitedNodes + stack.length + values.length > maxVisitedNodes) {
-						throwTooManyValueEntries();
-					}
-					for (let index = values.length - 1; index >= 0; index--) {
-						stack.push({ value: values[index], depth: nextDepth });
-					}
+				const values: unknown[] = Array.isArray(current)
+					? current
+					: Object.values(current);
+				if (visitedNodes + stack.length + values.length > maxVisitedNodes) {
+					throwTooManyValueEntries();
+				}
+				for (let index = values.length - 1; index >= 0; index--) {
+					stack.push({ value: values[index], depth: frame.depth + 1 });
 				}
 			}
 		},
 	};
+}
+
+/**
+ * Enforce PATCH aggregate bounds across `Operations` in one linear pass and
+ * return `body` itself when no operation value changes.
+ */
+export function prepareSCIMPatchBody(
+	body: unknown,
+	limits: ResolvedSCIMPatchOptions,
+	prepareOperation: (operation: {
+		trimmedPath: string | undefined;
+		value: unknown;
+		budget: SCIMPatchBudget;
+	}) => unknown,
+): unknown {
+	if (!isRecord(body) || !Array.isArray(body.Operations)) return body;
+	const budget = createSCIMPatchBudget(limits);
+	budget.checkOperationsCount(body.Operations.length);
+
+	let changed = false;
+	const normalizedOperations: unknown[] = [];
+
+	for (const operation of body.Operations) {
+		if (
+			!isRecord(operation) ||
+			(operation.path !== undefined && typeof operation.path !== "string")
+		) {
+			budget.chargeTargets(1);
+			normalizedOperations.push(operation);
+			continue;
+		}
+
+		const rawPath = operation.path;
+		if (rawPath !== undefined) {
+			budget.checkPathLength(rawPath);
+		}
+
+		const nextValue = prepareOperation({
+			trimmedPath: rawPath?.trim(),
+			value: operation.value,
+			budget,
+		});
+		if (nextValue !== operation.value) {
+			changed = true;
+			normalizedOperations.push({ ...operation, value: nextValue });
+		} else {
+			normalizedOperations.push(operation);
+		}
+	}
+
+	return changed ? { ...body, Operations: normalizedOperations } : body;
+}
+
+/**
+ * Validate value depth, entry key lengths, and target counts for a pathless
+ * PATCH operation value. Returns true when `value` is a record eligible for
+ * attribute canonicalization.
+ */
+export function inspectPathlessSCIMPatchValue(
+	value: unknown,
+	budget: SCIMPatchBudget,
+	countEntryTargets: (entryValue: unknown, key: string) => number,
+): value is Record<string, unknown> {
+	if (value !== undefined) {
+		budget.inspectValue(value);
+	}
+	if (!isRecord(value)) {
+		budget.chargeTargets(1);
+		return false;
+	}
+	const entries = Object.entries(value);
+	if (entries.length === 0) {
+		budget.chargeTargets(1);
+		return true;
+	}
+	for (const [key, entryValue] of entries) {
+		budget.checkPathLength(key);
+		budget.chargeTargets(countEntryTargets(entryValue, key));
+	}
+	return true;
 }
