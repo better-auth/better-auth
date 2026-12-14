@@ -529,7 +529,7 @@ export async function checkOAuthClient(
 		throw new APIError("BAD_REQUEST", {
 			error: "invalid_redirect_uri",
 			error_description:
-				"Redirect URIs are required for authorization_code and implicit grant types",
+				"Redirect URIs are required for the authorization_code grant type",
 		});
 	}
 
