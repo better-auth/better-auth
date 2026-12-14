@@ -9,7 +9,6 @@ import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { base64Url } from "@better-auth/utils/base64";
 import type { BetterAuthPlugin } from "better-auth";
-import { getSignedCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
 import * as z from "zod";
 import { ELECTRON_ERROR_CODES } from "./error-codes";
@@ -118,9 +117,9 @@ export const electron = (options?: ElectronOptions | undefined) => {
 				{
 					matcher: (ctx) => !hookMatcher(ctx),
 					handler: createAuthMiddleware(async (ctx) => {
-						const transferCookie = await getSignedCookie(
-							ctx,
+						const transferCookie = await ctx.getSignedCookie(
 							`${opts.cookiePrefix}.transfer_token`,
+							ctx.context.secret,
 						);
 						if (!ctx.context.newSession?.session || !transferCookie) {
 							return;
@@ -171,7 +170,10 @@ export const electron = (options?: ElectronOptions | undefined) => {
 							return;
 						}
 
-						const transferCookie = await getSignedCookie(ctx, cookie.name);
+						const transferCookie = await ctx.getSignedCookie(
+							cookie.name,
+							ctx.context.secret,
+						);
 						ctx.setCookie(cookie.name, "", {
 							...cookie.attributes,
 							maxAge: 0,

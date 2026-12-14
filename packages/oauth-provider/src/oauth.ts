@@ -655,7 +655,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						const query = ctx.body.oauth_query;
 						const isValid = await verifyOAuthQueryParams(
 							query,
-							ctx.context.secretConfig,
+							ctx.context.secret,
 						);
 						if (!isValid) {
 							throw new APIError("BAD_REQUEST", {
