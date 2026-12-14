@@ -8,6 +8,8 @@ import type {
 import { betterAuth } from "better-auth";
 import type { MemoryDB } from "better-auth/adapters/memory";
 import { memoryAdapter } from "better-auth/adapters/memory";
+import { toNodeHandler } from "better-auth/node";
+import { createHttpTestServer } from "better-auth/test";
 import { describe, expect, it, vi } from "vitest";
 import { scim } from ".";
 import { normalizeSCIMUserEntraCompatibilityRequestBody } from "./active-normalization";
@@ -24,6 +26,11 @@ const SCIM_ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error";
 const SCIM_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User";
 const SCIM_GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const SCIM_PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+
+const RW_HEADERS = {
+	authorization: "Bearer rw-token",
+	"content-type": SCIM_MEDIA_TYPE,
+};
 
 interface SCIMTestData extends MemoryDB {
 	user: User[];
@@ -351,6 +358,39 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 		expect(verifyBearerToken).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["declared", "chunked"])(
+		"returns a SCIM 413 for an oversized %s body and serves the next request",
+		async (transfer) => {
+			const { auth } = createAuth({ patch: { maxDocumentBytes: 32 } });
+			const server = await createHttpTestServer();
+			try {
+				server.setRequestHandler(toNodeHandler(auth.handler));
+				const body =
+					JSON.stringify({ schemas: [SCIM_PATCH_SCHEMA], Operations: [] }) +
+					" ".repeat(1_048_576);
+				const usersURL = `${server.url}/api/auth/scim/v2/Users`;
+				const response = await fetch(`${usersURL}/example`, {
+					method: "PATCH",
+					headers: RW_HEADERS,
+					body: transfer === "declared" ? body : new Blob([body]).stream(),
+					duplex: "half",
+				} as RequestInit);
+				const error = await expectSCIMError(response, 413);
+				expect(error.detail).toContain("32 bytes");
+				expect(response.headers.get("connection")).toBe("keep-alive");
+				// Fetch can alternate between two pooled connections.
+				for (let i = 0; i < 2; i++) {
+					const next = await fetch(usersURL, { headers: RW_HEADERS });
+					expect(next.status).toBe(200);
+					expect(await next.json()).toMatchObject({ totalResults: 0 });
+				}
+			} finally {
+				server.server.closeAllConnections();
+				await server.close();
+			}
+		},
+	);
+
 	it("enforces configurable maxDocumentBytes on declared Content-Length, chunked HTTP streams, and direct calls", async () => {
 		const exactBody = JSON.stringify({
 			schemas: [SCIM_PATCH_SCHEMA],
@@ -393,7 +433,7 @@ describe("SCIM PATCH bounds, early authentication, and linear processing", () =>
 		await expectSCIMError(await auth.handler(declared.request), 413);
 		expect(declared.getChunksRead()).toBe(0);
 
-		// Oversized chunked stream cancels as soon as cumulative bytes exceed maxDocumentBytes.
+		// Stop reading as soon as the chunked body exceeds maxDocumentBytes.
 		const chunked = createTrackedBodyRequest(
 			patchUrl,
 			"PATCH",

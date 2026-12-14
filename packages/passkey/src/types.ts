@@ -39,14 +39,6 @@ export type PasskeyExtensionsResolver =
 			ctx: GenericEndpointContext;
 	  }) => Awaitable<AuthenticationExtensionsClientInputs | undefined>);
 
-/**
- * Chooses the RP ID for one options request, for example from a header the
- * client sends. `allowedRPIDs` must list every value it returns.
- */
-export type PasskeyRPIDResolver = (args: {
-	ctx: GenericEndpointContext;
-}) => Awaitable<string>;
-
 export interface PasskeyRegistrationOptions {
 	/**
 	 * COSE algorithms to offer for new credentials, most preferred first.
@@ -153,7 +145,16 @@ export interface PasskeyAuthenticationOptions {
 		| undefined;
 }
 
-export interface PasskeyStepUpOptions {
+type AuthorizeFirstPasskey = (args: {
+	ctx: GenericEndpointContext;
+	user: PasskeyRegistrationUser;
+	/**
+	 * The `context` passed to `passkey.addPasskey`, if any.
+	 */
+	context: string | null;
+}) => Awaitable<boolean>;
+
+interface PasskeyStepUpSettings {
 	/**
 	 * Let signed-in users confirm actions with a passkey. Requires
 	 * `authorizeFirstPasskey`. A user who already has a passkey must confirm
@@ -189,16 +190,7 @@ export interface PasskeyStepUpOptions {
 	 * Return `true` unconditionally to accept that a session younger than
 	 * `session.freshAge` can add the first passkey.
 	 */
-	authorizeFirstPasskey?:
-		| ((args: {
-				ctx: GenericEndpointContext;
-				user: PasskeyRegistrationUser;
-				/**
-				 * The `context` passed to `passkey.addPasskey`, if any.
-				 */
-				context: string | null;
-		  }) => Awaitable<boolean>)
-		| undefined;
+	authorizeFirstPasskey?: AuthorizeFirstPasskey | undefined;
 	/**
 	 * User verification (biometric or PIN) to request and enforce when a
 	 * signed-in user confirms an action with a passkey. With `"preferred"` or
@@ -232,20 +224,25 @@ export interface PasskeyStepUpOptions {
 		| undefined;
 }
 
+type PasskeyStepUpOptions = PasskeyStepUpSettings &
+	(
+		| { enabled: true; authorizeFirstPasskey: AuthorizeFirstPasskey }
+		| { enabled?: false | undefined }
+	);
+
 export interface PasskeyOptions {
 	/**
 	 * A unique identifier for your website. 'localhost' is okay for
 	 * local dev
 	 *
-	 * Pass a function to choose it for each options request, for example when
-	 * one server serves a website and a Chrome extension. `allowedRPIDs` must
-	 * list every value it returns. The chosen RP ID is stored with the
-	 * challenge, so the verify request cannot choose another one, and
-	 * verification checks it unless `expectedRPID` is set.
+	 * To choose it for each options request, pass `passkey()` a function as
+	 * `rpID` together with `allowedRPIDs`.
 	 *
 	 * @default the hostname of `baseURL`, or "localhost"
 	 */
-	rpID?: string | PasskeyRPIDResolver | undefined;
+	rpID?: string | undefined;
+	/** Only a per-request `rpID` function accepts an allowlist. */
+	allowedRPIDs?: undefined;
 	/**
 	 * The RP ID, or list of RP IDs, that a registration or authentication
 	 * response may be bound to. Set it when the RP ID hash in the
@@ -258,16 +255,6 @@ export interface PasskeyOptions {
 	 * @default the `rpID` sent in the options
 	 */
 	expectedRPID?: string | readonly string[] | undefined;
-	/**
-	 * Every RP ID that an `rpID` function may return. Required with an `rpID`
-	 * function; without one, setting it throws when the plugin is created.
-	 * The plugin rejects an options request when the function returns a value
-	 * this list does not include, and a verification when the list no longer
-	 * includes the RP ID stored with the challenge. To accept responses bound
-	 * to other RP IDs, use `expectedRPID`. An empty list, or an entry that is
-	 * empty or only whitespace, throws when the plugin is created.
-	 */
-	allowedRPIDs?: readonly string[] | undefined;
 	/**
 	 * Human-readable title for your website
 	 *
@@ -322,6 +309,31 @@ export interface PasskeyOptions {
 	 */
 	stepUp?: PasskeyStepUpOptions | undefined;
 }
+
+/** Passkey settings that choose a relying party per request. */
+export interface DynamicPasskeyOptions
+	extends Omit<PasskeyOptions, "rpID" | "allowedRPIDs"> {
+	/**
+	 * Chooses the RP ID for each options request, for example from a
+	 * header the client sends, when one server serves a website and a
+	 * Chrome extension. The chosen RP ID is stored with the challenge, so
+	 * the verify request cannot choose another one, and verification
+	 * checks it unless `expectedRPID` is set.
+	 */
+	rpID: (args: { ctx: GenericEndpointContext }) => Awaitable<string>;
+	/**
+	 * Every RP ID that the `rpID` function may return. The plugin rejects
+	 * an options request when the function returns a value this list does
+	 * not include, and a verification when the list no longer includes
+	 * the RP ID stored with the challenge. To accept responses bound to
+	 * other RP IDs, use `expectedRPID`. An empty list, or an entry that is
+	 * empty or only whitespace, throws when the plugin is created.
+	 */
+	allowedRPIDs: readonly string[];
+}
+
+/** @internal */
+export type PasskeyPluginOptions = PasskeyOptions | DynamicPasskeyOptions;
 
 export type Passkey = {
 	id: string;

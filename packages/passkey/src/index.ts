@@ -17,14 +17,19 @@ import {
 	verifyPasskeyStepUp,
 } from "./routes";
 import { schema } from "./schema";
-import type { Passkey, PasskeyOptions } from "./types";
+import type {
+	DynamicPasskeyOptions,
+	Passkey,
+	PasskeyOptions,
+	PasskeyPluginOptions,
+} from "./types";
 import { wildcardHostCoversRpID } from "./utils";
 import { PACKAGE_VERSION } from "./version";
 
 declare module "@better-auth/core" {
 	interface BetterAuthPluginRegistry<AuthOptions, Options> {
 		passkey: {
-			creator: typeof passkey;
+			creator: typeof createPasskey;
 		};
 	}
 }
@@ -61,7 +66,7 @@ function assertSupportedAlgorithmIDs(ids: readonly number[] | undefined) {
 	}
 }
 
-function assertRPIDOptions(options: PasskeyOptions | undefined) {
+function assertRPIDOptions(options: PasskeyPluginOptions | undefined) {
 	const { rpID, expectedRPID, allowedRPIDs } = options ?? {};
 	const isRPID = (value: unknown) =>
 		typeof value === "string" && !!value.trim();
@@ -94,7 +99,32 @@ function assertRPIDOptions(options: PasskeyOptions | undefined) {
 	}
 }
 
-export const passkey = (options?: PasskeyOptions | undefined) => {
+type ConfiguredPasskey<O> = Omit<
+	ReturnType<typeof createPasskey>,
+	"options"
+> & {
+	options: O;
+};
+
+/** Enable passkey registration, authentication, and optional action confirmation. */
+export function passkey(
+	options: PasskeyOptions | undefined,
+): ConfiguredPasskey<PasskeyOptions | undefined>;
+export function passkey(
+	options: DynamicPasskeyOptions,
+): ConfiguredPasskey<DynamicPasskeyOptions>;
+export function passkey(
+	options: PasskeyPluginOptions | undefined,
+): ReturnType<typeof createPasskey>;
+// Parameters and ReturnType use the last overload. Keep the 1.7 static contract.
+export function passkey(
+	options?: PasskeyOptions,
+): ConfiguredPasskey<PasskeyOptions | undefined>;
+export function passkey(options?: PasskeyPluginOptions) {
+	return createPasskey(options);
+}
+
+function createPasskey(options?: PasskeyPluginOptions) {
 	assertSupportedAlgorithmIDs(options?.registration?.supportedAlgorithmIDs);
 	assertRPIDOptions(options);
 	if (
@@ -127,7 +157,7 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 							? ctx.options.baseURL
 							: undefined,
 					passkeyWildcardCoversRpID: wildcardHostCoversRpID(
-						opts,
+						options ?? {},
 						ctx.options.baseURL,
 					),
 				},
@@ -156,6 +186,6 @@ export const passkey = (options?: PasskeyOptions | undefined) => {
 		$ERROR_CODES: PASSKEY_ERROR_CODES,
 		options,
 	} satisfies BetterAuthPlugin;
-};
+}
 
-export type { Passkey, PasskeyOptions };
+export type { DynamicPasskeyOptions, Passkey, PasskeyOptions };

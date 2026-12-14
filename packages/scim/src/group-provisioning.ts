@@ -33,6 +33,8 @@ import type { ResolvedSCIMPatchOptions } from "./patch-limits";
 import {
 	createSCIMPatchBudget,
 	DEFAULT_SCIM_PATCH_OPTIONS,
+	inspectPathlessSCIMPatchValue,
+	prepareSCIMPatchBody,
 } from "./patch-limits";
 import { GROUP_MEMBER_NAME_TABLE, parseSCIMGroupPatchPath } from "./patch-path";
 import type { SCIMGroup, SCIMGroupMember, SCIMUser } from "./persistence";
@@ -270,6 +272,10 @@ function readPatchMemberIds(value: unknown): string[] {
 	return normalizeGroupMemberIds(members);
 }
 
+function countGroupPatchTargets(value: unknown): number {
+	return Array.isArray(value) ? Math.max(1, value.length) : 1;
+}
+
 /**
  * Enforce Group PATCH aggregate bounds (operation count, path length, target
  * count, value depth) and optionally canonicalize attribute names in a single
@@ -280,90 +286,36 @@ export function prepareSCIMGroupPatchBody(
 	limits: ResolvedSCIMPatchOptions,
 	options: { canonicalize: boolean },
 ): unknown {
-	if (!isRecord(body) || !Array.isArray(body.Operations)) return body;
-	const budget = createSCIMPatchBudget(limits);
-	budget.checkOperationsCount(body.Operations.length);
-
-	let changed = false;
-	const normalizedOperations: unknown[] = [];
-
-	for (const operation of body.Operations) {
-		if (!isRecord(operation)) {
-			budget.chargeTargets(1);
-			normalizedOperations.push(operation);
-			continue;
-		}
-		if (operation.path !== undefined && typeof operation.path !== "string") {
-			budget.chargeTargets(1);
-			normalizedOperations.push(operation);
-			continue;
-		}
-
-		const rawPath = operation.path;
-		if (rawPath !== undefined) {
-			budget.checkPathLength(rawPath);
-		}
-		const trimmedPath = rawPath?.trim();
-
-		if (trimmedPath) {
-			const parsed = parseSCIMGroupPatchPath(trimmedPath, limits.maxPathLength);
-			budget.chargeTargets(
-				Array.isArray(operation.value)
-					? Math.max(1, operation.value.length)
-					: 1,
-			);
-			if (operation.value !== undefined) {
-				budget.inspectValue(operation.value);
-			}
-			const nextValue =
-				options.canonicalize && parsed.ok && parsed.target.kind === "members"
+	return prepareSCIMPatchBody(
+		body,
+		limits,
+		({ trimmedPath, value, budget }) => {
+			if (trimmedPath) {
+				budget.chargeTargets(countGroupPatchTargets(value));
+				if (value !== undefined) {
+					budget.inspectValue(value);
+				}
+				if (!options.canonicalize) return value;
+				const parsed = parseSCIMGroupPatchPath(
+					trimmedPath,
+					limits.maxPathLength,
+				);
+				return parsed.ok && parsed.target.kind === "members"
 					? canonicalizeSCIMAttributeNamesWithTable(
-							operation.value,
+							value,
 							GROUP_MEMBER_NAME_TABLE,
 						)
-					: operation.value;
-			if (nextValue !== operation.value) {
-				changed = true;
-				normalizedOperations.push({ ...operation, value: nextValue });
-			} else {
-				normalizedOperations.push(operation);
+					: value;
 			}
-			continue;
-		}
-
-		if (operation.value !== undefined) {
-			budget.inspectValue(operation.value);
-		}
-		if (!isRecord(operation.value)) {
-			budget.chargeTargets(1);
-			normalizedOperations.push(operation);
-			continue;
-		}
-
-		const entries = Object.entries(operation.value);
-		if (entries.length === 0) {
-			budget.chargeTargets(1);
-		} else {
-			for (const [key, entryValue] of entries) {
-				budget.checkPathLength(key);
-				budget.chargeTargets(
-					Array.isArray(entryValue) ? Math.max(1, entryValue.length) : 1,
-				);
+			if (
+				inspectPathlessSCIMPatchValue(value, budget, countGroupPatchTargets) &&
+				options.canonicalize
+			) {
+				return canonicalizeSCIMResourceAttributeNames("Group", value);
 			}
-		}
-
-		const nextValue = options.canonicalize
-			? canonicalizeSCIMResourceAttributeNames("Group", operation.value)
-			: operation.value;
-		if (nextValue !== operation.value) {
-			changed = true;
-			normalizedOperations.push({ ...operation, value: nextValue });
-		} else {
-			normalizedOperations.push(operation);
-		}
-	}
-
-	return changed ? { ...body, Operations: normalizedOperations } : body;
+			return value;
+		},
+	);
 }
 
 function resolveSCIMGroupPatchValueTarget(

@@ -1,4 +1,3 @@
-import type { SecondaryStorage } from "@better-auth/core/db";
 import {
 	afterEach,
 	beforeEach,
@@ -9,6 +8,12 @@ import {
 	vi,
 } from "vitest";
 import { prismaAdapter } from "../../adapters/prisma-adapter";
+import {
+	createGate,
+	createSecondaryStorage,
+	verificationStorageOptions,
+	verificationStorages,
+} from "../../test-utils/fixtures/verification";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { bearer } from "../bearer";
 import { emailOTP } from "../email-otp";
@@ -2483,27 +2488,8 @@ describe("phone-number verification rows", () => {
 	it("accepts the newest code sent while a wrong guess is checked in secondary storage", async () => {
 		const number = "+15550000006";
 		const codes: string[] = [];
-		const values = new Map<string, string>();
 		let sendDuringCheck = false;
-		const secondaryStorage: SecondaryStorage = {
-			get: (key) => values.get(key) ?? null,
-			getAndDelete: (key) => {
-				const value = values.get(key) ?? null;
-				values.delete(key);
-				return value;
-			},
-			increment: (key) => {
-				const value = Number(values.get(key) ?? 0) + 1;
-				values.set(key, String(value));
-				return value;
-			},
-			set: (key, value) => {
-				values.set(key, value);
-			},
-			delete: (key) => {
-				values.delete(key);
-			},
-		};
+		const secondaryStorage = createSecondaryStorage();
 		const { client, auth } = await getTestInstance(
 			{
 				secondaryStorage,
@@ -2568,25 +2554,7 @@ describe("phone-number verification rows", () => {
 		const number = "+15550000007";
 		const values = new Map<string, string>();
 		let otp = "";
-		const secondaryStorage: SecondaryStorage = {
-			get: (key) => values.get(key) ?? null,
-			getAndDelete: (key) => {
-				const value = values.get(key) ?? null;
-				values.delete(key);
-				return value;
-			},
-			increment: (key) => {
-				const value = Number(values.get(key) ?? 0) + 1;
-				values.set(key, String(value));
-				return value;
-			},
-			set: (key, value) => {
-				values.set(key, value);
-			},
-			delete: (key) => {
-				values.delete(key);
-			},
-		};
+		const secondaryStorage = createSecondaryStorage(values);
 		const { auth } = await getTestInstance(
 			{
 				database: prismaAdapter({ $transaction: vi.fn() } as never, {
@@ -2981,19 +2949,11 @@ describe("phone-number storeOTP", () => {
 		const number = "+15550001008";
 		const identifier = `phone-number-otp-${number}`;
 		const wrongGuess = "wrong-guess";
-		let releaseGuess: () => void = () => {};
-		const guessHeld = new Promise<void>((resolve) => {
-			releaseGuess = resolve;
-		});
-		let guessStarted: () => void = () => {};
-		const guessArrived = new Promise<void>((resolve) => {
-			guessStarted = resolve;
-		});
+		const gate = createGate();
 		const { client, sent, storedValue } = await setup({
 			async hash(otp) {
 				if (otp === wrongGuess) {
-					guessStarted();
-					await guessHeld;
+					await gate.hold();
 				}
 				return `custom:hash:${btoa(otp)}`;
 			},
@@ -3006,14 +2966,14 @@ describe("phone-number storeOTP", () => {
 			phoneNumber: number,
 			code: wrongGuess,
 		});
-		await guessArrived;
+		await gate.started;
 		await client.phoneNumber.sendOtp({ phoneNumber: number });
 		const used = await client.phoneNumber.verify({
 			phoneNumber: number,
 			code: sent[1]!,
 		});
 		expect(used.data?.status).toBe(true);
-		releaseGuess();
+		gate.release();
 
 		expect((await guess).error?.code).toBe("INVALID_OTP");
 		expect(await storedValue(identifier)).toBeUndefined();
@@ -3022,21 +2982,13 @@ describe("phone-number storeOTP", () => {
 	it("rejects a stale code without consuming a code reissued during its check", async () => {
 		const number = "+15550001009";
 		const identifier = `phone-number-otp-${number}`;
-		let releaseCheck: () => void = () => {};
-		const checkHeld = new Promise<void>((resolve) => {
-			releaseCheck = resolve;
-		});
-		let checkStarted: () => void = () => {};
-		const checkArrived = new Promise<void>((resolve) => {
-			checkStarted = resolve;
-		});
+		const gate = createGate();
 		let holdOnce = false;
 		const { client, sent, storedValue } = await setup({
 			async hash(otp) {
 				if (holdOnce) {
 					holdOnce = false;
-					checkStarted();
-					await checkHeld;
+					await gate.hold();
 				}
 				return `custom:hash:${btoa(otp)}`;
 			},
@@ -3049,13 +3001,13 @@ describe("phone-number storeOTP", () => {
 			phoneNumber: number,
 			code: firstCode,
 		});
-		await checkArrived;
+		await gate.started;
 		do {
 			await client.phoneNumber.sendOtp({ phoneNumber: number });
 		} while (sent.at(-1) === firstCode);
 		const reissuedCode = sent.at(-1)!;
 		const reissuedStored = await storedValue(identifier);
-		releaseCheck();
+		gate.release();
 
 		expect((await staleAttempt).error?.code).toBe("INVALID_OTP");
 		expect(await storedValue(identifier)).toBe(reissuedStored);
@@ -3135,37 +3087,7 @@ describe("phone-number storeOTP", () => {
  * @see https://github.com/better-auth/better-auth/issues/11105
  */
 describe("phone number OTP guessed while a newer code was sent", () => {
-	function createSecondaryStorage(): SecondaryStorage {
-		const values = new Map<string, string>();
-		return {
-			get: (key) => values.get(key) ?? null,
-			getAndDelete: (key) => {
-				const value = values.get(key) ?? null;
-				values.delete(key);
-				return value;
-			},
-			increment: (key) => {
-				const value = Number(values.get(key) ?? 0) + 1;
-				values.set(key, String(value));
-				return value;
-			},
-			set: (key, value) => {
-				values.set(key, value);
-			},
-			delete: (key) => {
-				values.delete(key);
-			},
-		};
-	}
-
-	it.for([
-		"database",
-		"database with custom ids",
-		"database with hashed identifiers",
-		"secondary",
-		"secondary with hashed identifiers",
-		"mirrored",
-	] as const)(
+	it.for(verificationStorages)(
 		"does not revive the older code after the newer one was used in %s storage",
 		async (storage) => {
 			const number = "+15550000101";
@@ -3173,22 +3095,7 @@ describe("phone number OTP guessed while a newer code was sent", () => {
 			const codes: string[] = [];
 			const { client, auth } = await getTestInstance(
 				{
-					...(storage === "database with custom ids"
-						? {
-								advanced: {
-									database: { generateId: () => crypto.randomUUID() },
-								},
-							}
-						: {}),
-					...(storage.startsWith("secondary") || storage === "mirrored"
-						? { secondaryStorage: createSecondaryStorage() }
-						: {}),
-					verification: {
-						...(storage.endsWith("hashed identifiers")
-							? { storeIdentifier: "hashed" as const }
-							: {}),
-						...(storage === "mirrored" ? { storeInDatabase: true } : {}),
-					},
+					...verificationStorageOptions(storage),
 					plugins: [
 						phoneNumber({
 							async sendOTP({ code }) {
@@ -3205,14 +3112,7 @@ describe("phone number OTP guessed while a newer code was sent", () => {
 			const { internalAdapter } = await auth.$context;
 			await auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } });
 
-			let releaseCheck: () => void = () => {};
-			const checkReleased = new Promise<void>((resolve) => {
-				releaseCheck = resolve;
-			});
-			let signalCheck: () => void = () => {};
-			const checkStarted = new Promise<void>((resolve) => {
-				signalCheck = resolve;
-			});
+			const gate = createGate();
 			const verify = internalAdapter.verifyVerificationValue;
 			// Hold the wrong code while it is compared.
 			vi.spyOn(
@@ -3222,8 +3122,7 @@ describe("phone number OTP guessed while a newer code was sent", () => {
 				verify(id, {
 					...options,
 					async matches(storedCode) {
-						signalCheck();
-						await checkReleased;
+						await gate.hold();
 						return options.matches(storedCode);
 					},
 				}),
@@ -3232,13 +3131,13 @@ describe("phone number OTP guessed while a newer code was sent", () => {
 				phoneNumber: number,
 				code: codes[0] === "000000" ? "111111" : "000000",
 			});
-			await checkStarted;
+			await gate.started;
 			await auth.api.sendPhoneNumberOTP({ body: { phoneNumber: number } });
 			const newer = await client.phoneNumber.verify({
 				phoneNumber: number,
 				code: codes[1]!,
 			});
-			releaseCheck();
+			gate.release();
 
 			expect(newer.data?.status).toBe(true);
 			expect((await guess).error?.code).toBe("INVALID_OTP");
@@ -3261,55 +3160,11 @@ describe("phone number OTP guessed while a newer code was sent", () => {
  * @see https://github.com/better-auth/better-auth/issues/11105
  */
 describe("phone number OTP attempts counted in place", () => {
-	const storages = [
-		"database",
-		"database with custom ids",
-		"database with hashed identifiers",
-		"secondary",
-		"secondary with hashed identifiers",
-		"mirrored",
-	] as const;
-
-	async function setup(storage: (typeof storages)[number]) {
-		const values = new Map<string, string>();
-		const secondaryStorage: SecondaryStorage = {
-			get: (key) => values.get(key) ?? null,
-			getAndDelete: (key) => {
-				const value = values.get(key) ?? null;
-				values.delete(key);
-				return value;
-			},
-			increment: (key) => {
-				const value = Number(values.get(key) ?? 0) + 1;
-				values.set(key, String(value));
-				return value;
-			},
-			set: (key, value) => {
-				values.set(key, value);
-			},
-			delete: (key) => {
-				values.delete(key);
-			},
-		};
+	async function setup(storage: (typeof verificationStorages)[number]) {
 		const codes: string[] = [];
 		const instance = await getTestInstance(
 			{
-				...(storage === "database with custom ids"
-					? {
-							advanced: {
-								database: { generateId: () => crypto.randomUUID() },
-							},
-						}
-					: {}),
-				...(storage.startsWith("secondary") || storage === "mirrored"
-					? { secondaryStorage }
-					: {}),
-				verification: {
-					...(storage.endsWith("hashed identifiers")
-						? { storeIdentifier: "hashed" as const }
-						: {}),
-					...(storage === "mirrored" ? { storeInDatabase: true } : {}),
-				},
+				...verificationStorageOptions(storage),
 				plugins: [
 					phoneNumber({
 						allowedAttempts: 3,
@@ -3342,7 +3197,7 @@ describe("phone number OTP attempts counted in place", () => {
 		return { ...instance, codes, compared: () => compared };
 	}
 
-	it.for(storages)(
+	it.for(verificationStorages)(
 		"verifies once when the same code is submitted twice at once in %s storage",
 		async (storage) => {
 			const number = "+15550000102";
@@ -3361,7 +3216,7 @@ describe("phone number OTP attempts counted in place", () => {
 		},
 	);
 
-	it.for(storages)(
+	it.for(verificationStorages)(
 		"compares no more than the allowed attempts of a burst of codes in %s storage",
 		async (storage) => {
 			const number = "+15550000103";

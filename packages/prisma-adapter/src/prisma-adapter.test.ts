@@ -1005,6 +1005,43 @@ describe("prisma-adapter", () => {
 			Object.assign(new Error("Record to update not found."), {
 				code: "P2025",
 			});
+		const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
+		const additionalFields = Object.fromEntries(
+			counterNames.map((name) => [
+				name,
+				{ type: "number" as const, required: false },
+			]),
+		);
+
+		type CounterRow = Record<string, number | null>;
+		type CounterWrite = {
+			where: { id: string; AND: Record<string, null | { not: null }>[] };
+			data: Record<string, number | { increment: number }>;
+		};
+		// Applies a guarded write to the stored counters only when every NULL
+		// guard holds. Like SQL, `{ increment }` leaves a NULL counter NULL.
+		const applyCounterWrite = (
+			live: CounterRow,
+			{ where, data }: CounterWrite,
+		) => {
+			const guardsHold = where.AND.every((guard) =>
+				Object.entries(guard).every(
+					([column, condition]) =>
+						(live[column] == null) === (condition === null),
+				),
+			);
+			if (where.id !== "counter-id" || !guardsHold) return false;
+			for (const [column, value] of Object.entries(data)) {
+				const current = live[column] ?? null;
+				live[column] =
+					typeof value === "number"
+						? value
+						: current === null
+							? null
+							: current + value.increment;
+			}
+			return true;
+		};
 
 		it("increments a non-null counter in one guarded write", async () => {
 			const update = vi
@@ -1215,13 +1252,6 @@ describe("prisma-adapter", () => {
 		});
 
 		it("increments many NULL nullable counters in bounded writes", async () => {
-			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
-			const additionalFields = Object.fromEntries(
-				counterNames.map((name) => [
-					name,
-					{ type: "number" as const, required: false },
-				]),
-			);
 			const increment = Object.fromEntries(
 				counterNames.map((name, i) => [name, i + 1]),
 			);
@@ -1266,13 +1296,6 @@ describe("prisma-adapter", () => {
 		});
 
 		it("bounds writes for many nullable counters inside a MySQL transaction", async () => {
-			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
-			const additionalFields = Object.fromEntries(
-				counterNames.map((name) => [
-					name,
-					{ type: "number" as const, required: false },
-				]),
-			);
 			const increment = Object.fromEntries(
 				counterNames.map((name) => [name, 1]),
 			);
@@ -1314,13 +1337,6 @@ describe("prisma-adapter", () => {
 		});
 
 		it("falls back to a bounded snapshot mask for many mixed counters in a MySQL transaction", async () => {
-			const counterNames = Array.from({ length: 10 }, (_, i) => `c${i}`);
-			const additionalFields = Object.fromEntries(
-				counterNames.map((name) => [
-					name,
-					{ type: "number" as const, required: false },
-				]),
-			);
 			const increment = Object.fromEntries(
 				counterNames.map((name) => [name, 1]),
 			);
@@ -1421,7 +1437,11 @@ describe("prisma-adapter", () => {
 		});
 
 		it("fetches the mutated row by primary key on MySQL when updateMany affects a row", async () => {
-			const updatedRow = { id: "counter-id", identifier: "open", remaining: 6 };
+			const updatedRow = {
+				id: "counter-id",
+				identifier: "closed",
+				remaining: 6,
+			};
 			const updateMany = vi.fn().mockResolvedValue({ count: 1 });
 			const findFirst = vi.fn().mockResolvedValue(updatedRow);
 			const adapter = createCounterAdapter(
@@ -1439,17 +1459,163 @@ describe("prisma-adapter", () => {
 					{ field: "identifier", value: "open" },
 				],
 				increment: { remaining: 1 },
+				set: { identifier: "closed" },
 			});
 
 			expect(result).toEqual(updatedRow);
+			expect(updateMany).toHaveBeenCalledOnce();
 			expect(updateMany).toHaveBeenCalledWith({
 				where: { id: "counter-id", identifier: "open" },
-				data: { remaining: { increment: 1 } },
+				data: {
+					identifier: "closed",
+					updatedAt: expect.any(Date),
+					remaining: { increment: 1 },
+				},
 			});
+			// The written row no longer matches `identifier: "open"`.
+			expect(findFirst).toHaveBeenCalledOnce();
 			expect(findFirst).toHaveBeenCalledWith({
 				where: { id: "counter-id" },
 			});
 		});
+
+		describe("when a competitor sets the NULL counter to 5 after the first guarded write misses", () => {
+			const byId = { where: { id: "counter-id" } };
+			const fastWrite = {
+				where: { id: "counter-id", AND: [{ lastRefill: { not: null } }] },
+				data: { lastRefill: { increment: 1 } },
+			};
+			const initWrite = {
+				where: { id: "counter-id", AND: [{ lastRefill: null }] },
+				data: { lastRefill: 1 },
+			};
+
+			it.each([
+				{ provider: "sqlite", race: "before", writes: [fastWrite, fastWrite] },
+				{ provider: "mysql", race: "before", writes: [fastWrite, fastWrite] },
+				{
+					provider: "sqlite",
+					race: "after",
+					writes: [fastWrite, initWrite, fastWrite],
+				},
+				{
+					provider: "mysql",
+					race: "after",
+					writes: [fastWrite, initWrite, fastWrite],
+				},
+			] as const)(
+				"increments 5 to 6 when the write lands $race the counter read on $provider",
+				async ({ provider, race, writes }) => {
+					const live: CounterRow = { lastRefill: null };
+					const findFirst = vi.fn(async () => ({ id: "counter-id", ...live }));
+					findFirst.mockImplementationOnce(async () => {
+						if (race === "before") live.lastRefill = 5;
+						const read = { id: "counter-id", ...live };
+						live.lastRefill = 5;
+						return read;
+					});
+					const update = vi.fn(async (args: CounterWrite) => {
+						if (!applyCounterWrite(live, args)) throw notFound();
+						return { id: "counter-id", ...live };
+					});
+					const updateMany = vi.fn(async (args: CounterWrite) => ({
+						count: applyCounterWrite(live, args) ? 1 : 0,
+					}));
+					const adapter = createCounterAdapter(
+						{
+							$transaction: vi.fn(),
+							verification: { findFirst, update, updateMany },
+						},
+						provider,
+					);
+
+					const result = await adapter.incrementOne({
+						model: "verification",
+						where: [{ field: "id", value: "counter-id" }],
+						increment: { lastRefill: 1 },
+					});
+
+					expect(result).toEqual({ id: "counter-id", lastRefill: 6 });
+					expect(live).toEqual({ lastRefill: 6 });
+					const [write, unused] =
+						provider === "mysql" ? [updateMany, update] : [update, updateMany];
+					expect(write.mock.calls).toEqual(writes.map((args) => [args]));
+					expect(unused).not.toHaveBeenCalled();
+					expect(findFirst.mock.calls).toEqual(
+						provider === "mysql" ? [[byId], [byId]] : [[byId]],
+					);
+				},
+			);
+		});
+
+		it.each<{ change: string; drift: CounterRow }>([
+			{ change: "a NULL counter was set", drift: { c0: 5 } },
+			{ change: "a set counter was cleared", drift: { c9: null } },
+		])(
+			"returns null in a MySQL transaction when $change after its snapshot",
+			async ({ drift }) => {
+				const snapshot: CounterRow = Object.fromEntries(
+					counterNames.map((name, i) => [name, i < 5 ? null : 2]),
+				);
+				const live: CounterRow = { ...snapshot, ...drift };
+				let wrote = false;
+				const updateMany = vi.fn(async (args: CounterWrite) => {
+					const applied = applyCounterWrite(live, args);
+					wrote ||= applied;
+					return { count: applied ? 1 : 0 };
+				});
+				// MySQL shows the transaction its own writes, so only reads before
+				// a successful write come from the stale snapshot.
+				const findFirst = vi.fn(async () => ({
+					id: "counter-id",
+					...(wrote ? live : snapshot),
+				}));
+				const transaction = vi.fn(async (cb) =>
+					cb({ verification: { findFirst, updateMany } }),
+				);
+				const adapter = prismaAdapter({ $transaction: transaction } as never, {
+					provider: "mysql",
+					transaction: true,
+				})({
+					verification: { additionalFields },
+				} as BetterAuthOptions);
+
+				const result = await adapter.transaction((trx) =>
+					trx.incrementOne({
+						model: "verification",
+						where: [{ field: "id", value: "counter-id" }],
+						increment: Object.fromEntries(
+							counterNames.map((name) => [name, 1]),
+						),
+					}),
+				);
+
+				const maskWrite = (isNull: (i: number) => boolean) => ({
+					where: {
+						id: "counter-id",
+						AND: counterNames.map((name, i) =>
+							isNull(i) ? { [name]: null } : { [name]: { not: null } },
+						),
+					},
+					data: Object.fromEntries(
+						counterNames.map((name, i) => [
+							name,
+							isNull(i) ? 1 : { increment: 1 },
+						]),
+					),
+				});
+				expect(result).toBeNull();
+				expect(live).toEqual({ ...snapshot, ...drift });
+				expect(updateMany.mock.calls).toEqual([
+					[maskWrite(() => false)],
+					[maskWrite(() => true)],
+					[maskWrite((i) => i < 5)],
+				]);
+				expect(findFirst.mock.calls).toEqual([
+					[{ where: { id: "counter-id" } }],
+				]);
+			},
+		);
 
 		it("throws when a matching row keeps losing every attempt", async () => {
 			const update = vi.fn().mockRejectedValue(notFound());
