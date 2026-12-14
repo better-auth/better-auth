@@ -77,9 +77,9 @@
       "default": "./dist/crypto/index.mjs"
     },
     "./cookies": {
-      "dev-source": "./src/cookies/index.ts",
-      "types": "./dist/cookies/index.d.mts",
-      "default": "./dist/cookies/index.mjs"
+      "dev-source": "./src/cookies/public.ts",
+      "types": "./dist/cookies/public.d.mts",
+      "default": "./dist/cookies/public.mjs"
     },
     "./cookies/utils": {
       "dev-source": "./src/cookies/cookie-utils.ts",
@@ -363,7 +363,7 @@
         "./dist/crypto/index.d.mts"
       ],
       "cookies": [
-        "./dist/cookies/index.d.mts"
+        "./dist/cookies/public.d.mts"
       ],
       "cookies/utils": [
         "./dist/cookies/cookie-utils.d.mts"
