@@ -697,7 +697,7 @@ importers:
         specifier: ^3.0.2
         version: 3.0.2
       tedious:
-        specifier: ^20.4.1
+        specifier: ^20.4.4
         version: 20.4.4(supports-color@7.2.0)
 
   e2e/adapter/test/adapter-factory:
