@@ -19,9 +19,7 @@ import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
-import { getSessionSource } from "../../api/state/session-source";
 import { parseJSON } from "../../client/parser";
-import { hasServerSessionStore } from "../../context/store-capabilities";
 import { getSignedCookie, setCookieCache } from "../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../db";
 import type { Session, User } from "../../types";
@@ -991,10 +989,6 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				if (!ctx || !currentUser) {
 					return;
 				}
-				const expiresAt = new Date(updatedSession.expiresAt).getTime();
-				if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-					return;
-				}
 				const dontRememberMe = Boolean(
 					await getSignedCookie(
 						ctx,
@@ -1103,18 +1097,12 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 							currentOrgSession.token,
 							patch,
 						);
-						if (updated) {
-							await refreshCurrentCookieCache(updated);
-						} else if (
-							!hasServerSessionStore(context.options) &&
-							(await getSessionSource(currentOrgSession.token)) ===
-								"stateless-cookie"
-						) {
-							await refreshCurrentCookieCache({
+						await refreshCurrentCookieCache(
+							updated ?? {
 								...currentOrgSession,
 								...patch,
-							});
-						}
+							},
+						);
 					} catch (error) {
 						context.logger.error(
 							"Failed to clear activeOrganizationId on current session",
