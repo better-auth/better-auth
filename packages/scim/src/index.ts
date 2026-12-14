@@ -1028,6 +1028,7 @@ export type SCIMEndpoints = SCIMPlugin["endpoints"];
  */
 export function scim(options: SCIMOptions): SCIMPlugin {
 	validateConnections(options);
+	resolveSCIMPatchOptions(options.patch);
 	return createSCIMPlugin(options);
 }
 
