@@ -13,6 +13,11 @@ function getRpID(options: PasskeyPluginOptions, baseURL?: string | undefined) {
 	);
 }
 
+export const getBaseURLString = (ctx: GenericEndpointContext) =>
+	typeof ctx.context.options.baseURL === "string"
+		? ctx.context.options.baseURL
+		: undefined;
+
 const isAllowedRPID = (
 	options: PasskeyPluginOptions,
 	rpID: string | undefined,
@@ -59,10 +64,10 @@ function getIssuedRPID(
  */
 export function getExpectedRPID(
 	options: PasskeyPluginOptions,
-	baseURL: string | undefined,
+	ctx: GenericEndpointContext,
 	storedRPID: string | undefined,
 ): string | string[] | null {
-	const issuedRPID = getIssuedRPID(options, baseURL, storedRPID);
+	const issuedRPID = getIssuedRPID(options, getBaseURLString(ctx), storedRPID);
 	const { expectedRPID } = options;
 	if (!issuedRPID || expectedRPID === undefined) {
 		return issuedRPID;
@@ -197,12 +202,8 @@ function isWildcardCoveringRpID(
 	if (options.rpID || options.expectedRPID || options.allowedRPIDs) {
 		return false;
 	}
-	const baseURLString =
-		typeof ctx.context.options.baseURL === "string"
-			? ctx.context.options.baseURL
-			: undefined;
 	return wildcardHostCoversRpID(
-		{ rpID: getRpID(options, baseURLString) },
+		{ rpID: getRpID(options, getBaseURLString(ctx)) },
 		ctx.context.passkeyDynamicBaseURL as BetterAuthOptions["baseURL"],
 	);
 }
