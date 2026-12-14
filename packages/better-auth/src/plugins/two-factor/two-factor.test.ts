@@ -1,4 +1,5 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
+import type { SecondaryStorage } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
@@ -8,12 +9,6 @@ import { createAuthClient } from "../../client";
 import { applySetCookies, parseSetCookieHeader } from "../../cookies";
 import { symmetricDecrypt, symmetricEncrypt } from "../../crypto";
 import { generateRandomString } from "../../crypto/random";
-import {
-	createGate,
-	createSecondaryStorage,
-	verificationStorageOptions,
-	verificationStorages,
-} from "../../test-utils/fixtures/verification";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
@@ -2068,12 +2063,42 @@ describe("OTP resent while a wrong guess is checked", () => {
 		vi.useRealTimers();
 	});
 
+	function createSecondaryStorage(): SecondaryStorage {
+		const values = new Map<string, string>();
+		return {
+			get: (key) => values.get(key) ?? null,
+			getAndDelete: (key) => {
+				const value = values.get(key) ?? null;
+				values.delete(key);
+				return value;
+			},
+			increment: (key) => {
+				const value = Number(values.get(key) ?? 0) + 1;
+				values.set(key, String(value));
+				return value;
+			},
+			set: (key, value) => {
+				values.set(key, value);
+			},
+			delete: (key) => {
+				values.delete(key);
+			},
+		};
+	}
+
 	it.for(["database", "secondary", "mirrored"] as const)(
 		"accepts the resent code in %s storage",
 		async (storage) => {
 			const codes: string[] = [];
 			let heldGuess: string | undefined;
-			const gate = createGate();
+			let releaseCheck: () => void = () => {};
+			const checkReleased = new Promise<void>((resolve) => {
+				releaseCheck = resolve;
+			});
+			let signalCheck: () => void = () => {};
+			const checkStarted = new Promise<void>((resolve) => {
+				signalCheck = resolve;
+			});
 			const { auth, signInWithTestUser, testUser } = await getTestInstance({
 				secret: DEFAULT_SECRET,
 				...(storage === "database"
@@ -2095,7 +2120,8 @@ describe("OTP resent while a wrong guess is checked", () => {
 									// The wrong guess is compared after it consumed the code.
 									if (token === heldGuess) {
 										heldGuess = undefined;
-										await gate.hold();
+										signalCheck();
+										await checkReleased;
 									}
 									return `custom_${token}`;
 								},
@@ -2126,11 +2152,11 @@ describe("OTP resent while a wrong guess is checked", () => {
 				body: { code: wrong },
 				asResponse: true,
 			});
-			await gate.started;
+			await checkStarted;
 			vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
 			await auth.api.sendTwoFactorOTP({ headers, body: {} });
 			vi.setSystemTime(new Date("2026-01-01T00:00:03.000Z"));
-			gate.release();
+			releaseCheck();
 
 			expect((await guess).status).toBe(401);
 			expect(codes).toHaveLength(2);
@@ -2486,15 +2512,67 @@ describe("OTP guessed while a newer code was used", () => {
 		vi.useRealTimers();
 	});
 
-	it.for(verificationStorages)(
+	function createSecondaryStorage(): SecondaryStorage {
+		const values = new Map<string, string>();
+		return {
+			get: (key) => values.get(key) ?? null,
+			getAndDelete: (key) => {
+				const value = values.get(key) ?? null;
+				values.delete(key);
+				return value;
+			},
+			increment: (key) => {
+				const value = Number(values.get(key) ?? 0) + 1;
+				values.set(key, String(value));
+				return value;
+			},
+			set: (key, value) => {
+				values.set(key, value);
+			},
+			delete: (key) => {
+				values.delete(key);
+			},
+		};
+	}
+
+	it.for([
+		"database",
+		"database with custom ids",
+		"database with hashed identifiers",
+		"secondary",
+		"secondary with hashed identifiers",
+		"mirrored",
+	] as const)(
 		"does not revive the older code in %s storage",
 		async (storage) => {
 			const codes: string[] = [];
 			let heldGuess: string | undefined;
-			const gate = createGate();
+			let releaseCheck: () => void = () => {};
+			const checkReleased = new Promise<void>((resolve) => {
+				releaseCheck = resolve;
+			});
+			let signalCheck: () => void = () => {};
+			const checkStarted = new Promise<void>((resolve) => {
+				signalCheck = resolve;
+			});
 			const { auth, signInWithTestUser, testUser } = await getTestInstance({
 				secret: DEFAULT_SECRET,
-				...verificationStorageOptions(storage),
+				...(storage === "database with custom ids"
+					? {
+							advanced: {
+								database: { generateId: () => crypto.randomUUID() },
+							},
+						}
+					: {}),
+				...(storage.startsWith("secondary") || storage === "mirrored"
+					? { secondaryStorage: createSecondaryStorage() }
+					: {}),
+				verification: {
+					...(storage.endsWith("hashed identifiers")
+						? { storeIdentifier: "hashed" as const }
+						: {}),
+					...(storage === "mirrored" ? { storeInDatabase: true } : {}),
+				},
 				plugins: [
 					twoFactor({
 						otpOptions: {
@@ -2506,7 +2584,8 @@ describe("OTP guessed while a newer code was used", () => {
 									// Hold the wrong guess while it is compared.
 									if (token === heldGuess) {
 										heldGuess = undefined;
-										await gate.hold();
+										signalCheck();
+										await checkReleased;
 									}
 									return `custom_${token}`;
 								},
@@ -2533,7 +2612,7 @@ describe("OTP guessed while a newer code was used", () => {
 				body: { code: wrong },
 				asResponse: true,
 			});
-			await gate.started;
+			await checkStarted;
 			// Two-factor sends keep earlier rows, so the newer one needs a later
 			// creation time to be the latest.
 			vi.useFakeTimers({ toFake: ["Date"] });
@@ -2544,7 +2623,7 @@ describe("OTP guessed while a newer code was used", () => {
 				body: { code: codes[1]! },
 				asResponse: true,
 			});
-			gate.release();
+			releaseCheck();
 			vi.useRealTimers();
 
 			expect(newer.status).toBe(200);
@@ -2571,13 +2650,57 @@ describe("OTP attempts counted in place", () => {
 		vi.useRealTimers();
 	});
 
-	async function setup(storage: (typeof verificationStorages)[number]) {
+	const storages = [
+		"database",
+		"database with custom ids",
+		"database with hashed identifiers",
+		"secondary",
+		"secondary with hashed identifiers",
+		"mirrored",
+	] as const;
+
+	async function setup(storage: (typeof storages)[number]) {
+		const values = new Map<string, string>();
+		const secondaryStorage: SecondaryStorage = {
+			get: (key) => values.get(key) ?? null,
+			getAndDelete: (key) => {
+				const value = values.get(key) ?? null;
+				values.delete(key);
+				return value;
+			},
+			increment: (key) => {
+				const value = Number(values.get(key) ?? 0) + 1;
+				values.set(key, String(value));
+				return value;
+			},
+			set: (key, value) => {
+				values.set(key, value);
+			},
+			delete: (key) => {
+				values.delete(key);
+			},
+		};
 		const codes: string[] = [];
 		let compared = 0;
 		let hold: Promise<void> | undefined;
 		const { auth, signInWithTestUser, testUser } = await getTestInstance({
 			secret: DEFAULT_SECRET,
-			...verificationStorageOptions(storage),
+			...(storage === "database with custom ids"
+				? {
+						advanced: {
+							database: { generateId: () => crypto.randomUUID() },
+						},
+					}
+				: {}),
+			...(storage.startsWith("secondary") || storage === "mirrored"
+				? { secondaryStorage }
+				: {}),
+			verification: {
+				...(storage.endsWith("hashed identifiers")
+					? { storeIdentifier: "hashed" as const }
+					: {}),
+				...(storage === "mirrored" ? { storeInDatabase: true } : {}),
+			},
 			plugins: [
 				twoFactor({
 					otpOptions: {
@@ -2628,7 +2751,7 @@ describe("OTP attempts counted in place", () => {
 		};
 	}
 
-	it.for(verificationStorages)(
+	it.for(storages)(
 		"accepts the same code once when it is submitted twice at once in %s storage",
 		async (storage) => {
 			const { auth, headers, codes, verify } = await setup(storage);
@@ -2640,7 +2763,7 @@ describe("OTP attempts counted in place", () => {
 		},
 	);
 
-	it.for(verificationStorages)(
+	it.for(storages)(
 		"compares no more than the allowed attempts of a burst of codes in %s storage",
 		async (storage) => {
 			const { auth, headers, codes, verify, compared } = await setup(storage);

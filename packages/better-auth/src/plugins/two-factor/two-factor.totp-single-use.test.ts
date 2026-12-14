@@ -1,16 +1,39 @@
 import { createHmac } from "node:crypto";
 import type { BetterAuthOptions } from "@better-auth/core";
+import type { SecondaryStorage } from "@better-auth/core/db";
 import { createOTP } from "@better-auth/utils/otp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { memoryAdapter } from "../../adapters/memory-adapter";
 import { symmetricDecrypt } from "../../crypto";
-import { createSecondaryStorage } from "../../test-utils/fixtures/verification";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
 import { TWO_FACTOR_ERROR_CODES, twoFactor } from ".";
 import type { TOTPAlgorithm } from "./totp";
 import type { TwoFactorTable } from "./types";
+
+function createSecondaryStorage(): SecondaryStorage {
+	const values = new Map<string, string>();
+	return {
+		get: (key) => values.get(key) ?? null,
+		getAndDelete: (key) => {
+			const value = values.get(key) ?? null;
+			values.delete(key);
+			return value;
+		},
+		increment: (key) => {
+			const value = Number(values.get(key) ?? 0) + 1;
+			values.set(key, String(value));
+			return value;
+		},
+		set: (key, value) => {
+			values.set(key, value);
+		},
+		delete: (key) => {
+			values.delete(key);
+		},
+	};
+}
 
 async function setup(
 	options: Partial<BetterAuthOptions> = {},

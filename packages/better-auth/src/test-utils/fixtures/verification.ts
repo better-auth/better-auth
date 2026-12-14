@@ -1,8 +1,7 @@
 import type { SecondaryStorage } from "@better-auth/core/db";
 
-export function createSecondaryStorage(
-	values = new Map<string, string>(),
-): SecondaryStorage {
+export function createSecondaryStorage(): SecondaryStorage {
+	const values = new Map<string, string>();
 	return {
 		get: (key) => values.get(key) ?? null,
 		getAndDelete: (key) => {
