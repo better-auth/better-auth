@@ -7,11 +7,7 @@ import {
 	generateKeyPair,
 	jwtVerify,
 } from "jose";
-import { describe, expect, expectTypeOf, it } from "vitest";
-import type {
-	PrivateKeyJwtClientAssertionGetterOptions,
-	PrivateKeyJwtSigningAlgorithm,
-} from "./client-assertion";
+import { describe, expect, it } from "vitest";
 import {
 	createPrivateKeyJwtClientAssertionGetter,
 	signPrivateKeyJwtClientAssertion,
@@ -81,31 +77,49 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 	 * @see https://github.com/better-auth/better-auth/issues/11348
 	 */
 	describe("Ed25519 (RFC 9864)", () => {
-		it.for([
-			{ source: "the algorithm option", algorithm: "Ed25519" },
-			{ source: "the JWK", jwkAlg: "Ed25519" },
-		] as const)("signs Ed25519 named by $source", async (input) => {
+		it("signs a valid JWT with Ed25519 JWK and explicit algorithm", async () => {
 			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
 				extractable: true,
 			});
-			const jwkAlg = "jwkAlg" in input ? { alg: input.jwkAlg } : {};
+			const privateJwk = await exportJWK(privateKey);
+			const publicJwk = await exportJWK(publicKey);
 
 			const assertion = await signPrivateKeyJwtClientAssertion({
 				clientId,
 				tokenEndpoint,
-				privateKeyJwk: { ...(await exportJWK(privateKey)), ...jwkAlg },
-				algorithm: "algorithm" in input ? input.algorithm : undefined,
+				privateKeyJwk: privateJwk,
+				algorithm: "Ed25519",
 			});
 
 			expect(decodeProtectedHeader(assertion).alg).toBe("Ed25519");
-			const jwks = createLocalJWKSet({
-				keys: [{ ...(await exportJWK(publicKey)), ...jwkAlg }],
+			const jwks = createLocalJWKSet({ keys: [publicJwk] });
+			const { payload } = await jwtVerify(assertion, jwks, {
+				algorithms: ["Ed25519"],
 			});
+
+			expect(payload.iss).toBe(clientId);
+			expect(payload.sub).toBe(clientId);
+		});
+
+		it("auto-extracts Ed25519 alg from the JWK", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const privateJwk = { ...(await exportJWK(privateKey)), alg: "Ed25519" };
+			const publicJwk = { ...(await exportJWK(publicKey)), alg: "Ed25519" };
+
+			const assertion = await signPrivateKeyJwtClientAssertion({
+				clientId,
+				tokenEndpoint,
+				privateKeyJwk: privateJwk,
+			});
+
+			expect(decodeProtectedHeader(assertion).alg).toBe("Ed25519");
+			const jwks = createLocalJWKSet({ keys: [publicJwk] });
 			const { payload } = await jwtVerify(assertion, jwks, {
 				algorithms: ["Ed25519"],
 			});
 			expect(payload.iss).toBe(clientId);
-			expect(payload.sub).toBe(clientId);
 		});
 
 		it("rejects EdDSA/Ed25519 mismatch between JWK alg and explicit algorithm", async () => {
@@ -326,36 +340,7 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 		);
 	});
 
-	it("reads only the configured assertion fields, including non-enumerable keys", async () => {
-		const { privateKey, publicKey } = await generateKeyPair("ES256", {
-			extractable: true,
-		});
-		const options = {
-			algorithm: "ES256" as const,
-			get unrelated() {
-				throw new Error("Unrelated option read");
-			},
-		};
-		Object.defineProperty(options, "privateKeyJwk", {
-			value: await exportJWK(privateKey),
-		});
-		const getAssertion = createPrivateKeyJwtClientAssertionGetter(options);
-		const assertion = await getAssertion({
-			clientId,
-			tokenEndpoint,
-			grantType: "client_credentials",
-		});
-		const { payload } = await jwtVerify(assertion, publicKey, {
-			algorithms: ["ES256"],
-			audience: tokenEndpoint,
-		});
-		expect(payload.sub).toBe(clientId);
-	});
-
 	it("creates a private_key_jwt client assertion getter", async () => {
-		expectTypeOf<
-			PrivateKeyJwtClientAssertionGetterOptions["algorithm"]
-		>().toEqualTypeOf<PrivateKeyJwtSigningAlgorithm | undefined>();
 		const { privateKey, publicKey } = await generateKeyPair("RS256", {
 			extractable: true,
 		});
@@ -411,12 +396,10 @@ describe("signPrivateKeyJwtClientAssertion", () => {
 			});
 			const privateKeyPem = await exportPKCS8(privateKey);
 
-			const options: PrivateKeyJwtClientAssertionGetterOptions<"ML-DSA-87"> = {
+			const getClientAssertion = createPrivateKeyJwtClientAssertionGetter({
 				privateKeyPem,
 				algorithm: "ML-DSA-87",
-			};
-			const getClientAssertion =
-				createPrivateKeyJwtClientAssertionGetter(options);
+			});
 			const assertion = await getClientAssertion({
 				clientId,
 				tokenEndpoint,

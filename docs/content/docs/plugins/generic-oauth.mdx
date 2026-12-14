@@ -391,8 +391,6 @@ genericOAuth({
 }),
 ```
 
-For ML-DSA, choose an algorithm that both your runtime and the provider support. You can pass it directly to the getter. If you declare the options separately, use the algorithm as the type argument, for example `PrivateKeyJwtClientAssertionGetterOptions<"ML-DSA-65">` from `better-auth/oauth2`.
-
 You can also return an assertion from another provider:
 
 ```ts

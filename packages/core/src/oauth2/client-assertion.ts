@@ -57,29 +57,33 @@ function assertSupportedPrivateKeyJwtAlgorithm(
  * supported, that any JWK-embedded `alg` is supported, and that the two
  * agree when both are set.
  */
-function resolveValidPrivateKeyJwtOptions({
-	privateKeyJwk,
-	privateKeyPem,
-	algorithm,
-}: ClientAssertionOptions): ClientAssertionSigningAlgorithm {
-	if (!privateKeyJwk && !privateKeyPem) {
+function resolveValidPrivateKeyJwtOptions(options: {
+	privateKeyJwk?: JWK;
+	privateKeyPem?: string;
+	algorithm?: ClientAssertionSigningAlgorithm;
+}): ClientAssertionSigningAlgorithm {
+	if (!options.privateKeyJwk && !options.privateKeyPem) {
 		throw new Error(
 			"private_key_jwt requires either privateKeyJwk or privateKeyPem",
 		);
 	}
-	if (algorithm) {
-		assertSupportedPrivateKeyJwtAlgorithm(algorithm);
+	if (options.algorithm) {
+		assertSupportedPrivateKeyJwtAlgorithm(options.algorithm);
 	}
-	const jwkAlg = privateKeyJwk?.alg;
+	const jwkAlg = options.privateKeyJwk?.alg;
 	if (typeof jwkAlg === "string") {
 		assertSupportedPrivateKeyJwtAlgorithm(jwkAlg);
 	}
-	if (algorithm && typeof jwkAlg === "string" && algorithm !== jwkAlg) {
+	if (
+		options.algorithm &&
+		typeof jwkAlg === "string" &&
+		options.algorithm !== jwkAlg
+	) {
 		throw new Error(
-			`JWK alg "${jwkAlg}" does not match configured algorithm "${algorithm}". Remove the JWK alg field, or pass an algorithm that matches the JWK.`,
+			`JWK alg "${jwkAlg}" does not match configured algorithm "${options.algorithm}". Remove the JWK alg field, or pass an algorithm that matches the JWK.`,
 		);
 	}
-	return algorithm ?? (typeof jwkAlg === "string" ? jwkAlg : "RS256");
+	return options.algorithm ?? (typeof jwkAlg === "string" ? jwkAlg : "RS256");
 }
 
 export const CLIENT_ASSERTION_TYPE =
@@ -100,11 +104,7 @@ export type ClientAssertionGetter = (
 	context: ClientAssertionContext,
 ) => Awaitable<string>;
 
-/** Pass a specific algorithm type when configuring an opt-in signing algorithm. */
-export interface PrivateKeyJwtClientAssertionGetterOptions<
-	Algorithm extends
-		ClientAssertionSigningAlgorithm = PrivateKeyJwtSigningAlgorithm,
-> {
+export interface PrivateKeyJwtClientAssertionGetterOptions {
 	/** Private key in JWK format for signing. */
 	privateKeyJwk?: JWK;
 	/** Private key in PKCS#8 PEM format for signing. */
@@ -112,13 +112,10 @@ export interface PrivateKeyJwtClientAssertionGetterOptions<
 	/** Key ID to include in the JWT header. */
 	kid?: string;
 	/** Asymmetric signing algorithm. Symmetric algorithms (HS256) and "none" are not allowed. @default "RS256" */
-	algorithm?: Algorithm;
+	algorithm?: ClientAssertionSigningAlgorithm;
 	/** Assertion lifetime in seconds. @default 120 */
 	expiresIn?: number;
 }
-
-type ClientAssertionOptions =
-	PrivateKeyJwtClientAssertionGetterOptions<ClientAssertionSigningAlgorithm>;
 
 /**
  * Signs an RFC 7523 client assertion JWT for `private_key_jwt` authentication.
@@ -140,8 +137,15 @@ export async function signPrivateKeyJwtClientAssertion({
 	kid,
 	algorithm,
 	expiresIn = 120,
-}: ClientAssertionOptions &
-	Pick<ClientAssertionContext, "clientId" | "tokenEndpoint">): Promise<string> {
+}: {
+	clientId: string;
+	tokenEndpoint: string;
+	privateKeyJwk?: JWK;
+	privateKeyPem?: string;
+	kid?: string;
+	algorithm?: ClientAssertionSigningAlgorithm;
+	expiresIn?: number;
+}): Promise<string> {
 	const resolvedAlg = resolveValidPrivateKeyJwtOptions({
 		privateKeyJwk,
 		privateKeyPem,
@@ -182,9 +186,13 @@ export async function signPrivateKeyJwtClientAssertion({
  * assertion for every token endpoint request.
  */
 export function createPrivateKeyJwtClientAssertionGetter(
-	options: ClientAssertionOptions,
+	options: PrivateKeyJwtClientAssertionGetterOptions,
 ): ClientAssertionGetter {
-	resolveValidPrivateKeyJwtOptions(options);
+	resolveValidPrivateKeyJwtOptions({
+		privateKeyJwk: options.privateKeyJwk,
+		privateKeyPem: options.privateKeyPem,
+		algorithm: options.algorithm,
+	});
 	return ({ clientId, tokenEndpoint }) =>
 		signPrivateKeyJwtClientAssertion({
 			clientId,
