@@ -1062,9 +1062,6 @@ export interface OAuthOptions<
 	 * When provided, user_id of the client will be undefined
 	 * and the owner is defined under the field `reference_id`.
 	 *
-	 * On stateful deployments, `clientReference` and `clientPrivileges` receive
-	 * the same authoritative store session snapshot resolved once per request.
-	 *
 	 * With the organization plugin: @example ({ session }) => {
 	 * 	return session?.activeOrganizationId;
 	 * }
@@ -1078,11 +1075,6 @@ export interface OAuthOptions<
 	 *
 	 * Provides context to help determine if a user can perform
 	 * a specific action.
-	 *
-	 * On stateful deployments, the session is resolved once from the session
-	 * store and cached session cookies are stripped from `headers` so helper
-	 * calls such as `auth.api.getActiveMember({ headers })` observe the same
-	 * session state as `clientReference`.
 	 */
 	clientPrivileges?: (context: {
 		headers: Headers;
@@ -1238,9 +1230,8 @@ export interface OAuthOptions<
 		 * For example, allow selection of an organization or team.
 		 *
 		 * Upon selection of a specific account, use `/oauth2/continue`
-		 * with `postLogin: true` to continue the login flow. `shouldRedirect`
-		 * is evaluated again on every continuation step (`/oauth2/continue` and
-		 * `/oauth2/consent`) before an authorization code is issued.
+		 * with `postLogin: true` to continue the login flow. The continue
+		 * request runs `shouldRedirect` again with `isContinuation: true`.
 		 *
 		 * @returns
 		 * - `true`: account is not selected and needs selection
@@ -1252,10 +1243,9 @@ export interface OAuthOptions<
 			session: Session & Record<string, unknown>;
 			scopes: Scopes;
 			/**
-			 * `true` when resuming from `page` through `/oauth2/continue` or when
-			 * completing `/oauth2/consent` in the same session after passing the
-			 * post-login step. It does not prove the session state is still valid:
-			 * validate the session and membership before returning `false`.
+			 * `true` when the user returns from `page` through `/oauth2/continue`.
+			 * The client chooses to send that request, so it does not prove a
+			 * selection was made: validate the session before returning `false`.
 			 */
 			isContinuation: boolean;
 		}) => Awaitable<boolean>;

@@ -11,7 +11,7 @@ import {
 } from "@better-auth/core/utils/redirect-uri";
 import {
 	APIError,
-	getAuthoritativeSessionFromCtx,
+	getSessionFromCtx,
 	isAPIError,
 	NO_STORE_HEADERS,
 } from "better-auth/api";
@@ -32,10 +32,7 @@ import {
 	normalizeClientCredentialsScopes,
 	validateClientCredentialsScopes,
 } from "./oauthClient/client-credentials";
-import {
-	assertClientPrivileges,
-	resolveClientSessionAuthority,
-} from "./oauthClient/privileges";
+import { assertClientPrivileges } from "./oauthClient/privileges";
 import { assertResourcePrivileges } from "./oauthResource/privileges";
 import { getResource } from "./resources";
 import { schema as oauthProviderSchema } from "./schema";
@@ -374,7 +371,7 @@ export async function registerEndpoint(
 	// Authorization header (a valid bearer becomes the session); only when no
 	// session is resolved do we treat an Authorization: Bearer value as an
 	// RFC 7591 initial access token.
-	const session = await getAuthoritativeSessionFromCtx(ctx);
+	const session = await getSessionFromCtx(ctx);
 	const tokenAuthorization = session
 		? undefined
 		: await authorizeInitialAccessToken(
@@ -471,8 +468,6 @@ export async function checkOAuthClient(
 		ctx?: GenericEndpointContext;
 		/** Whether `private_key_jwt` keys must work with `assertionSigningAlgorithms`. */
 		checkKeyAlgorithms?: boolean;
-		/** Whether pairwise redirect URIs must have a non-empty, non-loopback host. */
-		checkPairwiseSectorHost?: boolean;
 	},
 ) {
 	const isClientMetadataDocument =
@@ -635,21 +630,6 @@ export async function checkOAuthClient(
 				error_description:
 					"pairwise clients cannot use custom-scheme redirect URIs that include a host",
 			});
-		}
-		if (
-			clientWithDefaults.subject_type === "pairwise" &&
-			settings?.checkPairwiseSectorHost !== false
-		) {
-			for (const uri of clientWithDefaults.redirect_uris ?? []) {
-				const host = new URL(uri).host;
-				if (!host || isLoopbackHost(host)) {
-					throw new APIError("BAD_REQUEST", {
-						error: "invalid_client_metadata",
-						error_description:
-							"pairwise clients require redirect_uris with a non-loopback host",
-					});
-				}
-			}
 		}
 		// Per OIDC Core §8.1, when multiple redirect_uris have different hosts,
 		// a sector_identifier_uri is required (not yet supported). Reject registration
@@ -1381,8 +1361,15 @@ export async function createOAuthClientEndpoint(
 ): Promise<
 	OAuthClientAdministrativeResponse | OAuthClientRegistrationResponse
 > {
-	const authority = await resolveClientSessionAuthority(ctx, opts, "create");
-	const referenceId = await authority.getReferenceId();
+	const session = await getSessionFromCtx(ctx);
+	await assertClientPrivileges(ctx, session, opts, "create");
+	if (!session) throw new APIError("UNAUTHORIZED");
+	const referenceId = opts.clientReference
+		? await opts.clientReference({
+				user: session.user,
+				session: session.session,
+			})
+		: undefined;
 	const { client_credentials_scopes: rawClientCredentialsScopes, ...metadata } =
 		ctx.body as OAuthClientRegistrationMetadata & {
 			client_credentials_scopes?: string[];
@@ -1400,28 +1387,19 @@ export async function createOAuthClientEndpoint(
 	if (clientCredentialsScopes.length > 0) {
 		await assertClientPrivileges(
 			ctx,
-			authority.session,
+			session,
 			opts,
 			"configure-client-credentials-scopes",
-			undefined,
-			authority.headers,
 		);
 	}
 	const requestedResources = settings?.admin ? metadata.resources : undefined;
 	for (const identifier of new Set(requestedResources ?? [])) {
-		await assertResourcePrivileges(
-			ctx,
-			authority.session,
-			opts,
-			"link",
-			identifier,
-			authority.headers,
-		);
+		await assertResourcePrivileges(ctx, session, opts, "link", identifier);
 	}
 	const registrationInput: CreateOAuthClientRegistrationInput = {
 		metadata,
 		registrationSource: "managed",
-		userId: referenceId ? undefined : authority.session.session.userId,
+		userId: referenceId ? undefined : session.session.userId,
 		referenceId,
 		clientCredentialsScopes,
 		...(requestedResources ? { requestedResources } : {}),
