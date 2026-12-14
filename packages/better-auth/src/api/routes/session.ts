@@ -16,8 +16,6 @@ import {
 	deleteSessionCookie,
 	expireCookie,
 	getChunkedCookie,
-	readSignedCookie,
-	renewRotatedSessionCookies,
 	setCookieCache,
 	setSessionCookie,
 } from "../../cookies";
@@ -93,12 +91,10 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			try {
 				const cookieCacheEnabled =
 					ctx.context.options.session?.cookieCache?.enabled === true;
-				const sessionTokenCookie = await readSignedCookie(
-					ctx,
+				const sessionCookieToken = await ctx.getSignedCookie(
 					ctx.context.authCookies.sessionToken.name,
+					ctx.context.secret,
 				);
-				const sessionCookieToken =
-					sessionTokenCookie && sessionTokenCookie.value;
 
 				if (!sessionCookieToken && cookieCacheEnabled) {
 					return null;
@@ -116,7 +112,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					);
 					sessionStore.setCookies(sessionStore.clean());
 				}
-				if (!sessionTokenCookie || !sessionCookieToken) {
+				if (!sessionCookieToken) {
 					return null;
 				}
 
@@ -130,19 +126,10 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					expireCookie(ctx, ctx.context.authCookies.sessionData);
 				}
 
-				const dontRememberMeCookie = await readSignedCookie(
-					ctx,
+				const dontRememberMe = await ctx.getSignedCookie(
 					ctx.context.authCookies.dontRememberToken.name,
+					ctx.context.secret,
 				);
-				const dontRememberMe =
-					dontRememberMeCookie && dontRememberMeCookie.value;
-				const renewRotatedCookies = (expiresAt: Date | string | number) =>
-					renewRotatedSessionCookies(ctx, {
-						sessionToken: sessionTokenCookie,
-						dontRememberMe: dontRememberMeCookie,
-						cookieCache: sessionDataPayload,
-						expiresAt,
-					});
 
 				/**
 				 * If session data is present in the cookie, check if it should be used or refreshed
@@ -210,7 +197,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 								createdAt: new Date(session.user.createdAt),
 								updatedAt: new Date(session.user.updatedAt),
 							});
-							await renewRotatedCookies(session.session.expiresAt);
 							return ctx.json({
 								session: parsedSession,
 								user: parsedUser,
@@ -235,7 +221,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							};
 
 							// Set the refreshed cookie cache
-							await setCookieCache(ctx, refreshedSession, !!dontRememberMe);
+							await setCookieCache(ctx, refreshedSession, false);
 
 							// Also refresh the session_token cookie expiry
 							const sessionTokenOptions =
@@ -274,7 +260,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 								user: parsedRefreshedUser,
 							};
 							await recordSessionSource(session.session.token, cookieSource);
-							await renewRotatedCookies(session.session.expiresAt);
 							return ctx.json({
 								session: parsedRefreshedSession,
 								user: parsedRefreshedUser,
@@ -301,7 +286,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 							user: parsedUser,
 						};
 						await recordSessionSource(session.session.token, cookieSource);
-						await renewRotatedCookies(session.session.expiresAt);
 						return ctx.json({
 							session: parsedSession,
 							user: parsedUser,
@@ -342,7 +326,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						session.session,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
-					await renewRotatedCookies(session.session.expiresAt);
 					return ctx.json({
 						session: parsedSession,
 						user: parsedUser,
@@ -384,7 +367,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						session.session,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
-					await renewRotatedCookies(session.session.expiresAt);
 					return ctx.json({
 						session: parsedSession,
 						user: parsedUser,
@@ -433,7 +415,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 						updatedSession,
 					);
 					const parsedUser = parseUserOutput(ctx.context.options, session.user);
-					await renewRotatedCookies(updatedSession.expiresAt);
 					return ctx.json({
 						session: parsedUpdatedSession,
 						user: parsedUser,
@@ -449,7 +430,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 					session.session,
 				);
 				const parsedUser = parseUserOutput(ctx.context.options, session.user);
-				await renewRotatedCookies(session.session.expiresAt);
 				return ctx.json({
 					session: parsedSession,
 					user: parsedUser,
