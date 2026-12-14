@@ -171,13 +171,13 @@ await auth.api.adminCreateOAuthClient({
 * Better Auth [redirects after logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RedirectionAfterLogout) only when `post_logout_redirect_uri` exactly matches one of the client's registered `post_logout_redirect_uris`, and adds `state` only to that redirect. For example, `https://app.example.com/logout/` does not match a registered `https://app.example.com/logout`. Without a matching URI, a browser shows a logged-out page from Better Auth.
 * An `id_token_hint` that fails validation gets one of these answers:
 
-  * On a browser navigation with a current session, the user sees the confirmation page, as when no hint is sent. If the request carries a `client_id` and a registered `post_logout_redirect_uri`, the redirect happens after the user confirms.
+  * On a browser navigation with a current session, the user sees the confirmation page, as when no hint is sent. After the user confirms, Better Auth shows its logged-out page and does not redirect, even when the request carries a `client_id` and a registered `post_logout_redirect_uri`.
   * In any other case, the endpoint returns 401 `invalid_token`, as JSON or, for a browser navigation, as an error page. It does not redirect.
-  * When no client is found, the second answer is 400 `invalid_client`, and the confirmation in the first answer ends without a redirect.
+  * When no client is found, a browser navigation with a current session gets the confirmation page. Otherwise, the endpoint returns 400 `invalid_client`.
 
   A disabled client gets 400 `invalid_client`, and a client without `enable_end_session` gets 401 `invalid_client`, before the hint is checked.
 
-  [RP-Initiated Logout §4](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#ValidationAndErrorHandling) says the provider must not redirect to the client when it detects an error in the request. Better Auth redirects after the user confirms.
+  These answers follow [RP-Initiated Logout §4](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#ValidationAndErrorHandling), which says the provider must not redirect to the client when it detects an error in the request.
 
 Enable this only for clients you trust. The client, or anyone holding an ID token it received, can end that token's session without confirmation, for these reasons:
 
