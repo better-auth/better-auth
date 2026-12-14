@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getAuthStateVerificationIdentifier } from "../../better-auth/src/state";
 import { sso } from ".";
 import { ssoClient } from "./client";
+import type { SSOOptions } from "./types";
 
 const server = new OAuth2Server();
 
@@ -2650,5 +2651,188 @@ describe("SSO OIDC IDP-initiated bounce", async () => {
 
 		expect(res.status).toBe(302);
 		expect(res.headers.get("location")).toContain("state_not_found");
+	});
+});
+
+describe("SSO domain lookup past the first page of providers", () => {
+	const makeOidcConfig = (id: string) => ({
+		clientId: `client-${id}`,
+		clientSecret: `secret-${id}`,
+		authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
+		tokenEndpoint: `https://idp.example.com/${id}/token`,
+		jwksEndpoint: `https://idp.example.com/${id}/jwks`,
+		discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
+		skipDiscovery: true,
+	});
+
+	async function setup(options: SSOOptions = {}, fillPage = true) {
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				trustedOrigins: ["https://idp.example.com"],
+				advanced: { database: { defaultFindManyLimit: 2 } },
+				plugins: [sso(options)],
+			},
+			{ clientOptions: { plugins: [ssoClient()] } },
+		);
+		const { user } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+		const addProvider = (
+			providerId: string,
+			domain: string,
+			domainVerified = false,
+		) =>
+			adapter.create({
+				model: "ssoProvider",
+				data: {
+					providerId,
+					issuer: `https://idp.example.com/${providerId}`,
+					domain,
+					domainVerified,
+					userId: user.id,
+					oidcConfig: JSON.stringify(makeOidcConfig(providerId)),
+				},
+			});
+		if (fillPage) {
+			await addProvider("filler-0", "filler-0.test", true);
+			await addProvider("filler-1", "filler-1.test", true);
+		}
+		const signIn = (email: string) =>
+			client.signIn.sso({ email, callbackURL: "/dashboard" });
+		return { adapter, addProvider, signIn };
+	}
+
+	it("keeps exact and first-page matches ahead of later candidates", async () => {
+		const { adapter, addProvider, signIn } = await setup({}, false);
+		await addProvider("a-parent", "acme.com");
+		await addProvider("b-filler", "filler.test");
+		await addProvider("c-alias", "eu.acme.com,uk.acme.com");
+		await addProvider("d-exact", "uk.acme.com");
+		const findMany = vi.spyOn(adapter, "findMany");
+
+		const alias = await signIn("carol@eu.acme.com");
+		expect(alias.data?.url).toContain("https://idp.example.com/a-parent/");
+		const exact = await signIn("carol@uk.acme.com");
+		expect(exact.data?.url).toContain("https://idp.example.com/d-exact/");
+		expect(
+			findMany.mock.calls.filter(([query]) => query.model === "ssoProvider"),
+		).toHaveLength(1);
+	});
+
+	it("preserves the verification error when the only match is unverified", async () => {
+		const { adapter, addProvider, signIn } = await setup(
+			{
+				domainVerification: { enabled: true },
+			},
+			false,
+		);
+		await addProvider("unverified", "acme.com");
+		const findMany = vi.spyOn(adapter, "findMany");
+
+		const res = await signIn("carol@acme.com");
+
+		expect(res.error?.status).toBe(401);
+		expect(res.error?.message).toContain(
+			"Provider domain has not been verified",
+		);
+		expect(
+			findMany.mock.calls.some(
+				([query]) => query.model === "ssoProvider" && query.select,
+			),
+		).toBe(false);
+	});
+
+	it("finds a comma-separated domain provider past the first page", async () => {
+		const { addProvider, signIn } = await setup();
+		await addProvider("list-provider", "other.org, acme.com");
+
+		const res = await signIn("alice@acme.com");
+
+		expect(res.data?.url).toContain("https://idp.example.com/list-provider/");
+	});
+
+	it("finds a parent-domain provider past the first page", async () => {
+		const { addProvider, signIn } = await setup();
+		await addProvider("parent-provider", "acme.com");
+
+		const res = await signIn("bob@eu.acme.com");
+
+		expect(res.data?.url).toContain("https://idp.example.com/parent-provider/");
+	});
+
+	it("prefers the most specific domain past the first page over a lower providerId", async () => {
+		const { addProvider, signIn } = await setup();
+		await addProvider("a-parent", "acme.com");
+		await addProvider("z-subsidiary", "eu.acme.com,eu.acme.de");
+
+		const res = await signIn("carol@eu.acme.com");
+
+		expect(res.data?.url).toContain("https://idp.example.com/z-subsidiary/");
+	});
+
+	it("reads providers past the first page with one capped query on a miss", async () => {
+		const { adapter, signIn } = await setup();
+		const findMany = vi.spyOn(adapter, "findMany");
+
+		const res = await signIn("dave@unknown.test");
+
+		expect(res.error?.status).toBe(404);
+		const pastPageReads = findMany.mock.calls.filter(
+			([query]) => query.model === "ssoProvider" && query.select,
+		);
+		expect(pastPageReads).toHaveLength(1);
+		expect(pastPageReads[0]![0]).toMatchObject({
+			select: ["providerId", "domain"],
+			where: [
+				{
+					field: "domain",
+					value: "unknown.test",
+					operator: "contains",
+					mode: "insensitive",
+				},
+			],
+			sortBy: { field: "providerId", direction: "asc" },
+			limit: 1000,
+		});
+	});
+
+	it("skips unverified providers past the first page when domain verification is enabled", async () => {
+		const { adapter, addProvider, signIn } = await setup({
+			domainVerification: { enabled: true },
+		});
+		await addProvider("a-unverified", "eu.acme.com", false);
+		await addProvider("z-verified", "acme.com", true);
+		const findMany = vi.spyOn(adapter, "findMany");
+
+		const res = await signIn("erin@eu.acme.com");
+
+		expect(res.data?.url).toContain("https://idp.example.com/z-verified/");
+		const pastPageRead = findMany.mock.calls.find(
+			([query]) => query.model === "ssoProvider" && query.select,
+		);
+		expect(pastPageRead?.[0].where).toEqual([
+			{
+				field: "domain",
+				value: "acme.com",
+				operator: "contains",
+				mode: "insensitive",
+			},
+			{ field: "domainVerified", value: true },
+		]);
+	});
+
+	it("keeps a verified parent domain discoverable past 1,000 unrelated providers under the same public suffix", async () => {
+		const { addProvider, signIn } = await setup({
+			domainVerification: { enabled: true },
+		});
+		await addProvider("z-acme", "Other.ORG, ACME.CO.UK", true);
+		await addProvider("a-unverified", "EU.ACME.CO.UK", false);
+		await addProvider("a-unrelated", "notacme.co.uk", true);
+		for (let i = 0; i < 1000; i++) {
+			await addProvider(`tenant-${i}`, `unrelated-${i}.co.uk`, true);
+		}
+
+		const res = await signIn("alice@EU.ACME.CO.UK");
+
+		expect(res.data?.url).toContain("https://idp.example.com/z-acme/");
 	});
 });
