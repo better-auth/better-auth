@@ -1083,7 +1083,7 @@ describe("passkey", async () => {
 				name: "mockName",
 				counter: 0,
 				deviceType: "singleDevice",
-				credentialID: "mockCredentialID-verify-auth",
+				credentialID: "mockCredentialID",
 				createdAt: new Date(),
 				backedUp: false,
 				transports: "mockTransports",
@@ -1128,7 +1128,7 @@ describe("passkey", async () => {
 			headers,
 			body: {
 				response: {
-					id: "mockCredentialID-verify-auth",
+					id: "mockCredentialID",
 					rawId: "mockRawId",
 					response: {
 						clientDataJSON: "mockClientDataJSON",
@@ -1193,7 +1193,7 @@ describe("passkey", async () => {
 				name: "mockName",
 				counter: 0,
 				deviceType: "singleDevice",
-				credentialID: "mockCredentialID-verify-auth-fail",
+				credentialID: "mockCredentialID",
 				createdAt: new Date(),
 				backedUp: false,
 				transports: "mockTransports",
@@ -1231,7 +1231,7 @@ describe("passkey", async () => {
 				headers,
 				body: {
 					response: {
-						id: "mockCredentialID-verify-auth-fail",
+						id: "mockCredentialID",
 						rawId: "mockRawId",
 						response: {
 							clientDataJSON: "mockClientDataJSON",

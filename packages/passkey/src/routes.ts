@@ -2,11 +2,9 @@ import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
-	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import type { DBAdapter } from "@better-auth/core/db/adapter";
-import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
+import { findAllPages } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { base64 } from "@better-auth/utils/base64";
@@ -204,55 +202,6 @@ async function storeChallenge(
 	);
 }
 
-async function hasOtherPasskeyWithCredentialId(
-	adapter: Pick<DBAdapter, "findMany">,
-	credentialID: string,
-	passkeyId: string,
-): Promise<boolean> {
-	const rows = await adapter.findMany<Passkey>({
-		model: "passkey",
-		where: [{ field: "credentialID", value: credentialID }],
-		limit: 2,
-	});
-	return rows.some((row) => String(row.id) !== String(passkeyId));
-}
-
-/**
- * Resolves a single passkey by `credentialID` globally across all users.
- * Rejects ambiguous duplicate `credentialID` rows rather than silently picking
- * an arbitrary record.
- */
-async function findUniquePasskeyByCredentialId(
-	ctx: GenericEndpointContext,
-	credentialID: string,
-	expectedUserId?: string,
-): Promise<Passkey | null> {
-	const adapter = await getCurrentAdapter(ctx.context.adapter);
-	const passkeys = await adapter.findMany<Passkey>({
-		model: "passkey",
-		where: [{ field: "credentialID", value: credentialID }],
-		limit: 2,
-	});
-	if (passkeys.length > 1) {
-		ctx.context.logger.error(
-			"Rejected passkey assertion due to duplicate credentialID records",
-			{ credentialID },
-		);
-		throw APIError.from(
-			"UNAUTHORIZED",
-			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
-		);
-	}
-	const passkey = passkeys[0] ?? null;
-	if (!passkey) {
-		return null;
-	}
-	if (expectedUserId !== undefined && passkey.userId !== expectedUserId) {
-		return null;
-	}
-	return passkey;
-}
-
 /**
  * Saves a verified signature counter. Only a larger value is written, so a
  * concurrent verification that finishes later cannot move it back.
@@ -431,7 +380,13 @@ async function verifySessionStepUp(
 				}
 			},
 			findPasskey: (credentialID) =>
-				findUniquePasskeyByCredentialId(ctx, credentialID, session.user.id),
+				ctx.context.adapter.findOne<Passkey>({
+					model: "passkey",
+					where: [
+						{ field: "credentialID", value: credentialID },
+						{ field: "userId", value: session.user.id },
+					],
+				}),
 		},
 	);
 	await finishStepUp(ctx, options, {
@@ -479,11 +434,13 @@ async function verifyRegistrationStepUp(
 			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
 		);
 	}
-	const passkey = await findUniquePasskeyByCredentialId(
-		ctx,
-		response.id,
-		userId,
-	);
+	const passkey = await ctx.context.adapter.findOne<Passkey>({
+		model: "passkey",
+		where: [
+			{ field: "credentialID", value: response.id },
+			{ field: "userId", value: userId },
+		],
+	});
 	if (!passkey) {
 		throw APIError.from("UNAUTHORIZED", PASSKEY_ERROR_CODES.PASSKEY_NOT_FOUND);
 	}
@@ -1320,52 +1277,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 				}
 				const { aaguid, credentialDeviceType, credentialBackedUp, credential } =
 					registrationInfo;
-				// Check global credentialID uniqueness before running afterVerification
-				// callbacks (which may create a new user in passkey-first flows).
-				const preCheckAdapter = await getCurrentAdapter(ctx.context.adapter);
-				const existingCredential = await preCheckAdapter.findMany<Passkey>({
-					model: "passkey",
-					where: [{ field: "credentialID", value: credential.id }],
-					limit: 1,
-				});
-				if (existingCredential.length > 0) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
-					);
-				}
-
-				const reconcileInsertedPasskey = async (
-					targetAdapter: Pick<DBAdapter, "findMany" | "deleteMany">,
-					createdPasskeyId: string,
-					createdSessionToken?: string,
-				) => {
-					if (
-						await hasOtherPasskeyWithCredentialId(
-							targetAdapter,
-							credential.id,
-							createdPasskeyId,
-						)
-					) {
-						await targetAdapter.deleteMany({
-							model: "passkey",
-							where: [{ field: "id", value: createdPasskeyId }],
-						});
-						if (createdSessionToken) {
-							await ctx.context.internalAdapter.deleteSession(
-								createdSessionToken,
-							);
-						}
-						throw APIError.from(
-							"BAD_REQUEST",
-							PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
-						);
-					}
-				};
-
-				let passkeyInsertUniqueViolation = false;
 				const persistRegistration = async () => {
-					passkeyInsertUniqueViolation = false;
 					const resolvedUser: PasskeyRegistrationUser = {
 						id: userData.id,
 						name: userData.name || userData.id,
@@ -1417,8 +1329,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						);
 					}
 
-					const baseAdapter = ctx.context.adapter;
-					const adapter = await getCurrentAdapter(baseAdapter);
+					const adapter = await getCurrentAdapter(ctx.context.adapter);
 					// The confirmation covers the user the options were issued for. A
 					// passkey going to another user, or options issued before the user
 					// had a passkey, needs the owner to have no passkeys yet.
@@ -1435,63 +1346,23 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 							PASSKEY_ERROR_CODES.STEP_UP_REQUIRED,
 						);
 					}
-					// Re-check immediately before insert after hooks/callbacks so
-					// interleaved registrations fail before creating a row.
-					const existingBeforeInsert = await adapter.findMany<Passkey>({
-						model: "passkey",
-						where: [{ field: "credentialID", value: credential.id }],
-						limit: 1,
-					});
-					if (existingBeforeInsert.length > 0) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
-						);
-					}
 					const pubKey = base64.encode(credential.publicKey);
-					let passkey: Passkey;
-					try {
-						passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
-							model: "passkey",
-							data: {
-								name: resolvedName,
-								userId: targetUserId,
-								credentialID: credential.id,
-								publicKey: pubKey,
-								counter: credential.counter,
-								deviceType: credentialDeviceType,
-								transports: resp.response.transports?.join(",") ?? "",
-								backedUp: credentialBackedUp,
-								createdAt: new Date(),
-								aaguid,
-							},
-						});
-					} catch (error) {
-						if (isUniqueViolation(error)) {
-							passkeyInsertUniqueViolation = true;
-						}
-						throw error;
-					}
-					if (!passkey) {
-						throw APIError.from(
-							"INTERNAL_SERVER_ERROR",
-							PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
-						);
-					}
-					await reconcileInsertedPasskey(adapter, passkey.id);
+					const passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
+						model: "passkey",
+						data: {
+							name: resolvedName,
+							userId: targetUserId,
+							credentialID: credential.id,
+							publicKey: pubKey,
+							counter: credential.counter,
+							deviceType: credentialDeviceType,
+							transports: resp.response.transports?.join(",") ?? "",
+							backedUp: credentialBackedUp,
+							createdAt: new Date(),
+							aaguid,
+						},
+					});
 					if (!user) {
-						if (adapter !== baseAdapter) {
-							await queueAfterTransactionHook(
-								async () => {
-									await reconcileInsertedPasskey(baseAdapter, passkey.id);
-								},
-								{
-									onError: (error) => {
-										throw error;
-									},
-								},
-							);
-						}
 						return { passkey };
 					}
 
@@ -1509,53 +1380,11 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 							PASSKEY_ERROR_CODES.UNABLE_TO_CREATE_SESSION,
 						);
 					}
-					if (adapter !== baseAdapter) {
-						await queueAfterTransactionHook(
-							async () => {
-								await reconcileInsertedPasskey(
-									baseAdapter,
-									passkey.id,
-									createdSession.token,
-								);
-							},
-							{
-								onError: (error) => {
-									throw error;
-								},
-							},
-						);
-					}
 					return { passkey, session: createdSession, user };
 				};
-				let registration: Awaited<ReturnType<typeof persistRegistration>>;
-				try {
-					registration = ctx.body.createSession
-						? await runWithTransaction(ctx.context.adapter, persistRegistration)
-						: await persistRegistration();
-				} catch (error) {
-					if (passkeyInsertUniqueViolation && isUniqueViolation(error)) {
-						// Run the conflict lookup after any transaction opened here has
-						// rolled back and released its connection; if still inside a
-						// caller's outer transaction, query that transaction adapter only.
-						const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
-						let hasConflict = false;
-						try {
-							const conflicting = await currentAdapter.findMany<Passkey>({
-								model: "passkey",
-								where: [{ field: "credentialID", value: credential.id }],
-								limit: 1,
-							});
-							hasConflict = conflicting.length > 0;
-						} catch {}
-						if (hasConflict) {
-							throw APIError.from(
-								"BAD_REQUEST",
-								PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
-							);
-						}
-					}
-					throw error;
-				}
+				const registration = ctx.body.createSession
+					? await runWithTransaction(ctx.context.adapter, persistRegistration)
+					: await persistRegistration();
 
 				if (registration.session && registration.user) {
 					await setSessionCookie(ctx, {
@@ -1636,7 +1465,10 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 				ceremony: "authentication",
 				response: resp,
 				findPasskey: (credentialID) =>
-					findUniquePasskeyByCredentialId(ctx, credentialID),
+					ctx.context.adapter.findOne<Passkey>({
+						model: "passkey",
+						where: [{ field: "credentialID", value: credentialID }],
+					}),
 			});
 			try {
 				if (options.authentication?.afterVerification) {
