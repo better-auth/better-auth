@@ -21,23 +21,202 @@ import {
 	count,
 	desc,
 	eq,
+	gt,
+	gte,
 	inArray,
+	isNotNull,
 	isNull,
+	lt,
+	lte,
+	ne,
+	notInArray,
 	or,
 	sql,
 } from "drizzle-orm";
 import { fromDriverDate, toDriverDate } from "../date-columns";
-import { getAffectedRowCount } from "../driver-result";
 import type { RelationKeysByModel } from "../join-relation-key";
 import {
 	buildRelationKeysByModel,
 	getOneToOneRelationKey,
 } from "../join-relation-key";
-import { applyWhereOperator, readMySqlUpdatedRow } from "../query-builders";
+import {
+	escapedLike,
+	insensitiveEq,
+	insensitiveInArray,
+	insensitiveNe,
+	insensitiveNotInArray,
+} from "../query-builders";
 import { findDrizzleSchemaProblems } from "../schema-check";
 
 export interface DB {
 	[key: string]: any;
+}
+
+function escapeLikePattern(
+	value: string | number | boolean | string[] | number[] | Date | null,
+): string {
+	if (value == null) return "";
+	// Escape the backslash first so the `\` added for `%` and `_` is not
+	// re-escaped, and a literal backslash in the input stays literal under the
+	// `ESCAPE '\'` clause.
+	return String(value)
+		.replace(/\\/g, "\\\\")
+		.replace(/%/g, "\\%")
+		.replace(/_/g, "\\_");
+}
+
+function readDriverRowCount(result: unknown): unknown {
+	if (!result || typeof result !== "object") return undefined;
+	if ("affectedRows" in result) return result.affectedRows;
+	if ("rowsAffected" in result) return result.rowsAffected;
+	if ("changes" in result) return result.changes;
+
+	// Cloudflare D1 nests the affected-row count under `meta.changes`.
+	// @see https://developers.cloudflare.com/d1/worker-api/return-object/
+	if ("meta" in result) {
+		const meta = result.meta;
+		if (meta && typeof meta === "object" && "changes" in meta) {
+			return meta.changes;
+		}
+	}
+
+	return undefined;
+}
+
+function hasDriverRowCount(result: unknown): boolean {
+	return readDriverRowCount(result) !== undefined;
+}
+
+function getAffectedRowCount(
+	result: unknown,
+	operation: "updateMany" | "deleteMany" | "consumeOne",
+	context: { model: string; where: Where[] },
+): number {
+	let count: unknown = 0;
+	if (result && typeof result === "object" && "rowCount" in result) {
+		// node-postgres / neon expose `rowCount`.
+		count = (result as { rowCount: unknown }).rowCount;
+	} else if (
+		result &&
+		typeof result === "object" &&
+		typeof (result as { count?: unknown }).count === "number"
+	) {
+		// postgres-js / bun-sql return an Array subclass carrying `count`.
+		count = (result as { count: number }).count;
+	} else if (Array.isArray(result)) {
+		// mysql2 returns a `[ResultSetHeader]` tuple.
+		count =
+			result.length > 0 && hasDriverRowCount(result[0])
+				? readDriverRowCount(result[0])
+				: result.length;
+	} else if (hasDriverRowCount(result)) {
+		count = readDriverRowCount(result);
+	}
+	if (typeof count !== "number" || !Number.isFinite(count)) {
+		logger.error(
+			`[Drizzle Adapter] The result of the ${operation} operation is not a finite number. This is likely a bug in the adapter. Please report this issue to the Better Auth team.`,
+			{ result, ...context },
+		);
+		throw new BetterAuthError(
+			`Drizzle adapter ${operation} returned an invalid affected row count`,
+		);
+	}
+	return count;
+}
+
+/**
+ * Maps a single Where entry to a drizzle SQL expression.
+ * Shared by convertWhereClause across single / AND / OR branches.
+ */
+function applyWhereOperator(
+	column: any,
+	w: Where,
+	fieldLabel: string,
+	provider: "pg" | "mysql" | "sqlite",
+): SQL<unknown> {
+	const mode = w.mode ?? "sensitive";
+	const isInsensitive =
+		mode === "insensitive" &&
+		(typeof w.value === "string" ||
+			(Array.isArray(w.value) && w.value.every((v) => typeof v === "string")));
+
+	if (w.operator === "in") {
+		if (!Array.isArray(w.value)) {
+			throw new BetterAuthError(
+				`The value for the field "${fieldLabel}" must be an array when using the "in" operator.`,
+			);
+		}
+		if (isInsensitive) {
+			return insensitiveInArray(column, w.value as string[]);
+		}
+		return inArray(column, w.value);
+	}
+	if (w.operator === "not_in") {
+		if (!Array.isArray(w.value)) {
+			throw new BetterAuthError(
+				`The value for the field "${fieldLabel}" must be an array when using the "not_in" operator.`,
+			);
+		}
+		if (isInsensitive) {
+			return insensitiveNotInArray(column, w.value as string[]);
+		}
+		return notInArray(column, w.value);
+	}
+	const likeMode =
+		isInsensitive && typeof w.value === "string" ? "insensitive" : "sensitive";
+	if (w.operator === "contains") {
+		return escapedLike(
+			column,
+			`%${escapeLikePattern(w.value)}%`,
+			provider,
+			likeMode,
+		);
+	}
+	if (w.operator === "starts_with") {
+		return escapedLike(
+			column,
+			`${escapeLikePattern(w.value)}%`,
+			provider,
+			likeMode,
+		);
+	}
+	if (w.operator === "ends_with") {
+		return escapedLike(
+			column,
+			`%${escapeLikePattern(w.value)}`,
+			provider,
+			likeMode,
+		);
+	}
+	if (w.operator === "lt") {
+		return lt(column, w.value);
+	}
+	if (w.operator === "lte") {
+		return lte(column, w.value);
+	}
+	if (w.operator === "ne") {
+		if (w.value === null) {
+			return isNotNull(column);
+		}
+		if (isInsensitive && typeof w.value === "string") {
+			return insensitiveNe(column, w.value);
+		}
+		return ne(column, w.value);
+	}
+	if (w.operator === "gt") {
+		return gt(column, w.value);
+	}
+	if (w.operator === "gte") {
+		return gte(column, w.value);
+	}
+	// eq operator (default)
+	if (w.value === null) {
+		return isNull(column);
+	}
+	if (isInsensitive && typeof w.value === "string") {
+		return insensitiveEq(column, w.value);
+	}
+	return eq(column, w.value);
 }
 
 export interface DrizzleAdapterConfig {
@@ -216,15 +395,21 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const schemaModel = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					return readMySqlUpdatedRow({
-						db,
-						table: schemaModel,
-						insertResult,
-						where,
-						data,
-						convertWhere: (targetWhere) =>
-							convertWhereClause(targetWhere, model, modelKey),
+					// If we're updating a field that's in the where clause, use the new value
+					const updatedWhere = where.map((w) => {
+						// If this field was updated, use the new value for lookup
+						if (data[w.field] !== undefined) {
+							return { ...w, value: data[w.field] };
+						}
+						return w;
 					});
+
+					const clause = convertWhereClause(updatedWhere, model, modelKey);
+					const res = await db
+						.select()
+						.from(schemaModel)
+						.where(...clause);
+					return res[0];
 				}
 
 				const fetchInserted = async (tx: DB) => {
@@ -321,16 +506,9 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					? fetchInserted(db)
 					: db.transaction(fetchInserted);
 			};
-			function resolveColumn(
-				model: string,
-				modelKey: string,
-				w: Where,
-				fieldsAlreadyMapped = false,
-			) {
+			function resolveColumn(model: string, modelKey: string, w: Where) {
 				const schemaModel = getSchema(model);
-				const field = fieldsAlreadyMapped
-					? w.field
-					: getFieldName({ model: modelKey, field: w.field });
+				const field = getFieldName({ model: modelKey, field: w.field });
 				if (!schemaModel[field]) {
 					throw new BetterAuthError(
 						`The field "${w.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
@@ -343,7 +521,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				where: Where[],
 				model: string,
 				modelKey: string,
-				fieldsAlreadyMapped = false,
 			) {
 				if (!where) return [];
 				if (where.length === 1) {
@@ -351,13 +528,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					if (!w) {
 						return [];
 					}
-					const { column } = resolveColumn(
-						model,
-						modelKey,
-						w,
-						fieldsAlreadyMapped,
-					);
-					return [applyWhereOperator(column, w, config.provider)];
+					const { column } = resolveColumn(model, modelKey, w);
+					return [applyWhereOperator(column, w, w.field, config.provider)];
 				}
 				const andGroup = where.filter(
 					(w) => w.connector === "AND" || !w.connector,
@@ -366,24 +538,14 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 
 				const andClause = and(
 					...andGroup.map((w) => {
-						const { column } = resolveColumn(
-							model,
-							modelKey,
-							w,
-							fieldsAlreadyMapped,
-						);
-						return applyWhereOperator(column, w, config.provider);
+						const { column } = resolveColumn(model, modelKey, w);
+						return applyWhereOperator(column, w, w.field, config.provider);
 					}),
 				);
 				const orClause = or(
 					...orGroup.map((w) => {
-						const { column } = resolveColumn(
-							model,
-							modelKey,
-							w,
-							fieldsAlreadyMapped,
-						);
-						return applyWhereOperator(column, w, config.provider);
+						const { column } = resolveColumn(model, modelKey, w);
+						return applyWhereOperator(column, w, w.field, config.provider);
 					}),
 				);
 
@@ -409,7 +571,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				// and the callback form lets Drizzle supply the aliased column.
 				const rawCondition = (w: Where, field: string) => ({
 					RAW: (table: Record<string, any>) =>
-						applyWhereOperator(table[field], w, config.provider),
+						applyWhereOperator(table[field], w, w.field, config.provider),
 				});
 
 				const convertWhereToColumn = (w: Where) => {
@@ -872,7 +1034,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							const delRes = await tx
 								.delete(table)
-								.where(and(...clause, eq(idColumn, targetId)))
+								.where(eq(idColumn, targetId))
 								.execute();
 							// This branch only runs for mysql, but route through the shared
 							// helper so the affected-row read stays in one place.
@@ -895,42 +1057,38 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						.from(table)
 						.where(...clause)
 						.limit(1);
-					// Repeat the guard on the DELETE itself. PostgreSQL re-checks a
-					// waiting DELETE's own WHERE, but not an uncorrelated subquery's.
-					// See the same code in ../drizzle-adapter.ts.
 					const deleted = await db
 						.delete(table)
-						.where(and(...clause, inArray(idColumn, targetIds)))
+						.where(inArray(idColumn, targetIds))
 						.returning();
 					return (deleted[0] as any) ?? null;
 				},
 				async incrementOne({ model, modelKey = model, where, increment, set }) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey, true);
+					const clause = convertWhereClause(where, model, modelKey);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 
-					// The factory already mapped these keys to column names; see the
-					// same code in ../drizzle-adapter.ts.
 					const assignments: Record<string, unknown> = {};
 					for (const [field, delta] of Object.entries(increment)) {
-						const column = table[field];
+						const columnName = getFieldName({ model: modelKey, field });
+						const column = table[columnName];
 						if (!column) {
 							throw new BetterAuthError(
 								`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 							);
 						}
-						assignments[field] =
-							sql`COALESCE(${column}, 0) + ${sql.param(delta)}`;
+						assignments[columnName] = sql`${column} + ${sql.param(delta)}`;
 					}
 					if (set) {
 						for (const [field, value] of Object.entries(set)) {
-							if (!table[field]) {
+							const columnName = getFieldName({ model: modelKey, field });
+							if (!table[columnName]) {
 								throw new BetterAuthError(
 									`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 								);
 							}
-							assignments[field] = value;
+							assignments[columnName] = value;
 						}
 					}
 
@@ -951,7 +1109,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							await tx
 								.update(table)
 								.set(assignments)
-								.where(and(...clause, eq(idColumn, targetId)))
+								.where(eq(idColumn, targetId))
 								.execute();
 							const updated = await tx
 								.select()

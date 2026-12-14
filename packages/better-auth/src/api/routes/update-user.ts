@@ -2,10 +2,7 @@ import type {
 	BetterAuthOptions,
 	GenericEndpointContext,
 } from "@better-auth/core";
-import {
-	createAuthEndpoint,
-	createAuthMiddleware,
-} from "@better-auth/core/api";
+import { createAuthEndpoint } from "@better-auth/core/api";
 import { runWithTransaction } from "@better-auth/core/context";
 import type { User } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
@@ -14,19 +11,17 @@ import { deleteSessionCookie, setSessionCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
 import type { AdditionalUserFieldsInput } from "../../types";
-import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
 } from "../../utils/password";
-import { isPlaceholderEmail } from "../../utils/placeholder-email";
 import { originCheck } from "../middlewares";
 import { createEmailVerificationToken } from "./email-verification";
 import {
-	getAuthoritativeSessionFromCtx,
 	getSessionFromCtx,
 	isStateful,
 	sensitiveSessionMiddleware,
+	sessionMiddleware,
 } from "./session";
 
 const updateUserBodySchema = z.record(
@@ -36,120 +31,6 @@ const updateUserBodySchema = z.record(
 	z.any(),
 );
 
-/**
- * Updating the user re-signs the session cookie, so a revoked session must not
- * pass on its cookie cache alone. API-key sessions are verified on every
- * request instead.
- */
-const updateUserSessionMiddleware = createAuthMiddleware(async (ctx) => {
-	const session = await getAuthoritativeSessionFromCtx(ctx, {
-		allowOutsideStore: true,
-	});
-	if (!session?.session) {
-		throw APIError.from("UNAUTHORIZED", {
-			message: "Unauthorized",
-			code: "UNAUTHORIZED",
-		});
-	}
-	return {
-		session,
-	};
-});
-
-const SUPPRESSED_USER_UPDATE = Symbol("SUPPRESSED_USER_UPDATE");
-
-type UpdatePersistedUserResult =
-	| { status: "vetoed" }
-	| { status: "updated"; user: User };
-
-/**
- * Persists a user update and resolves the committed user row for session-cookie
- * refresh. Distinguishes hook vetoes (and caller-suppressed post-hook patches)
- * from genuine persistence failures, re-reads the row on an idempotent 0-row
- * update, and falls back to the post-hook patch only in DB-less stateless mode.
- */
-async function tryUpdatePersistedUser(
-	ctx: GenericEndpointContext,
-	sessionUser: User,
-	updateData: Record<string, unknown>,
-	options?: {
-		shouldSuppressWrite?: (data: Record<string, unknown>) => boolean;
-	},
-): Promise<UpdatePersistedUserResult> {
-	let hookPassed = false;
-	let transformedPatch: Record<string, unknown> = updateData;
-	let user: User | null;
-	try {
-		// `updateWithHooks` runs `validateWrite` only after all `update.before` hooks
-		// pass without returning `false`, letting us distinguish a veto from a null
-		// adapter return without altering the `internalAdapter` contract.
-		user = await ctx.context.internalAdapter.updateUser(
-			sessionUser.id,
-			updateData,
-			{
-				validateWrite(data) {
-					if (options?.shouldSuppressWrite?.(data)) {
-						throw SUPPRESSED_USER_UPDATE;
-					}
-					hookPassed = true;
-					transformedPatch = data;
-				},
-			},
-		);
-	} catch (error) {
-		if (error === SUPPRESSED_USER_UPDATE) {
-			return { status: "vetoed" };
-		}
-		throw error;
-	}
-	if (!hookPassed) {
-		return { status: "vetoed" };
-	}
-	if (user) {
-		return { status: "updated", user };
-	}
-	if (ctx.context.options.database) {
-		const persistedUser = await ctx.context.internalAdapter.findUserById(
-			sessionUser.id,
-		);
-		if (!persistedUser) {
-			throw APIError.from(
-				"BAD_REQUEST",
-				BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-			);
-		}
-		return { status: "updated", user: persistedUser };
-	}
-	const sanitizedPatch = Object.fromEntries(
-		Object.entries(transformedPatch).filter(
-			([_, value]) => value !== undefined,
-		),
-	);
-	return {
-		status: "updated",
-		user: {
-			...sessionUser,
-			...sanitizedPatch,
-		},
-	};
-}
-
-/**
- * Persists a user update and rejects hook vetoes with `FAILED_TO_UPDATE_USER`
- * so unpersisted input is never signed into the cookie cache.
- */
-async function updatePersistedUser(
-	ctx: GenericEndpointContext,
-	sessionUser: User,
-	updateData: Record<string, unknown>,
-): Promise<User> {
-	const result = await tryUpdatePersistedUser(ctx, sessionUser, updateData);
-	if (result.status === "vetoed") {
-		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.FAILED_TO_UPDATE_USER);
-	}
-	return result.user;
-}
-
 export const updateUser = <O extends BetterAuthOptions>() =>
 	createAuthEndpoint(
 		"/update-user",
@@ -157,7 +38,7 @@ export const updateUser = <O extends BetterAuthOptions>() =>
 			method: "POST",
 			operationId: "updateUser",
 			body: updateUserBodySchema,
-			use: [updateUserSessionMiddleware],
+			use: [sessionMiddleware],
 			metadata: {
 				$Infer: {
 					body: {} as Partial<AdditionalUserFieldsInput<O>> & {
@@ -245,18 +126,22 @@ export const updateUser = <O extends BetterAuthOptions>() =>
 					message: "No fields to update",
 				});
 			}
-			const updateData = {
-				...(name !== undefined ? { name } : {}),
-				...(image !== undefined ? { image } : {}),
+			const user = await ctx.context.internalAdapter.updateUser(
+				session.user.id,
+				{
+					name,
+					image,
+					...additionalFields,
+				},
+			);
+			const updatedUser = user ?? {
+				...session.user,
+				...(name !== undefined && { name }),
+				...(image !== undefined && { image }),
 				...additionalFields,
 			};
-			const updatedUser = await updatePersistedUser(
-				ctx,
-				session.user,
-				updateData,
-			);
 			/**
-			 * Update the session cookie with the persisted user data
+			 * Update the session cookie with the new user data
 			 */
 			await setSessionCookie(ctx, {
 				session: session.session,
@@ -465,18 +350,12 @@ export const setPassword = createAuthEndpoint.serverOnly(
 		);
 		const passwordHash = await ctx.context.password.hash(newPassword);
 		if (!account) {
-			const linkedAccount = await ctx.context.internalAdapter.linkAccount({
+			await ctx.context.internalAdapter.linkAccount({
 				userId: session.user.id,
 				providerId: "credential",
 				accountId: session.user.id,
 				password: passwordHash,
 			});
-			if (!linkedAccount) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-				);
-			}
 			return ctx.json({
 				status: true,
 			});
@@ -671,7 +550,6 @@ export const deleteUser = createAuthEndpoint(
 		}
 
 		if (ctx.context.options.user.deleteUser?.sendDeleteAccountVerification) {
-			assertCredentialLinkAuthority(ctx.context);
 			const token = generateRandomString(32, "0-9", "a-z");
 			const verification =
 				await ctx.context.internalAdapter.createVerificationValue({
@@ -870,10 +748,6 @@ export const changeEmail = createAuthEndpoint(
 
 		const newEmail = ctx.body.newEmail.toLowerCase();
 
-		if (isPlaceholderEmail(newEmail)) {
-			throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
-		}
-
 		if (newEmail === ctx.context.session.user.email) {
 			ctx.context.logger.warn("Email is the same");
 			throw APIError.fromStatus("BAD_REQUEST", {
@@ -908,10 +782,6 @@ export const changeEmail = createAuthEndpoint(
 			});
 		}
 
-		if (canSendVerification) {
-			assertCredentialLinkAuthority(ctx.context);
-		}
-
 		const existingUser =
 			await ctx.context.internalAdapter.findUserByEmail(newEmail);
 		if (existingUser) {
@@ -933,49 +803,21 @@ export const changeEmail = createAuthEndpoint(
 		 * If the email is not verified, we can update the email if the option is enabled
 		 */
 		if (canUpdateWithoutVerification) {
-			const currentEmail = ctx.context.session.user.email.toLowerCase();
-			const updateResult = await tryUpdatePersistedUser(
-				ctx,
-				ctx.context.session.user,
+			await ctx.context.internalAdapter.updateUser(
+				ctx.context.session.user.id,
 				{ email: newEmail },
-				{
-					shouldSuppressWrite(data) {
-						return (
-							typeof data.email !== "string" ||
-							data.email.toLowerCase() === currentEmail
-						);
-					},
-				},
 			);
-			if (updateResult.status === "vetoed") {
-				// Simulate token generation to match the existing-email branch
-				await createEmailVerificationToken(
-					ctx.context.secret,
-					ctx.context.session.user.email,
-					newEmail,
-					ctx.context.options.emailVerification?.expiresIn,
-					{ userId: ctx.context.session.user.id },
-				);
-				ctx.context.logger.info("Change email suppressed by database hook");
-				return ctx.json({
-					status: true,
-				});
-			}
-			const updatedUser = updateResult.user;
-			if (updatedUser.email.toLowerCase() === currentEmail) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-				);
-			}
 			await setSessionCookie(ctx, {
 				session: ctx.context.session.session,
-				user: updatedUser,
+				user: {
+					...ctx.context.session.user,
+					email: newEmail,
+				},
 			});
 			if (canSendVerification) {
 				const token = await createEmailVerificationToken(
 					ctx.context.secret,
-					updatedUser.email,
+					newEmail,
 					undefined,
 					ctx.context.options.emailVerification?.expiresIn,
 					{ userId: ctx.context.session.user.id },
@@ -988,7 +830,10 @@ export const changeEmail = createAuthEndpoint(
 				await ctx.context.runInBackgroundOrAwait(
 					canSendVerification(
 						{
-							user: updatedUser,
+							user: {
+								...ctx.context.session.user,
+								email: newEmail,
+							},
 							url,
 							token,
 						},

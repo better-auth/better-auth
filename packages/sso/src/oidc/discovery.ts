@@ -15,8 +15,7 @@ import {
 } from "@better-auth/core/utils/host";
 import type { BetterFetchOption } from "@better-fetch/fetch";
 import { betterFetch } from "@better-fetch/fetch";
-import type { JWKSCacheInput } from "jose";
-import { createRemoteJWKSet, customFetch, errors, jwksCache } from "jose";
+import { createRemoteJWKSet, customFetch } from "jose";
 import type { OIDCConfig } from "../types";
 import type {
 	DiscoverOIDCConfigParams,
@@ -73,15 +72,12 @@ export async function discoverOIDCConfig(
 		existingConfig?.discoveryEndpoint ||
 		computeDiscoveryUrl(issuer);
 
-	const isPrivateOriginTrusted =
-		params.isConfiguredTrustedOrigin ?? params.isTrustedOrigin;
-
 	validateDiscoveryUrl(discoveryUrl, params.isTrustedOrigin);
 
 	const discoveryDoc = await fetchDiscoveryDocument(
 		discoveryUrl,
 		timeout,
-		isPrivateOriginTrusted,
+		params.isTrustedOrigin,
 	);
 
 	validateDiscoveryDocument(discoveryDoc, issuer);
@@ -422,51 +418,6 @@ export function assertOIDCAuthorizedParty(
 	}
 }
 
-const MAX_CACHED_JWKS_ENDPOINTS = 100;
-
-/**
- * JWKS key sets fetched by one auth instance, keyed by JWKS URL.
- *
- * jose keeps fetched keys on the resolver that `createRemoteJWKSet` returns, so
- * the resolver built for each sign-in reads and refreshes this shared entry
- * instead of fetching the keys again. jose's defaults decide freshness: keys
- * are reused for 10 minutes, and a reload waits 30 seconds after the previous
- * fetch.
- */
-export type OIDCJWKSCache = Map<string, JWKSCacheInput>;
-
-export function createOIDCJWKSCache(): OIDCJWKSCache {
-	return new Map();
-}
-
-/**
- * Returns the JWKS cache that the SSO plugin's `init` stores on each auth
- * context. It lives on the context rather than the plugin object because one
- * plugin object can serve several auth instances.
- */
-export function getOIDCJWKSCache(ctx: object): OIDCJWKSCache {
-	return (ctx as { ssoOIDCJWKSCache: OIDCJWKSCache }).ssoOIDCJWKSCache;
-}
-
-function getCachedJWKS(
-	cache: OIDCJWKSCache,
-	jwksEndpoint: string,
-): JWKSCacheInput {
-	let entry = cache.get(jwksEndpoint);
-	if (entry) {
-		// Reinsert so the endpoint evicted at the limit is the least recently used.
-		cache.delete(jwksEndpoint);
-	} else {
-		entry = {};
-		if (cache.size >= MAX_CACHED_JWKS_ENDPOINTS) {
-			const oldest = cache.keys().next().value;
-			if (oldest !== undefined) cache.delete(oldest);
-		}
-	}
-	cache.set(jwksEndpoint, entry);
-	return entry;
-}
-
 /**
  * Validate an OIDC ID token using the same endpoint fetch policy as the rest of
  * the SSO OIDC flow.
@@ -479,42 +430,16 @@ export async function validateOIDCIdToken(
 		issuer: string;
 	},
 	isTrustedOrigin: (url: string) => boolean,
-	cache: OIDCJWKSCache,
 ) {
-	// Cached keys skip the fetch and its endpoint check, so check the endpoint
-	// against the current policy before reusing them.
-	validateOIDCEndpointUrl("jwksEndpoint", jwksEndpoint, isTrustedOrigin);
-	const jwksURL = new URL(jwksEndpoint);
-	const jwks = createRemoteJWKSet(jwksURL, {
-		[jwksCache]: getCachedJWKS(cache, jwksURL.href),
+	const jwks = createRemoteJWKSet(new URL(jwksEndpoint), {
 		[customFetch]: (url, init) =>
 			fetchOIDCEndpointResponse("jwksEndpoint", url, init, isTrustedOrigin),
 	});
-	const verify = () =>
-		verifyIdToken(token, {
-			jwks,
-			audience: options.audience,
-			issuer: options.issuer,
-		});
-	let verified: Awaited<ReturnType<typeof verify>>;
-	try {
-		verified = await verify();
-	} catch (error) {
-		// jose refetches for an unknown `kid`, but not when a cached key fails the
-		// signature because the provider replaced it, with or without keeping its
-		// `kid`. Reload once, within jose's cooldown; a failed reload keeps the
-		// cached keys.
-		if (
-			// Compare the code: core may verify with a different jose copy.
-			(error as { code?: unknown } | null)?.code !==
-				errors.JWSSignatureVerificationFailed.code ||
-			jwks.coolingDown
-		) {
-			throw error;
-		}
-		await jwks.reload();
-		verified = await verify();
-	}
+	const verified = await verifyIdToken(token, {
+		jwks,
+		audience: options.audience,
+		issuer: options.issuer,
+	});
 	assertOIDCAuthorizedParty(verified.payload, options.audience);
 	return verified;
 }
@@ -910,7 +835,6 @@ export async function ensureRuntimeDiscovery(
 	config: OIDCConfig,
 	issuer: string,
 	isTrustedOrigin: (url: string) => boolean,
-	isConfiguredTrustedOrigin: (url: string) => boolean = isTrustedOrigin,
 ): Promise<OIDCConfig> {
 	let resolved = config;
 	if (needsRuntimeDiscovery(config)) {
@@ -918,7 +842,6 @@ export async function ensureRuntimeDiscovery(
 			issuer,
 			existingConfig: config,
 			isTrustedOrigin,
-			isConfiguredTrustedOrigin,
 		});
 		resolved = {
 			...config,
@@ -929,9 +852,6 @@ export async function ensureRuntimeDiscovery(
 			jwksEndpoint: hydrated.jwksEndpoint,
 		};
 	}
-	await assertServerFetchedOIDCEndpointsAllowed(
-		resolved,
-		isConfiguredTrustedOrigin,
-	);
+	await assertServerFetchedOIDCEndpointsAllowed(resolved, isTrustedOrigin);
 	return resolved;
 }

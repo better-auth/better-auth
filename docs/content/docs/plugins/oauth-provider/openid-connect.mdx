@@ -141,15 +141,7 @@ The calculation assumes that user IDs contain no dot. [OIDC Core §8.1](https://
   `pairwiseSecret` must be at least 32 characters. Changing it changes every pairwise `sub` and breaks existing client accounts. Treat it as permanent.
 </Callout>
 
-All `redirect_uris` of a pairwise client must share one non-loopback host and port. Better Auth rejects hostless redirects such as `com.example.app:/callback`, loopback hosts such as `localhost`, `127.0.0.1`, or `[::1]`, and custom schemes such as `app://rp.example.com/callback`. Any app can claim a custom scheme or loopback port. New registrations and changes to redirect URIs that violate these rules fail with `invalid_client_metadata`.
-
-Existing loopback clients retain their subjects across unrelated updates. Both [client update endpoints](/docs/plugins/oauth-provider/clients#manage-clients) ignore `subject_type`, so you cannot switch a client to or from `pairwise` through an update.
-
-For clients registered on 1.7.30 or earlier, check the first redirect URI. If it has no host, token issuance and UserInfo requests that need a pairwise subject will fail after the upgrade.
-
-Before upgrading a hostless client, choose one non-loopback hostname and port. Replace the entire redirect list with HTTPS URLs that use that hostname and port. A native app cannot keep its custom scheme alongside the new URLs. Changing the hostname or port changes every user's `sub`, so coordinate the change with the client to migrate its account mappings. Changing only the path preserves the subject.
-
-Better Auth does not support `sector_identifier_uri` and rejects registrations that would need it. See [OIDC Core §8.1](https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg) and [OIDC Registration §2](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata).
+`sector_identifier_uri` is not supported. All `redirect_uris` of a pairwise client must therefore share one host and port. Pairwise clients also cannot use custom-scheme redirect URIs with a host, such as `app://rp.example.com/callback`. Any app can claim a custom scheme, and that app would receive the same `sub` as a pairwise web client that redirects to `rp.example.com`. Registration fails with `invalid_client_metadata` in either case. [OIDC Core §8.1](https://openid.net/specs/openid-connect-core-1_0.html#PairwiseAlg) and [OIDC Registration §2](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata) say a provider that uses pairwise subjects should use `sector_identifier_uri`. Better Auth does not read it. It rejects a registration that would need it instead of deriving a `sub` from the wrong sector.
 
 ## RP-initiated logout
 
@@ -171,13 +163,13 @@ await auth.api.adminCreateOAuthClient({
 * Better Auth [redirects after logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RedirectionAfterLogout) only when `post_logout_redirect_uri` exactly matches one of the client's registered `post_logout_redirect_uris`, and adds `state` only to that redirect. For example, `https://app.example.com/logout/` does not match a registered `https://app.example.com/logout`. Without a matching URI, a browser shows a logged-out page from Better Auth.
 * An `id_token_hint` that fails validation gets one of these answers:
 
-  * On a browser navigation with a current session, the user sees the confirmation page, as when no hint is sent. After the user confirms, Better Auth shows its logged-out page and does not redirect, even when the request carries a `client_id` and a registered `post_logout_redirect_uri`.
+  * On a browser navigation with a current session, the user sees the confirmation page, as when no hint is sent. If the request carries a `client_id` and a registered `post_logout_redirect_uri`, the redirect happens after the user confirms.
   * In any other case, the endpoint returns 401 `invalid_token`, as JSON or, for a browser navigation, as an error page. It does not redirect.
-  * When no client is found, a browser navigation with a current session gets the confirmation page. Otherwise, the endpoint returns 400 `invalid_client`.
+  * When no client is found, the second answer is 400 `invalid_client`, and the confirmation in the first answer ends without a redirect.
 
   A disabled client gets 400 `invalid_client`, and a client without `enable_end_session` gets 401 `invalid_client`, before the hint is checked.
 
-  These answers follow [RP-Initiated Logout §4](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#ValidationAndErrorHandling), which says the provider must not redirect to the client when it detects an error in the request.
+  [RP-Initiated Logout §4](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#ValidationAndErrorHandling) says the provider must not redirect to the client when it detects an error in the request. Better Auth redirects after the user confirms.
 
 Enable this only for clients you trust. The client, or anyone holding an ID token it received, can end that token's session without confirmation, for these reasons:
 
@@ -205,7 +197,7 @@ await auth.api.adminCreateOAuthClient({
 * Logout Tokens carry `typ: logout+jwt`, always include `sid`, and live for 120 seconds. The JWT plugin signs them, so a client verifies them with your JWKS. Each [request](https://openid.net/specs/openid-connect-backchannel-1_0.html#BCRequest) has a 5 second timeout and is not retried.
 * Better Auth also revokes the session's access tokens and its refresh tokens without `offline_access`. Introspection and UserInfo then reject those access tokens, but a resource server that verifies JWT access tokens locally keeps accepting them until they expire. An opaque access token issued by a refresh that runs while sign-out is in progress can also stay active until it expires, on databases that enforce the session foreign key. Refresh tokens with `offline_access` survive, as [§2.7](https://openid.net/specs/openid-connect-backchannel-1_0.html#BCActions) allows. Tokens from the device authorization grant are not tied to a session, so sign-out does not end them.
 * A new grant gets a refresh token only when it includes `offline_access`, and that token survives the end of the session. [RFC 10017 §6.3.2.3](https://www.rfc-editor.org/rfc/rfc10017.html#section-6.3.2.3) says authorization servers should link the lifetime of a refresh token to the user's authenticated session when the client is a browser-based app. The provider has no option that binds every refresh token to the session. A browser-based app whose tokens must end with the session has two choices. It can omit `offline_access`, which means it gets no refresh token and must authorize again when its access token expires. Or it can keep its tokens on a server that handles back-channel logout.
-* `backchannel_logout_uri` must be a public `https` URL with no credentials or fragment. Loopback, private, and metadata hosts are rejected at registration with `invalid_client_metadata`. Before delivery, Better Auth resolves hostnames via `node:dns/promises` (when available) and skips the client if lookup fails or returns a non-public address. Origins listed in `trustedOrigins` skip DNS resolution; token revocation still runs when delivery is skipped. Because delivery still uses `fetch` (which resolves hostnames again) and runtimes without `node:dns/promises` check hostnames only, deployments allowing untrusted client registration should still restrict outbound private-network egress.
+* `backchannel_logout_uri` must be a public `https` URL with no credentials or fragment. Loopback, private, and metadata hosts are rejected with `invalid_client_metadata`. The check does not resolve DNS, so a public name that resolves to a private address passes. If untrusted parties can register clients on your server, block outbound requests from the auth server to private networks.
 * Clients registered through [CIMD](/docs/plugins/cimd) cannot use back-channel logout.
 
 <Callout type="warn">

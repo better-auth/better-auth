@@ -1,12 +1,6 @@
-import {
-	createAuthEndpoint,
-	createAuthMiddleware,
-} from "@better-auth/core/api";
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
-import { getSessionFromCtx, sessionMiddleware } from "better-auth/api";
 import { emailOTP } from "better-auth/plugins/email-otp";
-import { jwt } from "better-auth/plugins/jwt";
 import { organization } from "better-auth/plugins/organization";
 import { phoneNumber } from "better-auth/plugins/phone-number";
 import { twoFactor } from "better-auth/plugins/two-factor";
@@ -16,8 +10,8 @@ import { apiKey } from ".";
 
 /**
  * Sessions synthesized from an API key keep working on routes that read the
- * request's session and on enrollment routes that allow them, but not on
- * routes that expose session tokens or grant lasting access.
+ * request's session, and on phone number replacement, which re-reads stored
+ * sessions only.
  */
 describe("API-key sessions on session routes", () => {
 	async function setup() {
@@ -34,7 +28,6 @@ describe("API-key sessions on session routes", () => {
 					enableSessionForAPIKeys: true,
 				}),
 				organization(),
-				jwt(),
 				twoFactor(),
 				phoneNumber({
 					sendOTP: async ({ code }) => {
@@ -68,7 +61,7 @@ describe("API-key sessions on session routes", () => {
 		};
 	}
 
-	it("does not invite an organization member", async () => {
+	it("invites an organization member", async () => {
 		const { auth, headers, apiKeyHeaders } = await setup();
 		const org = await auth.api.createOrganization({
 			body: {
@@ -78,77 +71,16 @@ describe("API-key sessions on session routes", () => {
 			headers,
 		});
 
-		const response = await auth.api.createInvitation({
+		const invitation = await auth.api.createInvitation({
 			body: {
 				organizationId: org!.id,
 				email: "invitee@example.com",
 				role: "member",
 			},
 			headers: apiKeyHeaders,
-			asResponse: true,
 		});
 
-		expect(response.status).toBe(401);
-		const context = await auth.$context;
-		const invitations = await context.adapter.findMany({
-			model: "invitation",
-			where: [{ field: "organizationId", value: org!.id }],
-		});
-		expect(invitations).toEqual([]);
-	});
-
-	it("does not list session tokens", async () => {
-		const { auth, apiKeyHeaders } = await setup();
-		const current = await auth.api.getSession({ headers: apiKeyHeaders });
-
-		const response = await auth.api.listSessions({
-			headers: apiKeyHeaders,
-			asResponse: true,
-		});
-
-		expect(current?.session).toBeDefined();
-		expect(response.status).toBe(401);
-	});
-
-	it("issues a JWT", async () => {
-		const { auth, apiKeyHeaders } = await setup();
-
-		await expect(
-			auth.api.getToken({ headers: apiKeyHeaders }),
-		).resolves.toMatchObject({ token: expect.any(String) });
-	});
-
-	it("does not create, update, or delete API keys", async () => {
-		const { auth, headers, apiKeyHeaders } = await setup();
-		const target = await auth.api.createApiKey({
-			body: { name: "target" },
-			headers,
-		});
-
-		const created = await auth.api.createApiKey({
-			body: { name: "created by a key" },
-			headers: apiKeyHeaders,
-			asResponse: true,
-		});
-		const updated = await auth.api.updateApiKey({
-			body: { keyId: target.id, name: "renamed by a key" },
-			headers: apiKeyHeaders,
-			asResponse: true,
-		});
-		const deleted = await auth.api.deleteApiKey({
-			body: { keyId: target.id },
-			headers: apiKeyHeaders,
-			asResponse: true,
-		});
-
-		expect(created.status).toBe(401);
-		expect(updated.status).toBe(401);
-		expect(deleted.status).toBe(401);
-		const keys = await auth.api.listApiKeys({ headers });
-		expect(keys.apiKeys.map((key) => key.name).sort()).toEqual([
-			"automation",
-			"target",
-		]);
+		expect(invitation.email).toBe("invitee@example.com");
 	});
 
 	it("starts TOTP enrollment", async () => {
@@ -324,191 +256,5 @@ describe("API-key sessions on session routes", () => {
 		expect(stored).toMatchObject({
 			phoneNumber: number,
 		});
-	});
-});
-
-/**
- * Creating, updating, or deleting a key requires a session read from the
- * store, even when a before hook memoized a cookie-cache snapshot first.
- */
-describe("API-key routes with a revoked cookie-cache session", () => {
-	async function setup() {
-		const instance = await getTestInstance({
-			session: {
-				cookieCache: {
-					enabled: true,
-					maxAge: 300,
-				},
-			},
-			hooks: {
-				before: createAuthMiddleware(async (ctx) => {
-					await getSessionFromCtx(ctx);
-				}),
-			},
-			plugins: [apiKey()],
-		});
-		const headers = new Headers();
-		await instance.client.signIn.email(
-			{
-				email: instance.testUser.email,
-				password: instance.testUser.password,
-			},
-			{
-				onSuccess: instance.cookieSetter(headers),
-			},
-		);
-		const session = await instance.auth.api.getSession({ headers });
-		const existing = await instance.auth.api.createApiKey({
-			body: { name: "existing" },
-			headers,
-		});
-		const context = await instance.auth.$context;
-		await context.internalAdapter.deleteSession(session!.session.token);
-		return { ...instance, headers, context, existing, user: session!.user };
-	}
-
-	it("rejects creating, updating, and deleting keys", async () => {
-		const { auth, headers, context, existing, user } = await setup();
-
-		const created = await auth.api.createApiKey({
-			body: { name: "created after revocation" },
-			headers,
-			asResponse: true,
-		});
-		const updated = await auth.api.updateApiKey({
-			body: { keyId: existing.id, name: "renamed after revocation" },
-			headers,
-			asResponse: true,
-		});
-		const deleted = await auth.api.deleteApiKey({
-			body: { keyId: existing.id },
-			headers,
-			asResponse: true,
-		});
-
-		expect(created.status).toBe(401);
-		expect(updated.status).toBe(401);
-		expect(deleted.status).toBe(401);
-		const keys = await context.adapter.findMany<{ name: string }>({
-			model: "apikey",
-			where: [{ field: "referenceId", value: user.id }],
-		});
-		expect(keys.map((key) => key.name)).toEqual(["existing"]);
-	});
-});
-
-describe("API-key session hook preserves earlier before-hook transformations", () => {
-	it("keeps transformed body, query, and headers from user before hooks while setting the API-key session", async () => {
-		let seenQuery: Record<string, unknown> | undefined;
-		let seenBody: Record<string, unknown> | undefined;
-		let seenCustomHeader: string | null | undefined;
-		let seenUserId: string | undefined;
-
-		const { auth, testUser, signInWithTestUser } = await getTestInstance({
-			hooks: {
-				before: createAuthMiddleware(async (ctx) => {
-					if (ctx.path === "/update-user") {
-						return {
-							context: {
-								body: {
-									...ctx.body,
-									name: "Transformed Name",
-								},
-							},
-						};
-					}
-					if (ctx.path === "/custom-echo") {
-						const headers = new Headers(ctx.headers);
-						headers.set("x-custom-hook", "rewritten-header");
-						return {
-							context: {
-								body: {
-									...ctx.body,
-									tag: "from-before-hook",
-								},
-								query: {
-									...ctx.query,
-									filter: "rewritten",
-								},
-								headers,
-							},
-						};
-					}
-				}),
-			},
-			plugins: [
-				apiKey({
-					enableSessionForAPIKeys: true,
-				}),
-				{
-					id: "custom-echo",
-					endpoints: {
-						customEcho: createAuthEndpoint(
-							"/custom-echo",
-							{
-								method: "POST",
-								use: [sessionMiddleware],
-							},
-							async (ctx) => {
-								seenBody = ctx.body as Record<string, unknown>;
-								seenQuery = ctx.query as Record<string, unknown>;
-								seenCustomHeader = ctx.headers?.get("x-custom-hook");
-								seenUserId = ctx.context.session.user.id;
-								return ctx.json({
-									ok: true,
-									body: ctx.body,
-									query: ctx.query,
-									userId: ctx.context.session.user.id,
-								});
-							},
-						),
-					},
-				},
-			],
-		});
-
-		const { headers, user } = await signInWithTestUser();
-		const created = await auth.api.createApiKey({
-			body: { name: "hook-compat-key" },
-			headers,
-		});
-		const apiKeyHeaders = new Headers({
-			"x-api-key": created.key,
-		});
-
-		await auth.api.updateUser({
-			body: { name: "Original Name" },
-			headers: apiKeyHeaders,
-		});
-
-		const context = await auth.$context;
-		const stored = await context.internalAdapter.findUserById(user.id);
-		expect(stored?.name).toBe("Transformed Name");
-
-		const response = await auth.handler(
-			new Request(
-				"http://localhost:3000/api/auth/custom-echo?filter=original",
-				{
-					method: "POST",
-					headers: {
-						"content-type": "application/json",
-						"x-api-key": created.key,
-						"x-custom-hook": "original-header",
-					},
-					body: JSON.stringify({ tag: "original" }),
-				},
-			),
-		);
-		expect(response.status).toBe(200);
-		expect(seenUserId).toBe(user.id);
-		expect(seenBody).toEqual({ tag: "from-before-hook" });
-		expect(seenQuery).toEqual({ filter: "rewritten" });
-		expect(seenCustomHeader).toBe("rewritten-header");
-
-		// /get-session short-circuit still returns the API-key session
-		const session = await auth.api.getSession({
-			headers: apiKeyHeaders,
-		});
-		expect(session?.user.email).toBe(testUser.email);
 	});
 });

@@ -11,7 +11,6 @@ import { createEmailVerificationToken } from "../../api";
 import { setSessionCookie } from "../../cookies";
 import { mergeSchema, parseUserOutput } from "../../db";
 import type { InferOptionSchema } from "../../types/plugins";
-import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { assertPasswordNotTooLong } from "../../utils/password";
 import { PACKAGE_VERSION } from "../../version";
 import { USERNAME_ERROR_CODES as ERROR_CODES } from "./error-codes";
@@ -528,7 +527,6 @@ const usernameImpl = <IncludeDisplayUsername extends boolean>(
 						}
 
 						if (ctx.context.options?.emailVerification?.sendOnSignIn) {
-							assertCredentialLinkAuthority(ctx.context);
 							const token = await createEmailVerificationToken(
 								ctx.context.secret,
 								user.email,

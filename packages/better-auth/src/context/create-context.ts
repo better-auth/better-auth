@@ -29,11 +29,7 @@ import { createInternalAdapter } from "../db/internal-adapter";
 import { DEFAULT_SECRET } from "../utils/constants";
 import { isPromise } from "../utils/is-promise";
 import { checkPassword } from "../utils/password";
-import {
-	getBaseURL,
-	getConfiguredBaseURL,
-	isDynamicBaseURLConfig,
-} from "../utils/url";
+import { getBaseURL, isDynamicBaseURLConfig } from "../utils/url";
 import {
 	getInternalPlugins,
 	getTrustedOrigins,
@@ -69,14 +65,14 @@ function validateSecret(
 ): void {
 	const isDefaultSecret = secret === DEFAULT_SECRET;
 
+	if (isTest()) {
+		return;
+	}
+
 	if (isDefaultSecret && isProduction) {
 		throw new BetterAuthError(
 			"You are using the default secret. Please set `BETTER_AUTH_SECRET` in your environment variables or pass `secret` in your auth config.",
 		);
-	}
-
-	if (isTest()) {
-		return;
 	}
 
 	if (!secret) {
@@ -150,18 +146,12 @@ export async function createAuthContext<Options extends BetterAuthOptions>(
 		}
 	}
 
-	const configuredBaseURL = isDynamicConfig
+	const baseURL = isDynamicConfig
 		? undefined
-		: getConfiguredBaseURL(
+		: getBaseURL(
 				typeof options.baseURL === "string" ? options.baseURL : undefined,
 				options.basePath,
 			);
-
-	const baseURL =
-		configuredBaseURL ||
-		(isDynamicConfig
-			? undefined
-			: getBaseURL(undefined, options.basePath, undefined, false));
 
 	if (!baseURL && !isDynamicConfig) {
 		logger.warn(
@@ -191,9 +181,6 @@ Most of the features of Better Auth will not work correctly.`,
 	let secretConfig: string | SecretConfig;
 
 	if (secretsArray) {
-		if (isProduction && options.secret === DEFAULT_SECRET) {
-			validateSecret(options.secret, logger);
-		}
 		validateSecretsArray(secretsArray, logger);
 		secret = secretsArray[0]!.value;
 		secretConfig = buildSecretConfig(secretsArray, legacySecret);
@@ -297,24 +284,12 @@ Most of the features of Better Auth will not work correctly.`,
 
 	const hasPluginFn = (id: string) => pluginIds.has(id);
 
-	const initialTrustedOrigins = options.trustedOrigins;
-	const initialBaseURL = options.baseURL;
-	const { trustedOrigins, isConfiguredTrustedOrigin } = await getTrustedOrigins(
-		isDynamicConfig ? options : { ...options, baseURL: configuredBaseURL },
-	);
-	if (baseURL && !configuredBaseURL) {
-		trustedOrigins.unshift(new URL(baseURL).origin);
-	}
+	const trustedOrigins = await getTrustedOrigins(options);
 	const trustedProviders = await getTrustedProviders(options);
 
 	const ctx: AuthContext = {
 		appName: options.appName || "Better Auth",
 		baseURL: baseURL || "",
-		baseURLSource: isDynamicConfig
-			? "dynamic-allowed"
-			: configuredBaseURL
-				? "configured"
-				: "inferred",
 		version: getBetterAuthVersion(),
 		socialProviders: providers,
 		options,
@@ -327,8 +302,12 @@ Most of the features of Better Auth will not work correctly.`,
 		tables,
 		trustedOrigins,
 		trustedProviders,
-		isConfiguredTrustedOrigin,
-		isTrustedOrigin(url, settings) {
+		isTrustedOrigin(
+			url: string,
+			settings?: {
+				allowRelativePaths: boolean;
+			},
+		) {
 			return this.trustedOrigins.some((origin) =>
 				matchesOriginPattern(url, origin, settings),
 			);
@@ -460,28 +439,6 @@ Most of the features of Better Auth will not work correctly.`,
 	const initOrPromise = runPluginInit(ctx);
 	if (isPromise(initOrPromise)) {
 		await initOrPromise;
-	}
-
-	if (
-		ctx.options.trustedOrigins !== initialTrustedOrigins ||
-		ctx.options.baseURL !== initialBaseURL
-	) {
-		const refreshedOrigins = await getTrustedOrigins(
-			isDynamicBaseURLConfig(ctx.options.baseURL)
-				? ctx.options
-				: {
-						...ctx.options,
-						baseURL:
-							ctx.options.baseURL !== initialBaseURL
-								? ctx.options.baseURL
-								: configuredBaseURL,
-					},
-		);
-		if (baseURL && !configuredBaseURL) {
-			refreshedOrigins.trustedOrigins.unshift(new URL(baseURL).origin);
-		}
-		ctx.trustedOrigins = refreshedOrigins.trustedOrigins;
-		ctx.isConfiguredTrustedOrigin = refreshedOrigins.isConfiguredTrustedOrigin;
 	}
 
 	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);

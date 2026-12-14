@@ -6,17 +6,4 @@ export {
 	parseGenericState,
 } from "../state";
 export * from "./hide-metadata";
-export {
-	getBaseURL,
-	getHost,
-	getHostFromSource,
-	getOrigin,
-	getProtocol,
-	getProtocolFromSource,
-	isDynamicBaseURLConfig,
-	isRequestLike,
-	matchesHostPattern,
-	resolveBaseURL,
-	resolveDynamicBaseURL,
-	trimTrailingSlashes,
-} from "./url";
+export * from "./url";

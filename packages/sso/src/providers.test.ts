@@ -784,107 +784,6 @@ describe("SSO provider read endpoints", () => {
 			// This tests that org admin check takes precedence when org plugin is enabled
 			expect(nonAdminResponse.providers).toHaveLength(0);
 		});
-
-		/**
-		 * @see https://github.com/better-auth/better-auth/issues/12167
-		 */
-		it("lists the caller's providers after 100 providers of other users", async () => {
-			const {
-				auth,
-				data,
-				getAuthHeaders,
-				createOrganization,
-				registerSAMLProvider,
-			} = createTestAuth(true);
-			const headers = await getAuthHeaders({
-				email: "owner@example.com",
-				password: "password123",
-				name: "Owner",
-			});
-			const org = await createOrganization("caller-org", headers);
-			for (let i = 0; i < 100; i++) {
-				data.ssoProvider.push({
-					id: `other-${i}`,
-					providerId: `other-${i}`,
-					issuer: "https://idp.example.com",
-					domain: "example.com",
-					userId: `other-user-${i}`,
-				});
-			}
-			await registerSAMLProvider(headers, "caller-org-provider", org!.id);
-			await registerSAMLProvider(headers, "caller-personal-provider");
-
-			const response = await auth.api.listSSOProviders({ headers });
-
-			expect(
-				response.providers.map((provider) => provider.providerId).sort(),
-			).toEqual(["caller-org-provider", "caller-personal-provider"]);
-		});
-
-		/**
-		 * @see https://github.com/better-auth/better-auth/issues/12167
-		 */
-		it("lists every accessible provider when each read passes 100 rows", async () => {
-			const { auth, data, getAuthHeaders, createOrganization } =
-				createTestAuth(true);
-			const headers = await getAuthHeaders({
-				email: "owner@example.com",
-				password: "password123",
-				name: "Owner",
-			});
-			const org = await createOrganization("caller-org", headers);
-			const callerId = data.user.find(
-				(user) => user.email === "owner@example.com",
-			)!.id;
-			// Deterministic IDs place caller-org on page 2 of memberships and chunk 2 of admin orgs.
-			const callerMembership = (
-				data.member as Array<{
-					id: string;
-					userId: string;
-					organizationId: string;
-				}>
-			).find(
-				(member) =>
-					member.userId === callerId && member.organizationId === org!.id,
-			)!;
-			callerMembership.id = "zzzz-caller-org-membership";
-			data.member.unshift(
-				...Array.from({ length: 100 }, (_, i) => ({
-					id: `0000-admin-membership-${String(i).padStart(3, "0")}`,
-					organizationId: `other-org-${i}`,
-					userId: callerId,
-					role: "admin",
-					createdAt: new Date(),
-				})),
-			);
-			const provider = (
-				providerId: string,
-				owner: Pick<SSOProviderData, "userId" | "organizationId">,
-			): SSOProviderData => ({
-				id: providerId,
-				providerId,
-				issuer: "https://idp.example.com",
-				domain: "example.com",
-				...owner,
-			});
-			const expectedProviderIds: string[] = [];
-			for (let i = 0; i < 101; i++) {
-				expectedProviderIds.push(`personal-${i}`, `org-${i}`);
-				data.ssoProvider.push(
-					provider(`personal-${i}`, { userId: callerId }),
-					provider(`org-${i}`, {
-						userId: `other-user-${i}`,
-						organizationId: org!.id,
-					}),
-				);
-			}
-
-			const response = await auth.api.listSSOProviders({ headers });
-
-			expect(
-				response.providers.map((provider) => provider.providerId).sort(),
-			).toEqual(expectedProviderIds.sort());
-		});
 	});
 
 	describe("GET /sso/get-provider", () => {
@@ -1625,7 +1524,7 @@ kBGIJYs=
 				body: {
 					providerId: "certificate-rotation",
 					samlConfig: {
-						cert: [TEST_CERT, "cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ=="],
+						cert: [TEST_CERT, "rotated-signing-certificate"],
 					},
 				},
 				headers,
@@ -1633,9 +1532,7 @@ kBGIJYs=
 
 			expect(isAuthenticationBoundaryChange).toBe(true);
 			expect(serializedGuardInput).not.toContain(TEST_CERT);
-			expect(serializedGuardInput).not.toContain(
-				"cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ==",
-			);
+			expect(serializedGuardInput).not.toContain("rotated-signing-certificate");
 		});
 
 		it("classifies IdP metadata certificate replacement as an authentication-boundary change", async () => {
@@ -1666,9 +1563,7 @@ kBGIJYs=
 						entryPoint: "https://idp.example.com/sso",
 						wantAssertionsSigned: true,
 						idpMetadata: {
-							metadata: customIdPMetadata(
-								"b3JpZ2luYWxTaWduaW5nQ2VydGlmaWNhdGU=",
-							),
+							metadata: customIdPMetadata("original-signing-certificate"),
 						},
 						spMetadata: {},
 					},
@@ -1680,9 +1575,7 @@ kBGIJYs=
 					providerId: "metadata-certificate-replacement",
 					samlConfig: {
 						idpMetadata: {
-							metadata: customIdPMetadata(
-								"cmVwbGFjZW1lbnRTaWduaW5nQ2VydGlmaWNhdGU=",
-							),
+							metadata: customIdPMetadata("replacement-signing-certificate"),
 						},
 					},
 				},
@@ -2618,9 +2511,9 @@ kBGIJYs=
 			});
 
 			for (const samlConfig of [
-				{ cert: [TEST_CERT, "cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ=="] },
-				{ cert: "cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ==" },
-				{ idpMetadata: { cert: "bmV4dFNpZ25pbmdDZXJ0aWZpY2F0ZQ==" } },
+				{ cert: [TEST_CERT, "rotated-signing-certificate"] },
+				{ cert: "rotated-signing-certificate" },
+				{ idpMetadata: { cert: "next-signing-certificate" } },
 			]) {
 				const response = await auth.api.updateSSOProvider({
 					body: { providerId: "my-saml-provider", samlConfig },

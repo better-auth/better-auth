@@ -22,24 +22,111 @@ import {
 	count,
 	desc,
 	eq,
+	gt,
+	gte,
 	inArray,
 	is,
+	isNotNull,
 	isNull,
+	like,
+	lt,
+	lte,
+	ne,
+	notInArray,
 	or,
 	sql,
 } from "drizzle-orm";
 import { fromDriverDate, toDriverDate } from "./date-columns";
-import { getAffectedRowCount } from "./driver-result";
 import type { RelationKeysByModel } from "./join-relation-key";
 import {
 	buildRelationKeysByModel,
 	getOneToOneRelationKey,
 } from "./join-relation-key";
-import { applyWhereOperator, readMySqlUpdatedRow } from "./query-builders";
+import {
+	insensitiveEq,
+	insensitiveIlike,
+	insensitiveInArray,
+	insensitiveNe,
+	insensitiveNotInArray,
+} from "./query-builders";
 import { findDrizzleSchemaProblems } from "./schema-check";
 
 export interface DB {
 	[key: string]: any;
+}
+
+/**
+ * Derive the number of affected rows from a Drizzle write result.
+ *
+ * Drizzle returns the raw per-driver result for a non-returning write, so the
+ * count lives under a different field per driver: node-postgres / neon expose
+ * `rowCount`, postgres-js / bun-sql carry `count` on an Array subclass, mysql2
+ * reports `affectedRows` (in a result-header array), planetscale and other
+ * serverless drivers use `rowsAffected`, better-sqlite3 uses `changes`, and
+ * Cloudflare D1 nests the count under `meta.changes`. This normalizes them so
+ * write methods that depend on affected rows honor the adapter contract instead
+ * of leaking the raw driver result.
+ */
+function getAffectedRowCount(
+	result: unknown,
+	operation: "updateMany" | "deleteMany" | "consumeOne",
+	context: { model: string; where: Where[] },
+): number {
+	let count: unknown = 0;
+	if (result && typeof result === "object" && "rowCount" in result) {
+		// node-postgres / neon expose `rowCount`.
+		count = (result as { rowCount: unknown }).rowCount;
+	} else if (
+		result &&
+		typeof result === "object" &&
+		typeof (result as { count?: unknown }).count === "number"
+	) {
+		// postgres-js / bun-sql return an Array subclass carrying `count`.
+		// A non-returning write has length 0, so read this before the Array
+		// branch falls back to `result.length`.
+		count = (result as { count: number }).count;
+	} else if (Array.isArray(result)) {
+		// mysql2 returns a `[ResultSetHeader]` tuple.
+		count =
+			result.length > 0 && hasDriverRowCount(result[0])
+				? readDriverRowCount(result[0])
+				: result.length;
+	} else if (hasDriverRowCount(result)) {
+		count = readDriverRowCount(result);
+	}
+	if (typeof count !== "number" || !Number.isFinite(count)) {
+		logger.error(
+			`[Drizzle Adapter] The result of the ${operation} operation is not a finite number. This is likely a bug in the adapter. Please report this issue to the Better Auth team.`,
+			{ result, ...context },
+		);
+		throw new BetterAuthError(
+			`Drizzle adapter ${operation} returned an invalid affected row count`,
+		);
+	}
+	return count;
+}
+
+function readDriverRowCount(result: unknown): unknown {
+	if (!result || typeof result !== "object") return undefined;
+	const driverResult = result as Record<string, unknown>;
+	if ("affectedRows" in driverResult) return driverResult.affectedRows;
+	if ("rowsAffected" in driverResult) return driverResult.rowsAffected;
+	if ("changes" in driverResult) return driverResult.changes;
+
+	// Cloudflare D1 nests the affected-row count under `meta.changes`.
+	// @see https://developers.cloudflare.com/d1/worker-api/return-object/
+	if ("meta" in driverResult) {
+		const meta = driverResult.meta;
+		if (meta && typeof meta === "object" && "changes" in meta) {
+			return meta.changes;
+		}
+	}
+
+	return undefined;
+}
+
+function hasDriverRowCount(result: unknown): boolean {
+	return readDriverRowCount(result) !== undefined;
 }
 
 export interface DrizzleAdapterConfig {
@@ -162,15 +249,19 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const table = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					return readMySqlUpdatedRow({
-						db,
-						table,
-						insertResult,
-						where,
-						data,
-						convertWhere: (targetWhere) =>
-							convertWhereClause(targetWhere, model, modelKey),
+					const updatedWhere = where.map((w) => {
+						if (data[w.field] !== undefined) {
+							return { ...w, value: data[w.field] };
+						}
+						return w;
 					});
+
+					const clause = convertWhereClause(updatedWhere, model, modelKey);
+					const res = await db
+						.select()
+						.from(table)
+						.where(...clause);
+					return res[0];
 				}
 
 				const fetchInserted = async (tx: DB) => {
@@ -267,23 +358,19 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				where: Where[],
 				model: string,
 				modelKey: string,
-				fieldsAlreadyMapped = false,
 			) {
 				const schemaModel = getSchema(model);
-				const resolveColumn = (w: Where): Column => {
-					const field = fieldsAlreadyMapped
-						? w.field
-						: getFieldName({
-								model: modelKey,
-								field: w.field,
-							});
-					const column: unknown = schemaModel[field];
-					if (!is(column, Column)) {
+				const resolveFieldName = (where: Where) => {
+					const field = getFieldName({
+						model: modelKey,
+						field: where.field,
+					});
+					if (!is(schemaModel[field], Column)) {
 						throw new BetterAuthError(
-							`The field "${w.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
+							`The field "${where.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 						);
 					}
-					return column;
+					return field;
 				};
 				if (!where) return [];
 				if (where.length === 1) {
@@ -291,7 +378,112 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 					if (!w) {
 						return [];
 					}
-					return [applyWhereOperator(resolveColumn(w), w, config.provider)];
+					const field = resolveFieldName(w);
+					const mode = w.mode ?? "sensitive";
+					const isInsensitive =
+						mode === "insensitive" &&
+						(typeof w.value === "string" ||
+							(Array.isArray(w.value) &&
+								w.value.every((v) => typeof v === "string")));
+
+					if (w.operator === "in") {
+						if (!Array.isArray(w.value)) {
+							throw new BetterAuthError(
+								`The value for the field "${w.field}" must be an array when using the "in" operator.`,
+							);
+						}
+						if (isInsensitive) {
+							return [
+								insensitiveInArray(schemaModel[field], w.value as string[]),
+							];
+						}
+						return [inArray(schemaModel[field], w.value)];
+					}
+					if (w.operator === "not_in") {
+						if (!Array.isArray(w.value)) {
+							throw new BetterAuthError(
+								`The value for the field "${w.field}" must be an array when using the "not_in" operator.`,
+							);
+						}
+						if (isInsensitive) {
+							return [
+								insensitiveNotInArray(schemaModel[field], w.value as string[]),
+							];
+						}
+						return [notInArray(schemaModel[field], w.value)];
+					}
+					if (w.operator === "contains") {
+						if (isInsensitive && typeof w.value === "string") {
+							return [
+								insensitiveIlike(
+									schemaModel[field],
+									`%${w.value}%`,
+									config.provider,
+								),
+							];
+						}
+						return [like(schemaModel[field], `%${w.value}%`)];
+					}
+					if (w.operator === "starts_with") {
+						if (isInsensitive && typeof w.value === "string") {
+							return [
+								insensitiveIlike(
+									schemaModel[field],
+									`${w.value}%`,
+									config.provider,
+								),
+							];
+						}
+						return [like(schemaModel[field], `${w.value}%`)];
+					}
+					if (w.operator === "ends_with") {
+						if (isInsensitive && typeof w.value === "string") {
+							return [
+								insensitiveIlike(
+									schemaModel[field],
+									`%${w.value}`,
+									config.provider,
+								),
+							];
+						}
+						return [like(schemaModel[field], `%${w.value}`)];
+					}
+
+					if (w.operator === "lt") {
+						return [lt(schemaModel[field], w.value)];
+					}
+
+					if (w.operator === "lte") {
+						return [lte(schemaModel[field], w.value)];
+					}
+
+					if (w.operator === "ne") {
+						if (w.value === null) {
+							return [isNotNull(schemaModel[field])];
+						}
+						if (isInsensitive && typeof w.value === "string") {
+							return [insensitiveNe(schemaModel[field], w.value)];
+						}
+						return [ne(schemaModel[field], w.value)];
+					}
+
+					if (w.operator === "gt") {
+						return [gt(schemaModel[field], w.value)];
+					}
+
+					if (w.operator === "gte") {
+						return [gte(schemaModel[field], w.value)];
+					}
+
+					// eq operator
+
+					if (w.value === null) {
+						return [isNull(schemaModel[field])];
+					}
+					if (isInsensitive && typeof w.value === "string") {
+						return [insensitiveEq(schemaModel[field], w.value)];
+					}
+					return [eq(schemaModel[field], w.value)];
 				}
 				const andGroup = where.filter(
 					(w) => w.connector === "AND" || !w.connector,
@@ -299,14 +491,209 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const orGroup = where.filter((w) => w.connector === "OR");
 
 				const andClause = and(
-					...andGroup.map((w) =>
-						applyWhereOperator(resolveColumn(w), w, config.provider),
-					),
+					...andGroup.map((w) => {
+						const field = resolveFieldName(w);
+						const mode = w.mode ?? "sensitive";
+						const isInsensitive =
+							mode === "insensitive" &&
+							(typeof w.value === "string" ||
+								(Array.isArray(w.value) &&
+									w.value.every((v) => typeof v === "string")));
+
+						if (w.operator === "in") {
+							if (!Array.isArray(w.value)) {
+								throw new BetterAuthError(
+									`The value for the field "${w.field}" must be an array when using the "in" operator.`,
+								);
+							}
+							if (isInsensitive) {
+								return insensitiveInArray(
+									schemaModel[field],
+									w.value as string[],
+								);
+							}
+							return inArray(schemaModel[field], w.value);
+						}
+						if (w.operator === "not_in") {
+							if (!Array.isArray(w.value)) {
+								throw new BetterAuthError(
+									`The value for the field "${w.field}" must be an array when using the "not_in" operator.`,
+								);
+							}
+							if (isInsensitive) {
+								return insensitiveNotInArray(
+									schemaModel[field],
+									w.value as string[],
+								);
+							}
+							return notInArray(schemaModel[field], w.value);
+						}
+						if (w.operator === "contains") {
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveIlike(
+									schemaModel[field],
+									`%${w.value}%`,
+									config.provider,
+								);
+							}
+							return like(schemaModel[field], `%${w.value}%`);
+						}
+						if (w.operator === "starts_with") {
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveIlike(
+									schemaModel[field],
+									`${w.value}%`,
+									config.provider,
+								);
+							}
+							return like(schemaModel[field], `${w.value}%`);
+						}
+						if (w.operator === "ends_with") {
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveIlike(
+									schemaModel[field],
+									`%${w.value}`,
+									config.provider,
+								);
+							}
+							return like(schemaModel[field], `%${w.value}`);
+						}
+						if (w.operator === "lt") {
+							return lt(schemaModel[field], w.value);
+						}
+						if (w.operator === "lte") {
+							return lte(schemaModel[field], w.value);
+						}
+						if (w.operator === "gt") {
+							return gt(schemaModel[field], w.value);
+						}
+						if (w.operator === "gte") {
+							return gte(schemaModel[field], w.value);
+						}
+						if (w.operator === "ne") {
+							if (w.value === null) {
+								return isNotNull(schemaModel[field]);
+							}
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveNe(schemaModel[field], w.value);
+							}
+							return ne(schemaModel[field], w.value);
+						}
+
+						// eq operator
+
+						if (w.value === null) {
+							return isNull(schemaModel[field]);
+						}
+
+						if (isInsensitive && typeof w.value === "string") {
+							return insensitiveEq(schemaModel[field], w.value);
+						}
+
+						return eq(schemaModel[field], w.value);
+					}),
 				);
 				const orClause = or(
-					...orGroup.map((w) =>
-						applyWhereOperator(resolveColumn(w), w, config.provider),
-					),
+					...orGroup.map((w) => {
+						const field = resolveFieldName(w);
+						const mode = w.mode ?? "sensitive";
+						const isInsensitive =
+							mode === "insensitive" &&
+							(typeof w.value === "string" ||
+								(Array.isArray(w.value) &&
+									w.value.every((v) => typeof v === "string")));
+
+						if (w.operator === "in") {
+							if (!Array.isArray(w.value)) {
+								throw new BetterAuthError(
+									`The value for the field "${w.field}" must be an array when using the "in" operator.`,
+								);
+							}
+							if (isInsensitive) {
+								return insensitiveInArray(
+									schemaModel[field],
+									w.value as string[],
+								);
+							}
+							return inArray(schemaModel[field], w.value);
+						}
+						if (w.operator === "not_in") {
+							if (!Array.isArray(w.value)) {
+								throw new BetterAuthError(
+									`The value for the field "${w.field}" must be an array when using the "not_in" operator.`,
+								);
+							}
+							if (isInsensitive) {
+								return insensitiveNotInArray(
+									schemaModel[field],
+									w.value as string[],
+								);
+							}
+							return notInArray(schemaModel[field], w.value);
+						}
+						if (w.operator === "contains") {
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveIlike(
+									schemaModel[field],
+									`%${w.value}%`,
+									config.provider,
+								);
+							}
+							return like(schemaModel[field], `%${w.value}%`);
+						}
+						if (w.operator === "starts_with") {
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveIlike(
+									schemaModel[field],
+									`${w.value}%`,
+									config.provider,
+								);
+							}
+							return like(schemaModel[field], `${w.value}%`);
+						}
+						if (w.operator === "ends_with") {
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveIlike(
+									schemaModel[field],
+									`%${w.value}`,
+									config.provider,
+								);
+							}
+							return like(schemaModel[field], `%${w.value}`);
+						}
+						if (w.operator === "lt") {
+							return lt(schemaModel[field], w.value);
+						}
+						if (w.operator === "lte") {
+							return lte(schemaModel[field], w.value);
+						}
+						if (w.operator === "gt") {
+							return gt(schemaModel[field], w.value);
+						}
+						if (w.operator === "gte") {
+							return gte(schemaModel[field], w.value);
+						}
+						if (w.operator === "ne") {
+							if (w.value === null) {
+								return isNotNull(schemaModel[field]);
+							}
+							if (isInsensitive && typeof w.value === "string") {
+								return insensitiveNe(schemaModel[field], w.value);
+							}
+							return ne(schemaModel[field], w.value);
+						}
+
+						// eq operator
+
+						if (w.value === null) {
+							return isNull(schemaModel[field]);
+						}
+
+						if (isInsensitive && typeof w.value === "string") {
+							return insensitiveEq(schemaModel[field], w.value);
+						}
+						return eq(schemaModel[field], w.value);
+					}),
 				);
 
 				if (andGroup.length && orGroup.length) {
@@ -713,7 +1100,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							const delRes = await tx
 								.delete(table)
-								.where(and(...clause, eq(idColumn, targetId)))
+								.where(eq(idColumn, targetId))
 								.execute();
 							const count = getAffectedRowCount(delRes, "consumeOne", {
 								model,
@@ -734,49 +1121,42 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						.from(table)
 						.where(...clause)
 						.limit(1);
-					// Repeat the guard on the DELETE itself. Under READ COMMITTED,
-					// PostgreSQL re-checks a waiting DELETE's own WHERE against the new
-					// row version, but not an uncorrelated subquery's, so a guard that
-					// lives only in `targetIds` would consume a row a concurrent writer
-					// had just moved out of the guard.
 					const deleted = await db
 						.delete(table)
-						.where(and(...clause, inArray(idColumn, targetIds)))
+						.where(inArray(idColumn, targetIds))
 						.returning();
 					return (deleted[0] as any) ?? null;
 				},
 				async incrementOne({ model, modelKey = model, where, increment, set }) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey, true);
+					const clause = convertWhereClause(where, model, modelKey);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 
-					// Build `field = COALESCE(field, 0) + delta` for each increment, so a
-					// NULL counter starts from 0, plus the absolute `set` assignments. The
-					// where clause selects and guards the row, but the mutation is pinned
-					// to a single id so a non-unique guard cannot touch more than one row
-					// (single-row contract, like consumeOne). The factory already mapped
-					// the keys to column names; mapping them again could redirect a
-					// column to another field whose name it shares.
+					// Build `field = field + delta` for each increment plus the absolute
+					// `set` assignments. The where clause selects and guards the row, but
+					// the mutation is pinned to a single id so a non-unique guard cannot
+					// touch more than one row (single-row contract, like consumeOne).
 					const assignments: Record<string, unknown> = {};
 					for (const [field, delta] of Object.entries(increment)) {
-						const column = table[field];
+						const columnName = getFieldName({ model: modelKey, field });
+						const column = table[columnName];
 						if (!column) {
 							throw new BetterAuthError(
 								`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 							);
 						}
-						assignments[field] =
-							sql`COALESCE(${column}, 0) + ${sql.param(delta)}`;
+						assignments[columnName] = sql`${column} + ${sql.param(delta)}`;
 					}
 					if (set) {
 						for (const [field, value] of Object.entries(set)) {
-							if (!table[field]) {
+							const columnName = getFieldName({ model: modelKey, field });
+							if (!table[columnName]) {
 								throw new BetterAuthError(
 									`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 								);
 							}
-							assignments[field] = value;
+							assignments[columnName] = value;
 						}
 					}
 
@@ -800,7 +1180,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							await tx
 								.update(table)
 								.set(assignments)
-								.where(and(...clause, eq(idColumn, targetId)))
+								.where(eq(idColumn, targetId))
 								.execute();
 							const updated = await tx
 								.select()

@@ -13,7 +13,6 @@ import { setOAuthState } from "../../api/state/oauth";
 import { getAwaitableValue } from "../../context/helpers";
 import {
 	expireCookie,
-	getSignedCookie,
 	parseSetCookieHeader,
 	splitSetCookieHeader,
 } from "../../cookies";
@@ -292,7 +291,10 @@ export const oauthPopup = () => {
 						if (!redirectTo) return;
 
 						const cookie = c.context.createAuthCookie(POPUP_MARKER_COOKIE);
-						const marker = await getSignedCookie(c, cookie.name);
+						const marker = await c.getSignedCookie(
+							cookie.name,
+							c.context.secret,
+						);
 						if (!marker) return; // not a popup flow -> keep the redirect
 
 						// clear the marker on the completion response.

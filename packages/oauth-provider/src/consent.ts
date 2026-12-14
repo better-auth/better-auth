@@ -39,16 +39,11 @@ export async function consentEndpoint<Result>(
 		});
 	}
 	const query = new URLSearchParams(_query);
-	const originalRequestedScopeSet = new Set(
-		query.get("scope")?.split(" ").filter(Boolean) ?? [],
-	);
+	const originalRequestedScopes = query.get("scope")?.split(" ") ?? [];
 	const supportedClaims = getSupportedClaims(opts);
 	const originalRequestedUserInfoClaims = getRequestedUserInfoClaims(
 		query.get("claims"),
 		supportedClaims,
-	);
-	const originalRequestedUserInfoClaimSet = new Set(
-		originalRequestedUserInfoClaims,
 	);
 	const clientId = query.get("client_id");
 	if (!clientId) {
@@ -59,14 +54,9 @@ export async function consentEndpoint<Result>(
 	}
 
 	// Check scopes if received (can only be equal or lesser than originally requested scopes)
-	const rawRequestedScopes = (ctx.body.scope as string | undefined)
-		?.split(" ")
-		.filter(Boolean);
-	const requestedScopes = rawRequestedScopes
-		? Array.from(new Set(rawRequestedScopes))
-		: undefined;
+	const requestedScopes = (ctx.body.scope as string | undefined)?.split(" ");
 	if (requestedScopes) {
-		if (!requestedScopes.every((sc) => originalRequestedScopeSet.has(sc))) {
+		if (!requestedScopes.every((sc) => originalRequestedScopes?.includes(sc))) {
 			throw new APIError("BAD_REQUEST", {
 				error_description: "Scope not originally requested",
 				error: "invalid_request",
@@ -81,7 +71,7 @@ export async function consentEndpoint<Result>(
 	if (
 		acceptedClaims !== undefined &&
 		!acceptedUserInfoClaims.every((claim) =>
-			originalRequestedUserInfoClaimSet.has(claim),
+			originalRequestedUserInfoClaims.includes(claim),
 		)
 	) {
 		throw new APIError("BAD_REQUEST", {
@@ -129,9 +119,56 @@ export async function consentEndpoint<Result>(
 		return await authorize(ctx);
 	}
 
-	// Return authorization code after authorize gates pass and consent is stored
+	const referenceId = await getConsentReferenceId(opts, {
+		user: session?.user!,
+		session: session?.session!,
+		scopes: requestedScopes ?? originalRequestedScopes,
+	});
+	const foundConsent = await findConsent(
+		ctx,
+		clientId,
+		session?.user.id!,
+		referenceId,
+	);
+	const iat = Math.floor(Date.now() / 1000);
+	const resource = query.getAll("resource");
+	const consent: Omit<OAuthConsent<Scope[]>, "id"> = {
+		clientId: clientId,
+		userId: session?.user.id!,
+		scopes: requestedScopes ?? originalRequestedScopes,
+		requestedUserInfoClaims: acceptedUserInfoClaims,
+		createdAt: new Date(iat * 1000),
+		updatedAt: new Date(iat * 1000),
+		resources: resource.length ? resource : undefined,
+		referenceId,
+	};
+	foundConsent?.id
+		? await ctx.context.adapter.update({
+				model: "oauthConsent",
+				where: [
+					{
+						field: "id",
+						value: foundConsent.id,
+					},
+				],
+				update: {
+					resources: consent.resources,
+					scopes: consent.scopes,
+					requestedUserInfoClaims: consent.requestedUserInfoClaims,
+					updatedAt: new Date(iat * 1000),
+				},
+			})
+		: await ctx.context.adapter.create({
+				model: "oauthConsent",
+				data: {
+					...consent,
+					scopes: consent.scopes,
+				},
+			});
+
+	// Return authorization code
 	if (requestedScopes) {
-		query.set("scope", requestedScopes.join(" "));
+		query.set("scope", consent.scopes.join(" "));
 	}
 	if (acceptedClaims !== undefined) {
 		const claimsRequest = filterClaimsRequestUserInfoClaims(
@@ -154,61 +191,7 @@ export async function consentEndpoint<Result>(
 	const postLoginClearedForThisSession =
 		oauthRequest?.postLoginClearedForSession !== undefined &&
 		oauthRequest.postLoginClearedForSession === session?.session.id;
-	const resource = Array.from(new Set(query.getAll("resource")));
 	return await authorize(ctx, {
-		isPostLoginContinuation: postLoginClearedForThisSession,
-		saveConsent: async ({
-			user,
-			session: activeSession,
-			scopes: resolvedScopes,
-		}) => {
-			const consentScopes = requestedScopes ?? resolvedScopes;
-			const referenceId = await getConsentReferenceId(opts, {
-				user,
-				session: activeSession,
-				scopes: consentScopes,
-			});
-			const foundConsent = await findConsent(
-				ctx,
-				clientId,
-				user.id,
-				referenceId,
-			);
-			const iat = Math.floor(Date.now() / 1000);
-			const consent: Omit<OAuthConsent<Scope[]>, "id"> = {
-				clientId,
-				userId: user.id,
-				scopes: consentScopes,
-				requestedUserInfoClaims: acceptedUserInfoClaims,
-				createdAt: new Date(iat * 1000),
-				updatedAt: new Date(iat * 1000),
-				resources: resource.length ? resource : undefined,
-				referenceId,
-			};
-			foundConsent?.id
-				? await ctx.context.adapter.update({
-						model: "oauthConsent",
-						where: [
-							{
-								field: "id",
-								value: foundConsent.id,
-							},
-						],
-						update: {
-							resources: consent.resources,
-							scopes: consent.scopes,
-							requestedUserInfoClaims: consent.requestedUserInfoClaims,
-							updatedAt: new Date(iat * 1000),
-						},
-					})
-				: await ctx.context.adapter.create({
-						model: "oauthConsent",
-						data: {
-							...consent,
-							scopes: consent.scopes,
-						},
-					});
-			return { referenceId };
-		},
+		postLogin: postLoginClearedForThisSession,
 	});
 }

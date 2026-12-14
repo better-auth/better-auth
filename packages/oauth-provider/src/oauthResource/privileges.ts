@@ -1,10 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError } from "better-auth/api";
 import type { Session, User } from "better-auth/types";
-import {
-	assertSessionSnapshotUnchanged,
-	stripSessionDataCookies,
-} from "../oauthClient/privileges";
 import type { OAuthOptions, Scope } from "../types";
 
 /**
@@ -41,20 +37,16 @@ export async function assertResourcePrivileges(
 	opts: OAuthOptions<Scope[]>,
 	action: ResourceAction,
 	resourceId?: string,
-	resolvedHeaders?: Headers,
 ): Promise<void> {
 	if (!session) throw new APIError("UNAUTHORIZED");
-	const baseHeaders = resolvedHeaders ?? ctx.headers;
-	if (!baseHeaders) throw new APIError("BAD_REQUEST");
+	if (!ctx.headers) throw new APIError("BAD_REQUEST");
 	if (!opts.resourcePrivileges) return;
-	const headers = resolvedHeaders ?? stripSessionDataCookies(ctx, baseHeaders);
 	const allowed = await opts.resourcePrivileges({
-		headers,
+		headers: ctx.headers,
 		action,
 		session: session.session,
 		user: session.user,
 		resourceId,
 	});
 	if (!allowed) throw new APIError("UNAUTHORIZED");
-	await assertSessionSnapshotUnchanged(ctx, session);
 }

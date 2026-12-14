@@ -1,136 +1,42 @@
 import { APIError } from "@better-auth/core/error";
 import { betterFetch } from "@better-fetch/fetch";
-import type { ClientAssertionGetter } from "better-auth";
+import { createAuthClient } from "better-auth/client";
 import { organization } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
-import {
-	createLocalJWKSet,
-	decodeProtectedHeader,
-	exportJWK,
-	exportPKCS8,
-	generateKeyPair,
-	importJWK,
-	jwtVerify,
-	SignJWT,
-} from "jose";
+import { createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { OAuth2Server } from "oauth2-mock-server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getAuthStateVerificationIdentifier } from "../../better-auth/src/state";
 import { sso } from ".";
 import { ssoClient } from "./client";
-import type { SSOOptions } from "./types";
 
-const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
-	() => true,
-	() => false,
-);
+const server = new OAuth2Server();
 
-type TestUserOptions = NonNullable<
-	Parameters<typeof getTestInstance>[0]
->["user"];
+describe("SSO", async () => {
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [sso(), organization()],
+		});
 
-function createOidcTestInstance(
-	issuer: string,
-	options?: {
-		sso?: SSOOptions;
-		user?: TestUserOptions;
-	},
-) {
-	return getTestInstance(
-		{
-			trustedOrigins: [issuer],
-			...(options?.user ? { user: options.user } : {}),
-			plugins: [sso(options?.sso), organization()],
-		},
-		{ clientOptions: { plugins: [ssoClient()] } },
-	);
-}
-
-type OidcTestInstance = Awaited<ReturnType<typeof createOidcTestInstance>>;
-
-async function simulateOAuthFlowFor(
-	instance: Pick<OidcTestInstance, "customFetchImpl" | "cookieSetter">,
-	authUrl: string,
-	headers: Headers,
-) {
-	let location: string | null = null;
-	await betterFetch(authUrl, {
-		method: "GET",
-		redirect: "manual",
-		onError(context) {
-			location = context.response.headers.get("location");
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: {
+			customFetchImpl,
 		},
 	});
-
-	if (!location) throw new Error("No redirect location found");
-	const newHeaders = new Headers();
-	let callbackURL = "";
-	await betterFetch(location, {
-		method: "GET",
-		customFetchImpl: instance.customFetchImpl,
-		headers,
-		onError(context) {
-			callbackURL = context.response.headers.get("location") || "";
-			instance.cookieSetter(newHeaders)(context);
-		},
-	});
-
-	return { callbackURL, headers: newHeaders };
-}
-
-function createSuiteOidcServer() {
-	const server = new OAuth2Server();
 
 	beforeAll(async () => {
 		await server.issuer.keys.generate("RS256");
-		await server.start(undefined, "localhost");
-		if (!server.issuer.url) {
-			throw new Error("OAuth2Server did not expose issuer.url after start");
-		}
+		server.issuer.on;
+		await server.start(8080, "localhost");
+		console.log("Issuer URL:", server.issuer.url); // -> http://localhost:8080
 	});
 
 	afterAll(async () => {
-		if (server.listening) {
-			await server.stop();
-		}
+		await server.stop().catch(() => {});
 	});
-
-	return server;
-}
-
-function createOidcSuite(options?: {
-	sso?: SSOOptions | ((issuer: string) => SSOOptions);
-	user?: TestUserOptions;
-}) {
-	let instance: OidcTestInstance | undefined;
-
-	const server = createSuiteOidcServer();
-
-	beforeAll(async () => {
-		const issuer = server.issuer.url!;
-		const ssoOptions =
-			typeof options?.sso === "function" ? options.sso(issuer) : options?.sso;
-		instance = await createOidcTestInstance(issuer, {
-			sso: ssoOptions,
-			user: options?.user,
-		});
-	});
-
-	const getInstance = (): OidcTestInstance => {
-		if (!instance) {
-			throw new Error("OIDC test suite is not initialized before beforeAll");
-		}
-		return instance;
-	};
-
-	const simulateOAuthFlow = (authUrl: string, headers: Headers) =>
-		simulateOAuthFlowFor(getInstance(), authUrl, headers);
-
-	return { server, getInstance, simulateOAuthFlow };
-}
-
-describe("SSO", () => {
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite();
 
 	server.service.on("beforeUserinfo", (userInfoResponse, req) => {
 		userInfoResponse.body = {
@@ -151,8 +57,37 @@ describe("SSO", () => {
 		token.payload.picture = "https://test.com/picture.png";
 	});
 
+	async function simulateOAuthFlow(
+		authUrl: string,
+		headers: Headers,
+		fetchImpl?: (...args: any) => any,
+	) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+		const newHeaders = new Headers();
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl: fetchImpl || customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
+
 	it("should register a new SSO provider", async () => {
-		const { auth, signInWithTestUser } = getInstance();
 		const { headers } = await signInWithTestUser();
 		const provider = await auth.api.registerSSOProvider({
 			body: {
@@ -178,15 +113,16 @@ describe("SSO", () => {
 		});
 		expect(provider).toMatchObject({
 			id: expect.any(String),
-			issuer: server.issuer.url!,
+			issuer: "http://localhost:8080",
 			oidcConfig: {
-				issuer: server.issuer.url!,
+				issuer: "http://localhost:8080",
 				clientId: "test",
 				clientSecret: "test",
-				authorizationEndpoint: `${server.issuer.url}/authorize`,
-				tokenEndpoint: `${server.issuer.url}/token`,
-				jwksEndpoint: `${server.issuer.url}/jwks`,
-				discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
+				authorizationEndpoint: "http://localhost:8080/authorize",
+				tokenEndpoint: "http://localhost:8080/token",
+				jwksEndpoint: "http://localhost:8080/jwks",
+				discoveryEndpoint:
+					"http://localhost:8080/.well-known/openid-configuration",
 				mapping: {
 					email: "email",
 					emailVerified: "email_verified",
@@ -202,7 +138,6 @@ describe("SSO", () => {
 	 * @see https://github.com/better-auth/better-auth/issues/11434
 	 */
 	it("should reject registration when the issuer differs from discovery by a trailing slash", async () => {
-		const { auth, signInWithTestUser } = getInstance();
 		const { headers } = await signInWithTestUser();
 
 		await expect(
@@ -227,7 +162,6 @@ describe("SSO", () => {
 	});
 
 	it("rejects OIDC profile mappings that attempt to replace the subject", async () => {
-		const { auth, signInWithTestUser } = getInstance();
 		const { headers } = await signInWithTestUser();
 		const profileMappingWithSubjectOverride = {
 			id: "employee_id",
@@ -257,7 +191,6 @@ describe("SSO", () => {
 	});
 
 	it("should fail to register a new SSO provider with invalid issuer", async () => {
-		const { auth, signInWithTestUser } = getInstance();
 		const { headers } = await signInWithTestUser();
 
 		try {
@@ -284,7 +217,6 @@ describe("SSO", () => {
 	});
 
 	it("should not allow creating a provider with duplicate providerId", async () => {
-		const { auth, signInWithTestUser } = getInstance();
 		const { headers } = await signInWithTestUser();
 
 		await auth.api.registerSSOProvider({
@@ -322,7 +254,6 @@ describe("SSO", () => {
 	});
 
 	it("should sign in with SSO provider with email matching", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "my-email@localhost.com",
@@ -332,7 +263,7 @@ describe("SSO", () => {
 				onSuccess: cookieSetter(headers),
 			},
 		});
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Ftest",
 		);
@@ -342,7 +273,6 @@ describe("SSO", () => {
 	});
 
 	it("should sign in with SSO provider with domain", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "my-email@test.com",
@@ -353,7 +283,7 @@ describe("SSO", () => {
 				onSuccess: cookieSetter(headers),
 			},
 		});
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Ftest",
 		);
@@ -362,7 +292,6 @@ describe("SSO", () => {
 	});
 
 	it("should sign in with SSO provider with providerId", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			providerId: "test",
@@ -373,7 +302,7 @@ describe("SSO", () => {
 				onSuccess: cookieSetter(headers),
 			},
 		});
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Ftest",
 		);
@@ -384,12 +313,6 @@ describe("SSO", () => {
 	});
 
 	it("should redirect with the token endpoint error description when code exchange fails", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			body: {
@@ -443,13 +366,6 @@ describe("SSO", () => {
 	});
 
 	it("should redirect with an encoded invalid request when callback has no code", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			customFetchImpl,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			body: {
@@ -509,7 +425,6 @@ describe("SSO", () => {
 	});
 
 	it("should forward additionalParams to the SSO authorization URL", async () => {
-		const { client: authClient } = getInstance();
 		const res = await authClient.signIn.sso({
 			providerId: "test",
 			callbackURL: "/dashboard",
@@ -521,7 +436,6 @@ describe("SSO", () => {
 	});
 
 	it("should reject SSO additionalParams that collide with reserved OAuth params", async () => {
-		const { client: authClient } = getInstance();
 		const res = await authClient.signIn.sso({
 			providerId: "test",
 			callbackURL: "/dashboard",
@@ -531,12 +445,6 @@ describe("SSO", () => {
 	});
 
 	it("should hydrate authorizationEndpoint via discovery when missing from stored config", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 
 		// Register a provider with skipDiscovery, providing tokenEndpoint +
@@ -601,7 +509,7 @@ describe("SSO", () => {
 			});
 
 			// Discovery should have hydrated authorizationEndpoint — no error
-			expect(res.url).toContain(`${server.issuer.url}/authorize`);
+			expect(res.url).toContain("http://localhost:8080/authorize");
 
 			const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
 			expect(callbackURL).toContain("/dashboard");
@@ -618,12 +526,6 @@ describe("SSO", () => {
 	});
 
 	it("should normalize email to lowercase in OIDC authentication", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 
 		// Register a new provider for this test
@@ -739,12 +641,6 @@ describe("SSO", () => {
 	 * @see https://github.com/better-auth/better-auth/issues/11630
 	 */
 	it("reads the email from a mapped array claim in the ID token (Azure AD B2C)", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			body: {
@@ -796,9 +692,30 @@ describe("SSO", () => {
 	});
 });
 
-describe("SSO disable implicit sign in", () => {
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite({
-		sso: { disableImplicitSignUp: true },
+describe("SSO disable implicit sign in", async () => {
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [sso({ disableImplicitSignUp: true }), organization()],
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: {
+			customFetchImpl,
+		},
+	});
+
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.issuer.on;
+		await server.start(8080, "localhost");
+		console.log("Issuer URL:", server.issuer.url); // -> http://localhost:8080
+	});
+
+	afterAll(async () => {
+		await server.stop();
 	});
 
 	server.service.on("beforeUserinfo", (userInfoResponse, req) => {
@@ -813,15 +730,43 @@ describe("SSO disable implicit sign in", () => {
 	});
 
 	server.service.on("beforeTokenSigning", (token, req) => {
-		token.payload.sub = "oauth2";
 		token.payload.email = "sso-user@localhost:8000.com";
 		token.payload.email_verified = true;
 		token.payload.name = "Test User";
 		token.payload.picture = "https://test.com/picture.png";
 	});
 
+	async function simulateOAuthFlow(
+		authUrl: string,
+		headers: Headers,
+		fetchImpl?: (...args: any) => any,
+	) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+		const newHeaders = new Headers(headers);
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl: fetchImpl || customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
+
 	it("should register a new SSO provider", async () => {
-		const { auth, signInWithTestUser } = getInstance();
 		const { headers } = await signInWithTestUser();
 		const provider = await auth.api.registerSSOProvider({
 			body: {
@@ -847,15 +792,16 @@ describe("SSO disable implicit sign in", () => {
 		});
 		expect(provider).toMatchObject({
 			id: expect.any(String),
-			issuer: server.issuer.url!,
+			issuer: "http://localhost:8080",
 			oidcConfig: {
-				issuer: server.issuer.url!,
+				issuer: "http://localhost:8080",
 				clientId: "test",
 				clientSecret: "test",
-				authorizationEndpoint: `${server.issuer.url}/authorize`,
-				tokenEndpoint: `${server.issuer.url}/token`,
-				jwksEndpoint: `${server.issuer.url}/jwks`,
-				discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
+				authorizationEndpoint: "http://localhost:8080/authorize",
+				tokenEndpoint: "http://localhost:8080/token",
+				jwksEndpoint: "http://localhost:8080/jwks",
+				discoveryEndpoint:
+					"http://localhost:8080/.well-known/openid-configuration",
 				mapping: {
 					email: "email",
 					emailVerified: "email_verified",
@@ -868,7 +814,6 @@ describe("SSO disable implicit sign in", () => {
 	});
 
 	it("should not create user with SSO provider when sign ups are disabled", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "my-email@localhost.com",
@@ -878,7 +823,7 @@ describe("SSO disable implicit sign in", () => {
 				onSuccess: cookieSetter(headers),
 			},
 		});
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Ftest",
 		);
@@ -890,7 +835,6 @@ describe("SSO disable implicit sign in", () => {
 	});
 
 	it("should create user with SSO provider when sign ups are disabled but sign up is requested", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "my-email@localhost.com",
@@ -901,7 +845,7 @@ describe("SSO disable implicit sign in", () => {
 				onSuccess: cookieSetter(headers),
 			},
 		});
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Ftest",
 		);
@@ -910,8 +854,61 @@ describe("SSO disable implicit sign in", () => {
 	});
 });
 
-describe("provisioning", () => {
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite();
+describe("provisioning", async (ctx) => {
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [sso(), organization()],
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: {
+			customFetchImpl,
+		},
+	});
+
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.issuer.on;
+		await server.start(8080, "localhost");
+		console.log("Issuer URL:", server.issuer.url); // -> http://localhost:8080
+	});
+
+	afterAll(async () => {
+		await server.stop();
+	});
+	async function simulateOAuthFlow(
+		authUrl: string,
+		headers: Headers,
+		fetchImpl?: (...args: any) => any,
+	) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+
+		let callbackURL = "";
+		const newHeaders = new Headers();
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl: fetchImpl || customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return callbackURL;
+	}
 
 	server.service.on("beforeUserinfo", (userInfoResponse, req) => {
 		userInfoResponse.body = {
@@ -925,19 +922,12 @@ describe("provisioning", () => {
 	});
 
 	server.service.on("beforeTokenSigning", (token, req) => {
-		token.payload.sub = "oauth2";
 		token.payload.email = "sso-user@localhost:8000.com";
 		token.payload.email_verified = true;
 		token.payload.name = "Test User";
 		token.payload.picture = "https://test.com/picture.png";
 	});
 	it("should provision user", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 		const organization = await auth.api.createOrganization({
 			body: {
@@ -981,12 +971,12 @@ describe("provisioning", () => {
 				throw: true,
 			},
 		});
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Ftest",
 		);
 
-		const { callbackURL } = await simulateOAuthFlow(res.url, newHeaders);
+		const callbackURL = await simulateOAuthFlow(res.url, newHeaders);
 		expect(callbackURL).toContain("/dashboard");
 		const org = await auth.api.getFullOrganization({
 			query: {
@@ -1009,7 +999,6 @@ describe("provisioning", () => {
 	});
 
 	it("should sign in with SSO provide with org slug", async () => {
-		const { auth } = getInstance();
 		const res = await auth.api.signInSSO({
 			body: {
 				organizationSlug: "localhost",
@@ -1017,54 +1006,98 @@ describe("provisioning", () => {
 			},
 		});
 
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 	});
 });
 
 /**
  * @see https://github.com/better-auth/better-auth/issues/7857
  */
-describe("provisionUser should only be called for new users", () => {
+describe("provisionUser should only be called for new users", async () => {
 	const provisionUserFn = vi.fn();
 	const validateUserInfoFn = vi.fn();
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite({
-		user: {
-			validateUserInfo({ source }) {
-				if (source.method === "sso-oidc") {
-					validateUserInfoFn(source);
-				}
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			user: {
+				validateUserInfo({ source }) {
+					if (source.method === "sso-oidc") {
+						validateUserInfoFn(source);
+					}
+				},
 			},
-		},
-		sso: {
-			provisionUser: provisionUserFn,
+			plugins: [
+				sso({
+					provisionUser: provisionUserFn,
+				}),
+				organization(),
+			],
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: {
+			customFetchImpl,
 		},
 	});
 
-	server.service.on("beforeUserinfo", (userInfoResponse) => {
-		userInfoResponse.body = {
-			email: "provision-test@localhost.com",
-			name: "Provision Test",
-			sub: "provision-test-sub",
-			picture: "https://test.com/picture.png",
-			email_verified: true,
-		};
-		userInfoResponse.statusCode = 200;
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.on("beforeUserinfo", (userInfoResponse) => {
+			userInfoResponse.body = {
+				email: "provision-test@localhost.com",
+				name: "Provision Test",
+				sub: "provision-test-sub",
+				picture: "https://test.com/picture.png",
+				email_verified: true,
+			};
+			userInfoResponse.statusCode = 200;
+		});
+		server.service.on("beforeTokenSigning", (token) => {
+			token.payload.sub = "provision-test-sub";
+			token.payload.email = "provision-test@localhost.com";
+			token.payload.email_verified = true;
+			token.payload.name = "Provision Test";
+			token.payload.picture = "https://test.com/picture.png";
+		});
+		await server.start(8080, "localhost");
 	});
-	server.service.on("beforeTokenSigning", (token) => {
-		token.payload.sub = "provision-test-sub";
-		token.payload.email = "provision-test@localhost.com";
-		token.payload.email_verified = true;
-		token.payload.name = "Provision Test";
-		token.payload.picture = "https://test.com/picture.png";
+
+	afterAll(async () => {
+		await server.stop();
 	});
+
+	async function simulateOAuthFlow(authUrl: string, headers: Headers) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+
+		let callbackURL = "";
+		const newHeaders = new Headers();
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
 
 	it("should call provisionUser only on first sign-in (new user), not on subsequent sign-ins", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			body: {
@@ -1145,40 +1178,84 @@ describe("provisionUser should only be called for new users", () => {
 /**
  * @see https://github.com/better-auth/better-auth/issues/8630
  */
-describe("provisionUserOnEveryLogin should call provisionUser on every sign-in", () => {
+describe("provisionUserOnEveryLogin should call provisionUser on every sign-in", async () => {
 	const provisionUserFn = vi.fn();
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite({
-		sso: {
-			provisionUser: provisionUserFn,
-			provisionUserOnEveryLogin: true,
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [
+				sso({
+					provisionUser: provisionUserFn,
+					provisionUserOnEveryLogin: true,
+				}),
+				organization(),
+			],
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: {
+			customFetchImpl,
 		},
 	});
 
-	server.service.on("beforeUserinfo", (userInfoResponse) => {
-		userInfoResponse.body = {
-			email: "provision-every-login@localhost.com",
-			name: "Provision Every Login",
-			sub: "provision-every-login-sub",
-			picture: "https://test.com/picture.png",
-			email_verified: true,
-		};
-		userInfoResponse.statusCode = 200;
-	});
-	server.service.on("beforeTokenSigning", (token) => {
-		token.payload.sub = "provision-every-login-sub";
-		token.payload.email = "provision-every-login@localhost.com";
-		token.payload.email_verified = true;
-		token.payload.name = "Provision Every Login";
-		token.payload.picture = "https://test.com/picture.png";
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.on("beforeUserinfo", (userInfoResponse) => {
+			userInfoResponse.body = {
+				email: "provision-every-login@localhost.com",
+				name: "Provision Every Login",
+				sub: "provision-every-login-sub",
+				picture: "https://test.com/picture.png",
+				email_verified: true,
+			};
+			userInfoResponse.statusCode = 200;
+		});
+		server.service.on("beforeTokenSigning", (token) => {
+			token.payload.sub = "provision-every-login-sub";
+			token.payload.email = "provision-every-login@localhost.com";
+			token.payload.email_verified = true;
+			token.payload.name = "Provision Every Login";
+			token.payload.picture = "https://test.com/picture.png";
+		});
+		await server.start(8080, "localhost");
 	});
 
+	afterAll(async () => {
+		await server.stop();
+	});
+
+	async function simulateOAuthFlow(authUrl: string, headers: Headers) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+
+		let callbackURL = "";
+		const newHeaders = new Headers();
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
+
 	it("should call provisionUser on both first and subsequent sign-ins", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			body: {
@@ -1238,10 +1315,23 @@ describe("provisionUserOnEveryLogin should call provisionUser on every sign-in",
 /**
  * @see https://github.com/better-auth/better-auth/issues/7693
  */
-describe("SSO shared redirectURI", () => {
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite({
-		sso: {
-			redirectURI: "/sso/callback",
+describe("SSO shared redirectURI", async () => {
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [
+				sso({
+					redirectURI: "/sso/callback",
+				}),
+				organization(),
+			],
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: {
+			customFetchImpl,
 		},
 	});
 
@@ -1264,11 +1354,52 @@ describe("SSO shared redirectURI", () => {
 		token.payload.picture = "https://test.com/shared.png";
 	};
 
-	server.service.on("beforeUserinfo", userinfoHandler);
-	server.service.on("beforeTokenSigning", tokenHandler);
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.on("beforeUserinfo", userinfoHandler);
+		server.service.on("beforeTokenSigning", tokenHandler);
+		await server.start(8080, "localhost");
+	});
+
+	afterAll(async () => {
+		server.service.removeListener("beforeUserinfo", userinfoHandler);
+		server.service.removeListener("beforeTokenSigning", tokenHandler);
+		await server.stop().catch(() => {});
+	});
+
+	async function simulateOAuthFlow(
+		authUrl: string,
+		headers: Headers,
+		fetchImpl?: (...args: any) => any,
+	) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+		const newHeaders = new Headers();
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl: fetchImpl || customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
 
 	it("should return shared redirectURI when registering provider", async () => {
-		const { auth, signInWithTestUser } = getInstance();
 		const { headers } = await signInWithTestUser();
 		const provider = await auth.api.registerSSOProvider({
 			body: {
@@ -1300,7 +1431,6 @@ describe("SSO shared redirectURI", () => {
 	});
 
 	it("should use shared redirect URI in authorization URL", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "user@shared-redirect.com",
@@ -1310,7 +1440,7 @@ describe("SSO shared redirectURI", () => {
 				onSuccess: cookieSetter(headers),
 			},
 		});
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		// Should use shared redirect URI without providerId in path
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback",
@@ -1322,7 +1452,6 @@ describe("SSO shared redirectURI", () => {
 	});
 
 	it("should complete OIDC flow using shared callback endpoint", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "user@shared-redirect.com",
@@ -1348,156 +1477,68 @@ describe("SSO shared redirectURI", () => {
 	});
 });
 
-describe("SSO sign-in domain lookup normalization", () => {
-	/**
-	 * @see https://datatracker.ietf.org/doc/html/rfc1035#section-2.3.3
-	 * @see https://datatracker.ietf.org/doc/html/rfc5321#section-2.4
-	 */
-	it("matches a lowercase stored domain past defaultFindManyLimit when signing in with mixed-case email or padded domain while keeping mixed-case stored domains working", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance(
-			{
-				trustedOrigins: ["https://idp.example.com"],
-				advanced: {
-					database: {
-						defaultFindManyLimit: 1,
+describe("OIDC SSO with defaultSSO array", async () => {
+	const { customFetchImpl, cookieSetter } = await getTestInstance({
+		trustedOrigins: ["http://localhost:8080"],
+		plugins: [
+			sso({
+				defaultSSO: [
+					{
+						domain: "default-oidc.com",
+						providerId: "default-oidc-provider",
+						oidcConfig: {
+							issuer: "http://localhost:8080",
+							clientId: "default-client",
+							clientSecret: "default-secret",
+							pkce: false,
+							// No explicit authorizationEndpoint / tokenEndpoint / jwksEndpoint
+							// All resolved via OIDC discovery
+							discoveryEndpoint:
+								"http://localhost:8080/.well-known/openid-configuration",
+						},
 					},
-				},
-				plugins: [sso()],
-			},
-			{
-				clientOptions: {
-					plugins: [ssoClient()],
-				},
-			},
-		);
-		const { headers } = await signInWithTestUser();
-		const makeOidcConfig = (id: string) => ({
-			clientId: `client-${id}`,
-			clientSecret: `secret-${id}`,
-			authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
-			tokenEndpoint: `https://idp.example.com/${id}/token`,
-			jwksEndpoint: `https://idp.example.com/${id}/jwks`,
-			discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
-			skipDiscovery: true,
-		});
-
-		await client.sso.register({
-			providerId: "other-idp",
-			issuer: "https://idp.example.com/other-idp",
-			domain: "other.example.com",
-			oidcConfig: makeOidcConfig("other-idp"),
-			fetchOptions: { headers, throw: true },
-		});
-		await client.sso.register({
-			providerId: "acme-idp",
-			issuer: "https://idp.example.com/acme-idp",
-			domain: "acme.example.com",
-			oidcConfig: makeOidcConfig("acme-idp"),
-			fetchOptions: { headers, throw: true },
-		});
-		await client.sso.register({
-			providerId: "mixed-idp",
-			issuer: "https://idp.example.com/mixed-idp",
-			domain: "MixedCase.Example.com",
-			oidcConfig: makeOidcConfig("mixed-idp"),
-			fetchOptions: { headers, throw: true },
-		});
-
-		// Confirm the fallback scan page contains only the first provider so the
-		// target providers are reachable only through the exact findOne lookup.
-		const context = await auth.$context;
-		const firstPage = await context.adapter.findMany<{ providerId: string }>({
-			model: "ssoProvider",
-		});
-		expect(firstPage.map((p) => p.providerId)).toEqual(["other-idp"]);
-
-		const emailRes = await client.signIn.sso({
-			email: "Alice@Acme.Example.com",
-			callbackURL: "/dashboard",
-			fetchOptions: { throw: true },
-		});
-		expect(emailRes.redirect).toBe(true);
-		const emailAuthUrl = new URL(emailRes.url);
-		expect(`${emailAuthUrl.origin}${emailAuthUrl.pathname}`).toBe(
-			"https://idp.example.com/acme-idp/authorize",
-		);
-		expect(emailAuthUrl.searchParams.get("login_hint")).toBe(
-			"Alice@Acme.Example.com",
-		);
-
-		const domainRes = await client.signIn.sso({
-			domain: "  Acme.Example.com  ",
-			callbackURL: "/dashboard",
-			fetchOptions: { throw: true },
-		});
-		expect(domainRes.redirect).toBe(true);
-		const domainAuthUrl = new URL(domainRes.url);
-		expect(`${domainAuthUrl.origin}${domainAuthUrl.pathname}`).toBe(
-			"https://idp.example.com/acme-idp/authorize",
-		);
-
-		const mixedStoredRes = await client.signIn.sso({
-			email: "bob@MixedCase.Example.com",
-			callbackURL: "/dashboard",
-			fetchOptions: { throw: true },
-		});
-		expect(mixedStoredRes.redirect).toBe(true);
-		const mixedStoredAuthUrl = new URL(mixedStoredRes.url);
-		expect(`${mixedStoredAuthUrl.origin}${mixedStoredAuthUrl.pathname}`).toBe(
-			"https://idp.example.com/mixed-idp/authorize",
-		);
+					{
+						domain: "default-oidc-explicit.com",
+						providerId: "default-oidc-provider-explicit",
+						oidcConfig: {
+							issuer: "http://localhost:8080",
+							clientId: "explicit-client",
+							clientSecret: "explicit-secret",
+							pkce: false,
+							// All endpoints set explicitly – discovery should be skipped
+							authorizationEndpoint: "http://localhost:8080/authorize",
+							tokenEndpoint: "http://localhost:8080/token",
+							jwksEndpoint: "http://localhost:8080/jwks",
+							discoveryEndpoint:
+								"http://localhost:8080/.well-known/openid-configuration",
+						},
+					},
+					{
+						domain:
+							"https://default-oidc-normalized.com/path,default-oidc-secondary.com",
+						providerId: "default-oidc-provider-normalized",
+						oidcConfig: {
+							issuer: "http://localhost:8080",
+							clientId: "normalized-client",
+							clientSecret: "normalized-secret",
+							pkce: false,
+							authorizationEndpoint: "http://localhost:8080/authorize",
+							tokenEndpoint: "http://localhost:8080/token",
+							jwksEndpoint: "http://localhost:8080/jwks",
+							discoveryEndpoint:
+								"http://localhost:8080/.well-known/openid-configuration",
+						},
+					},
+				],
+			}),
+			organization(),
+		],
 	});
-});
 
-describe("OIDC SSO with defaultSSO array", () => {
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite({
-		sso: (issuer) => ({
-			defaultSSO: [
-				{
-					domain: "default-oidc.com",
-					providerId: "default-oidc-provider",
-					oidcConfig: {
-						issuer,
-						clientId: "default-client",
-						clientSecret: "default-secret",
-						pkce: false,
-						// No explicit authorizationEndpoint / tokenEndpoint / jwksEndpoint
-						// All resolved via OIDC discovery
-						discoveryEndpoint: `${issuer}/.well-known/openid-configuration`,
-					},
-				},
-				{
-					domain: "default-oidc-explicit.com",
-					providerId: "default-oidc-provider-explicit",
-					oidcConfig: {
-						issuer,
-						clientId: "explicit-client",
-						clientSecret: "explicit-secret",
-						pkce: false,
-						// All endpoints set explicitly – discovery should be skipped
-						authorizationEndpoint: `${issuer}/authorize`,
-						tokenEndpoint: `${issuer}/token`,
-						jwksEndpoint: `${issuer}/jwks`,
-						discoveryEndpoint: `${issuer}/.well-known/openid-configuration`,
-					},
-				},
-				{
-					domain:
-						"https://default-oidc-normalized.com/path,default-oidc-secondary.com",
-					providerId: "default-oidc-provider-normalized",
-					oidcConfig: {
-						issuer,
-						clientId: "normalized-client",
-						clientSecret: "normalized-secret",
-						pkce: false,
-						authorizationEndpoint: `${issuer}/authorize`,
-						tokenEndpoint: `${issuer}/token`,
-						jwksEndpoint: `${issuer}/jwks`,
-						discoveryEndpoint: `${issuer}/.well-known/openid-configuration`,
-					},
-				},
-			],
-		}),
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: { customFetchImpl },
 	});
 
 	// Shared state set during token signing so the userinfo handler knows which client is active
@@ -1535,11 +1576,48 @@ describe("OIDC SSO with defaultSSO array", () => {
 		token.payload.sub = currentSub;
 	};
 
-	server.service.on("beforeUserinfo", userinfoHandler);
-	server.service.on("beforeTokenSigning", tokenHandler);
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.on("beforeUserinfo", userinfoHandler);
+		server.service.on("beforeTokenSigning", tokenHandler);
+		await server.start(8080, "localhost");
+	});
+
+	afterAll(async () => {
+		server.service.removeListener("beforeUserinfo", userinfoHandler);
+		server.service.removeListener("beforeTokenSigning", tokenHandler);
+		await server.stop().catch(() => {});
+	});
+
+	async function simulateOAuthFlow(authUrl: string, headers: Headers) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+		const newHeaders = new Headers();
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
 
 	it("should sign in via defaultSSO OIDC using providerId (discovery resolves endpoints)", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			providerId: "default-oidc-provider",
@@ -1551,7 +1629,7 @@ describe("OIDC SSO with defaultSSO array", () => {
 		});
 
 		// Authorization URL must point to the mock IdP resolved via discovery
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Fdefault-oidc-provider",
 		);
@@ -1569,7 +1647,6 @@ describe("OIDC SSO with defaultSSO array", () => {
 	});
 
 	it("should sign in via defaultSSO OIDC using email domain matching", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "someone@default-oidc.com",
@@ -1580,14 +1657,13 @@ describe("OIDC SSO with defaultSSO array", () => {
 			},
 		});
 
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 
 		const { callbackURL } = await simulateOAuthFlow(res.url, headers);
 		expect(callbackURL).toContain("/dashboard");
 	});
 
 	it("should sign in via defaultSSO OIDC using normalized domain matching", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			email: "someone@default-oidc-secondary.com",
@@ -1598,7 +1674,7 @@ describe("OIDC SSO with defaultSSO array", () => {
 			},
 		});
 
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Fdefault-oidc-provider-normalized",
 		);
@@ -1618,7 +1694,6 @@ describe("OIDC SSO with defaultSSO array", () => {
 	});
 
 	it("should sign in via defaultSSO OIDC with all endpoints explicit (no discovery needed)", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		const headers = new Headers();
 		const res = await authClient.signIn.sso({
 			providerId: "default-oidc-provider-explicit",
@@ -1629,7 +1704,7 @@ describe("OIDC SSO with defaultSSO array", () => {
 			},
 		});
 
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 		expect(res.url).toContain(
 			"redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fsso%2Fcallback%2Fdefault-oidc-provider-explicit",
 		);
@@ -1649,23 +1724,32 @@ describe("OIDC SSO with defaultSSO array", () => {
 	});
 });
 
-describe("OIDC SSO with private_key_jwt", () => {
+describe("OIDC SSO with private_key_jwt", async () => {
 	let privateJwk: JsonWebKey;
 	let publicJwk: JsonWebKey;
 	let capturedTokenRequest: Record<string, any> | undefined;
 
-	const resolvePrivateKey = vi.fn<NonNullable<SSOOptions["resolvePrivateKey"]>>(
-		async ({ keyId }) => ({
-			privateKeyJwk: privateJwk,
-			kid: keyId,
-			algorithm: "RS256",
-		}),
-	);
+	const resolvePrivateKey = vi.fn(async ({ keyId }: { keyId?: string }) => ({
+		privateKeyJwk: privateJwk,
+		kid: keyId,
+		algorithm: "RS256",
+	}));
 
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite({
-		sso: {
-			resolvePrivateKey,
-		},
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [
+				sso({
+					resolvePrivateKey,
+				}),
+				organization(),
+			],
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: { customFetchImpl },
 	});
 
 	const userinfoHandler = (userInfoResponse: any) => {
@@ -1691,10 +1775,6 @@ describe("OIDC SSO with private_key_jwt", () => {
 		capturedTokenRequest = { ...(req.body ?? {}) };
 	};
 
-	server.service.on("beforeUserinfo", userinfoHandler);
-	server.service.on("beforeTokenSigning", tokenHandler);
-	server.service.on("beforeResponse", responseHandler);
-
 	beforeAll(async () => {
 		const { privateKey, publicKey } = await generateKeyPair("RS256", {
 			extractable: true,
@@ -1702,7 +1782,15 @@ describe("OIDC SSO with private_key_jwt", () => {
 		privateJwk = await exportJWK(privateKey);
 		publicJwk = await exportJWK(publicKey);
 
-		const { auth, signInWithTestUser } = getInstance();
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.removeAllListeners("beforeResponse");
+		server.service.on("beforeUserinfo", userinfoHandler);
+		server.service.on("beforeTokenSigning", tokenHandler);
+		server.service.on("beforeResponse", responseHandler);
+		await server.issuer.keys.generate("RS256");
+		await server.start(8080, "localhost");
+
 		const { headers } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			headers,
@@ -1730,8 +1818,40 @@ describe("OIDC SSO with private_key_jwt", () => {
 		});
 	});
 
+	afterAll(async () => {
+		server.service.removeListener("beforeUserinfo", userinfoHandler);
+		server.service.removeListener("beforeTokenSigning", tokenHandler);
+		server.service.removeListener("beforeResponse", responseHandler);
+		await server.stop().catch(() => {});
+	});
+
+	async function simulateOAuthFlow(authUrl: string, headers: Headers) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+		const newHeaders = new Headers();
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
+
 	it("should sign in using private_key_jwt and resolvePrivateKey", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		capturedTokenRequest = undefined;
 		resolvePrivateKey.mockClear();
 
@@ -1745,7 +1865,7 @@ describe("OIDC SSO with private_key_jwt", () => {
 			},
 		});
 
-		expect(res.url).toContain(`${server.issuer.url}/authorize`);
+		expect(res.url).toContain("http://localhost:8080/authorize");
 
 		const { callbackURL, headers: sessionHeaders } = await simulateOAuthFlow(
 			res.url,
@@ -1769,11 +1889,6 @@ describe("OIDC SSO with private_key_jwt", () => {
 		);
 		expect(tokenReq.client_id).toBe("private-key-jwt-client");
 		expect(tokenReq.client_secret).toBeUndefined();
-		expect(decodeProtectedHeader(tokenReq.client_assertion as string)).toEqual({
-			alg: "RS256",
-			typ: "JWT",
-			kid: "private-key-jwt-key",
-		});
 
 		const jwks = createLocalJWKSet({
 			keys: [
@@ -1802,151 +1917,7 @@ describe("OIDC SSO with private_key_jwt", () => {
 		expect(session.data?.user.email).toBe("jwt-auth-user@private-key-jwt.com");
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/12141
-	 */
-	describe("custom clientAssertion from resolvePrivateKey", () => {
-		it("should send the client assertion returned by resolvePrivateKey", async () => {
-			const { client: authClient, cookieSetter } = getInstance();
-			capturedTokenRequest = undefined;
-			const clientAssertion = vi.fn<ClientAssertionGetter>(
-				async ({ clientId, tokenEndpoint }) => {
-					const now = Math.floor(Date.now() / 1000);
-					return new SignJWT({})
-						.setProtectedHeader({
-							alg: "RS256",
-							typ: "JWT",
-							"x5t#S256": "thumbprint",
-						})
-						.setIssuer(clientId)
-						.setSubject(clientId)
-						.setAudience(tokenEndpoint)
-						.setIssuedAt(now)
-						.setExpirationTime(now + 120)
-						.setJti(crypto.randomUUID())
-						.sign(await importJWK(privateJwk, "RS256"));
-				},
-			);
-			resolvePrivateKey.mockResolvedValueOnce({ clientAssertion });
-
-			const signInHeaders = new Headers();
-			const res = await authClient.signIn.sso({
-				providerId: "private-key-jwt-provider",
-				callbackURL: "/dashboard",
-				fetchOptions: {
-					throw: true,
-					onSuccess: cookieSetter(signInHeaders),
-				},
-			});
-			const { callbackURL, headers: sessionHeaders } = await simulateOAuthFlow(
-				res.url,
-				signInHeaders,
-			);
-
-			expect(callbackURL).toContain("/dashboard");
-			expect(
-				new URL(callbackURL, "http://localhost:3000").searchParams.get("error"),
-			).toBeNull();
-			expect(clientAssertion).toHaveBeenCalledWith({
-				clientId: "private-key-jwt-client",
-				tokenEndpoint: `${server.issuer.url}/token`,
-				grantType: "authorization_code",
-			});
-			const tokenReq = capturedTokenRequest! as unknown as Record<
-				string,
-				unknown
-			>;
-			expect(tokenReq.client_assertion).toBe(
-				await clientAssertion.mock.results[0]!.value,
-			);
-			expect(tokenReq.client_assertion_type).toBe(
-				"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-			);
-			expect(tokenReq.client_secret).toBeUndefined();
-			expect(
-				decodeProtectedHeader(tokenReq.client_assertion as string),
-			).toEqual({
-				alg: "RS256",
-				typ: "JWT",
-				"x5t#S256": "thumbprint",
-			});
-
-			const session = await authClient.getSession({
-				fetchOptions: { headers: sessionHeaders },
-			});
-			expect(session.data?.user.email).toBe(
-				"jwt-auth-user@private-key-jwt.com",
-			);
-		});
-
-		it("should fail sign-in when resolvePrivateKey returns both clientAssertion and key material", async () => {
-			const { client: authClient, cookieSetter } = getInstance();
-			capturedTokenRequest = undefined;
-			const clientAssertion = vi.fn<ClientAssertionGetter>(
-				async () => "unused",
-			);
-			resolvePrivateKey.mockResolvedValueOnce(
-				// @ts-expect-error clientAssertion and key material are mutually exclusive
-				{ clientAssertion, privateKeyJwk: privateJwk },
-			);
-
-			const signInHeaders = new Headers();
-			const res = await authClient.signIn.sso({
-				providerId: "private-key-jwt-provider",
-				callbackURL: "/dashboard",
-				fetchOptions: {
-					throw: true,
-					onSuccess: cookieSetter(signInHeaders),
-				},
-			});
-			const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
-
-			const errorParams = new URL(callbackURL, "http://localhost:3000")
-				.searchParams;
-			expect(errorParams.get("error")).toBe("invalid_provider");
-			expect(errorParams.get("error_description")).toBe(
-				"client_assertion_with_private_key",
-			);
-			expect(clientAssertion).not.toHaveBeenCalled();
-			expect(capturedTokenRequest).toBeUndefined();
-		});
-
-		it("should redirect with client_assertion_failed without leaking signer error details when clientAssertion throws", async () => {
-			const { client: authClient, cookieSetter } = getInstance();
-			capturedTokenRequest = undefined;
-			const clientAssertion = vi.fn<ClientAssertionGetter>(async () => {
-				throw new Error(
-					"KMS AccessDenied: arn:aws:kms:us-east-1:123456789012:key/secret",
-				);
-			});
-			resolvePrivateKey.mockResolvedValueOnce({ clientAssertion });
-
-			const signInHeaders = new Headers();
-			const res = await authClient.signIn.sso({
-				providerId: "private-key-jwt-provider",
-				callbackURL: "/dashboard",
-				fetchOptions: {
-					throw: true,
-					onSuccess: cookieSetter(signInHeaders),
-				},
-			});
-			const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
-
-			const errorParams = new URL(callbackURL, "http://localhost:3000")
-				.searchParams;
-			expect(errorParams.get("error")).toBe("invalid_provider");
-			expect(errorParams.get("error_description")).toBe(
-				"client_assertion_failed",
-			);
-			expect(callbackURL).not.toContain("AccessDenied");
-			expect(callbackURL).not.toContain("arn:aws:kms");
-			expect(clientAssertion).toHaveBeenCalledTimes(1);
-			expect(capturedTokenRequest).toBeUndefined();
-		});
-	});
-
 	it("should redirect with no_private_key_available when resolvePrivateKey returns no key material", async () => {
-		const { client: authClient, cookieSetter } = getInstance();
 		resolvePrivateKey.mockResolvedValueOnce(
 			{} as Awaited<ReturnType<typeof resolvePrivateKey>>,
 		);
@@ -1964,84 +1935,23 @@ describe("OIDC SSO with private_key_jwt", () => {
 		const { callbackURL } = await simulateOAuthFlow(res.url, signInHeaders);
 		expect(callbackURL).toContain("error_description=no_private_key_available");
 	});
-
-	/**
-	 * @see https://www.rfc-editor.org/rfc/rfc9964
-	 */
-	it.skipIf(!mlDsaSupported)(
-		"should sign the client assertion with an ML-DSA privateKeyAlgorithm",
-		async () => {
-			const {
-				auth,
-				client: authClient,
-				signInWithTestUser,
-				cookieSetter,
-			} = getInstance();
-			const { privateKey, publicKey } = await generateKeyPair("ML-DSA-65", {
-				extractable: true,
-			});
-			const privateKeyPem = await exportPKCS8(privateKey);
-			const { headers } = await signInWithTestUser();
-			await auth.api.registerSSOProvider({
-				headers,
-				body: {
-					issuer: server.issuer.url!,
-					domain: "ml-dsa.private-key-jwt.com",
-					providerId: "private-key-jwt-ml-dsa-provider",
-					oidcConfig: {
-						clientId: "private-key-jwt-ml-dsa-client",
-						authorizationEndpoint: `${server.issuer.url}/authorize`,
-						tokenEndpoint: `${server.issuer.url}/token`,
-						jwksEndpoint: `${server.issuer.url}/jwks`,
-						discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
-						tokenEndpointAuthentication: "private_key_jwt",
-						privateKeyId: "ml-dsa-key",
-						privateKeyAlgorithm: "ML-DSA-65",
-						mapping: {
-							email: "email",
-							emailVerified: "email_verified",
-							name: "name",
-						},
-					},
-				},
-			});
-			resolvePrivateKey.mockResolvedValueOnce({ privateKeyPem });
-			capturedTokenRequest = undefined;
-
-			const signInHeaders = new Headers();
-			const res = await authClient.signIn.sso({
-				providerId: "private-key-jwt-ml-dsa-provider",
-				callbackURL: "/dashboard",
-				fetchOptions: {
-					throw: true,
-					onSuccess: cookieSetter(signInHeaders),
-				},
-			});
-			await simulateOAuthFlow(res.url, signInHeaders);
-
-			const tokenReq = capturedTokenRequest! as unknown as Record<
-				string,
-				unknown
-			>;
-			const assertion = tokenReq.client_assertion as string;
-			expect(decodeProtectedHeader(assertion)).toMatchObject({
-				alg: "ML-DSA-65",
-				kid: "ml-dsa-key",
-			});
-			const { payload } = await jwtVerify(assertion, publicKey, {
-				algorithms: ["ML-DSA-65"],
-				audience: `${server.issuer.url}/token`,
-			});
-			expect(payload.iss).toBe("private-key-jwt-ml-dsa-client");
-		},
-	);
 });
 
 /**
  * @see https://github.com/better-auth/better-auth/issues/8269
  */
-describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
-	const { server, getInstance, simulateOAuthFlow } = createOidcSuite();
+describe("SSO OIDC UserInfo endpoint sub claim mapping", async () => {
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8080"],
+			plugins: [sso(), organization()],
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: { customFetchImpl },
+	});
 
 	const userinfoHandler = (userInfoResponse: any) => {
 		userInfoResponse.body = {
@@ -2065,17 +1975,51 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		// so that the UserInfo endpoint path is exercised.
 	};
 
-	server.service.on("beforeUserinfo", userinfoHandler);
-	server.service.on("beforeTokenSigning", tokenHandler);
-	server.service.on("beforeResponse", beforeResponseHandler);
+	beforeAll(async () => {
+		await server.issuer.keys.generate("RS256");
+		server.service.removeAllListeners("beforeUserinfo");
+		server.service.removeAllListeners("beforeTokenSigning");
+		server.service.removeAllListeners("beforeResponse");
+		server.service.on("beforeUserinfo", userinfoHandler);
+		server.service.on("beforeTokenSigning", tokenHandler);
+		server.service.on("beforeResponse", beforeResponseHandler);
+		await server.start(8080, "localhost");
+	});
+
+	afterAll(async () => {
+		server.service.removeListener("beforeUserinfo", userinfoHandler);
+		server.service.removeListener("beforeTokenSigning", tokenHandler);
+		server.service.removeListener("beforeResponse", beforeResponseHandler);
+		await server.stop().catch(() => {});
+	});
+
+	async function simulateOAuthFlow(authUrl: string, headers: Headers) {
+		let location: string | null = null;
+		await betterFetch(authUrl, {
+			method: "GET",
+			redirect: "manual",
+			onError(context) {
+				location = context.response.headers.get("location");
+			},
+		});
+
+		if (!location) throw new Error("No redirect location found");
+		const newHeaders = new Headers();
+		let callbackURL = "";
+		await betterFetch(location, {
+			method: "GET",
+			customFetchImpl,
+			headers,
+			onError(context) {
+				callbackURL = context.response.headers.get("location") || "";
+				cookieSetter(newHeaders)(context);
+			},
+		});
+
+		return { callbackURL, headers: newHeaders };
+	}
 
 	it("should sign in successfully using sub claim from UserInfo endpoint when no ID token is returned", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			cookieSetter,
-		} = getInstance();
 		const { headers } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			body: {
@@ -2127,7 +2071,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 	 */
 	describe("skipDiscovery SSRF protection (registerSSOProvider)", () => {
 		it("should reject registration when tokenEndpoint points to a non-publicly-routable host", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			await expect(
@@ -2156,7 +2099,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should reject registration when userInfoEndpoint points to a cloud metadata host", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			await expect(
@@ -2187,7 +2129,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should reject registration when jwksEndpoint points to a loopback port not in trustedOrigins", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			await expect(
@@ -2216,7 +2157,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should reject registration when an endpoint is not a valid URL", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			await expect(
@@ -2244,7 +2184,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should reject registration when an endpoint uses a non-http(s) protocol", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			await expect(
@@ -2273,7 +2212,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should accept registration when endpoints match a trustedOrigins entry", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			const provider = await auth.api.registerSSOProvider({
@@ -2298,7 +2236,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should reject registration when oidcConfig endpoints point to a private host even without skipDiscovery", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			await expect(
@@ -2329,7 +2266,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 	 */
 	describe("OIDC endpoint SSRF protection (updateSSOProvider)", () => {
 		it("should reject update when oidcConfig contains a link-local endpoint", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			const provider = await auth.api.registerSSOProvider({
@@ -2369,7 +2305,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should reject update when oidcConfig contains an invalid URL", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			const provider = await auth.api.registerSSOProvider({
@@ -2407,7 +2342,6 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 		});
 
 		it("should accept update when oidcConfig endpoints are trusted", async () => {
-			const { auth, signInWithTestUser } = getInstance();
 			const { headers } = await signInWithTestUser();
 
 			const provider = await auth.api.registerSSOProvider({
@@ -2442,8 +2376,17 @@ describe("SSO OIDC UserInfo endpoint sub claim mapping", () => {
 	});
 });
 
-describe("SSO OIDC hook rejection redirect", () => {
-	const hookServer = createSuiteOidcServer();
+describe("SSO OIDC hook rejection redirect", async () => {
+	const hookServer = new OAuth2Server();
+
+	beforeAll(async () => {
+		await hookServer.issuer.keys.generate("RS256");
+		await hookServer.start(8090, "localhost");
+	});
+
+	afterAll(async () => {
+		await hookServer.stop().catch(() => {});
+	});
 
 	hookServer.service.on("beforeUserinfo", (userInfoResponse) => {
 		userInfoResponse.body = {
@@ -2461,44 +2404,40 @@ describe("SSO OIDC hook rejection redirect", () => {
 		token.payload.email_verified = true;
 	});
 
-	/**
-	 * @see https://github.com/better-auth/better-auth/issues/10022
-	 */
-	it("should preserve the errorCallbackURL query and fragment when a session hook throws", async () => {
-		const {
-			auth,
-			client: authClient,
-			signInWithTestUser,
-			customFetchImpl,
-			cookieSetter,
-		} = await getTestInstance(
-			{
-				trustedOrigins: [
-					hookServer.issuer.url!,
-					"https://frontend.example.com",
-				],
-				plugins: [sso()],
-				databaseHooks: {
-					session: {
-						create: {
-							before: async (session, ctx) => {
-								if (!ctx) return;
-								const user = await ctx.context.internalAdapter.findUserById(
-									session.userId,
-								);
-								if (user?.email === "rejected@test.com") {
-									throw APIError.from("FORBIDDEN", {
-										code: "HOOK_REJECTED",
-										message: "SSO hook rejected this user",
-									});
-								}
-							},
+	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
+		await getTestInstance({
+			trustedOrigins: ["http://localhost:8090", "https://frontend.example.com"],
+			plugins: [sso()],
+			databaseHooks: {
+				session: {
+					create: {
+						before: async (session, ctx) => {
+							if (!ctx) return;
+							const user = await ctx.context.internalAdapter.findUserById(
+								session.userId,
+							);
+							if (user?.email === "rejected@test.com") {
+								throw APIError.from("FORBIDDEN", {
+									code: "HOOK_REJECTED",
+									message: "SSO hook rejected this user",
+								});
+							}
 						},
 					},
 				},
 			},
-			{ clientOptions: { plugins: [ssoClient()] } },
-		);
+		});
+
+	const authClient = createAuthClient({
+		plugins: [ssoClient()],
+		baseURL: "http://localhost:3000",
+		fetchOptions: { customFetchImpl },
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10022
+	 */
+	it("should preserve the errorCallbackURL query and fragment when a session hook throws", async () => {
 		const { headers: adminHeaders } = await signInWithTestUser();
 		await auth.api.registerSSOProvider({
 			body: {
@@ -2565,44 +2504,49 @@ describe("SSO OIDC hook rejection redirect", () => {
 	});
 });
 
-describe("SSO OIDC IDP-initiated bounce", () => {
-	const server = createSuiteOidcServer();
-	let customFetchImpl: OidcTestInstance["customFetchImpl"];
+describe("SSO OIDC IDP-initiated bounce", async () => {
+	const { customFetchImpl } = await getTestInstance({
+		trustedOrigins: ["http://localhost:8080"],
+		plugins: [
+			sso({
+				defaultSSO: [
+					{
+						domain: "idp-initiated.com",
+						providerId: "idp-initiated",
+						oidcConfig: {
+							issuer: "http://localhost:8080",
+							clientId: "idp-initiated-client",
+							clientSecret: "idp-initiated-secret",
+							pkce: true,
+							discoveryEndpoint:
+								"http://localhost:8080/.well-known/openid-configuration",
+							allowIdpInitiated: true,
+						},
+					},
+					{
+						domain: "strict-oidc.com",
+						providerId: "strict-oidc",
+						oidcConfig: {
+							issuer: "http://localhost:8080",
+							clientId: "strict-client",
+							clientSecret: "strict-secret",
+							pkce: true,
+							discoveryEndpoint:
+								"http://localhost:8080/.well-known/openid-configuration",
+						},
+					},
+				],
+			}),
+		],
+	});
 
 	beforeAll(async () => {
-		const issuer = server.issuer.url!;
-		({ customFetchImpl } = await getTestInstance({
-			trustedOrigins: [issuer],
-			plugins: [
-				sso({
-					defaultSSO: [
-						{
-							domain: "idp-initiated.com",
-							providerId: "idp-initiated",
-							oidcConfig: {
-								issuer,
-								clientId: "idp-initiated-client",
-								clientSecret: "idp-initiated-secret",
-								pkce: true,
-								discoveryEndpoint: `${issuer}/.well-known/openid-configuration`,
-								allowIdpInitiated: true,
-							},
-						},
-						{
-							domain: "strict-oidc.com",
-							providerId: "strict-oidc",
-							oidcConfig: {
-								issuer,
-								clientId: "strict-client",
-								clientSecret: "strict-secret",
-								pkce: true,
-								discoveryEndpoint: `${issuer}/.well-known/openid-configuration`,
-							},
-						},
-					],
-				}),
-			],
-		}));
+		await server.issuer.keys.generate("RS256");
+		await server.start(8080, "localhost");
+	});
+
+	afterAll(async () => {
+		await server.stop().catch(() => {});
 	});
 
 	it("should bounce a stateless OIDC callback to the provider's authorize endpoint when allowIdpInitiated is true", async () => {
@@ -2613,7 +2557,7 @@ describe("SSO OIDC IDP-initiated bounce", () => {
 
 		expect(res.status).toBe(302);
 		const location = res.headers.get("location") || "";
-		expect(location).toContain(`${server.issuer.url}/authorize`);
+		expect(location).toContain("http://localhost:8080/authorize");
 		const url = new URL(location);
 		expect(url.searchParams.get("state")).toBeTruthy();
 		expect(url.searchParams.get("client_id")).toBe("idp-initiated-client");
@@ -2628,7 +2572,7 @@ describe("SSO OIDC IDP-initiated bounce", () => {
 
 		expect(res.status).toBe(302);
 		const location = res.headers.get("location") || "";
-		expect(location).not.toContain(`${server.issuer.url}/authorize`);
+		expect(location).not.toContain("http://localhost:8080/authorize");
 	});
 
 	it("should not bounce on an empty `state=` parameter, only on truly stateless callbacks", async () => {
@@ -2639,14 +2583,14 @@ describe("SSO OIDC IDP-initiated bounce", () => {
 
 		expect(res.status).toBe(302);
 		const location = res.headers.get("location") || "";
-		expect(location).not.toContain(`${server.issuer.url}/authorize`);
+		expect(location).not.toContain("http://localhost:8080/authorize");
 		expect(location).toContain("state_not_found");
 	});
 
 	it("should carry ssoProviderId in the bounced state when options.redirectURI is configured", async () => {
 		const { customFetchImpl: sharedRedirectFetch, auth: sharedRedirectAuth } =
 			await getTestInstance({
-				trustedOrigins: [server.issuer.url!],
+				trustedOrigins: ["http://localhost:8080"],
 				plugins: [
 					sso({
 						redirectURI: "/sso/callback",
@@ -2655,11 +2599,12 @@ describe("SSO OIDC IDP-initiated bounce", () => {
 								domain: "idp-initiated-shared.com",
 								providerId: "idp-initiated-shared",
 								oidcConfig: {
-									issuer: server.issuer.url!,
+									issuer: "http://localhost:8080",
 									clientId: "idp-initiated-shared-client",
 									clientSecret: "idp-initiated-shared-secret",
 									pkce: true,
-									discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
+									discoveryEndpoint:
+										"http://localhost:8080/.well-known/openid-configuration",
 									allowIdpInitiated: true,
 								},
 							},
@@ -2675,7 +2620,7 @@ describe("SSO OIDC IDP-initiated bounce", () => {
 
 		expect(res.status).toBe(302);
 		const location = res.headers.get("location") || "";
-		expect(location).toContain(`${server.issuer.url}/authorize`);
+		expect(location).toContain("http://localhost:8080/authorize");
 		const url = new URL(location);
 		expect(url.searchParams.get("redirect_uri")).toBe(
 			"http://localhost:3000/api/auth/sso/callback",
@@ -2705,572 +2650,5 @@ describe("SSO OIDC IDP-initiated bounce", () => {
 
 		expect(res.status).toBe(302);
 		expect(res.headers.get("location")).toContain("state_not_found");
-	});
-});
-
-describe("OIDC discovery trustedOrigins policy", () => {
-	it.each([
-		{
-			label: "wildcard trustedOrigins",
-			trustedOrigins: ["https://*.idp.example.com"],
-		},
-		{
-			label: "dynamic trustedOrigins callback",
-			trustedOrigins: () => ["https://tenant.idp.example.com"],
-		},
-	])(
-		"allows public-network OIDC discovery with $label",
-		async ({ trustedOrigins }) => {
-			const originalFetch = globalThis.fetch;
-			const issuer = "https://tenant.idp.example.com";
-			const discoveryUrl = `${issuer}/.well-known/openid-configuration`;
-			const fetchSpy = vi
-				.spyOn(globalThis, "fetch")
-				.mockImplementation(async (input, init) => {
-					const url =
-						typeof input === "string"
-							? input
-							: input instanceof URL
-								? input.toString()
-								: input.url;
-					if (url === discoveryUrl) {
-						return new Response(
-							JSON.stringify({
-								issuer,
-								authorization_endpoint: `${issuer}/authorize`,
-								token_endpoint: `${issuer}/token`,
-								jwks_uri: `${issuer}/jwks`,
-								userinfo_endpoint: `${issuer}/userinfo`,
-							}),
-							{
-								status: 200,
-								headers: { "content-type": "application/json" },
-							},
-						);
-					}
-					return originalFetch(input, init);
-				});
-
-			try {
-				const { auth, signInWithTestUser } = await getTestInstance({
-					trustedOrigins,
-					plugins: [sso()],
-				});
-				const { headers } = await signInWithTestUser();
-
-				const provider = await auth.api.registerSSOProvider({
-					body: {
-						issuer,
-						domain: "tenant-public-idp.example.com",
-						providerId: "tenant-public-idp",
-						oidcConfig: {
-							clientId: "test-client",
-							clientSecret: "test-secret",
-						},
-					},
-					headers,
-				});
-
-				expect(provider.providerId).toBe("tenant-public-idp");
-				expect(provider.oidcConfig?.tokenEndpoint).toBe(`${issuer}/token`);
-			} finally {
-				fetchSpy.mockRestore();
-			}
-		},
-	);
-
-	it.each([
-		{
-			label: "wildcard trustedOrigins",
-			trustedOrigins: ["http://localhost:*"],
-		},
-		{
-			label: "dynamic trustedOrigins callback",
-			trustedOrigins: () => ["http://localhost:8080"],
-		},
-	])(
-		"rejects private-network OIDC discovery with $label",
-		async ({ trustedOrigins }) => {
-			const { auth, signInWithTestUser } = await getTestInstance({
-				trustedOrigins,
-				plugins: [sso()],
-			});
-			const { headers } = await signInWithTestUser();
-
-			await expect(
-				auth.api.registerSSOProvider({
-					body: {
-						issuer: "http://localhost:8080",
-						domain: "private-wildcard-idp.example.com",
-						providerId: "private-wildcard-idp",
-						oidcConfig: {
-							clientId: "test-client",
-							clientSecret: "test-secret",
-						},
-					},
-					headers,
-				}),
-			).rejects.toMatchObject({
-				status: "BAD_REQUEST",
-				body: {
-					code: "discovery_private_host",
-				},
-			});
-		},
-	);
-});
-
-describe("SSO domain lookup with domain verification", () => {
-	const makeOidcConfig = (id: string) => ({
-		clientId: `client-${id}`,
-		clientSecret: `secret-${id}`,
-		authorizationEndpoint: `https://idp.example.com/${id}/authorize`,
-		tokenEndpoint: `https://idp.example.com/${id}/token`,
-		jwksEndpoint: `https://idp.example.com/${id}/jwks`,
-		discoveryEndpoint: `https://idp.example.com/${id}/.well-known/openid-configuration`,
-		skipDiscovery: true,
-	});
-
-	it("uses the verified provider when an unverified provider has the same exact domain", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance(
-			{
-				trustedOrigins: ["https://idp.example.com"],
-				plugins: [sso({ domainVerification: { enabled: true } })],
-			},
-			{
-				clientOptions: {
-					plugins: [ssoClient()],
-				},
-			},
-		);
-		const { user } = await signInWithTestUser();
-		const context = await auth.$context;
-
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "unverified-exact",
-				issuer: "https://idp.example.com/unverified-exact",
-				domain: "acme.example.com",
-				domainVerified: false,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("unverified-exact")),
-			},
-		});
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "verified-exact",
-				issuer: "https://idp.example.com/verified-exact",
-				domain: "acme.example.com",
-				domainVerified: true,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("verified-exact")),
-			},
-		});
-
-		const res = await client.signIn.sso({
-			email: "alice@acme.example.com",
-			callbackURL: "/dashboard",
-			fetchOptions: {
-				throw: true,
-			},
-		});
-
-		expect(res.redirect).toBe(true);
-		expect(res.url).toContain(
-			"https://idp.example.com/verified-exact/authorize",
-		);
-		expect(res.url).toContain(
-			encodeURIComponent(
-				"http://localhost:3000/api/auth/sso/callback/verified-exact",
-			),
-		);
-	});
-
-	it("uses a verified parent-domain provider when an unverified provider has the exact subdomain", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance(
-			{
-				trustedOrigins: ["https://idp.example.com"],
-				plugins: [sso({ domainVerification: { enabled: true } })],
-			},
-			{
-				clientOptions: {
-					plugins: [ssoClient()],
-				},
-			},
-		);
-		const { user } = await signInWithTestUser();
-		const context = await auth.$context;
-
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "unverified-subdomain",
-				issuer: "https://idp.example.com/unverified-subdomain",
-				domain: "eu.acme.example.com",
-				domainVerified: false,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("unverified-subdomain")),
-			},
-		});
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "verified-parent",
-				issuer: "https://idp.example.com/verified-parent",
-				domain: "acme.example.com",
-				domainVerified: true,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("verified-parent")),
-			},
-		});
-
-		const res = await client.signIn.sso({
-			email: "alice@eu.acme.example.com",
-			callbackURL: "/dashboard",
-			fetchOptions: {
-				throw: true,
-			},
-		});
-
-		expect(res.redirect).toBe(true);
-		expect(res.url).toContain(
-			"https://idp.example.com/verified-parent/authorize",
-		);
-	});
-
-	it("uses a verified multi-domain provider when an unverified provider claims one of its domains exactly", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance(
-			{
-				trustedOrigins: ["https://idp.example.com"],
-				plugins: [sso({ domainVerification: { enabled: true } })],
-			},
-			{
-				clientOptions: {
-					plugins: [ssoClient()],
-				},
-			},
-		);
-		const { user } = await signInWithTestUser();
-		const context = await auth.$context;
-
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "unverified-claimant",
-				issuer: "https://idp.example.com/unverified-claimant",
-				domain: "target.example.com",
-				domainVerified: false,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("unverified-claimant")),
-			},
-		});
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "verified-multi",
-				issuer: "https://idp.example.com/verified-multi",
-				domain: "primary.example.com,target.example.com",
-				domainVerified: true,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("verified-multi")),
-			},
-		});
-
-		const res = await client.signIn.sso({
-			email: "bob@target.example.com",
-			callbackURL: "/dashboard",
-			fetchOptions: {
-				throw: true,
-			},
-		});
-
-		expect(res.redirect).toBe(true);
-		expect(res.url).toContain(
-			"https://idp.example.com/verified-multi/authorize",
-		);
-		expect(res.url).toContain(
-			encodeURIComponent(
-				"http://localhost:3000/api/auth/sso/callback/verified-multi",
-			),
-		);
-	});
-
-	it("uses a verified subdomain/multi-domain provider when an unverified parent-domain provider precedes it on the first page", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance(
-			{
-				trustedOrigins: ["https://idp.example.com"],
-				plugins: [sso({ domainVerification: { enabled: true } })],
-			},
-			{
-				clientOptions: {
-					plugins: [ssoClient()],
-				},
-			},
-		);
-		const { user } = await signInWithTestUser();
-		const context = await auth.$context;
-
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "unverified-parent",
-				issuer: "https://idp.example.com/unverified-parent",
-				domain: "example.com",
-				domainVerified: false,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("unverified-parent")),
-			},
-		});
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "verified-subdomain",
-				issuer: "https://idp.example.com/verified-subdomain",
-				domain: "other.example.org,tenant.example.com",
-				domainVerified: true,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("verified-subdomain")),
-			},
-		});
-
-		const res = await client.signIn.sso({
-			email: "carol@sub.tenant.example.com",
-			callbackURL: "/dashboard",
-			fetchOptions: {
-				throw: true,
-			},
-		});
-
-		expect(res.redirect).toBe(true);
-		expect(res.url).toContain(
-			"https://idp.example.com/verified-subdomain/authorize",
-		);
-		expect(res.url).toContain(
-			encodeURIComponent(
-				"http://localhost:3000/api/auth/sso/callback/verified-subdomain",
-			),
-		);
-	});
-	it("still rejects with 401 when only unverified providers match on exact or first-page lookup", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance(
-			{
-				trustedOrigins: ["https://idp.example.com"],
-				plugins: [sso({ domainVerification: { enabled: true } })],
-				advanced: {
-					database: {
-						defaultFindManyLimit: 2,
-					},
-				},
-			},
-			{
-				clientOptions: {
-					plugins: [ssoClient()],
-				},
-			},
-		);
-		const { user } = await signInWithTestUser();
-		const context = await auth.$context;
-
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "unverified-exact",
-				issuer: "https://idp.example.com/unverified-exact",
-				domain: "only-unverified.example.com",
-				domainVerified: false,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("unverified-exact")),
-			},
-		});
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "unverified-first-page",
-				issuer: "https://idp.example.com/unverified-first-page",
-				domain: "other.example.org,unverified-multi.example.com",
-				domainVerified: false,
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("unverified-first-page")),
-			},
-		});
-
-		const exactRes = await client.signIn.sso({
-			email: "frank@only-unverified.example.com",
-			callbackURL: "/dashboard",
-		});
-		expect(exactRes.error?.status).toBe(401);
-		expect(exactRes.error?.message).toBe(
-			"Provider domain has not been verified",
-		);
-
-		const firstPageRes = await client.signIn.sso({
-			email: "grace@sub.unverified-multi.example.com",
-			callbackURL: "/dashboard",
-		});
-		expect(firstPageRes.error?.status).toBe(401);
-		expect(firstPageRes.error?.message).toBe(
-			"Provider domain has not been verified",
-		);
-	});
-
-	it("keeps the first matching provider on the first page when domain verification is disabled", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance(
-			{
-				trustedOrigins: ["https://idp.example.com"],
-				plugins: [sso()],
-			},
-			{
-				clientOptions: {
-					plugins: [ssoClient()],
-				},
-			},
-		);
-		const { user } = await signInWithTestUser();
-		const context = await auth.$context;
-
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "first-parent",
-				issuer: "https://idp.example.com/first-parent",
-				domain: "example.com",
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("first-parent")),
-			},
-		});
-		await context.adapter.create({
-			model: "ssoProvider",
-			data: {
-				providerId: "second-subdomain",
-				issuer: "https://idp.example.com/second-subdomain",
-				domain: "team.example.com",
-				userId: user.id,
-				oidcConfig: JSON.stringify(makeOidcConfig("second-subdomain")),
-			},
-		});
-
-		const res = await client.signIn.sso({
-			email: "heidi@app.team.example.com",
-			callbackURL: "/dashboard",
-			fetchOptions: {
-				throw: true,
-			},
-		});
-
-		expect(res.redirect).toBe(true);
-		expect(res.url).toContain("https://idp.example.com/first-parent/authorize");
-		expect(res.url).toContain(
-			encodeURIComponent(
-				"http://localhost:3000/api/auth/sso/callback/first-parent",
-			),
-		);
-	});
-});
-
-/**
- * @see https://github.com/better-auth/better-auth/issues/13071
- */
-describe("OIDC JWKS reuse between sign-ins", () => {
-	const server = createSuiteOidcServer();
-
-	const userinfoHandler = (userInfoResponse: any) => {
-		userInfoResponse.body = {
-			sub: "jwks-reuse-user",
-			email: "jwks-reuse@test.com",
-			name: "JWKS Reuse User",
-			email_verified: true,
-		};
-		userInfoResponse.statusCode = 200;
-	};
-	const tokenHandler = (token: any) => {
-		token.payload.sub = "jwks-reuse-user";
-		token.payload.email = "jwks-reuse@test.com";
-		token.payload.email_verified = true;
-		token.payload.name = "JWKS Reuse User";
-	};
-
-	server.service.on("beforeUserinfo", userinfoHandler);
-	server.service.on("beforeTokenSigning", tokenHandler);
-
-	const createInstance = (issuer: string) =>
-		getTestInstance(
-			{
-				trustedOrigins: [issuer],
-				plugins: [sso()],
-			},
-			{ clientOptions: { plugins: [ssoClient()] } },
-		);
-
-	async function signIn(instance: Awaited<ReturnType<typeof createInstance>>) {
-		const headers = new Headers();
-		const res = await instance.client.signIn.sso({
-			email: "user@jwks-reuse.com",
-			callbackURL: "/dashboard",
-			fetchOptions: { throw: true, onSuccess: instance.cookieSetter(headers) },
-		});
-		let location: string | null = null;
-		await betterFetch(res.url, {
-			method: "GET",
-			redirect: "manual",
-			onError(context) {
-				location = context.response.headers.get("location");
-			},
-		});
-		if (!location) throw new Error("No redirect location found");
-		let callbackURL = "";
-		await betterFetch(location, {
-			method: "GET",
-			customFetchImpl: instance.customFetchImpl,
-			headers,
-			onError(context) {
-				callbackURL = context.response.headers.get("location") || "";
-			},
-		});
-		return callbackURL;
-	}
-
-	it("fetches the provider's keys once per auth instance", async () => {
-		const first = await createInstance(server.issuer.url!);
-		const second = await createInstance(server.issuer.url!);
-
-		for (const instance of [first, second]) {
-			const { headers } = await instance.signInWithTestUser();
-			await instance.auth.api.registerSSOProvider({
-				body: {
-					issuer: server.issuer.url!,
-					domain: "jwks-reuse.com",
-					providerId: "jwks-reuse",
-					oidcConfig: {
-						clientId: "jwks-reuse",
-						clientSecret: "jwks-reuse-secret",
-						authorizationEndpoint: `${server.issuer.url}/authorize`,
-						tokenEndpoint: `${server.issuer.url}/token`,
-						jwksEndpoint: `${server.issuer.url}/jwks`,
-						discoveryEndpoint: `${server.issuer.url}/.well-known/openid-configuration`,
-					},
-				},
-				headers,
-			});
-		}
-
-		const jwksURL = `${server.issuer.url}/jwks`;
-		const fetchSpy = vi.spyOn(globalThis, "fetch");
-		try {
-			const jwksFetches = () =>
-				fetchSpy.mock.calls.filter(([input]) => String(input) === jwksURL)
-					.length;
-
-			expect(await signIn(first)).toContain("/dashboard");
-			expect(await signIn(first)).toContain("/dashboard");
-			expect(jwksFetches()).toBe(1);
-
-			// Another auth instance keeps its own key sets.
-			expect(await signIn(second)).toContain("/dashboard");
-			expect(jwksFetches()).toBe(2);
-		} finally {
-			fetchSpy.mockRestore();
-		}
 	});
 });

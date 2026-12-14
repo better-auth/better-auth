@@ -1,4 +1,7 @@
-import { getCurrentAdapter } from "@better-auth/core/context";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { BetterAuthError } from "@better-auth/core/error";
 import { generateId } from "@better-auth/core/utils/id";
 import type { AuthContext, DBAdapter } from "better-auth";
@@ -14,7 +17,6 @@ import type { SCIMProjectionCoordinator } from "./projection";
 import {
 	findSCIMProjectionDomainBatch,
 	reconcileSCIMProjectionDomainBatch,
-	runProjectionBatchTransaction,
 } from "./projection";
 import { assertNativeSCIMTransactions } from "./transaction";
 
@@ -244,96 +246,46 @@ async function reconcileDecommissionedConnection(input: {
 }): Promise<SCIMConnectionBinding> {
 	try {
 		while (true) {
-			const checkpoint = await runProjectionBatchTransaction(
-				input.database,
-				async (trx) => {
-					const storedBinding = await trx.findOne<SCIMConnectionBinding>({
-						model: "scimConnectionBinding",
-						where: [{ field: "id", value: input.binding.id }],
-					});
-					if (!storedBinding) {
-						throw new BetterAuthError(
-							`SCIM connection "${input.binding.connectionId}" binding disappeared during decommissioning.`,
-						);
-					}
-					if (storedBinding.decommissionStatus === "complete") {
-						return storedBinding;
-					}
-					if (storedBinding.decommissionLeaseId !== input.leaseId) {
-						throw new BetterAuthError(
-							`SCIM connection "${storedBinding.connectionId}" decommission lease was taken over by another worker.`,
-						);
-					}
-					const batch = await findSCIMProjectionDomainBatch({
+			const checkpoint = await runWithTransaction(input.database, async () => {
+				const trx = await getCurrentAdapter(input.database);
+				const storedBinding = await trx.findOne<SCIMConnectionBinding>({
+					model: "scimConnectionBinding",
+					where: [{ field: "id", value: input.binding.id }],
+				});
+				if (!storedBinding) {
+					throw new BetterAuthError(
+						`SCIM connection "${input.binding.connectionId}" binding disappeared during decommissioning.`,
+					);
+				}
+				if (storedBinding.decommissionStatus === "complete") {
+					return storedBinding;
+				}
+				if (storedBinding.decommissionLeaseId !== input.leaseId) {
+					throw new BetterAuthError(
+						`SCIM connection "${storedBinding.connectionId}" decommission lease was taken over by another worker.`,
+					);
+				}
+				const batch = await findSCIMProjectionDomainBatch({
+					database: trx,
+					provisioningDomainId: storedBinding.provisioningDomainId,
+					cursorUserId: storedBinding.decommissionCursorUserId,
+				});
+				if (batch) {
+					// Resource mutations lock subjects before fencing the connection.
+					// Keep the same order here so provisioning and retirement cannot deadlock.
+					await input.projection.acquireUserLocks({
 						database: trx,
 						provisioningDomainId: storedBinding.provisioningDomainId,
-						cursorUserId: storedBinding.decommissionCursorUserId,
+						scimUserIds: batch.scimUserIds,
 					});
-					if (batch) {
-						// Resource mutations lock subjects before fencing the connection.
-						// Keep the same order here so provisioning and retirement cannot deadlock.
-						await input.projection.acquireUserLocks({
-							database: trx,
-							provisioningDomainId: storedBinding.provisioningDomainId,
-							scimUserIds: batch.scimUserIds,
-						});
-					}
-					const binding = await lockAndRenewDecommissionLease({
-						database: trx,
-						binding: storedBinding,
-						leaseId: input.leaseId,
-					});
-					if (!batch) {
-						const completed = await trx.incrementOne<SCIMConnectionBinding>({
-							model: "scimConnectionBinding",
-							where: [
-								{ field: "id", value: binding.id },
-								{
-									field: "decommissionRevision",
-									value: binding.decommissionRevision,
-								},
-								{ field: "decommissionLeaseId", value: input.leaseId },
-							],
-							increment: { decommissionRevision: 1 },
-							set: {
-								decommissionStatus: "complete",
-								decommissionCompletedAt: new Date(),
-								decommissionLeaseId: null,
-								decommissionLeaseExpiresAt: null,
-							},
-						});
-						if (completed) return completed;
-						throw new BetterAuthError(
-							`SCIM connection "${binding.connectionId}" decommission checkpoint changed concurrently.`,
-						);
-					}
-
-					await reconcileSCIMProjectionDomainBatch({
-						database: trx,
-						auth: input.auth,
-						projection: input.projection,
-						identity: input.identity,
-						provisioningDomainId: binding.provisioningDomainId,
-						batch,
-						subjectLocksAcquired: true,
-					});
-					const now = new Date();
-					const set: Partial<SCIMConnectionBinding> = {
-						decommissionCursorUserId: batch.cursorUserId,
-						...(batch.hasMore
-							? {
-									decommissionLeaseExpiresAt: new Date(
-										now.getTime() + SCIM_DECOMMISSION_LEASE_DURATION_MS,
-									),
-								}
-							: {
-									decommissionStatus: "complete" as const,
-									decommissionCompletedAt: now,
-									decommissionLeaseId: null,
-									decommissionLeaseExpiresAt: null,
-								}),
-					};
-					const advanced = await trx.incrementOne<SCIMConnectionBinding>({
+				}
+				const binding = await lockAndRenewDecommissionLease({
+					database: trx,
+					binding: storedBinding,
+					leaseId: input.leaseId,
+				});
+				if (!batch) {
+					const completed = await trx.incrementOne<SCIMConnectionBinding>({
 						model: "scimConnectionBinding",
 						where: [
 							{ field: "id", value: binding.id },
@@ -343,19 +295,67 @@ async function reconcileDecommissionedConnection(input: {
 							},
 							{ field: "decommissionLeaseId", value: input.leaseId },
 						],
-						increment: {
-							decommissionRevision: 1,
-							decommissionReconciledUserCount: batch.userIds.length,
-							decommissionBatchCount: 1,
+						increment: { decommissionRevision: 1 },
+						set: {
+							decommissionStatus: "complete",
+							decommissionCompletedAt: new Date(),
+							decommissionLeaseId: null,
+							decommissionLeaseExpiresAt: null,
 						},
-						set,
 					});
-					if (advanced) return advanced;
+					if (completed) return completed;
 					throw new BetterAuthError(
 						`SCIM connection "${binding.connectionId}" decommission checkpoint changed concurrently.`,
 					);
-				},
-			);
+				}
+
+				await reconcileSCIMProjectionDomainBatch({
+					database: trx,
+					auth: input.auth,
+					projection: input.projection,
+					identity: input.identity,
+					provisioningDomainId: binding.provisioningDomainId,
+					batch,
+					subjectLocksAcquired: true,
+				});
+				const now = new Date();
+				const set: Partial<SCIMConnectionBinding> = {
+					decommissionCursorUserId: batch.cursorUserId,
+					...(batch.hasMore
+						? {
+								decommissionLeaseExpiresAt: new Date(
+									now.getTime() + SCIM_DECOMMISSION_LEASE_DURATION_MS,
+								),
+							}
+						: {
+								decommissionStatus: "complete" as const,
+								decommissionCompletedAt: now,
+								decommissionLeaseId: null,
+								decommissionLeaseExpiresAt: null,
+							}),
+				};
+				const advanced = await trx.incrementOne<SCIMConnectionBinding>({
+					model: "scimConnectionBinding",
+					where: [
+						{ field: "id", value: binding.id },
+						{
+							field: "decommissionRevision",
+							value: binding.decommissionRevision,
+						},
+						{ field: "decommissionLeaseId", value: input.leaseId },
+					],
+					increment: {
+						decommissionRevision: 1,
+						decommissionReconciledUserCount: batch.userIds.length,
+						decommissionBatchCount: 1,
+					},
+					set,
+				});
+				if (advanced) return advanced;
+				throw new BetterAuthError(
+					`SCIM connection "${binding.connectionId}" decommission checkpoint changed concurrently.`,
+				);
+			});
 			if (checkpoint.decommissionStatus === "complete") return checkpoint;
 		}
 	} catch (error) {

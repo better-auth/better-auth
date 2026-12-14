@@ -21,11 +21,9 @@ import {
 	missingEmailLogMessage,
 	OAUTH_CALLBACK_ERROR_CODES,
 } from "../../oauth2/errors";
-import { hasMismatchedIdTokenSubject } from "../../oauth2/id-token-subject";
 import { handleOAuthUserInfo } from "../../oauth2/link-account";
 import { getOAuthCallbackPath } from "../../oauth2/utils";
 import { generateIdTokenNonce, generateState } from "../../utils";
-import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { assertPasswordNotTooLong } from "../../utils/password";
 import { safeCloneRequest } from "../../utils/request";
 import { formCsrfMiddleware } from "../middlewares/origin-check";
@@ -302,19 +300,6 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					refreshToken: c.body.idToken.refreshToken,
 					user: c.body.idToken.user,
 				};
-				if (c.body.idToken.refreshToken) {
-					c.context.logger.warn(
-						"Ignoring client-submitted refreshToken during ID-token sign-in because its subject cannot be verified; use the OAuth redirect flow to store refresh tokens.",
-						{ provider: provider.id },
-					);
-				}
-				const persistedAccessToken = provider.getUserInfoFromIdToken
-					? undefined
-					: c.body.idToken.accessToken;
-				const persistedTokens = {
-					idToken: token,
-					accessToken: persistedAccessToken,
-				};
 				const userInfo = provider.getUserInfoFromIdToken
 					? await provider.getUserInfoFromIdToken(token)
 					: await provider.getUserInfo(oauthTokens);
@@ -326,12 +311,6 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 						"UNAUTHORIZED",
 						BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO,
 					);
-				}
-				if (
-					!provider.getUserInfoFromIdToken &&
-					hasMismatchedIdTokenSubject(token, userInfo.data)
-				) {
-					throw APIError.from("UNAUTHORIZED", BASE_ERROR_CODES.INVALID_TOKEN);
 				}
 				if (!userInfo.user.email) {
 					c.context.logger.error(
@@ -352,7 +331,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 				const accountFields = await resolveOAuthAccountFields(
 					c,
 					provider,
-					persistedTokens,
+					oauthTokens,
 					userInfo.user,
 				);
 				const data = await handleOAuthUserInfo(c, {
@@ -366,7 +345,7 @@ export const signInSocial = <O extends BetterAuthOptions>() =>
 					},
 					account: {
 						...accountKey,
-						accessToken: persistedAccessToken,
+						accessToken: c.body.idToken.accessToken,
 						idToken: token,
 					},
 					accountFields,
@@ -609,7 +588,6 @@ export const signInEmail = <O extends BetterAuthOptions>() =>
 				}
 
 				if (ctx.context.options?.emailVerification?.sendOnSignIn) {
-					assertCredentialLinkAuthority(ctx.context);
 					const token = await createEmailVerificationToken(
 						ctx.context.secret,
 						user.email,

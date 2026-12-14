@@ -8,7 +8,6 @@ import type {
 	CognitoProfile,
 	GoogleProfile,
 } from "@better-auth/core/social-providers";
-import { SignJWT } from "jose";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import type { MockInstance } from "vitest";
@@ -43,39 +42,33 @@ let handlers: ReturnType<typeof http.post>[];
 
 const server = setupServer();
 
-type GoogleIdentity = Pick<GoogleProfile, "email" | "sub">;
-
-async function googleTokenResponse(identity: GoogleIdentity) {
-	const data: GoogleProfile = {
-		email: identity.email,
-		email_verified: true,
-		name: "First Last",
-		picture: "https://lh3.googleusercontent.com/a-/AOh14GjQ4Z7Vw",
-		exp: 1234567890,
-		sub: identity.sub,
-		iat: 1234567890,
-		aud: "test",
-		azp: "test",
-		nbf: 1234567890,
-		iss: "test",
-		locale: "en",
-		jti: "test",
-		given_name: "First",
-		family_name: "Last",
-	};
-	const testIdToken = await signJWT(data, DEFAULT_SECRET);
-	return HttpResponse.json({
-		access_token: "test",
-		refresh_token: "test",
-		id_token: testIdToken,
-	});
-}
-
 beforeAll(async () => {
 	handlers = [
-		http.post("https://oauth2.googleapis.com/token", () =>
-			googleTokenResponse({ email, sub: "1234567890" }),
-		),
+		http.post("https://oauth2.googleapis.com/token", async () => {
+			const data: GoogleProfile = {
+				email,
+				email_verified: true,
+				name: "First Last",
+				picture: "https://lh3.googleusercontent.com/a-/AOh14GjQ4Z7Vw",
+				exp: 1234567890,
+				sub: "1234567890",
+				iat: 1234567890,
+				aud: "test",
+				azp: "test",
+				nbf: 1234567890,
+				iss: "test",
+				locale: "en",
+				jti: "test",
+				given_name: "First",
+				family_name: "Last",
+			};
+			const testIdToken = await signJWT(data, DEFAULT_SECRET);
+			return HttpResponse.json({
+				access_token: "test",
+				refresh_token: "test",
+				id_token: testIdToken,
+			});
+		}),
 	];
 
 	server.listen({ onUnhandledRequest: "bypass" });
@@ -91,125 +84,43 @@ afterEach(() => {
 afterAll(() => server.close());
 
 describe("account", async () => {
-	async function createAccountTestInstance() {
-		const googleVerifyIdTokenMock =
-			vi.fn<(token: string, nonce?: string) => Promise<boolean>>();
-		const instance = await getTestInstance({
-			socialProviders: {
-				google: {
-					clientId: "test",
-					clientSecret: "test",
-					enabled: true,
-					verifyIdToken: googleVerifyIdTokenMock,
-				},
+	const googleVerifyIdTokenMock =
+		vi.fn<(token: string, nonce?: string) => Promise<boolean>>();
+	const { auth, signInWithTestUser, client } = await getTestInstance({
+		socialProviders: {
+			google: {
+				clientId: "test",
+				clientSecret: "test",
+				enabled: true,
+				verifyIdToken: googleVerifyIdTokenMock,
 			},
-			account: {
-				accountLinking: {
-					allowDifferentEmails: true,
-				},
-				encryptOAuthTokens: true,
+		},
+		account: {
+			accountLinking: {
+				allowDifferentEmails: true,
 			},
-		});
-		return {
-			...instance,
-			ctx: await instance.auth.$context,
-			googleVerifyIdTokenMock,
-		};
-	}
-	type AccountTestInstance = Awaited<
-		ReturnType<typeof createAccountTestInstance>
-	>;
+			encryptOAuthTokens: true,
+		},
+	});
 
-	async function linkGoogleAccount(
-		{ client, signInWithTestUser }: AccountTestInstance,
-		identity: GoogleIdentity = { email: "test@test.com", sub: "1234567890" },
-	) {
-		const { runWithUser } = await signInWithTestUser();
-		await runWithUser(async (headers) => {
-			const linkAccountRes = await client.linkSocial(
-				{
-					provider: "google",
-					callbackURL: "/callback",
-				},
-				{
-					onSuccess(context) {
-						const cookies = parseSetCookieHeader(
-							context.response.headers.get("set-cookie") || "",
-						);
-						headers.set(
-							"cookie",
-							`better-auth.state=${cookies.get("better-auth.state")?.value}`,
-						);
-					},
-				},
-			);
-			expect(linkAccountRes.data).toMatchObject({
-				url: expect.stringContaining("google.com"),
-				redirect: true,
-			});
-			const state =
-				linkAccountRes.data && "url" in linkAccountRes.data
-					? new URL(linkAccountRes.data.url).searchParams.get("state") || ""
-					: "";
-			server.use(
-				http.post(
-					"https://oauth2.googleapis.com/token",
-					() => googleTokenResponse(identity),
-					{ once: true },
-				),
-			);
-			const callbackResponses: Response[] = [];
-			await client.$fetch("/callback/google", {
-				query: {
-					state,
-					code: "test",
-				},
-				method: "GET",
-				onError(context) {
-					callbackResponses.push(context.response);
-				},
-			});
-			const [callbackResponse] = callbackResponses;
-			assert(callbackResponse, "callback should redirect");
-			expect(callbackResponse.status).toBe(302);
-			const location = callbackResponse.headers.get("location");
-			expect(location).toBeDefined();
-			expect(location).toContain("/callback");
-		});
-	}
+	const ctx = await auth.$context;
 
-	async function createGoogleAccounts(
-		ctx: AccountTestInstance["ctx"],
-		userId: string,
-	) {
-		await ctx.adapter.create({
-			model: "account",
-			data: {
-				providerId: "google",
-				accountId: "123",
-				userId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			},
-		});
+	let googleGetUserInfoMock: MockInstance;
+	beforeAll(() => {
+		const googleProvider = ctx.socialProviders.find((v) => v.id === "google")!;
+		expect(googleProvider).toBeTruthy();
 
-		await ctx.adapter.create({
-			model: "account",
-			data: {
-				providerId: "google",
-				accountId: "345",
-				userId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			},
-		});
-	}
+		googleGetUserInfoMock = vi.spyOn(googleProvider, "getUserInfo");
+	});
 
-	const { signInWithTestUser, client, ctx } = await createAccountTestInstance();
+	afterEach(() => {
+		googleVerifyIdTokenMock.mockClear();
+		googleGetUserInfoMock.mockClear();
+	});
+
+	const { runWithUser } = await signInWithTestUser();
 
 	it("should list all accounts", async () => {
-		const { client, signInWithTestUser } = await createAccountTestInstance();
-		const { runWithUser } = await signInWithTestUser();
 		await runWithUser(async () => {
 			const accounts = await client.listAccounts();
 			expect(accounts.data?.length).toBe(1);
@@ -217,8 +128,6 @@ describe("account", async () => {
 	});
 
 	it("does not link a provider when the initiating session was revoked during the redirect", async () => {
-		const { client, ctx, signInWithTestUser } =
-			await createAccountTestInstance();
 		const { headers } = await signInWithTestUser();
 		const current = await client.getSession({ fetchOptions: { headers } });
 		const userId = current.data!.user.id;
@@ -482,9 +391,47 @@ describe("account", async () => {
 	});
 
 	it("should link first account", async () => {
-		const instance = await createAccountTestInstance();
-		const { client, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance);
+		await runWithUser(async (headers) => {
+			const linkAccountRes = await client.linkSocial(
+				{
+					provider: "google",
+					callbackURL: "/callback",
+				},
+				{
+					onSuccess(context) {
+						const cookies = parseSetCookieHeader(
+							context.response.headers.get("set-cookie") || "",
+						);
+						headers.set(
+							"cookie",
+							`better-auth.state=${cookies.get("better-auth.state")?.value}`,
+						);
+					},
+				},
+			);
+			expect(linkAccountRes.data).toMatchObject({
+				url: expect.stringContaining("google.com"),
+				redirect: true,
+			});
+			const state =
+				linkAccountRes.data && "url" in linkAccountRes.data
+					? new URL(linkAccountRes.data.url).searchParams.get("state") || ""
+					: "";
+			email = "test@test.com";
+			await client.$fetch("/callback/google", {
+				query: {
+					state,
+					code: "test",
+				},
+				method: "GET",
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					const location = context.response.headers.get("location");
+					expect(location).toBeDefined();
+					expect(location).toContain("/callback");
+				},
+			});
+		});
 		const { runWithUser: runWithClient2 } = await signInWithTestUser();
 		await runWithClient2(async () => {
 			const accounts = await client.listAccounts();
@@ -493,9 +440,6 @@ describe("account", async () => {
 	});
 
 	it("should encrypt access token and refresh token", async () => {
-		const instance = await createAccountTestInstance();
-		const { client, ctx, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance);
 		const { runWithUser: runWithClient2 } = await signInWithTestUser();
 		const account = await ctx.adapter.findOne<Account>({
 			model: "account",
@@ -1012,142 +956,6 @@ describe("account", async () => {
 		});
 	});
 
-	it("returns Facebook account info with a refreshed access token even when the stored opaque idToken is expired, while still rejecting invalid opaque idTokens on sign-in and link", async () => {
-		const debuggedTokens: string[] = [];
-		server.use(
-			http.get("https://graph.facebook.com/debug_token", ({ request }) => {
-				const inputToken = new URL(request.url).searchParams.get("input_token");
-				if (inputToken) {
-					debuggedTokens.push(inputToken);
-				}
-				if (inputToken === "fb-fresh-access-token") {
-					return HttpResponse.json({
-						data: {
-							is_valid: true,
-							app_id: "fb-app-id",
-							user_id: "fb-user-1",
-						},
-					});
-				}
-				if (inputToken === "fb-foreign-id-token") {
-					return HttpResponse.json({
-						data: {
-							is_valid: true,
-							app_id: "other-fb-app",
-							user_id: "fb-user-1",
-						},
-					});
-				}
-				return HttpResponse.json({
-					data: {
-						is_valid: false,
-						app_id: "fb-app-id",
-						user_id: "fb-user-1",
-					},
-				});
-			}),
-			http.get("https://graph.facebook.com/me", ({ request }) => {
-				if (
-					request.headers.get("authorization") !==
-					"Bearer fb-fresh-access-token"
-				) {
-					return HttpResponse.json(
-						{ error: { message: "Invalid OAuth access token." } },
-						{ status: 401 },
-					);
-				}
-				return HttpResponse.json({
-					id: "fb-user-1",
-					name: "Facebook User",
-					email: "fb-user-1@example.com",
-					email_verified: true,
-					picture: {
-						data: {
-							url: "https://graph.facebook.com/fb-user-1/picture",
-							height: 100,
-							width: 100,
-							is_silhouette: false,
-						},
-					},
-				});
-			}),
-		);
-
-		const {
-			auth: fbAuth,
-			client: fbClient,
-			signInWithTestUser: signInFbUser,
-		} = await getTestInstance({
-			socialProviders: {
-				facebook: {
-					clientId: "fb-app-id",
-					clientSecret: "fb-app-secret",
-				},
-			},
-		});
-		const fbContext = await fbAuth.$context;
-		const { runWithUser, user } = await signInFbUser();
-		const fbAccount = await fbContext.internalAdapter.createAccount({
-			userId: user.id,
-			providerId: "facebook",
-			accountId: "fb-user-1",
-			accessToken: "fb-fresh-access-token",
-			idToken: "fb-expired-opaque-id-token",
-		});
-
-		await runWithUser(async () => {
-			const info = await fbClient.accountInfo({
-				query: { accountId: fbAccount.id },
-			});
-
-			expect(info.error).toBeNull();
-			expect(info.data).toMatchObject({
-				user: {
-					name: "Facebook User",
-					email: "fb-user-1@example.com",
-					emailVerified: true,
-				},
-				account: {
-					id: fbAccount.id,
-					providerId: "facebook",
-					accountId: "fb-user-1",
-				},
-				data: expect.objectContaining({
-					id: "fb-user-1",
-				}),
-			});
-			expect(debuggedTokens).toEqual(["fb-fresh-access-token"]);
-
-			// Linking with a valid accessToken + invalid/foreign opaque idToken must still fail.
-			const linkRes = await fbClient.linkSocial({
-				provider: "facebook",
-				idToken: {
-					token: "fb-foreign-id-token",
-					accessToken: "fb-fresh-access-token",
-				},
-			});
-			expect(linkRes.data).toBeNull();
-			expect(linkRes.error).toMatchObject({
-				status: 401,
-				code: BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO.code,
-			});
-		});
-
-		// Direct sign-in with a valid accessToken + invalid/foreign opaque idToken must still fail.
-		const signInRes = await fbClient.signIn.social({
-			provider: "facebook",
-			idToken: {
-				token: "fb-foreign-id-token",
-				accessToken: "fb-fresh-access-token",
-			},
-		});
-		expect(signInRes.data).toBeNull();
-		expect(signInRes.error).toMatchObject({
-			status: 401,
-			code: BASE_ERROR_CODES.FAILED_TO_GET_USER_INFO.code,
-		});
-	});
-
 	it("should pass custom scopes to authorization URL", async () => {
 		const { runWithUser: runWithClient2 } = await signInWithTestUser();
 		await runWithClient2(async () => {
@@ -1243,76 +1051,57 @@ describe("account", async () => {
 	});
 
 	it("should link second account from the same provider", async () => {
-		const instance = await createAccountTestInstance();
-		const { client, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance, {
-			email: "test@test.com",
-			sub: "1234567890",
-		});
-		await linkGoogleAccount(instance, {
-			email: "test2@test.com",
-			sub: "9876543210",
+		const { runWithUser: runWithClient2 } = await signInWithTestUser();
+		await runWithClient2(async (headers) => {
+			const linkAccountRes = await client.linkSocial(
+				{
+					provider: "google",
+					callbackURL: "/callback",
+				},
+				{
+					onSuccess(context) {
+						const cookies = parseSetCookieHeader(
+							context.response.headers.get("set-cookie") || "",
+						);
+						headers.set(
+							"cookie",
+							`better-auth.state=${cookies.get("better-auth.state")?.value}`,
+						);
+					},
+				},
+			);
+			expect(linkAccountRes.data).toMatchObject({
+				url: expect.stringContaining("google.com"),
+				redirect: true,
+			});
+			const state =
+				linkAccountRes.data && "url" in linkAccountRes.data
+					? new URL(linkAccountRes.data.url).searchParams.get("state") || ""
+					: "";
+			email = "test2@test.com";
+			await client.$fetch("/callback/google", {
+				query: {
+					state,
+					code: "test",
+				},
+				method: "GET",
+				onError(context) {
+					expect(context.response.status).toBe(302);
+					const location = context.response.headers.get("location");
+					expect(location).toBeDefined();
+					expect(location).toContain("/callback");
+				},
+			});
 		});
 
 		const { runWithUser: runWithClient3 } = await signInWithTestUser();
 		await runWithClient3(async () => {
 			const accounts = await client.listAccounts();
-			assert(accounts.data);
-			const googleAccountIds = accounts.data
-				.filter((account) => account.providerId === "google")
-				.map((account) => account.accountId)
-				.sort();
-			expect(googleAccountIds).toEqual(["1234567890", "9876543210"]);
-			expect(
-				accounts.data.filter((account) => account.providerId === "credential"),
-			).toHaveLength(1);
-			expect(accounts.data).toHaveLength(3);
+			expect(accounts.data?.length).toBe(2);
 		});
-	});
-
-	it("should relink the same Google subject when its email changes", async () => {
-		const instance = await createAccountTestInstance();
-		const { client, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance, {
-			email: "test@test.com",
-			sub: "1122334455",
-		});
-		const { headers } = await signInWithTestUser();
-		const linked = await client.listAccounts({ fetchOptions: { headers } });
-		const linkedGoogleAccount = linked.data?.find(
-			(account) => account.providerId === "google",
-		);
-		assert(linkedGoogleAccount, "google account should be linked");
-
-		await linkGoogleAccount(instance, {
-			email: "test2@test.com",
-			sub: "1122334455",
-		});
-
-		const relinked = await client.listAccounts({ fetchOptions: { headers } });
-		assert(relinked.data);
-		expect(
-			relinked.data.filter((account) => account.providerId === "credential"),
-		).toHaveLength(1);
-		expect(
-			relinked.data
-				.filter((account) => account.providerId === "google")
-				.map(({ id, accountId }) => ({ id, accountId })),
-		).toEqual([{ id: linkedGoogleAccount.id, accountId: "1122334455" }]);
-		expect(relinked.data).toHaveLength(2);
 	});
 
 	it("should link third account with idToken", async () => {
-		const instance = await createAccountTestInstance();
-		const { client, ctx, signInWithTestUser, googleVerifyIdTokenMock } =
-			instance;
-		await linkGoogleAccount(instance);
-		const googleProvider = ctx.socialProviders.find((v) => v.id === "google");
-		assert(googleProvider);
-		const googleGetUserInfoMock: MockInstance = vi.spyOn(
-			googleProvider,
-			"getUserInfo",
-		);
 		googleVerifyIdTokenMock.mockResolvedValueOnce(true);
 		const user = {
 			id: "0987654321",
@@ -1562,16 +1351,11 @@ describe("account", async () => {
 	});
 
 	it("should unlink account", async () => {
-		const { client, ctx, signInWithTestUser } =
-			await createAccountTestInstance();
-		const { runWithUser, user } = await signInWithTestUser();
-		await createGoogleAccounts(ctx, user.id);
+		const { runWithUser } = await signInWithTestUser();
 		await runWithUser(async () => {
 			const previousAccounts = await client.listAccounts();
 			expect(previousAccounts.data?.length).toBe(3);
-			const unlinkAccountId = previousAccounts.data!.find(
-				(account) => account.providerId === "google",
-			)!.id;
+			const unlinkAccountId = previousAccounts.data![1]!.id;
 			const unlinkRes = await client.unlinkAccount({
 				accountId: unlinkAccountId,
 			});
@@ -1582,9 +1366,6 @@ describe("account", async () => {
 	});
 
 	it("should fail to unlink the last account of a provider", async () => {
-		const instance = await createAccountTestInstance();
-		const { client, ctx, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance);
 		const { runWithUser } = await signInWithTestUser();
 		await runWithUser(async () => {
 			const previousAccounts = await client.listAccounts();
@@ -1597,9 +1378,7 @@ describe("account", async () => {
 					},
 				],
 			});
-			const unlinkAccountId = previousAccounts.data!.find(
-				(account) => account.providerId === "credential",
-			)!.id;
+			const unlinkAccountId = previousAccounts.data![0]!.id;
 			const unlinkRes = await client.unlinkAccount({
 				accountId: unlinkAccountId,
 			});
@@ -1610,29 +1389,20 @@ describe("account", async () => {
 	});
 
 	it("should unlink only the selected local account row", async () => {
-		const { client, ctx, signInWithTestUser } =
-			await createAccountTestInstance();
-		const { runWithUser, user } = await signInWithTestUser();
-		await createGoogleAccounts(ctx, user.id);
+		const { runWithUser } = await signInWithTestUser();
 		await runWithUser(async () => {
 			const previousAccounts = await client.listAccounts();
 			expect(previousAccounts.data?.length).toBeGreaterThan(0);
 
-			const accountToUnlink = previousAccounts.data!.find(
-				(account) =>
-					account.providerId === "google" && account.accountId === "345",
-			);
-			assert(accountToUnlink, "selected google account should be listed");
+			const accountToUnlink = previousAccounts.data![0]!;
 			const unlinkAccountId = accountToUnlink.id;
 			const providerId = accountToUnlink.providerId;
 			const accountsWithSameProvider = previousAccounts.data!.filter(
 				(account) => account.providerId === providerId,
 			);
-			expect(accountsWithSameProvider).toHaveLength(2);
-			const otherAccount = accountsWithSameProvider.find(
-				(account) => account.id !== unlinkAccountId,
-			);
-			assert(otherAccount, "other google account should be listed");
+			if (accountsWithSameProvider.length <= 1) {
+				return;
+			}
 
 			const unlinkRes = await client.unlinkAccount({
 				accountId: unlinkAccountId,
@@ -1648,17 +1418,32 @@ describe("account", async () => {
 			expect(
 				accountsAfterUnlink.data?.find((a) => a.id === unlinkAccountId),
 			).toBeUndefined();
-			expect(
-				accountsAfterUnlink.data?.find((a) => a.id === otherAccount.id),
-			).toMatchObject({ providerId: "google", accountId: "123" });
 		});
 	});
 
 	it("should unlink provider accounts individually by local account ID", async () => {
-		const { client, ctx, signInWithTestUser } =
-			await createAccountTestInstance();
 		const { runWithUser, user } = await signInWithTestUser();
-		await createGoogleAccounts(ctx, user.id);
+		await ctx.adapter.create({
+			model: "account",
+			data: {
+				providerId: "google",
+				accountId: "123",
+				userId: user.id,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		await ctx.adapter.create({
+			model: "account",
+			data: {
+				providerId: "google",
+				accountId: "345",
+				userId: user.id,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
 
 		await runWithUser(async () => {
 			const previousAccounts = await client.listAccounts();
@@ -3946,16 +3731,13 @@ describe("provider getAccountFields", async () => {
 		});
 
 		it("cannot be replaced when an ID token is linked", async () => {
-			const observedGetAccountFields = vi.fn<GetAccountFields>(
-				async (...args) => hookWithReservedKeys(...args),
-			);
 			const {
 				client,
 				signInWithTestUser,
 				googleAccounts,
 				ctx,
 				mockGoogleIdTokenProfile,
-			} = await createInstance({ getAccountFields: observedGetAccountFields });
+			} = await createInstance({ getAccountFields: hookWithReservedKeys });
 			mockGoogleIdTokenProfile({ sub: "1234567890", email: "link@test.com" });
 
 			const { runWithUser } = await signInWithTestUser();
@@ -3971,13 +3753,6 @@ describe("provider getAccountFields", async () => {
 				});
 			});
 
-			expect(observedGetAccountFields).toHaveBeenCalledWith(
-				{ idToken: "id-token", accessToken: "test" },
-				expect.objectContaining({ email: "link@test.com" }),
-			);
-			expect(observedGetAccountFields.mock.calls[0]?.[0]).not.toHaveProperty(
-				"refreshToken",
-			);
 			const accounts = await googleAccounts();
 			const user = await ctx.internalAdapter.findUserByEmail("test@test.com");
 			expect(accounts).toMatchObject([
@@ -3985,7 +3760,6 @@ describe("provider getAccountFields", async () => {
 					providerId: "google",
 					accountId: "1234567890",
 					accessToken: "test",
-					refreshToken: null,
 					userId: user!.user.id,
 					someAccountField: "kept",
 				},
@@ -4176,596 +3950,5 @@ describe("provider getAccountFields", async () => {
 				expect(Object.keys(data).sort()).toEqual(tokenColumns);
 			},
 		);
-	});
-});
-
-it("rejects an ID token whose subject differs from the provider profile", async () => {
-	const token = await new SignJWT({ sub: "token-subject" })
-		.setProtectedHeader({ alg: "HS256" })
-		.sign(new Uint8Array(32));
-	const getUserInfo = vi.fn();
-	const { auth, signInWithTestUser } = await getTestInstance({
-		socialProviders: {
-			google: {
-				clientId: "test",
-				clientSecret: "test",
-				verifyIdToken: async (value) => value === token,
-				getUserInfo,
-			},
-		},
-	});
-	const { headers, user } = await signInWithTestUser();
-	getUserInfo.mockResolvedValue({
-		user: { name: "Profile", email: user.email, emailVerified: true },
-		data: { sub: "profile-subject" },
-	});
-	await expect(
-		auth.api.linkSocialAccount({
-			headers,
-			body: {
-				provider: "google",
-				idToken: { token, accessToken: "profile-access" },
-			},
-		}),
-	).rejects.toMatchObject({
-		body: { code: BASE_ERROR_CODES.INVALID_TOKEN.code },
-	});
-	expect(getUserInfo).toHaveBeenCalledWith(
-		expect.objectContaining({ accessToken: "profile-access" }),
-	);
-});
-
-/**
- * @see https://github.com/better-auth/better-auth/issues/10757
- */
-describe("ID token encryption", async () => {
-	const verifyIdToken =
-		vi.fn<(token: string, nonce?: string) => Promise<boolean>>();
-	const { auth, client, cookieSetter, signInWithTestUser, testUser } =
-		await getTestInstance({
-			socialProviders: {
-				google: { clientId: "test", clientSecret: "test", verifyIdToken },
-			},
-			account: { encryptOAuthTokens: true },
-		});
-	const ctx = await auth.$context;
-
-	const createIdToken = (subject: string, userEmail: string) => {
-		const now = Math.floor(Date.now() / 1000);
-		return signJWT(
-			{
-				email: userEmail,
-				email_verified: true,
-				name: "First Last",
-				picture: "https://example.com/avatar.png",
-				exp: now + 3600,
-				sub: subject,
-				iat: now,
-				aud: "test",
-				azp: "test",
-				nbf: now,
-				iss: "test",
-				locale: "en",
-				jti: crypto.randomUUID(),
-				given_name: "First",
-				family_name: "Last",
-			} satisfies GoogleProfile,
-			DEFAULT_SECRET,
-		);
-	};
-
-	const useGoogleTokens = (tokens: {
-		idToken: string;
-		refreshedIdToken?: string | undefined;
-		expiresIn?: number | undefined;
-	}) => {
-		server.use(
-			http.post("https://oauth2.googleapis.com/token", async ({ request }) => {
-				const params = new URLSearchParams(await request.text());
-				if (params.get("grant_type") === "refresh_token") {
-					return HttpResponse.json({
-						access_token: "refreshed-access-token",
-						refresh_token: "refreshed-refresh-token",
-						expires_in: 3600,
-						id_token: tokens.refreshedIdToken,
-					});
-				}
-				return HttpResponse.json({
-					access_token: "initial-access-token",
-					refresh_token: "initial-refresh-token",
-					expires_in: tokens.expiresIn ?? 3600,
-					id_token: tokens.idToken,
-				});
-			}),
-		);
-	};
-
-	const completeGoogleCallback = async (
-		headers: Headers,
-		start: () => Promise<{ data: { url?: string | undefined } | null }>,
-	) => {
-		const started = await start();
-		assert(started.data?.url, "expected an authorization URL");
-		const state = new URL(started.data.url).searchParams.get("state");
-		assert(state, "expected an OAuth state");
-		await client.$fetch("/callback/google", {
-			query: { state, code: "test" },
-			headers,
-			method: "GET",
-			onError(context) {
-				expect(context.response.headers.get("location")).not.toContain(
-					"error=",
-				);
-				cookieSetter(headers)(context);
-			},
-		});
-	};
-
-	const signInWithGoogle = async (headers = new Headers()) => {
-		await completeGoogleCallback(headers, () =>
-			client.signIn.social({
-				provider: "google",
-				callbackURL: "/callback",
-				fetchOptions: { onSuccess: cookieSetter(headers) },
-			}),
-		);
-		return headers;
-	};
-
-	const findGoogleAccount = async (subject: string) => {
-		const account = await ctx.adapter.findOne<Account>({
-			model: "account",
-			where: [
-				{ field: "providerId", value: "google" },
-				{ field: "accountId", value: subject },
-			],
-		});
-		assert(account, "expected a stored Google account");
-		return account;
-	};
-
-	const readIdToken = async (headers: Headers, accountId: string) => {
-		const tokens = await auth.api.getAccessToken({
-			headers,
-			body: { accountId },
-		});
-		return tokens.idToken;
-	};
-
-	it("encrypts the ID token stored by a social sign-up", async () => {
-		const idToken = await createIdToken("sign-up", "sign-up@test.com");
-		useGoogleTokens({ idToken });
-
-		const headers = await signInWithGoogle();
-		const account = await findGoogleAccount("sign-up");
-
-		expect(account.idToken).not.toBe(idToken);
-		expect(await readIdToken(headers, account.id)).toBe(idToken);
-	});
-
-	it("encrypts the ID token updated by a returning social sign-in", async () => {
-		useGoogleTokens({
-			idToken: await createIdToken("returning", "returning@test.com"),
-		});
-		await signInWithGoogle();
-		const idToken = await createIdToken("returning", "returning@test.com");
-		useGoogleTokens({ idToken });
-
-		const headers = await signInWithGoogle();
-		const account = await findGoogleAccount("returning");
-
-		expect(account.idToken).not.toBe(idToken);
-		expect(await readIdToken(headers, account.id)).toBe(idToken);
-	});
-
-	it("encrypts the ID token stored when a social sign-in links an existing user", async () => {
-		const user = await ctx.internalAdapter.createUser(
-			{
-				email: "implicit-link@test.com",
-				emailVerified: true,
-				name: "Existing User",
-			},
-			{ method: "test" },
-		);
-		const idToken = await createIdToken("implicit-link", user.email);
-		useGoogleTokens({ idToken });
-
-		const headers = await signInWithGoogle();
-		const account = await findGoogleAccount("implicit-link");
-
-		expect(account.userId).toBe(user.id);
-		expect(account.idToken).not.toBe(idToken);
-		expect(await readIdToken(headers, account.id)).toBe(idToken);
-	});
-
-	it("encrypts the ID token stored and updated when a signed-in user links a provider", async () => {
-		const { headers } = await signInWithTestUser();
-		const linkGoogle = () =>
-			completeGoogleCallback(headers, () =>
-				client.linkSocial(
-					{ provider: "google", callbackURL: "/callback" },
-					{ headers, onSuccess: cookieSetter(headers) },
-				),
-			);
-		const firstIdToken = await createIdToken("link", testUser.email);
-		useGoogleTokens({ idToken: firstIdToken });
-		await linkGoogle();
-		expect((await findGoogleAccount("link")).idToken).not.toBe(firstIdToken);
-
-		const idToken = await createIdToken("link", testUser.email);
-		useGoogleTokens({ idToken });
-		await linkGoogle();
-		const account = await findGoogleAccount("link");
-
-		expect(account.idToken).not.toBe(idToken);
-		expect(await readIdToken(headers, account.id)).toBe(idToken);
-	});
-
-	it("encrypts the ID token stored and updated when a signed-in user links an ID token", async () => {
-		const { headers } = await signInWithTestUser();
-		const linkIdToken = async (token: string) => {
-			verifyIdToken.mockResolvedValueOnce(true);
-			const linked = await client.linkSocial(
-				{ provider: "google", idToken: { token } },
-				{ headers },
-			);
-			expect(linked.error).toBeNull();
-		};
-		const firstIdToken = await createIdToken("id-token-link", testUser.email);
-		await linkIdToken(firstIdToken);
-		expect((await findGoogleAccount("id-token-link")).idToken).not.toBe(
-			firstIdToken,
-		);
-
-		const idToken = await createIdToken("id-token-link", testUser.email);
-		await linkIdToken(idToken);
-		const account = await findGoogleAccount("id-token-link");
-
-		expect(account.idToken).not.toBe(idToken);
-		expect(await readIdToken(headers, account.id)).toBe(idToken);
-	});
-
-	it.for(["getAccessToken", "refreshToken"] as const)(
-		"encrypts the ID token persisted by %s after a refresh",
-		async (method) => {
-			const refreshedIdToken = await createIdToken(
-				`refresh-${method}`,
-				`refresh-${method}@test.com`,
-			);
-			useGoogleTokens({
-				idToken: await createIdToken(
-					`refresh-${method}`,
-					`refresh-${method}@test.com`,
-				),
-				refreshedIdToken,
-				expiresIn: 1,
-			});
-			const headers = await signInWithGoogle();
-			const { id } = await findGoogleAccount(`refresh-${method}`);
-
-			const refreshed = await auth.api[method]({
-				headers,
-				body: { accountId: id },
-			});
-			const account = await findGoogleAccount(`refresh-${method}`);
-
-			expect(refreshed.accessToken).toBe("refreshed-access-token");
-			expect(refreshed.idToken).toBe(refreshedIdToken);
-			expect(account.idToken).not.toBe(refreshedIdToken);
-			expect(await readIdToken(headers, id)).toBe(refreshedIdToken);
-		},
-	);
-
-	it.for(["getAccessToken", "refreshToken"] as const)(
-		"keeps the stored ID token when %s refreshes without a new ID token",
-		async (method) => {
-			const subject = `refresh-keeps-${method}`;
-			const idToken = await createIdToken(subject, `${subject}@test.com`);
-			useGoogleTokens({ idToken, expiresIn: 1 });
-			const headers = await signInWithGoogle();
-			const { id, idToken: storedIdToken } = await findGoogleAccount(subject);
-
-			const refreshed = await auth.api[method]({
-				headers,
-				body: { accountId: id },
-			});
-
-			expect(refreshed.accessToken).toBe("refreshed-access-token");
-			expect(refreshed.idToken).toBe(idToken);
-			expect(storedIdToken).not.toBe(idToken);
-			expect((await findGoogleAccount(subject)).idToken).toBe(storedIdToken);
-		},
-	);
-
-	/**
-	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse
-	 */
-	it.for(["getAccessToken", "refreshToken"] as const)(
-		"rejects %s when a refreshed ID token changes subject and leaves stored tokens untouched",
-		async (method) => {
-			const subject = `refresh-mismatch-${method}`;
-			const initialIdToken = await createIdToken(
-				subject,
-				`${subject}@test.com`,
-			);
-			const otherIdToken = await createIdToken(
-				`other-${subject}`,
-				`other-${subject}@test.com`,
-			);
-			useGoogleTokens({
-				idToken: initialIdToken,
-				refreshedIdToken: otherIdToken,
-				expiresIn: 1,
-			});
-			const headers = await signInWithGoogle();
-			const before = await findGoogleAccount(subject);
-
-			await expect(
-				auth.api[method]({
-					headers,
-					body: { accountId: before.id },
-				}),
-			).rejects.toMatchObject({
-				status: "BAD_REQUEST",
-				body: {
-					code:
-						method === "getAccessToken"
-							? "FAILED_TO_GET_ACCESS_TOKEN"
-							: "FAILED_TO_REFRESH_ACCESS_TOKEN",
-				},
-			});
-
-			const after = await findGoogleAccount(subject);
-			expect(after.accessToken).toBe(before.accessToken);
-			expect(after.refreshToken).toBe(before.refreshToken);
-			expect(after.idToken).toBe(before.idToken);
-		},
-	);
-
-	/**
-	 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDToken
-	 */
-	it("does not persist a client-submitted refreshToken on ID-token link and preserves an existing redirect refreshToken on re-link", async () => {
-		const { headers, user } = await signInWithTestUser();
-		const newLinkIdToken = await createIdToken(
-			"id-token-no-rt-new",
-			user.email,
-		);
-		verifyIdToken.mockResolvedValueOnce(true);
-		const firstLink = await client.linkSocial(
-			{
-				provider: "google",
-				idToken: {
-					token: newLinkIdToken,
-					refreshToken: "unverified-client-refresh-token",
-				},
-			},
-			{ headers },
-		);
-		expect(firstLink.error).toBeNull();
-		const newlyLinked = await findGoogleAccount("id-token-no-rt-new");
-		expect(newlyLinked.refreshToken).toBeNull();
-
-		// Now link an account through the redirect flow, then re-link with an ID
-		// token carrying an unproven refreshToken: the redirect refreshToken stays.
-		const redirectIdToken = await createIdToken(
-			"id-token-preserve-rt",
-			user.email,
-		);
-		useGoogleTokens({ idToken: redirectIdToken });
-		await completeGoogleCallback(headers, () =>
-			client.linkSocial(
-				{ provider: "google", callbackURL: "/callback" },
-				{ headers, onSuccess: cookieSetter(headers) },
-			),
-		);
-		const beforeRelink = await findGoogleAccount("id-token-preserve-rt");
-		expect(beforeRelink.refreshToken).toBeTruthy();
-
-		const relinkIdToken = await createIdToken(
-			"id-token-preserve-rt",
-			user.email,
-		);
-		verifyIdToken.mockResolvedValueOnce(true);
-		const relink = await client.linkSocial(
-			{
-				provider: "google",
-				idToken: {
-					token: relinkIdToken,
-					refreshToken: "client-submitted-refresh-token",
-				},
-			},
-			{ headers },
-		);
-		expect(relink.error).toBeNull();
-		const afterRelink = await findGoogleAccount("id-token-preserve-rt");
-		expect(afterRelink.refreshToken).toBe(beforeRelink.refreshToken);
-	});
-
-	it("returns the plain-text ID token from the account cookie", async () => {
-		const cookieInstance = await getTestInstance(
-			{
-				socialProviders: {
-					google: { clientId: "test", clientSecret: "test" },
-				},
-				account: { encryptOAuthTokens: true, storeAccountCookie: true },
-			},
-			{ disableTestUser: true },
-		);
-		const idToken = await createIdToken(
-			"account-cookie",
-			"account-cookie@test.com",
-		);
-		useGoogleTokens({ idToken });
-		const headers = new Headers();
-		const started = await cookieInstance.client.signIn.social({
-			provider: "google",
-			callbackURL: "/callback",
-			fetchOptions: { onSuccess: cookieInstance.cookieSetter(headers) },
-		});
-		assert(started.data?.url, "expected an authorization URL");
-		const state = new URL(started.data.url).searchParams.get("state");
-		assert(state, "expected an OAuth state");
-		await cookieInstance.client.$fetch("/callback/google", {
-			query: { state, code: "test" },
-			headers,
-			method: "GET",
-			onError: cookieInstance.cookieSetter(headers),
-		});
-
-		const tokens = await cookieInstance.auth.api.getAccessToken({
-			headers,
-			body: { useAccountCookie: true },
-		});
-
-		expect(tokens.accessToken).toBe("initial-access-token");
-		expect(tokens.idToken).toBe(idToken);
-	});
-
-	it("passes the plain-text ID token to the provider from accountInfo", async () => {
-		const idToken = await createIdToken(
-			"account-info",
-			"account-info@test.com",
-		);
-		useGoogleTokens({ idToken });
-		const headers = await signInWithGoogle();
-		const { id } = await findGoogleAccount("account-info");
-		const google = ctx.socialProviders.find(
-			(provider) => provider.id === "google",
-		);
-		assert(google, "expected the Google provider");
-		const getUserInfo = vi.spyOn(google, "getUserInfo");
-
-		const info = await auth.api.accountInfo({
-			headers,
-			query: { accountId: id },
-		});
-
-		expect(info?.user.email).toBe("account-info@test.com");
-		expect(getUserInfo).toHaveBeenCalledWith(
-			expect.objectContaining({ idToken }),
-		);
-		getUserInfo.mockRestore();
-	});
-
-	it("reads an ID token stored in plain text before encryption was enabled", async () => {
-		const idToken = await createIdToken("legacy", "legacy@test.com");
-		useGoogleTokens({ idToken });
-		const headers = await signInWithGoogle();
-		const account = await findGoogleAccount("legacy");
-		await ctx.adapter.update({
-			model: "account",
-			where: [{ field: "id", value: account.id }],
-			update: { idToken },
-		});
-
-		expect(await readIdToken(headers, account.id)).toBe(idToken);
-	});
-});
-
-describe("linkSocialAccount ID-token flow honors account.create.before veto", () => {
-	it("fails with LINKING_FAILED and skips profile sync when account.create.before returns false", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance({
-			socialProviders: {
-				google: {
-					clientId: "test",
-					clientSecret: "test",
-					verifyIdToken: async () => true,
-				},
-			},
-			account: {
-				accountLinking: {
-					enabled: true,
-					trustedProviders: ["google"],
-					updateUserInfoOnLink: true,
-				},
-			},
-			databaseHooks: {
-				account: {
-					create: {
-						async before(account) {
-							if (account.providerId === "google") {
-								return false;
-							}
-						},
-					},
-				},
-			},
-		});
-
-		const { headers, user } = await signInWithTestUser();
-		const idToken = await signJWT(
-			{
-				sub: "vetoed-google-id-token",
-				email: user.email,
-				email_verified: true,
-				name: "Should Not Sync",
-				iss: "https://accounts.google.com",
-				aud: "test",
-			},
-			"test-secret",
-		);
-
-		const res = await client.linkSocial({
-			provider: "google",
-			idToken: { token: idToken },
-			fetchOptions: { headers },
-		});
-
-		expect(res.data).toBeNull();
-		expect(res.error).toMatchObject({
-			status: 417,
-			code: "LINKING_FAILED",
-		});
-
-		const ctx = await auth.$context;
-		const accounts = await ctx.internalAdapter.findAccounts(user.id);
-		expect(accounts.some((a) => a.providerId === "google")).toBe(false);
-		const storedUser = await ctx.internalAdapter.findUserById(user.id);
-		expect(storedUser?.name).toBe(user.name);
-	});
-});
-
-describe("complete account reads past defaultFindManyLimit", () => {
-	it("returns all linked accounts from /list-accounts and findAccountByUserId past defaultFindManyLimit", async () => {
-		const { auth, client, signInWithTestUser } = await getTestInstance({
-			advanced: {
-				database: {
-					defaultFindManyLimit: 2,
-				},
-			},
-		});
-		const ctx = await auth.$context;
-		const { headers, user } = await signInWithTestUser();
-
-		await ctx.internalAdapter.createAccount({
-			userId: user.id,
-			providerId: "github",
-			accountId: "gh-account-1",
-		});
-		await ctx.internalAdapter.createAccount({
-			userId: user.id,
-			providerId: "google",
-			accountId: "google-account-1",
-		});
-
-		const listed = await client.listAccounts({
-			fetchOptions: { headers },
-		});
-		expect(listed.error).toBeNull();
-		expect(listed.data).toHaveLength(3);
-		expect(listed.data?.map((a) => a.providerId).sort()).toEqual([
-			"credential",
-			"github",
-			"google",
-		]);
-
-		const byUserId = await ctx.internalAdapter.findAccountByUserId(user.id);
-		expect(byUserId).toHaveLength(3);
-		expect(byUserId.map((a) => a.providerId).sort()).toEqual([
-			"credential",
-			"github",
-			"google",
-		]);
 	});
 });

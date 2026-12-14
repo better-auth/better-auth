@@ -15,13 +15,9 @@ import {
 	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "../../api";
-import {
-	deleteSessionCookie,
-	expireCookie,
-	getSignedCookie,
-} from "../../cookies";
-import { verifyWithSecrets } from "../../crypto";
-import { getHmacKey } from "../../crypto/hmac-key";
+import { isSessionOutsideStore } from "../../api/state/session-source";
+import { deleteSessionCookie, expireCookie } from "../../cookies";
+import { symmetricEncrypt } from "../../crypto";
 import { generateRandomString } from "../../crypto/random";
 import { mergeSchema } from "../../db/schema";
 import { shouldRequirePassword, validatePassword } from "../../utils/password";
@@ -37,7 +33,7 @@ import { TWO_FACTOR_ERROR_CODES } from "./error-code";
 import { otp2fa } from "./otp";
 import { schema } from "./schema";
 import { replaceSession } from "./session";
-import { encodeTOTPSecret, resolveTOTPOptions, totp2fa } from "./totp";
+import { totp2fa } from "./totp";
 import type {
 	TwoFactorOptions,
 	TwoFactorTable,
@@ -79,7 +75,10 @@ async function readSignInTwoFactorState(
 		maxAge: trustDeviceMaxAge,
 	});
 	// Check for trust device cookie
-	const trustDeviceCookie = await getSignedCookie(ctx, cookie.name);
+	const trustDeviceCookie = await ctx.getSignedCookie(
+		cookie.name,
+		ctx.context.secret,
+	);
 	if (!trustDeviceCookie) {
 		return {
 			requiresTwoFactor: true,
@@ -93,16 +92,11 @@ async function readSignInTwoFactorState(
 			trustDeviceCookie,
 		};
 	}
-	const tokenIsValid = await verifyWithSecrets(
-		ctx.context.secretConfig,
-		async (secret) =>
-			(await createHMAC("SHA-256", "base64urlnopad").verify(
-				await getHmacKey(secret),
-				`${data.user.id}!${trustIdentifier}`,
-				token,
-			)) || false,
+	const expectedToken = await createHMAC("SHA-256", "base64urlnopad").sign(
+		ctx.context.secret,
+		`${data.user.id}!${trustIdentifier}`,
 	);
-	if (!tokenIsValid) {
+	if (token !== expectedToken) {
 		return {
 			requiresTwoFactor: true,
 			trustDeviceCookie,
@@ -269,10 +263,12 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 				},
 				async (ctx) => {
 					// Enabling replaces the session, so a cached cookie must not outlive a
-					// revocation. API-key sessions are verified on every request instead.
-					const session = await getAuthoritativeSessionFromCtx(ctx, {
-						allowOutsideStore: true,
-					});
+					// revocation. Sessions built outside the store have no row to re-read.
+					const session = (await isSessionOutsideStore(
+						ctx.context.session.session.token,
+					))
+						? ctx.context.session
+						: await getAuthoritativeSessionFromCtx(ctx);
 					if (!session) {
 						throw APIError.from("UNAUTHORIZED", {
 							message: "Unauthorized",
@@ -345,11 +341,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 						backupCodeOptions,
 					);
 					const secret = generateRandomString(32);
-					const encryptedSecret = await encodeTOTPSecret(
-						ctx,
-						secret,
-						options?.totpOptions,
-					);
+					const encryptedSecret = await symmetricEncrypt({
+						key: ctx.context.secretConfig,
+						data: secret,
+					});
 					if (options?.skipVerificationOnEnable) {
 						const updatedUser = await ctx.context.internalAdapter.updateUser(
 							user.id,
@@ -376,10 +371,10 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							data: { ...totpData, userId: user.id },
 						});
 					}
-					const totpURI = createOTP(
-						secret,
-						resolveTOTPOptions(options?.totpOptions),
-					).url(issuer || options?.issuer || ctx.context.appName, user.email);
+					const totpURI = createOTP(secret, {
+						digits: options?.totpOptions?.digits || 6,
+						period: options?.totpOptions?.period,
+					}).url(issuer || options?.issuer || ctx.context.appName, user.email);
 					return ctx.json({
 						method: "totp" as const,
 						totpURI,
@@ -485,9 +480,9 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							maxAge: trustDeviceMaxAge,
 						},
 					);
-					const disableTrustValue = await getSignedCookie(
-						ctx,
+					const disableTrustValue = await ctx.getSignedCookie(
 						disableTrustCookie.name,
+						ctx.context.secret,
 					);
 					if (disableTrustValue) {
 						const [, trustId] = disableTrustValue.split("!");
@@ -532,7 +527,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 								"SHA-256",
 								"base64urlnopad",
 							).sign(
-								await getHmacKey(ctx.context.secret),
+								ctx.context.secret,
 								`${data.user.id}!${newTrustIdentifier}`,
 							);
 							const trustRecord =

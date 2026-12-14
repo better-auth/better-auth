@@ -1,13 +1,14 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { DPOP_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
+import {
+	DPOP_SIGNING_ALGORITHMS,
+	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+} from "@better-auth/core/oauth2";
 import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins";
 import { LEVEL_0_ACR } from "./authentication-context";
 import { validateIssuerUrl } from "./authorize";
-import { getAssertionSigningAlgorithms } from "./client-jwks";
 import {
 	applyOAuthProviderMetadataExtensions,
 	assertAdvertisedAuthMethodsSupported,
-	BUILT_IN_CONFIDENTIAL_AUTH_METHODS,
 	getClientDiscoveries,
 	getSupportedAuthMethods,
 	getSupportedGrantTypes,
@@ -38,9 +39,6 @@ export function authServerMetadata(
 		endpoint_auth_methods_supported?: TokenEndpointAuthMethod[];
 		jwt_disabled?: boolean;
 		dpop_signing_alg_values_supported?: JWSAlgorithms[];
-		endpoint_auth_signing_alg_values_supported?: OAuthOptions<
-			Scope[]
-		>["assertionSigningAlgorithms"];
 	},
 ) {
 	const baseURL = ctx.context.baseURL;
@@ -52,16 +50,10 @@ export function authServerMetadata(
 			...(overrides?.public_client_supported
 				? (["none"] satisfies TokenEndpointAuthMethod[])
 				: []),
-			...BUILT_IN_CONFIDENTIAL_AUTH_METHODS,
+			"client_secret_basic",
+			"client_secret_post",
+			"private_key_jwt",
 		];
-	const endpointAuthMethods: TokenEndpointAuthMethod[] =
-		overrides?.endpoint_auth_methods_supported ?? [
-			...BUILT_IN_CONFIDENTIAL_AUTH_METHODS,
-		];
-	const endpointAuthSigningAlgorithms = getAssertionSigningAlgorithms({
-		assertionSigningAlgorithms:
-			overrides?.endpoint_auth_signing_alg_values_supported,
-	});
 	const metadata: AuthServerMetadata = {
 		scopes_supported: overrides?.scopes_supported,
 		issuer: validateIssuerUrl(opts?.jwt?.issuer ?? baseURL),
@@ -89,27 +81,35 @@ export function authServerMetadata(
 		],
 		token_endpoint_auth_methods_supported: tokenEndpointAuthMethods,
 		token_endpoint_auth_signing_alg_values_supported: [
-			...endpointAuthSigningAlgorithms,
+			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 		],
-		introspection_endpoint_auth_methods_supported: endpointAuthMethods,
+		introspection_endpoint_auth_methods_supported:
+			overrides?.endpoint_auth_methods_supported ?? [
+				"client_secret_basic",
+				"client_secret_post",
+				"private_key_jwt",
+			],
 		introspection_endpoint_auth_signing_alg_values_supported: [
-			...endpointAuthSigningAlgorithms,
+			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 		],
 		revocation_endpoint_auth_methods_supported: [
 			...(tokenEndpointAuthMethods.includes("none")
 				? (["none"] satisfies TokenEndpointAuthMethod[])
 				: []),
-			...endpointAuthMethods,
+			...(overrides?.endpoint_auth_methods_supported ?? [
+				"client_secret_basic",
+				"client_secret_post",
+				"private_key_jwt",
+			]),
 		],
 		revocation_endpoint_auth_signing_alg_values_supported: [
-			...endpointAuthSigningAlgorithms,
+			...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 		],
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
 		dpop_signing_alg_values_supported:
-			overrides?.dpop_signing_alg_values_supported ?? [
-				...DPOP_SIGNING_ALGORITHMS,
-			],
+			overrides?.dpop_signing_alg_values_supported ??
+			([...DPOP_SIGNING_ALGORITHMS] as JWSAlgorithms[]),
 		backchannel_logout_supported: backchannelSupported,
 		backchannel_logout_session_supported: backchannelSupported,
 	};
@@ -130,27 +130,29 @@ function buildAuthServerMetadata(
 		: getJwtPlugin(ctx.context).options;
 	const clientDiscoveries = getClientDiscoveries(opts);
 	// Any contributed `clientDiscovery` implicitly produces public clients
-	// (CIMD, wallet attestation, etc.), so it enables the advertised `"none"`
-	// auth method alongside unauthenticated DCR.
+	// (CIMD, wallet attestation, etc.), so it flips `public_client_supported`
+	// and the advertised `"none"` auth method alongside unauthenticated DCR.
 	// `advertisedMetadata.token_endpoint_auth_methods_supported` overrides the
 	// derivation, so a provider with protected DCR can still advertise that its
 	// token endpoint accepts public clients.
 	assertAdvertisedAuthMethodsSupported(opts);
+	const advertisedAuthMethods =
+		opts.advertisedMetadata?.token_endpoint_auth_methods_supported;
+	const publicClientSupported = advertisedAuthMethods
+		? advertisedAuthMethods.includes("none")
+		: opts.allowUnauthenticatedClientRegistration ||
+			clientDiscoveries.length > 0;
 	const authMetadata = authServerMetadata(ctx, jwtPluginOptions, {
 		scopes_supported: opts.advertisedMetadata?.scopes_supported ?? opts.scopes,
 		dynamic_client_registration_supported: opts.allowDynamicClientRegistration,
+		public_client_supported: publicClientSupported,
 		grant_types_supported: getSupportedGrantTypes(opts),
 		token_endpoint_auth_methods_supported:
-			opts.advertisedMetadata?.token_endpoint_auth_methods_supported ??
-			getSupportedAuthMethods(opts, {
-				includeNone:
-					opts.allowUnauthenticatedClientRegistration ||
-					clientDiscoveries.length > 0,
-			}),
+			advertisedAuthMethods ??
+			getSupportedAuthMethods(opts, { includeNone: publicClientSupported }),
 		endpoint_auth_methods_supported: getSupportedAuthMethods(opts),
 		jwt_disabled: opts.disableJwtPlugin,
 		dpop_signing_alg_values_supported: opts.dpop?.signingAlgorithms,
-		endpoint_auth_signing_alg_values_supported: opts.assertionSigningAlgorithms,
 	});
 	return { jwtPluginOptions, clientDiscoveries, authMetadata };
 }
