@@ -277,7 +277,6 @@ describe("organization membership logical uniqueness", () => {
 	);
 
 	it("resolves functional team limit and checks full teams before publishing membership in addMember", async () => {
-		let visibilityError: unknown = null;
 		let limitCalls = 0;
 		let afterAddMemberCount = 0;
 		let orgId = "";
@@ -299,16 +298,12 @@ describe("organization membership logical uniqueness", () => {
 							maximumMembersPerTeam: async ({ organizationId }) => {
 								if (organizationId === orgId && targetHeaders) {
 									limitCalls++;
-									try {
-										await expect(
-											auth.api.listMembers({
-												headers: targetHeaders,
-												query: { organizationId },
-											}),
-										).rejects.toMatchObject({ status: "FORBIDDEN" });
-									} catch (error) {
-										visibilityError = error;
-									}
+									await expect(
+										auth.api.listMembers({
+											headers: targetHeaders,
+											query: { organizationId },
+										}),
+									).rejects.toMatchObject({ status: "FORBIDDEN" });
 								}
 								return 1;
 							},
@@ -365,7 +360,6 @@ describe("organization membership logical uniqueness", () => {
 			}),
 		).rejects.toMatchObject(teamLimitReached);
 		expect(limitCalls).toBe(1);
-		if (visibilityError) throw visibilityError;
 		expect(afterAddMemberCount).toBe(0);
 		expect(await findMemberRows(db, orgId, target.id)).toEqual([]);
 
