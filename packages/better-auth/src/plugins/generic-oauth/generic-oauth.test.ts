@@ -164,13 +164,9 @@ describe("oauth2", async () => {
 	 */
 	function mockUserInfo(claims: Record<string, unknown>) {
 		issueIdTokenFor(claims.sub);
-		const answerUserInfo = (userInfoResponse: MutableResponse) => {
+		server.service.once("beforeUserinfo", (userInfoResponse) => {
 			userInfoResponse.body = claims;
 			userInfoResponse.statusCode = 200;
-		};
-		server.service.once("beforeUserinfo", answerUserInfo);
-		onTestFinished(() => {
-			server.service.off("beforeUserinfo", answerUserInfo);
 		});
 	}
 
