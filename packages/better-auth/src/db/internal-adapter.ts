@@ -1570,16 +1570,14 @@ export const createInternalAdapter = (
 				undefined,
 				writeOptions?.validateWrite,
 			);
-			if (user) {
-				await queueAfterTransactionHook(() => refreshUserSessions(user), {
-					onError(error) {
-						logger.error(
-							"Failed to refresh committed user sessions in secondary storage",
-							error,
-						);
-					},
-				});
-			}
+			await queueAfterTransactionHook(() => refreshUserSessions(user), {
+				onError(error) {
+					logger.error(
+						"Failed to refresh committed user sessions in secondary storage",
+						error,
+					);
+				},
+			});
 			return user;
 		},
 		updateUserByEmail: async (
@@ -1600,16 +1598,14 @@ export const createInternalAdapter = (
 				"user",
 				undefined,
 			);
-			if (user) {
-				await queueAfterTransactionHook(() => refreshUserSessions(user), {
-					onError(error) {
-						logger.error(
-							"Failed to refresh committed user sessions in secondary storage",
-							error,
-						);
-					},
-				});
-			}
+			await queueAfterTransactionHook(() => refreshUserSessions(user), {
+				onError(error) {
+					logger.error(
+						"Failed to refresh committed user sessions in secondary storage",
+						error,
+					);
+				},
+			});
 			return user;
 		},
 		updatePassword: async (userId: string, password: string) => {
