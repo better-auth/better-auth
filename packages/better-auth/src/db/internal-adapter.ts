@@ -4,7 +4,6 @@ import type {
 	GenericEndpointContext,
 	InternalAdapter,
 	UserProvisioningSource,
-	UserWriteOptions,
 	ValidateUserInfoSource,
 } from "@better-auth/core";
 import {
@@ -653,7 +652,6 @@ export const createInternalAdapter = (
 				Partial<User> &
 				Record<string, any>,
 			source: UserProvisioningSource,
-			writeOptions?: UserWriteOptions | undefined,
 		) => {
 			const data = {
 				// todo: we should remove auto setting createdAt and updatedAt in the next major release, since the db generators already handle that
@@ -689,12 +687,7 @@ export const createInternalAdapter = (
 				});
 			}
 
-			const createdUser = await createWithHooks(
-				data,
-				"user",
-				undefined,
-				writeOptions?.validateWrite,
-			);
+			const createdUser = await createWithHooks(data, "user", undefined);
 
 			return createdUser as T & User;
 		},
@@ -1471,7 +1464,6 @@ export const createInternalAdapter = (
 		updateUser: async (
 			userId: string,
 			data: Partial<User> & Record<string, any>,
-			writeOptions?: UserWriteOptions | undefined,
 		) => {
 			const user = await updateWithHooks<User>(
 				{
@@ -1486,7 +1478,6 @@ export const createInternalAdapter = (
 				],
 				"user",
 				undefined,
-				writeOptions?.validateWrite,
 			);
 			await queueAfterTransactionHook(() => refreshUserSessions(user), {
 				onError(error) {

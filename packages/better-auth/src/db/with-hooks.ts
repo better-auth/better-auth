@@ -1,4 +1,4 @@
-import type { BetterAuthOptions, UserWriteOptions } from "@better-auth/core";
+import type { BetterAuthOptions } from "@better-auth/core";
 import {
 	getCurrentAdapter,
 	queueAfterTransactionHook,
@@ -36,7 +36,6 @@ export function getWithHooks(
 					executeMainFn?: boolean;
 			  }
 			| undefined,
-		validateWrite?: UserWriteOptions["validateWrite"],
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
@@ -65,11 +64,6 @@ export function getWithHooks(
 					};
 				}
 			}
-		}
-
-		const validated = await validateWrite?.(actualData);
-		if (validated) {
-			actualData = validated as T;
 		}
 
 		let created: any = null;
@@ -118,7 +112,6 @@ export function getWithHooks(
 					onUpdated?: (updated: T) => Promise<void>;
 			  }
 			| undefined,
-		validateWrite?: UserWriteOptions["validateWrite"],
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
@@ -148,11 +141,6 @@ export function getWithHooks(
 					};
 				}
 			}
-		}
-
-		const validated = await validateWrite?.(actualData);
-		if (validated) {
-			actualData = validated;
 		}
 
 		const customUpdated = customUpdateFn?.fn
