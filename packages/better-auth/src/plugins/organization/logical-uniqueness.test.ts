@@ -68,6 +68,12 @@ const teamLimitReached = {
 	status: "FORBIDDEN",
 	body: { code: ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED.code },
 };
+const orgLimitReached = {
+	status: "FORBIDDEN",
+	body: {
+		code: ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED.code,
+	},
+};
 
 const findMemberRows = (
 	db: DBAdapter,
@@ -112,7 +118,12 @@ const findTeamMemberCount = async (db: DBAdapter, teamId: string) =>
  */
 function injectCompetingMember(
 	adapter: Pick<DBAdapter, "create">,
-	data: { organizationId: string; userId: string; createdAtOffsetMs?: number },
+	data: {
+		organizationId: string;
+		userId: string;
+		competitorUserId?: string;
+		createdAtOffsetMs?: number;
+	},
 ) {
 	const originalCreate = adapter.create.bind(adapter);
 	const competitor: { id?: string } = {};
@@ -131,7 +142,7 @@ function injectCompetingMember(
 				model: "member",
 				data: {
 					organizationId: data.organizationId,
-					userId: data.userId,
+					userId: data.competitorUserId ?? data.userId,
 					role: "admin",
 					createdAt: new Date(Date.now() + (data.createdAtOffsetMs ?? 0)),
 				},
@@ -141,6 +152,23 @@ function injectCompetingMember(
 		return originalCreate(args);
 	}) as typeof originalCreate);
 	return { spy, competitor };
+}
+
+async function seedPreExistingTeamSeat(
+	db: DBAdapter,
+	teamId: string,
+	userId: string,
+) {
+	const seat = await db.create<{ id: string }>({
+		model: "teamMember",
+		data: { teamId, userId, createdAt: new Date() },
+	});
+	await db.update({
+		model: "team",
+		where: [{ field: "id", value: teamId }],
+		update: { memberCount: 1 },
+	});
+	return seat;
 }
 
 describe("organization membership logical uniqueness", () => {
@@ -1013,6 +1041,243 @@ describe("organization membership logical uniqueness", () => {
 					.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER.code,
 			},
 		});
+	});
+
+	it("rejects acceptInvitation when membershipLimit is 0", async () => {
+		const zero = await getTestInstance({
+			databaseHooks: verifyNewUsers,
+			plugins: [
+				organization({ membershipLimit: 0, async sendInvitationEmail() {} }),
+			],
+		});
+		const { user: zeroOwner } = await zero.signInWithTestUser();
+		const zeroOrg = await zero.db.create<{ id: string }>({
+			model: "organization",
+			data: { name: "Zero Org", slug: "zero-org", createdAt: new Date() },
+		});
+		const zeroInv = await zero.db.create<{ id: string }>({
+			model: "invitation",
+			data: {
+				organizationId: zeroOrg.id,
+				email: "zero@example.com",
+				role: "member",
+				status: "pending",
+				expiresAt: new Date(Date.now() + 60_000),
+				inviterId: zeroOwner.id,
+				createdAt: new Date(),
+			},
+		});
+		const { user: zeroInvitee } = await zero.auth.api.signUpEmail({
+			body: {
+				email: "zero@example.com",
+				password: "password123",
+				name: "Zero",
+			},
+		});
+		const { headers: zeroHeaders } = await zero.signInWithUser(
+			"zero@example.com",
+			"password123",
+		);
+		await expect(
+			zero.auth.api.acceptInvitation({
+				headers: zeroHeaders,
+				body: { invitationId: zeroInv.id },
+			}),
+		).rejects.toMatchObject(orgLimitReached);
+		expect(await findMemberRows(zero.db, zeroOrg.id, zeroInvitee.id)).toEqual(
+			[],
+		);
+		expect(await findInvitationStatus(zero.db, zeroInv.id)).toBe("pending");
+	});
+
+	it("releases new team seats when a concurrent admission reaches the membership limit", async () => {
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				databaseHooks: verifyNewUsers,
+				plugins: [
+					organization({
+						membershipLimit: async () => 2,
+						teams: { enabled: true, maximumMembersPerTeam: 2 },
+						async sendInvitationEmail() {},
+					}),
+				],
+			});
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Limit Race Org", slug: "limit-race-org" },
+		});
+		const team = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Limit Team", organizationId: org!.id },
+		});
+		const preservedTeam = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Preserved Team", organizationId: org!.id },
+		});
+		const inviteeEmail = "limit-invitee@example.com";
+		const invitation = await auth.api.createInvitation({
+			headers: ownerHeaders,
+			body: {
+				email: inviteeEmail,
+				role: "member",
+				organizationId: org!.id,
+				teamId: [team.id, preservedTeam.id],
+			},
+		});
+		const { user: invitee } = await auth.api.signUpEmail({
+			body: {
+				email: inviteeEmail,
+				password: "password123",
+				name: "Limit Invitee",
+			},
+		});
+		const { user: competitor } = await auth.api.signUpEmail({
+			body: {
+				email: "limit-competitor@example.com",
+				password: "password123",
+				name: "Limit Competitor",
+			},
+		});
+		const { headers: inviteeHeaders } = await signInWithUser(
+			inviteeEmail,
+			"password123",
+		);
+		const existingSeat = await seedPreExistingTeamSeat(
+			db,
+			preservedTeam.id,
+			invitee.id,
+		);
+
+		const ctx = await auth.$context;
+		const { spy, competitor: winner } = injectCompetingMember(ctx.adapter, {
+			organizationId: org!.id,
+			userId: invitee.id,
+			competitorUserId: competitor.id,
+		});
+		try {
+			await expect(
+				auth.api.acceptInvitation({
+					headers: inviteeHeaders,
+					body: { invitationId: invitation.id },
+				}),
+			).rejects.toMatchObject(orgLimitReached);
+		} finally {
+			spy.mockRestore();
+		}
+
+		expect(await findMemberRows(db, org!.id, invitee.id)).toEqual([]);
+		expect(
+			(await findMemberRows(db, org!.id, competitor.id)).map((m) => m.id),
+		).toEqual([winner.id]);
+		expect(await findTeamMemberRows(db, team.id, invitee.id)).toEqual([]);
+		expect(await findTeamMemberCount(db, team.id)).toBe(0);
+		expect(
+			(await findTeamMemberRows(db, preservedTeam.id, invitee.id)).map(
+				(r) => r.id,
+			),
+		).toEqual([existingSeat.id]);
+		expect(await findTeamMemberCount(db, preservedTeam.id)).toBe(1);
+		expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
+	});
+
+	it("resolves repeated invitation team IDs once on acceptInvitation without relaxing empty segment validation", async () => {
+		const limitCalls: string[] = [];
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				databaseHooks: verifyNewUsers,
+				plugins: [
+					organization({
+						teams: {
+							enabled: true,
+							maximumMembersPerTeam: async ({ teamId }) => {
+								limitCalls.push(teamId);
+								return 2;
+							},
+						},
+						async sendInvitationEmail() {},
+					}),
+				],
+			});
+		const { headers: ownerHeaders, user: owner } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Repeated Team Org", slug: "repeated-team-org" },
+		});
+		const team = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Repeated Team", organizationId: org!.id },
+		});
+		const invitation = await auth.api.createInvitation({
+			headers: ownerHeaders,
+			body: {
+				email: "repeat-team@example.com",
+				role: "member",
+				organizationId: org!.id,
+				teamId: [team.id, team.id],
+			},
+		});
+		const { user: invitee } = await auth.api.signUpEmail({
+			body: {
+				email: "repeat-team@example.com",
+				password: "password123",
+				name: "Repeat",
+			},
+		});
+		const { headers: inviteeHeaders } = await signInWithUser(
+			"repeat-team@example.com",
+			"password123",
+		);
+		limitCalls.length = 0;
+		await auth.api.acceptInvitation({
+			headers: inviteeHeaders,
+			body: { invitationId: invitation.id },
+		});
+		expect(limitCalls).toEqual([team.id]);
+		expect(await findTeamMemberRows(db, team.id, invitee.id)).toHaveLength(1);
+		const inviteeSession = await auth.api.getSession({
+			headers: inviteeHeaders,
+		});
+		expect(
+			(inviteeSession?.session as { activeTeamId?: string | null } | undefined)
+				?.activeTeamId,
+		).toBe(team.id);
+
+		const malformedInv = await db.create<{ id: string }>({
+			model: "invitation",
+			data: {
+				organizationId: org!.id,
+				email: "malformed-team@example.com",
+				role: "member",
+				teamId: `${team.id},,`,
+				status: "pending",
+				expiresAt: new Date(Date.now() + 60_000),
+				inviterId: owner.id,
+				createdAt: new Date(),
+			},
+		});
+		const { user: malformedUser } = await auth.api.signUpEmail({
+			body: {
+				email: "malformed-team@example.com",
+				password: "password123",
+				name: "Malformed",
+			},
+		});
+		const { headers: malformedHeaders } = await signInWithUser(
+			"malformed-team@example.com",
+			"password123",
+		);
+		await expect(
+			auth.api.acceptInvitation({
+				headers: malformedHeaders,
+				body: { invitationId: malformedInv.id },
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: { code: ORGANIZATION_ERROR_CODES.TEAM_NOT_FOUND.code },
+		});
+		expect(await findMemberRows(db, org!.id, malformedUser.id)).toEqual([]);
+		expect(await findInvitationStatus(db, malformedInv.id)).toBe("pending");
 	});
 });
 

@@ -754,7 +754,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 
-			const membershipLimit = ctx.context.orgOptions?.membershipLimit || 100;
+			const membershipLimit = ctx.context.orgOptions?.membershipLimit ?? 100;
 			const membersCount = await adapter.countMembers({
 				organizationId: invitation.organizationId,
 			});
@@ -824,7 +824,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					ctx.context.orgOptions.teams.enabled &&
 					"teamId" in acceptedI &&
 					acceptedI.teamId
-						? (acceptedI.teamId as string).split(",")
+						? Array.from(new Set((acceptedI.teamId as string).split(",")))
 						: [];
 
 				for (const teamId of teamIds) {
@@ -897,12 +897,15 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 
 					// Normalize again on accept so invitations stored before roles were trimmed
 					// on create cannot produce a padded member role.
-					const createdMember = await adapter.createMember({
-						organizationId: acceptedI.organizationId,
-						userId: session.user.id,
-						role: parseRoles(acceptedI.role),
-						createdAt: new Date(),
-					});
+					const createdMember = await adapter.createMember(
+						{
+							organizationId: acceptedI.organizationId,
+							userId: session.user.id,
+							role: parseRoles(acceptedI.role),
+							createdAt: new Date(),
+						},
+						{ maxMembers: limit },
+					);
 					createdMemberId = createdMember.id;
 
 					let updatedTeamSession:
