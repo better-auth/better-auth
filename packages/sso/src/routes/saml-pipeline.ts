@@ -26,7 +26,6 @@ import {
 	validateSAMLEncryptionAlgorithms,
 	validateSAMLResponseBinding,
 	validateSAMLSignatureAlgorithm,
-	validateSAMLXmlSignatureAlgorithms,
 	validateSingleAssertion,
 	verifySAMLAssertionSignature,
 } from "../saml";
@@ -440,32 +439,9 @@ export async function processSAMLResponse(
 	// (SAML Core §3.2.2) are enforced below in validateSAMLResponseBinding
 	// from the verified extract (the SP sets wantAudienceCheck: false).
 
-	// 10. Signature and digest algorithm validation (encryption algorithms validated in 8b)
-	// In sign-then-encrypt flows samlify leaves parsedResponse.samlContent
-	// encrypted after verification; decrypt once here so both the XML
-	// signature/digest policy and the wantAssertionsSigned check below inspect
-	// the verified Assertion without decrypting twice.
-	let verifiedSamlContent = samlContent;
-	if (
-		hasSAMLEncryptedAssertion(samlContent) &&
-		idp.entitySetting.isAssertionEncrypted
-	) {
-		try {
-			verifiedSamlContent = (
-				await saml.SamlLib.decryptAssertion(sp, samlContent)
-			)[0];
-		} catch {
-			throw new APIError("BAD_REQUEST", {
-				message: "Failed to decrypt SAML assertion",
-			});
-		}
-	}
+	// 10. Signature algorithm validation (encryption algorithms validated in 8b)
 	validateSAMLSignatureAlgorithm(
 		parsedResponse.sigAlg,
-		options?.saml?.algorithms,
-	);
-	validateSAMLXmlSignatureAlgorithms(
-		verifiedSamlContent,
 		options?.saml?.algorithms,
 	);
 
@@ -494,8 +470,14 @@ export async function processSAMLResponse(
 	let bearerInResponseTo: string | undefined;
 	try {
 		if (serviceProviderPolicy.wantAssertionsSigned) {
+			// In sign-then-encrypt flows samlify leaves parsedResponse.samlContent
+			// encrypted after verification; decrypt only for the assertion-signature
+			// check and require the authenticated assertion ID to match the extract.
+			const contentForSignatureCheck = hasSAMLEncryptedAssertion(samlContent)
+				? (await saml.SamlLib.decryptAssertion(sp, samlContent))[0]
+				: samlContent;
 			const authenticatedAssertionId = verifySAMLAssertionSignature(
-				verifiedSamlContent,
+				contentForSignatureCheck,
 				{
 					metadata: idp.entityMeta,
 					signatureAlgorithm: idp.entitySetting.requestSignatureAlgorithm,
