@@ -13,7 +13,7 @@
     "pg": "^8.21.0",
     "postgres": "^3.4.8",
     "tarn": "^3.0.2",
-    "tedious": "^19.2.1"
+    "tedious": "^20.4.1"
   },
   "dependencies": {
     "deepmerge": "^4.3.1",
