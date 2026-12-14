@@ -119,7 +119,7 @@ When using passkey-first flows (`registration.requireSession: false`), pass the 
 
 ```ts
 await authClient.passkey.addPasskey({
-  name: "Primary passkey",
+  label: "Primary passkey",
   context: "signed-registration-token",
   createSession: true,
 })
@@ -163,9 +163,13 @@ To add or register a passkey make sure a user is authenticated and then call the
   ```ts
   type addPasskey = {
       /**
-       * An optional label for the passkey, shown when users manage their passkeys. It does not change the account name an authenticator or password manager shows, which is the user's email (or user ID), or the `name` from `registration.resolveUser` for passkey-first registration. If not provided, the passkey is stored without a name unless `registration.afterVerification` returns one
-      */
-      name?: string = "example-passkey-name"
+       * Passkey label shown in your app. This leaves the account name in the user's password manager unchanged.
+       */
+      label?: string = "Work laptop"
+      /**
+       * Account name shown by the authenticator. Also sets the passkey label unless you provide `label`.
+       */
+      name?: string = "alex@example.com"
       /**
        * You can also specify the type of authenticator you want to register. Default behavior allows both platform and cross-platform passkeys
       */
@@ -194,6 +198,10 @@ To add or register a passkey make sure a user is authenticated and then call the
 <Callout>
   Setting `throw: true` in the fetch options has no effect for the register and sign-in passkey responses — they will always return a data object containing the error object.
 </Callout>
+
+Use `authClient.passkey.addPasskey({ label: "Work laptop" })` to name a device in your app. The account name defaults to the user's email or user ID. For passkey-first registration, it comes from `registration.resolveUser`.
+
+If you pass only `name`, the authenticator and your app both use it. If you omit both options, the passkey has no stored name unless `registration.afterVerification` supplies one.
 
 ### Handle passkey errors
 
@@ -356,7 +364,7 @@ You can use WebAuthn extensions through the client API by passing `extensions`. 
 
 ```ts
 const result = await authClient.passkey.addPasskey({
-  name: "My Passkey",
+  label: "My Passkey",
   extensions: {
     // Example extension input (generic)
     credProps: true,
@@ -406,7 +414,7 @@ import { commonAuthenticatorNames } from "@better-auth/passkey";
 const names = { ...commonAuthenticatorNames, "your-aaguid": "Your Provider" };
 ```
 
-To set a default label on the server at registration time, return a `name` from `registration.afterVerification`. The AAGUID is available on `verification.registrationInfo.aaguid`, and a client-supplied name always takes precedence:
+To set a default label on the server at registration time, return a `name` from `registration.afterVerification`. The AAGUID is available on `verification.registrationInfo.aaguid`, and a nonempty client label takes precedence:
 
 ```ts title="auth.ts"
 import { betterAuth } from "better-auth";

@@ -401,7 +401,7 @@ function AddPasskey() {
 		}
 		setIsLoading(true);
 		const res = await authClient.passkey.addPasskey({
-			name: passkeyName,
+			label: passkeyName,
 		});
 		if (res?.error) {
 			toast.error(res?.error.message);
@@ -471,7 +471,7 @@ function ListPasskeys() {
 		}
 		setIsLoading(true);
 		const res = await authClient.passkey.addPasskey({
-			name: passkeyName,
+			label: passkeyName,
 		});
 		setIsLoading(false);
 		if (res?.error) {

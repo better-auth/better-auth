@@ -629,7 +629,7 @@ describe("passkey client", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/12859
 	 */
-	it("does not pass passkey name in query to generate-register-options", async () => {
+	it("sends the passkey label only when verifying registration", async () => {
 		const fetchMock = vi.fn(async (path: string) => {
 			if (path === "/passkey/generate-register-options") {
 				return {
@@ -667,7 +667,7 @@ describe("passkey client", () => {
 		});
 
 		await actions.passkey.addPasskey({
-			name: "Work laptop",
+			label: "Work laptop",
 		});
 
 		expect(fetchMock).toHaveBeenCalledWith(
