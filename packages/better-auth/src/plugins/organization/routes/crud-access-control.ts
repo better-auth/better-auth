@@ -133,176 +133,6 @@ const getAdditionalFields = <
 	};
 };
 
-function resolveRoleOrganizationId(
-	ctx: GenericEndpointContext,
-	inputOrganizationId: string | undefined,
-	activeOrganizationId: string | null | undefined,
-	{
-		actionDescription,
-		source,
-		missingOrgError = ORGANIZATION_ERROR_CODES.NO_ACTIVE_ORGANIZATION,
-	}: {
-		actionDescription: string;
-		source: "body" | "query";
-		missingOrgError?: { code: string; message: string };
-	},
-): string {
-	const organizationId = inputOrganizationId ?? activeOrganizationId;
-	if (!organizationId) {
-		ctx.context.logger.error(
-			`[Dynamic Access Control] The session is missing an active organization id to ${actionDescription}. Either set an active org id, or pass an organizationId in the request ${source}.`,
-		);
-		throw APIError.from("BAD_REQUEST", missingOrgError);
-	}
-	return organizationId;
-}
-
-async function authorizeOrgRoleMember({
-	ctx,
-	options,
-	organizationId,
-	userId,
-	acAction,
-	actionDescription,
-	deniedError,
-	permissionHint,
-	includeDeniedMeta = true,
-}: {
-	ctx: GenericEndpointContext;
-	options: OrganizationOptions;
-	organizationId: string;
-	userId: string;
-	acAction: "create" | "read" | "update" | "delete";
-	actionDescription: string;
-	deniedError: { code: string; message: string };
-	permissionHint?: string;
-	includeDeniedMeta?: boolean;
-}): Promise<Member> {
-	const member = await ctx.context.adapter.findOne<Member>({
-		model: "member",
-		where: [
-			{
-				field: "organizationId",
-				value: organizationId,
-				operator: "eq",
-				connector: "AND",
-			},
-			{
-				field: "userId",
-				value: userId,
-				operator: "eq",
-				connector: "AND",
-			},
-		],
-	});
-	if (!member) {
-		ctx.context.logger.error(
-			`[Dynamic Access Control] The user is not a member of the organization to ${actionDescription}.`,
-			{
-				userId,
-				organizationId,
-			},
-		);
-		throw APIError.from(
-			"FORBIDDEN",
-			ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
-		);
-	}
-
-	const isAllowed = await hasPermission(
-		{
-			options,
-			organizationId,
-			permissions: {
-				ac: [acAction],
-			},
-			role: member.role,
-		},
-		ctx,
-	);
-	if (!isAllowed) {
-		const message = `[Dynamic Access Control] The user is not permitted to ${actionDescription}.${permissionHint ? ` ${permissionHint}` : ""}`;
-		if (includeDeniedMeta) {
-			ctx.context.logger.error(message, {
-				userId,
-				organizationId,
-				role: member.role,
-			});
-		} else {
-			ctx.context.logger.error(message);
-		}
-		throw APIError.from("FORBIDDEN", deniedError);
-	}
-
-	return member;
-}
-
-async function findOrgRoleBySelector({
-	adapter,
-	ctx,
-	organizationId,
-	selector,
-	source,
-}: {
-	adapter: Pick<DBAdapter, "findOne">;
-	ctx: GenericEndpointContext;
-	organizationId: string;
-	selector: {
-		roleName?: string | undefined;
-		roleId?: string | undefined;
-	};
-	source: "body" | "query";
-}): Promise<{ role: OrganizationRole; condition: Where }> {
-	let condition: Where;
-	if (selector.roleName) {
-		condition = {
-			field: "role",
-			value: selector.roleName,
-			operator: "eq",
-			connector: "AND",
-		};
-	} else if (selector.roleId) {
-		condition = {
-			field: "id",
-			value: selector.roleId,
-			operator: "eq",
-			connector: "AND",
-		};
-	} else {
-		// shouldn't be able to reach here given the schema validation.
-		// But just in case, throw an error.
-		ctx.context.logger.error(
-			`[Dynamic Access Control] The role name/id is not provided in the request ${source}.`,
-		);
-		throw APIError.from("BAD_REQUEST", ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND);
-	}
-	const role = await adapter.findOne<OrganizationRole>({
-		model: "organizationRole",
-		where: [
-			{
-				field: "organizationId",
-				value: organizationId,
-				operator: "eq",
-				connector: "AND",
-			},
-			condition,
-		],
-	});
-	if (!role) {
-		ctx.context.logger.error(
-			`[Dynamic Access Control] The role name/id does not exist in the database.`,
-			{
-				...("roleName" in selector
-					? { roleName: selector.roleName }
-					: { roleId: selector.roleId }),
-				organizationId,
-			},
-		);
-		throw APIError.from("BAD_REQUEST", ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND);
-	}
-	return { role, condition };
-}
-
 const baseCreateOrgRoleSchema = z.object({
 	organizationId: z.string().optional().meta({
 		description:
@@ -365,17 +195,17 @@ export const createOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			// Get the organization id where the role will be created.
 			// We can verify if the org id is valid and associated with the user in the next step when we try to find the member.
-			const organizationId = resolveRoleOrganizationId(
-				ctx,
-				ctx.body.organizationId,
-				session.activeOrganizationId,
-				{
-					actionDescription: "create a role",
-					source: "body",
-					missingOrgError:
-						ORGANIZATION_ERROR_CODES.YOU_MUST_BE_IN_AN_ORGANIZATION_TO_CREATE_A_ROLE,
-				},
-			);
+			const organizationId =
+				ctx.body.organizationId ?? session.activeOrganizationId;
+			if (!organizationId) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The session is missing an active organization id to create a role. Either set an active org id, or pass an organizationId in the request body.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.YOU_MUST_BE_IN_AN_ORGANIZATION_TO_CREATE_A_ROLE,
+				);
+			}
 
 			roleName = normalizeRoleName(roleName);
 
@@ -388,18 +218,62 @@ export const createOrgRole = <O extends OrganizationOptions>(options: O) => {
 
 			// Get the user's role associated with the organization.
 			// This also serves as a check to ensure the org id is valid.
-			const member = await authorizeOrgRoleMember({
-				ctx,
-				options,
-				organizationId,
-				userId: user.id,
-				acAction: "create",
-				actionDescription: "create a role",
-				deniedError:
-					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_CREATE_A_ROLE,
-				permissionHint:
-					'If this is unexpected, please make sure the role associated to that member has the "ac" resource with the "create" permission.',
+			const member = await ctx.context.adapter.findOne<Member>({
+				model: "member",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					{
+						field: "userId",
+						value: user.id,
+						operator: "eq",
+						connector: "AND",
+					},
+				],
 			});
+			if (!member) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not a member of the organization to create a role.`,
+					{
+						userId: user.id,
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
+				);
+			}
+
+			const canCreateRole = await hasPermission(
+				{
+					options,
+					organizationId,
+					permissions: {
+						ac: ["create"],
+					},
+					role: member.role,
+				},
+				ctx,
+			);
+			if (!canCreateRole) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not permitted to create a role. If this is unexpected, please make sure the role associated to that member has the "ac" resource with the "create" permission.`,
+					{
+						userId: user.id,
+						organizationId,
+						role: member.role,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_CREATE_A_ROLE,
+				);
+			}
 
 			const maximumRolesPerOrganization =
 				typeof options.dynamicAccessControl?.maximumRolesPerOrganization ===
@@ -597,28 +471,74 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 		async (ctx) => {
 			const { session, user } = ctx.context.session;
 
-			const organizationId = resolveRoleOrganizationId(
-				ctx,
-				ctx.body.organizationId,
-				session.activeOrganizationId,
-				{
-					actionDescription: "delete a role",
-					source: "body",
-				},
-			);
+			const organizationId =
+				ctx.body.organizationId ?? session.activeOrganizationId;
+			if (!organizationId) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The session is missing an active organization id to delete a role. Either set an active org id, or pass an organizationId in the request body.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.NO_ACTIVE_ORGANIZATION,
+				);
+			}
 
-			await authorizeOrgRoleMember({
-				ctx,
-				options,
-				organizationId,
-				userId: user.id,
-				acAction: "delete",
-				actionDescription: "delete a role",
-				deniedError:
-					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_DELETE_A_ROLE,
-				permissionHint:
-					'If this is unexpected, please make sure the role associated to that member has the "ac" resource with the "delete" permission.',
+			const member = await ctx.context.adapter.findOne<Member>({
+				model: "member",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					{
+						field: "userId",
+						value: user.id,
+						operator: "eq",
+						connector: "AND",
+					},
+				],
 			});
+			if (!member) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not a member of the organization to delete a role.`,
+					{
+						userId: user.id,
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
+				);
+			}
+
+			const canDeleteRole = await hasPermission(
+				{
+					options,
+					organizationId,
+					permissions: {
+						ac: ["delete"],
+					},
+					role: member.role,
+				},
+				ctx,
+			);
+			if (!canDeleteRole) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not permitted to delete a role. If this is unexpected, please make sure the role associated to that member has the "ac" resource with the "delete" permission.`,
+					{
+						userId: user.id,
+						organizationId,
+						role: member.role,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_DELETE_A_ROLE,
+				);
+			}
 
 			const defaultRoles = options.roles
 				? Object.keys(options.roles)
@@ -644,13 +564,60 @@ export const deleteOrgRole = <O extends OrganizationOptions>(options: O) => {
 				}
 			}
 
-			const { role: existingRoleInDB } = await findOrgRoleBySelector({
-				adapter: ctx.context.adapter,
-				ctx,
-				organizationId,
-				selector: ctx.body,
-				source: "body",
-			});
+			let condition: Where;
+			if (ctx.body.roleName) {
+				condition = {
+					field: "role",
+					value: ctx.body.roleName,
+					operator: "eq",
+					connector: "AND",
+				};
+			} else if (ctx.body.roleId) {
+				condition = {
+					field: "id",
+					value: ctx.body.roleId,
+					operator: "eq",
+					connector: "AND",
+				};
+			} else {
+				// shouldn't be able to reach here given the schema validation.
+				// But just in case, throw an error.
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The role name/id is not provided in the request body.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+				);
+			}
+			const existingRoleInDB =
+				await ctx.context.adapter.findOne<OrganizationRole>({
+					model: "organizationRole",
+					where: [
+						{
+							field: "organizationId",
+							value: organizationId,
+							operator: "eq",
+							connector: "AND",
+						},
+						condition,
+					],
+				});
+			if (!existingRoleInDB) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The role name/id does not exist in the database.`,
+					{
+						...("roleName" in ctx.body
+							? { roleName: ctx.body.roleName }
+							: { roleId: ctx.body.roleId }),
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+				);
+			}
 
 			// Check if any members are assigned to this role
 			const roleToDelete = existingRoleInDB.role;
@@ -755,26 +722,74 @@ export const listOrgRoles = <O extends OrganizationOptions>(options: O) => {
 		async (ctx) => {
 			const { session, user } = ctx.context.session;
 
-			const organizationId = resolveRoleOrganizationId(
-				ctx,
-				ctx.query?.organizationId,
-				session.activeOrganizationId,
-				{
-					actionDescription: "list roles",
-					source: "query",
-				},
-			);
+			const organizationId =
+				ctx.query?.organizationId ?? session.activeOrganizationId;
+			if (!organizationId) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The session is missing an active organization id to list roles. Either set an active org id, or pass an organizationId in the request query.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.NO_ACTIVE_ORGANIZATION,
+				);
+			}
 
-			await authorizeOrgRoleMember({
-				ctx,
-				options,
-				organizationId,
-				userId: user.id,
-				acAction: "read",
-				actionDescription: "list roles",
-				deniedError:
-					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE,
+			const member = await ctx.context.adapter.findOne<Member>({
+				model: "member",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					{
+						field: "userId",
+						value: user.id,
+						operator: "eq",
+						connector: "AND",
+					},
+				],
 			});
+			if (!member) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not a member of the organization to list roles.`,
+					{
+						userId: user.id,
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
+				);
+			}
+
+			const canListRoles = await hasPermission(
+				{
+					options,
+					organizationId,
+					permissions: {
+						ac: ["read"],
+					},
+					role: member.role,
+				},
+				ctx,
+			);
+			if (!canListRoles) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not permitted to list roles.`,
+					{
+						userId: user.id,
+						organizationId,
+						role: member.role,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE,
+				);
+			}
 
 			let roles = await findAllPages<OrganizationRole & ReturnAdditionalFields>(
 				ctx.context.adapter,
@@ -857,34 +872,128 @@ export const getOrgRole = <O extends OrganizationOptions>(options: O) => {
 		async (ctx) => {
 			const { session, user } = ctx.context.session;
 
-			const organizationId = resolveRoleOrganizationId(
-				ctx,
-				ctx.query?.organizationId,
-				session.activeOrganizationId,
+			const organizationId =
+				ctx.query?.organizationId ?? session.activeOrganizationId;
+			if (!organizationId) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The session is missing an active organization id to read a role. Either set an active org id, or pass an organizationId in the request query.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.NO_ACTIVE_ORGANIZATION,
+				);
+			}
+
+			const member = await ctx.context.adapter.findOne<Member>({
+				model: "member",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					{
+						field: "userId",
+						value: user.id,
+						operator: "eq",
+						connector: "AND",
+					},
+				],
+			});
+			if (!member) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not a member of the organization to read a role.`,
+					{
+						userId: user.id,
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
+				);
+			}
+
+			const canListRoles = await hasPermission(
 				{
-					actionDescription: "read a role",
-					source: "query",
+					options,
+					organizationId,
+					permissions: {
+						ac: ["read"],
+					},
+					role: member.role,
 				},
+				ctx,
 			);
-
-			await authorizeOrgRoleMember({
-				ctx,
-				options,
-				organizationId,
-				userId: user.id,
-				acAction: "read",
-				actionDescription: "read a role",
-				deniedError:
+			if (!canListRoles) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not permitted to read a role.`,
+					{
+						userId: user.id,
+						organizationId,
+						role: member.role,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
 					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_READ_A_ROLE,
-			});
+				);
+			}
 
-			const { role } = await findOrgRoleBySelector({
-				adapter: ctx.context.adapter,
-				ctx,
-				organizationId,
-				selector: ctx.query,
-				source: "query",
+			let condition: Where;
+			if (ctx.query.roleName) {
+				condition = {
+					field: "role",
+					value: ctx.query.roleName,
+					operator: "eq",
+					connector: "AND",
+				};
+			} else if (ctx.query.roleId) {
+				condition = {
+					field: "id",
+					value: ctx.query.roleId,
+					operator: "eq",
+					connector: "AND",
+				};
+			} else {
+				// shouldn't be able to reach here given the schema validation.
+				// But just in case, throw an error.
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The role name/id is not provided in the request query.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+				);
+			}
+			const role = await ctx.context.adapter.findOne<OrganizationRole>({
+				model: "organizationRole",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					condition,
+				],
 			});
+			if (!role) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The role name/id does not exist in the database.`,
+					{
+						...("roleName" in ctx.query
+							? { roleName: ctx.query.roleName }
+							: { roleId: ctx.query.roleId }),
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+				);
+			}
 
 			role.permission = JSON.parse(role.permission as never as string);
 
@@ -972,38 +1081,126 @@ export const updateOrgRole = <O extends OrganizationOptions>(options: O) => {
 				);
 			}
 
-			const organizationId = resolveRoleOrganizationId(
-				ctx,
-				ctx.body.organizationId,
-				session.activeOrganizationId,
-				{
-					actionDescription: "update a role",
-					source: "body",
-				},
-			);
+			const organizationId =
+				ctx.body.organizationId ?? session.activeOrganizationId;
+			if (!organizationId) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The session is missing an active organization id to update a role. Either set an active org id, or pass an organizationId in the request body.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.NO_ACTIVE_ORGANIZATION,
+				);
+			}
 
-			const member = await authorizeOrgRoleMember({
-				ctx,
-				options,
-				organizationId,
-				userId: user.id,
-				acAction: "update",
-				actionDescription: "update a role",
-				deniedError:
-					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_UPDATE_A_ROLE,
-				includeDeniedMeta: false,
+			const member = await ctx.context.adapter.findOne<Member>({
+				model: "member",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					{
+						field: "userId",
+						value: user.id,
+						operator: "eq",
+						connector: "AND",
+					},
+				],
 			});
+			if (!member) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not a member of the organization to update a role.`,
+					{
+						userId: user.id,
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION,
+				);
+			}
+
+			const canUpdateRole = await hasPermission(
+				{
+					options,
+					organizationId,
+					role: member.role,
+					permissions: {
+						ac: ["update"],
+					},
+				},
+				ctx,
+			);
+			if (!canUpdateRole) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The user is not permitted to update a role.`,
+				);
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_UPDATE_A_ROLE,
+				);
+			}
 
 			const baseAdapter = ctx.context.adapter;
 			const outerAdapter = await getCurrentAdapter(baseAdapter);
 
-			const { role, condition } = await findOrgRoleBySelector({
-				adapter: outerAdapter,
-				ctx,
-				organizationId,
-				selector: ctx.body,
-				source: "body",
+			let condition: Where;
+			if (ctx.body.roleName) {
+				condition = {
+					field: "role",
+					value: ctx.body.roleName,
+					operator: "eq",
+					connector: "AND",
+				};
+			} else if (ctx.body.roleId) {
+				condition = {
+					field: "id",
+					value: ctx.body.roleId,
+					operator: "eq",
+					connector: "AND",
+				};
+			} else {
+				// shouldn't be able to reach here given the schema validation.
+				// But just in case, throw an error.
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The role name/id is not provided in the request body.`,
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+				);
+			}
+			const role = await outerAdapter.findOne<OrganizationRole>({
+				model: "organizationRole",
+				where: [
+					{
+						field: "organizationId",
+						value: organizationId,
+						operator: "eq",
+						connector: "AND",
+					},
+					condition,
+				],
 			});
+			if (!role) {
+				ctx.context.logger.error(
+					`[Dynamic Access Control] The role name/id does not exist in the database.`,
+					{
+						...("roleName" in ctx.body
+							? { roleName: ctx.body.roleName }
+							: { roleId: ctx.body.roleId }),
+						organizationId,
+					},
+				);
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+				);
+			}
 			const previousRoleName = role.role;
 			const parsedOriginalPermission =
 				typeof role.permission === "string"
