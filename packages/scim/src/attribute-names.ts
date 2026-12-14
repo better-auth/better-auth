@@ -1,4 +1,3 @@
-import { SCIM_MAX_VALUE_DEPTH } from "./patch-limits";
 import type { SCIMResourceType } from "./resource-schema-registry";
 import { SCIM_RESOURCE_SCHEMA_REGISTRY } from "./resource-schema-registry";
 import { createSCIMError } from "./scim-error";
@@ -15,21 +14,12 @@ export interface SCIMAttributeName {
 	subAttributes?: readonly SCIMAttributeName[];
 }
 
-export interface CompiledSCIMAttributeNameTable {
-	readonly attributesByLowerName: ReadonlyMap<
-		string,
-		{
-			readonly name: string;
-			readonly subAttributes?: CompiledSCIMAttributeNameTable;
-		}
-	>;
-	readonly extensionsByLowerId: ReadonlyMap<
-		string,
-		{
-			readonly id: string;
-			readonly attributes: CompiledSCIMAttributeNameTable;
-		}
-	>;
+interface SCIMResourceAttributeNames {
+	attributes: readonly SCIMAttributeName[];
+	extensions: readonly {
+		id: string;
+		attributes: readonly SCIMAttributeName[];
+	}[];
 }
 
 /** Attributes RFC 7643 Section 3.1 defines on every resource. */
@@ -40,96 +30,50 @@ const SCIM_COMMON_ATTRIBUTES: readonly SCIMAttributeName[] = [
 	{ name: "meta" },
 ];
 
-const EMPTY_EXTENSIONS: CompiledSCIMAttributeNameTable["extensionsByLowerId"] =
-	new Map();
-
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Compile an attribute list into an O(1) lowercase lookup tree. */
-export function compileSCIMAttributeNameTable(
+function findAttribute(
 	attributes: readonly SCIMAttributeName[],
-	extensions: readonly {
-		id: string;
-		attributes: readonly SCIMAttributeName[];
-	}[] = [],
-): CompiledSCIMAttributeNameTable {
-	const attributesByLowerName = new Map<
-		string,
-		{
-			readonly name: string;
-			readonly subAttributes?: CompiledSCIMAttributeNameTable;
-		}
-	>();
-	for (const attribute of attributes) {
-		attributesByLowerName.set(attribute.name.toLowerCase(), {
-			name: attribute.name,
-			...(attribute.subAttributes
-				? {
-						subAttributes: compileSCIMAttributeNameTable(
-							attribute.subAttributes,
-						),
-					}
-				: {}),
-		});
-	}
-	const extensionsByLowerId =
-		extensions.length === 0
-			? EMPTY_EXTENSIONS
-			: new Map(
-					extensions.map((extension) => [
-						extension.id.toLowerCase(),
-						{
-							id: extension.id,
-							attributes: compileSCIMAttributeNameTable(extension.attributes),
-						},
-					]),
-				);
-	return { attributesByLowerName, extensionsByLowerId };
+	key: string,
+): SCIMAttributeName | undefined {
+	const name = key.toLowerCase();
+	return attributes.find((attribute) => attribute.name.toLowerCase() === name);
 }
 
-function buildResourceAttributeTable(
+function readResourceAttributeNames(
 	resourceType: SCIMResourceType,
-): CompiledSCIMAttributeNameTable {
+): SCIMResourceAttributeNames {
 	const registry = SCIM_RESOURCE_SCHEMA_REGISTRY[resourceType];
-	return compileSCIMAttributeNameTable(
-		[...SCIM_COMMON_ATTRIBUTES, ...registry.discoverySchema.attributes],
-		registry.schemas
+	return {
+		attributes: [
+			...SCIM_COMMON_ATTRIBUTES,
+			...registry.discoverySchema.attributes,
+		],
+		extensions: registry.schemas
 			.filter((schema) => schema.id !== registry.schemaId)
 			.map((schema) => ({
 				id: schema.id,
 				attributes: schema.discoverySchema.attributes,
 			})),
-	);
+	};
 }
 
-const RESOURCE_ATTRIBUTE_TABLES: Record<
-	SCIMResourceType,
-	CompiledSCIMAttributeNameTable
-> = {
-	User: buildResourceAttributeTable("User"),
-	Group: buildResourceAttributeTable("Group"),
-};
-
-function canonicalizeRecordWithTable(
+function canonicalizeRecord(
 	record: Record<string, unknown>,
-	table: CompiledSCIMAttributeNameTable,
-	depth: number,
+	names: SCIMResourceAttributeNames,
 ): Record<string, unknown> {
-	if (depth > SCIM_MAX_VALUE_DEPTH) return record;
 	let changed = false;
 	const seenNames = new Set<string>();
 	const entries: [string, unknown][] = [];
 	for (const [key, entry] of Object.entries(record)) {
-		const lowerKey = key.toLowerCase();
-		const extension =
-			table.extensionsByLowerId.size > 0
-				? table.extensionsByLowerId.get(lowerKey)
-				: undefined;
+		const extension = names.extensions.find(
+			(candidate) => candidate.id.toLowerCase() === key.toLowerCase(),
+		);
 		const attribute = extension
 			? undefined
-			: table.attributesByLowerName.get(lowerKey);
+			: findAttribute(names.attributes, key);
 		const name = extension?.id ?? attribute?.name ?? key;
 		if (seenNames.has(name)) {
 			throw createSCIMError("BAD_REQUEST", {
@@ -137,9 +81,9 @@ function canonicalizeRecordWithTable(
 				scimType: "invalidSyntax",
 			});
 		}
-		const subTable = extension?.attributes ?? attribute?.subAttributes;
-		const value = subTable
-			? canonicalizeSCIMAttributeNamesWithTable(entry, subTable, depth + 1)
+		const subAttributes = extension?.attributes ?? attribute?.subAttributes;
+		const value = subAttributes
+			? canonicalizeSCIMAttributeNames(entry, subAttributes)
 			: entry;
 		if (name !== key || value !== entry) changed = true;
 		seenNames.add(name);
@@ -151,24 +95,49 @@ function canonicalizeRecordWithTable(
 
 /**
  * Rewrite the keys of a complex value, or of each complex entry in an array,
- * using a precompiled O(1) lookup table. Nested arrays are left unchanged.
+ * to the declared sub-attribute names. Nested arrays are left unchanged.
  */
-export function canonicalizeSCIMAttributeNamesWithTable(
+export function canonicalizeSCIMAttributeNames(
 	value: unknown,
-	table: CompiledSCIMAttributeNameTable,
-	depth = 0,
+	attributes: readonly SCIMAttributeName[],
 ): unknown {
-	if (depth > SCIM_MAX_VALUE_DEPTH) return value;
-	if (isRecord(value)) return canonicalizeRecordWithTable(value, table, depth);
+	const names = { attributes, extensions: [] };
+	if (isRecord(value)) return canonicalizeRecord(value, names);
 	if (!Array.isArray(value)) return value;
 	let changed = false;
 	const entries = value.map((entry) => {
 		if (!isRecord(entry)) return entry;
-		const canonical = canonicalizeRecordWithTable(entry, table, depth + 1);
+		const canonical = canonicalizeRecord(entry, names);
 		if (canonical !== entry) changed = true;
 		return canonical;
 	});
 	return changed ? entries : value;
+}
+
+/**
+ * Rewrite the attribute keys of each PATCH operation value without mutating
+ * the body. `canonicalizeValue` resolves what each operation's path targets.
+ */
+export function canonicalizeSCIMPatchRequestBody(
+	body: unknown,
+	canonicalizeValue: (path: string | undefined, value: unknown) => unknown,
+): unknown {
+	if (!isRecord(body) || !Array.isArray(body.Operations)) return body;
+	let changed = false;
+	const operations = body.Operations.map((operation) => {
+		if (!isRecord(operation)) return operation;
+		if (operation.path !== undefined && typeof operation.path !== "string") {
+			return operation;
+		}
+		const value = canonicalizeValue(
+			operation.path?.trim() || undefined,
+			operation.value,
+		);
+		if (value === operation.value) return operation;
+		changed = true;
+		return { ...operation, value };
+	});
+	return changed ? { ...body, Operations: operations } : body;
 }
 
 /**
@@ -181,9 +150,5 @@ export function canonicalizeSCIMResourceAttributeNames(
 	resource: unknown,
 ): unknown {
 	if (!isRecord(resource)) return resource;
-	return canonicalizeRecordWithTable(
-		resource,
-		RESOURCE_ATTRIBUTE_TABLES[resourceType],
-		0,
-	);
+	return canonicalizeRecord(resource, readResourceAttributeNames(resourceType));
 }

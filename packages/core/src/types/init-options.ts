@@ -1093,7 +1093,7 @@ export type BetterAuthOptions = {
 				 * as well.
 				 *
 				 * When enabled, session token lookups fall back to the database
-				 * for missing or expired secondary-storage entries, unless
+				 * for missing secondary-storage entries, unless
 				 * `preserveSessionInDatabase` is enabled.
 				 *
 				 * @default false
@@ -1321,10 +1321,6 @@ export type BetterAuthOptions = {
 				 * - Database breaches and unauthorized access to raw token data
 				 * - Internal threats from database administrators or compromised credentials
 				 * - Token exposure in database backups and logs
-				 *
-				 * Existing plain-text tokens stored before enabling this option (including JWTs, provider-prefixed tokens,
-				 * and hex tokens shorter than 82 lowercase hex characters) remain readable and are encrypted when next written.
-				 * Keep this option enabled once encrypted tokens are stored.
 				 * @default false
 				 */
 				encryptOAuthTokens?: boolean;
@@ -1447,7 +1443,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a user is created.
 						 * if the hook returns false, the user will not be created.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							user: User & Record<string, unknown>,
@@ -1471,7 +1467,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a user is updated.
 						 * if the hook returns false, the user will not be updated.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							user: Partial<User> & Record<string, unknown>,
@@ -1517,7 +1513,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a session is created.
 						 * if the hook returns false, the session will not be created.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							session: Session & Record<string, unknown>,
@@ -1544,7 +1540,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a user is updated.
 						 * if the hook returns false, the session will not be updated.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							session: Partial<Session> & Record<string, unknown>,
@@ -1590,7 +1586,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a account is created.
 						 * If the hook returns false, the account will not be created.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							account: Account,
@@ -1617,7 +1613,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a account is update.
 						 * If the hook returns false, the user will not be updated.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							account: Partial<Account> & Record<string, unknown>,
@@ -1663,7 +1659,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a verification is created.
 						 * if the hook returns false, the verification will not be created.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							verification: Verification & Record<string, unknown>,
@@ -1687,7 +1683,7 @@ export type BetterAuthOptions = {
 						/**
 						 * Hook that is called before a verification is updated.
 						 * if the hook returns false, the verification will not be updated.
-						 * If the hook returns `{ data }`, its fields are merged onto the accumulated payload; keys set to `undefined` are removed from the write.
+						 * If the hook returns an object, it'll be used instead of the original data
 						 */
 						before?: (
 							verification: Partial<Verification> & Record<string, unknown>,

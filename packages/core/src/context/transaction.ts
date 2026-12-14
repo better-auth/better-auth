@@ -13,7 +13,6 @@ type PendingHookFlags = {
 	 * Queued with its own `onError`, so it runs even after another hook failed.
 	 */
 	handled?: boolean;
-	rollback?: () => Promise<void>;
 };
 
 type PendingHook =
@@ -22,22 +21,6 @@ type PendingHook =
 
 const runPendingHook = (hook: PendingHook) =>
 	typeof hook === "function" ? hook() : hook.run();
-
-const rollBackPendingHooks = async (
-	pendingHooks: HookContext["pendingHooks"],
-) => {
-	for (const { rollback } of pendingHooks) {
-		try {
-			await rollback?.();
-		} catch (error) {
-			try {
-				logger.error("Failed to clean up rolled-back transaction work", error);
-			} catch {
-				// Cleanup must not replace the transaction error.
-			}
-		}
-	}
-};
 
 type HookContext = {
 	adapter: StoredAdapter;
@@ -68,61 +51,6 @@ const ensureAsyncStorage = async () => {
  */
 export const getCurrentDBAdapterAsyncLocalStorage = async () => {
 	return ensureAsyncStorage();
-};
-
-/**
- * @internal
- * Returns whether the current async context is inside an active transaction.
- */
-export const hasActiveTransaction = async (): Promise<boolean> => {
-	try {
-		const als = await ensureAsyncStorage();
-		return Boolean(als.getStore()?.isTransactionActive);
-	} catch {
-		return false;
-	}
-};
-
-/**
- * @internal
- * Runs `fn` while staging any `queueAfterTransactionHook` callbacks it queues
- * in an isolated list. When an active transaction is present, staged hooks are
- * appended to the outer transaction's queue only if `fn` resolves; if `fn`
- * throws, staged hooks are discarded (running any `onRollback` handlers)
- * without affecting hooks queued concurrently in the same transaction. Callers
- * that throw after making writes are responsible for rolling back or deleting
- * those writes.
- */
-export const runWithDeferredAfterTransactionHooks = async <R>(
-	fn: () => Promise<R> | R,
-): Promise<R> => {
-	let als: Awaited<ReturnType<typeof ensureAsyncStorage>>;
-	try {
-		als = await ensureAsyncStorage();
-	} catch {
-		return fn();
-	}
-	const store = als.getStore();
-	if (!store?.isTransactionActive) {
-		return fn();
-	}
-	const stagedHooks: HookContext["pendingHooks"] = [];
-	try {
-		const result = await als.run(
-			{
-				...store,
-				pendingHooks: stagedHooks,
-			},
-			fn,
-		);
-		if (stagedHooks.length) {
-			store.pendingHooks.push(...stagedHooks);
-		}
-		return result;
-	} catch (error) {
-		await rollBackPendingHooks(stagedHooks);
-		throw error;
-	}
 };
 
 export const getCurrentAdapter = async <
@@ -232,7 +160,6 @@ export const runWithTransaction = async <
 				result = await adapter.transaction(async (trx) => {
 					// An adapter may run this callback again after a transient abort.
 					// Only the hooks of the attempt that commits may run.
-					await rollBackPendingHooks(pendingHooks);
 					pendingHooks = [];
 					return als.run(
 						{
@@ -295,8 +222,6 @@ export const runWithTransaction = async <
 				// those writes still have to run. The original error wins over theirs.
 				if (adapter.options?.adapterConfig.transaction === false) {
 					await runPendingHooks("log");
-				} else {
-					await rollBackPendingHooks(pendingHooks);
 				}
 				throw error;
 			}
@@ -325,8 +250,6 @@ export const queueAfterTransactionHook = async (
 	options?: {
 		/** Handles a queued hook failure after the surrounding work has committed. */
 		onError?: (error: unknown) => void | Promise<void>;
-		/** Cleans up staged work if the transaction attempt aborts. */
-		onRollback?: () => Promise<void>;
 	},
 ): Promise<void> => {
 	const executeHook = async () => {
@@ -351,7 +274,6 @@ export const queueAfterTransactionHook = async (
 		Object.assign(executeHook, {
 			run: executeHook,
 			handled: !!options?.onError,
-			rollback: options?.onRollback,
 		}),
 	);
 };

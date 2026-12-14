@@ -18,7 +18,6 @@ import * as z from "zod";
 import type { AuthorizeEndpointSettings } from "./authorize";
 import { authorizeEndpoint, authorizeRedirectOnError } from "./authorize";
 import { claimsRequestParameterSchema } from "./claims-request";
-import { assertValidAssertionSigningAlgorithms } from "./client-jwks";
 import { consentEndpoint } from "./consent";
 import { continueEndpoint } from "./continue";
 import {
@@ -251,10 +250,6 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		);
 	}
 
-	if (opts.assertionSigningAlgorithms) {
-		assertValidAssertionSigningAlgorithms(opts.assertionSigningAlgorithms);
-	}
-
 	// TODO: device_code grant also allows for refresh tokens
 	if (
 		opts.grantTypes &&
@@ -268,13 +263,12 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 
 	if (
 		opts.disableJwtPlugin &&
-		scopes.has("openid") &&
 		(opts.storeClientSecret === "hashed" ||
 			(typeof opts.storeClientSecret === "object" &&
 				"hash" in opts.storeClientSecret))
 	) {
 		throw new BetterAuthError(
-			"unable to store hashed secrets because id tokens will be signed with secret. Remove openid from scopes, use encrypted storage, or enable the jwt plugin",
+			"unable to store hashed secrets because id tokens will be signed with secret",
 		);
 	}
 
@@ -656,7 +650,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 						const query = ctx.body.oauth_query;
 						const isValid = await verifyOAuthQueryParams(
 							query,
-							ctx.context.secretConfig,
+							ctx.context.secret,
 						);
 						if (!isValid) {
 							throw new APIError("BAD_REQUEST", {

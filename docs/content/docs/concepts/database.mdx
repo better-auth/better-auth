@@ -125,12 +125,7 @@ await runMigrations();
 
 ## Schema Validation
 
-When the auth instance is first used, Better Auth checks that your database has the tables and columns it needs. If they don't match, every request fails until the schema is fixed:
-
-* Requests to the auth handler return `500 Internal Server Error` with an empty body. The server log lists each problem and how to fix it, such as the migration command for missing tables and columns. If you set `onAPIError.onError`, it receives the error instead of the log. With `onAPIError.throw`, the handler rejects with the error instead of returning a response.
-* `auth.api` calls throw a `SchemaMismatchError`.
-
-To check ahead of time, run [`npx auth@latest check schema`](/docs/concepts/cli#schema).
+When the auth instance is first used, Better Auth checks that your database has the tables and columns it needs. If they don't match, requests fail with an error that explains how to fix it. To check ahead of time, run [`npx auth@latest check schema`](/docs/concepts/cli#schema).
 
 Drizzle and Prisma are checked against your schema definitions, so the check cannot tell whether migrations were applied.
 
@@ -161,27 +156,10 @@ interface SecondaryStorage {
   get: (key: string) => Promise<unknown>;
   getAndDelete: (key: string) => Promise<unknown>;
   increment: (key: string, ttl: number) => Promise<number>;
-  compareAndSet?: (
-    key: string,
-    expected: string | null,
-    value: string,
-    ttl?: number,
-  ) => Promise<boolean>;
   set: (key: string, value: string, ttl?: number) => Promise<void>;
   delete: (key: string) => Promise<void>;
 }
 ```
-
-`compareAndSet` is optional. It stores `value` only if `key` still holds
-`expected`, or is absent when `expected` is `null`, and returns whether it
-stored the value. The comparison and the write must run as one atomic
-operation, such as a script or a conditional write. `ttl` works the same way
-as in `set`.
-
-Better Auth uses `compareAndSet` to keep revoking all of a user's sessions
-consistent across server instances that share the store. Without it, those
-updates are ordered only within each instance. The official Redis storage
-adapter implements it.
 
 Then, provide your implementation to the `betterAuth` function:
 
@@ -195,8 +173,6 @@ betterAuth({
   },
 });
 ```
-
-When verification values live only in secondary storage, a code sent at the moment a correct guess uses the previous one can be lost, and the user needs to request another. Set [`verification.storeInDatabase: true`](/docs/reference/options#verification) to avoid this.
 
 ### Redis Storage
 
@@ -905,14 +881,10 @@ There are two types of hooks you can define:
 #### 1. Before Hook
 
 * **Purpose**: This hook is called before the respective entity (user, session, account, or verification) is created, updated, or deleted.
-* **Behavior**: If the hook returns `false`, the operation is aborted. If it returns `{ data }`, those fields are merged into the payload (omitted keys stay unchanged, `undefined` omits a field from the write, and `null` writes `null`). Return `{ data }` to modify fields; each hook receives the payload from earlier hooks. On MongoDB with transactions, a before hook can run more than once for one operation: when MongoDB aborts the transaction because of a concurrent write, the adapter runs it again. Send emails and call other services from an after hook instead. When a `verification` write that stores a code, link, or token is aborted, such as the create on a first send or the update that replaces a code on a repeated send, endpoints that would hand it out fail with `FAILED_TO_CREATE_VERIFICATION` instead. A few endpoints handle it differently:
+* **Behavior**: If the hook returns `false`, the operation will be aborted. And If it returns a data object, it'll replace the original payload. On MongoDB with transactions, a before hook can run more than once for one operation: when MongoDB aborts the transaction because of a concurrent write, the adapter runs it again. Send emails and call other services from an after hook instead. When a `verification` write that stores a code, link, or token is aborted, such as the create on a first send or the update that replaces a code on a repeated send, endpoints that would hand it out fail with `FAILED_TO_CREATE_VERIFICATION` instead. A few endpoints handle it differently:
   * Endpoints whose reply hides whether an account exists, such as password reset and the email OTP and phone number reset requests, send nothing and return their usual reply.
   * The OAuth authorization endpoint redirects to the client with `error=server_error`.
   * Optional records, such as a trusted device or the `set-ott` header on sign-in, are skipped, and sign-in still succeeds.
-
-In opaque sign-up (`requireEmailVerification: true` or `autoSignIn: false`) and immediate `changeEmail` (`updateEmailWithoutVerification: true`), a `before` hook returning `false` (or stripping or resetting `email` on immediate `changeEmail`) returns the normal success response without writing or sending email. Throw an `APIError` from the hook to return an error (403 errors during opaque sign-up still return the generic response).
-
-OTP verification in the email OTP, phone number, and two-factor plugins also updates the `verification` row to count each attempt. The `update` hooks receive the stored value as `<code>:<attempts>`, with the code hashed or encrypted when the plugin's `storeOTP` option asks for it. If `update.before` returns `false`, the attempt isn't counted and the guess fails with a server error without being compared. With [secondary storage](#secondary-storage) only, attempts are counted outside the row and these hooks don't run.
 
 #### 2. After Hook
 

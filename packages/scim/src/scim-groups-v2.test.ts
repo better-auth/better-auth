@@ -1257,11 +1257,7 @@ describe("SCIM connection-owned Groups", () => {
 		const expectedSecondPageId = data.scimGroup
 			.filter((group) => group.connectionId === "workforce-a")
 			.sort((left, right) =>
-				left.orderKey < right.orderKey
-					? -1
-					: left.orderKey > right.orderKey
-						? 1
-						: 0,
+				left.orderKey.localeCompare(right.orderKey),
 			)[1]?.id;
 
 		expect(filtered).toMatchObject({
