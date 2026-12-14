@@ -493,12 +493,4 @@ export const passkeyClient = () => {
 
 export type * from "@simplewebauthn/server";
 export * from "./error-codes";
-export type {
-	Passkey,
-	PasskeyAuthenticationOptions,
-	PasskeyExtensionsResolver,
-	PasskeyOptions,
-	PasskeyRegistrationOptions,
-	PasskeyRegistrationUser,
-	WebAuthnChallengeValue,
-} from "./types";
+export type * from "./types";

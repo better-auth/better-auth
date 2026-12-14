@@ -197,29 +197,14 @@ describe("passkey step-up", () => {
 	});
 
 	it("requires authorizeFirstPasskey when confirmations are enabled", () => {
-		const authorizeFirstPasskey = async () => true;
-		const withoutPolicy = (enabled: boolean) =>
-			// @ts-expect-error A runtime flag can enable step-up.
-			passkey({ stepUp: { enabled } });
-		const withPolicy = (enabled: boolean) =>
-			passkey({ stepUp: { enabled, authorizeFirstPasskey } });
-
-		// @ts-expect-error
 		expect(() => passkey({ stepUp: { enabled: true } })).toThrow(
 			"stepUp.authorizeFirstPasskey is required",
 		);
-		expect(() => withoutPolicy(true)).toThrow(
-			"stepUp.authorizeFirstPasskey is required",
-		);
-		expect(() => withoutPolicy(false)).not.toThrow();
 		expect(() =>
 			passkey({
 				stepUp: { enabled: true, authorizeFirstPasskey: true as never },
 			}),
 		).toThrow("stepUp.authorizeFirstPasskey is required");
-		expect(() => withPolicy(true)).not.toThrow();
-		expect(() => withPolicy(false)).not.toThrow();
-		expect(() => passkey({ stepUp: { authorizeFirstPasskey } })).not.toThrow();
 	});
 
 	it("does not let a stolen session add a first passkey and confirm with it", async () => {

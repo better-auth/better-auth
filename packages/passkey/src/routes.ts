@@ -40,7 +40,7 @@ import { PASSKEY_ERROR_CODES } from "./error-codes";
 import type {
 	Passkey,
 	PasskeyExtensionsResolver,
-	PasskeyPluginOptions,
+	PasskeyOptions,
 	PasskeyRegistrationUser,
 	WebAuthnChallengeValue,
 } from "./types";
@@ -128,8 +128,8 @@ async function registrationSourceFor(
 
 type WithRequired<T, K extends keyof T> = T & { [P in K]-?: T[P] };
 
-type RequiredPassKeyOptions = WithRequired<PasskeyPluginOptions, "advanced"> & {
-	advanced: Required<PasskeyPluginOptions["advanced"]>;
+type RequiredPassKeyOptions = WithRequired<PasskeyOptions, "advanced"> & {
+	advanced: Required<PasskeyOptions["advanced"]>;
 };
 
 const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
@@ -150,7 +150,7 @@ const rpIDNotAllowed = (ctx: GenericEndpointContext) => {
  * options and enforced by its verifier.
  */
 const getUserVerification = (
-	opts: PasskeyPluginOptions,
+	opts: PasskeyOptions,
 	ceremony: PasskeyCeremony,
 ) =>
 	ceremony === "step-up"
