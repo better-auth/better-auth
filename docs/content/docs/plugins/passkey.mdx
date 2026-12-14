@@ -644,7 +644,7 @@ betterAuth({
 
 A list accepts a response bound to any of its RP IDs for every challenge, so list only RP IDs that your app controls. The plugin throws at startup for an empty list, or for a string or entry that is empty or only whitespace.
 
-**allowedRPIDs**: Every RP ID that an `rpID` function may return. To serve a website and a Chrome extension from one server, pass a function as `rpID`. It receives the request and chooses the RP ID for each options request. `allowedRPIDs` is required with an `rpID` function. The plugin throws at startup if you set `allowedRPIDs` without one.
+**allowedRPIDs**: List every RP ID your `rpID` function may return. For example, one server can choose an RP ID for a website or a Chrome extension on each options request. TypeScript and the plugin's startup checks require `allowedRPIDs` when `rpID` is a function and reject it when you use a fixed RP ID or the default.
 
 ```ts title="auth.ts"
 const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
@@ -673,6 +673,8 @@ The plugin rejects the request with `RP_ID_NOT_ALLOWED` in these cases:
 
 * An options request, when `rpID` returns a value that `allowedRPIDs` does not list.
 * A verify request, when the challenge has no stored RP ID or `allowedRPIDs` no longer lists it. This can happen to a challenge issued before a configuration change.
+
+When you pass the options directly to `passkey()`, TypeScript infers whether `rpID` is a string or a function. If you declare them separately, import `PasskeyOptions` for a fixed RP ID or `DynamicPasskeyOptions` for a function from `@better-auth/passkey`.
 
 The client sets the header. Any client can therefore choose any RP ID in `allowedRPIDs`. List only RP IDs that your app controls. The browser still accepts an RP ID only on a page that the RP ID belongs to, and verification still checks the origin.
 
@@ -758,7 +760,7 @@ A sign-in without user verification proves that someone has the authenticator, n
 **stepUp**: Options for [confirming an action with a passkey](#confirm-an-action-with-a-passkey).
 
 * `enabled`: Let signed-in users confirm actions with a passkey. Defaults to `false`. It also requires a user who already has a passkey to confirm with one of them before adding or deleting a passkey. A user who loses every passkey cannot change them while this is on, so give them a recovery path before enabling it. See [Confirmations to change passkeys](#confirmations-to-change-passkeys).
-* `authorizeFirstPasskey`: Called with `{ ctx, user, context }` before a signed-in user adds their first passkey. Required when `enabled` is `true`. Return `true` only after a check the session cannot pass by itself.
+* `authorizeFirstPasskey`: Called with `{ ctx, user, context }` before a signed-in user adds their first passkey. TypeScript and the plugin's startup checks require this function when `enabled` is `true`. Return `true` only after a check the session cannot pass by itself.
 * `userVerification`: User verification to request and enforce. Defaults to `required`, so the user unlocks the passkey with a biometric or PIN. With `preferred` or `discouraged`, a security key without a PIN can confirm, which proves only that the key is present.
 * `extensions`: WebAuthn extensions to include in the options, or a function of `{ ctx }` that returns them.
 * `afterVerification`: Called with `{ ctx, verification, passkey, clientData, action }` after the passkey response is verified and before its signature counter is saved. Throw an `APIError` to reject the confirmation, for example to record or limit confirmations. Confirmations to add or delete a passkey use the actions `add-passkey` and `delete-passkey`.
