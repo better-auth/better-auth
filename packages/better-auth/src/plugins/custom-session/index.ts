@@ -74,7 +74,6 @@ export const customSession = <
 					method: "GET",
 					query: getSessionQuerySchema,
 					metadata: {
-						noStore: true,
 						CUSTOM_SESSION: true,
 						openapi: {
 							description: "Get custom session data",

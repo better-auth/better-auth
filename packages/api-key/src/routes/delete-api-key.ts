@@ -160,12 +160,10 @@ export function deleteApiKey({
 				} else {
 					await deleteApiKeyFromStorage(ctx, apiKey, opts);
 				}
-			} catch (error) {
-				ctx.context.logger.error("Failed to delete API key:", error);
-				throw APIError.from(
-					"INTERNAL_SERVER_ERROR",
-					ERROR_CODES.FAILED_TO_DELETE_API_KEY,
-				);
+			} catch (error: any) {
+				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
+					message: error?.message,
+				});
 			}
 			deleteAllExpiredApiKeys(ctx.context);
 			return ctx.json({

@@ -814,9 +814,6 @@ describe("SAML SSO with defaultSSO array", async () => {
 		).rejects.toThrow(/additionalParams is not supported for SAML/);
 	});
 
-	/**
-	 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-metadata-2.0-os.pdf
-	 */
 	it("should fetch sp metadata for a defaultSSO provider", async () => {
 		const spMetadataRes = await auth.api.spMetadata({
 			query: {
@@ -825,13 +822,6 @@ describe("SAML SSO with defaultSSO array", async () => {
 		});
 		const spMetadataResValue = await spMetadataRes.text();
 		expect(spMetadataRes.status).toBe(200);
-		expect(spMetadataRes.headers.get("content-type")).toBe(
-			"application/samlmetadata+xml",
-		);
-		expect(spMetadataRes.headers.get("x-content-type-options")).toBe("nosniff");
-		expect(spMetadataRes.headers.get("content-security-policy")).toBe(
-			"default-src 'none'; sandbox",
-		);
 		expect(spMetadataResValue).toBe(spMetadata);
 	});
 });

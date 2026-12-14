@@ -70,9 +70,5 @@ export const createEnvFile = async (
 	envVariables: string[],
 ): Promise<void> => {
 	const envFile = path.join(cwd, ".env");
-	await fs.writeFile(envFile, envVariables.join("\n"), {
-		encoding: "utf-8",
-		mode: 0o600,
-		flag: "wx",
-	});
+	await fs.writeFile(envFile, envVariables.join("\n"), "utf-8");
 };

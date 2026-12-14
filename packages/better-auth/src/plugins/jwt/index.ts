@@ -316,7 +316,6 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 					requireHeaders: true,
 					use: [tokenSessionMiddleware],
 					metadata: {
-						noStore: true,
 						openapi: {
 							operationId: "getJSONWebToken",
 							description: "Get a JWT token",

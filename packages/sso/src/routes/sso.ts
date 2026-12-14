@@ -209,9 +209,7 @@ export const spMetadata = (options?: SSOOptions) => {
 			);
 			return new Response(sp.getMetadata(), {
 				headers: {
-					"Content-Type": "application/samlmetadata+xml",
-					"X-Content-Type-Options": "nosniff",
-					"Content-Security-Policy": "default-src 'none'; sandbox",
+					"Content-Type": "application/xml",
 				},
 			});
 		},
