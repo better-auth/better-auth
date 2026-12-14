@@ -149,6 +149,27 @@ The authorize endpoint redirects to `loginPage` when the user has no session, an
 
 On your login page, sign the user in as usual. When the session is created, the plugin continues the authorization request. On your consent page, call `authClient.oauth2.consent`. On both pages, the auth client sends the browser to the next step, so your pages need no redirect code. To build both, see [Sign-in and consent screens](/docs/plugins/oauth-provider/sign-in-flow).
 
+## Error page
+
+When the authorize endpoint cannot trust the client or its `redirect_uri`, it shows the error to the user instead of redirecting to the client. Better Auth sends these errors to `onAPIError.errorURL`, which defaults to its built-in page at `/api/auth/error`.
+
+With `NODE_ENV=production`, the built-in page redirects to your app's root path with the error in the query string, unless you set `onAPIError.customizeDefaultErrorPage`. To show these errors on a page of your own, set `errorURL`:
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+
+export const auth = betterAuth({
+  onAPIError: {
+    errorURL: "/auth/error", // [!code highlight]
+  },
+  plugins: [
+    // ...
+  ],
+});
+```
+
+Your page receives `error` and `error_description` in the query string. Render them as plain text: anyone can link to the page with values of their choosing.
+
 ## Run your first flow
 
 To try the provider end to end, follow this flow. It issues an access token for one API, `https://api.example.com`. Build your login and consent pages first, because step 3 redirects to them.
