@@ -29,17 +29,13 @@ import {
 	sql,
 } from "drizzle-orm";
 import { fromDriverDate, toDriverDate } from "./date-columns";
-import { getAffectedRowCount, getMySqlAffectedRows } from "./driver-result";
+import { getAffectedRowCount } from "./driver-result";
 import type { RelationKeysByModel } from "./join-relation-key";
 import {
 	buildRelationKeysByModel,
 	getOneToOneRelationKey,
 } from "./join-relation-key";
-import {
-	applyWhereOperator,
-	mysqlUnchangedRowWhere,
-	mysqlUpdateReadWhere,
-} from "./query-builders";
+import { applyWhereOperator, readMySqlUpdatedRow } from "./query-builders";
 import { findDrizzleSchemaProblems } from "./schema-check";
 
 export interface DB {
@@ -166,35 +162,15 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const table = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					// Drivers reporting changed rows (`-FOUND_ROWS`, PlanetScale) return 0
-					// when the predicate matched but every assignment already held.
-					// Lock so the read sees the current row rather than a REPEATABLE READ
-					// snapshot; countless or matched writes re-read unlocked.
-					if (getMySqlAffectedRows(insertResult) === 0) {
-						const rows = await db
-							.select()
-							.from(table)
-							.where(
-								mysqlUnchangedRowWhere(
-									table,
-									convertWhereClause(where, model, modelKey),
-									data,
-								),
-							)
-							.for("update")
-							.limit(1);
-						return rows[0] ?? null;
-					}
-					const clause = convertWhereClause(
-						mysqlUpdateReadWhere(where, data),
-						model,
-						modelKey,
-					);
-					const res = await db
-						.select()
-						.from(table)
-						.where(...clause);
-					return res[0];
+					return readMySqlUpdatedRow({
+						db,
+						table,
+						insertResult,
+						where,
+						data,
+						convertWhere: (targetWhere) =>
+							convertWhereClause(targetWhere, model, modelKey),
+					});
 				}
 
 				const fetchInserted = async (tx: DB) => {

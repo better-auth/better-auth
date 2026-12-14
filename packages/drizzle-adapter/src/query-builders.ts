@@ -15,6 +15,8 @@ import {
 	notInArray,
 	sql,
 } from "drizzle-orm";
+import { getMySqlAffectedRows } from "./driver-result";
+import type { DB } from "./drizzle-adapter";
 
 type DrizzleColumn = Parameters<typeof ilike>[0];
 
@@ -211,7 +213,7 @@ export function applyWhereOperator(
  * omitting guards would leave no predicates, every updated field is compared
  * with `eq` to its new value instead.
  */
-export function mysqlUpdateReadWhere(
+function mysqlUpdateReadWhere(
 	where: Where[],
 	data: Partial<Record<string, Where["value"]>>,
 ): Where[] {
@@ -242,7 +244,7 @@ export function mysqlUpdateReadWhere(
  * UPDATE reported 0 affected rows: combines the original `clause` with equality
  * checks for every defined column in `data` present on `table`.
  */
-export function mysqlUnchangedRowWhere(
+function mysqlUnchangedRowWhere(
 	table: Partial<Record<string, Column>>,
 	clause: SQL<unknown>[],
 	data: Record<string, unknown>,
@@ -256,4 +258,41 @@ export function mysqlUnchangedRowWhere(
 		);
 	}
 	return and(...conditions);
+}
+
+/**
+ * A driver that counts changed rows can report zero for an unchanged match.
+ * Use FOR UPDATE in that case to check the current row even under REPEATABLE
+ * READ. A positive or missing count only needs a normal read.
+ */
+export async function readMySqlUpdatedRow({
+	db,
+	table,
+	insertResult,
+	where,
+	data,
+	convertWhere,
+}: {
+	db: DB;
+	table: Partial<Record<string, Column>>;
+	insertResult: unknown;
+	where: Where[];
+	data: Partial<Record<string, Where["value"]>>;
+	convertWhere: (where: Where[]) => SQL<unknown>[];
+}) {
+	if (getMySqlAffectedRows(insertResult) === 0) {
+		const rows = await db
+			.select()
+			.from(table)
+			.where(mysqlUnchangedRowWhere(table, convertWhere(where), data))
+			.for("update")
+			.limit(1);
+		return rows[0] ?? null;
+	}
+	const clause = convertWhere(mysqlUpdateReadWhere(where, data));
+	const res = await db
+		.select()
+		.from(table)
+		.where(...clause);
+	return res[0];
 }
