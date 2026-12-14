@@ -236,34 +236,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				}
 				return schemaModel;
 			}
-			// A MySQL driver that reports changed rows (`-FOUND_ROWS`, PlanetScale)
-			// returns 0 when the predicate matched but every assignment already
-			// held. Return a row only when it still satisfies the predicate and
-			// holds the assigned values, so a missed guard stays null. The read
-			// locks so it sees the current row, as the UPDATE did, rather than an
-			// older REPEATABLE READ snapshot.
-			const findUnchangedRow = async (
-				model: string,
-				modelKey: string,
-				where: Where[],
-				data: Record<string, unknown>,
-			) => {
-				const table = getSchema(model);
-				const conditions = [...convertWhereClause(where, model, modelKey)];
-				for (const [column, value] of Object.entries(data)) {
-					if (value === undefined || !table[column]) continue;
-					conditions.push(
-						value === null ? isNull(table[column]) : eq(table[column], value),
-					);
-				}
-				const rows = await db
-					.select()
-					.from(table)
-					.where(and(...conditions))
-					.for("update")
-					.limit(1);
-				return rows[0] ?? null;
-			};
 			const withReturning = async (
 				model: string,
 				modelKey: string,
@@ -286,12 +258,8 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const table = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					// mysql2 wraps the result header in an array. A driver whose
-					// result carries no count keeps the read-back below.
 					const affectedRows = getMySqlAffectedRows(insertResult);
-					if (affectedRows === 0) {
-						return findUnchangedRow(model, modelKey, where, data);
-					}
+					if (affectedRows === 0) return null;
 
 					// For AND-only predicates, omit non-equality guards on updated fields
 					// (e.g. `expiresAt > now`) from the follow-up SELECT: the UPDATE
@@ -428,16 +396,13 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				where: Where[],
 				model: string,
 				modelKey: string,
-				fieldsAlreadyMapped = false,
 			) {
 				const schemaModel = getSchema(model);
 				const resolveFieldName = (where: Where) => {
-					const field = fieldsAlreadyMapped
-						? where.field
-						: getFieldName({
-								model: modelKey,
-								field: where.field,
-							});
+					const field = getFieldName({
+						model: modelKey,
+						field: where.field,
+					});
 					if (!is(schemaModel[field], Column)) {
 						throw new BetterAuthError(
 							`The field "${where.field}" does not exist in the schema for the model "${model}". Please update your schema.`,
@@ -1173,7 +1138,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							}
 							const delRes = await tx
 								.delete(table)
-								.where(and(...clause, eq(idColumn, targetId)))
+								.where(eq(idColumn, targetId))
 								.execute();
 							const count = getAffectedRowCount(delRes, "consumeOne", {
 								model,
@@ -1194,49 +1159,42 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						.from(table)
 						.where(...clause)
 						.limit(1);
-					// Repeat the guard on the DELETE itself. Under READ COMMITTED,
-					// PostgreSQL re-checks a waiting DELETE's own WHERE against the new
-					// row version, but not an uncorrelated subquery's, so a guard that
-					// lives only in `targetIds` would consume a row a concurrent writer
-					// had just moved out of the guard.
 					const deleted = await db
 						.delete(table)
-						.where(and(...clause, inArray(idColumn, targetIds)))
+						.where(inArray(idColumn, targetIds))
 						.returning();
 					return (deleted[0] as any) ?? null;
 				},
 				async incrementOne({ model, modelKey = model, where, increment, set }) {
 					const table = getSchema(model);
-					const clause = convertWhereClause(where, model, modelKey, true);
+					const clause = convertWhereClause(where, model, modelKey);
 					const idField = getFieldName({ model: modelKey, field: "id" });
 					const idColumn = table[idField];
 
-					// Build `field = COALESCE(field, 0) + delta` for each increment, so a
-					// NULL counter starts from 0, plus the absolute `set` assignments. The
-					// where clause selects and guards the row, but the mutation is pinned
-					// to a single id so a non-unique guard cannot touch more than one row
-					// (single-row contract, like consumeOne). The factory already mapped
-					// the keys to column names; mapping them again could redirect a
-					// column to another field whose name it shares.
+					// Build `field = field + delta` for each increment plus the absolute
+					// `set` assignments. The where clause selects and guards the row, but
+					// the mutation is pinned to a single id so a non-unique guard cannot
+					// touch more than one row (single-row contract, like consumeOne).
 					const assignments: Record<string, unknown> = {};
 					for (const [field, delta] of Object.entries(increment)) {
-						const column = table[field];
+						const columnName = getFieldName({ model: modelKey, field });
+						const column = table[columnName];
 						if (!column) {
 							throw new BetterAuthError(
 								`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 							);
 						}
-						assignments[field] =
-							sql`COALESCE(${column}, 0) + ${sql.param(delta)}`;
+						assignments[columnName] = sql`${column} + ${sql.param(delta)}`;
 					}
 					if (set) {
 						for (const [field, value] of Object.entries(set)) {
-							if (!table[field]) {
+							const columnName = getFieldName({ model: modelKey, field });
+							if (!table[columnName]) {
 								throw new BetterAuthError(
 									`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
 								);
 							}
-							assignments[field] = value;
+							assignments[columnName] = value;
 						}
 					}
 
@@ -1260,7 +1218,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							await tx
 								.update(table)
 								.set(assignments)
-								.where(and(...clause, eq(idColumn, targetId)))
+								.where(eq(idColumn, targetId))
 								.execute();
 							const updated = await tx
 								.select()
