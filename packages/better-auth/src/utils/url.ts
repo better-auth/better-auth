@@ -139,10 +139,12 @@ function validateProxyHeader(header: string, type: "host" | "proto"): boolean {
 	return false;
 }
 
-export function getConfiguredBaseURL(
+export function getBaseURL(
 	url?: string,
 	path?: string,
+	request?: Request,
 	loadEnv?: boolean,
+	trustedProxyHeaders?: boolean | undefined,
 ) {
 	if (url) {
 		return withPath(url, path);
@@ -161,17 +163,6 @@ export function getConfiguredBaseURL(
 			return withPath(fromEnv, path);
 		}
 	}
-}
-
-export function getBaseURL(
-	url?: string,
-	path?: string,
-	request?: Request,
-	loadEnv?: boolean,
-	trustedProxyHeaders?: boolean | undefined,
-) {
-	const configuredBaseURL = getConfiguredBaseURL(url, path, loadEnv);
-	if (configuredBaseURL) return configuredBaseURL;
 
 	const fromRequest = request?.headers.get("x-forwarded-host");
 	const fromRequestProto = request?.headers.get("x-forwarded-proto");

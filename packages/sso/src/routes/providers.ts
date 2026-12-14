@@ -963,9 +963,8 @@ export const updateSSOProvider = (options: SSOOptions) => {
 
 					if (body.oidcConfig) {
 						try {
-							validateOIDCEndpointUrls(
-								body.oidcConfig,
-								(url) => ctx.context.isConfiguredTrustedOrigin?.(url) === true,
+							validateOIDCEndpointUrls(body.oidcConfig, (url) =>
+								ctx.context.isTrustedOrigin(url),
 							);
 						} catch (error) {
 							if (error instanceof DiscoveryError) {

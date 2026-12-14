@@ -72,15 +72,12 @@ export async function discoverOIDCConfig(
 		existingConfig?.discoveryEndpoint ||
 		computeDiscoveryUrl(issuer);
 
-	const isPrivateOriginTrusted =
-		params.isConfiguredTrustedOrigin ?? params.isTrustedOrigin;
-
 	validateDiscoveryUrl(discoveryUrl, params.isTrustedOrigin);
 
 	const discoveryDoc = await fetchDiscoveryDocument(
 		discoveryUrl,
 		timeout,
-		isPrivateOriginTrusted,
+		params.isTrustedOrigin,
 	);
 
 	validateDiscoveryDocument(discoveryDoc, issuer);
@@ -838,7 +835,6 @@ export async function ensureRuntimeDiscovery(
 	config: OIDCConfig,
 	issuer: string,
 	isTrustedOrigin: (url: string) => boolean,
-	isConfiguredTrustedOrigin: (url: string) => boolean = isTrustedOrigin,
 ): Promise<OIDCConfig> {
 	let resolved = config;
 	if (needsRuntimeDiscovery(config)) {
@@ -846,7 +842,6 @@ export async function ensureRuntimeDiscovery(
 			issuer,
 			existingConfig: config,
 			isTrustedOrigin,
-			isConfiguredTrustedOrigin,
 		});
 		resolved = {
 			...config,
@@ -857,9 +852,6 @@ export async function ensureRuntimeDiscovery(
 			jwksEndpoint: hydrated.jwksEndpoint,
 		};
 	}
-	await assertServerFetchedOIDCEndpointsAllowed(
-		resolved,
-		isConfiguredTrustedOrigin,
-	);
+	await assertServerFetchedOIDCEndpointsAllowed(resolved, isTrustedOrigin);
 	return resolved;
 }
