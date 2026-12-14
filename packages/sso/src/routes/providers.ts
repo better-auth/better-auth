@@ -5,7 +5,6 @@ import {
 import type { DBFieldAttribute } from "@better-auth/core/db";
 import { chunkArray, findAllPages } from "@better-auth/core/db/internal";
 import { filterOutputFields } from "@better-auth/core/utils/db";
-import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import type { AuthContext } from "better-auth";
 import {
 	APIError,
@@ -19,7 +18,6 @@ import {
 	mapDiscoveryErrorToAPIError,
 	validateOIDCEndpointUrls,
 } from "../oidc";
-import { readOIDCConfig, serializeOIDCConfig } from "../oidc/client-secret";
 import { computeSSOProviderReference } from "../provider-reference";
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
@@ -977,26 +975,10 @@ export const updateSSOProvider = (options: SSOOptions) => {
 							throw error;
 						}
 
-						const currentOidcConfig = await readOIDCConfig(
-							ctx.context,
-							options,
+						const currentOidcConfig = parseAndValidateConfig<OIDCConfig>(
 							existingProvider.oidcConfig,
-							// A replaced secret is not decrypted, so a provider whose old
-							// secret is unreadable can still be given a new one.
-							{
-								decryptSecret: body.oidcConfig.clientSecret === undefined,
-								providerId,
-							},
-						).catch((error: unknown) => {
-							if (isAPIError(error)) throw error;
-							return null;
-						});
-						if (!currentOidcConfig) {
-							throw new APIError("BAD_REQUEST", {
-								message:
-									"Cannot update OIDC config for a provider that doesn't have OIDC configured",
-							});
-						}
+							"OIDC",
+						);
 
 						const updatedOidcConfig = mergeOIDCConfig(
 							currentOidcConfig,
@@ -1041,11 +1023,7 @@ export const updateSSOProvider = (options: SSOOptions) => {
 							providerIdentityBoundaryChanged = true;
 						}
 
-						updateData.oidcConfig = await serializeOIDCConfig(
-							ctx.context,
-							options,
-							updatedOidcConfig,
-						);
+						updateData.oidcConfig = JSON.stringify(updatedOidcConfig);
 					}
 
 					await guardSSOProviderMutation(

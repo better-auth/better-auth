@@ -15,11 +15,7 @@ import {
 } from "@better-auth/core/oauth2";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
-import type {
-	DBAdapter,
-	DBTransactionAdapter,
-	TokenEndpointAuth,
-} from "better-auth";
+import type { TokenEndpointAuth } from "better-auth";
 import {
 	APIError,
 	addOAuthServerContext,
@@ -55,11 +51,6 @@ import {
 	validateOIDCEndpointUrls,
 	validateOIDCIdToken,
 } from "../oidc";
-import {
-	readOIDCConfig,
-	serializeOIDCConfig,
-	UNREADABLE_CLIENT_SECRET,
-} from "../oidc/client-secret";
 import type { SSOProviderReference } from "../provider-reference";
 import {
 	computeSSOProviderReference,
@@ -662,40 +653,6 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 				}
 			}
 
-			const oidcConfigJSON = buildOIDCConfig();
-			const oidcConfig = oidcConfigJSON
-				? (JSON.parse(oidcConfigJSON) as OIDCConfig)
-				: null;
-			if (oidcConfig) {
-				if (
-					oidcConfig.tokenEndpointAuthentication !== "private_key_jwt" &&
-					!oidcConfig.clientSecret
-				) {
-					throw new APIError("BAD_REQUEST", {
-						message:
-							"clientSecret is required when using client_secret_basic or client_secret_post authentication",
-					});
-				}
-				if (
-					oidcConfig.tokenEndpointAuthentication === "private_key_jwt" &&
-					!options?.resolvePrivateKey &&
-					!options?.defaultSSO?.some(
-						(p: Record<string, unknown>) =>
-							p.providerId === body.providerId &&
-							"privateKey" in p &&
-							p.privateKey,
-					)
-				) {
-					throw new APIError("BAD_REQUEST", {
-						message:
-							"private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO",
-					});
-				}
-			}
-			const storedOIDCConfig = oidcConfig
-				? await serializeOIDCConfig(ctx.context, options, oidcConfig)
-				: null;
-
 			let domainVerificationToken: string | undefined;
 			let domainVerified: boolean | undefined;
 
@@ -735,7 +692,40 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 							domain: body.domain,
 							domainVerified: false,
 							...additionalFields,
-							oidcConfig: storedOIDCConfig,
+							oidcConfig: (() => {
+								const config = buildOIDCConfig();
+								if (config) {
+									const parsed = JSON.parse(config) as {
+										tokenEndpointAuthentication?: string;
+										clientSecret?: string;
+									};
+									if (
+										parsed.tokenEndpointAuthentication !== "private_key_jwt" &&
+										!parsed.clientSecret
+									) {
+										throw new APIError("BAD_REQUEST", {
+											message:
+												"clientSecret is required when using client_secret_basic or client_secret_post authentication",
+										});
+									}
+									if (
+										parsed.tokenEndpointAuthentication === "private_key_jwt" &&
+										!options?.resolvePrivateKey &&
+										!options?.defaultSSO?.some(
+											(p: Record<string, unknown>) =>
+												p.providerId === body.providerId &&
+												"privateKey" in p &&
+												p.privateKey,
+										)
+									) {
+										throw new APIError("BAD_REQUEST", {
+											message:
+												"private_key_jwt authentication requires either a resolvePrivateKey callback or a privateKey in defaultSSO",
+										});
+									}
+								}
+								return config;
+							})(),
 							samlConfig: body.samlConfig
 								? JSON.stringify({
 										issuer: body.issuer,
@@ -811,7 +801,9 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 					provider as unknown as Record<string, unknown>,
 					options,
 				),
-				oidcConfig,
+				oidcConfig: safeJsonParse<OIDCConfig>(
+					provider.oidcConfig as unknown as string,
+				),
 				samlConfig: safeJsonParse<SAMLConfig>(
 					provider.samlConfig as unknown as string,
 				),
@@ -1093,15 +1085,15 @@ export const signInSSO = (options?: SSOOptions) => {
 				Boolean("domainVerified" in candidate && candidate.domainVerified);
 			// Try to find provider in database
 			if (!provider) {
-				const parseProvider = async (res: SSOProvider<SSOOptions> | null) => {
+				const parseProvider = (res: SSOProvider<SSOOptions> | null) => {
 					if (!res) return null;
 					return {
 						...res,
-						// The authorization URL does not need the client secret.
-						oidcConfig:
-							(await readOIDCConfig(ctx.context, options, res.oidcConfig, {
-								decryptSecret: false,
-							})) || undefined,
+						oidcConfig: res.oidcConfig
+							? safeJsonParse<OIDCConfig>(
+									res.oidcConfig as unknown as string,
+								) || undefined
+							: undefined,
 						samlConfig: res.samlConfig
 							? safeJsonParse<SAMLConfig>(
 									res.samlConfig as unknown as string,
@@ -1112,7 +1104,7 @@ export const signInSSO = (options?: SSOOptions) => {
 
 				if (providerId || orgId) {
 					// Exact match for providerId or orgId
-					provider = await parseProvider(
+					provider = parseProvider(
 						await ctx.context.adapter.findOne<SSOProvider<SSOOptions>>({
 							model: "ssoProvider",
 							where: [
@@ -1145,7 +1137,7 @@ export const signInSSO = (options?: SSOOptions) => {
 						}
 					}
 					if (exactMatch && isUsable(exactMatch)) {
-						provider = await parseProvider(exactMatch);
+						provider = parseProvider(exactMatch);
 					} else {
 						// Search all providers for a comma-separated or parent domain
 						// match. An unverified match only reports why sign-in failed, so
@@ -1158,7 +1150,7 @@ export const signInSSO = (options?: SSOOptions) => {
 						const matches = allProviders.filter((p) =>
 							domainMatches(domain, p.domain),
 						);
-						provider = await parseProvider(
+						provider = parseProvider(
 							matches.find(isUsable) ?? exactMatch ?? matches[0] ?? null,
 						);
 					}
@@ -1421,17 +1413,7 @@ async function handleOIDCCallback(
 			error_description || (error ? error : "authorization_code_not_found"),
 		);
 	}
-	let provider: SSOProvider<SSOOptions> | null;
-	try {
-		provider = await resolveOIDCProvider(ctx, options, providerId, {
-			decryptSecret: true,
-		});
-	} catch (error) {
-		if (isAPIError(error) && error.body?.code === UNREADABLE_CLIENT_SECRET) {
-			return redirectOIDCError("server_error", "client_secret_unreadable");
-		}
-		throw error;
-	}
+	const provider = await resolveOIDCProvider(ctx, options, providerId);
 	if (!provider) {
 		return redirectOIDCError("invalid_provider", "provider not found");
 	}
@@ -1815,16 +1797,11 @@ async function handleOIDCCallback(
 			ctx.context.adapter,
 			async () => {
 				await lockSSOProviderForAccountLink(ctx, provider);
-				// Only the provider reference is compared here, and it excludes the
-				// client secret, so the secret is not decrypted inside the transaction.
 				const currentProvider = await resolveOIDCProvider(
 					ctx,
 					options,
 					providerId,
-					{
-						adapter: await getCurrentAdapter(ctx.context.adapter),
-						decryptSecret: false,
-					},
+					await getCurrentAdapter(ctx.context.adapter),
 				);
 				if (
 					!currentProvider ||
@@ -2004,21 +1981,12 @@ const callbackSSOEndpointConfig = {
  * Resolves an SSO provider by `providerId`, first checking `options.defaultSSO`
  * and falling back to the `ssoProvider` table. Returns `null` when no match is
  * found so the caller can decide how to react (redirect, silently skip, etc.).
- * With `decryptSecret`, the client secret is decrypted only for the token
- * request: a `private_key_jwt` request never sends it, so a secret kept from an
- * earlier method cannot block sign-in.
  */
 async function resolveOIDCProvider(
 	ctx: any,
 	options: SSOOptions | undefined,
 	providerId: string,
-	{
-		adapter = ctx.context.adapter,
-		decryptSecret,
-	}: {
-		adapter?: DBAdapter | DBTransactionAdapter;
-		decryptSecret: boolean;
-	},
+	adapter = ctx.context.adapter,
 ): Promise<SSOProvider<SSOOptions> | null> {
 	const matchingDefault = options?.defaultSSO?.find(
 		(defaultProvider) => defaultProvider.providerId === providerId,
@@ -2031,22 +1999,18 @@ async function resolveOIDCProvider(
 			...(options?.domainVerification?.enabled ? { domainVerified: true } : {}),
 		} as SSOProvider<SSOOptions>;
 	}
-	const res = await adapter.findOne<{ oidcConfig: string }>({
-		model: "ssoProvider",
-		where: [{ field: "providerId", value: providerId }],
-	});
-	if (!res) return null;
-	const stored = safeJsonParse<OIDCConfig>(res.oidcConfig);
-	return {
-		...res,
-		oidcConfig:
-			(await readOIDCConfig(ctx.context, options, stored, {
-				decryptSecret:
-					decryptSecret &&
-					stored?.tokenEndpointAuthentication !== "private_key_jwt",
-				providerId,
-			})) || undefined,
-	} as unknown as SSOProvider<SSOOptions>;
+	return adapter
+		.findOne({
+			model: "ssoProvider",
+			where: [{ field: "providerId", value: providerId }],
+		})
+		.then((res: { oidcConfig: string } | null) => {
+			if (!res) return null;
+			return {
+				...res,
+				oidcConfig: safeJsonParse<OIDCConfig>(res.oidcConfig) || undefined,
+			} as SSOProvider<SSOOptions>;
+		});
 }
 
 /**
@@ -2059,9 +2023,7 @@ async function bounceIfIdpInitiated(
 	options: SSOOptions | undefined,
 	providerId: string,
 ) {
-	const provider = await resolveOIDCProvider(ctx, options, providerId, {
-		decryptSecret: false,
-	});
+	const provider = await resolveOIDCProvider(ctx, options, providerId);
 	if (!provider?.oidcConfig?.allowIdpInitiated) return;
 
 	let config = provider.oidcConfig;
