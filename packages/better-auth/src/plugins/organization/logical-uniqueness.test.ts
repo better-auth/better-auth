@@ -1181,6 +1181,211 @@ describe("organization membership logical uniqueness", () => {
 		expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
 	});
 
+	it("cleans up invitation claim, acquired team seat, and active selection when post-commit reconcile rejects acceptInvitation inside an outer transaction", async () => {
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				database: memoryAdapter(emptyStore("team", "teamMember"), {
+					debugLogs: false,
+				}),
+				databaseHooks: verifyNewUsers,
+				plugins: [
+					organization({
+						membershipLimit: async () => 2,
+						teams: { enabled: true, maximumMembersPerTeam: 2 },
+						async sendInvitationEmail() {},
+					}),
+				],
+			});
+		const { headers: ownerHeaders, user: owner } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Outer Tx Limit Org", slug: "outer-tx-limit-org" },
+		});
+		const team = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Outer Tx Team", organizationId: org!.id },
+		});
+		const preExistingSeat = await seedPreExistingTeamSeat(
+			db,
+			team.id,
+			owner.id,
+		);
+		const inviteeEmail = "outer-tx-invitee@example.com";
+		const { user: invitee } = await auth.api.signUpEmail({
+			body: {
+				email: inviteeEmail,
+				password: "password123",
+				name: "Outer Tx Invitee",
+			},
+		});
+		const { user: competitor } = await auth.api.signUpEmail({
+			body: {
+				email: "outer-tx-competitor@example.com",
+				password: "password123",
+				name: "Outer Tx Competitor",
+			},
+		});
+		const { headers: inviteeHeaders } = await signInWithUser(
+			inviteeEmail,
+			"password123",
+		);
+		const priorOrg = await auth.api.createOrganization({
+			headers: inviteeHeaders,
+			body: { name: "Prior Org", slug: "prior-org" },
+		});
+		const priorTeam = await auth.api.createTeam({
+			headers: inviteeHeaders,
+			body: { name: "Prior Team", organizationId: priorOrg!.id },
+		});
+		await auth.api.addTeamMember({
+			headers: inviteeHeaders,
+			body: {
+				teamId: priorTeam.id,
+				userId: invitee.id,
+				organizationId: priorOrg!.id,
+			},
+		});
+		await auth.api.setActiveOrganization({
+			headers: inviteeHeaders,
+			body: { organizationId: priorOrg!.id },
+		});
+		await auth.api.setActiveTeam({
+			headers: inviteeHeaders,
+			body: { teamId: priorTeam.id },
+		});
+		const invitation = await auth.api.createInvitation({
+			headers: ownerHeaders,
+			body: {
+				email: inviteeEmail,
+				role: "member",
+				organizationId: org!.id,
+				teamId: team.id,
+			},
+		});
+
+		const ctx = await auth.$context;
+		const accepted = Promise.withResolvers<void>();
+		const commit = Promise.withResolvers<void>();
+		const txPromise = runWithTransaction(ctx.adapter, async () => {
+			await auth.api.acceptInvitation({
+				headers: inviteeHeaders,
+				body: { invitationId: invitation.id },
+			});
+			accepted.resolve();
+			await commit.promise;
+		});
+		await accepted.promise;
+
+		await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: competitor.id,
+				role: "member",
+			},
+		});
+		commit.resolve();
+
+		await expect(txPromise).rejects.toMatchObject(orgLimitReached);
+
+		expect(await findMemberRows(db, org!.id, invitee.id)).toEqual([]);
+		expect(await findMemberRows(db, org!.id, competitor.id)).toHaveLength(1);
+		expect(await findTeamMemberRows(db, team.id, invitee.id)).toEqual([]);
+		expect(
+			(await findTeamMemberRows(db, team.id, owner.id)).map((r) => r.id),
+		).toEqual([preExistingSeat.id]);
+		expect(await findTeamMemberCount(db, team.id)).toBe(1);
+		expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
+		const currentSession = await auth.api.getSession({
+			headers: inviteeHeaders,
+		});
+		expect(currentSession?.session.activeOrganizationId).toBe(priorOrg!.id);
+		expect(
+			(currentSession?.session as { activeTeamId?: string | null })
+				?.activeTeamId,
+		).toBe(priorTeam.id);
+
+		// A second attempt commits while a concurrent session switch clears active
+		// selection right before post-commit rollback; cleanup must not clobber it.
+		const competitor2 = (
+			await auth.api.signUpEmail({
+				body: {
+					email: "outer-tx-competitor2@example.com",
+					password: "password123",
+					name: "Outer Tx Competitor 2",
+				},
+			})
+		).user;
+		await auth.api.setActiveOrganization({
+			headers: inviteeHeaders,
+			body: { organizationId: priorOrg!.id },
+		});
+		await auth.api.setActiveTeam({
+			headers: inviteeHeaders,
+			body: { teamId: priorTeam.id },
+		});
+		await auth.api.removeMember({
+			headers: ownerHeaders,
+			body: {
+				memberIdOrEmail: competitor.email,
+				organizationId: org!.id,
+			},
+		});
+		const retryAccepted = Promise.withResolvers<void>();
+		const retryCommit = Promise.withResolvers<void>();
+		const retryPromise = runWithTransaction(ctx.adapter, async () => {
+			await auth.api.acceptInvitation({
+				headers: inviteeHeaders,
+				body: { invitationId: invitation.id },
+			});
+			retryAccepted.resolve();
+			await retryCommit.promise;
+		});
+		await retryAccepted.promise;
+		await auth.api.addMember({
+			body: {
+				organizationId: org!.id,
+				userId: competitor2.id,
+				role: "member",
+			},
+		});
+		const originalDeleteMany = ctx.adapter.deleteMany.bind(ctx.adapter);
+		let switchedSession = false;
+		const sessionSwitchSpy = vi
+			.spyOn(ctx.adapter, "deleteMany")
+			.mockImplementation(async (query) => {
+				const deleted = await originalDeleteMany(query);
+				if (query.model === "member" && !switchedSession) {
+					switchedSession = true;
+					await auth.api.setActiveTeam({
+						headers: inviteeHeaders,
+						body: { teamId: null },
+					});
+					await auth.api.setActiveOrganization({
+						headers: inviteeHeaders,
+						body: { organizationId: null },
+					});
+				}
+				return deleted;
+			});
+		retryCommit.resolve();
+		try {
+			await expect(retryPromise).rejects.toMatchObject(orgLimitReached);
+		} finally {
+			sessionSwitchSpy.mockRestore();
+		}
+		expect(switchedSession).toBe(true);
+		const afterConcurrentSwitch = await auth.api.getSession({
+			headers: inviteeHeaders,
+		});
+		expect(afterConcurrentSwitch?.session.activeOrganizationId).toBeNull();
+		expect(
+			(afterConcurrentSwitch?.session as { activeTeamId?: string | null })
+				?.activeTeamId,
+		).toBeNull();
+		expect(await findInvitationStatus(db, invitation.id)).toBe("pending");
+		expect(await findTeamMemberCount(db, team.id)).toBe(1);
+	});
+
 	it("resolves repeated invitation team IDs once on acceptInvitation without relaxing empty segment validation", async () => {
 		const limitCalls: string[] = [];
 		const { auth, signInWithTestUser, signInWithUser, db } =

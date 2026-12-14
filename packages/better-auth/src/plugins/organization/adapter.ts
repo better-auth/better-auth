@@ -800,6 +800,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				Record<string, any>,
 			constraints?: {
 				maxMembers?: number | undefined;
+				onAfterCommitRejection?: (
+					targetAdapter: DBTransactionAdapter,
+				) => Promise<void>;
 			},
 		) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
@@ -863,7 +866,8 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					? Math.max(0, constraints.maxMembers)
 					: undefined;
 			const reconcile = async (
-				targetAdapter: Pick<DBAdapter, "findMany" | "deleteMany" | "count">,
+				targetAdapter: DBTransactionAdapter,
+				afterCommit = false,
 			) => {
 				if (
 					await hasOtherRow(targetAdapter, {
@@ -877,6 +881,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 						organizationId: member.organizationId,
 						userId: member.userId,
 					});
+					if (afterCommit) {
+						await constraints?.onAfterCommitRejection?.(targetAdapter);
+					}
 					throw APIError.from(
 						"BAD_REQUEST",
 						ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
@@ -893,6 +900,9 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 							organizationId: member.organizationId,
 							userId: member.userId,
 						});
+						if (afterCommit) {
+							await constraints?.onAfterCommitRejection?.(targetAdapter);
+						}
 						throw APIError.from(
 							"FORBIDDEN",
 							ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED,
@@ -904,7 +914,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 			if (adapter !== baseAdapter) {
 				await queueAfterTransactionHook(
 					async () => {
-						await reconcile(baseAdapter);
+						await reconcile(baseAdapter, true);
 					},
 					{
 						onError: (error) => {

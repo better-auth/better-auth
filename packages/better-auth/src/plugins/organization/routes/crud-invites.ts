@@ -4,6 +4,7 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
@@ -844,13 +845,146 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 
 				let acquiredTeams: Array<{ teamId: string; teamMemberId: string }> = [];
 				let createdMemberId: string | undefined;
+				let rollbackCompleted = false;
 				const previousActiveOrganizationId =
 					session.session.activeOrganizationId ?? null;
 				const previousActiveTeamId =
 					(session.session as { activeTeamId?: string | null }).activeTeamId ??
 					null;
+				const assignedActiveTeamId =
+					teamIds.length === 1 ? teamIds[0]! : undefined;
 				let activeTeamUpdated = false;
 				let activeOrgUpdated = false;
+				const rollbackAcceptance = async (rollbackOptions?: {
+					targetAdapter?: DBTransactionAdapter;
+					afterCommit?: boolean;
+				}) => {
+					if (rollbackCompleted) {
+						return;
+					}
+					rollbackCompleted = true;
+					const afterCommit = rollbackOptions?.afterCommit === true;
+					let latestSession:
+						| {
+								activeOrganizationId?: string | null;
+								activeTeamId?: string | null;
+						  }
+						| undefined;
+					if (afterCommit && (activeTeamUpdated || activeOrgUpdated)) {
+						try {
+							latestSession = (
+								await ctx.context.internalAdapter.findSession(
+									session.session.token,
+								)
+							)?.session as
+								| {
+										activeOrganizationId?: string | null;
+										activeTeamId?: string | null;
+								  }
+								| undefined;
+						} catch {}
+					}
+					if (
+						activeTeamUpdated &&
+						(!afterCommit ||
+							latestSession?.activeTeamId === assignedActiveTeamId)
+					) {
+						try {
+							await adapter.setActiveTeam(
+								session.session.token,
+								previousActiveTeamId,
+								ctx,
+							);
+						} catch {}
+					}
+					if (
+						activeOrgUpdated &&
+						(!afterCommit ||
+							latestSession?.activeOrganizationId === acceptedI.organizationId)
+					) {
+						try {
+							await adapter.setActiveOrganization(
+								session.session.token,
+								previousActiveOrganizationId,
+								ctx,
+							);
+						} catch {}
+					}
+					if (acquiredTeams.length > 0) {
+						try {
+							const currentAdapter =
+								rollbackOptions?.targetAdapter ??
+								(await getCurrentAdapter(ctx.context.adapter));
+							for (const { teamId, teamMemberId } of acquiredTeams) {
+								try {
+									await removeTeamMemberById(currentAdapter, {
+										teamMemberId,
+										teamId,
+										userId: session.user.id,
+									});
+								} catch (cleanupError) {
+									ctx.context.logger.error(
+										"Failed to clean up acquired team seat after acceptInvitation failure",
+										{
+											teamId,
+											teamMemberId,
+											userId: session.user.id,
+											error: cleanupError,
+										},
+									);
+								}
+							}
+						} catch (cleanupError) {
+							ctx.context.logger.error(
+								"Failed to resolve adapter for team seat cleanup after acceptInvitation failure",
+								{
+									userId: session.user.id,
+									error: cleanupError,
+								},
+							);
+						}
+					}
+					if (!afterCommit && createdMemberId) {
+						try {
+							const currentAdapter =
+								rollbackOptions?.targetAdapter ??
+								(await getCurrentAdapter(ctx.context.adapter));
+							await deleteMemberById(currentAdapter, {
+								memberId: createdMemberId,
+								organizationId: acceptedI.organizationId,
+								userId: session.user.id,
+							});
+						} catch (cleanupError) {
+							ctx.context.logger.error(
+								"Failed to clean up created member after acceptInvitation failure",
+								{
+									memberId: createdMemberId,
+									organizationId: acceptedI.organizationId,
+									userId: session.user.id,
+									error: cleanupError,
+								},
+							);
+						}
+					}
+					if (afterCommit) {
+						try {
+							await adapter.updateInvitation({
+								invitationId: ctx.body.invitationId,
+								status: "pending",
+								fromStatus: "accepted",
+							});
+						} catch (cleanupError) {
+							ctx.context.logger.error(
+								"Failed to revert invitation status after post-commit acceptInvitation failure",
+								{
+									invitationId: ctx.body.invitationId,
+									userId: session.user.id,
+									error: cleanupError,
+								},
+							);
+						}
+					}
+				};
 				try {
 					// Complete team admission before creating the organization member so
 					// concurrent requests never observe membership while team capacity can
@@ -904,7 +1038,11 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							role: parseRoles(acceptedI.role),
 							createdAt: new Date(),
 						},
-						{ maxMembers: limit },
+						{
+							maxMembers: limit,
+							onAfterCommitRejection: (targetAdapter) =>
+								rollbackAcceptance({ targetAdapter, afterCommit: true }),
+						},
 					);
 					createdMemberId = createdMember.id;
 
@@ -937,80 +1075,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 
 					return createdMember;
 				} catch (error) {
-					if (activeTeamUpdated) {
-						try {
-							await adapter.setActiveTeam(
-								session.session.token,
-								previousActiveTeamId,
-								ctx,
-							);
-						} catch {}
-					}
-					if (activeOrgUpdated) {
-						try {
-							await adapter.setActiveOrganization(
-								session.session.token,
-								previousActiveOrganizationId,
-								ctx,
-							);
-						} catch {}
-					}
-					if (acquiredTeams.length > 0) {
-						try {
-							const currentAdapter = await getCurrentAdapter(
-								ctx.context.adapter,
-							);
-							for (const { teamId, teamMemberId } of acquiredTeams) {
-								try {
-									await removeTeamMemberById(currentAdapter, {
-										teamMemberId,
-										teamId,
-										userId: session.user.id,
-									});
-								} catch (cleanupError) {
-									ctx.context.logger.error(
-										"Failed to clean up acquired team seat after acceptInvitation failure",
-										{
-											teamId,
-											teamMemberId,
-											userId: session.user.id,
-											error: cleanupError,
-										},
-									);
-								}
-							}
-						} catch (cleanupError) {
-							ctx.context.logger.error(
-								"Failed to resolve adapter for team seat cleanup after acceptInvitation failure",
-								{
-									userId: session.user.id,
-									error: cleanupError,
-								},
-							);
-						}
-					}
-					if (createdMemberId) {
-						try {
-							const currentAdapter = await getCurrentAdapter(
-								ctx.context.adapter,
-							);
-							await deleteMemberById(currentAdapter, {
-								memberId: createdMemberId,
-								organizationId: acceptedI.organizationId,
-								userId: session.user.id,
-							});
-						} catch (cleanupError) {
-							ctx.context.logger.error(
-								"Failed to clean up created member after acceptInvitation failure",
-								{
-									memberId: createdMemberId,
-									organizationId: acceptedI.organizationId,
-									userId: session.user.id,
-									error: cleanupError,
-								},
-							);
-						}
-					}
+					await rollbackAcceptance();
 					throw error;
 				}
 			})().catch(async (error) => {
