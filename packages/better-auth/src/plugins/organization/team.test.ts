@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createAuthClient } from "../../client";
 import { setCookieToHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
@@ -1845,6 +1845,293 @@ describe("invitation team ids are scoped to the invited organization", async () 
 		expect(otherOrgTeamMembers.some((m) => m.userId === inviteeUserId)).toBe(
 			false,
 		);
+	});
+});
+
+describe("addMember team capacity", () => {
+	const teamLimitReached = {
+		status: "FORBIDDEN",
+		body: { code: ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED.code },
+	};
+
+	it.each([
+		{
+			label: "missing session with functional team limit",
+			maximumMembersPerTeam: async () => 1,
+			seedOwnerInTeam: false,
+			expectedError: { status: "UNAUTHORIZED" },
+		},
+		{
+			label: "zero numeric team limit",
+			maximumMembersPerTeam: 0,
+			seedOwnerInTeam: false,
+			expectedError: teamLimitReached,
+		},
+		{
+			label: "already-full numeric team limit",
+			maximumMembersPerTeam: 1,
+			seedOwnerInTeam: true,
+			expectedError: teamLimitReached,
+		},
+	])(
+		"rejects addMember before inserting a member for $label",
+		async ({ maximumMembersPerTeam, seedOwnerInTeam, expectedError }) => {
+			const { auth, signInWithTestUser, db } = await getTestInstance({
+				plugins: [
+					organization({ teams: { enabled: true, maximumMembersPerTeam } }),
+				],
+			});
+			const { headers, user: owner } = await signInWithTestUser();
+			const org = await auth.api.createOrganization({
+				headers,
+				body: { name: "Team Limit Org", slug: "team-limit-org" },
+			});
+			const team = await auth.api.createTeam({
+				headers,
+				body: { name: "Limited Team", organizationId: org!.id },
+			});
+			if (seedOwnerInTeam) {
+				await auth.api.addTeamMember({
+					headers,
+					body: {
+						teamId: team.id,
+						userId: owner.id,
+						organizationId: org!.id,
+					},
+				});
+			}
+			const { user: target } = await auth.api.signUpEmail({
+				body: {
+					email: "new-member@example.com",
+					password: "password123",
+					name: "New Member",
+				},
+			});
+			const ctx = await auth.$context;
+			const createSpy = vi.spyOn(ctx.adapter, "create");
+			try {
+				await expect(
+					auth.api.addMember({
+						body: {
+							organizationId: org!.id,
+							userId: target.id,
+							role: "member",
+							teamId: team.id,
+						},
+					}),
+				).rejects.toMatchObject(expectedError);
+				expect(
+					createSpy.mock.calls.filter(([args]) => args.model === "member"),
+				).toHaveLength(0);
+			} finally {
+				createSpy.mockRestore();
+			}
+			expect(
+				await db.count({
+					model: "member",
+					where: [{ field: "userId", value: target.id }],
+				}),
+			).toBe(0);
+			expect(
+				await db.count({
+					model: "teamMember",
+					where: [{ field: "userId", value: target.id }],
+				}),
+			).toBe(0);
+		},
+	);
+
+	it.each([
+		{ otherAdd: "same team", sameUser: true, withTeam: true },
+		{ otherAdd: "organization only", sameUser: true, withTeam: false },
+		{ otherAdd: "last available place", sameUser: false, withTeam: false },
+	])(
+		"rechecks membership after the team limit callback when another add completes ($otherAdd)",
+		async ({ sameUser, withTeam }) => {
+			const maximumMembersPerTeam = vi.fn(async () => 2);
+			const { auth, db, signInWithTestUser } = await getTestInstance({
+				plugins: [
+					organization({
+						membershipLimit: 2,
+						teams: { enabled: true, maximumMembersPerTeam },
+					}),
+				],
+			});
+			const { headers } = await signInWithTestUser();
+			const org = await auth.api.createOrganization({
+				headers,
+				body: { name: "Team Limit", slug: "team-limit" },
+			});
+			const organizationId = org!.id;
+			const team = await auth.api.createTeam({
+				headers,
+				body: { name: "Engineering", organizationId },
+			});
+			const signUp = async (email: string) =>
+				(
+					await auth.api.signUpEmail({
+						body: { email, name: "Member", password: "password123" },
+					})
+				).user.id;
+			const userId = await signUp("member@example.com");
+			const otherUserId = sameUser ? userId : await signUp("other@example.com");
+			maximumMembersPerTeam.mockImplementationOnce(async () => {
+				await auth.api.addMember({
+					headers,
+					body: {
+						organizationId,
+						userId: otherUserId,
+						role: "admin",
+						...(withTeam && { teamId: team.id }),
+					},
+				});
+				return 2;
+			});
+
+			await expect(
+				auth.api.addMember({
+					headers,
+					body: { organizationId, userId, role: "member", teamId: team.id },
+				}),
+			).rejects.toMatchObject({
+				body: {
+					code: sameUser
+						? "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION"
+						: "ORGANIZATION_MEMBERSHIP_LIMIT_REACHED",
+				},
+			});
+			const members = await db.findMany<{ userId: string; role: string }>({
+				model: "member",
+				where: [{ field: "organizationId", value: organizationId }],
+			});
+			expect(members).toHaveLength(2);
+			expect(members).toContainEqual(
+				expect.objectContaining({ userId: otherUserId, role: "admin" }),
+			);
+			expect(
+				await db.count({
+					model: "teamMember",
+					where: [{ field: "teamId", value: team.id }],
+				}),
+			).toBe(withTeam ? 1 : 0);
+		},
+	);
+
+	it("checks the team limit once before the new member can list members", async () => {
+		let limitCalls = 0;
+		let afterAddMemberCount = 0;
+		let orgId = "";
+		let targetHeaders!: Headers;
+
+		const { auth, signInWithTestUser, signInWithUser, db } =
+			await getTestInstance({
+				plugins: [
+					organization({
+						schema: {
+							member: {
+								additionalFields: {
+									department: { type: "string", required: false },
+								},
+							},
+						},
+						teams: {
+							enabled: true,
+							maximumMembersPerTeam: async ({ organizationId }) => {
+								if (organizationId === orgId && targetHeaders) {
+									limitCalls++;
+									await expect(
+										auth.api.listMembers({
+											headers: targetHeaders,
+											query: { organizationId },
+										}),
+									).rejects.toMatchObject({ status: "FORBIDDEN" });
+								}
+								return 1;
+							},
+						},
+						organizationHooks: {
+							afterAddMember: async () => {
+								afterAddMemberCount++;
+							},
+						},
+					}),
+				],
+			});
+
+		const { headers: ownerHeaders, user: owner } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers: ownerHeaders,
+			body: { name: "Team Capacity", slug: "team-capacity" },
+		});
+		orgId = org!.id;
+		const fullTeam = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Full Team", organizationId: orgId },
+		});
+		await auth.api.addTeamMember({
+			headers: ownerHeaders,
+			body: { teamId: fullTeam.id, userId: owner.id, organizationId: orgId },
+		});
+		const openTeam = await auth.api.createTeam({
+			headers: ownerHeaders,
+			body: { name: "Open Team", organizationId: orgId },
+		});
+		const { user: target } = await auth.api.signUpEmail({
+			body: {
+				email: "addmember-target@example.com",
+				password: "password123",
+				name: "Target",
+			},
+		});
+		targetHeaders = (
+			await signInWithUser("addmember-target@example.com", "password123")
+		).headers;
+
+		limitCalls = 0;
+		afterAddMemberCount = 0;
+		await expect(
+			auth.api.addMember({
+				headers: ownerHeaders,
+				body: {
+					organizationId: orgId,
+					userId: target.id,
+					role: "member",
+					teamId: fullTeam.id,
+				},
+			}),
+		).rejects.toMatchObject(teamLimitReached);
+		expect(limitCalls).toBe(1);
+		expect(afterAddMemberCount).toBe(0);
+		expect(
+			await db.count({
+				model: "member",
+				where: [{ field: "userId", value: target.id }],
+			}),
+		).toBe(0);
+
+		limitCalls = 0;
+		const added = await auth.api.addMember({
+			headers: ownerHeaders,
+			body: {
+				organizationId: orgId,
+				userId: target.id,
+				role: "member",
+				teamId: openTeam.id,
+				department: "engineering",
+			},
+		});
+		expect(limitCalls).toBe(1);
+		expect((added as { department?: string }).department).toBe("engineering");
+		expect(afterAddMemberCount).toBe(1);
+		expect(
+			await db.count({
+				model: "teamMember",
+				where: [
+					{ field: "teamId", value: openTeam.id },
+					{ field: "userId", value: target.id },
+				],
+			}),
+		).toBe(1);
 	});
 });
 

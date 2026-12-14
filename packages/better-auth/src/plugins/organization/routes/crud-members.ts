@@ -110,17 +110,20 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.USER_NOT_FOUND);
 			}
 
-			const alreadyMember = await adapter.findMemberByEmail({
-				email: user.email,
-				organizationId: orgId,
-			});
+			const ensureNotMember = async () => {
+				const alreadyMember = await adapter.findMemberByEmail({
+					email: user.email,
+					organizationId: orgId,
+				});
 
-			if (alreadyMember) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
-				);
-			}
+				if (alreadyMember) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION,
+					);
+				}
+			};
+			await ensureNotMember();
 
 			if (teamId) {
 				const team = await adapter.findTeamById({
@@ -151,12 +154,15 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 					? membershipLimit
 					: await membershipLimit(user, organization);
 
-			if (count >= limit) {
-				throw APIError.from(
-					"FORBIDDEN",
-					ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED,
-				);
-			}
+			const checkMembershipLimit = (memberCount: number) => {
+				if (memberCount >= limit) {
+					throw APIError.from(
+						"FORBIDDEN",
+						ORGANIZATION_ERROR_CODES.ORGANIZATION_MEMBERSHIP_LIMIT_REACHED,
+					);
+				}
+			};
+			checkMembershipLimit(count);
 
 			const {
 				role: _,
@@ -193,32 +199,52 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 				}
 			}
 
+			let maximumMembersPerTeam: number | undefined;
+			const teamLimit = ctx.context.orgOptions.teams?.maximumMembersPerTeam;
+			if (teamId && teamLimit !== undefined) {
+				if (typeof teamLimit === "function") {
+					if (!session) {
+						throw APIError.fromStatus("UNAUTHORIZED");
+					}
+					maximumMembersPerTeam = await teamLimit({
+						teamId,
+						session: {
+							user: session.user,
+							session: session.session,
+						},
+						organizationId: orgId,
+					});
+				} else {
+					maximumMembersPerTeam = teamLimit;
+				}
+				const existingTeamMember = await adapter.findTeamMember({
+					teamId,
+					userId: user.id,
+				});
+				if (!existingTeamMember) {
+					const teamMemberCount = await adapter.countTeamMembers({ teamId });
+					if (teamMemberCount >= maximumMembersPerTeam) {
+						throw APIError.from(
+							"FORBIDDEN",
+							ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
+						);
+					}
+				}
+				if (typeof teamLimit === "function") {
+					// Another add can finish while the application resolves the team limit.
+					const currentCount = await adapter.countMembers({
+						organizationId: orgId,
+					});
+					await ensureNotMember();
+					checkMembershipLimit(currentCount);
+				}
+			}
+
 			const createdMember = await adapter.createMember(memberData);
 
 			if (teamId) {
 				try {
-					if (
-						typeof ctx.context.orgOptions.teams?.maximumMembersPerTeam !==
-						"undefined"
-					) {
-						const configuredMaximumMembersPerTeam =
-							ctx.context.orgOptions.teams.maximumMembersPerTeam;
-						let maximumMembersPerTeam: number;
-						if (typeof configuredMaximumMembersPerTeam === "function") {
-							if (!session) {
-								throw APIError.fromStatus("UNAUTHORIZED");
-							}
-							maximumMembersPerTeam = await configuredMaximumMembersPerTeam({
-								teamId,
-								session: {
-									user: session.user,
-									session: session.session,
-								},
-								organizationId: orgId,
-							});
-						} else {
-							maximumMembersPerTeam = configuredMaximumMembersPerTeam;
-						}
+					if (maximumMembersPerTeam !== undefined) {
 						const result = await adapter.addTeamMemberWithLimit({
 							userId: user.id,
 							teamId,
