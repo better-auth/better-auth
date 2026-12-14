@@ -56,7 +56,9 @@ export interface RequestState<T> {
 /**
  * Defines a request-scoped state with lazy initialization.
  *
- * @param initFn - A function that initializes the state. It is called the first time `get()` is invoked within each request context, and only once per context.
+ * @param initFn - Initializes the state on the first `get()` in a request.
+ * Concurrent reads share the same initialization. If it fails, the next
+ * `get()` retries unless `set()` has supplied a value.
  * @returns A RequestState object with `get` and `set` methods, and a unique `ref` for debugging.
  *
  * @example
