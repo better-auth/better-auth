@@ -605,7 +605,7 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/uziiuzair.png",
 		},
 	},
-  {
+	{
 		name: "better-auth-nitro-ui",
 		url: "https://github.com/rohanskalkat/better-auth-nitro-ui",
 		description:
