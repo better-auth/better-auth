@@ -955,9 +955,7 @@ describe("session storage", async () => {
 			expect(res.data?.status).toBe(true);
 			const response = await client.listSessions();
 			expect(response.data).toBe(null);
-			expect([...store.keys()]).toEqual([
-				`revoked-session-${session.data!.session.token}`,
-			]);
+			expect(store.size).toBe(0);
 		});
 	});
 

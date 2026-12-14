@@ -159,11 +159,12 @@ export interface InternalAdapter<
 		storageOptions?:
 			| {
 					/**
-					 * Inside a transaction, the secondary-storage copy is always
-					 * published after commit, so a rollback can't leave it cached.
-					 * This option also makes a failed copy non-fatal when the
-					 * database can serve the session (`storeSessionInDatabase` on
-					 * and `preserveSessionInDatabase` off).
+					 * Write the secondary-storage copy only after the current
+					 * transaction commits, so a rollback can't leave it cached.
+					 * Ignored when secondary storage is the session store
+					 * (`storeSessionInDatabase` off or `preserveSessionInDatabase`
+					 * on): the write then stays inside the transaction so a failure
+					 * rolls it back.
 					 */
 					deferSecondaryStorageWrites?: boolean | undefined;
 			  }
