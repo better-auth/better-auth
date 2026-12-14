@@ -168,7 +168,7 @@ export async function linkOAuthAccount(
 				providerId: account.providerId,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
-				idToken: await setTokenUtil(account.idToken, c.context),
+				idToken: account.idToken,
 				accessTokenExpiresAt: account.accessTokenExpiresAt,
 				refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 				scope: mergedScope || undefined,
@@ -185,7 +185,6 @@ export async function linkOAuthAccount(
 			...account,
 			accessToken: await setTokenUtil(account.accessToken, c.context),
 			refreshToken: await setTokenUtil(account.refreshToken, c.context),
-			idToken: await setTokenUtil(account.idToken, c.context),
 			scope: scopes?.join(",") ?? account.scope,
 		});
 		if (!newAccount) {
@@ -380,7 +379,7 @@ export async function handleOAuthUserInfo(
 					userId: dbUser.user.id,
 					accessToken: await setTokenUtil(account.accessToken, c.context),
 					refreshToken: await setTokenUtil(account.refreshToken, c.context),
-					idToken: await setTokenUtil(account.idToken, c.context),
+					idToken: account.idToken,
 					accessTokenExpiresAt: account.accessTokenExpiresAt,
 					refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 					scope: account.scope,
@@ -460,7 +459,7 @@ export async function handleOAuthUserInfo(
 				? Object.fromEntries(
 						Object.entries({
 							providerId: account.providerId,
-							idToken: await setTokenUtil(account.idToken, c.context),
+							idToken: account.idToken,
 							accessToken: await setTokenUtil(account.accessToken, c.context),
 							refreshToken: await setTokenUtil(account.refreshToken, c.context),
 							accessTokenExpiresAt: account.accessTokenExpiresAt,
@@ -594,7 +593,7 @@ export async function handleOAuthUserInfo(
 				...accountFields,
 				accessToken: await setTokenUtil(account.accessToken, c.context),
 				refreshToken: await setTokenUtil(account.refreshToken, c.context),
-				idToken: await setTokenUtil(account.idToken, c.context),
+				idToken: account.idToken,
 				accessTokenExpiresAt: account.accessTokenExpiresAt,
 				refreshTokenExpiresAt: account.refreshTokenExpiresAt,
 				scope: account.scope,
