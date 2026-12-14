@@ -600,6 +600,32 @@ describe("oauth logout", async () => {
 	});
 
 	/**
+	 * @see https://openid.net/specs/openid-connect-rpinitiated-1_0.html#ValidationAndErrorHandling
+	 */
+	it("does not redirect after confirming an invalid hint for an identified client", async () => {
+		const redirectClient = await createLogoutRedirectClient();
+		const confirmation = await requestEndSession({
+			query: {
+				id_token_hint: "not-a-jwt",
+				client_id: redirectClient.client_id,
+				post_logout_redirect_uri: logoutRedirectUri,
+				state: "invalid-hint-state",
+			},
+			accept: "text/html",
+		});
+		captureResponseCookies(confirmation.response);
+		expect(confirmation.response.status).toBe(200);
+		expect(confirmation.body).toContain("data-oidc-logout-confirmation");
+
+		const completed = await requestConfirmation({ accept: "text/html" });
+		expect(completed.response.status).toBe(200);
+		expect(completed.response.headers.get("location")).toBeNull();
+		expect(completed.body).toContain('data-oidc-logout-state="logged-out"');
+		expect(completed.body).not.toContain("invalid-hint-state");
+		expect(await auth.api.getSession({ headers })).toBeNull();
+	});
+
+	/**
 	 * @see https://openid.net/specs/openid-connect-core-1_0.html#IDToken
 	 */
 	it("does not fan out client lookups across unverified hint audiences", async () => {

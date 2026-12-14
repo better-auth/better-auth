@@ -1183,12 +1183,9 @@ export async function rpInitiatedLogoutEndpoint(
 		client,
 	);
 	if (!idTokenPayload) {
+		// RP-Initiated Logout §4 forbids post-logout redirection after a failed validation.
 		if (currentSession && isBrowserNavigation(ctx)) {
-			return confirmationRequired(
-				ctx,
-				currentSession,
-				request.client_id ? getLogoutConfirmationContext(client, request) : {},
-			);
+			return confirmationRequired(ctx, currentSession);
 		}
 		return logoutProtocolError(
 			ctx,
