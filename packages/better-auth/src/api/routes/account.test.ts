@@ -43,33 +43,39 @@ let handlers: ReturnType<typeof http.post>[];
 
 const server = setupServer();
 
+type GoogleIdentity = Pick<GoogleProfile, "email" | "sub">;
+
+async function googleTokenResponse(identity: GoogleIdentity) {
+	const data: GoogleProfile = {
+		email: identity.email,
+		email_verified: true,
+		name: "First Last",
+		picture: "https://lh3.googleusercontent.com/a-/AOh14GjQ4Z7Vw",
+		exp: 1234567890,
+		sub: identity.sub,
+		iat: 1234567890,
+		aud: "test",
+		azp: "test",
+		nbf: 1234567890,
+		iss: "test",
+		locale: "en",
+		jti: "test",
+		given_name: "First",
+		family_name: "Last",
+	};
+	const testIdToken = await signJWT(data, DEFAULT_SECRET);
+	return HttpResponse.json({
+		access_token: "test",
+		refresh_token: "test",
+		id_token: testIdToken,
+	});
+}
+
 beforeAll(async () => {
 	handlers = [
-		http.post("https://oauth2.googleapis.com/token", async () => {
-			const data: GoogleProfile = {
-				email,
-				email_verified: true,
-				name: "First Last",
-				picture: "https://lh3.googleusercontent.com/a-/AOh14GjQ4Z7Vw",
-				exp: 1234567890,
-				sub: "1234567890",
-				iat: 1234567890,
-				aud: "test",
-				azp: "test",
-				nbf: 1234567890,
-				iss: "test",
-				locale: "en",
-				jti: "test",
-				given_name: "First",
-				family_name: "Last",
-			};
-			const testIdToken = await signJWT(data, DEFAULT_SECRET);
-			return HttpResponse.json({
-				access_token: "test",
-				refresh_token: "test",
-				id_token: testIdToken,
-			});
-		}),
+		http.post("https://oauth2.googleapis.com/token", () =>
+			googleTokenResponse({ email, sub: "1234567890" }),
+		),
 	];
 
 	server.listen({ onUnhandledRequest: "bypass" });
@@ -116,7 +122,7 @@ describe("account", async () => {
 
 	async function linkGoogleAccount(
 		{ client, signInWithTestUser }: AccountTestInstance,
-		linkedEmail: string,
+		identity: GoogleIdentity = { email: "test@test.com", sub: "1234567890" },
 	) {
 		const { runWithUser } = await signInWithTestUser();
 		await runWithUser(async (headers) => {
@@ -145,7 +151,14 @@ describe("account", async () => {
 				linkAccountRes.data && "url" in linkAccountRes.data
 					? new URL(linkAccountRes.data.url).searchParams.get("state") || ""
 					: "";
-			email = linkedEmail;
+			server.use(
+				http.post(
+					"https://oauth2.googleapis.com/token",
+					() => googleTokenResponse(identity),
+					{ once: true },
+				),
+			);
+			const callbackResponses: Response[] = [];
 			await client.$fetch("/callback/google", {
 				query: {
 					state,
@@ -153,12 +166,15 @@ describe("account", async () => {
 				},
 				method: "GET",
 				onError(context) {
-					expect(context.response.status).toBe(302);
-					const location = context.response.headers.get("location");
-					expect(location).toBeDefined();
-					expect(location).toContain("/callback");
+					callbackResponses.push(context.response);
 				},
 			});
+			const [callbackResponse] = callbackResponses;
+			assert(callbackResponse, "callback should redirect");
+			expect(callbackResponse.status).toBe(302);
+			const location = callbackResponse.headers.get("location");
+			expect(location).toBeDefined();
+			expect(location).toContain("/callback");
 		});
 	}
 
@@ -468,7 +484,7 @@ describe("account", async () => {
 	it("should link first account", async () => {
 		const instance = await createAccountTestInstance();
 		const { client, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance, "test@test.com");
+		await linkGoogleAccount(instance);
 		const { runWithUser: runWithClient2 } = await signInWithTestUser();
 		await runWithClient2(async () => {
 			const accounts = await client.listAccounts();
@@ -479,7 +495,7 @@ describe("account", async () => {
 	it("should encrypt access token and refresh token", async () => {
 		const instance = await createAccountTestInstance();
 		const { client, ctx, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance, "test@test.com");
+		await linkGoogleAccount(instance);
 		const { runWithUser: runWithClient2 } = await signInWithTestUser();
 		const account = await ctx.adapter.findOne<Account>({
 			model: "account",
@@ -1229,21 +1245,68 @@ describe("account", async () => {
 	it("should link second account from the same provider", async () => {
 		const instance = await createAccountTestInstance();
 		const { client, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance, "test@test.com");
-		await linkGoogleAccount(instance, "test2@test.com");
+		await linkGoogleAccount(instance, {
+			email: "test@test.com",
+			sub: "1234567890",
+		});
+		await linkGoogleAccount(instance, {
+			email: "test2@test.com",
+			sub: "9876543210",
+		});
 
 		const { runWithUser: runWithClient3 } = await signInWithTestUser();
 		await runWithClient3(async () => {
 			const accounts = await client.listAccounts();
-			expect(accounts.data?.length).toBe(2);
+			assert(accounts.data);
+			const googleAccountIds = accounts.data
+				.filter((account) => account.providerId === "google")
+				.map((account) => account.accountId)
+				.sort();
+			expect(googleAccountIds).toEqual(["1234567890", "9876543210"]);
+			expect(
+				accounts.data.filter((account) => account.providerId === "credential"),
+			).toHaveLength(1);
+			expect(accounts.data).toHaveLength(3);
 		});
+	});
+
+	it("should relink the same Google subject when its email changes", async () => {
+		const instance = await createAccountTestInstance();
+		const { client, signInWithTestUser } = instance;
+		await linkGoogleAccount(instance, {
+			email: "test@test.com",
+			sub: "1122334455",
+		});
+		const { headers } = await signInWithTestUser();
+		const linked = await client.listAccounts({ fetchOptions: { headers } });
+		const linkedGoogleAccount = linked.data?.find(
+			(account) => account.providerId === "google",
+		);
+		assert(linkedGoogleAccount, "google account should be linked");
+
+		await linkGoogleAccount(instance, {
+			email: "test2@test.com",
+			sub: "1122334455",
+		});
+
+		const relinked = await client.listAccounts({ fetchOptions: { headers } });
+		assert(relinked.data);
+		expect(
+			relinked.data.filter((account) => account.providerId === "credential"),
+		).toHaveLength(1);
+		expect(
+			relinked.data
+				.filter((account) => account.providerId === "google")
+				.map(({ id, accountId }) => ({ id, accountId })),
+		).toEqual([{ id: linkedGoogleAccount.id, accountId: "1122334455" }]);
+		expect(relinked.data).toHaveLength(2);
 	});
 
 	it("should link third account with idToken", async () => {
 		const instance = await createAccountTestInstance();
 		const { client, ctx, signInWithTestUser, googleVerifyIdTokenMock } =
 			instance;
-		await linkGoogleAccount(instance, "test@test.com");
+		await linkGoogleAccount(instance);
 		const googleProvider = ctx.socialProviders.find((v) => v.id === "google");
 		assert(googleProvider);
 		const googleGetUserInfoMock: MockInstance = vi.spyOn(
@@ -1521,7 +1584,7 @@ describe("account", async () => {
 	it("should fail to unlink the last account of a provider", async () => {
 		const instance = await createAccountTestInstance();
 		const { client, ctx, signInWithTestUser } = instance;
-		await linkGoogleAccount(instance, "test@test.com");
+		await linkGoogleAccount(instance);
 		const { runWithUser } = await signInWithTestUser();
 		await runWithUser(async () => {
 			const previousAccounts = await client.listAccounts();
