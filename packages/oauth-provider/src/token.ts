@@ -306,8 +306,8 @@ async function createJwtAccessToken(
 }
 
 /**
- * Creates an ID token for a user token grant whose effective scope includes
- * `openid`.
+ * Creates a user id token in code_authorization with scope of 'openid'
+ * and hybrid/implicit (not yet implemented) flows
  */
 async function createIdToken(
 	ctx: GenericEndpointContext,
