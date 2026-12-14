@@ -103,15 +103,6 @@ const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
 	);
 };
 
-/**
- * The user verification requirement for one ceremony, both requested in its
- * options and enforced by its verifier.
- */
-const getUserVerification = (opts: PasskeyOptions, ceremony: PasskeyCeremony) =>
-	opts[ceremony]?.userVerification ??
-	opts.authenticatorSelection?.userVerification ??
-	"preferred";
-
 const resolveExtensions = async (
 	extensions: PasskeyExtensionsResolver | undefined,
 	ctx: GenericEndpointContext,
@@ -387,13 +378,13 @@ export const generatePasskeyRegistrationOptions = (
 				})),
 				authenticatorSelection: {
 					residentKey: "preferred",
+					userVerification: "preferred",
 					...(opts.authenticatorSelection || {}),
 					...(ctx.query?.authenticatorAttachment
 						? {
 								authenticatorAttachment: ctx.query.authenticatorAttachment,
 							}
 						: {}),
-					userVerification: getUserVerification(opts, "registration"),
 				},
 				extensions: registrationExtensions,
 			});
@@ -567,7 +558,8 @@ export const generatePasskeyAuthenticationOptions = (
 			);
 			const options = await generateAuthenticationOptions({
 				rpID: getRpID(opts, baseURLString),
-				userVerification: getUserVerification(opts, "authentication"),
+				userVerification:
+					opts.authenticatorSelection?.userVerification ?? "preferred",
 				extensions: authenticationExtensions,
 				...(userPasskeys.length
 					? {
@@ -774,7 +766,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					expectedOrigin,
 					expectedRPID: getRpID(options, verifyBaseURL),
 					requireUserVerification:
-						getUserVerification(options, "registration") === "required",
+						options.authenticatorSelection?.userVerification === "required",
 				}).catch((e) => {
 					ctx.context.logger.error("Failed to verify registration", e);
 					return null;
@@ -1037,7 +1029,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 						) as AuthenticatorTransportFuture[],
 					},
 					requireUserVerification:
-						getUserVerification(options, "authentication") === "required",
+						options.authenticatorSelection?.userVerification === "required",
 				});
 				const { verified } = verification;
 				if (!verified)
