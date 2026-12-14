@@ -68,20 +68,16 @@ describe("oauth2 - email verification on link", async () => {
 
 	const ctx = await auth.$context;
 
-	async function linkGoogleAccount(
-		providerProfile: Readonly<
-			Pick<GoogleProfile, "email" | "email_verified" | "sub">
-		>,
-	): Promise<{ redirectLocation: string }> {
+	async function linkGoogleAccount(): Promise<{ redirectLocation: string }> {
 		server.use(
 			http.post("https://oauth2.googleapis.com/token", async () => {
 				const profile: GoogleProfile = {
-					email: providerProfile.email,
-					email_verified: providerProfile.email_verified,
+					email: mockEmail,
+					email_verified: mockEmailVerified,
 					name: "Test User",
 					picture: "https://example.com/photo.jpg",
 					exp: 1234567890,
-					sub: providerProfile.sub,
+					sub: "google_oauth_sub_1234567890",
 					iat: 1234567890,
 					aud: "test",
 					azp: "test",
@@ -130,6 +126,9 @@ describe("oauth2 - email verification on link", async () => {
 		const testEmail = "unverified-local@example.com";
 
 		// Create user with unverified email
+		mockEmail = testEmail;
+		mockEmailVerified = false;
+
 		const signUpRes = await client.signUp.email({
 			email: testEmail,
 			password: "password123",
@@ -146,11 +145,8 @@ describe("oauth2 - email verification on link", async () => {
 		expect(user?.emailVerified).toBe(false);
 
 		// Attempt to link with Google account that has verified email
-		const { redirectLocation } = await linkGoogleAccount({
-			email: testEmail,
-			email_verified: true,
-			sub: "google-sub-reject-implicit-link",
-		});
+		mockEmailVerified = true;
+		const { redirectLocation } = await linkGoogleAccount();
 
 		// Callback redirects with the documented account_not_linked error code so
 		// the test can't pass on an unrelated redirect (e.g. server-side failure).
@@ -176,6 +172,9 @@ describe("oauth2 - email verification on link", async () => {
 	it("should link account and preserve emailVerified when local user is already verified", async () => {
 		const testEmail = "verified-local@example.com";
 
+		mockEmail = testEmail;
+		mockEmailVerified = true;
+
 		const signUpRes = await client.signUp.email({
 			email: testEmail,
 			password: "password123",
@@ -191,11 +190,7 @@ describe("oauth2 - email verification on link", async () => {
 			update: { emailVerified: true },
 		});
 
-		await linkGoogleAccount({
-			email: testEmail,
-			email_verified: true,
-			sub: "google-sub-preserve-verified-link",
-		});
+		await linkGoogleAccount();
 
 		const user = await ctx.adapter.findOne<User>({
 			model: "user",
@@ -216,6 +211,9 @@ describe("oauth2 - email verification on link", async () => {
 		const testEmail = "unverified@example.com";
 
 		// Create user with unverified email
+		mockEmail = testEmail;
+		mockEmailVerified = false;
+
 		const signUpRes = await client.signUp.email({
 			email: testEmail,
 			password: "password123",
@@ -225,11 +223,7 @@ describe("oauth2 - email verification on link", async () => {
 		const userId = signUpRes.data!.user.id;
 
 		// Link Google account with unverified email from provider
-		await linkGoogleAccount({
-			email: testEmail,
-			email_verified: false,
-			sub: "google-sub-provider-unverified",
-		});
+		await linkGoogleAccount();
 
 		// Verify email remains unverified
 		const user = await ctx.adapter.findOne<User>({
@@ -244,6 +238,9 @@ describe("oauth2 - email verification on link", async () => {
 		const googleEmail = "different@gmail.com";
 
 		// Create user with one email
+		mockEmail = userEmail;
+		mockEmailVerified = false;
+
 		const signUpRes = await client.signUp.email({
 			email: userEmail,
 			password: "password123",
@@ -260,11 +257,9 @@ describe("oauth2 - email verification on link", async () => {
 		expect(user?.emailVerified).toBe(false);
 
 		// Try to link with Google using different email (verified)
-		await linkGoogleAccount({
-			email: googleEmail,
-			email_verified: true,
-			sub: "google-sub-email-mismatch",
-		});
+		mockEmail = googleEmail;
+		mockEmailVerified = true;
+		await linkGoogleAccount();
 
 		// Verify emailVerified remains false (emails don't match)
 		user = await ctx.adapter.findOne<User>({
@@ -278,6 +273,9 @@ describe("oauth2 - email verification on link", async () => {
 		const testEmail = "already-verified@example.com";
 
 		// Create user with verified email
+		mockEmail = testEmail;
+		mockEmailVerified = true;
+
 		const signUpRes = await client.signUp.email({
 			email: testEmail,
 			password: "password123",
@@ -294,11 +292,7 @@ describe("oauth2 - email verification on link", async () => {
 		});
 
 		// Link with Google account (also verified)
-		await linkGoogleAccount({
-			email: testEmail,
-			email_verified: true,
-			sub: "google-sub-both-verified",
-		});
+		await linkGoogleAccount();
 
 		// Verify email remains verified
 		const user = await ctx.adapter.findOne<User>({

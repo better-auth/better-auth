@@ -60,18 +60,16 @@ describe("sign-up with custom fields", async () => {
 			},
 		});
 		expect(res.token).toBeDefined();
-		const user = await db.findOne<{ isAdmin: boolean }>({
+		const users = await db.findMany({
 			model: "user",
-			where: [{ field: "id", value: res.user.id }],
 		});
 		const accounts = await db.findMany({
 			model: "account",
-			where: [{ field: "userId", value: res.user.id }],
 		});
 		expect(accounts).toHaveLength(1);
 
-		expect(user).toHaveProperty("isAdmin");
-		expect(user?.isAdmin).toBe(true);
+		expect("isAdmin" in (users[0] as any)).toBe(true);
+		expect((users[0] as any).isAdmin).toBe(true);
 
 		expect(mockFn).toHaveBeenCalledTimes(1);
 		expect(mockFn).toHaveBeenCalledWith(
@@ -135,25 +133,23 @@ describe("sign-up with custom fields", async () => {
 			.fn()
 			.mockRejectedValue(new Error("Session creation failed"));
 
-		try {
-			await expect(
-				auth.api.signUpEmail({
-					body: {
-						email: "rollback@test.com",
-						password: "password",
-						name: "Rollback Test",
-					},
-				}),
-			).rejects.toThrow();
+		await expect(
+			auth.api.signUpEmail({
+				body: {
+					email: "rollback@test.com",
+					password: "password",
+					name: "Rollback Test",
+				},
+			}),
+		).rejects.toThrow();
 
-			const rollbackUser = await db.findOne({
-				model: "user",
-				where: [{ field: "email", value: "rollback@test.com" }],
-			});
-			expect(rollbackUser).toBeNull();
-		} finally {
-			ctx.internalAdapter.createSession = originalCreateSession;
-		}
+		const users = await db.findMany({ model: "user" });
+		const rollbackUser = users.find(
+			(u: any) => u.email === "rollback@test.com",
+		);
+		expect(rollbackUser).toBeUndefined();
+
+		ctx.internalAdapter.createSession = originalCreateSession;
 	});
 
 	it("should not allow user to set the field that is set to input: false", async () => {
