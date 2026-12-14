@@ -3,10 +3,22 @@ icon: guidesV17UpgradeGuide
 sidebarTitle: "1.7 Upgrade Guide"
 sidebarBadge: "New"
 title: Upgrading to Better Auth 1.7
-description: Upgrade Better Auth from 1.6 to 1.7, including Expo, OAuth, OpenID Connect, MCP, SAML, SCIM, proxy, and custom adapter changes.
+description: Check email links and OAuth clients before updating from 1.7.30, or migrate your application from Better Auth 1.6 to 1.7.
 ---
 
-Most Better Auth 1.7 changes are additive. Most projects start with one command:
+## Updating from 1.7.30
+
+Before updating, check the features your app uses.
+
+* **Email links.** When `NODE_ENV=production`, set [`baseURL`](/docs/reference/options#baseurl) or `BETTER_AUTH_URL` to your public auth URL. For multiple domains, list only hosts you control in [`baseURL.allowedHosts`](/docs/reference/options#dynamic-base-url). If Better Auth infers a non-loopback origin from the request, requests for magic links, password resets, email verification, email changes, and account deletion fail with HTTP 500 when they need to send a link. This includes password sign-up and sign-in when they send verification emails. After OAuth sign-in, Better Auth logs the delivery failure and sign-in can still succeed. Send a test link and check its destination.
+* **OAuth clients using `private_key_jwt`.** Reduce inline key sets to at most 100 keys and 64 KiB of UTF-8 JSON. Use [client key rotation](/docs/plugins/oauth-provider/clients#rotating-client-keys) if enabled. Otherwise, migrate the stored key set or recreate the registration. After the upgrade, clients over either limit cannot authenticate to rotate their keys.
+* **JWT key rotation.** With [`rotationInterval`](/docs/plugins/jwt#key-rotation) enabled, the built-in adapter now rotates existing keys without an expiry when a replacement is due and the plugin can create one. An OAuth resource that pins such a key by ID keeps it. Passing `signingKeyId` directly to the `signJWT` helper does not prevent retirement. To follow rotation, omit the key ID and use the default algorithm or specify a configured `signingAlgorithm`.
+* **OpenID Connect clients using pairwise subjects.** If the first registered redirect URI has no host, [migrate the redirect URIs and account mappings](/docs/plugins/oauth-provider/openid-connect#pairwise-subject-identifiers) before updating. Changing the host or port changes each user's `sub`. Existing loopback clients can keep their current redirect URIs.
+* **Passkey types.** If you read `getPlugin("passkey")?.options?.rpID` from an `AuthContext` without your app's plugin types, check `typeof rpID === "string"` before using it as a string. Apps can now [choose an RP ID per request](/docs/plugins/passkey#options).
+
+## Upgrade the packages
+
+Run the upgrade command after checking the [requirements for your app](#before-you-upgrade).
 
 ```package-install
 npx auth upgrade
