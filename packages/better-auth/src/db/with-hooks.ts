@@ -19,43 +19,6 @@ export type DatabaseHooksEntry = {
 	hooks: Exclude<BetterAuthOptions["databaseHooks"], undefined>;
 };
 
-function extractBeforeHookData(
-	result: unknown,
-): Record<string, unknown> | null {
-	if (
-		result !== null &&
-		typeof result === "object" &&
-		"data" in result &&
-		result.data !== null &&
-		typeof result.data === "object"
-	) {
-		return result.data as Record<string, unknown>;
-	}
-	return null;
-}
-
-function mergeBeforeHookData<T extends Record<string, unknown>>(
-	actualData: T,
-	patch: Record<string, unknown>,
-): T {
-	const next: Record<string, unknown> = { ...actualData };
-	for (const [key, value] of Object.entries(patch)) {
-		if (value === undefined) {
-			delete next[key];
-		} else {
-			next[key] = value;
-		}
-	}
-	return next as T;
-}
-
-function hasDefinedField(data: unknown): boolean {
-	if (data === null || typeof data !== "object") {
-		return false;
-	}
-	return Object.values(data).some((value) => value !== undefined);
-}
-
 export function getWithHooks(
 	adapter: DBAdapter<BetterAuthOptions>,
 	ctx: {
@@ -95,9 +58,12 @@ export function getWithHooks(
 				if (result === false) {
 					return null;
 				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					actualData = mergeBeforeHookData(actualData, patch);
+				const isObject = typeof result === "object" && "data" in result;
+				if (isObject) {
+					actualData = {
+						...actualData,
+						...result.data,
+					};
 				}
 			}
 		}
@@ -157,7 +123,6 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
-		let hookPatched = false;
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.before;
@@ -171,15 +136,17 @@ export function getWithHooks(
 					},
 					() =>
 						// @ts-expect-error context type mismatch
-						toRun({ ...actualData } as any, context),
+						toRun(data as any, context),
 				);
 				if (result === false) {
 					return null;
 				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					hookPatched = true;
-					actualData = mergeBeforeHookData(actualData, patch);
+				const isObject = typeof result === "object" && "data" in result;
+				if (isObject) {
+					actualData = {
+						...actualData,
+						...result.data,
+					};
 				}
 			}
 		}
@@ -187,17 +154,6 @@ export function getWithHooks(
 		const validated = await validateWrite?.(actualData);
 		if (validated) {
 			actualData = validated;
-		}
-
-		if (
-			hookPatched &&
-			(!customUpdateFn || customUpdateFn.executeMainFn) &&
-			!hasDefinedField(actualData)
-		) {
-			return (await getCurrentAdapter(adapter)).findOne<T>({
-				model,
-				where,
-			});
 		}
 
 		const customUpdated = customUpdateFn?.fn
@@ -261,7 +217,6 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
-		let hookPatched = false;
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.before;
@@ -275,25 +230,19 @@ export function getWithHooks(
 					},
 					() =>
 						// @ts-expect-error context type mismatch
-						toRun({ ...actualData } as any, context),
+						toRun(data as any, context),
 				);
 				if (result === false) {
 					return null;
 				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					hookPatched = true;
-					actualData = mergeBeforeHookData(actualData, patch);
+				const isObject = typeof result === "object" && "data" in result;
+				if (isObject) {
+					actualData = {
+						...actualData,
+						...result.data,
+					};
 				}
 			}
-		}
-
-		if (
-			hookPatched &&
-			(!customUpdateFn || customUpdateFn.executeMainFn) &&
-			!hasDefinedField(actualData)
-		) {
-			return 0;
 		}
 
 		const customUpdated = customUpdateFn

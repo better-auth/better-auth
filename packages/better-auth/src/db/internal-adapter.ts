@@ -39,7 +39,6 @@ import {
 	assertValidUserInfo,
 	assertValidUserInfoSource,
 } from "../utils/validate-user-info";
-import { cleanupRecordWithoutTransaction } from "./cleanup";
 import { findExactAccountByKey, rowMatchesExactly } from "./exact-match";
 import {
 	getSessionDefaultFields,
@@ -679,16 +678,6 @@ export const createInternalAdapter = (
 					"account",
 					undefined,
 				);
-				if (!createdAccount) {
-					await cleanupRecordWithoutTransaction(
-						adapter,
-						"user",
-						createdUser.id,
-					);
-					throw new APIError("BAD_REQUEST", {
-						message: "Failed to create account",
-					});
-				}
 				return {
 					user: createdUser,
 					account: createdAccount,

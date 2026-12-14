@@ -55,61 +55,6 @@ const updateUserSessionMiddleware = createAuthMiddleware(async (ctx) => {
 	};
 });
 
-/**
- * Persists a user update and resolves the committed user row for session-cookie
- * refresh. Rejects hook vetoes and missing rows so unpersisted input is never
- * signed into the cookie cache, re-reads the row on an idempotent 0-row update,
- * and falls back to the post-hook patch only in DB-less stateless mode.
- */
-async function updatePersistedUser(
-	ctx: GenericEndpointContext,
-	sessionUser: User,
-	updateData: Record<string, unknown>,
-): Promise<User> {
-	let hookPassed = false;
-	let transformedPatch: Record<string, unknown> = updateData;
-	// `updateWithHooks` runs `validateWrite` only after all `update.before` hooks
-	// pass without returning `false`, letting us distinguish a veto from a null
-	// adapter return without altering the `internalAdapter` contract.
-	const user = await ctx.context.internalAdapter.updateUser(
-		sessionUser.id,
-		updateData,
-		{
-			validateWrite(data) {
-				hookPassed = true;
-				transformedPatch = data;
-			},
-		},
-	);
-	if (!hookPassed) {
-		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.FAILED_TO_UPDATE_USER);
-	}
-	if (user) {
-		return user;
-	}
-	if (ctx.context.options.database) {
-		const persistedUser = await ctx.context.internalAdapter.findUserById(
-			sessionUser.id,
-		);
-		if (!persistedUser) {
-			throw APIError.from(
-				"BAD_REQUEST",
-				BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-			);
-		}
-		return persistedUser;
-	}
-	const sanitizedPatch = Object.fromEntries(
-		Object.entries(transformedPatch).filter(
-			([_, value]) => value !== undefined,
-		),
-	);
-	return {
-		...sessionUser,
-		...sanitizedPatch,
-	};
-}
-
 export const updateUser = <O extends BetterAuthOptions>() =>
 	createAuthEndpoint(
 		"/update-user",
@@ -205,18 +150,22 @@ export const updateUser = <O extends BetterAuthOptions>() =>
 					message: "No fields to update",
 				});
 			}
-			const updateData = {
-				...(name !== undefined ? { name } : {}),
-				...(image !== undefined ? { image } : {}),
+			const user = await ctx.context.internalAdapter.updateUser(
+				session.user.id,
+				{
+					name,
+					image,
+					...additionalFields,
+				},
+			);
+			const updatedUser = user ?? {
+				...session.user,
+				...(name !== undefined && { name }),
+				...(image !== undefined && { image }),
 				...additionalFields,
 			};
-			const updatedUser = await updatePersistedUser(
-				ctx,
-				session.user,
-				updateData,
-			);
 			/**
-			 * Update the session cookie with the persisted user data
+			 * Update the session cookie with the new user data
 			 */
 			await setSessionCookie(ctx, {
 				session: session.session,
@@ -425,18 +374,12 @@ export const setPassword = createAuthEndpoint.serverOnly(
 		);
 		const passwordHash = await ctx.context.password.hash(newPassword);
 		if (!account) {
-			const linkedAccount = await ctx.context.internalAdapter.linkAccount({
+			await ctx.context.internalAdapter.linkAccount({
 				userId: session.user.id,
 				providerId: "credential",
 				accountId: session.user.id,
 				password: passwordHash,
 			});
-			if (!linkedAccount) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-				);
-			}
 			return ctx.json({
 				status: true,
 			});
@@ -889,28 +832,21 @@ export const changeEmail = createAuthEndpoint(
 		 * If the email is not verified, we can update the email if the option is enabled
 		 */
 		if (canUpdateWithoutVerification) {
-			const updatedUser = await updatePersistedUser(
-				ctx,
-				ctx.context.session.user,
+			await ctx.context.internalAdapter.updateUser(
+				ctx.context.session.user.id,
 				{ email: newEmail },
 			);
-			if (
-				updatedUser.email.toLowerCase() ===
-				ctx.context.session.user.email.toLowerCase()
-			) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-				);
-			}
 			await setSessionCookie(ctx, {
 				session: ctx.context.session.session,
-				user: updatedUser,
+				user: {
+					...ctx.context.session.user,
+					email: newEmail,
+				},
 			});
 			if (canSendVerification) {
 				const token = await createEmailVerificationToken(
 					ctx.context.secret,
-					updatedUser.email,
+					newEmail,
 					undefined,
 					ctx.context.options.emailVerification?.expiresIn,
 					{ userId: ctx.context.session.user.id },
@@ -923,7 +859,10 @@ export const changeEmail = createAuthEndpoint(
 				await ctx.context.runInBackgroundOrAwait(
 					canSendVerification(
 						{
-							user: updatedUser,
+							user: {
+								...ctx.context.session.user,
+								email: newEmail,
+							},
 							url,
 							token,
 						},

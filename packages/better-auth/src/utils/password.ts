@@ -51,18 +51,12 @@ export async function resetCredentialPassword(
 		const account =
 			await ctx.context.internalAdapter.findCredentialAccount(userId);
 		if (!account) {
-			const createdAccount = await ctx.context.internalAdapter.createAccount({
+			await ctx.context.internalAdapter.createAccount({
 				userId,
 				providerId: "credential",
 				accountId: userId,
 				password: passwordHash,
 			});
-			if (!createdAccount) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					BASE_ERROR_CODES.FAILED_TO_UPDATE_USER,
-				);
-			}
 			return;
 		}
 		await ctx.context.internalAdapter.updatePassword(userId, passwordHash);
