@@ -468,6 +468,8 @@ export type AuthContext<Options extends BetterAuthOptions = BetterAuthOptions> =
 			/** @internal */
 			baseURLSource: "configured" | "dynamic-allowed" | "inferred";
 			trustedOrigins: string[];
+			/** @internal */
+			configuredTrustedOrigins: string[];
 			/** @internal Checks origins authorized by configuration. */
 			isConfiguredTrustedOrigin: (url: string) => boolean;
 			/**

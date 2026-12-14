@@ -177,25 +177,20 @@ export async function getTrustedOrigins(
 			? (staticOriginsByResolver.get(options.trustedOrigins) ?? [])
 			: [];
 
-	const configuredOrigins = [
-		...staticOrigins,
-		...mergedStaticOrigins,
-		...envOrigins,
-	]
-		.filter(
-			(origin) => origin && !origin.includes("*") && !origin.includes("?"),
-		)
-		.map(getOrigin)
-		.filter((origin): origin is string => origin !== null);
-
 	return {
 		trustedOrigins: [...staticOrigins, ...requestOrigins, ...envOrigins].filter(
 			(origin): origin is string => Boolean(origin),
 		),
-		isConfiguredTrustedOrigin: (url: string): boolean => {
-			const origin = getOrigin(url);
-			return origin !== null && configuredOrigins.includes(origin);
-		},
+		configuredTrustedOrigins: [
+			...staticOrigins,
+			...mergedStaticOrigins,
+			...envOrigins,
+		]
+			.filter(
+				(origin) => origin && !origin.includes("*") && !origin.includes("?"),
+			)
+			.map(getOrigin)
+			.filter((origin): origin is string => origin !== null),
 	};
 }
 
@@ -298,12 +293,12 @@ export async function resolveRequestContext(
 	} else {
 		callbackRequest = undefined;
 	}
-	const { trustedOrigins, isConfiguredTrustedOrigin } = await getTrustedOrigins(
+	const { trustedOrigins, configuredTrustedOrigins } = await getTrustedOrigins(
 		trustedOriginOptions,
 		callbackRequest,
 	);
 	resolved.trustedOrigins = trustedOrigins;
-	resolved.isConfiguredTrustedOrigin = isConfiguredTrustedOrigin;
+	resolved.configuredTrustedOrigins = configuredTrustedOrigins;
 	resolved.trustedProviders = await getTrustedProviders(
 		resolved.options,
 		callbackRequest,
