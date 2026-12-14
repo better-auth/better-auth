@@ -1,14 +1,24 @@
 import { is, Param, SQL, StringChunk, sql } from "drizzle-orm";
-import { MySqlDialect } from "drizzle-orm/mysql-core";
+import {
+	MySqlDialect,
+	json as mysqlJson,
+	mysqlTable,
+	text as mysqlText,
+} from "drizzle-orm/mysql-core";
 import {
 	boolean,
 	integer,
 	PgDialect,
+	jsonb as pgJsonb,
 	pgTable,
 	text,
 	timestamp,
 } from "drizzle-orm/pg-core";
-import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
+import {
+	SQLiteSyncDialect,
+	sqliteTable,
+	text as sqliteText,
+} from "drizzle-orm/sqlite-core";
 import { describe, expect, it, vi } from "vitest";
 import type { DB } from "./drizzle-adapter";
 import { drizzleAdapter } from "./drizzle-adapter";
@@ -1329,5 +1339,291 @@ describe("drizzle-adapter", () => {
 				);
 			}
 		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/8655
+	 * @see https://github.com/better-auth/better-auth/issues/7440
+	 */
+	describe("JSON and array serialization configuration", () => {
+		const adapterFactories = [
+			{
+				relations: "Relations v1",
+				createAdapter: drizzleAdapter,
+			},
+			{
+				relations: "Relations v2",
+				createAdapter: drizzleRelationsV2Adapter,
+			},
+		] as const;
+
+		function createAdapterOptions(
+			typeMap: Record<string, "json" | "string[]" | "number[]"> = {
+				metadata: "json",
+				tags: "string[]",
+			},
+		) {
+			const fields: Record<string, { type: "json" | "string[]" | "number[]" }> =
+				{};
+			for (const [k, t] of Object.entries(typeMap)) {
+				fields[k] = { type: t };
+			}
+			return {
+				plugins: [
+					{
+						id: "test-plugin",
+						schema: {
+							testModel: {
+								fields,
+							},
+						},
+					},
+				],
+			};
+		}
+
+		function createMockDb(
+			provider: "sqlite" | "mysql" | "pg",
+			table: Record<string, any>,
+			storedRow?: Record<string, any>,
+		) {
+			let capturedValues: any = null;
+			const makeRowsPromise = () => {
+				const rows = [storedRow ?? capturedValues ?? { id: "1" }];
+				return Object.assign(Promise.resolve(rows), {
+					limit: vi.fn().mockImplementation(() => makeRowsPromise()),
+					execute: vi.fn().mockResolvedValue(rows),
+				});
+			};
+			const selectChain = {
+				from: vi.fn().mockImplementation(() => ({
+					where: vi.fn().mockImplementation(() => makeRowsPromise()),
+				})),
+			};
+			const db = {
+				_: {
+					fullSchema: { testModel: table },
+					relations: { testModel: { table } },
+				},
+				insert: vi.fn().mockReturnValue({
+					values: vi.fn().mockImplementation((val) => {
+						capturedValues = val;
+						if (provider === "mysql") {
+							return {
+								execute: vi.fn().mockResolvedValue([{ affectedRows: 1 }]),
+							};
+						}
+						return {
+							returning: vi.fn().mockResolvedValue([val]),
+						};
+					}),
+				}),
+				select: vi.fn().mockImplementation(() => selectChain),
+				transaction: vi
+					.fn()
+					.mockImplementation((fn: any) => fn({ select: () => selectChain })),
+			} as any;
+
+			return { db, getCapturedValues: () => capturedValues };
+		}
+
+		it.for(adapterFactories)(
+			"leaves values unstringified for JSON-mode SQLite, MySQL json(), and PG native columns ($relations)",
+			async ({ createAdapter }) => {
+				const sqliteTableDef = sqliteTable("testModel", {
+					id: sqliteText("id").primaryKey(),
+					metadata: sqliteText("metadata", { mode: "json" }),
+					tags: sqliteText("tags", { mode: "json" }),
+				});
+				const mysqlTableDef = mysqlTable("testModel", {
+					id: mysqlText("id").primaryKey(),
+					metadata: mysqlJson("metadata"),
+					tags: mysqlJson("tags"),
+				});
+				const pgTableDef = pgTable("testModel", {
+					id: text("id").primaryKey(),
+					metadata: pgJsonb("metadata"),
+					tags: text("tags").array(),
+				});
+
+				const metadata = { theme: "dark", count: 42 };
+				const tags = ["auth", "drizzle"];
+
+				for (const [provider, table] of [
+					["sqlite", sqliteTableDef],
+					["mysql", mysqlTableDef],
+					["pg", pgTableDef],
+				] as const) {
+					const { db, getCapturedValues } = createMockDb(provider, table);
+					const adapter = createAdapter(db, {
+						provider,
+						schema: { testModel: table },
+					})(createAdapterOptions());
+
+					await adapter.create({
+						model: "testModel",
+						data: { metadata, tags },
+					});
+
+					expect(getCapturedValues().metadata).toEqual(metadata);
+					expect(typeof getCapturedValues().metadata).toBe("object");
+					expect(getCapturedValues().tags).toEqual(tags);
+					expect(Array.isArray(getCapturedValues().tags)).toBe(true);
+				}
+			},
+		);
+
+		it.for(adapterFactories)(
+			"serializes and deserializes MySQL text() array columns and pre-#6601 plain SQLite text() columns ($relations)",
+			async ({ createAdapter }) => {
+				const legacySqliteTable = sqliteTable("testModel", {
+					id: sqliteText("id").primaryKey(),
+					metadata: sqliteText("metadata"),
+					tags: sqliteText("tags"),
+				});
+				const mysqlTextArrayTable = mysqlTable("testModel", {
+					id: mysqlText("id").primaryKey(),
+					metadata: mysqlJson("metadata"),
+					tags: mysqlText("tags"),
+					scores: mysqlText("scores"),
+				});
+
+				const metadata = { theme: "dark" };
+				const tags = ["auth", "drizzle"];
+				const scores = [10, 20];
+
+				// SQLite pre-#6601 plain text() schema
+				{
+					const { db, getCapturedValues } = createMockDb(
+						"sqlite",
+						legacySqliteTable,
+					);
+					const adapter = createAdapter(db, {
+						provider: "sqlite",
+						schema: { testModel: legacySqliteTable },
+					})(createAdapterOptions());
+
+					const created = await adapter.create<{
+						metadata: typeof metadata;
+						tags: string[];
+					}>({
+						model: "testModel",
+						data: { metadata, tags },
+					});
+
+					expect(getCapturedValues().metadata).toBe(JSON.stringify(metadata));
+					expect(getCapturedValues().tags).toBe(JSON.stringify(tags));
+					expect(created.metadata).toEqual(metadata);
+					expect(created.tags).toEqual(tags);
+				}
+
+				// MySQL CLI-emitted text() columns for string[] and number[] alongside json()
+				{
+					const { db, getCapturedValues } = createMockDb(
+						"mysql",
+						mysqlTextArrayTable,
+					);
+					const adapter = createAdapter(db, {
+						provider: "mysql",
+						schema: { testModel: mysqlTextArrayTable },
+					})(
+						createAdapterOptions({
+							metadata: "json",
+							tags: "string[]",
+							scores: "number[]",
+						}),
+					);
+
+					const created = await adapter.create<{
+						metadata: typeof metadata;
+						tags: string[];
+						scores: number[];
+					}>({
+						model: "testModel",
+						data: { metadata, tags, scores },
+					});
+
+					expect(getCapturedValues().metadata).toEqual(metadata);
+					expect(getCapturedValues().tags).toBe(JSON.stringify(tags));
+					expect(getCapturedValues().scores).toBe(JSON.stringify(scores));
+					expect(created.metadata).toEqual(metadata);
+					expect(created.tags).toEqual(tags);
+					expect(created.scores).toEqual(scores);
+				}
+			},
+		);
+
+		it.for(adapterFactories)(
+			"decodes legacy double-encoded SQLite rows read back through JSON-mode columns ($relations)",
+			async ({ createAdapter }) => {
+				const sqliteTableDef = sqliteTable("testModel", {
+					id: sqliteText("id").primaryKey(),
+					metadata: sqliteText("metadata", { mode: "json" }),
+					tags: sqliteText("tags", { mode: "json" }),
+				});
+				// Simulate Drizzle's mapFromDriverValue having decoded one layer of
+				// a pre-fix double-encoded row, leaving JSON strings in the row.
+				const rowAfterSingleDrizzleParse = {
+					id: "1",
+					metadata: '{"theme":"dark"}',
+					tags: '["https://app.example/callback"]',
+				};
+				const { db } = createMockDb(
+					"sqlite",
+					sqliteTableDef,
+					rowAfterSingleDrizzleParse,
+				);
+				const adapter = createAdapter(db, {
+					provider: "sqlite",
+					schema: { testModel: sqliteTableDef },
+				})(createAdapterOptions());
+
+				const found = await adapter.findOne<{
+					id: string;
+					metadata: Record<string, unknown>;
+					tags: string[];
+				}>({
+					model: "testModel",
+					where: [{ field: "id", value: "1" }],
+				});
+
+				expect(found?.metadata).toEqual({ theme: "dark" });
+				expect(found?.tags).toEqual(["https://app.example/callback"]);
+			},
+		);
+
+		it.for(adapterFactories)(
+			"should allow user override of supportsJSON and supportsArrays via config without double-stringifying ($relations)",
+			async ({ createAdapter }) => {
+				const sqliteTableDef = sqliteTable("testModel", {
+					id: sqliteText("id").primaryKey(),
+					metadata: sqliteText("metadata"),
+					tags: sqliteText("tags"),
+				});
+				const { db, getCapturedValues } = createMockDb(
+					"sqlite",
+					sqliteTableDef,
+				);
+
+				const adapter = createAdapter(db, {
+					provider: "sqlite",
+					schema: { testModel: sqliteTableDef },
+					supportsJSON: false,
+					supportsArrays: false,
+				})(createAdapterOptions());
+
+				const metadata = { theme: "dark" };
+				const tags = ["auth"];
+
+				await adapter.create({
+					model: "testModel",
+					data: { metadata, tags },
+				});
+
+				// Pre-stringified once by factory; toDriverJsonOrArray must not double-stringify strings.
+				expect(getCapturedValues().metadata).toBe(JSON.stringify(metadata));
+				expect(getCapturedValues().tags).toBe(JSON.stringify(tags));
+			},
+		);
 	});
 });
