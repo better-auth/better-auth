@@ -9,6 +9,7 @@ import {
 	getJwksErrorMetadata,
 	MAX_JWKS_RESPONSE_BYTES,
 	remoteJwks,
+	resolveJwksSet,
 	verifyJwtWithRefresh,
 } from "./jwks";
 import { verifyIdToken } from "./verify-id-token";
@@ -1314,6 +1315,27 @@ describe("shared remote JWKS fetcher", () => {
 				payload: { sub: "user-1" },
 			});
 			expect(fetchA).toHaveBeenCalledTimes(3);
+		});
+
+		it("discards the retry if the cache invalidates both loads", async () => {
+			const cache = createJwksCache();
+			const key = await makeKey();
+			const fetch = vi.fn<RemoteJwksFetch>(async () => {
+				cache.clear();
+				return jwksResponse(key.publicJwk);
+			});
+			const resolver = remoteJwks(cache, { url: JWKS_URL, fetch });
+
+			await expect(resolveJwksSet(resolver, key.kid)).rejects.toMatchObject({
+				code: "ERR_JWKS_NO_MATCHING_KEY",
+			});
+			expect(fetch).toHaveBeenCalledTimes(2);
+			expect(cache.size).toBe(0);
+
+			fetch.mockResolvedValueOnce(jwksResponse(key.publicJwk));
+			await expect(resolveJwksSet(resolver, key.kid)).resolves.toEqual({
+				keys: [key.publicJwk],
+			});
 		});
 
 		it("reports onFetchError once when a stale-after-eviction retry rejects", async () => {

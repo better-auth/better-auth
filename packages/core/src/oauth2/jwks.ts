@@ -561,10 +561,11 @@ export function cachedJwks(
 			});
 			throw error;
 		}
-		if (result.evictedStale && allowEvictedRetry) {
-			// Retry once with a fresh sequence outside this call's catch block so
-			// pending verifications do not trust evicted pre-rotation keys and any
-			// retry error is reported only by the retry itself.
+		if (result.evictedStale) {
+			// A second invalidation leaves no current key set to verify against.
+			if (!allowEvictedRetry) {
+				throw new joseErrors.JWKSNoMatchingKey();
+			}
 			return fetchAndPublish(undefined, reason, false);
 		}
 		if (result.published) {
@@ -637,9 +638,7 @@ export function cachedJwks(
 			const now = Date.now();
 			const existing = readLruEntry(state, options.cacheKey);
 
-			// At most one fetch per verification attempt: a retry reuses a newer
-			// cached entry or the entry this attempt already loaded, even if it was
-			// evicted from the LRU before the retry ran.
+			// A verification retry reuses the loaded entry or a newer cached one.
 			if (fetchedInAttempt) {
 				const candidate =
 					existing && (!loadedEntry || existing.sequence > loadedEntry.sequence)
