@@ -1,5 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import { assertIdentifierValid, invalidateResourceCache } from "../resources";
 import type {
@@ -127,16 +127,9 @@ export async function listResourcesEndpoint(
 	const session = await getSessionFromCtx(ctx);
 	await assertResourcePrivileges(ctx, session, opts, "list");
 	// TODO(#11725): include configured resources that have no row yet.
-	const rows = await findAllPages<OAuthResource>(
-		ctx.context.adapter,
-		{
-			model: resourceModel(opts),
-		},
-		{
-			defaultPageSize:
-				ctx.context.options.advanced?.database?.defaultFindManyLimit,
-		},
-	);
+	const rows = await ctx.context.adapter.findMany<OAuthResource>({
+		model: resourceModel(opts),
+	});
 	return ctx.json(rows ?? []);
 }
 

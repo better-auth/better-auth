@@ -1,5 +1,4 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
-import { chunkArray } from "@better-auth/core/db/internal";
 import { logger } from "@better-auth/core/env";
 import { APIError } from "better-auth/api";
 import type { JWSAlgorithms } from "better-auth/plugins";
@@ -599,16 +598,12 @@ export async function getResourceCustomClaims(
 	resourceIdentifiers: string[],
 ): Promise<Record<string, unknown>> {
 	if (resourceIdentifiers.length === 0) return {};
-	const rows: OAuthResource[] = [];
-	for (const identifiers of chunkArray([...new Set(resourceIdentifiers)])) {
-		rows.push(
-			...(await ctx.context.adapter.findMany<OAuthResource>({
-				model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
-				where: [{ field: "identifier", operator: "in", value: identifiers }],
-				limit: identifiers.length,
-			})),
-		);
-	}
+	const rows = await ctx.context.adapter.findMany<OAuthResource>({
+		model: opts.schema?.oauthResource?.modelName ?? "oauthResource",
+		where: [
+			{ field: "identifier", operator: "in", value: resourceIdentifiers },
+		],
+	});
 	const rowByIdentifier = new Map(rows.map((row) => [row.identifier, row]));
 	const merged: Record<string, unknown> = {};
 	// Merge in the token's resource order so "later resource wins" still holds.
