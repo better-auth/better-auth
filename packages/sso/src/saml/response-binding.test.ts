@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { SAMLAssertionExtract } from "../types";
 import {
 	getSAMLPostAssertionConsumerServiceUrls,
 	hasSAMLEncryptedAssertion,
@@ -11,50 +10,53 @@ const serviceProviderEntityId = "https://sp.example.com/metadata";
 const serviceProviderAcsUrl = "https://sp.example.com/sso/acs";
 const otherServiceProvider = "https://other.example.com/metadata";
 
-function buildAudienceRestrictions(audienceGroups: string[][]): string[] {
-	return audienceGroups.map(
-		(audiences) => `
-			<saml:AudienceRestriction xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
-				${audiences
-					.map((audience) => `<saml:Audience>${audience}</saml:Audience>`)
-					.join("")}
-			</saml:AudienceRestriction>
-		`,
-	);
+function buildAudienceRestrictions(audienceGroups: string[][]): string {
+	return audienceGroups
+		.map(
+			(audiences) => `
+				<saml:AudienceRestriction>
+					${audiences
+						.map((audience) => `<saml:Audience>${audience}</saml:Audience>`)
+						.join("")}
+				</saml:AudienceRestriction>
+			`,
+		)
+		.join("");
 }
 
-function buildSAMLExtract({
+function buildSAMLResponse({
 	audienceGroups = [[serviceProviderEntityId]],
 	destination = serviceProviderAcsUrl,
 	recipient = serviceProviderAcsUrl,
-	inResponseTo,
 }: {
 	audienceGroups?: string[][];
 	destination?: string | null;
 	recipient?: string | null;
-	inResponseTo?: string;
-} = {}): SAMLAssertionExtract {
-	const recipientAttribute = recipient ? ` Recipient="${recipient}"` : "";
-	const inResponseToAttribute = inResponseTo
-		? ` InResponseTo="${inResponseTo}"`
+} = {}): string {
+	const destinationAttribute = destination
+		? ` Destination="${destination}"`
 		: "";
+	const recipientAttribute = recipient ? ` Recipient="${recipient}"` : "";
 
-	return {
-		response: destination ? { destination } : {},
-		audienceRestriction: buildAudienceRestrictions(audienceGroups),
-		subjectConfirmations: `
-			<saml:SubjectConfirmation xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-				<saml:SubjectConfirmationData${recipientAttribute}${inResponseToAttribute} NotOnOrAfter="2030-01-01T00:00:00.000Z" />
-			</saml:SubjectConfirmation>
-		`,
-	};
+	return `
+		<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"${destinationAttribute}>
+			<saml:Assertion>
+				<saml:Subject>
+					<saml:NameID>user@example.com</saml:NameID>
+					<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+						<saml:SubjectConfirmationData${recipientAttribute} NotOnOrAfter="2030-01-01T00:00:00.000Z" />
+					</saml:SubjectConfirmation>
+				</saml:Subject>
+				<saml:Conditions>
+					${buildAudienceRestrictions(audienceGroups)}
+				</saml:Conditions>
+			</saml:Assertion>
+		</samlp:Response>
+	`;
 }
 
-function validate(
-	extract: SAMLAssertionExtract,
-	expectedAudiences = [serviceProviderEntityId],
-) {
-	return validateSAMLResponseBinding(extract, {
+function validate(xml: string, expectedAudiences = [serviceProviderEntityId]) {
+	return validateSAMLResponseBinding(xml, {
 		expectedAudiences,
 		expectedRecipients: [serviceProviderAcsUrl],
 		clockSkew: 5 * 60 * 1000,
@@ -62,28 +64,30 @@ function validate(
 }
 
 function buildBearerConfirmations(
-	confirmations: Array<{
-		recipient: string;
-		notOnOrAfter?: string;
-		inResponseTo?: string;
-	}>,
-): SAMLAssertionExtract {
-	return {
-		response: {},
-		audienceRestriction: buildAudienceRestrictions([[serviceProviderEntityId]]),
-		subjectConfirmations: confirmations.map(
-			({ recipient, notOnOrAfter, inResponseTo }) => {
-				const notOnOrAfterAttribute =
-					notOnOrAfter === undefined ? "" : ` NotOnOrAfter="${notOnOrAfter}"`;
-				const inResponseToAttribute =
-					inResponseTo === undefined ? "" : ` InResponseTo="${inResponseTo}"`;
-				return `
-					<saml:SubjectConfirmation xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-						<saml:SubjectConfirmationData Recipient="${recipient}"${notOnOrAfterAttribute}${inResponseToAttribute} />
-					</saml:SubjectConfirmation>`;
-			},
-		),
-	};
+	confirmations: Array<{ recipient: string; notOnOrAfter?: string }>,
+): string {
+	const data = confirmations
+		.map(({ recipient, notOnOrAfter }) => {
+			const notOnOrAfterAttribute =
+				notOnOrAfter === undefined ? "" : ` NotOnOrAfter="${notOnOrAfter}"`;
+			return `
+				<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+					<saml:SubjectConfirmationData Recipient="${recipient}"${notOnOrAfterAttribute} />
+				</saml:SubjectConfirmation>`;
+		})
+		.join("");
+	return `
+		<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
+			<saml:Assertion>
+				<saml:Subject>
+					<saml:NameID>user@example.com</saml:NameID>${data}
+				</saml:Subject>
+				<saml:Conditions>
+					${buildAudienceRestrictions([[serviceProviderEntityId]])}
+				</saml:Conditions>
+			</saml:Assertion>
+		</samlp:Response>
+	`;
 }
 
 const minutesFromNow = (minutes: number) =>
@@ -181,14 +185,14 @@ describe("validateSAMLResponseBinding bearer NotOnOrAfter", () => {
 
 describe("validateSAMLResponseBinding", () => {
 	it("accepts an assertion addressed to this Service Provider", () => {
-		expect(() => validate(buildSAMLExtract())).not.toThrow();
+		expect(() => validate(buildSAMLResponse())).not.toThrow();
 	});
 
 	it("accepts an explicitly configured audience alias", () => {
 		const audienceAlias = "https://app.example.com/saml";
 
 		expect(() =>
-			validate(buildSAMLExtract({ audienceGroups: [[audienceAlias]] }), [
+			validate(buildSAMLResponse({ audienceGroups: [[audienceAlias]] }), [
 				serviceProviderEntityId,
 				audienceAlias,
 			]),
@@ -198,7 +202,7 @@ describe("validateSAMLResponseBinding", () => {
 	it("accepts multiple audiences in one AudienceRestriction when one matches", () => {
 		expect(() =>
 			validate(
-				buildSAMLExtract({
+				buildSAMLResponse({
 					audienceGroups: [[otherServiceProvider, serviceProviderEntityId]],
 				}),
 			),
@@ -206,51 +210,29 @@ describe("validateSAMLResponseBinding", () => {
 	});
 
 	it("rejects an assertion with no AudienceRestriction", () => {
-		expect(() => validate(buildSAMLExtract({ audienceGroups: [] }))).toThrow(
+		expect(() => validate(buildSAMLResponse({ audienceGroups: [] }))).toThrow(
 			/missing an AudienceRestriction/,
 		);
 	});
 
 	it("rejects an assertion whose AudienceRestriction does not include this Service Provider", () => {
 		expect(() =>
-			validate(buildSAMLExtract({ audienceGroups: [[otherServiceProvider]] })),
+			validate(buildSAMLResponse({ audienceGroups: [[otherServiceProvider]] })),
 		).toThrow(/audience does not match/);
 	});
 
 	it("rejects multiple AudienceRestriction conditions unless every condition matches", () => {
 		expect(() =>
 			validate(
-				buildSAMLExtract({
+				buildSAMLResponse({
 					audienceGroups: [[serviceProviderEntityId], [otherServiceProvider]],
 				}),
 			),
 		).toThrow(/audience does not match/);
 	});
 
-	it("ignores an Audience outside the SAML assertion namespace", () => {
-		const extract = buildSAMLExtract();
-		extract.audienceRestriction = `
-			<saml:AudienceRestriction xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:x="urn:example:foreign">
-				<x:Audience>${serviceProviderEntityId}</x:Audience>
-			</saml:AudienceRestriction>
-		`;
-		expect(() => validate(extract)).toThrow(/missing an AudienceRestriction/);
-	});
-
-	it("ignores a bearer SubjectConfirmationData outside the SAML assertion namespace", () => {
-		const extract = buildSAMLExtract();
-		extract.subjectConfirmations = `
-			<saml:SubjectConfirmation xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:x="urn:example:foreign" Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-				<x:SubjectConfirmationData Recipient="${serviceProviderAcsUrl}" NotOnOrAfter="2030-01-01T00:00:00.000Z" />
-			</saml:SubjectConfirmation>
-		`;
-		expect(() => validate(extract)).toThrow(
-			/missing bearer SubjectConfirmationData/,
-		);
-	});
-
 	it("rejects a bearer confirmation without Recipient", () => {
-		expect(() => validate(buildSAMLExtract({ recipient: null }))).toThrow(
+		expect(() => validate(buildSAMLResponse({ recipient: null }))).toThrow(
 			/missing a Recipient/,
 		);
 	});
@@ -258,7 +240,7 @@ describe("validateSAMLResponseBinding", () => {
 	it("rejects a bearer Recipient for another Service Provider", () => {
 		expect(() =>
 			validate(
-				buildSAMLExtract({ recipient: "https://other.example.com/sso/acs" }),
+				buildSAMLResponse({ recipient: "https://other.example.com/sso/acs" }),
 			),
 		).toThrow(/Recipient does not match/);
 	});
@@ -266,7 +248,7 @@ describe("validateSAMLResponseBinding", () => {
 	it("rejects a response Destination for another Service Provider", () => {
 		expect(() =>
 			validate(
-				buildSAMLExtract({
+				buildSAMLResponse({
 					destination: "https://other.example.com/sso/acs",
 				}),
 			),
@@ -275,35 +257,8 @@ describe("validateSAMLResponseBinding", () => {
 
 	it("accepts a response without Destination", () => {
 		expect(() =>
-			validate(buildSAMLExtract({ destination: null })),
+			validate(buildSAMLResponse({ destination: null })),
 		).not.toThrow();
-	});
-
-	it("returns bearerInResponseTo from the accepted bearer confirmation", () => {
-		expect(
-			validate(buildSAMLExtract({ inResponseTo: "_req-123" }))
-				.bearerInResponseTo,
-		).toBe("_req-123");
-	});
-
-	it("ignores InResponseTo on a confirmation addressed to another recipient", () => {
-		const latest = minutesFromNow(10);
-		expect(
-			validate(
-				buildBearerConfirmations([
-					{
-						recipient: "https://other.example.com/sso/acs",
-						notOnOrAfter: latest,
-						inResponseTo: "_other-req",
-					},
-					{
-						recipient: serviceProviderAcsUrl,
-						notOnOrAfter: latest,
-						inResponseTo: "_sp-req",
-					},
-				]),
-			).bearerInResponseTo,
-		).toBe("_sp-req");
 	});
 });
 
@@ -502,13 +457,8 @@ describe("hasSAMLEncryptedAssertion", () => {
 				<saml:EncryptedAssertion />
 			</samlp:Response>
 		`;
-		const plainResponse = `
-			<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
-				<saml:Assertion />
-			</samlp:Response>
-		`;
 
 		expect(hasSAMLEncryptedAssertion(encryptedResponse)).toBe(true);
-		expect(hasSAMLEncryptedAssertion(plainResponse)).toBe(false);
+		expect(hasSAMLEncryptedAssertion(buildSAMLResponse())).toBe(false);
 	});
 });

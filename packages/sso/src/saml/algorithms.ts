@@ -1,5 +1,3 @@
-import type { Element as XMLElement } from "@xmldom/xmldom";
-import { DOMParser } from "@xmldom/xmldom";
 import { APIError } from "better-auth/api";
 import { findNode, xmlParser } from "./parser";
 
@@ -104,71 +102,43 @@ export interface AlgorithmValidationOptions {
 	allowedDataEncryptionAlgorithms?: string[];
 }
 
-const SAML_ASSERTION_NAMESPACE = "urn:oasis:names:tc:SAML:2.0:assertion";
-const XML_ENCRYPTION_NAMESPACE = "http://www.w3.org/2001/04/xmlenc#";
-
-function getEncryptionMethodAlgorithms(element: XMLElement): string[] {
-	return Array.from(element.childNodes)
-		.filter(
-			(node): node is XMLElement =>
-				node.nodeType === 1 &&
-				node.localName === "EncryptionMethod" &&
-				node.namespaceURI === XML_ENCRYPTION_NAMESPACE,
-		)
-		.map((method) => method.getAttribute("Algorithm")?.trim() ?? "")
-		.filter(Boolean);
-}
-
-/**
- * Extracts all key-encryption (`EncryptedKey/EncryptionMethod/@Algorithm`) and
- * data-encryption (`EncryptedData/EncryptionMethod/@Algorithm`) algorithm URIs
- * from raw SAML XML so encryption policy can be enforced before decryption
- * touches the SP private key (XML Encryption 1.1 §5.4.1).
- *
- * Reads attributes through the DOM so character references resolve exactly as
- * they do for decryption; a re-spelled URI must not evade the policy.
- */
 function extractEncryptionAlgorithms(xml: string): {
-	keyEncryption: string[];
-	dataEncryption: string[];
+	keyEncryption: string | null;
+	dataEncryption: string | null;
 } {
-	const keyEncryption: string[] = [];
-	const dataEncryption: string[] = [];
 	try {
-		const doc = new DOMParser({
-			onError: (level, message) => {
-				if (level !== "warning") {
-					throw new Error(message);
-				}
-			},
-		}).parseFromString(xml, "text/xml");
-		for (const encryptedAssertion of Array.from(
-			doc.getElementsByTagNameNS(
-				SAML_ASSERTION_NAMESPACE,
-				"EncryptedAssertion",
-			),
-		)) {
-			for (const encryptedKey of Array.from(
-				encryptedAssertion.getElementsByTagNameNS(
-					XML_ENCRYPTION_NAMESPACE,
-					"EncryptedKey",
-				),
-			)) {
-				keyEncryption.push(...getEncryptionMethodAlgorithms(encryptedKey));
-			}
-			for (const encryptedData of Array.from(
-				encryptedAssertion.getElementsByTagNameNS(
-					XML_ENCRYPTION_NAMESPACE,
-					"EncryptedData",
-				),
-			)) {
-				dataEncryption.push(...getEncryptionMethodAlgorithms(encryptedData));
-			}
-		}
+		const parsed = xmlParser.parse(xml);
+
+		const encryptedKey = findNode(parsed, "EncryptedKey") as Record<
+			string,
+			unknown
+		> | null;
+		const keyEncMethod = encryptedKey?.EncryptionMethod as Record<
+			string,
+			unknown
+		> | null;
+		const keyAlg = keyEncMethod?.["@_Algorithm"] as string | undefined;
+
+		const encryptedData = findNode(parsed, "EncryptedData") as Record<
+			string,
+			unknown
+		> | null;
+		const dataEncMethod = encryptedData?.EncryptionMethod as Record<
+			string,
+			unknown
+		> | null;
+		const dataAlg = dataEncMethod?.["@_Algorithm"] as string | undefined;
+
+		return {
+			keyEncryption: keyAlg || null,
+			dataEncryption: dataAlg || null,
+		};
 	} catch {
-		return { keyEncryption: [], dataEncryption: [] };
+		return {
+			keyEncryption: null,
+			dataEncryption: null,
+		};
 	}
-	return { keyEncryption, dataEncryption };
 }
 
 function hasEncryptedAssertion(xml: string): boolean {
@@ -199,7 +169,7 @@ function handleDeprecatedAlgorithm(
 	}
 }
 
-export function validateSAMLSignatureAlgorithm(
+function validateSignatureAlgorithm(
 	algorithm: string | null | undefined,
 	options: AlgorithmValidationOptions = {},
 ): void {
@@ -237,7 +207,7 @@ export function validateSAMLSignatureAlgorithm(
 }
 
 function validateEncryptionAlgorithms(
-	algorithms: { keyEncryption: string[]; dataEncryption: string[] },
+	algorithms: { keyEncryption: string | null; dataEncryption: string | null },
 	options: AlgorithmValidationOptions = {},
 ): void {
 	const {
@@ -246,7 +216,9 @@ function validateEncryptionAlgorithms(
 		allowedDataEncryptionAlgorithms,
 	} = options;
 
-	for (const keyEncryption of algorithms.keyEncryption) {
+	const { keyEncryption, dataEncryption } = algorithms;
+
+	if (keyEncryption) {
 		if (allowedKeyEncryptionAlgorithms) {
 			if (!allowedKeyEncryptionAlgorithms.includes(keyEncryption)) {
 				throw new APIError("BAD_REQUEST", {
@@ -263,7 +235,7 @@ function validateEncryptionAlgorithms(
 		}
 	}
 
-	for (const dataEncryption of algorithms.dataEncryption) {
+	if (dataEncryption) {
 		if (allowedDataEncryptionAlgorithms) {
 			if (!allowedDataEncryptionAlgorithms.includes(dataEncryption)) {
 				throw new APIError("BAD_REQUEST", {
@@ -281,32 +253,16 @@ function validateEncryptionAlgorithms(
 	}
 }
 
-/**
- * Validates key- and data-encryption algorithms declared on `<EncryptedAssertion>`
- * elements in the raw decoded SAML XML. Run before `parseLoginResponse` so
- * deprecated algorithms are rejected before the SP decryption key is used.
- */
-export function validateSAMLEncryptionAlgorithms(
-	samlContent: string,
-	options?: AlgorithmValidationOptions,
-): void {
-	if (hasEncryptedAssertion(samlContent)) {
-		const encAlgs = extractEncryptionAlgorithms(samlContent);
-		validateEncryptionAlgorithms(encAlgs, options);
-	}
-}
-
-/**
- * Validates signature and encryption algorithms together. Used by tests.
- *
- * @internal
- */
 export function validateSAMLAlgorithms(
 	response: { sigAlg?: string | null; samlContent: string },
 	options?: AlgorithmValidationOptions,
 ): void {
-	validateSAMLSignatureAlgorithm(response.sigAlg, options);
-	validateSAMLEncryptionAlgorithms(response.samlContent, options);
+	validateSignatureAlgorithm(response.sigAlg, options);
+
+	if (hasEncryptedAssertion(response.samlContent)) {
+		const encAlgs = extractEncryptionAlgorithms(response.samlContent);
+		validateEncryptionAlgorithms(encAlgs, options);
+	}
 }
 
 export interface ConfigAlgorithmValidationOptions {

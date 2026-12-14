@@ -1524,7 +1524,7 @@ kBGIJYs=
 				body: {
 					providerId: "certificate-rotation",
 					samlConfig: {
-						cert: [TEST_CERT, "cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ=="],
+						cert: [TEST_CERT, "rotated-signing-certificate"],
 					},
 				},
 				headers,
@@ -1532,9 +1532,7 @@ kBGIJYs=
 
 			expect(isAuthenticationBoundaryChange).toBe(true);
 			expect(serializedGuardInput).not.toContain(TEST_CERT);
-			expect(serializedGuardInput).not.toContain(
-				"cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ==",
-			);
+			expect(serializedGuardInput).not.toContain("rotated-signing-certificate");
 		});
 
 		it("classifies IdP metadata certificate replacement as an authentication-boundary change", async () => {
@@ -1565,9 +1563,7 @@ kBGIJYs=
 						entryPoint: "https://idp.example.com/sso",
 						wantAssertionsSigned: true,
 						idpMetadata: {
-							metadata: customIdPMetadata(
-								"b3JpZ2luYWxTaWduaW5nQ2VydGlmaWNhdGU=",
-							),
+							metadata: customIdPMetadata("original-signing-certificate"),
 						},
 						spMetadata: {},
 					},
@@ -1579,9 +1575,7 @@ kBGIJYs=
 					providerId: "metadata-certificate-replacement",
 					samlConfig: {
 						idpMetadata: {
-							metadata: customIdPMetadata(
-								"cmVwbGFjZW1lbnRTaWduaW5nQ2VydGlmaWNhdGU=",
-							),
+							metadata: customIdPMetadata("replacement-signing-certificate"),
 						},
 					},
 				},
@@ -2517,9 +2511,9 @@ kBGIJYs=
 			});
 
 			for (const samlConfig of [
-				{ cert: [TEST_CERT, "cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ=="] },
-				{ cert: "cm90YXRlZFNpZ25pbmdDZXJ0aWZpY2F0ZQ==" },
-				{ idpMetadata: { cert: "bmV4dFNpZ25pbmdDZXJ0aWZpY2F0ZQ==" } },
+				{ cert: [TEST_CERT, "rotated-signing-certificate"] },
+				{ cert: "rotated-signing-certificate" },
+				{ idpMetadata: { cert: "next-signing-certificate" } },
 			]) {
 				const response = await auth.api.updateSSOProvider({
 					body: { providerId: "my-saml-provider", samlConfig },
