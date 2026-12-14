@@ -254,6 +254,66 @@ function parseSelectorStringContent(raw: string): string | undefined {
 	return raw.length >= 2 ? raw.slice(1, -1) : undefined;
 }
 
+interface TooLongPatchPathResult {
+	readonly ok: false;
+	readonly reason: "tooLong";
+	readonly detail: string;
+}
+
+function tooLongPatchPath(
+	rawPath: string,
+	maxPathLength: number | undefined,
+): TooLongPatchPathResult | null {
+	if (maxPathLength !== undefined && rawPath.length > maxPathLength) {
+		return {
+			ok: false,
+			reason: "tooLong",
+			detail: `SCIM PATCH path exceeds the maximum length of ${maxPathLength} characters`,
+		};
+	}
+	return null;
+}
+
+function isReadOnlyCommonPath(lower: string): boolean {
+	return (
+		lower === "id" ||
+		lower === "schemas" ||
+		lower === "meta" ||
+		lower.startsWith("meta.")
+	);
+}
+
+function invalidUserPatchPath(rawPath: string): SCIMUserPatchPathResult {
+	return {
+		ok: false,
+		reason: "invalidPath",
+		detail: `User PATCH path ${rawPath} is not supported`,
+	};
+}
+
+function parseUserPatchFilterSelector(filter: ScannedFilterExpression): {
+	readonly selectorType?: string;
+	readonly selectorPrimary?: boolean;
+} | null {
+	if (filter.attributeLower === "type") {
+		if (filter.literal.kind !== "quoted") return null;
+		const selectorType = parseSelectorStringContent(filter.literal.raw)
+			?.trim()
+			.toLowerCase();
+		return selectorType ? { selectorType } : null;
+	}
+	if (filter.attributeLower === "primary") {
+		if (filter.literal.kind === "boolean") {
+			return { selectorPrimary: filter.literal.value };
+		}
+		const lower = parseSelectorStringContent(filter.literal.raw)?.toLowerCase();
+		if (lower === "true") return { selectorPrimary: true };
+		if (lower === "false") return { selectorPrimary: false };
+		return null;
+	}
+	return null;
+}
+
 export type ParsedSCIMUserPatchPath =
 	| { readonly kind: "readOnly"; readonly rawPath: string }
 	| { readonly kind: "enterpriseRoot"; readonly separator: "." | ":" }
@@ -284,32 +344,16 @@ export function parseSCIMUserPatchPath(
 	rawPath: string,
 	maxPathLength?: number,
 ): SCIMUserPatchPathResult {
-	if (maxPathLength !== undefined && rawPath.length > maxPathLength) {
-		return {
-			ok: false,
-			reason: "tooLong",
-			detail: `SCIM PATCH path exceeds the maximum length of ${maxPathLength} characters`,
-		};
-	}
+	const tooLong = tooLongPatchPath(rawPath, maxPathLength);
+	if (tooLong) return tooLong;
 
 	const trimmed = rawPath.trim();
-	if (!trimmed) {
-		return {
-			ok: false,
-			reason: "invalidPath",
-			detail: `User PATCH path ${rawPath} is not supported`,
-		};
-	}
+	if (!trimmed) return invalidUserPatchPath(rawPath);
 
 	const canonicalPath = resolveSCIMCanonicalAttributePath("User", trimmed);
 	const canonicalLower = canonicalPath.toLowerCase();
 
-	if (
-		canonicalLower === "id" ||
-		canonicalLower === "schemas" ||
-		canonicalLower === "meta" ||
-		canonicalLower.startsWith("meta.")
-	) {
+	if (isReadOnlyCommonPath(canonicalLower)) {
 		return {
 			ok: true,
 			target: { kind: "readOnly", rawPath },
@@ -337,141 +381,49 @@ export function parseSCIMUserPatchPath(
 
 	const len = relativePath.length;
 	const attrToken = scanIdentifier(relativePath, 0, len);
-	if (!attrToken) {
-		return {
-			ok: false,
-			reason: "invalidPath",
-			detail: `User PATCH path ${rawPath} is not supported`,
-		};
-	}
+	if (!attrToken) return invalidUserPatchPath(rawPath);
 
 	let cursor = attrToken.nextIndex;
 	const wsAfterAttr = skipWhitespace(relativePath, cursor, len);
 	let hasFilter = false;
 	let selectorType: string | undefined;
 	let selectorPrimary: boolean | undefined;
-	let subAttributeRaw: string | undefined;
 
 	if (wsAfterAttr < len && relativePath.charCodeAt(wsAfterAttr) === 0x5b) {
 		// Filtered value path: attr [ filter ] ( . subAttr )?
 		const filter = scanSimpleEqFilter(relativePath, wsAfterAttr, len);
-		if (!filter) {
-			return {
-				ok: false,
-				reason: "invalidPath",
-				detail: `User PATCH path ${rawPath} is not supported`,
-			};
-		}
+		if (!filter) return invalidUserPatchPath(rawPath);
+		const selector = parseUserPatchFilterSelector(filter);
+		if (!selector) return invalidUserPatchPath(rawPath);
 		hasFilter = true;
-		if (filter.attributeLower === "type") {
-			if (filter.literal.kind !== "quoted") {
-				return {
-					ok: false,
-					reason: "invalidPath",
-					detail: `User PATCH path ${rawPath} is not supported`,
-				};
-			}
-			const parsedValue = parseSelectorStringContent(filter.literal.raw);
-			if (!parsedValue || parsedValue.length === 0) {
-				return {
-					ok: false,
-					reason: "invalidPath",
-					detail: `User PATCH path ${rawPath} is not supported`,
-				};
-			}
-			selectorType = parsedValue.trim().toLowerCase();
-			if (!selectorType) {
-				return {
-					ok: false,
-					reason: "invalidPath",
-					detail: `User PATCH path ${rawPath} is not supported`,
-				};
-			}
-		} else if (filter.attributeLower === "primary") {
-			if (filter.literal.kind === "boolean") {
-				selectorPrimary = filter.literal.value;
-			} else {
-				const parsedValue = parseSelectorStringContent(filter.literal.raw);
-				const lower = parsedValue?.toLowerCase();
-				if (lower === "true") {
-					selectorPrimary = true;
-				} else if (lower === "false") {
-					selectorPrimary = false;
-				} else {
-					return {
-						ok: false,
-						reason: "invalidPath",
-						detail: `User PATCH path ${rawPath} is not supported`,
-					};
-				}
-			}
-		} else {
-			return {
-				ok: false,
-				reason: "invalidPath",
-				detail: `User PATCH path ${rawPath} is not supported`,
-			};
-		}
-
+		selectorType = selector.selectorType;
+		selectorPrimary = selector.selectorPrimary;
 		cursor = skipWhitespace(relativePath, filter.nextIndex, len);
-		if (cursor < len) {
-			if (relativePath.charCodeAt(cursor) !== 0x2e) {
-				return {
-					ok: false,
-					reason: "invalidPath",
-					detail: `User PATCH path ${rawPath} is not supported`,
-				};
-			}
-			cursor = skipWhitespace(relativePath, cursor + 1, len);
-			const subToken = scanIdentifier(relativePath, cursor, len);
-			if (!subToken || subToken.nextIndex !== len) {
-				return {
-					ok: false,
-					reason: "invalidPath",
-					detail: `User PATCH path ${rawPath} is not supported`,
-				};
-			}
-			subAttributeRaw = subToken.value;
-		}
-	} else if (cursor < len) {
-		// Simple dotted path: attr.subAttr (no spaces allowed around dot).
+	}
+
+	let subAttributeRaw: string | undefined;
+	if (cursor < len) {
+		// Unfiltered paths reject whitespace around `.`; filtered paths allow it.
 		if (relativePath.charCodeAt(cursor) !== 0x2e) {
-			return {
-				ok: false,
-				reason: "invalidPath",
-				detail: `User PATCH path ${rawPath} is not supported`,
-			};
+			return invalidUserPatchPath(rawPath);
 		}
-		const subToken = scanIdentifier(relativePath, cursor + 1, len);
+		const subStart = hasFilter
+			? skipWhitespace(relativePath, cursor + 1, len)
+			: cursor + 1;
+		const subToken = scanIdentifier(relativePath, subStart, len);
 		if (!subToken || subToken.nextIndex !== len) {
-			return {
-				ok: false,
-				reason: "invalidPath",
-				detail: `User PATCH path ${rawPath} is not supported`,
-			};
+			return invalidUserPatchPath(rawPath);
 		}
 		subAttributeRaw = subToken.value;
 	}
 
 	const attribute = attributesMap.get(attrToken.value.toLowerCase());
-	if (!attribute) {
-		return {
-			ok: false,
-			reason: "invalidPath",
-			detail: `User PATCH path ${rawPath} is not supported`,
-		};
-	}
+	if (!attribute) return invalidUserPatchPath(rawPath);
 
 	const subAttribute = subAttributeRaw
 		? attribute.subAttributesByLowerName?.get(subAttributeRaw.toLowerCase())
 		: undefined;
-	if (subAttributeRaw && !subAttribute) {
-		return {
-			ok: false,
-			reason: "invalidPath",
-			detail: `User PATCH path ${rawPath} is not supported`,
-		};
-	}
+	if (subAttributeRaw && !subAttribute) return invalidUserPatchPath(rawPath);
 
 	if (hasFilter && !attribute.multiValued) {
 		return {
@@ -515,6 +467,14 @@ export type SCIMGroupPatchPathResult =
 			readonly detail: string;
 	  };
 
+function invalidGroupPatchPath(): SCIMGroupPatchPathResult {
+	return {
+		ok: false,
+		reason: "invalidPath",
+		detail: "Unsupported Group PATCH path",
+	};
+}
+
 /**
  * Parse a SCIM Group PATCH path in a single linear pass with zero regex
  * backtracking.
@@ -523,30 +483,14 @@ export function parseSCIMGroupPatchPath(
 	rawPath: string,
 	maxPathLength?: number,
 ): SCIMGroupPatchPathResult {
-	if (maxPathLength !== undefined && rawPath.length > maxPathLength) {
-		return {
-			ok: false,
-			reason: "tooLong",
-			detail: `SCIM PATCH path exceeds the maximum length of ${maxPathLength} characters`,
-		};
-	}
+	const tooLong = tooLongPatchPath(rawPath, maxPathLength);
+	if (tooLong) return tooLong;
 
 	const normalized = stripSCIMCoreAttributePrefix("Group", rawPath.trim());
-	if (!normalized) {
-		return {
-			ok: false,
-			reason: "invalidPath",
-			detail: "Unsupported Group PATCH path",
-		};
-	}
+	if (!normalized) return invalidGroupPatchPath();
 
 	const lower = normalized.toLowerCase();
-	if (
-		lower === "id" ||
-		lower === "schemas" ||
-		lower === "meta" ||
-		lower.startsWith("meta.")
-	) {
+	if (isReadOnlyCommonPath(lower)) {
 		return {
 			ok: true,
 			target: { kind: "readOnly", rawPath },
@@ -585,11 +529,7 @@ export function parseSCIMGroupPatchPath(
 		}
 	}
 
-	return {
-		ok: false,
-		reason: "invalidPath",
-		detail: "Unsupported Group PATCH path",
-	};
+	return invalidGroupPatchPath();
 }
 
 /**
