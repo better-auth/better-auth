@@ -246,9 +246,8 @@ async function captureLinkPersistenceFence(
 	let initiatingSession: InitiatingSessionState | null = null;
 	let fallbackSessionUser: User | null = null;
 	if (isStateful(c)) {
-		let sessionToken: string | null = null;
 		if (link.encryptedSessionToken) {
-			sessionToken = await symmetricDecrypt({
+			const sessionToken = await symmetricDecrypt({
 				key: deriveEncryptionKey(
 					c.context.secretConfig,
 					"oauth-link-session-token",
@@ -256,10 +255,6 @@ async function captureLinkPersistenceFence(
 				data: link.encryptedSessionToken,
 			}).catch(() => null);
 			if (!sessionToken) return null;
-		} else {
-			sessionToken = await readRequestSessionToken(c);
-		}
-		if (sessionToken) {
 			const source = await readAuthoritativeSession(
 				c,
 				sessionToken,
@@ -272,6 +267,22 @@ async function captureLinkPersistenceFence(
 				userId: String(link.userId),
 				userSnapshot: null,
 			};
+		} else {
+			const reqSessionToken = await readRequestSessionToken(c);
+			if (reqSessionToken) {
+				const source = await readAuthoritativeSession(
+					c,
+					reqSessionToken,
+					link.userId,
+				);
+				if (!source) return null;
+				fallbackSessionUser = source.user;
+				initiatingSession = {
+					token: reqSessionToken,
+					userId: String(link.userId),
+					userSnapshot: null,
+				};
+			}
 		}
 	}
 
@@ -450,23 +461,6 @@ async function refreshUserSnapshotAfterOwnWrite(
 		fence.initiatingSession.userSnapshot = nextSnapshot;
 	}
 	return true;
-}
-
-function assertExactAccountBinding(
-	persisted: Pick<Account, "accountId" | "providerId" | "userId">,
-	expectedAccount: Pick<OAuthAccountData, "accountId" | "providerId">,
-	expectedUserId: string,
-): void {
-	if (
-		persisted.accountId !== expectedAccount.accountId ||
-		persisted.providerId !== expectedAccount.providerId ||
-		persisted.userId !== expectedUserId
-	) {
-		throw new APIError("CONFLICT", {
-			code: "account_hook_binding_conflict",
-			message: "Account hook changed the selected authentication binding",
-		});
-	}
 }
 
 export async function linkOAuthAccount(
@@ -831,8 +825,16 @@ export async function handleOAuthUserInfo(
 						data: null,
 					};
 				}
-				if (requireExactAccountBinding) {
-					assertExactAccountBinding(createdAccount, account, dbUser.user.id);
+				if (
+					requireExactAccountBinding &&
+					(createdAccount.accountId !== account.accountId ||
+						createdAccount.providerId !== account.providerId ||
+						createdAccount.userId !== dbUser.user.id)
+				) {
+					throw new APIError("CONFLICT", {
+						code: "account_hook_binding_conflict",
+						message: "Account hook changed the selected authentication binding",
+					});
 				}
 				if (c.context.options.account?.storeAccountCookie) {
 					pendingAccountCookie = createdAccount;
@@ -976,8 +978,16 @@ export async function handleOAuthUserInfo(
 						data: null,
 					};
 				}
-				if (requireExactAccountBinding) {
-					assertExactAccountBinding(updatedAccount, account, dbUser.user.id);
+				if (
+					requireExactAccountBinding &&
+					(updatedAccount.accountId !== account.accountId ||
+						updatedAccount.providerId !== account.providerId ||
+						updatedAccount.userId !== dbUser.user.id)
+				) {
+					throw new APIError("CONFLICT", {
+						code: "account_hook_binding_conflict",
+						message: "Account hook changed the selected authentication binding",
+					});
 				}
 				if (c.context.options.account?.storeAccountCookie) {
 					pendingAccountCookie = updatedAccount;
@@ -1182,8 +1192,16 @@ export async function handleOAuthUserInfo(
 				};
 			}
 			const { createdUser, createdAccount } = created;
-			if (requireExactAccountBinding) {
-				assertExactAccountBinding(createdAccount, account, createdUser.id);
+			if (
+				requireExactAccountBinding &&
+				(createdAccount.accountId !== account.accountId ||
+					createdAccount.providerId !== account.providerId ||
+					createdAccount.userId !== createdUser.id)
+			) {
+				throw new APIError("CONFLICT", {
+					code: "account_hook_binding_conflict",
+					message: "Account hook changed the selected authentication binding",
+				});
 			}
 			user = createdUser;
 			// Re-read after `runWithTransaction` so post-commit `user.create.after`
