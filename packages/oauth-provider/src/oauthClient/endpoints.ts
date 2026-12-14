@@ -109,49 +109,33 @@ export async function getClientsEndpoint(
 	const authority = await resolveClientSessionAuthority(ctx, opts, "list");
 
 	const referenceId = await authority.getReferenceId();
-	if (referenceId) {
-		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
-			ctx.context.adapter,
-			{
-				model: "oauthClient",
-				where: [{ field: "referenceId", value: referenceId }],
-			},
-			{
-				defaultPageSize:
-					ctx.context.options.advanced?.database?.defaultFindManyLimit,
-			},
-		).then((res) => {
-			return res.map((v) => {
-				const res = schemaToOAuth(v);
-				res.client_secret = undefined;
-				return res;
-			});
-		});
-		return dbClients;
-	} else if (authority.session.user.id) {
-		const dbClients = await findAllPages<SchemaClient<Scope[]>>(
-			ctx.context.adapter,
-			{
-				model: "oauthClient",
-				where: [{ field: "userId", value: authority.session.user.id }],
-			},
-			{
-				defaultPageSize:
-					ctx.context.options.advanced?.database?.defaultFindManyLimit,
-			},
-		).then((res) => {
-			return res.map((v) => {
-				const res = schemaToOAuth(v);
-				res.client_secret = undefined;
-				return res;
-			});
-		});
-		return dbClients;
-	} else {
+	const userId = authority.session.user.id;
+	if (!referenceId && !userId) {
 		throw new APIError("BAD_REQUEST", {
 			message: "either user_id or reference_id must be provided",
 		});
 	}
+
+	const dbClients = await findAllPages<SchemaClient<Scope[]>>(
+		ctx.context.adapter,
+		{
+			model: "oauthClient",
+			where: [
+				referenceId
+					? { field: "referenceId", value: referenceId }
+					: { field: "userId", value: userId },
+			],
+		},
+		{
+			defaultPageSize:
+				ctx.context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
+	return dbClients.map((v) => {
+		const res = schemaToOAuth(v);
+		res.client_secret = undefined;
+		return res;
+	});
 }
 
 export async function deleteClientEndpoint(
