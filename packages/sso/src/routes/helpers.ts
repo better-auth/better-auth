@@ -418,19 +418,20 @@ export async function deleteSAMLSessionRecord(
 			options: ctx.options,
 			hooks: [{ source: "user", hooks: databaseHooks }],
 		});
-		const deleted = await deleteWithHooks(
-			[{ field: "id", value: record.id }],
-			"verification",
-		);
-		if (deleted === null) {
-			return;
-		}
-	} else {
-		await ctx.adapter.delete({
-			model: "verification",
-			where: [{ field: "id", value: record.id }],
+		await deleteWithHooks([{ field: "id", value: record.id }], "verification", {
+			executeMainFn: true,
+			onDeleted: async () => {
+				await ctx.options.secondaryStorage?.delete(
+					`verification:${record.identifier}`,
+				);
+			},
 		});
+		return;
 	}
+	await ctx.adapter.delete({
+		model: "verification",
+		where: [{ field: "id", value: record.id }],
+	});
 	await ctx.options.secondaryStorage?.delete(
 		`verification:${record.identifier}`,
 	);

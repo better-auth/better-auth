@@ -240,7 +240,7 @@ For IdP-initiated logout, Better Auth matches the provider and `NameID` first. T
 
 * **One or more values.** Better Auth ends sessions with a matching index. If the only stored session has no index, Better Auth ends that session too.
 * **An empty element.** An explicit `<samlp:SessionIndex/>` ends no sessions and leaves the browser cookie intact.
-* **No element.** Better Auth ends the most recent stored session. It also signs out the current browser if it belongs to the same provider and `NameID`. Other browsers stay signed in.
+* **No element.** By default, Better Auth ends the most recent stored session. It also signs out the current browser if it belongs to the same provider and `NameID`. When `saml.wantLogoutRequestSigned` is enabled, a verified HTTP-POST logout request without an index ends all stored sessions for that provider and `NameID`.
 
 You can configure how Better Auth validates logout messages with the following options.
 

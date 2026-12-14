@@ -8304,9 +8304,10 @@ describe("SAML user resolution HTTP", () => {
 	async function createSLOInstance(
 		storage: Partial<SLOStorageCase> = {},
 		extraAuthOptions: Record<string, unknown> = {},
+		samlOptions: SSOOptions["saml"] = {},
 	) {
 		const instance = await createSAMLUserResolutionInstance(
-			{ saml: { enableSingleLogout: true } },
+			{ saml: { enableSingleLogout: true, ...samlOptions } },
 			{
 				...extraAuthOptions,
 				...("secondaryStorage" in storage &&
@@ -8329,6 +8330,25 @@ describe("SAML user resolution HTTP", () => {
 			updateOnlyFirstMatch(context.adapter);
 		}
 		return instance;
+	}
+
+	async function signUpUnrelatedUser(baseURL: string) {
+		const cookies: CookieJar = new Map();
+		const { response } = await fetchJSON(
+			`${baseURL}/api/auth/sign-up/email`,
+			{
+				method: "POST",
+				headers: { "content-type": "application/json", origin: baseURL },
+				body: JSON.stringify({
+					email: "unrelated@example.com",
+					name: "Unrelated User",
+					password: "test-password",
+				}),
+			},
+			cookies,
+		);
+		expect(response.status).toBe(200);
+		return cookies;
 	}
 
 	async function signInWithSessionIndex(
@@ -8951,35 +8971,11 @@ describe("SAML user resolution HTTP", () => {
 
 		it("preserves an unrelated browser session and cookie on omitted-index SLO", async () => {
 			const instance = await createSLOInstance();
-			const context = await instance.auth.$context;
 			const samlBrowser = await signInWithSessionIndex(
 				instance.baseURL,
 				"idx-owned",
 			);
-			const unrelatedUser = await context.adapter.create<User>({
-				model: "user",
-				data: {
-					email: "unrelated@email.com",
-					emailVerified: true,
-					name: "Unrelated",
-					createdAt: new Date(),
-					updatedAt: new Date(),
-				},
-			});
-			const unrelatedSession = await context.internalAdapter.createSession(
-				unrelatedUser.id,
-			);
-			const { makeSignature } = await import("better-auth/crypto");
-			const unrelatedSig = await makeSignature(
-				unrelatedSession.token,
-				context.secret,
-			);
-			const unrelatedBrowser: CookieJar = new Map([
-				[
-					"better-auth.session_token",
-					encodeURIComponent(`${unrelatedSession.token}.${unrelatedSig}`),
-				],
-			]);
+			const unrelatedBrowser = await signUpUnrelatedUser(instance.baseURL);
 
 			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
 			const sloRes = await fetch(buildLogoutRequestUrl(sloLocation), {
@@ -9110,6 +9106,173 @@ describe("SAML user resolution HTTP", () => {
 			expect(before).toEqual([firstId, secondId]);
 			expect(after).toEqual([firstId]);
 			expect(await storedSessionIds()).toEqual([secondId]);
+		});
+
+		/**
+		 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf#page=61 SAML Core 2.0 §3.7.3.1
+		 */
+		it("ends all matching sessions after verifying a signed POST without SessionIndex", async () => {
+			const postIdpMetadata = idpMetadata.replace(
+				'<md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://localhost:8081/api/sso/saml2/idp/slo"/>',
+				'<md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://localhost:8081/api/sso/saml2/idp/slo"/><md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="http://localhost:8081/api/sso/saml2/idp/slo"/>',
+			);
+			const instance = await createSLOInstance(
+				{},
+				{},
+				{ wantLogoutRequestSigned: true },
+			);
+			const first = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-signed-1",
+			);
+			const middle = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-signed-2",
+			);
+			const latest = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-signed-3",
+			);
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			await replacePersistedSAMLConfiguration(instance, {
+				...persistedSAMLConfiguration(),
+				spMetadata: {
+					metadata: spMetadata.replace(
+						'<md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://localhost:3001/api/sso/saml2/sp/sls"/>',
+						`<md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${sloLocation}"/>`,
+					),
+				},
+				idpMetadata: {
+					...persistedSAMLConfiguration().idpMetadata,
+					metadata: postIdpMetadata,
+				} as ReturnType<typeof persistedSAMLConfiguration>["idpMetadata"],
+			});
+			const unrelatedBrowser = await signUpUnrelatedUser(instance.baseURL);
+
+			const unsignedPost = await fetch(sloLocation, {
+				method: "POST",
+				headers: {
+					"content-type": "application/x-www-form-urlencoded",
+					cookie: cookieHeader(unrelatedBrowser),
+				},
+				body: new URLSearchParams({
+					SAMLRequest: Buffer.from(
+						`<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_unsigned_${randomUUID()}" Version="2.0" IssueInstant="${new Date().toISOString()}" Destination="${sloLocation}"><saml:Issuer>http://localhost:8081/api/sso/saml2/idp/metadata</saml:Issuer><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">test@email.com</saml:NameID></samlp:LogoutRequest>`,
+					).toString("base64"),
+				}),
+				redirect: "manual",
+			});
+			expect(unsignedPost.status).toBe(400);
+			expect(
+				(await getSessionBody(instance.baseURL, first))?.session,
+			).toBeTruthy();
+			expect(
+				(await getSessionBody(instance.baseURL, middle))?.session,
+			).toBeTruthy();
+			expect(
+				(await getSessionBody(instance.baseURL, latest))?.session,
+			).toBeTruthy();
+
+			const identityProvider = saml.IdentityProvider({
+				metadata: postIdpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+			});
+			const serviceProvider = saml.ServiceProvider({
+				entityID: "https://service.example.com/saml",
+				wantLogoutRequestSigned: true,
+				singleLogoutService: [
+					{
+						Binding: "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+						Location: sloLocation,
+					},
+				],
+			});
+			const { context: signedSamlRequest } =
+				identityProvider.createLogoutRequest(
+					serviceProvider,
+					saml.Constants.wording.binding.post,
+					{ logoutNameID: "test@email.com" },
+				) as { context: string };
+
+			const signedPost = await fetch(sloLocation, {
+				method: "POST",
+				headers: {
+					"content-type": "application/x-www-form-urlencoded",
+					cookie: cookieHeader(unrelatedBrowser),
+				},
+				body: new URLSearchParams({ SAMLRequest: signedSamlRequest }),
+				redirect: "manual",
+			});
+			expect(signedPost.status).toBe(200);
+			const setCookies = signedPost.headers.getSetCookie?.() ?? [];
+			expect(
+				setCookies.some((c) => c.includes("Max-Age=0") || c.includes("=;")),
+			).toBe(false);
+			expect(await getSessionBody(instance.baseURL, first)).toBeNull();
+			expect(await getSessionBody(instance.baseURL, middle)).toBeNull();
+			expect(await getSessionBody(instance.baseURL, latest)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, unrelatedBrowser))?.session,
+			).toBeTruthy();
+		});
+
+		it("evicts cached logout records when the after hook throws or the row is already gone", async () => {
+			const samlKey = "saml-session:workforce-saml:test@email.com";
+			let throwAfter = true;
+			const { auth, baseURL } = await createSLOInstance(
+				{ secondaryStorage: true, storeInDatabase: true },
+				{
+					databaseHooks: {
+						verification: {
+							delete: {
+								async after(row: Verification) {
+									if (throwAfter && row.identifier === samlKey) {
+										throw new Error("Simulated after-delete hook failure");
+									}
+								},
+							},
+						},
+					},
+				},
+			);
+			const { adapter, internalAdapter } = await auth.$context;
+
+			const browser1 = await signInWithSessionIndex(baseURL, "idx-cache-fail");
+			await signOutBrowser(baseURL, browser1);
+			expect(await internalAdapter.findVerificationValue(samlKey)).toBeNull();
+			expect(
+				await adapter.findMany<Verification>({
+					model: "verification",
+					where: [{ field: "identifier", value: samlKey }],
+				}),
+			).toHaveLength(0);
+
+			throwAfter = false;
+			const browser2 = await signInWithSessionIndex(
+				baseURL,
+				"idx-cache-missing",
+			);
+			const [dbRow] = await adapter.findMany<Verification>({
+				model: "verification",
+				where: [{ field: "identifier", value: samlKey }],
+			});
+			expect(dbRow).toBeDefined();
+			await adapter.delete({
+				model: "verification",
+				where: [{ field: "id", value: dbRow!.id }],
+			});
+			expect(
+				await internalAdapter.findVerificationValue(samlKey),
+			).not.toBeNull();
+
+			const sloLocation = `${baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const sloRetry = await fetch(buildLogoutRequestUrl(sloLocation), {
+				redirect: "manual",
+			});
+			expect(sloRetry.status).toBe(302);
+			expect(await getSessionBody(baseURL, browser2)).toBeNull();
+			expect(await internalAdapter.findVerificationValue(samlKey)).toBeNull();
 		});
 	});
 });

@@ -2552,10 +2552,15 @@ async function handleLogoutRequest(
 		: null;
 	const currentBelongsToKey = key && currentLookup?.value === key;
 
+	// parseLogoutRequest verifies signatures when wantLogoutRequestSigned is true,
+	// so reaching this point with that flag guarantees an authenticated request.
+	const isVerifiedSignedRequest =
+		sp.entitySetting.wantLogoutRequestSigned === true;
 	const secondaryStorageOnly = isSecondaryStorageOnly(ctx.context);
 	const recordsToCheck =
 		key && stored
-			? secondaryStorageOnly || !hasRequestedSessionIndex
+			? secondaryStorageOnly ||
+				(!hasRequestedSessionIndex && !isVerifiedSignedRequest)
 				? [stored]
 				: await findSAMLSessionRecords(ctx.context, stored.identifier)
 			: [];
