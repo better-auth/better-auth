@@ -2,10 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError, getSessionFromCtx } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import type { ClientJwks } from "../client-jwks";
-import {
-	assertValidClientJwks,
-	getAssertionSigningAlgorithms,
-} from "../client-jwks";
+import { assertValidClientJwks } from "../client-jwks";
 import { getEndpointUrl } from "../dpop";
 import type { OAuthClientRegistrationMetadata } from "../register";
 import { checkOAuthClient, oauthToSchema, schemaToOAuth } from "../register";
@@ -325,9 +322,6 @@ export async function updateClientEndpoint(
 				? "clientMetadataDocument"
 				: undefined,
 			clientDiscoveryId: client.clientDiscoveryId ?? undefined,
-			// Updates cannot change jwks or the auth method, so the stored keys
-			// keep working even after assertionSigningAlgorithms narrows.
-			checkKeyAlgorithms: false,
 		},
 	);
 
@@ -503,7 +497,7 @@ export async function rotateClientKeysEndpoint(
 		});
 	}
 	const { body } = ctx;
-	assertValidClientJwks(body.jwks, getAssertionSigningAlgorithms(opts));
+	assertValidClientJwks(body.jwks);
 
 	const { client } = await verifyClientAssertion(
 		ctx,
