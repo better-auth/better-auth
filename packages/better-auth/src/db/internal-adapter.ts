@@ -882,6 +882,19 @@ export const createInternalAdapter = (
 		}
 	}
 
+	async function resolveVerificationIdentifiers(
+		identifier: string,
+	): Promise<[string] | [string, string]> {
+		const storageOption = getStorageOption(
+			identifier,
+			options.verification?.storeIdentifier,
+		);
+		const storedIdentifier = await processIdentifier(identifier, storageOption);
+		return storageOption && storageOption !== "plain"
+			? [storedIdentifier, identifier]
+			: [storedIdentifier];
+	}
+
 	return {
 		createOAuthUser: async (
 			user: Omit<User, "id" | "createdAt" | "updatedAt">,
@@ -1820,13 +1833,8 @@ export const createInternalAdapter = (
 			data: Omit<Verification, "createdAt" | "id" | "updatedAt"> &
 				Partial<Verification>,
 		) => {
-			const storageOption = getStorageOption(
+			const [storedIdentifier] = await resolveVerificationIdentifiers(
 				data.identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				data.identifier,
-				storageOption,
 			);
 
 			const verification = await createWithHooks(
@@ -1858,31 +1866,13 @@ export const createInternalAdapter = (
 			return verification as Verification | null;
 		},
 		findVerificationValue: async (identifier: string) => {
-			const storageOption = getStorageOption(
-				identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				identifier,
-				storageOption,
-			);
+			const identifiers = await resolveVerificationIdentifiers(identifier);
 
 			if (secondaryStorage) {
-				const cached = await secondaryStorage.get(
-					`verification:${storedIdentifier}`,
-				);
-				if (cached) {
-					const parsed = safeJSONParse<Verification>(cached);
-					if (parsed) {
-						return parsed;
-					}
-				}
-				if (storageOption && storageOption !== "plain") {
-					const plainCached = await secondaryStorage.get(
-						`verification:${identifier}`,
-					);
-					if (plainCached) {
-						const parsed = safeJSONParse<Verification>(plainCached);
+				for (const id of identifiers) {
+					const cached = await secondaryStorage.get(`verification:${id}`);
+					if (cached) {
+						const parsed = safeJSONParse<Verification>(cached);
 						if (parsed) {
 							return parsed;
 						}
@@ -1904,10 +1894,10 @@ export const createInternalAdapter = (
 				});
 			}
 
-			let verification = await findByIdentifier(storedIdentifier);
-
-			if (!verification.length && storageOption && storageOption !== "plain") {
-				verification = await findByIdentifier(identifier);
+			let verification: Verification[] = [];
+			for (const id of identifiers) {
+				verification = await findByIdentifier(id);
+				if (verification.length) break;
 			}
 
 			const found = (verification[0] as Verification | undefined) ?? null;
@@ -1946,14 +1936,8 @@ export const createInternalAdapter = (
 			return found;
 		},
 		deleteVerificationByIdentifier: async (identifier: string) => {
-			const storageOption = getStorageOption(
-				identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				identifier,
-				storageOption,
-			);
+			const [storedIdentifier] =
+				await resolveVerificationIdentifiers(identifier);
 
 			if (secondaryStorage) {
 				await secondaryStorage.delete(`verification:${storedIdentifier}`);
@@ -1989,18 +1973,7 @@ export const createInternalAdapter = (
 		consumeVerificationValue: async (
 			identifier: string,
 		): Promise<Verification | null> => {
-			const storageOption = getStorageOption(
-				identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				identifier,
-				storageOption,
-			);
-			const identifiersToTry =
-				storageOption && storageOption !== "plain"
-					? [storedIdentifier, identifier]
-					: [storedIdentifier];
+			const identifiersToTry = await resolveVerificationIdentifiers(identifier);
 
 			// After a JSON round-trip `expiresAt` arrives as a string, so coerce
 			// it back to a valid `Date` to match what the DB adapter returns.
@@ -2094,14 +2067,6 @@ export const createInternalAdapter = (
 			return consumed;
 		},
 		verifyVerificationValue: async (identifier, verifyOptions) => {
-			const storageOption = getStorageOption(
-				identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				identifier,
-				storageOption,
-			);
 			return verifyVerificationAttempt(
 				{
 					adapter,
@@ -2109,9 +2074,7 @@ export const createInternalAdapter = (
 					secondaryStorage,
 					storeInDatabase: options.verification?.storeInDatabase,
 				},
-				storageOption && storageOption !== "plain"
-					? [storedIdentifier, identifier]
-					: [storedIdentifier],
+				await resolveVerificationIdentifiers(identifier),
 				verifyOptions,
 			);
 		},
@@ -2173,13 +2136,8 @@ export const createInternalAdapter = (
 				options,
 				{ adapter, model: "verification" },
 			);
-			const storageOption = getStorageOption(
+			const [storedIdentifier] = await resolveVerificationIdentifiers(
 				data.identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				data.identifier,
-				storageOption,
 			);
 			const findMarker = (id: string) =>
 				adapter.findOne<Verification>({
@@ -2297,14 +2255,8 @@ export const createInternalAdapter = (
 			identifier: string,
 			data: Partial<Verification>,
 		) => {
-			const storageOption = getStorageOption(
-				identifier,
-				options.verification?.storeIdentifier,
-			);
-			const storedIdentifier = await processIdentifier(
-				identifier,
-				storageOption,
-			);
+			const [storedIdentifier] =
+				await resolveVerificationIdentifiers(identifier);
 
 			const cacheKey = `verification:${storedIdentifier}`;
 			const writeCache = async (update: Partial<Verification>) => {
