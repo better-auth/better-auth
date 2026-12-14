@@ -46,6 +46,8 @@ export interface SCIMEqualityFilter<Attribute extends string> {
 	value: string;
 }
 
+export type SCIMFilterCombinator = "and" | "or";
+
 export interface SCIMClassicPagination {
 	/** One-based index of the first requested resource. */
 	startIndex: number;
@@ -158,6 +160,7 @@ export type SCIMQueryParseResult<Value> =
 
 export interface SCIMCollectionQuery<Attribute extends string> {
 	filters: readonly SCIMEqualityFilter<Attribute>[];
+	filterCombinator: SCIMFilterCombinator;
 	pagination: SCIMClassicPagination;
 	projection: SCIMAttributeProjection;
 }
@@ -356,6 +359,11 @@ function scanSCIMFilterTopLevel(
 			bracketDepth -= 1;
 			continue;
 		}
+		if (character === "(" || character === ")") {
+			return invalidFilterSyntax(
+				"filter grouping with parentheses is not supported",
+			);
+		}
 		if (bracketDepth !== 0 || !isASCIIAlpha(character)) {
 			continue;
 		}
@@ -410,7 +418,7 @@ function parseSCIMEqualityFilter(
 ): SCIMQueryParseResult<
 	SCIMEqualityFilter<SCIMGroupFilterAttribute> | undefined
 >;
-/** Parse the deliberately small P0 equality-filter grammar. */
+/** Parse one equality expression from the supported collection-filter grammar. */
 function parseSCIMEqualityFilter(
 	resourceType: SCIMResourceType,
 	filter?: string,
@@ -485,22 +493,30 @@ function parseSCIMEqualityFilter(
 	};
 }
 
-function splitFilterConjunction(
-	filter: string,
-): SCIMQueryParseResult<readonly string[]> {
+function splitFilterLogicalExpressions(filter: string): SCIMQueryParseResult<{
+	combinator: SCIMFilterCombinator;
+	expressions: readonly string[];
+}> {
 	const expressions: string[] = [];
 	let expressionStart = 0;
 	let tooManyExpressions = false;
+	let combinator: SCIMFilterCombinator | undefined;
+	let mixedCombinators = false;
 
 	const scan = scanSCIMFilterTopLevel(filter, (start, end) => {
+		const logical = filter.slice(start, end).toLowerCase();
 		if (
-			end - start !== 3 ||
+			(logical !== "and" && logical !== "or") ||
 			!isWhitespace(filter[start - 1]) ||
-			!isWhitespace(filter[end]) ||
-			filter.slice(start, end).toLowerCase() !== "and"
+			!isWhitespace(filter[end])
 		) {
 			return undefined;
 		}
+		if (combinator && combinator !== logical) {
+			mixedCombinators = true;
+			return undefined;
+		}
+		combinator = logical;
 
 		const expression = filter.slice(expressionStart, start).trim();
 		if (!expression) {
@@ -515,6 +531,11 @@ function splitFilterConjunction(
 		return undefined;
 	});
 	if (!scan.ok) return scan;
+	if (mixedCombinators) {
+		return invalidFilterSyntax(
+			"filter cannot mix and and or without parentheses",
+		);
+	}
 
 	const finalExpression = filter.slice(expressionStart).trim();
 	if (!finalExpression) {
@@ -526,26 +547,36 @@ function splitFilterConjunction(
 		);
 	}
 	expressions.push(finalExpression);
-	return { ok: true, value: expressions };
+	return {
+		ok: true,
+		value: { combinator: combinator ?? "and", expressions },
+	};
 }
 
 function parseSCIMFilter(
 	resourceType: "User",
 	filter?: string,
-): SCIMQueryParseResult<readonly SCIMEqualityFilter<SCIMUserFilterAttribute>[]>;
+): SCIMQueryParseResult<{
+	combinator: SCIMFilterCombinator;
+	filters: readonly SCIMEqualityFilter<SCIMUserFilterAttribute>[];
+}>;
 function parseSCIMFilter(
 	resourceType: "Group",
 	filter?: string,
-): SCIMQueryParseResult<
-	readonly SCIMEqualityFilter<SCIMGroupFilterAttribute>[]
->;
-/** Parse the supported conjunction of case-insensitive equality expressions. */
+): SCIMQueryParseResult<{
+	combinator: SCIMFilterCombinator;
+	filters: readonly SCIMEqualityFilter<SCIMGroupFilterAttribute>[];
+}>;
+/** Parse a uniform and/or of case-insensitive equality expressions. */
 function parseSCIMFilter(
 	resourceType: SCIMResourceType,
 	filter?: string,
-): SCIMQueryParseResult<readonly SCIMEqualityFilter<SCIMFilterAttribute>[]> {
+): SCIMQueryParseResult<{
+	combinator: SCIMFilterCombinator;
+	filters: readonly SCIMEqualityFilter<SCIMFilterAttribute>[];
+}> {
 	if (filter === undefined) {
-		return { ok: true, value: [] };
+		return { ok: true, value: { combinator: "and", filters: [] } };
 	}
 	if (filter.length > SCIM_MAX_FILTER_LENGTH) {
 		return invalidFilterSyntax(
@@ -553,13 +584,13 @@ function parseSCIMFilter(
 		);
 	}
 	if (filter.trim() === "") {
-		return { ok: true, value: [] };
+		return { ok: true, value: { combinator: "and", filters: [] } };
 	}
-	const expressions = splitFilterConjunction(filter);
+	const expressions = splitFilterLogicalExpressions(filter);
 	if (!expressions.ok) return expressions;
 
 	const filters: SCIMEqualityFilter<SCIMFilterAttribute>[] = [];
-	for (const expression of expressions.value) {
+	for (const expression of expressions.value.expressions) {
 		const parsed =
 			resourceType === "User"
 				? parseSCIMEqualityFilter("User", expression)
@@ -567,7 +598,10 @@ function parseSCIMFilter(
 		if (!parsed.ok) return parsed;
 		if (parsed.value) filters.push(parsed.value);
 	}
-	return { ok: true, value: filters };
+	return {
+		ok: true,
+		value: { combinator: expressions.value.combinator, filters },
+	};
 }
 
 function invalidAttributeListError(
@@ -732,7 +766,8 @@ export function parseSCIMCollectionQuery(
 	return {
 		ok: true,
 		value: {
-			filters: filters.value,
+			filters: filters.value.filters,
+			filterCombinator: filters.value.combinator,
 			pagination: pagination.value,
 			projection: projection.value,
 		},
