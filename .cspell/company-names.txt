@@ -34,4 +34,3 @@ anthropics
 Zitadel
 agentid
 Yubi
-authy
