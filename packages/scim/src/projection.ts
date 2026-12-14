@@ -110,7 +110,6 @@ async function acquireProjectionSubjectLocks(
 	database: DBTransactionAdapter,
 	provisioningDomainId: string,
 	scimUserIds: readonly string[],
-	connectionId?: string,
 ): Promise<void> {
 	const affectedUserIds = new Set<string>();
 	for (
@@ -127,9 +126,6 @@ async function acquireProjectionSubjectLocks(
 			where: [
 				{ field: "id", value: batchSCIMUserIds, operator: "in" },
 				{ field: "provisioningDomainId", value: provisioningDomainId },
-				...(connectionId
-					? [{ field: "connectionId", value: connectionId }]
-					: []),
 			],
 			limit: batchSCIMUserIds.length,
 		});
@@ -563,7 +559,6 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 		async acquireUserLocks(input: {
 			database: DBTransactionAdapter;
 			provisioningDomainId: string;
-			connectionId?: string;
 			scimUserIds: readonly string[];
 		}) {
 			const scimUserIds = [...new Set(input.scimUserIds)];
@@ -572,7 +567,6 @@ export function createSCIMProjectionCoordinator(options: SCIMOptions) {
 				input.database,
 				input.provisioningDomainId,
 				scimUserIds,
-				input.connectionId,
 			);
 		},
 		async reconcileUser(input: {
