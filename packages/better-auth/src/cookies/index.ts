@@ -17,7 +17,6 @@ import type { JSONWebKeySet, JWTPayload } from "jose";
 import { isSessionOutsideStore } from "../api/state/session-source";
 import { buildSecretConfig, parseSecretsEnv } from "../context/secret-utils";
 import { shouldBindAccountCookieToSessionUser } from "../context/store-capabilities";
-import { getHmacKey } from "../crypto/hmac-key";
 import {
 	signJWT as signSecretJWT,
 	symmetricDecodeJWT,
@@ -328,7 +327,7 @@ async function writeCookieCache(
 				session: sessionData,
 				expiresAt: expiresAtDate,
 				signature: await createHMAC("SHA-256", "base64urlnopad").sign(
-					await getHmacKey(ctx.context.secret),
+					ctx.context.secret,
 					JSON.stringify({
 						...sessionData,
 						expiresAt: expiresAtDate,
@@ -446,7 +445,7 @@ async function verifyCompactCookieCache(
 	});
 	const verified = await verifyWithSecrets(secret, async (candidate) =>
 		(await createHMAC("SHA-256", "base64urlnopad").verify(
-			await getHmacKey(candidate),
+			candidate,
 			signedPayload,
 			parsed.signature,
 		))

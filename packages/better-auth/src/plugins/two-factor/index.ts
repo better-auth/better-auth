@@ -21,7 +21,6 @@ import {
 	getSignedCookie,
 } from "../../cookies";
 import { verifyWithSecrets } from "../../crypto";
-import { getHmacKey } from "../../crypto/hmac-key";
 import { generateRandomString } from "../../crypto/random";
 import { mergeSchema } from "../../db/schema";
 import { shouldRequirePassword, validatePassword } from "../../utils/password";
@@ -97,7 +96,7 @@ async function readSignInTwoFactorState(
 		ctx.context.secretConfig,
 		async (secret) =>
 			(await createHMAC("SHA-256", "base64urlnopad").verify(
-				await getHmacKey(secret),
+				secret,
 				`${data.user.id}!${trustIdentifier}`,
 				token,
 			)) || false,
@@ -532,7 +531,7 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 								"SHA-256",
 								"base64urlnopad",
 							).sign(
-								await getHmacKey(ctx.context.secret),
+								ctx.context.secret,
 								`${data.user.id}!${newTrustIdentifier}`,
 							);
 							const trustRecord =
