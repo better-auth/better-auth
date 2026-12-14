@@ -10,7 +10,6 @@ import type {
 	InferAdditionalFieldsFromPluginOptions,
 	RemoveFieldsWithReturnedFalse,
 } from "better-auth/db";
-import type { JWK } from "jose";
 import type { AlgorithmValidationOptions } from "./saml/algorithms";
 
 export interface OIDCMapping {
@@ -516,7 +515,7 @@ export interface SSOOptions {
 				 * Only used with defaultSSO — not stored in DB.
 				 */
 				privateKey?: {
-					privateKeyJwk?: JWK;
+					privateKeyJwk?: JsonWebKey;
 					privateKeyPem?: string;
 				};
 		  }>
@@ -645,7 +644,7 @@ export interface SSOOptions {
 		keyId?: string;
 		issuer: string;
 	}) => Promise<{
-		privateKeyJwk?: JWK;
+		privateKeyJwk?: JsonWebKey;
 		privateKeyPem?: string;
 		kid?: string;
 		algorithm?: string;

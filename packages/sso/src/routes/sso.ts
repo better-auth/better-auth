@@ -4,18 +4,20 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { BASE_ERROR_CODES } from "@better-auth/core/error";
-import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
 import {
 	authorizationCodeRequest,
-	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 	createAuthorizationURL,
 	createPrivateKeyJwtClientAssertionGetter,
 	getOAuth2Tokens,
+	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 	parseStringBoolean,
 } from "@better-auth/core/oauth2";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { appendQueryParams } from "@better-auth/core/utils/url";
-import type { TokenEndpointAuth } from "better-auth";
+import type {
+	PrivateKeyJwtSigningAlgorithm,
+	TokenEndpointAuth,
+} from "better-auth";
 import {
 	APIError,
 	addOAuthServerContext,
@@ -35,7 +37,6 @@ import {
 	handleOAuthUserInfo,
 	parseState,
 } from "better-auth/oauth2";
-import type { JWK } from "jose";
 import type { BindingContext } from "samlify/types/src/entity";
 import type { RequestInfo } from "samlify/types/src/types";
 import * as z from "zod";
@@ -1450,7 +1451,7 @@ async function handleOIDCCallback(
 
 	if (config.tokenEndpointAuthentication === "private_key_jwt") {
 		type PrivateKeyResult = {
-			privateKeyJwk?: JWK;
+			privateKeyJwk?: JsonWebKey;
 			privateKeyPem?: string;
 			kid?: string;
 			algorithm?: string;
@@ -1480,12 +1481,10 @@ async function handleOIDCCallback(
 		}
 
 		const rawAlg = config.privateKeyAlgorithm ?? resolved.algorithm;
-		const algorithm: ClientAssertionSigningAlgorithm | undefined =
+		const algorithm: PrivateKeyJwtSigningAlgorithm | undefined =
 			rawAlg &&
-			(CLIENT_ASSERTION_SIGNING_ALGORITHMS as readonly string[]).includes(
-				rawAlg,
-			)
-				? (rawAlg as ClientAssertionSigningAlgorithm)
+			(PRIVATE_KEY_JWT_SIGNING_ALGORITHMS as readonly string[]).includes(rawAlg)
+				? (rawAlg as PrivateKeyJwtSigningAlgorithm)
 				: undefined;
 
 		tokenEndpointAuth = {
