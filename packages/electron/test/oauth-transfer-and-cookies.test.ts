@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createAuthMiddleware } from "@better-auth/core/api";
 import { base64, base64Url } from "@better-auth/utils/base64";
-import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { parseSetCookieHeader } from "better-auth/cookies";
 import { generateRandomString, makeSignature } from "better-auth/crypto";
 import { generateCodeChallenge } from "better-auth/oauth2";
@@ -9,11 +8,9 @@ import { captcha, oAuthProxy } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, describe, expect, vi } from "vitest";
 import { electronClient } from "../src/client";
-import type { StoredCookieMap } from "../src/cookies";
 import { getSetCookie, isAuthEndpointPath } from "../src/cookies";
 import { electron } from "../src/index";
 import { hashSessionToken } from "../src/routes";
-import type { Storage } from "../src/types/client";
 import { it } from "./utils";
 
 const mockElectron = vi.hoisted(() => {
@@ -97,30 +94,6 @@ async function signCookieValue(name: string, value: string, secret: string) {
 	return `${name}=${encodeURIComponent(`${value}.${signature}`)}`;
 }
 
-function getOAuthTestInstance({
-	extraPlugins = [],
-	...options
-}: Pick<
-	BetterAuthOptions,
-	| "advanced"
-	| "baseURL"
-	| "disabledPaths"
-	| "hooks"
-	| "rateLimit"
-	| "secondaryStorage"
-> & { extraPlugins?: BetterAuthPlugin[] } = {}) {
-	return getTestInstance({
-		...options,
-		socialProviders: {
-			google: {
-				clientId: "test-client",
-				clientSecret: "test-secret",
-			},
-		},
-		plugins: [electron(), ...extraPlugins],
-	});
-}
-
 describe("electron OAuth initiation, transfer binding, session age, and cookies", () => {
 	afterEach(() => {
 		mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
@@ -134,8 +107,14 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 	describe("in-process /electron/init-oauth-proxy", () => {
 		it("invokes social sign-in in-process with only user-agent and accept-language headers", async () => {
 			const observedHeaders: Record<string, string | null> = {};
-			const { auth } = await getOAuthTestInstance({
-				extraPlugins: [oAuthProxy()],
+			const { auth } = await getTestInstance({
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron(), oAuthProxy()],
 				hooks: {
 					before: createAuthMiddleware(async (ctx) => {
 						if (ctx.path === "/sign-in/social") {
@@ -209,8 +188,15 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			);
 			expect(missingProviderRes.status).toBe(404);
 
-			const { auth: disabledAuth } = await getOAuthTestInstance({
+			const { auth: disabledAuth } = await getTestInstance({
 				disabledPaths: ["/sign-in/social"],
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			const disabledRes = await disabledAuth.handler(
 				new Request(
@@ -222,10 +208,17 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		});
 
 		it("rate-limits /electron/init-oauth-proxy when rate limiting is enabled", async () => {
-			const { auth } = await getOAuthTestInstance({
+			const { auth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 
 			const makeReq = () =>
@@ -248,8 +241,15 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		});
 
 		it("enforces CAPTCHA plugin onRequest checks configured for /sign-in/social and forwards valid proof", async () => {
-			const { auth } = await getOAuthTestInstance({
-				extraPlugins: [
+			const { auth } = await getTestInstance({
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [
+					electron(),
 					captcha({
 						provider: "cloudflare-turnstile",
 						secretKey: "test-turnstile-secret",
@@ -335,13 +335,20 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 
 		it("enforces exact custom /sign-in/social rate limit before dispatch and skips OAuth state writes on 429", async () => {
 			const ip = nextRateLimitIp();
-			const { auth } = await getOAuthTestInstance({
+			const { auth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 					customRules: {
 						"/sign-in/social": { window: 60, max: 1 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			const ctx = await auth.$context;
 
@@ -368,13 +375,20 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 
 		it("enforces wildcard and dynamic /sign-in/social custom rules with canonical request metadata", async () => {
 			const wildcardIp = nextRateLimitIp();
-			const { auth: wildcardAuth } = await getOAuthTestInstance({
+			const { auth: wildcardAuth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 					customRules: {
 						"/sign-in/*": { window: 60, max: 1 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect((await makeProxyRequest(wildcardAuth, wildcardIp)).status).toBe(
 				302,
@@ -392,7 +406,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 				ip: string | null;
 				provider: unknown;
 			} | null = null;
-			const { auth: dynamicAuth } = await getOAuthTestInstance({
+			const { auth: dynamicAuth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 					customRules: {
@@ -408,6 +422,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						},
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect((await makeProxyRequest(dynamicAuth, dynamicIp)).status).toBe(302);
 			expect(observedRuleReq).toEqual({
@@ -424,7 +445,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			async (storage) => {
 				const ipA = nextRateLimitIp();
 				const ipB = nextRateLimitIp();
-				const { auth } = await getOAuthTestInstance({
+				const { auth } = await getTestInstance({
 					rateLimit: {
 						enabled: true,
 						storage,
@@ -432,6 +453,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 							"/sign-in/social": { window: 60, max: 1 },
 						},
 					},
+					socialProviders: {
+						google: {
+							clientId: "test-client",
+							clientSecret: "test-secret",
+						},
+					},
+					plugins: [electron()],
 				});
 
 				// Direct -> proxy shares bucket
@@ -447,10 +475,9 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		it("shares the /sign-in/social bucket across secondary-storage and customStorage with single consumption", async () => {
 			const secondaryIp = nextRateLimitIp();
 			const secondaryCounts = new Map<string, number>();
-			const { auth: secondaryAuth } = await getOAuthTestInstance({
+			const { auth: secondaryAuth } = await getTestInstance({
 				secondaryStorage: {
 					get: async () => null,
-					getAndDelete: async () => null,
 					set: async () => {},
 					delete: async () => {},
 					increment: async (key) => {
@@ -466,6 +493,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						"/sign-in/social": { window: 60, max: 1 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect((await makeProxyRequest(secondaryAuth, secondaryIp)).status).toBe(
 				302,
@@ -478,7 +512,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			const customIp = nextRateLimitIp();
 			const consumedKeys: string[] = [];
 			const customCounts = new Map<string, number>();
-			const { auth: customAuth } = await getOAuthTestInstance({
+			const { auth: customAuth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 					customStorage: {
@@ -496,6 +530,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						"/sign-in/social": { window: 60, max: 1 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect((await makeProxyRequest(customAuth, customIp)).status).toBe(302);
 			expect(consumedKeys).toEqual([
@@ -508,7 +549,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		it("preserves trusted client IP identity without leaking IP headers downstream", async () => {
 			const cfIp = nextRateLimitIp();
 			const observedDownstreamHeaders: Record<string, string | null> = {};
-			const { auth: customIpAuth } = await getOAuthTestInstance({
+			const { auth: customIpAuth } = await getTestInstance({
 				advanced: {
 					ipAddress: {
 						ipAddressHeaders: ["cf-connecting-ip"],
@@ -520,6 +561,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						"/sign-in/social": { window: 60, max: 1 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 				hooks: {
 					before: createAuthMiddleware(async (ctx) => {
 						if (ctx.path === "/sign-in/social") {
@@ -549,7 +597,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 
 			// trustedProxies chain stripping prevents left-most spoofed hop escape
 			const trustedClientIp = nextRateLimitIp();
-			const { auth: trustedProxyAuth } = await getOAuthTestInstance({
+			const { auth: trustedProxyAuth } = await getTestInstance({
 				advanced: {
 					ipAddress: {
 						trustedProxies: ["10.0.0.0/8"],
@@ -561,6 +609,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						"/sign-in/social": { window: 60, max: 1 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect(
 				(
@@ -583,13 +638,20 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		it("honors independent proxy and /sign-in/social custom rule opt-outs", async () => {
 			// Disabling proxy rule still enforces default /sign-in/social rule (max 3)
 			const proxyOffIp = nextRateLimitIp();
-			const { auth: proxyOffAuth } = await getOAuthTestInstance({
+			const { auth: proxyOffAuth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 					customRules: {
 						"/electron/init-oauth-proxy": false,
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect((await makeProxyRequest(proxyOffAuth, proxyOffIp)).status).toBe(
 				302,
@@ -607,7 +669,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			// Disabling /sign-in/social rule via function invokes it and still enforces proxy wrapper limit
 			const socialOffIp = nextRateLimitIp();
 			const socialRuleSpy = vi.fn(() => false as const);
-			const { auth: socialOffAuth } = await getOAuthTestInstance({
+			const { auth: socialOffAuth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 					customRules: {
@@ -615,6 +677,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						"/electron/init-oauth-proxy": { window: 10, max: 2 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect((await makeProxyRequest(socialOffAuth, socialOffIp)).status).toBe(
 				302,
@@ -631,14 +700,21 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 
 		it("enforces /sign-in/social rate limit before CAPTCHA onRequest and handles trailing-slash baseURL", async () => {
 			const captchaIp = nextRateLimitIp();
-			const { auth: captchaAuth } = await getOAuthTestInstance({
+			const { auth: captchaAuth } = await getTestInstance({
 				rateLimit: {
 					enabled: true,
 					customRules: {
 						"/sign-in/social": { window: 60, max: 1 },
 					},
 				},
-				extraPlugins: [
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [
+					electron(),
 					captcha({
 						provider: "cloudflare-turnstile",
 						secretKey: "test-turnstile-secret",
@@ -672,7 +748,7 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 
 			// Trailing-slash baseURL still resolves /sign-in/social rate limit
 			const trailingIp = nextRateLimitIp();
-			const { auth: trailingSlashAuth } = await getOAuthTestInstance({
+			const { auth: trailingSlashAuth } = await getTestInstance({
 				baseURL: "http://localhost:3000/custom/auth/",
 				rateLimit: {
 					enabled: true,
@@ -680,6 +756,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						"/sign-in/social": { window: 60, max: 1 },
 					},
 				},
+				socialProviders: {
+					google: {
+						clientId: "test-client",
+						clientSecret: "test-secret",
+					},
+				},
+				plugins: [electron()],
 			});
 			expect(
 				(
@@ -1090,65 +1173,6 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 	 * @see https://datatracker.ietf.org/doc/html/rfc6265#section-5.3
 	 */
 	describe("in-memory session-only cookies, startup purge, and pathname matching", () => {
-		const mapStorage = (backing: Map<string, unknown>): Storage => ({
-			getItem: (name) => backing.get(name) ?? null,
-			setItem: (name, value) => {
-				backing.set(name, value);
-			},
-		});
-
-		const encryptForStorage = (value: Record<string, unknown>) =>
-			base64.encode(
-				mockElectron.safeStorage.encryptString(JSON.stringify(value)),
-			);
-
-		const readStoredCookies = (
-			backing: Map<string, unknown>,
-		): StoredCookieMap =>
-			JSON.parse(
-				mockElectron.safeStorage.decryptString(
-					Buffer.from(
-						base64.decode(backing.get("better-auth.cookie") as string),
-					),
-				),
-			);
-
-		/** Call before creating the client, which waits on `app.whenReady()`. */
-		const deferEncryption = () => {
-			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
-			mockElectron.__deferReady();
-		};
-
-		const makeEncryptionReady = () => {
-			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
-			mockElectron.__resolveReady();
-		};
-
-		const getDesktopTestInstance = (
-			storage: Storage,
-			options: Pick<BetterAuthOptions, "basePath" | "hooks"> = {},
-			config: { disableTestUser?: boolean } = {},
-		) =>
-			getTestInstance(
-				{
-					...options,
-					plugins: [electron()],
-					trustedOrigins: ["com.example.app:/"],
-				},
-				{
-					...config,
-					clientOptions: {
-						plugins: [
-							electronClient({
-								signInURL: "http://localhost:3000/sign-in",
-								protocol: "com.example.app",
-								storage,
-							}),
-						],
-					},
-				},
-			);
-
 		it("keeps expires === null cookies in memory without writing to storage, and removes prior persistent cookies on disk", async ({
 			setProcessType,
 		}) => {
@@ -1158,10 +1182,26 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 				backing.set(name, value);
 			});
 
-			const { client, testUser } = await getDesktopTestInstance({
-				getItem: (name) => backing.get(name) ?? null,
-				setItem: setItemSpy,
-			});
+			const { client, testUser } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: setItemSpy,
+								},
+							}),
+						],
+					},
+				},
+			);
 
 			// Session-only cookies (rememberMe: false -> no Max-Age / Expires)
 			const sessionOnlyRes = await client.signIn.email({
@@ -1192,7 +1232,11 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			});
 			expect(sessionOnlyRes2.error).toBeNull();
 			expect(client.getCookie()).toContain("better-auth.session_token=");
-			expect(readStoredCookies(backing)).toEqual({});
+			const raw = backing.get("better-auth.cookie") as string;
+			const decrypted = mockElectron.safeStorage.decryptString(
+				Buffer.from(base64.decode(raw)),
+			);
+			expect(JSON.parse(decrypted)).toEqual({});
 		});
 
 		it("purges previously persisted expires: null entries on startup (immediate and deferred) and legacy local_cache", async ({
@@ -1200,12 +1244,16 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		}) => {
 			setProcessType("browser");
 			const future = new Date(Date.now() + 3600_000).toISOString();
+			const seedEncrypted = (obj: Record<string, unknown>) =>
+				base64.encode(
+					mockElectron.safeStorage.encryptString(JSON.stringify(obj)),
+				);
 
 			// Case 1: immediate purge when encryption is already available
 			const immediateBacking = new Map<string, unknown>([
 				[
 					"better-auth.cookie",
-					encryptForStorage({
+					seedEncrypted({
 						"better-auth.session_token": {
 							value: "leaked-session",
 							expires: null,
@@ -1213,18 +1261,42 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 						"better-auth.persistent": { value: "keep-me", expires: future },
 					}),
 				],
-				["better-auth.local_cache", encryptForStorage({ user: { id: "u1" } })],
+				["better-auth.local_cache", seedEncrypted({ user: { id: "u1" } })],
 			]);
 
-			const { client: client1 } = await getDesktopTestInstance(
-				mapStorage(immediateBacking),
-				{},
-				{ disableTestUser: true },
+			const { client: client1 } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => immediateBacking.get(name) ?? null,
+									setItem: (name, value) => {
+										immediateBacking.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
 			);
 
 			expect(client1.getCookie()).toBe("better-auth.persistent=keep-me");
 			expect(immediateBacking.get("better-auth.local_cache")).toBeNull();
-			const rewritten1 = readStoredCookies(immediateBacking);
+			const rewritten1 = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(immediateBacking.get("better-auth.cookie") as string),
+					),
+				),
+			);
 			expect(rewritten1).toEqual({
 				"better-auth.persistent": { value: "keep-me", expires: future },
 			});
@@ -1234,11 +1306,12 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			expect(immediateBacking.get("better-auth.local_cache")).toBeNull();
 
 			// Case 2: deferred purge when encryption becomes available after app.whenReady()
-			deferEncryption();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
+			mockElectron.__deferReady();
 			const deferredBacking = new Map<string, unknown>([
 				[
 					"better-auth.cookie",
-					encryptForStorage({
+					seedEncrypted({
 						"better-auth.session_token": {
 							value: "deferred-leaked",
 							expires: null,
@@ -1248,18 +1321,43 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 				],
 			]);
 
-			const { client: client2 } = await getDesktopTestInstance(
-				mapStorage(deferredBacking),
-				{},
-				{ disableTestUser: true },
+			const { client: client2 } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => deferredBacking.get(name) ?? null,
+									setItem: (name, value) => {
+										deferredBacking.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
 			);
 
-			makeEncryptionReady();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
+			mockElectron.__resolveReady();
 			await Promise.resolve();
 			await Promise.resolve();
 
 			// Verify the deferred app.whenReady() callback rewrote storage BEFORE any getCookie() call.
-			const rewritten2 = readStoredCookies(deferredBacking);
+			const rewritten2 = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(deferredBacking.get("better-auth.cookie") as string),
+					),
+				),
+			);
 			expect(rewritten2).toEqual({
 				"better-auth.persistent": { value: "still-here", expires: future },
 			});
@@ -1271,10 +1369,30 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		}) => {
 			setProcessType("browser");
 			const backing = new Map<string, unknown>();
-			deferEncryption();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
+			mockElectron.__deferReady();
 
-			const { client, testUser } = await getDesktopTestInstance(
-				mapStorage(backing),
+			const { client, testUser } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: (name, value) => {
+										backing.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
 			);
 
 			// Sign in persistently while encryption is unavailable
@@ -1289,13 +1407,20 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			expect(backing.has("better-auth.cookie")).toBe(false);
 
 			// Once encryption becomes available, the fallback cookie must survive and migrate to disk
-			makeEncryptionReady();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
+			mockElectron.__resolveReady();
 			await Promise.resolve();
 			await Promise.resolve();
 
 			expect(client.getCookie()).toBe(preReadyCookie);
 			expect(backing.has("better-auth.cookie")).toBe(true);
-			const persisted = readStoredCookies(backing);
+			const persisted = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(backing.get("better-auth.cookie") as string),
+					),
+				),
+			);
 			expect(persisted["better-auth.session_token"]?.value).toBeTypeOf(
 				"string",
 			);
@@ -1306,19 +1431,43 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		}) => {
 			setProcessType("browser");
 			const future = new Date(Date.now() + 3600_000).toISOString();
-			const seedEncrypted = encryptForStorage({
-				"better-auth.session_token": {
-					value: "old-persistent-token",
-					expires: future,
-				},
-			});
+			const seedEncrypted = base64.encode(
+				mockElectron.safeStorage.encryptString(
+					JSON.stringify({
+						"better-auth.session_token": {
+							value: "old-persistent-token",
+							expires: future,
+						},
+					}),
+				),
+			);
 			const backing = new Map<string, unknown>([
 				["better-auth.cookie", seedEncrypted],
 			]);
-			deferEncryption();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
+			mockElectron.__deferReady();
 
-			const { client, testUser } = await getDesktopTestInstance(
-				mapStorage(backing),
+			const { client, testUser } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: (name, value) => {
+										backing.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
 			);
 
 			// Sign in with rememberMe: false before encryption becomes available
@@ -1331,11 +1480,18 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			expect(client.getCookie()).not.toContain("old-persistent-token");
 
 			// Once encryption becomes available, the old persistent session_token must be evicted from disk
-			makeEncryptionReady();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
+			mockElectron.__resolveReady();
 			await Promise.resolve();
 			await Promise.resolve();
 
-			const persisted = readStoredCookies(backing);
+			const persisted = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(backing.get("better-auth.cookie") as string),
+					),
+				),
+			);
 			expect(persisted["better-auth.session_token"]).toBeUndefined();
 
 			// Signing in persistently afterward must not be deleted by stale eviction markers
@@ -1346,7 +1502,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			});
 			expect(persistentRes.error).toBeNull();
 			expect(client.getCookie()).toContain("better-auth.session_token=");
-			const persistedAfter = readStoredCookies(backing);
+			const persistedAfter = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(backing.get("better-auth.cookie") as string),
+					),
+				),
+			);
 			expect(persistedAfter["better-auth.session_token"]?.value).toBeTypeOf(
 				"string",
 			);
@@ -1357,10 +1519,30 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		}) => {
 			setProcessType("browser");
 			const backing = new Map<string, unknown>();
-			deferEncryption();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
+			mockElectron.__deferReady();
 
-			const { client, testUser } = await getDesktopTestInstance(
-				mapStorage(backing),
+			const { client, testUser } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: (name, value) => {
+										backing.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
 			);
 
 			// Sign in with rememberMe: false before encryption is ready (disk is empty)
@@ -1371,7 +1553,8 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			});
 			expect(sessionRes.error).toBeNull();
 
-			makeEncryptionReady();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
+			mockElectron.__resolveReady();
 			await Promise.resolve();
 			await Promise.resolve();
 
@@ -1386,7 +1569,13 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			expect(persistedCookie).toContain("better-auth.session_token=");
 			// Second read must still return the persisted cookie (not delete it)
 			expect(client.getCookie()).toBe(persistedCookie);
-			const persisted = readStoredCookies(backing);
+			const persisted = JSON.parse(
+				mockElectron.safeStorage.decryptString(
+					Buffer.from(
+						base64.decode(backing.get("better-auth.cookie") as string),
+					),
+				),
+			);
 			expect(persisted["better-auth.session_token"]?.value).toBeTypeOf(
 				"string",
 			);
@@ -1421,27 +1610,51 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 		}) => {
 			setProcessType("browser");
 			const future = new Date(Date.now() + 3600_000).toISOString();
-			const seedEncrypted = encryptForStorage({
-				"better-auth.session_token": {
-					value: "persisted-before-ready",
-					expires: future,
-				},
-			});
+			const seedEncrypted = base64.encode(
+				mockElectron.safeStorage.encryptString(
+					JSON.stringify({
+						"better-auth.session_token": {
+							value: "persisted-before-ready",
+							expires: future,
+						},
+					}),
+				),
+			);
 			const backing = new Map<string, unknown>([
 				["better-auth.cookie", seedEncrypted],
 			]);
 
-			deferEncryption();
-			const { client } = await getDesktopTestInstance(
-				mapStorage(backing),
-				{},
-				{ disableTestUser: true },
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(false);
+			mockElectron.__deferReady();
+			const { client } = await getTestInstance(
+				{
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
+				},
+				{
+					disableTestUser: true,
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: (name, value) => {
+										backing.set(name, value);
+									},
+								},
+							}),
+						],
+					},
+				},
 			);
 
 			await client.signOut();
 			expect(backing.get("better-auth.cookie")).toBeNull();
 
-			makeEncryptionReady();
+			mockElectron.safeStorage.isEncryptionAvailable.mockReturnValue(true);
+			mockElectron.__resolveReady();
 			await Promise.resolve();
 			expect(client.getCookie()).toBe("");
 		});
@@ -1523,10 +1736,11 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 			let observedSignOutCookie: string | null = null;
 			let cookieDuringSignOutRequest: string | null = null;
 
-			const { auth, client, testUser } = await getDesktopTestInstance(
-				mapStorage(backing),
+			const { auth, client, testUser } = await getTestInstance(
 				{
 					basePath: "/custom/auth",
+					plugins: [electron()],
+					trustedOrigins: ["com.example.app:/"],
 					hooks: {
 						before: createAuthMiddleware(async (ctx) => {
 							if (ctx.path === "/sign-out") {
@@ -1535,6 +1749,22 @@ describe("electron OAuth initiation, transfer binding, session age, and cookies"
 								cookieDuringSignOutRequest = client.getCookie();
 							}
 						}),
+					},
+				},
+				{
+					clientOptions: {
+						plugins: [
+							electronClient({
+								signInURL: "http://localhost:3000/sign-in",
+								protocol: "com.example.app",
+								storage: {
+									getItem: (name) => backing.get(name) ?? null,
+									setItem: (name, value) => {
+										backing.set(name, value);
+									},
+								},
+							}),
+						],
 					},
 				},
 			);
