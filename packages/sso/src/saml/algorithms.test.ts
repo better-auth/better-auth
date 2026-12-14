@@ -177,6 +177,80 @@ describe("validateSAMLAlgorithms", () => {
 				}),
 			).not.toThrow();
 		});
+
+		it("enforces encryption policy when EncryptedAssertion elements omit or use non-standard XML namespaces", () => {
+			const unnamespacedDeprecatedXml = `
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+	<EncryptedAssertion>
+		<EncryptedData>
+			<EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"/>
+			<KeyInfo>
+				<EncryptedKey>
+					<EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/>
+				</EncryptedKey>
+			</KeyInfo>
+		</EncryptedData>
+	</EncryptedAssertion>
+</samlp:Response>`;
+			expect(() =>
+				alg.validateSAMLEncryptionAlgorithms(unnamespacedDeprecatedXml, {
+					onDeprecated: "reject",
+				}),
+			).toThrow(/deprecated/i);
+
+			const customNsDeprecatedXml = `
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:custom="urn:example:custom">
+	<custom:EncryptedAssertion>
+		<custom:EncryptedData>
+			<custom:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes256-cbc"/>
+		</custom:EncryptedData>
+		<custom:EncryptedKey>
+			<custom:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/>
+		</custom:EncryptedKey>
+	</custom:EncryptedAssertion>
+</samlp:Response>`;
+			expect(() =>
+				alg.validateSAMLEncryptionAlgorithms(customNsDeprecatedXml, {
+					onDeprecated: "reject",
+				}),
+			).toThrow(/deprecated key encryption algorithm/i);
+			expect(() =>
+				alg.validateSAMLEncryptionAlgorithms(customNsDeprecatedXml, {
+					allowedDataEncryptionAlgorithms: [
+						alg.DataEncryptionAlgorithm.AES_256_GCM,
+					],
+				}),
+			).toThrow(/not in allow-list/i);
+		});
+
+		it("retains valid supported encrypted assertions with non-standard namespaces, sibling EncryptedKey, or whitespace-padded Algorithm", () => {
+			const customNsAllowedXml = `
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:custom="urn:example:custom">
+	<custom:EncryptedAssertion>
+		<custom:EncryptedData>
+			<custom:EncryptionMethod Algorithm=" http://www.w3.org/2009/xmlenc11#aes256-gcm "/>
+		</custom:EncryptedData>
+		<custom:EncryptedKey>
+			<custom:EncryptionMethod Algorithm="&#x68;ttp://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>
+		</custom:EncryptedKey>
+	</custom:EncryptedAssertion>
+</samlp:Response>`;
+			expect(() =>
+				alg.validateSAMLEncryptionAlgorithms(customNsAllowedXml, {
+					onDeprecated: "reject",
+					allowedKeyEncryptionAlgorithms: [alg.KeyEncryptionAlgorithm.RSA_OAEP],
+					allowedDataEncryptionAlgorithms: [
+						alg.DataEncryptionAlgorithm.AES_256_GCM,
+					],
+				}),
+			).not.toThrow();
+		});
+
+		it("fails closed on malformed XML in validateSAMLEncryptionAlgorithms", () => {
+			expect(() =>
+				alg.validateSAMLEncryptionAlgorithms("<not-valid-xml"),
+			).toThrow(/Failed to parse SAML response XML/i);
+		});
 	});
 });
 

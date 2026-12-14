@@ -10084,6 +10084,78 @@ describe("SAML single-reader verified extract validation", () => {
 				decryptSpy.mockRestore();
 			}
 		});
+
+		it("enforces policy for non-standard namespaces and retains valid non-standard-namespace encrypted assertions", async () => {
+			const providerId = `enc-alg-ns-${randomUUID()}`;
+			const { postAcs, effectiveSpMetadata } = await setupProvider({
+				providerId,
+				samlOptions: {
+					allowIdpInitiated: true,
+					algorithms: { onDeprecated: "reject" },
+				},
+				encrypted: true,
+			});
+			const deprecatedXml = Buffer.from(
+				await buildDeprecatedEncryptedResponse(providerId, effectiveSpMetadata),
+				"base64",
+			).toString("utf8");
+			const customNsDeprecated = deprecatedXml
+				.replaceAll(
+					'="urn:oasis:names:tc:SAML:2.0:assertion"',
+					'="urn:example:alt-saml"',
+				)
+				.replaceAll(
+					'="http://www.w3.org/2001/04/xmlenc#"',
+					'="urn:example:alt-xenc"',
+				);
+			const decryptSpy = vi.spyOn(saml.SamlLib, "decryptAssertion");
+			try {
+				const rejected = await postAcs(
+					Buffer.from(customNsDeprecated).toString("base64"),
+				);
+				expect(rejected.signedIn).toBe(false);
+				expect(rejected.error).toBe("saml_deprecated_algorithm");
+				expect(decryptSpy).not.toHaveBeenCalled();
+			} finally {
+				decryptSpy.mockRestore();
+			}
+
+			// Valid encrypted assertion using non-standard XML namespaces passes policy and decrypts.
+			const signedXml = buildSignedSAMLResponse({
+				providerId,
+				signMode: "assertion",
+			});
+			const idp = saml.IdentityProvider({
+				metadata: idpMetadata,
+				privateKey: idPk,
+				privateKeyPass: "jXmKf9By6ruLnUdRo90G",
+				isAssertionEncrypted: true,
+			});
+			const sp = saml.ServiceProvider({ metadata: effectiveSpMetadata });
+			const validEncryptedBase64 = await saml.SamlLib.encryptAssertion(
+				idp,
+				sp,
+				signedXml,
+			);
+			const validEncryptedXml = Buffer.from(
+				validEncryptedBase64,
+				"base64",
+			).toString("utf8");
+			const customNsValid = validEncryptedXml
+				.replaceAll(
+					'="urn:oasis:names:tc:SAML:2.0:assertion"',
+					'="urn:example:alt-saml"',
+				)
+				.replaceAll(
+					'="http://www.w3.org/2001/04/xmlenc#"',
+					'="urn:example:alt-xenc"',
+				);
+			const accepted = await postAcs(
+				Buffer.from(customNsValid).toString("base64"),
+			);
+			expect(accepted.signedIn).toBe(true);
+			expect(accepted.error).toBeNull();
+		});
 	});
 
 	/**
