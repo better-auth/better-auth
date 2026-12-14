@@ -21,9 +21,8 @@
 		"clip",
 		"auth"
 	],
-	// Knip skips the tests that use these files and exports in production mode.
+	// exports used only by tests — invisible to --production mode
 	"ignoreIssues": {
-		"packages/better-auth/src/test-utils/fixtures/verification.ts": ["files"],
 		"packages/cli/src/commands/init/index.ts": ["exports"],
 		"packages/cli/src/commands/init/utility/imports.ts": ["exports"],
 		"packages/oauth-provider/src/logout.ts": ["exports"],

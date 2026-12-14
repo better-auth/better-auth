@@ -1,14 +1,32 @@
+import type { SecondaryStorage } from "@better-auth/core/db";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-	createGate,
-	createSecondaryStorage,
-	verificationStorageOptions,
-	verificationStorages,
-} from "../../test-utils/fixtures/verification";
 import { emailOTP } from ".";
 import { emailOTPClient } from "./client";
 import { splitAtLastColon, toOTPIdentifier } from "./utils";
+
+function createSecondaryStorage(): SecondaryStorage {
+	const values = new Map<string, string>();
+	return {
+		get: (key) => values.get(key) ?? null,
+		getAndDelete: (key) => {
+			const value = values.get(key) ?? null;
+			values.delete(key);
+			return value;
+		},
+		increment: (key) => {
+			const value = Number(values.get(key) ?? 0) + 1;
+			values.set(key, String(value));
+			return value;
+		},
+		set: (key, value) => {
+			values.set(key, value);
+		},
+		delete: (key) => {
+			values.delete(key);
+		},
+	};
+}
 
 describe("email OTP preflight attempt accounting", () => {
 	afterEach(() => {
@@ -19,7 +37,14 @@ describe("email OTP preflight attempt accounting", () => {
 		"counts a guess made while a %s check holds the OTP",
 		async (storage) => {
 			let compareCount = 0;
-			const gate = createGate();
+			let releaseFirstComparison: () => void = () => {};
+			const firstComparisonHeld = new Promise<void>((resolve) => {
+				releaseFirstComparison = resolve;
+			});
+			let signalFirstComparison: () => void = () => {};
+			const firstComparisonStarted = new Promise<void>((resolve) => {
+				signalFirstComparison = resolve;
+			});
 			const { client, testUser } = await getTestInstance(
 				{
 					...(storage === "database"
@@ -40,7 +65,8 @@ describe("email OTP preflight attempt accounting", () => {
 									if (otp === "000000" || otp === "111111") {
 										compareCount++;
 										if (otp === "000000") {
-											await gate.hold();
+											signalFirstComparison();
+											await firstComparisonHeld;
 										}
 									}
 									return `stored-${otp}`;
@@ -64,8 +90,8 @@ describe("email OTP preflight attempt accounting", () => {
 				});
 
 			const first = check("000000");
-			await gate.started;
-			const second = await check("111111").finally(gate.release);
+			await firstComparisonStarted;
+			const second = await check("111111").finally(releaseFirstComparison);
 			const firstResult = await first;
 
 			expect(firstResult.error?.code).toBe("INVALID_OTP");
@@ -273,7 +299,14 @@ describe("email OTP preflight attempt accounting", () => {
 		async (storage) => {
 			const codes = ["111111", "222222"];
 			let holdCheck = false;
-			const gate = createGate();
+			let releaseCheck: () => void = () => {};
+			const checkReleased = new Promise<void>((resolve) => {
+				releaseCheck = resolve;
+			});
+			let signalCheck: () => void = () => {};
+			const checkStarted = new Promise<void>((resolve) => {
+				signalCheck = resolve;
+			});
 			const { client, testUser } = await getTestInstance(
 				{
 					...(storage === "database"
@@ -298,7 +331,8 @@ describe("email OTP preflight attempt accounting", () => {
 								async hash(otp) {
 									if (holdCheck && otp === "111111") {
 										holdCheck = false;
-										await gate.hold();
+										signalCheck();
+										await checkReleased;
 									}
 									return `stored-${otp}`;
 								},
@@ -320,12 +354,12 @@ describe("email OTP preflight attempt accounting", () => {
 				type: "sign-in",
 				otp: "111111",
 			});
-			await gate.started;
+			await checkStarted;
 			await client.emailOtp.sendVerificationOtp({
 				email,
 				type: "sign-in",
 			});
-			gate.release();
+			releaseCheck();
 
 			expect((await check).error?.code).toBe("INVALID_OTP");
 			expect(
@@ -360,7 +394,14 @@ describe("email OTP preflight attempt accounting", () => {
 		"keeps a code resent at $resendAt while a wrong guess is checked in $storage storage",
 		async ({ storage, resendAt }) => {
 			const codes = ["111111", "222222"];
-			const gate = createGate();
+			let releaseCheck: () => void = () => {};
+			const checkReleased = new Promise<void>((resolve) => {
+				releaseCheck = resolve;
+			});
+			let signalCheck: () => void = () => {};
+			const checkStarted = new Promise<void>((resolve) => {
+				signalCheck = resolve;
+			});
 			const { client, auth, testUser } = await getTestInstance(
 				{
 					...(storage === "database"
@@ -379,7 +420,8 @@ describe("email OTP preflight attempt accounting", () => {
 								async hash(otp) {
 									// Hold the wrong guess while it is compared.
 									if (otp === "000000") {
-										await gate.hold();
+										signalCheck();
+										await checkReleased;
 									}
 									return `stored-${otp}`;
 								},
@@ -403,14 +445,14 @@ describe("email OTP preflight attempt accounting", () => {
 				type: "sign-in",
 				otp: "000000",
 			});
-			await gate.started;
+			await checkStarted;
 			vi.setSystemTime(new Date(resendAt));
 			await client.emailOtp.sendVerificationOtp({
 				email,
 				type: "sign-in",
 			});
 			vi.setSystemTime(new Date("2026-01-01T00:00:03.000Z"));
-			gate.release();
+			releaseCheck();
 
 			expect((await guess).error?.code).toBe("INVALID_OTP");
 			const stored = await (
@@ -492,6 +534,35 @@ describe("email OTP preflight attempt accounting", () => {
 	);
 });
 
+const usedCodeStorages = [
+	"database",
+	"database with custom ids",
+	"database with hashed identifiers",
+	"secondary",
+	"secondary with hashed identifiers",
+	"mirrored",
+] as const;
+
+function usedCodeStorageOptions(storage: (typeof usedCodeStorages)[number]) {
+	const hashed = storage.endsWith("hashed identifiers");
+	return {
+		...(storage === "database with custom ids"
+			? {
+					advanced: {
+						database: { generateId: () => crypto.randomUUID() },
+					},
+				}
+			: {}),
+		...(storage.startsWith("secondary") || storage === "mirrored"
+			? { secondaryStorage: createSecondaryStorage() }
+			: {}),
+		verification: {
+			...(hashed ? { storeIdentifier: "hashed" as const } : {}),
+			...(storage === "mirrored" ? { storeInDatabase: true } : {}),
+		},
+	};
+}
+
 /**
  * A code sent and used while a wrong guess against an older code is compared
  * must stay the only valid one.
@@ -503,14 +574,21 @@ describe("email OTP guessed while a newer code was sent", () => {
 		vi.useRealTimers();
 	});
 
-	it.for(verificationStorages)(
+	it.for(usedCodeStorages)(
 		"does not revive the older code after the newer one was used in %s storage",
 		async (storage) => {
 			const codes = ["111111", "222222"];
-			const gate = createGate();
+			let releaseCheck: () => void = () => {};
+			const checkReleased = new Promise<void>((resolve) => {
+				releaseCheck = resolve;
+			});
+			let signalCheck: () => void = () => {};
+			const checkStarted = new Promise<void>((resolve) => {
+				signalCheck = resolve;
+			});
 			const { client, auth, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							generateOTP: () => codes.shift(),
@@ -519,7 +597,8 @@ describe("email OTP guessed while a newer code was sent", () => {
 								async hash(otp) {
 									// Hold the wrong guess while it is compared.
 									if (otp === "000000") {
-										await gate.hold();
+										signalCheck();
+										await checkReleased;
 									}
 									return `stored-${otp}`;
 								},
@@ -537,10 +616,10 @@ describe("email OTP guessed while a newer code was sent", () => {
 				type: "sign-in",
 				otp: "000000",
 			});
-			await gate.started;
+			await checkStarted;
 			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
 			const newer = await client.signIn.emailOtp({ email, otp: "222222" });
-			gate.release();
+			releaseCheck();
 
 			expect(newer.data?.token).toBeDefined();
 			expect((await guess).error?.code).toBe("INVALID_OTP");
@@ -557,7 +636,14 @@ describe("email OTP guessed while a newer code was sent", () => {
 
 	it("does not revive an older code that a concurrent send stored first", async () => {
 		const codes = ["111111", "222222"];
-		const comparison = createGate();
+		let releaseCheck: () => void = () => {};
+		const checkReleased = new Promise<void>((resolve) => {
+			releaseCheck = resolve;
+		});
+		let signalCheck: () => void = () => {};
+		const checkStarted = new Promise<void>((resolve) => {
+			signalCheck = resolve;
+		});
 		const { client, auth, testUser } = await getTestInstance(
 			{
 				plugins: [
@@ -568,7 +654,8 @@ describe("email OTP guessed while a newer code was sent", () => {
 							async hash(otp) {
 								// Hold the wrong guess while it is compared.
 								if (otp === "000000") {
-									await comparison.hold();
+									signalCheck();
+									await checkReleased;
 								}
 								return `stored-${otp}`;
 							},
@@ -597,12 +684,20 @@ describe("email OTP guessed while a newer code was sent", () => {
 			if (deletes <= 2) await deletesDone;
 		});
 		// The second send stores its code once the guess consumed the first.
-		const secondCode = createGate();
+		let signalSecondCode: () => void = () => {};
+		const secondCodeReady = new Promise<void>((resolve) => {
+			signalSecondCode = resolve;
+		});
+		let releaseSecondCode: () => void = () => {};
+		const secondCodeReleased = new Promise<void>((resolve) => {
+			releaseSecondCode = resolve;
+		});
 		const create = internalAdapter.createVerificationValue;
 		vi.spyOn(internalAdapter, "createVerificationValue").mockImplementation(
 			async (data) => {
 				if (data.value === "stored-222222:0") {
-					await secondCode.hold();
+					signalSecondCode();
+					await secondCodeReleased;
 				}
 				return create(data);
 			},
@@ -617,17 +712,17 @@ describe("email OTP guessed while a newer code was sent", () => {
 			type: "sign-in",
 		});
 		await firstSend;
-		await secondCode.started;
+		await secondCodeReady;
 		const guess = client.emailOtp.checkVerificationOtp({
 			email,
 			type: "sign-in",
 			otp: "000000",
 		});
-		await comparison.started;
-		secondCode.release();
+		await checkStarted;
+		releaseSecondCode();
 		await secondSend;
 		const newer = await client.signIn.emailOtp({ email, otp: "222222" });
-		comparison.release();
+		releaseCheck();
 
 		expect(newer.data?.token).toBeDefined();
 		expect((await guess).error?.code).toBe("INVALID_OTP");
@@ -641,14 +736,14 @@ describe("email OTP guessed while a newer code was sent", () => {
 		).toBe("INVALID_OTP");
 	});
 
-	it.for(verificationStorages)(
+	it.for(usedCodeStorages)(
 		"sends a new code after the previous one expired in %s storage",
 		async (storage) => {
 			const codes = ["111111", "222222"];
 			const sent: string[] = [];
 			const { client, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							expiresIn: 60,
@@ -682,10 +777,17 @@ describe("email OTP guessed while a newer code was sent", () => {
 
 	it("does not revive a code replaced within the same millisecond with custom ids", async () => {
 		const codes = ["111111", "222222"];
-		const gate = createGate();
+		let releaseCheck: () => void = () => {};
+		const checkReleased = new Promise<void>((resolve) => {
+			releaseCheck = resolve;
+		});
+		let signalCheck: () => void = () => {};
+		const checkStarted = new Promise<void>((resolve) => {
+			signalCheck = resolve;
+		});
 		const { client, testUser } = await getTestInstance(
 			{
-				...verificationStorageOptions("database with custom ids"),
+				...usedCodeStorageOptions("database with custom ids"),
 				plugins: [
 					emailOTP({
 						generateOTP: () => codes.shift(),
@@ -693,7 +795,8 @@ describe("email OTP guessed while a newer code was sent", () => {
 						storeOTP: {
 							async hash(otp) {
 								if (otp === "000000") {
-									await gate.hold();
+									signalCheck();
+									await checkReleased;
 								}
 								return `stored-${otp}`;
 							},
@@ -712,10 +815,10 @@ describe("email OTP guessed while a newer code was sent", () => {
 			type: "sign-in",
 			otp: "000000",
 		});
-		await gate.started;
+		await checkStarted;
 		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
 		const newer = await client.signIn.emailOtp({ email, otp: "222222" });
-		gate.release();
+		releaseCheck();
 
 		expect(newer.data?.token).toBeDefined();
 		expect((await guess).error?.code).toBe("INVALID_OTP");
@@ -754,19 +857,32 @@ describe("email OTP guessed while a newer code was sent", () => {
 		).toBeDefined();
 	});
 
-	it.for(verificationStorages)(
+	it.for(usedCodeStorages)(
 		"keeps the newer code when guesses against both codes overlap in %s storage",
 		async (storage) => {
 			const codes = ["111111", "222222"];
-			const first = createGate();
-			const second = createGate();
-			const held = new Map([
-				["000000", first],
-				["999999", second],
-			]);
+			const held = new Map<
+				string,
+				{ started: Promise<void>; signal: () => void; release: () => void }
+			>();
+			const gates = new Map<string, Promise<void>>();
+			for (const guess of ["000000", "999999"]) {
+				let signal: () => void = () => {};
+				const started = new Promise<void>((resolve) => {
+					signal = resolve;
+				});
+				let release: () => void = () => {};
+				gates.set(
+					guess,
+					new Promise<void>((resolve) => {
+						release = resolve;
+					}),
+				);
+				held.set(guess, { started, signal, release });
+			}
 			const { client, auth, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							generateOTP: () => codes.shift(),
@@ -776,7 +892,8 @@ describe("email OTP guessed while a newer code was sent", () => {
 									const gate = held.get(otp);
 									if (gate) {
 										held.delete(otp);
-										await gate.hold();
+										gate.signal();
+										await gates.get(otp);
 									}
 									return `stored-${otp}`;
 								},
@@ -787,6 +904,8 @@ describe("email OTP guessed while a newer code was sent", () => {
 				{ clientOptions: { plugins: [emailOTPClient()] } },
 			);
 			const email = testUser.email;
+			const first = held.get("000000")!;
+			const second = held.get("999999")!;
 			await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
 
 			const olderGuess = client.emailOtp.checkVerificationOtp({
@@ -830,12 +949,12 @@ describe("email OTP guessed while a newer code was sent", () => {
  * @see https://github.com/better-auth/better-auth/issues/11105
  */
 describe("email OTP attempts counted in place", () => {
-	it.for(verificationStorages)(
+	it.for(usedCodeStorages)(
 		"signs in once when the same code is submitted twice at once in %s storage",
 		async (storage) => {
 			const { client, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							generateOTP: () => "222222",
@@ -866,13 +985,13 @@ describe("email OTP attempts counted in place", () => {
 		},
 	);
 
-	it.for(verificationStorages)(
+	it.for(usedCodeStorages)(
 		"compares no more than the allowed attempts of a burst of guesses in %s storage",
 		async (storage) => {
 			let compared = 0;
 			const { client, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							generateOTP: () => "222222",
@@ -917,14 +1036,14 @@ describe("email OTP attempts counted in place", () => {
 		},
 	);
 
-	it.for(verificationStorages)(
+	it.for(usedCodeStorages)(
 		"keeps the code left by two overlapping sends usable after a typo in %s storage",
 		async (storage) => {
 			const codes = ["111111", "222222"];
 			const sent: string[] = [];
 			const { client, auth, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							generateOTP: () => codes.shift(),
@@ -986,7 +1105,7 @@ describe("email OTP attempts counted in place", () => {
 		async (storage) => {
 			const { client, auth, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({ async sendVerificationOTP() {}, allowedAttempts: 2 }),
 					],
@@ -1020,7 +1139,7 @@ describe("email OTP attempts counted in place", () => {
 			const sent: string[] = [];
 			const { client, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							resendStrategy: "reuse",
@@ -1067,14 +1186,21 @@ describe("email OTP attempts counted in place", () => {
 		},
 	);
 
-	it.for(verificationStorages)(
+	it.for(usedCodeStorages)(
 		"accepts a correct last attempt while another guess arrives in %s storage",
 		async (storage) => {
-			const gate = createGate();
+			let releaseCheck: () => void = () => {};
+			const checkReleased = new Promise<void>((resolve) => {
+				releaseCheck = resolve;
+			});
+			let signalCheck: () => void = () => {};
+			const checkStarted = new Promise<void>((resolve) => {
+				signalCheck = resolve;
+			});
 			let holdNext = false;
 			const { client, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							generateOTP: () => "222222",
@@ -1084,7 +1210,8 @@ describe("email OTP attempts counted in place", () => {
 								async hash(otp) {
 									if (holdNext && otp === "222222") {
 										holdNext = false;
-										await gate.hold();
+										signalCheck();
+										await checkReleased;
 									}
 									return `stored-${otp}`;
 								},
@@ -1108,9 +1235,9 @@ describe("email OTP attempts counted in place", () => {
 
 			holdNext = true;
 			const last = client.signIn.emailOtp({ email, otp: "222222" });
-			await gate.started;
+			await checkStarted;
 			const extra = await client.signIn.emailOtp({ email, otp: "111111" });
-			gate.release();
+			releaseCheck();
 
 			expect(extra.error?.code).toBe("TOO_MANY_ATTEMPTS");
 			expect((await last).data?.token).toBeDefined();
@@ -1122,7 +1249,7 @@ describe("email OTP attempts counted in place", () => {
 		async (storage) => {
 			const { auth, client, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					plugins: [
 						emailOTP({
 							generateOTP: () => "222222",
@@ -1153,10 +1280,17 @@ describe("email OTP resent while it is verified", () => {
 	it("keeps a code sent while a correct guess against the previous one is compared in secondary storage", async () => {
 		const codes = ["111111", "222222"];
 		let holdNext = false;
-		const gate = createGate();
+		let releaseCheck: () => void = () => {};
+		const checkReleased = new Promise<void>((resolve) => {
+			releaseCheck = resolve;
+		});
+		let signalCheck: () => void = () => {};
+		const checkStarted = new Promise<void>((resolve) => {
+			signalCheck = resolve;
+		});
 		const { client, testUser } = await getTestInstance(
 			{
-				...verificationStorageOptions("secondary"),
+				...usedCodeStorageOptions("secondary"),
 				plugins: [
 					emailOTP({
 						generateOTP: () => codes.shift(),
@@ -1165,7 +1299,8 @@ describe("email OTP resent while it is verified", () => {
 							async hash(otp) {
 								if (holdNext && otp === "111111") {
 									holdNext = false;
-									await gate.hold();
+									signalCheck();
+									await checkReleased;
 								}
 								return `stored-${otp}`;
 							},
@@ -1180,9 +1315,9 @@ describe("email OTP resent while it is verified", () => {
 
 		holdNext = true;
 		const older = client.signIn.emailOtp({ email, otp: "111111" });
-		await gate.started;
+		await checkStarted;
 		await client.emailOtp.sendVerificationOtp({ email, type: "sign-in" });
-		gate.release();
+		releaseCheck();
 
 		expect((await older).error?.code).toBe("INVALID_OTP");
 		expect(
@@ -1191,7 +1326,7 @@ describe("email OTP resent while it is verified", () => {
 	});
 
 	it.for(
-		verificationStorages.filter((storage) => !storage.startsWith("secondary")),
+		usedCodeStorages.filter((storage) => !storage.startsWith("secondary")),
 	)(
 		"accepts a correct guess while a reuse resend extends the code in %s storage",
 		async (storage) => {
@@ -1199,7 +1334,7 @@ describe("email OTP resent while it is verified", () => {
 			let resend: () => Promise<unknown> = async () => {};
 			const { client, testUser } = await getTestInstance(
 				{
-					...verificationStorageOptions(storage),
+					...usedCodeStorageOptions(storage),
 					databaseHooks: {
 						verification: {
 							update: {
