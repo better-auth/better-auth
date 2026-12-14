@@ -5,7 +5,6 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
-import { filterOutputFields } from "@better-auth/core/utils/db";
 import * as z from "zod";
 import {
 	getSessionFromCtx,
@@ -444,12 +443,7 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 					);
 				}
 
-				return ctx.json(
-					filterOutputFields(
-						updatedInvitation,
-						option?.schema?.invitation?.additionalFields,
-					) as unknown as InferInvitation<O>,
-				);
+				return ctx.json(updatedInvitation as unknown as InferInvitation<O>);
 			}
 
 			if (
@@ -659,12 +653,7 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 				});
 			}
 
-			return ctx.json(
-				filterOutputFields(
-					invitation,
-					option?.schema?.invitation?.additionalFields,
-				),
-			);
+			return ctx.json(invitation);
 		},
 	);
 };
@@ -1030,14 +1019,8 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 			return ctx.json({
-				invitation: filterOutputFields(
-					acceptedI,
-					options?.schema?.invitation?.additionalFields,
-				),
-				member: filterOutputFields(
-					member,
-					options?.schema?.member?.additionalFields,
-				),
+				invitation: acceptedI,
+				member,
 			});
 		},
 	);
@@ -1153,10 +1136,7 @@ export const rejectInvitation = <O extends OrganizationOptions>(options: O) =>
 			}
 
 			return ctx.json({
-				invitation: filterOutputFields(
-					rejectedI,
-					options?.schema?.invitation?.additionalFields,
-				),
+				invitation: rejectedI,
 				member: null,
 			});
 		},
@@ -1272,12 +1252,7 @@ export const cancelInvitation = <O extends OrganizationOptions>(options: O) =>
 				});
 			}
 
-			return ctx.json(
-				filterOutputFields(
-					canceledI,
-					options?.schema?.invitation?.additionalFields,
-				),
-			);
+			return ctx.json(canceledI);
 		},
 	);
 
@@ -1419,10 +1394,7 @@ export const getInvitation = <O extends OrganizationOptions>(options: O) =>
 			}
 
 			return ctx.json({
-				...filterOutputFields(
-					invitation,
-					options?.schema?.invitation?.additionalFields,
-				),
+				...invitation,
 				organizationName: organization.name,
 				organizationSlug: organization.slug,
 				inviterEmail: member.user.email,
@@ -1495,12 +1467,7 @@ export const listInvitations = <O extends OrganizationOptions>(options: O) =>
 				withoutCreatorRoleInvitations(invitations, {
 					role: isMember.role,
 					options: ctx.context.orgOptions,
-				}).map((invitation) =>
-					filterOutputFields(
-						invitation,
-						options?.schema?.invitation?.additionalFields,
-					),
-				),
+				}),
 			);
 		},
 	);
@@ -1627,13 +1594,6 @@ export const listUserInvitations = <O extends OrganizationOptions>(
 			const pendingInvitations = invitations.filter(
 				(inv) => inv.status === "pending",
 			);
-			return ctx.json(
-				pendingInvitations.map((invitation) =>
-					filterOutputFields(
-						invitation,
-						options?.schema?.invitation?.additionalFields,
-					),
-				),
-			);
+			return ctx.json(pendingInvitations);
 		},
 	);
