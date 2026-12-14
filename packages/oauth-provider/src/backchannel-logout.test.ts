@@ -16,9 +16,10 @@ import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import { toNodeHandler } from "better-auth/node";
 import { jwt } from "better-auth/plugins/jwt";
-import type { HttpTestServer } from "better-auth/test";
-import { createHttpTestServer, getTestInstance } from "better-auth/test";
+import { getTestInstance } from "better-auth/test";
 import { createLocalJWKSet, jwtVerify } from "jose";
+import type { Listener } from "listhen";
+import { listen } from "listhen";
 import {
 	afterAll,
 	afterEach,
@@ -114,7 +115,8 @@ describe("oauth back-channel logout", async () => {
 		user: [],
 		verification: [],
 	};
-	const baseUrl = "http://localhost:3010";
+	const port = 3010;
+	const baseUrl = `http://localhost:${port}`;
 	const state = "123";
 	const scopes = ["openid", "email", "profile", "offline_access"];
 	let shouldVetoSessionDeletion = false;
@@ -234,13 +236,12 @@ describe("oauth back-channel logout", async () => {
 		baseURL: baseUrl,
 		fetchOptions: { customFetchImpl },
 	});
-	let server: HttpTestServer;
+	let server: Listener;
 
 	let rp: Awaited<ReturnType<typeof startMockRp>>;
 
 	beforeAll(async () => {
-		server = await createHttpTestServer();
-		server.setRequestHandler(toNodeHandler(auth.handler));
+		server = await listen(toNodeHandler(auth.handler), { port });
 	});
 	afterAll(async () => {
 		if (server) await server.close();
@@ -382,7 +383,7 @@ describe("oauth back-channel logout", async () => {
 		transactionAccessTokenId?: string;
 	}) {
 		const response = await fetch(
-			`${server.url}/api/auth/test/transactional-session-revocation`,
+			`${baseUrl}/api/auth/test/transactional-session-revocation`,
 			{
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
