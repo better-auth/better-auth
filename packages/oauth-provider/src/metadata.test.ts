@@ -478,11 +478,9 @@ describe("oauth metadata", async () => {
 				],
 			});
 			const metadata = await configured.api.getOpenIdConfig();
-			expectTypeOf<"Ed25519">().toExtend<
-				NonNullable<
-					typeof metadata.token_endpoint_auth_signing_alg_values_supported
-				>[number]
-			>();
+			expectTypeOf(
+				metadata.token_endpoint_auth_signing_alg_values_supported,
+			).toEqualTypeOf<"Ed25519"[] | undefined>();
 			expect(metadata.token_endpoint_auth_signing_alg_values_supported).toEqual(
 				["Ed25519"],
 			);

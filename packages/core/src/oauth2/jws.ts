@@ -8,8 +8,8 @@ type SubtleCryptoWithSupports = typeof SubtleCrypto & {
 };
 
 /**
- * Whether this runtime can verify the JWS algorithm. WebCrypto does not know
- * classical JWS names, so it only checks the rest.
+ * Runtimes that verify Ed25519 may lack SubtleCrypto.supports(). Reserve
+ * the capability check for algorithms outside Ed25519 and the defaults.
  */
 export function runtimeCanVerifyJws(algorithm: string): boolean {
 	const classical: readonly string[] = PRIVATE_KEY_JWT_SIGNING_ALGORITHMS;

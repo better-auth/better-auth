@@ -9,7 +9,7 @@ describe("runtimeCanVerifyJws", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("should accept classical algorithms without asking WebCrypto", () => {
+	it("accepts default algorithms and Ed25519 without a WebCrypto capability check", () => {
 		const supports = vi.fn(() => false);
 		vi.stubGlobal("SubtleCrypto", { supports });
 

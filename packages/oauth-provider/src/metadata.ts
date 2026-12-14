@@ -31,8 +31,10 @@ import {
 } from "./utils";
 
 type AssertionAlgorithm<O extends OAuthOptions<Scope[]>> =
-	| PrivateKeyJwtSigningAlgorithm
-	| NonNullable<O[keyof O & "assertionSigningAlgorithms"]>[number];
+	| NonNullable<O[keyof O & "assertionSigningAlgorithms"]>[number]
+	| (undefined extends O["assertionSigningAlgorithms"]
+			? PrivateKeyJwtSigningAlgorithm
+			: never);
 
 export function authServerMetadata<
 	Algorithm extends
