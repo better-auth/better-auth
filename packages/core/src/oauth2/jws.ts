@@ -13,7 +13,7 @@ type SubtleCryptoWithSupports = typeof SubtleCrypto & {
  */
 export function runtimeCanVerifyJws(algorithm: string): boolean {
 	const classical: readonly string[] = PRIVATE_KEY_JWT_SIGNING_ALGORITHMS;
-	if (classical.includes(algorithm)) return true;
+	if (algorithm === "Ed25519" || classical.includes(algorithm)) return true;
 	const subtleCrypto = globalThis.SubtleCrypto as
 		| SubtleCryptoWithSupports
 		| undefined;

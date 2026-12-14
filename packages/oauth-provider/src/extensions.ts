@@ -15,10 +15,8 @@ import type {
 import type { Awaitable } from "./types/helpers";
 import type {
 	AuthMethod,
-	AuthServerMetadata,
 	BuiltInGrantType,
 	GrantType,
-	OIDCMetadata,
 	TokenEndpointAuthMethod,
 } from "./types/oauth";
 
@@ -377,7 +375,7 @@ export function getExtensionClientAuthenticationStrategy(
  * not the running accumulation, so contributions stay order-independent.
  */
 export function applyOAuthProviderMetadataExtensions<
-	T extends AuthServerMetadata | OIDCMetadata,
+	T extends OAuthMetadataExtensionInput["document"],
 >(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,

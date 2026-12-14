@@ -294,7 +294,7 @@ describe("verifyDpopProof", () => {
 	 * @see https://github.com/better-auth/better-auth/issues/11348
 	 */
 	describe("Ed25519 (RFC 9864)", () => {
-		it("accepts a DPoP proof signed with an Ed25519 key and alg Ed25519 by default", async () => {
+		it("requires an explicit opt-in for the Ed25519 algorithm", async () => {
 			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
 				extractable: true,
 			});
@@ -305,7 +305,14 @@ describe("verifyDpopProof", () => {
 				publicJwk,
 			});
 
+			await expect(
+				verifyDpopProof({ proofJwt, method, url, nowSeconds }),
+			).rejects.toMatchObject({
+				code: "invalid_dpop_proof",
+				message: "DPoP proof uses an unsupported JWS algorithm",
+			});
 			const proof = await verifyDpopProof({
+				signingAlgorithms: ["Ed25519"],
 				proofJwt,
 				method,
 				url,
@@ -339,7 +346,13 @@ describe("verifyDpopProof", () => {
 				verifyDpopProof({ proofJwt: edDsaProof, method, url, nowSeconds }),
 			).resolves.toMatchObject({ jkt: expectedJkt });
 			await expect(
-				verifyDpopProof({ proofJwt: ed25519Proof, method, url, nowSeconds }),
+				verifyDpopProof({
+					proofJwt: ed25519Proof,
+					method,
+					url,
+					nowSeconds,
+					signingAlgorithms: ["EdDSA", "Ed25519"],
+				}),
 			).resolves.toMatchObject({ jkt: expectedJkt });
 		});
 

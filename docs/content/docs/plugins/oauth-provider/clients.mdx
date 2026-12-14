@@ -298,13 +298,22 @@ A client whose clock runs ahead of the provider's can send an `nbf` that is stil
 
 ### Signing algorithms
 
-By default, the provider accepts assertions signed with `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, or `Ed25519`, and lists them in its discovery metadata. To change the list, set `assertionSigningAlgorithms`:
+By default, the provider accepts assertions signed with `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, or `EdDSA`. Discovery lists the algorithms the provider accepts.
+
+To accept the `Ed25519` algorithm name alongside the defaults, include it in `assertionSigningAlgorithms`. This option replaces the default list. Keep `EdDSA` for clients that use that name. The two names use the same curve, but a key that declares one algorithm cannot verify an assertion signed with the other.
 
 ```ts title="auth.ts"
+import { PRIVATE_KEY_JWT_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2"
+import { oauthProvider } from "@better-auth/oauth-provider"
+
 oauthProvider({
-  assertionSigningAlgorithms: ["EdDSA", "ES256", "ML-DSA-65"],
+  loginPage: "/login",
+  consentPage: "/consent",
+  assertionSigningAlgorithms: [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS, "Ed25519"],
 })
 ```
+
+You can also enable `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87` if your runtime can verify that algorithm.
 
 Before you narrow this list, [rotate client keys](#rotating-client-keys) while the provider still accepts both algorithms. A client with no accepted key can no longer authenticate to rotate its keys. Registration and rotation also require at least one key that uses an accepted algorithm.
 

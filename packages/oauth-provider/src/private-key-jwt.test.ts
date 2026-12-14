@@ -614,13 +614,16 @@ describe("private_key_jwt authentication", async () => {
 			};
 		}
 
-		it("verifies an Ed25519 assertion by default for an untagged Ed25519 JWK and an alg: Ed25519 JWK", async () => {
+		it("verifies Ed25519 assertions with untagged and tagged keys when enabled", async () => {
 			const { publicKey, privateKey } = await generateKeyPair("Ed25519", {
 				extractable: true,
 			});
 			const publicJwk = await exportJWK(publicKey);
 
-			const untaggedVerifier = await createVerifier(publicJwk);
+			const untaggedVerifier = await createVerifier(publicJwk, [
+				"EdDSA",
+				"Ed25519",
+			]);
 			await expect(
 				untaggedVerifier.verify(
 					await signDiscoveredClientAssertion({
@@ -647,10 +650,13 @@ describe("private_key_jwt authentication", async () => {
 			).resolves.toMatchObject({ clientId });
 
 			// Tagged alg: "Ed25519" JWK accepts Ed25519
-			const taggedVerifier = await createVerifier({
-				...publicJwk,
-				alg: "Ed25519",
-			});
+			const taggedVerifier = await createVerifier(
+				{
+					...publicJwk,
+					alg: "Ed25519",
+				},
+				["EdDSA", "Ed25519"],
+			);
 			await expect(
 				taggedVerifier.verify(
 					await signDiscoveredClientAssertion({
@@ -670,10 +676,13 @@ describe("private_key_jwt authentication", async () => {
 			});
 			const publicJwk = await exportJWK(publicKey);
 
-			const edDsaKeyVerifier = await createVerifier({
-				...publicJwk,
-				alg: "EdDSA",
-			});
+			const edDsaKeyVerifier = await createVerifier(
+				{
+					...publicJwk,
+					alg: "EdDSA",
+				},
+				["EdDSA", "Ed25519"],
+			);
 			await expect(
 				edDsaKeyVerifier.verify(
 					await signDiscoveredClientAssertion({
@@ -691,10 +700,13 @@ describe("private_key_jwt authentication", async () => {
 				},
 			});
 
-			const ed25519KeyVerifier = await createVerifier({
-				...publicJwk,
-				alg: "Ed25519",
-			});
+			const ed25519KeyVerifier = await createVerifier(
+				{
+					...publicJwk,
+					alg: "Ed25519",
+				},
+				["EdDSA", "Ed25519"],
+			);
 			await expect(
 				ed25519KeyVerifier.verify(
 					await signDiscoveredClientAssertion({
@@ -713,12 +725,15 @@ describe("private_key_jwt authentication", async () => {
 			});
 		});
 
-		it("rejects an Ed25519 assertion when assertionSigningAlgorithms only allows EdDSA", async () => {
+		it.each([
+			{ label: "by default", algorithms: undefined },
+			{ label: "with only EdDSA enabled", algorithms: ["EdDSA" as const] },
+		])("rejects an Ed25519 assertion $label", async ({ algorithms }) => {
 			const { publicKey, privateKey } = await generateKeyPair("Ed25519", {
 				extractable: true,
 			});
 			const publicJwk = await exportJWK(publicKey);
-			const verifier = await createVerifier(publicJwk, ["EdDSA"]);
+			const verifier = await createVerifier(publicJwk, algorithms);
 
 			await expect(
 				verifier.verify(

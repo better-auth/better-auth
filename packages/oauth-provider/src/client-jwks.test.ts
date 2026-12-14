@@ -322,7 +322,7 @@ describe("validatePublicClientJwks", () => {
 					{ keys: [okpEd25519] },
 					PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 				),
-			).toEqual({ valid: true, jwks: { keys: [okpEd25519] } });
+			).toMatchObject({ valid: false });
 
 			// Allowlist with only EdDSA accepts untagged and EdDSA keys, rejects Ed25519
 			expect(validatePublicClientJwks({ keys: [okpNoAlg] }, ["EdDSA"])).toEqual(

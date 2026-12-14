@@ -1,4 +1,7 @@
-import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
+import type {
+	ClientAssertionSigningAlgorithm,
+	PrivateKeyJwtSigningAlgorithm,
+} from "@better-auth/core/oauth2";
 import type { JWSAlgorithms } from "better-auth/plugins";
 import type { Prompt } from ".";
 
@@ -47,7 +50,10 @@ export type TokenType = "Bearer" | "DPoP";
  *
  * @see https://datatracker.ietf.org/doc/html/rfc8414#section-2
  */
-export interface AuthServerMetadata {
+export interface AuthServerMetadata<
+	Algorithm extends
+		ClientAssertionSigningAlgorithm = PrivateKeyJwtSigningAlgorithm,
+> {
 	/**
 	 * The issuer identifier, this is the URL of the provider and can be used to verify
 	 * the `iss` claim in the ID token.
@@ -118,7 +124,7 @@ export interface AuthServerMetadata {
 	 * token endpoint for the "private_key_jwt" and "client_secret_jwt"
 	 * authentication methods (see field token_endpoint_auth_methods_supported).
 	 */
-	token_endpoint_auth_signing_alg_values_supported?: ClientAssertionSigningAlgorithm[];
+	token_endpoint_auth_signing_alg_values_supported?: Algorithm[];
 	/**
 	 * URL of a page containing human-readable information
 	 * that developers might want or need to know when using the
@@ -164,7 +170,7 @@ export interface AuthServerMetadata {
 	 * token endpoint for the "private_key_jwt" and "client_secret_jwt"
 	 * authentication methods (see field revocation_endpoint_auth_methods_supported).
 	 */
-	revocation_endpoint_auth_signing_alg_values_supported?: ClientAssertionSigningAlgorithm[];
+	revocation_endpoint_auth_signing_alg_values_supported?: Algorithm[];
 	/**
 	 * URL of the authorization server's OAuth 2.0
 	 * introspection endpoint [RFC7662](https://datatracker.ietf.org/doc/html/rfc7662)
@@ -185,7 +191,7 @@ export interface AuthServerMetadata {
 	 * the "private_key_jwt" and "client_secret_jwt" authentication methods
 	 * (see field introspection_endpoint_auth_methods_supported).
 	 */
-	introspection_endpoint_auth_signing_alg_values_supported?: ClientAssertionSigningAlgorithm[];
+	introspection_endpoint_auth_signing_alg_values_supported?: Algorithm[];
 	/**
 	 * Supported code challenge methods.
 	 *
@@ -250,7 +256,10 @@ export interface AuthServerMetadata {
  *
  * @see https://datatracker.ietf.org/doc/html/rfc8414#section-5
  */
-export interface OIDCMetadata extends AuthServerMetadata {
+export interface OIDCMetadata<
+	Algorithm extends
+		ClientAssertionSigningAlgorithm = PrivateKeyJwtSigningAlgorithm,
+> extends AuthServerMetadata<Algorithm> {
 	/**
 	 * The URL of the userinfo endpoint.
 	 *

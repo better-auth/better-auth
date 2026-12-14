@@ -4,12 +4,13 @@ import type {
 	GenericEndpointContext,
 } from "@better-auth/core";
 import { APIError, BetterAuthError } from "@better-auth/core/error";
+import type { PrivateKeyJwtSigningAlgorithm } from "@better-auth/core/oauth2";
 import { createAuthClient } from "better-auth/client";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { generateKeyPair } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { oauthProviderResourceClient } from "./client-resource";
 import { extendOAuthProvider } from "./extensions";
 import {
@@ -114,7 +115,6 @@ describe("oauth metadata", async () => {
 			authorization_response_iss_parameter_supported: true,
 			dpop_signing_alg_values_supported: [
 				"EdDSA",
-				"Ed25519",
 				"ES256",
 				"ES512",
 				"PS256",
@@ -455,6 +455,39 @@ describe("oauth metadata", async () => {
 	 * @see https://www.rfc-editor.org/rfc/rfc8414#section-2
 	 */
 	describe("assertionSigningAlgorithms", () => {
+		it("keeps the default discovery type and advertises an explicit Ed25519 opt-in", async () => {
+			const options = { loginPage: "/login", consentPage: "/consent" };
+			const { auth } = await getTestInstance({
+				plugins: [jwt(), oauthProvider(options)],
+			});
+			const defaults = await auth.api.getOAuthServerConfig();
+			expectTypeOf(
+				defaults.token_endpoint_auth_signing_alg_values_supported,
+			).toEqualTypeOf<PrivateKeyJwtSigningAlgorithm[] | undefined>();
+			expect(
+				defaults.token_endpoint_auth_signing_alg_values_supported,
+			).not.toContain("Ed25519");
+
+			const { auth: configured } = await getTestInstance({
+				plugins: [
+					jwt(),
+					oauthProvider({
+						...options,
+						assertionSigningAlgorithms: ["Ed25519"],
+					}),
+				],
+			});
+			const metadata = await configured.api.getOpenIdConfig();
+			expectTypeOf<"Ed25519">().toExtend<
+				NonNullable<
+					typeof metadata.token_endpoint_auth_signing_alg_values_supported
+				>[number]
+			>();
+			expect(metadata.token_endpoint_auth_signing_alg_values_supported).toEqual(
+				["Ed25519"],
+			);
+		});
+
 		it.each<{
 			assertionSigningAlgorithms?: OAuthOptions<
 				Scope[]
@@ -473,7 +506,6 @@ describe("oauth metadata", async () => {
 					"ES384",
 					"ES512",
 					"EdDSA",
-					"Ed25519",
 				],
 			},
 			{
@@ -995,7 +1027,6 @@ describe("oauth resource metadata", async () => {
 			authorization_servers: [authServerBaseUrl],
 			dpop_signing_alg_values_supported: [
 				"EdDSA",
-				"Ed25519",
 				"ES256",
 				"ES512",
 				"PS256",

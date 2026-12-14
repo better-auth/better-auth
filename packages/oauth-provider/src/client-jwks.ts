@@ -87,9 +87,12 @@ export function assertValidAssertionSigningAlgorithms(
 }
 
 /** The algorithms the provider accepts on `private_key_jwt` assertions. */
-export function getAssertionSigningAlgorithms(options: {
-	assertionSigningAlgorithms?: readonly ClientAssertionSigningAlgorithm[];
-}): readonly ClientAssertionSigningAlgorithm[] {
+export function getAssertionSigningAlgorithms<
+	Algorithm extends
+		ClientAssertionSigningAlgorithm = PrivateKeyJwtSigningAlgorithm,
+>(options: {
+	assertionSigningAlgorithms?: readonly Algorithm[];
+}): readonly (PrivateKeyJwtSigningAlgorithm | Algorithm)[] {
 	return (
 		options.assertionSigningAlgorithms ?? PRIVATE_KEY_JWT_SIGNING_ALGORITHMS
 	);

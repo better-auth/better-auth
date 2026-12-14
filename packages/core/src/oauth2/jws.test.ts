@@ -14,6 +14,7 @@ describe("runtimeCanVerifyJws", () => {
 		vi.stubGlobal("SubtleCrypto", { supports });
 
 		expect(runtimeCanVerifyJws("ES256")).toBe(true);
+		expect(runtimeCanVerifyJws("Ed25519")).toBe(true);
 		expect(supports).not.toHaveBeenCalled();
 	});
 

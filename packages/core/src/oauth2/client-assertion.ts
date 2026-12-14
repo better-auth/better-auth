@@ -2,7 +2,7 @@ import type { JWK, JWTHeaderParameters } from "jose";
 import { importJWK, importPKCS8, SignJWT } from "jose";
 import type { Awaitable } from "../types";
 
-/** Asymmetric signing algorithms compatible with private_key_jwt (RFC 7523). */
+/** Default signing algorithms for private_key_jwt (RFC 7523). */
 export const PRIVATE_KEY_JWT_SIGNING_ALGORITHMS = [
 	"RS256",
 	"RS384",
@@ -14,7 +14,6 @@ export const PRIVATE_KEY_JWT_SIGNING_ALGORITHMS = [
 	"ES384",
 	"ES512",
 	"EdDSA",
-	"Ed25519",
 ] as const;
 
 export type PrivateKeyJwtSigningAlgorithm =
@@ -27,6 +26,7 @@ export type PrivateKeyJwtSigningAlgorithm =
  */
 export const CLIENT_ASSERTION_SIGNING_ALGORITHMS = [
 	...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
+	"Ed25519",
 	"ML-DSA-44",
 	"ML-DSA-65",
 	"ML-DSA-87",

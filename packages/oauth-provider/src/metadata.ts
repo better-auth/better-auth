@@ -1,4 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type {
+	ClientAssertionSigningAlgorithm,
+	PrivateKeyJwtSigningAlgorithm,
+} from "@better-auth/core/oauth2";
 import { DPOP_SIGNING_ALGORITHMS } from "@better-auth/core/oauth2";
 import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins";
 import { LEVEL_0_ACR } from "./authentication-context";
@@ -26,7 +30,14 @@ import {
 	mergeDiscoveryMetadata,
 } from "./utils";
 
-export function authServerMetadata(
+type AssertionAlgorithm<O extends OAuthOptions<Scope[]>> =
+	| PrivateKeyJwtSigningAlgorithm
+	| NonNullable<O[keyof O & "assertionSigningAlgorithms"]>[number];
+
+export function authServerMetadata<
+	Algorithm extends
+		ClientAssertionSigningAlgorithm = PrivateKeyJwtSigningAlgorithm,
+>(
 	ctx: GenericEndpointContext,
 	opts?: JwtOptions,
 	overrides?: {
@@ -38,9 +49,7 @@ export function authServerMetadata(
 		endpoint_auth_methods_supported?: TokenEndpointAuthMethod[];
 		jwt_disabled?: boolean;
 		dpop_signing_alg_values_supported?: JWSAlgorithms[];
-		endpoint_auth_signing_alg_values_supported?: OAuthOptions<
-			Scope[]
-		>["assertionSigningAlgorithms"];
+		endpoint_auth_signing_alg_values_supported?: Algorithm[];
 	},
 ) {
 	const baseURL = ctx.context.baseURL;
@@ -62,7 +71,9 @@ export function authServerMetadata(
 		assertionSigningAlgorithms:
 			overrides?.endpoint_auth_signing_alg_values_supported,
 	});
-	const metadata: AuthServerMetadata = {
+	const metadata: AuthServerMetadata<
+		PrivateKeyJwtSigningAlgorithm | Algorithm
+	> = {
 		scopes_supported: overrides?.scopes_supported,
 		issuer: validateIssuerUrl(opts?.jwt?.issuer ?? baseURL),
 		authorization_endpoint: getAuthEndpointUrl(ctx, "/oauth2/authorize"),
@@ -155,10 +166,16 @@ function buildAuthServerMetadata(
 	return { jwtPluginOptions, clientDiscoveries, authMetadata };
 }
 
+export function oauthAuthorizationServerMetadata<
+	O extends OAuthOptions<Scope[]>,
+>(
+	ctx: GenericEndpointContext,
+	opts: O,
+): AuthServerMetadata<AssertionAlgorithm<O>>;
 export function oauthAuthorizationServerMetadata(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
-): AuthServerMetadata {
+): AuthServerMetadata<ClientAssertionSigningAlgorithm> {
 	const { clientDiscoveries, authMetadata } = buildAuthServerMetadata(
 		ctx,
 		opts,
@@ -174,18 +191,24 @@ export function oauthAuthorizationServerMetadata(
 	);
 }
 
+type OpenIdConfiguration<Algorithm extends ClientAssertionSigningAlgorithm> =
+	Omit<OIDCMetadata<Algorithm>, "id_token_signing_alg_values_supported"> & {
+		id_token_signing_alg_values_supported: JWSAlgorithms[] | ["HS256"];
+	};
+
+export function oidcServerMetadata<
+	O extends OAuthOptions<Scope[]> & { claims?: string[] },
+>(
+	ctx: GenericEndpointContext,
+	opts: O,
+): OpenIdConfiguration<AssertionAlgorithm<O>>;
 export function oidcServerMetadata(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]> & { claims?: string[] },
 ) {
 	const { jwtPluginOptions, clientDiscoveries, authMetadata } =
 		buildAuthServerMetadata(ctx, opts);
-	const metadata: Omit<
-		OIDCMetadata,
-		"id_token_signing_alg_values_supported"
-	> & {
-		id_token_signing_alg_values_supported: JWSAlgorithms[] | ["HS256"];
-	} = {
+	const metadata: OpenIdConfiguration<ClientAssertionSigningAlgorithm> = {
 		...authMetadata,
 		claims_supported: getSupportedClaims(opts),
 		claims_parameter_supported: true,
