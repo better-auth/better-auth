@@ -2,6 +2,12 @@ import { createAuthMiddleware } from "@better-auth/core/api";
 import type { RequestEvent } from "@sveltejs/kit";
 import { parseSetCookieHeader, toCookieOptions } from "../cookies";
 import type { BetterAuthOptions, BetterAuthPlugin } from "../types";
+import {
+	getConfiguredBaseURL,
+	isDynamicBaseURLConfig,
+	resolveDynamicBaseURL,
+	trimTrailingSlashes,
+} from "../utils/url";
 import { PACKAGE_VERSION } from "../version";
 import { warnIfCookiePluginNotLast } from "./cookie-plugin-guard";
 
@@ -30,29 +36,43 @@ export const svelteKitHandler = async ({
 		return resolve(event);
 	}
 	const { request, url } = event;
-	if (isAuthPath(url.toString(), auth.options)) {
+	if (matchesAuthPath(url, auth.options, request)) {
 		return auth.handler(request);
 	}
 	return resolve(event);
 };
 
 export function isAuthPath(url: string, options: BetterAuthOptions) {
-	const _url = new URL(url);
-	const baseURLStr =
-		typeof options.baseURL === "string" ? options.baseURL : undefined;
-	const baseURL = new URL(
-		`${baseURLStr || _url.origin}${options.basePath || "/api/auth"}`,
-	);
-	if (_url.origin !== baseURL.origin) return false;
+	return matchesAuthPath(new URL(url), options);
+}
+
+function matchesAuthPath(
+	requestURL: URL,
+	options: BetterAuthOptions,
+	request?: Request,
+) {
+	const { baseURL } = options;
+	const basePath = options.basePath || "/api/auth";
+	const configured = isDynamicBaseURLConfig(baseURL)
+		? baseURL.fallback &&
+			resolveDynamicBaseURL(
+				baseURL,
+				request ?? new Request(requestURL.origin),
+				basePath,
+				options.advanced?.trustedProxyHeaders,
+			)
+		: getConfiguredBaseURL(baseURL, basePath);
+	const base = new URL(configured || requestURL.origin);
 	if (
-		!_url.pathname.startsWith(
-			baseURL.pathname.endsWith("/")
-				? baseURL.pathname
-				: `${baseURL.pathname}/`,
-		)
+		typeof baseURL === "string" &&
+		baseURL &&
+		requestURL.origin !== base.origin
 	)
 		return false;
-	return true;
+	if (!configured) base.pathname = basePath;
+	return requestURL.pathname.startsWith(
+		`${trimTrailingSlashes(base.pathname)}/`,
+	);
 }
 
 export const sveltekitCookies = (
