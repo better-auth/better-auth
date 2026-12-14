@@ -1,6 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
-import { getNewAuthenticationSessions } from "@better-auth/core/db/internal";
+import { getSessionAuthentication } from "@better-auth/core/db/internal";
 import { BetterAuthError } from "@better-auth/core/error";
 import { registerSigningKeyPinCheck } from "@better-auth/core/oauth2/internal";
 import type { DispatchContext } from "better-auth/api";
@@ -750,10 +750,8 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 
 						const authorizationQuery = getPostLoginQuery(
 							query,
-							(await getNewAuthenticationSessions())?.has(sessionToken) ??
-								false,
-							new Date(session.session.createdAt),
-							new Date(),
+							await getSessionAuthentication(sessionToken),
+							session.session.createdAt,
 							oauthRequest?.signedQueryIssuedAt ??
 								getServerContextSignedQueryIssuedAt(
 									serverContext?.[signedQueryIssuedAtMsKey],
@@ -1862,8 +1860,8 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 				: []),
 		],
 	} satisfies BetterAuthPlugin;
-	registerSigningKeyPinCheck(plugin, (ctx, keyId) =>
-		isKeyPinnedByOAuthResource(ctx, opts, keyId),
+	registerSigningKeyPinCheck(plugin, (ctx, keyId, matchesKey) =>
+		isKeyPinnedByOAuthResource(ctx, opts, keyId, matchesKey),
 	);
 	return plugin;
 };

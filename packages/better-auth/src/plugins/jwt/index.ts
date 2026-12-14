@@ -292,6 +292,7 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 								!options?.adapter?.createJwk ||
 								Boolean(options?.adapter?.getJwks);
 							await withJwkMintLock(
+								options?.adapter ?? ctx.context.adapter,
 								getDefaultKeyAlg(options),
 								async (waited) => {
 									if (waited && canRecheck && !(await isTableEmpty())) {

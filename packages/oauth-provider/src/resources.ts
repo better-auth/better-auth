@@ -1104,21 +1104,23 @@ export async function isKeyPinnedByOAuthResource(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	keyId: string,
+	matchesKey: (pin: string) => Promise<boolean>,
 ): Promise<boolean> {
 	try {
 		await seedResourcesOnce(ctx.context, opts);
 		return await hasOAuthResourcePin(
 			ctx,
 			keyId,
+			matchesKey,
 			opts.schema?.oauthResource?.modelName,
 		);
 	} catch (error) {
-		if (isMissingTableError(error)) {
-			return collectResourceInputs(opts).some(
-				(resource) => resource.signingKeyId === keyId,
-			);
+		if (!isMissingTableError(error)) throw error;
+		for (const resource of collectResourceInputs(opts)) {
+			if (resource.signingKeyId && (await matchesKey(resource.signingKeyId)))
+				return true;
 		}
-		throw error;
+		return false;
 	}
 }
 

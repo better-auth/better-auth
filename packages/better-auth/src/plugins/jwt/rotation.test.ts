@@ -64,6 +64,106 @@ describe("jwt rotation", async () => {
 		vi.useRealTimers();
 	});
 
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+	 */
+	it.each(["signing", "JWKS bootstrap"])(
+		"starts the full rotation interval at persistence after slow reads during %s",
+		async (entryPoint) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const { auth } = await getTestInstance({
+				plugins: [jwt({ jwks: { rotationInterval: 1, gracePeriod: 0 } })],
+			});
+			const ctx = await auth.$context;
+			if (entryPoint === "signing") {
+				await auth.api.signJWT({ body: { payload: { sub: "before" } } });
+				vi.setSystemTime(Date.now() + 2000);
+			}
+			const findMany = ctx.adapter.findMany.bind(ctx.adapter);
+			const slowRead = vi
+				.spyOn(ctx.adapter, "findMany")
+				.mockImplementation(async (args) => {
+					const rows = await findMany(args);
+					if (args.model === "jwks" && !rows?.length)
+						vi.setSystemTime(Date.now() + 2000);
+					return rows;
+				});
+			let kid: string | undefined;
+			try {
+				if (entryPoint === "signing") {
+					const { token } = await auth.api.signJWT({
+						body: { payload: { sub: "after" } },
+					});
+					kid = decodeProtectedHeader(token).kid;
+				} else {
+					kid = (await auth.api.getJwks()).keys[0]?.kid;
+				}
+			} finally {
+				slowRead.mockRestore();
+			}
+			expect(kid).toBeDefined();
+			const key = await ctx.adapter.findOne<Jwk>({
+				model: "jwks",
+				where: [{ field: "id", value: kid! }],
+			});
+			expect(key?.createdAt.getTime()).toBe(Date.now());
+			expect(key?.expiresAt?.getTime()).toBe(Date.now() + 1000);
+			expect(
+				(await auth.api.getJwks()).keys.map((entry) => entry.kid),
+			).toContain(kid);
+		},
+	);
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+	 */
+	it.each(["database", "custom"])(
+		"allows a %s key writer to await signing on another auth instance",
+		async (writer) => {
+			const { auth: inner } = await getTestInstance({ plugins: [jwt()] });
+			let innerKid: string | undefined;
+			async function signOnInner() {
+				const { token } = await inner.api.signJWT({
+					body: { payload: { sub: "inner" } },
+				});
+				innerKid = decodeProtectedHeader(token).kid;
+			}
+			const stored: Jwk[] = [];
+			const keyring: JwtOptions["adapter"] = {
+				getJwks: async () => stored,
+				createJwk: async (data) => {
+					await signOnInner();
+					const key = { ...data, id: crypto.randomUUID() };
+					stored.push(key);
+					return key;
+				},
+			};
+			const { auth: outer } = await getTestInstance({
+				plugins: [jwt({ adapter: writer === "custom" ? keyring : undefined })],
+			});
+			if (writer === "database") {
+				const { adapter } = await outer.$context;
+				const create = adapter.create.bind(adapter);
+				vi.spyOn(adapter, "create").mockImplementationOnce(async (args) => {
+					await signOnInner();
+					return create(args);
+				});
+			}
+			const { token } = await outer.api.signJWT({
+				body: { payload: { sub: "outer" } },
+			});
+			const outerKid = decodeProtectedHeader(token).kid;
+			expect(innerKid).toBeDefined();
+			expect(outerKid).not.toBe(innerKid);
+			expect((await inner.api.getJwks()).keys.map((key) => key.kid)).toEqual([
+				innerKid,
+			]);
+			expect((await outer.api.getJwks()).keys.map((key) => key.kid)).toEqual([
+				outerKid,
+			]);
+		},
+	);
+
 	it("should return keys within grace period", async () => {
 		vi.useFakeTimers();
 		const storage: Jwk[] = [];
@@ -1387,6 +1487,51 @@ describe("jwt rotation - findMany limit and key lookup edge cases", () => {
 
 		expect(decodeProtectedHeader(token).kid).toBe(replicaKey.id);
 		expect(createJwkSpy).not.toHaveBeenCalled();
+	});
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys
+	 */
+	it("publishes both replacements when separate requests finish their reuse checks before either write", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [jwt({ jwks: { rotationInterval: 60, gracePeriod: 3600 } })],
+		});
+		const ctx = await auth.$context;
+		const issue = (sub: string) =>
+			auth.api.signJWT({ body: { payload: { sub } } });
+		const previous = await issue("previous");
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [
+				{ field: "id", value: decodeProtectedHeader(previous.token).kid! },
+			],
+			update: { expiresAt: new Date(Date.now() - 1000) },
+		});
+
+		const create = ctx.adapter.create.bind(ctx.adapter);
+		let writers = 0;
+		let release!: () => void;
+		const bothWriting = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		vi.spyOn(ctx.adapter, "create").mockImplementation(async (args) => {
+			if (args.model === "jwks") {
+				if (++writers === 2) release();
+				await bothWriting;
+			}
+			return create(args);
+		});
+		const [first, second] = await Promise.all([
+			issue("first"),
+			issue("second"),
+		]);
+		expect(decodeProtectedHeader(first.token).kid).not.toBe(
+			decodeProtectedHeader(second.token).kid,
+		);
+		const verifier = createLocalJWKSet(await auth.api.getJwks());
+		for (const { token } of [previous, first, second]) {
+			await expect(jwtVerify(token, verifier)).resolves.toBeDefined();
+		}
 	});
 
 	/**

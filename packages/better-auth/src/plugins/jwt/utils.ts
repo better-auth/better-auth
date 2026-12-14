@@ -1,5 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { defineRequestState } from "@better-auth/core/context";
+import { getCurrentRequestState } from "@better-auth/core/context";
 import type { GenerateKeyPairOptions } from "jose";
 import { exportJWK, generateKeyPair } from "jose";
 import { symmetricEncrypt } from "../../crypto";
@@ -49,50 +49,44 @@ export async function generateExportedKeyPair(
 	return { publicWebKey, privateWebKey, alg, cfg };
 }
 
-const requestJwkMintLocks = defineRequestState<Map<string, Promise<void>>>(
-	() => new Map(),
-);
+const requestJwkMintLocks = {};
 
-async function withPromiseLock<T>(
-	locks: Map<string, Promise<void>>,
-	key: string,
+/**
+ * Access and ID tokens can mint concurrently within one request. A key
+ * writer can also call a different auth instance in the same request.
+ * @internal
+ */
+export async function withJwkMintLock<T>(
+	keyring: object,
+	alg: string,
 	fn: (waited: boolean) => Promise<T>,
 ): Promise<T> {
-	const waited = locks.has(key);
-	const previous = locks.get(key) ?? Promise.resolve();
+	const store = await getCurrentRequestState().catch(() => null);
+	if (!store) return fn(false);
+	let keyrings: WeakMap<object, Map<string, Promise<void>>> | undefined =
+		store.get(requestJwkMintLocks);
+	if (!keyrings) {
+		keyrings = new WeakMap();
+		store.set(requestJwkMintLocks, keyrings);
+	}
+	let locks = keyrings.get(keyring);
+	if (!locks) {
+		locks = new Map();
+		keyrings.set(keyring, locks);
+	}
+	const previous = locks.get(alg);
 	let release!: () => void;
 	const current = new Promise<void>((resolve) => {
 		release = resolve;
 	});
-	const next = previous.catch(() => {}).then(() => current);
-	locks.set(key, next);
-	await previous.catch(() => {});
+	locks.set(alg, current);
 	try {
-		return await fn(waited);
+		if (previous) await previous;
+		return await fn(previous !== undefined);
 	} finally {
 		release();
-		if (locks.get(key) === next) {
-			locks.delete(key);
-		}
+		if (locks.get(alg) === current) locks.delete(alg);
 	}
-}
-
-/**
- * Serializes JWK minting within the current request (e.g. parallel access and
- * ID token issuance inside one `/oauth2/token` call) without ever awaiting a
- * promise started by another request.
- *
- * @internal
- */
-export async function withJwkMintLock<T>(
-	lockKey: string,
-	fn: (waited: boolean) => Promise<T>,
-): Promise<T> {
-	const requestLocks = await requestJwkMintLocks.get().catch(() => null);
-	if (requestLocks) {
-		return await withPromiseLock(requestLocks, lockKey, fn);
-	}
-	return await fn(false);
 }
 
 /**
@@ -103,7 +97,7 @@ export async function withJwkMintLock<T>(
 export async function buildJwkPayload(
 	ctx: GenericEndpointContext,
 	options?: JwtOptions | undefined,
-): Promise<Omit<Jwk, "id">> {
+): Promise<Omit<Jwk, "id" | "createdAt" | "expiresAt">> {
 	const { publicWebKey, privateWebKey, alg, cfg } =
 		await generateExportedKeyPair(options);
 
@@ -126,9 +120,9 @@ export async function buildJwkPayload(
 	const stringifiedPrivateWebKey = JSON.stringify(privateWebKey);
 	const privateKeyEncryptionEnabled =
 		!options?.jwks?.disablePrivateKeyEncryption;
-	const jwk: Omit<Jwk, "id"> = {
+	return {
 		alg,
-		...(crv ? { crv: crv as (typeof jwk)["crv"] } : {}),
+		...(crv ? { crv: crv as Jwk["crv"] } : {}),
 		publicKey: JSON.stringify(publicWebKey),
 		privateKey: privateKeyEncryptionEnabled
 			? JSON.stringify(
@@ -138,17 +132,7 @@ export async function buildJwkPayload(
 					}),
 				)
 			: stringifiedPrivateWebKey,
-		createdAt: new Date(),
-		...(options?.jwks?.rotationInterval
-			? {
-					expiresAt: new Date(
-						Date.now() + options.jwks.rotationInterval * 1000,
-					),
-				}
-			: {}),
 	};
-
-	return jwk;
 }
 
 /**
@@ -164,23 +148,27 @@ export async function mintOrReuseJwk(
 ): Promise<Jwk> {
 	const canRecheck =
 		!options?.adapter?.createJwk || Boolean(options?.adapter?.getJwks);
-	return await withJwkMintLock(lockKey, async (waited) => {
-		if (waited && canRecheck) {
-			const existing = await findReusable();
-			if (existing) {
-				return existing;
+	return await withJwkMintLock(
+		options?.adapter ?? ctx.context.adapter,
+		lockKey,
+		async (waited) => {
+			if (waited && canRecheck) {
+				const existing = await findReusable();
+				if (existing) {
+					return existing;
+				}
 			}
-		}
-		const payload = await buildJwkPayload(ctx, options);
-		if (canRecheck) {
-			const existing = await findReusable();
-			if (existing) {
-				return existing;
+			const payload = await buildJwkPayload(ctx, options);
+			if (canRecheck) {
+				const existing = await findReusable();
+				if (existing) {
+					return existing;
+				}
 			}
-		}
-		const adapter = getJwksAdapter(ctx.context.adapter, options);
-		return await adapter.createJwk(ctx, payload as Jwk);
-	});
+			const adapter = getJwksAdapter(ctx.context.adapter, options);
+			return adapter.createJwk(ctx, payload);
+		},
+	);
 }
 
 /**
@@ -196,7 +184,5 @@ export async function createJwk(
 ) {
 	const jwk = await buildJwkPayload(ctx, options);
 	const adapter = getJwksAdapter(ctx.context.adapter, options);
-	const key = await adapter.createJwk(ctx, jwk as Jwk);
-
-	return key;
+	return adapter.createJwk(ctx, jwk);
 }

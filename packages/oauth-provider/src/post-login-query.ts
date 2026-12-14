@@ -1,6 +1,7 @@
-import { isWithinMaxAge } from "./authorize";
+import type { SessionAuthentication } from "@better-auth/core/db/internal";
 import {
 	isSessionFreshForSignedQuery,
+	normalizeTimestampValue,
 	parsePrompt,
 	removeMaxAgeFromQuery,
 	removePromptFromQuery,
@@ -8,29 +9,24 @@ import {
 
 export function getPostLoginQuery(
 	query: URLSearchParams,
-	newAuthentication: boolean,
+	authentication: SessionAuthentication | undefined,
 	sessionCreatedAt: Date,
-	now: Date,
 	signedQueryIssuedAt: Date | undefined,
 ) {
-	if (
-		newAuthentication &&
-		isSessionFreshForSignedQuery(sessionCreatedAt, signedQueryIssuedAt)
-	) {
-		return removeMaxAgeFromQuery(removePromptFromQuery(query, "login"));
-	}
-	// Older signed queries lack an issue time. An explicit sign-in can satisfy
-	// their login prompt, while the original max_age constraint still applies.
-	if (newAuthentication && !signedQueryIssuedAt) {
+	if (parsePrompt(query.get("prompt") ?? "").has("login")) {
+		if (!authentication) return null;
 		query = removePromptFromQuery(query, "login");
 	}
-	if (parsePrompt(query.get("prompt") ?? "").has("login")) return null;
-	const maxAge = query.get("max_age");
-	if (
-		maxAge !== null &&
-		!isWithinMaxAge(sessionCreatedAt, Number(maxAge), now)
-	) {
-		return null;
-	}
-	return query;
+	if (!authentication || !query.has("max_age")) return query;
+
+	const exact = authentication.unroundedCreatedAt;
+	const stored = normalizeTimestampValue(sessionCreatedAt);
+	const roundedToSeconds =
+		exact && stored?.getTime() === Math.floor(exact.getTime() / 1000) * 1000;
+	return isSessionFreshForSignedQuery(
+		roundedToSeconds ? exact : stored,
+		signedQueryIssuedAt,
+	)
+		? removeMaxAgeFromQuery(query)
+		: query;
 }

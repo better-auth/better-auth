@@ -1,4 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { queueAfterTransactionHook } from "@better-auth/core/context";
+import { hasActiveTransaction } from "@better-auth/core/db/internal";
 import { BetterAuthError } from "@better-auth/core/error";
 import { isSigningKeyPinned } from "@better-auth/core/oauth2/internal";
 import type { JWTPayload } from "jose";
@@ -134,18 +136,48 @@ async function mintSigningKey(
 	alg: JWSAlgorithms,
 	dueLegacyKey: Jwk | undefined,
 ) {
-	// A failed pin lookup must stop rotation before it writes a replacement.
+	// Reading a missing resource table can abort an open SQL transaction.
+	const defer =
+		dueLegacyKey &&
+		ctx.context.hasPlugin("oauth-provider") &&
+		(await hasActiveTransaction());
+	const isPinned = (keyId: string) =>
+		isSigningKeyPinned(ctx, keyId, async (pin) => {
+			if (pin === keyId) return true;
+			try {
+				return (await adapter.getKeyById(ctx, pin))?.id === keyId;
+			} catch {
+				ctx.context.logger.warn(
+					"Could not resolve an OAuth signing key pin. Keeping the previous JWT signing key.",
+				);
+				return true;
+			}
+		});
 	const shouldRetire =
-		dueLegacyKey && !(await isSigningKeyPinned(ctx, dueLegacyKey.id));
+		dueLegacyKey && (defer || !(await isPinned(dueLegacyKey.id)));
 	const key = await mintOrReuseJwk(ctx, options, alg, async () => {
 		const candidate = await adapter.getLatestKeyByAlg(ctx, alg);
 		return isUsableSigningKey(candidate, options, Date.now())
 			? candidate
 			: undefined;
 	});
-	// Key generation can take long enough for a resource's pin to change.
-	if (shouldRetire && !(await isSigningKeyPinned(ctx, dueLegacyKey.id))) {
-		await adapter.retireKey(dueLegacyKey.id, new Date());
+	if (shouldRetire) {
+		// Key generation and the transaction itself can change which resources pin this key.
+		const retireIfUnpinned = async () => {
+			if (!(await isPinned(dueLegacyKey.id))) {
+				await adapter.retireKey(dueLegacyKey.id, new Date());
+			}
+		};
+		if (defer) {
+			await queueAfterTransactionHook(retireIfUnpinned, {
+				onError: () =>
+					ctx.context.logger.warn(
+						"Could not retire the previous JWT signing key after commit.",
+					),
+			});
+		} else {
+			await retireIfUnpinned();
+		}
 	}
 	return key;
 }

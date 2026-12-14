@@ -45,4 +45,8 @@ export {
 	type SchemaSource,
 } from "./schema-diff";
 export { redactSecondaryStorageErrors } from "./secondary-storage-errors";
-export { getNewAuthenticationSessions } from "./session-authentication";
+export {
+	getSessionAuthentication,
+	recordSessionAuthentication,
+	type SessionAuthentication,
+} from "./session-authentication";

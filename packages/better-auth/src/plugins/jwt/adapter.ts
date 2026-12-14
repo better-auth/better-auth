@@ -450,20 +450,24 @@ export const getJwksAdapter = (
 				includeLegacy: true,
 			});
 		},
-		createJwk: async (ctx: GenericEndpointContext, webKey: Omit<Jwk, "id">) => {
-			if (options?.adapter?.createJwk) {
-				return await options.adapter.createJwk(webKey, ctx);
-			}
+		createJwk: async (
+			ctx: GenericEndpointContext,
+			webKey: Omit<Jwk, "id" | "createdAt" | "expiresAt">,
+		) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
-			const jwk = await adapter.create<Omit<Jwk, "id">, Jwk>({
-				model: "jwks",
-				data: {
-					...webKey,
-					createdAt: new Date(),
-				},
-			});
-
-			return jwk;
+			const createdAt = new Date();
+			const interval = options?.jwks?.rotationInterval;
+			const data = {
+				...webKey,
+				createdAt,
+				...(interval
+					? { expiresAt: new Date(createdAt.getTime() + interval * 1000) }
+					: {}),
+			};
+			if (options?.adapter?.createJwk) {
+				return options.adapter.createJwk(data, ctx);
+			}
+			return adapter.create<Omit<Jwk, "id">, Jwk>({ model: "jwks", data });
 		},
 		/**
 		 * Stamps `expiresAt` on a built-in key that had no expiry when it was

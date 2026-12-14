@@ -51,7 +51,7 @@ import {
  * request: true when no more than `maxAge` seconds have elapsed since the user
  * last authenticated. The caller supplies `now`, keeping this pure.
  */
-export function isWithinMaxAge(
+function isWithinMaxAge(
 	sessionCreatedAt: Date,
 	maxAgeSeconds: number,
 	now: Date,

@@ -19,9 +19,9 @@ import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import {
 	encodeDeterministicIdCandidates,
 	findAllPages,
-	getNewAuthenticationSessions,
 	isUniqueViolation,
 	isValueTooLong,
+	recordSessionAuthentication,
 } from "@better-auth/core/db/internal";
 import type { InternalLogger } from "@better-auth/core/env";
 import { isWorkerd } from "@better-auth/core/env";
@@ -1252,13 +1252,29 @@ export const createInternalAdapter = (
 				? (await getPendingRevocations())?.get(data.userId)
 				: undefined;
 			const pendingRevision = pending?.revision;
+			const isAuthentication = rest.createdAt == null;
+			const createdAt = data.createdAt;
+			const issuedAtMs = isAuthentication ? createdAt.getTime() : undefined;
+			let unroundedCreatedAt: Date | undefined;
+			const observeInsertedSession = (record: Record<string, unknown>) => {
+				const session = record as Session;
+				// Check the inserted timestamp before an after hook can change it.
+				if (
+					unroundedCreatedAt &&
+					new Date(session.createdAt).getTime() !==
+						Math.floor(unroundedCreatedAt.getTime() / 1000) * 1000
+				) {
+					unroundedCreatedAt = undefined;
+				}
+				return session;
+			};
 			const res = await createWithHooks(
 				data,
 				"session",
 				secondaryStorage
 					? {
 							async fn(sessionRecord) {
-								const sessionData = sessionRecord as Session;
+								const sessionData = observeInsertedSession(sessionRecord);
 								if (isReservedSessionStorageKey(sessionData.token)) {
 									throw new BetterAuthError(
 										"Session token uses a reserved secondary-storage key format.",
@@ -1327,11 +1343,23 @@ export const createInternalAdapter = (
 							},
 							executeMainFn: storeInDb,
 						}
-					: undefined,
+					: {
+							fn: async (record) => observeInsertedSession(record),
+							executeMainFn: true,
+						},
+				(fields) => {
+					// Only the untouched timestamp can recover precision lost during storage.
+					if (
+						issuedAtMs !== undefined &&
+						fields.createdAt === createdAt &&
+						createdAt.getTime() === issuedAtMs
+					) {
+						unroundedCreatedAt = new Date(issuedAtMs);
+					}
+				},
 			);
-			// A replacement can inherit the previous session's authentication time.
-			if (res && rest.createdAt == null) {
-				(await getNewAuthenticationSessions())?.add(res.token);
+			if (res && isAuthentication) {
+				await recordSessionAuthentication(res.token, { unroundedCreatedAt });
 			}
 			return res as Session;
 		},

@@ -618,7 +618,9 @@ With `rotationInterval` enabled, the JWT plugin assigns each new signing key an 
 
 An expiring public key is eligible for publication in `/jwks` until `expiresAt + gracePeriod`. A key without an expiry stays eligible until it is retired or removed. When many keys are eligible, the built-in database adapter publishes a bounded selection. A custom `adapter.getJwks` supplies its own key set.
 
-An OAuth resource can pin a key without an expiry through `signingKeyId` while other signers rotate. Rotation checks for a pin again immediately before retiring the old key. Setting a pin on an already retired key cannot reactivate it. A key with an explicit expiry stops signing at expiry.
+An OAuth resource can pin a key without an expiry through `signingKeyId` while other signers rotate. Rotation checks for a pin again before retiring the old key. Pinning a retired key cannot reactivate it. A key with an explicit expiry stops signing when it expires.
+
+If several Better Auth instances share a key store, configure the OAuth provider with the same resources on every instance that rotates keys. An instance running only the JWT plugin cannot see resource pins and can retire a pinned key. If you cannot configure every instance, switch those resources to `signingAlgorithm` before enabling rotation or upgrading. The grace period lets clients verify existing tokens. It does not let the resource sign new ones with a retired key.
 
 Passing `signingKeyId` directly to the `signJWT` helper selects the key for that call only. It does not prevent rotation. The call fails once the key retires or expires. To follow rotation, omit the key ID. The primary algorithm comes from `jwks.keyPairConfig.alg` and defaults to `EdDSA`. To use another algorithm, set `signingAlgorithm` to one configured in `jwks.keyPairConfigs`.
 

@@ -8,7 +8,7 @@ import {
 import type { SecondaryStorage, Verification } from "@better-auth/core/db";
 import {
 	encodeDeterministicIdCandidates,
-	getNewAuthenticationSessions,
+	getSessionAuthentication,
 } from "@better-auth/core/db/internal";
 import { safeJSONParse } from "@better-auth/core/utils/json";
 import { kyselyAdapter } from "@better-auth/kysely-adapter";
@@ -41,12 +41,35 @@ import { getMigrations } from "./get-migration";
  * @see https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest
  */
 it("tracks a newly assigned authentication time separately from copied session timestamps", async () => {
-	const { auth, testUser } = await getTestInstance();
-	const { internalAdapter } = await auth.$context;
+	let hookTime: Date | undefined;
+	const { auth, testUser } = await getTestInstance({
+		databaseHooks: {
+			session: {
+				create: {
+					before: async () => {
+						if (hookTime) return { data: { createdAt: hookTime } };
+					},
+				},
+			},
+		},
+	});
+	const { internalAdapter, adapter } = await auth.$context;
 	const user = await internalAdapter.findUserByEmail(testUser.email);
 	expect(user).not.toBeNull();
+	const issuedAt = new Date("2026-06-01T10:00:00.400Z");
+	const storedAt = new Date("2026-06-01T10:00:00Z");
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(issuedAt);
+	onTestFinished(() => {
+		vi.useRealTimers();
+	});
+	const create = adapter.create.bind(adapter);
+	vi.spyOn(adapter, "create").mockImplementationOnce((params) =>
+		create({ ...params, data: { ...params.data, createdAt: storedAt } }),
+	);
 	await runWithRequestState(new WeakMap(), async () => {
 		const initial = await internalAdapter.createSession(user!.user.id);
+		expect(initial.createdAt).toEqual(storedAt);
 		const replacement = await internalAdapter.createSession(
 			user!.user.id,
 			false,
@@ -56,9 +79,23 @@ it("tracks a newly assigned authentication time separately from copied session t
 		);
 		expect(replacement.createdAt).toEqual(initial.createdAt);
 		expect(replacement.token).not.toBe(initial.token);
-		expect(await getNewAuthenticationSessions()).toEqual(
-			new Set([initial.token]),
-		);
+		hookTime = new Date(initial.createdAt.getTime() - 60_000);
+		const fromHook = await internalAdapter.createSession(user!.user.id);
+		expect(fromHook.createdAt).toEqual(hookTime);
+		expect(await getSessionAuthentication(initial.token)).toEqual({
+			unroundedCreatedAt: issuedAt,
+		});
+		expect(await getSessionAuthentication(replacement.token)).toBeUndefined();
+		expect(await getSessionAuthentication(fromHook.token)).toEqual({
+			unroundedCreatedAt: undefined,
+		});
+
+		hookTime = new Date(issuedAt.getTime() + 1);
+		const fresh = await internalAdapter.createSession(user!.user.id);
+		expect(fresh.createdAt).toEqual(hookTime);
+		expect(await getSessionAuthentication(fresh.token)).toEqual({
+			unroundedCreatedAt: undefined,
+		});
 	});
 });
 
