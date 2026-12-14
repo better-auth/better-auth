@@ -6,6 +6,7 @@ import {
 	getAuthoritativeSessionFromCtx,
 	sessionMiddleware,
 } from "../../../api";
+import { isSessionOutsideStore } from "../../../api/state/session-source";
 import type { SecretConfig } from "../../../crypto";
 import { symmetricDecrypt, symmetricEncrypt } from "../../../crypto";
 import { generateRandomString } from "../../../crypto/random";
@@ -476,10 +477,12 @@ export const backupCode2fa = (opts: BackupCodeOptions) => {
 				},
 				async (ctx) => {
 					// A cached session can predate enrollment, so read the user from the
-					// store. API-key sessions have no store row to re-read.
-					const session = await getAuthoritativeSessionFromCtx(ctx, {
-						allowOutsideStore: true,
-					});
+					// store. Sessions built outside the store have no row to re-read.
+					const session = (await isSessionOutsideStore(
+						ctx.context.session.session.token,
+					))
+						? ctx.context.session
+						: await getAuthoritativeSessionFromCtx(ctx);
 					if (!session) {
 						throw APIError.from("UNAUTHORIZED", {
 							message: "Unauthorized",

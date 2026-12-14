@@ -1271,9 +1271,7 @@ describe("cookie cache with JWT strategy backed by JWKS", async () => {
 				refreshCache: false,
 			},
 		},
-		// The `set-auth-jwt` header re-checks cached sessions against the store,
-		// so it is off to observe the cookie cache alone.
-		plugins: [jwt({ sessionCookieCache: true, disableSettingJwtHeader: true })],
+		plugins: [jwt({ sessionCookieCache: true })],
 	});
 	const ctx = await auth.$context;
 

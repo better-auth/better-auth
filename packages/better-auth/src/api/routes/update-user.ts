@@ -2,10 +2,7 @@ import type {
 	BetterAuthOptions,
 	GenericEndpointContext,
 } from "@better-auth/core";
-import {
-	createAuthEndpoint,
-	createAuthMiddleware,
-} from "@better-auth/core/api";
+import { createAuthEndpoint } from "@better-auth/core/api";
 import { runWithTransaction } from "@better-auth/core/context";
 import type { User } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
@@ -21,10 +18,10 @@ import {
 import { originCheck } from "../middlewares";
 import { createEmailVerificationToken } from "./email-verification";
 import {
-	getAuthoritativeSessionFromCtx,
 	getSessionFromCtx,
 	isStateful,
 	sensitiveSessionMiddleware,
+	sessionMiddleware,
 } from "./session";
 
 const updateUserBodySchema = z.record(
@@ -34,26 +31,6 @@ const updateUserBodySchema = z.record(
 	z.any(),
 );
 
-/**
- * Updating the user re-signs the session cookie, so a revoked session must not
- * pass on its cookie cache alone. API-key sessions are verified on every
- * request instead.
- */
-const updateUserSessionMiddleware = createAuthMiddleware(async (ctx) => {
-	const session = await getAuthoritativeSessionFromCtx(ctx, {
-		allowOutsideStore: true,
-	});
-	if (!session?.session) {
-		throw APIError.from("UNAUTHORIZED", {
-			message: "Unauthorized",
-			code: "UNAUTHORIZED",
-		});
-	}
-	return {
-		session,
-	};
-});
-
 export const updateUser = <O extends BetterAuthOptions>() =>
 	createAuthEndpoint(
 		"/update-user",
@@ -61,7 +38,7 @@ export const updateUser = <O extends BetterAuthOptions>() =>
 			method: "POST",
 			operationId: "updateUser",
 			body: updateUserBodySchema,
-			use: [updateUserSessionMiddleware],
+			use: [sessionMiddleware],
 			metadata: {
 				$Infer: {
 					body: {} as Partial<AdditionalUserFieldsInput<O>> & {
