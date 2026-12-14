@@ -46,8 +46,66 @@ const createCookieJar = (
 	let purgedLegacyCookies = false;
 
 	const getSafeStorage = () => electron?.safeStorage;
+	// Electron 46 removed the sync safeStorage API; use the async one when present.
+	const getAsyncSafeStorage = () => {
+		const safeStorage = getSafeStorage();
+		return typeof safeStorage?.isAsyncEncryptionAvailable === "function" &&
+			typeof safeStorage.encryptStringAsync === "function" &&
+			typeof safeStorage.decryptStringAsync === "function"
+			? safeStorage
+			: undefined;
+	};
+	// Async mode: plaintext of the stored blob, decrypted once after app ready and updated on each write.
+	let asyncState: "loading" | "ready" | "unavailable" = "loading";
+	let asyncBlob: string | null = null;
+	let asyncWrites = Promise.resolve();
+
 	const isEncryptionAvailable = () =>
-		Boolean(getSafeStorage()?.isEncryptionAvailable?.());
+		getAsyncSafeStorage()
+			? asyncState === "ready"
+			: Boolean(getSafeStorage()?.isEncryptionAvailable?.());
+
+	const queueAsyncWrite = (json: string) => {
+		asyncBlob = json;
+		asyncWrites = asyncWrites
+			.then(async () => {
+				const encrypted = await getAsyncSafeStorage()?.encryptStringAsync(json);
+				if (encrypted) {
+					storage.setItem(cookieName, base64.encode(encrypted));
+				}
+			})
+			.catch(() => {});
+	};
+
+	const loadAsyncBlob = async () => {
+		const safeStorage = getAsyncSafeStorage();
+		if (!safeStorage) {
+			return;
+		}
+		if (!(await safeStorage.isAsyncEncryptionAvailable().catch(() => false))) {
+			asyncState = "unavailable";
+			return;
+		}
+		for (;;) {
+			const item = storage.getItem(cookieName);
+			if (!item || typeof item !== "string") {
+				break;
+			}
+			const decrypted = await safeStorage
+				.decryptStringAsync(Buffer.from(base64.decode(item)))
+				.catch(() => null);
+			// Decrypt again if the blob changed (for example, it was cleared) while decrypting.
+			if (storage.getItem(cookieName) !== item) {
+				continue;
+			}
+			asyncBlob = decrypted?.result ?? null;
+			if (decrypted?.shouldReEncrypt) {
+				queueAsyncWrite(decrypted.result);
+			}
+			break;
+		}
+		asyncState = "ready";
+	};
 
 	const clearLegacyLocalCache = () => {
 		try {
@@ -60,6 +118,9 @@ const createCookieJar = (
 	};
 
 	const decryptStoredBlob = (): string | null => {
+		if (getAsyncSafeStorage()) {
+			return asyncState === "ready" ? asyncBlob : null;
+		}
 		const safeStorage = getSafeStorage();
 		if (!safeStorage?.isEncryptionAvailable?.()) {
 			return null;
@@ -76,6 +137,13 @@ const createCookieJar = (
 	};
 
 	const encryptAndWritePersistent = (persistent: StoredCookieMap): boolean => {
+		if (getAsyncSafeStorage()) {
+			if (asyncState !== "ready") {
+				return false;
+			}
+			queueAsyncWrite(JSON.stringify(persistent));
+			return true;
+		}
 		const safeStorage = getSafeStorage();
 		if (!safeStorage?.encryptString) {
 			return false;
@@ -92,8 +160,7 @@ const createCookieJar = (
 	};
 
 	const purgePersistedSessionCookies = () => {
-		const safeStorage = getSafeStorage();
-		if (purgedLegacyCookies || !safeStorage?.isEncryptionAvailable?.()) {
+		if (purgedLegacyCookies || !isEncryptionAvailable()) {
 			return;
 		}
 		const item = storage.getItem(cookieName);
@@ -101,10 +168,8 @@ const createCookieJar = (
 			purgedLegacyCookies = true;
 			return;
 		}
-		let decrypted: string;
-		try {
-			decrypted = safeStorage.decryptString(Buffer.from(base64.decode(item)));
-		} catch {
+		const decrypted = decryptStoredBlob();
+		if (decrypted === null) {
 			return;
 		}
 		purgedLegacyCookies = true;
@@ -232,7 +297,7 @@ const createCookieJar = (
 		sessionCookies.clear();
 		volatilePersistentCookies.clear();
 		evictedPersistentKeys.clear();
-		if (storage.getItem(cookieName) !== null) {
+		if (storage.getItem(cookieName) !== null || asyncBlob !== null) {
 			if (isEncryptionAvailable()) {
 				encryptAndWritePersistent({});
 			} else {
@@ -246,13 +311,19 @@ const createCookieJar = (
 		clearLegacyLocalCache();
 	};
 
+	let ready: Promise<void> = Promise.resolve();
 	if (isProcessType("browser")) {
 		clearLegacyLocalCache();
-		purgePersistedSessionCookies();
-		if (!purgedLegacyCookies) {
-			app
-				?.whenReady?.()
-				.then(() => {
+		const useAsync = Boolean(getAsyncSafeStorage());
+		if (!useAsync) {
+			purgePersistedSessionCookies();
+		}
+		if (useAsync || !purgedLegacyCookies) {
+			const loaded = (app?.whenReady?.() ?? Promise.resolve())
+				.then(async () => {
+					if (useAsync) {
+						await loadAsyncBlob();
+					}
 					purgePersistedSessionCookies();
 					if (
 						isEncryptionAvailable() &&
@@ -264,10 +335,15 @@ const createCookieJar = (
 					}
 				})
 				.catch(() => {});
+			// Requests wait for the stored cookie only when it is decrypted asynchronously.
+			if (useAsync) {
+				ready = loaded;
+			}
 		}
 	}
 
 	return {
+		ready,
 		readJson,
 		applySetCookieHeaders,
 		clear,
@@ -326,6 +402,7 @@ export const electronClient = <O extends ElectronClientOptions>(options: O) => {
 							"Requests must be made from the Electron main process",
 						);
 					}
+					await cookieJar.ready;
 					const storedCookie = cookieJar.readJson();
 					const cookie = getCookie(storedCookie);
 					options ||= {};
