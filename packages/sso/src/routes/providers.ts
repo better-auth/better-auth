@@ -6,7 +6,6 @@ import type { DBFieldAttribute } from "@better-auth/core/db";
 import { chunkArray, findAllPages } from "@better-auth/core/db/internal";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
-import { base64Url } from "@better-auth/utils/base64";
 import type { AuthContext } from "better-auth";
 import {
 	APIError,
@@ -1184,50 +1183,6 @@ export const deleteSSOProvider = (options?: SSOOptions) => {
 
 const DEFAULT_MIGRATION_BATCH_SIZE = 100;
 const MAX_MIGRATION_BATCH_SIZE = 1000;
-const MIGRATION_CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/;
-const migrationCursorDecoder = new TextDecoder("utf-8", { fatal: true });
-
-type MigrationCursor = {
-	offset: number;
-	id: string;
-	providerId: string;
-};
-
-function encodeMigrationCursor(cursor: MigrationCursor): string {
-	return base64Url.encode(
-		JSON.stringify([cursor.offset, cursor.id, cursor.providerId]),
-		{ padding: false },
-	);
-}
-
-function decodeMigrationCursor(raw: string): MigrationCursor | null {
-	if (!MIGRATION_CURSOR_PATTERN.test(raw) || raw.length % 4 === 1) {
-		return null;
-	}
-	try {
-		const decoded = migrationCursorDecoder.decode(base64Url.decode(raw));
-		const parsed: unknown = JSON.parse(decoded);
-		if (!Array.isArray(parsed) || parsed.length !== 3) {
-			return null;
-		}
-		const [offset, id, providerId] = parsed;
-		if (
-			typeof offset !== "number" ||
-			!Number.isSafeInteger(offset) ||
-			offset < 1 ||
-			!Number.isSafeInteger(offset + MAX_MIGRATION_BATCH_SIZE) ||
-			typeof id !== "string" ||
-			id.length === 0 ||
-			typeof providerId !== "string"
-		) {
-			return null;
-		}
-		const cursor = { offset, id, providerId };
-		return encodeMigrationCursor(cursor) === raw ? cursor : null;
-	} catch {
-		return null;
-	}
-}
 
 const migrateSSOClientSecretsBodySchema = z.object({
 	/**
@@ -1235,12 +1190,9 @@ const migrateSSOClientSecretsBodySchema = z.object({
 	 */
 	limit: z.number().int().min(1).max(MAX_MIGRATION_BATCH_SIZE).optional(),
 	/**
-	 * Opaque `nextCursor` from the previous call.
+	 * `nextCursor` from the previous call.
 	 */
-	cursor: z
-		.string()
-		.refine((value) => decodeMigrationCursor(value) !== null, "Invalid cursor")
-		.optional(),
+	cursor: z.string().min(1).optional(),
 });
 
 type ClientSecretMigrationFailure = {
@@ -1251,9 +1203,7 @@ type ClientSecretMigrationFailure = {
 /**
  * Stores every OIDC client secret the way `storeClientSecret` is currently
  * set.
- * Server only. Call it repeatedly with `nextCursor` until it returns `null`,
- * and restart with `cursor` unset if it throws
- * `SSO_CLIENT_SECRET_MIGRATION_CURSOR_STALE`.
+ * Server only. Call it repeatedly with `nextCursor` until it returns `null`.
  */
 export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 	return createAuthEndpoint.serverOnly(
@@ -1263,11 +1213,6 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 		},
 		async (ctx) => {
 			const limit = ctx.body.limit ?? DEFAULT_MIGRATION_BATCH_SIZE;
-			const parsedCursor =
-				ctx.body.cursor !== undefined
-					? decodeMigrationCursor(ctx.body.cursor)
-					: null;
-			const offset = parsedCursor?.offset ?? 0;
 			// The row lock only holds inside a real transaction. Without one, a
 			// concurrent update could be overwritten by the migrated snapshot.
 			assertSSONativeTransactionSupport(ctx.context.adapter, {
@@ -1280,33 +1225,16 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 				message:
 					"Migrating SSO client secrets requires database transaction async context support",
 			});
-			const rows = await ctx.context.adapter.findMany<SSOProviderRecord>({
+			const providers = await ctx.context.adapter.findMany<SSOProviderRecord>({
 				model: "ssoProvider",
-				// Offset paging avoids collation mismatches between `ORDER BY` and
-				// `>` across adapters (for example SQL Server varchar columns with
-				// Unicode parameters). Overlapping by one row verifies the previous
-				// page boundary in application code so concurrent deletes or inserts
-				// cannot silently skip a provider.
+				// A providerId cursor, unlike an offset, neither skips nor repeats
+				// providers added or deleted between calls.
+				where: ctx.body.cursor
+					? [{ field: "providerId", operator: "gt", value: ctx.body.cursor }]
+					: [],
 				sortBy: { field: "providerId", direction: "asc" },
-				limit: parsedCursor ? limit + 1 : limit,
-				offset: parsedCursor ? offset - 1 : 0,
+				limit,
 			});
-			let providers = rows;
-			if (parsedCursor) {
-				const [anchor, ...rest] = rows;
-				if (
-					!anchor ||
-					anchor.id !== parsedCursor.id ||
-					anchor.providerId !== parsedCursor.providerId
-				) {
-					throw new APIError("CONFLICT", {
-						code: "SSO_CLIENT_SECRET_MIGRATION_CURSOR_STALE",
-						message:
-							"SSO providers changed during client secret migration; restart with cursor unset",
-					});
-				}
-				providers = rest;
-			}
 
 			let migrated = 0;
 			let unchanged = 0;
@@ -1340,20 +1268,13 @@ export const migrateSSOClientSecrets = (options?: SSOOptions) => {
 				else failed.push({ providerId: provider.providerId, reason: outcome });
 			}
 
-			const lastProvider = providers.at(-1);
 			return ctx.json({
 				scanned: providers.length,
 				migrated,
 				unchanged,
 				failed,
 				nextCursor:
-					providers.length === limit && lastProvider
-						? encodeMigrationCursor({
-								offset: offset + providers.length,
-								id: lastProvider.id,
-								providerId: lastProvider.providerId,
-							})
-						: null,
+					providers.length === limit ? providers.at(-1)!.providerId : null,
 			});
 		},
 	);
