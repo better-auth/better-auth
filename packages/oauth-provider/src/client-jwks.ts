@@ -1,5 +1,8 @@
 import { BetterAuthError } from "@better-auth/core/error";
-import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
+import type {
+	ClientAssertionSigningAlgorithm,
+	PrivateKeyJwtSigningAlgorithm,
+} from "@better-auth/core/oauth2";
 import {
 	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
@@ -45,15 +48,11 @@ export function exceedsMaxClientJwksBytes(value: unknown): boolean {
 	);
 }
 
-const EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE = {
-	"P-256": "ES256",
-	"P-384": "ES384",
-	"P-521": "ES512",
-} as const satisfies Record<
-	string,
-	(typeof PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)[number]
->;
-const OKP_PRIVATE_KEY_JWT_SIGNING_CURVES = ["Ed25519"] as const;
+const EC_ALGORITHM_BY_CURVE = new Map<unknown, PrivateKeyJwtSigningAlgorithm>([
+	["P-256", "ES256"],
+	["P-384", "ES384"],
+	["P-521", "ES512"],
+]);
 
 /**
  * Throws unless `algorithms` is a non-empty list of distinct algorithms the
@@ -123,38 +122,18 @@ function hasStringMember(
 	return typeof key[memberName] === "string" && key[memberName].length > 0;
 }
 
-function isSupportedEcSigningCurve(
-	curve: unknown,
-): curve is keyof typeof EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE {
-	return (
-		typeof curve === "string" &&
-		Object.prototype.hasOwnProperty.call(
-			EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE,
-			curve,
-		)
-	);
-}
-
-function isSupportedOkpSigningCurve(
-	curve: unknown,
-): curve is (typeof OKP_PRIVATE_KEY_JWT_SIGNING_CURVES)[number] {
-	return OKP_PRIVATE_KEY_JWT_SIGNING_CURVES.some(
-		(signingCurve) => signingCurve === curve,
-	);
-}
-
 function isSupportedPublicJwk(key: Record<string, unknown>): boolean {
 	switch (key.kty) {
 		case "RSA":
 			return hasStringMember(key, "n") && hasStringMember(key, "e");
 		case "EC":
 			return (
-				isSupportedEcSigningCurve(key.crv) &&
+				EC_ALGORITHM_BY_CURVE.has(key.crv) &&
 				hasStringMember(key, "x") &&
 				hasStringMember(key, "y")
 			);
 		case "OKP":
-			return isSupportedOkpSigningCurve(key.crv) && hasStringMember(key, "x");
+			return key.crv === "Ed25519" && hasStringMember(key, "x");
 		case "AKP":
 			return hasStringMember(key, "alg") && hasStringMember(key, "pub");
 		default:
@@ -170,13 +149,10 @@ function canSignWith(
 		case "RSA":
 			return algorithm.startsWith("RS") || algorithm.startsWith("PS");
 		case "EC":
-			return (
-				isSupportedEcSigningCurve(key.crv) &&
-				EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE[key.crv] === algorithm
-			);
+			return EC_ALGORITHM_BY_CURVE.get(key.crv) === algorithm;
 		case "OKP":
 			return (
-				isSupportedOkpSigningCurve(key.crv) &&
+				key.crv === "Ed25519" &&
 				(algorithm === "EdDSA" || algorithm === "Ed25519")
 			);
 		case "AKP":
@@ -194,11 +170,11 @@ function hasUsableAlgorithm(
 	key: Record<string, unknown>,
 	algorithms: readonly ClientAssertionSigningAlgorithm[],
 ): boolean {
-	if (key.alg === undefined) {
-		return algorithms.some((algorithm) => canSignWith(key, algorithm));
-	}
-	const algorithm = algorithms.find((candidate) => candidate === key.alg);
-	return algorithm !== undefined && canSignWith(key, algorithm);
+	return algorithms.some(
+		(algorithm) =>
+			(key.alg === undefined || key.alg === algorithm) &&
+			canSignWith(key, algorithm),
+	);
 }
 
 /**
