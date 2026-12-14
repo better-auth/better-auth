@@ -2,6 +2,8 @@
 "@better-auth/sso": patch
 ---
 
-SAML Single Logout now preserves other browsers' sessions and logout records when a request targets a specific session. A targeted request still ends a lone session with no stored `SessionIndex`.
+Signing out of one SAML session now preserves the logout records for other browsers sharing the same `NameID`. Local sign-out still completes if SAML cleanup fails.
 
-If the identity provider omits `SessionIndex`, logout ends all stored sessions for that provider and `NameID`. An explicitly empty index ends none.
+A request with a `SessionIndex` ends matching sessions. It also works when the only stored session has no index. An explicitly empty index ends no sessions.
+
+When the identity provider omits `SessionIndex`, Better Auth ends the most recent stored session. It also signs out the current browser if it belongs to the same provider and `NameID`.

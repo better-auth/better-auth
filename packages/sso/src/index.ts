@@ -9,7 +9,7 @@ import {
 	verifyDomain,
 } from "./routes/domain-verification";
 import {
-	deleteSAMLSessionRecord,
+	deleteOwnSAMLSessionRecord,
 	findOwnSAMLSessionRecord,
 	isSecondaryStorageOnly,
 } from "./routes/helpers";
@@ -400,26 +400,26 @@ export function sso<O extends SSOOptions>(
 							return;
 						}
 						const sessionLookupKey = `${SAML_SESSION_BY_ID_PREFIX}${session.session.id}`;
-						const sessionLookup =
-							await ctx.context.internalAdapter.findVerificationValue(
-								sessionLookupKey,
-							);
-						if (sessionLookup?.value) {
-							const ownRecord = await findOwnSAMLSessionRecord(
-								ctx.context,
-								sessionLookup.value,
-								session.session.id,
-							);
-							if (ownRecord) {
-								await deleteSAMLSessionRecord(
+						try {
+							const sessionLookup =
+								await ctx.context.internalAdapter.findVerificationValue(
+									sessionLookupKey,
+								);
+							if (sessionLookup?.value) {
+								await deleteOwnSAMLSessionRecord(
 									ctx.context,
 									sessionLookup.value,
-									ownRecord,
-								).catch(() => {});
+									session.session.id,
+								);
+								await ctx.context.internalAdapter.deleteVerificationByIdentifier(
+									sessionLookupKey,
+								);
 							}
-							await ctx.context.internalAdapter
-								.deleteVerificationByIdentifier(sessionLookupKey)
-								.catch(() => {});
+						} catch (error) {
+							ctx.context.logger.warn(
+								"Failed to clean up SAML session on sign-out",
+								error,
+							);
 						}
 					}),
 				},

@@ -234,7 +234,15 @@ To log users out of the IdP and your app together, set `saml.enableSingleLogout:
 * `{baseURL}/sso/saml2/sp/slo/{providerId}` accepts GET and POST for IdP-initiated logout. SP metadata advertises it when Better Auth generates the metadata.
 * `POST /sso/saml2/logout/{providerId}` starts SP-initiated logout for the current session. It ends the Better Auth session and redirects to the IdP, with the optional `callbackURL` as RelayState.
 
-Your IdP must publish a `SingleLogoutService`, in its metadata XML or in `idpMetadata.singleLogoutService`. When you sign users out through `/sign-out`, Better Auth also removes the stored SAML session. These plugin options tune logout:
+Your IdP must publish a `SingleLogoutService` in its metadata XML or in `idpMetadata.singleLogoutService`. Local `/sign-out` removes only the current session's SAML record. If cleanup fails, local sign-out still completes.
+
+For IdP-initiated logout, Better Auth matches the provider and `NameID` first. The `SessionIndex` in the request determines which sessions end.
+
+* **One or more values.** Better Auth ends sessions with a matching index. If the only stored session has no index, Better Auth ends that session too.
+* **An empty element.** An explicit `<samlp:SessionIndex/>` ends no sessions and leaves the browser cookie intact.
+* **No element.** Better Auth ends the most recent stored session. It also signs out the current browser if it belongs to the same provider and `NameID`. Other browsers stay signed in.
+
+You can configure how Better Auth validates logout messages with the following options.
 
 * `saml.wantLogoutRequestSigned` requires signed LogoutRequests from the IdP, and `saml.wantLogoutResponseSigned` requires signed LogoutResponses. Both default to `false`. Enable each one when your IdP signs that message type.
 * `saml.logoutRequestTTL` (default 5 minutes) limits how long a logout request stays valid. `saml.clockSkew` also applies to `LogoutRequest` `NotOnOrAfter` checks.

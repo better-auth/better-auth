@@ -1,6 +1,8 @@
 import type { DBAdapter } from "@better-auth/core/db/adapter";
+import { findAllPages } from "@better-auth/core/db/internal";
 import type { AuthContext, Verification } from "better-auth";
 import { APIError } from "better-auth/api";
+import { getWithHooks } from "better-auth/db";
 import { DEFAULT_CLOCK_SKEW_MS } from "../constants";
 import { resolveSigningCerts } from "../saml";
 import { parseSAMLServiceProviderMetadata } from "../saml/response-binding";
@@ -312,12 +314,6 @@ export function createSAMLPostForm(
 	return new Response(html, { headers: { "Content-Type": "text/html" } });
 }
 
-const SAML_SESSION_RECORD_PAGE_SIZE = 100;
-
-/**
- * Parses a serialized `SAMLSessionRecord` without throwing on malformed JSON
- * so one corrupt verification row cannot break sibling SLO lookups.
- */
 export function parseSAMLSessionRecord(
 	rawValue: string | null | undefined,
 ): SAMLSessionRecord | null {
@@ -339,44 +335,25 @@ export function isSecondaryStorageOnly(
 }
 
 /**
- * Pages through all database `verification` rows for `identifier` using the
- * same ordering and page size as #12424.
+ * Pages through all database `verification` rows for `identifier` respecting
+ * configured page limits so short pages do not cut off lookups.
  */
 export async function findSAMLSessionRecords(
-	ctx: Pick<AuthContext, "adapter">,
+	ctx: Pick<AuthContext, "adapter" | "options">,
 	identifier: string,
 	predicate: (record: Verification) => boolean = () => true,
-	options?: { firstOnly?: boolean },
 ): Promise<Verification[]> {
-	const matches: Verification[] = [];
-	for (let offset = 0; ; offset += SAML_SESSION_RECORD_PAGE_SIZE) {
-		const page = await ctx.adapter.findMany<Verification>({
+	const pages = await findAllPages<Verification>(
+		ctx.adapter,
+		{
 			model: "verification",
 			where: [{ field: "identifier", value: identifier }],
-			sortBy: { field: "createdAt", direction: "desc" },
-			limit: SAML_SESSION_RECORD_PAGE_SIZE,
-			offset,
-		});
-		for (const record of page) {
-			if (!predicate(record)) continue;
-			matches.push(record);
-			if (options?.firstOnly) return matches;
-		}
-		if (page.length < SAML_SESSION_RECORD_PAGE_SIZE) {
-			return matches;
-		}
-	}
-}
-
-export async function findSAMLSessionRecord(
-	ctx: Pick<AuthContext, "adapter">,
-	identifier: string,
-	isOwnRecord: (record: Verification) => boolean,
-): Promise<Verification | undefined> {
-	const [record] = await findSAMLSessionRecords(ctx, identifier, isOwnRecord, {
-		firstOnly: true,
-	});
-	return record;
+		},
+		{
+			defaultPageSize: ctx.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
+	return pages.filter(predicate);
 }
 
 /**
@@ -395,10 +372,26 @@ export async function findOwnSAMLSessionRecord(
 	}
 	const isOwnRecord = (record: Verification) =>
 		parseSAMLSessionRecord(record.value)?.sessionId === sessionId;
-	if (isSecondaryStorageOnly(ctx)) {
+	if (isOwnRecord(latest) || isSecondaryStorageOnly(ctx)) {
 		return isOwnRecord(latest) ? latest : undefined;
 	}
-	return findSAMLSessionRecord(ctx, latest.identifier, isOwnRecord);
+	const records = await findSAMLSessionRecords(
+		ctx,
+		latest.identifier,
+		isOwnRecord,
+	);
+	return records[0];
+}
+
+export async function deleteOwnSAMLSessionRecord(
+	ctx: Pick<AuthContext, "adapter" | "internalAdapter" | "options">,
+	plainKey: string,
+	sessionId: string,
+): Promise<void> {
+	const record = await findOwnSAMLSessionRecord(ctx, plainKey, sessionId);
+	if (record) {
+		await deleteSAMLSessionRecord(ctx, plainKey, record);
+	}
 }
 
 /**
@@ -415,10 +408,29 @@ export async function deleteSAMLSessionRecord(
 		await ctx.internalAdapter.deleteVerificationByIdentifier(plainKey);
 		return;
 	}
-	await ctx.adapter.delete({
-		model: "verification",
-		where: [{ field: "id", value: record.id }],
-	});
+	const databaseHooks = ctx.options.databaseHooks;
+	const verificationDeleteHooks = databaseHooks?.verification?.delete;
+	if (
+		databaseHooks &&
+		(verificationDeleteHooks?.before || verificationDeleteHooks?.after)
+	) {
+		const { deleteWithHooks } = getWithHooks(ctx.adapter, {
+			options: ctx.options,
+			hooks: [{ source: "user", hooks: databaseHooks }],
+		});
+		const deleted = await deleteWithHooks(
+			[{ field: "id", value: record.id }],
+			"verification",
+		);
+		if (deleted === null) {
+			return;
+		}
+	} else {
+		await ctx.adapter.delete({
+			model: "verification",
+			where: [{ field: "id", value: record.id }],
+		});
+	}
 	await ctx.options.secondaryStorage?.delete(
 		`verification:${record.identifier}`,
 	);

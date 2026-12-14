@@ -8301,10 +8301,14 @@ describe("SAML user resolution HTTP", () => {
 
 	type SLOStorageCase = (typeof sloStorages)[number];
 
-	async function createSLOInstance(storage: Partial<SLOStorageCase> = {}) {
+	async function createSLOInstance(
+		storage: Partial<SLOStorageCase> = {},
+		extraAuthOptions: Record<string, unknown> = {},
+	) {
 		const instance = await createSAMLUserResolutionInstance(
 			{ saml: { enableSingleLogout: true } },
 			{
+				...extraAuthOptions,
 				...("secondaryStorage" in storage &&
 					storage.secondaryStorage && {
 						secondaryStorage: createExpiringStorage(),
@@ -8419,6 +8423,20 @@ describe("SAML user resolution HTTP", () => {
 		return (await res.json()) as {
 			session: { id: string; token: string };
 		} | null;
+	}
+
+	async function signOutBrowser(baseURL: string, browser: CookieJar) {
+		const response = await fetch(`${baseURL}/api/auth/sign-out`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				origin: baseURL,
+				cookie: cookieHeader(browser),
+			},
+			body: JSON.stringify({}),
+		});
+		expect(response.status).toBe(200);
+		expect(await getSessionBody(baseURL, browser)).toBeNull();
 	}
 
 	async function postSPInitiatedSLO(baseURL: string, cookies: CookieJar) {
@@ -8604,13 +8622,13 @@ describe("SAML user resolution HTTP", () => {
 			expect(await getSessionBody(instance.baseURL, browser)).toBeNull();
 		});
 
-		it("prioritizes exact SessionIndex matches over unindexed siblings and does not blanket-match multiple unindexed siblings", async () => {
+		it("prioritizes exact SessionIndex matches over siblings without SessionIndex and does not blanket-match multiple missing-index siblings", async () => {
 			const instance = await createSLOInstance();
 			const indexed = await signInWithSessionIndex(
 				instance.baseURL,
 				"idx-exact",
 			);
-			const unindexed = await signInWithSessionIndex(instance.baseURL);
+			const withoutIndex = await signInWithSessionIndex(instance.baseURL);
 
 			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
 			const sloExact = await fetch(
@@ -8620,30 +8638,32 @@ describe("SAML user resolution HTTP", () => {
 			expect(sloExact.status).toBe(302);
 			expect(await getSessionBody(instance.baseURL, indexed)).toBeNull();
 			expect(
-				(await getSessionBody(instance.baseURL, unindexed))?.session,
+				(await getSessionBody(instance.baseURL, withoutIndex))?.session,
 			).toBeTruthy();
 
-			// A second unindexed sibling means targeted LogoutRequest must not blanket-match both.
-			const unindexed2 = await signInWithSessionIndex(instance.baseURL);
+			// A second sibling without SessionIndex must not be blanket-matched either.
+			const withoutIndex2 = await signInWithSessionIndex(instance.baseURL);
 			const sloTargeted = await fetch(
 				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-targeted" }),
 				{ redirect: "manual" },
 			);
 			expect(sloTargeted.status).toBe(302);
 			expect(
-				(await getSessionBody(instance.baseURL, unindexed))?.session,
+				(await getSessionBody(instance.baseURL, withoutIndex))?.session,
 			).toBeTruthy();
 			expect(
-				(await getSessionBody(instance.baseURL, unindexed2))?.session,
+				(await getSessionBody(instance.baseURL, withoutIndex2))?.session,
 			).toBeTruthy();
 
-			// No-index LogoutRequest revokes all remaining sessions.
+			// Omitted SessionIndex revokes only the latest stored session, preserving older siblings.
 			const sloNoIndex = await fetch(buildLogoutRequestUrl(sloLocation), {
 				redirect: "manual",
 			});
 			expect(sloNoIndex.status).toBe(302);
-			expect(await getSessionBody(instance.baseURL, unindexed)).toBeNull();
-			expect(await getSessionBody(instance.baseURL, unindexed2)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, withoutIndex))?.session,
+			).toBeTruthy();
+			expect(await getSessionBody(instance.baseURL, withoutIndex2)).toBeNull();
 		});
 
 		it("handles multiple SessionIndex elements, distinguishes explicit empty SessionIndex from absent SessionIndex, and preserves mismatches", async () => {
@@ -8735,17 +8755,7 @@ describe("SAML user resolution HTTP", () => {
 				instance.baseURL,
 				"idx-local-2",
 			);
-			const signOut1 = await fetch(`${instance.baseURL}/api/auth/sign-out`, {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					origin: instance.baseURL,
-					cookie: cookieHeader(local1),
-				},
-				body: JSON.stringify({}),
-			});
-			expect(signOut1.status).toBe(200);
-			expect(await getSessionBody(instance.baseURL, local1)).toBeNull();
+			await signOutBrowser(instance.baseURL, local1);
 			expect(
 				(await getSessionBody(instance.baseURL, local2))?.session,
 			).toBeTruthy();
@@ -8897,6 +8907,209 @@ describe("SAML user resolution HTTP", () => {
 			expect(spRetry.status).toBe(302);
 			expect(xml2).toContain("idx-retry-2");
 			expect(await getSessionBody(instance.baseURL, browser2)).toBeNull();
+		});
+
+		it("ends only the calling and latest sessions for the same NameID when the index is omitted", async () => {
+			const { auth, baseURL } = await createSLOInstance();
+			const first = await signInWithSessionIndex(baseURL, "first");
+			const middle = await signInWithSessionIndex(baseURL, "middle");
+			const latest = await signInWithSessionIndex(baseURL, "latest");
+			const url = buildLogoutRequestUrl(
+				`${baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`,
+			);
+			const response = await fetch(url, {
+				headers: { cookie: cookieHeader(first) },
+				redirect: "manual",
+			});
+			expect(response.status).toBe(302);
+			const { adapter, authCookies } = await auth.$context;
+			expect(
+				response.headers
+					.getSetCookie()
+					.some(
+						(cookie) =>
+							cookie.startsWith(`${authCookies.sessionToken.name}=`) &&
+							cookie.includes("Max-Age=0"),
+					),
+			).toBe(true);
+			expect(await getSessionBody(baseURL, first)).toBeNull();
+			expect(await getSessionBody(baseURL, latest)).toBeNull();
+			expect(await getSessionBody(baseURL, middle)).toBeTruthy();
+			const records = await adapter.findMany<Verification>({
+				model: "verification",
+				where: [
+					{
+						field: "identifier",
+						value: "saml-session:workforce-saml:test@email.com",
+					},
+				],
+			});
+			expect(records.map((row) => JSON.parse(row.value).sessionIndex)).toEqual([
+				"middle",
+			]);
+		});
+
+		it("preserves an unrelated browser session and cookie on omitted-index SLO", async () => {
+			const instance = await createSLOInstance();
+			const context = await instance.auth.$context;
+			const samlBrowser = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-owned",
+			);
+			const unrelatedUser = await context.adapter.create<User>({
+				model: "user",
+				data: {
+					email: "unrelated@email.com",
+					emailVerified: true,
+					name: "Unrelated",
+					createdAt: new Date(),
+					updatedAt: new Date(),
+				},
+			});
+			const unrelatedSession = await context.internalAdapter.createSession(
+				unrelatedUser.id,
+			);
+			const { makeSignature } = await import("better-auth/crypto");
+			const unrelatedSig = await makeSignature(
+				unrelatedSession.token,
+				context.secret,
+			);
+			const unrelatedBrowser: CookieJar = new Map([
+				[
+					"better-auth.session_token",
+					encodeURIComponent(`${unrelatedSession.token}.${unrelatedSig}`),
+				],
+			]);
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const sloRes = await fetch(buildLogoutRequestUrl(sloLocation), {
+				headers: { cookie: cookieHeader(unrelatedBrowser) },
+				redirect: "manual",
+			});
+			expect(sloRes.status).toBe(302);
+			const setCookies = sloRes.headers.getSetCookie?.() ?? [];
+			expect(
+				setCookies.some((c) => c.includes("Max-Age=0") || c.includes("=;")),
+			).toBe(false);
+			expect(
+				(await getSessionBody(instance.baseURL, unrelatedBrowser))?.session,
+			).toBeTruthy();
+			expect(await getSessionBody(instance.baseURL, samlBrowser)).toBeNull();
+		});
+
+		it("pages past configured defaultFindManyLimit when locating and revoking older SLO records", async () => {
+			const instance = await createSLOInstance(
+				{},
+				{ advanced: { database: { defaultFindManyLimit: 2 } } },
+			);
+			const browser1 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-limit-1",
+			);
+			const browser2 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-limit-2",
+			);
+			const browser3 = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-limit-3",
+			);
+
+			const sloLocation = `${instance.baseURL}/api/auth/sso/saml2/sp/slo/workforce-saml`;
+			const slo1 = await fetch(
+				buildLogoutRequestUrl(sloLocation, { sessionIndex: "idx-limit-1" }),
+				{ redirect: "manual" },
+			);
+			expect(slo1.status).toBe(302);
+			expect(await getSessionBody(instance.baseURL, browser1)).toBeNull();
+			expect(
+				(await getSessionBody(instance.baseURL, browser2))?.session,
+			).toBeTruthy();
+			expect(
+				(await getSessionBody(instance.baseURL, browser3))?.session,
+			).toBeTruthy();
+
+			const { response: spOut2, xml: xml2 } = await postSPInitiatedSLO(
+				instance.baseURL,
+				browser2,
+			);
+			expect(spOut2.status).toBe(302);
+			expect(xml2).toContain("idx-limit-2");
+			expect(await getSessionBody(instance.baseURL, browser2)).toBeNull();
+		});
+
+		it("allows local /sign-out to succeed even when SAML SLO cleanup throws", async () => {
+			const instance = await createSLOInstance();
+			const browser = await signInWithSessionIndex(
+				instance.baseURL,
+				"idx-local-fail",
+			);
+			const context = await instance.auth.$context;
+			const origFind = context.internalAdapter.findVerificationValue;
+			context.internalAdapter.findVerificationValue = async (
+				identifier: string,
+			) => {
+				if (identifier.startsWith("saml-session-by-id:")) {
+					throw new Error("Simulated verification read failure");
+				}
+				return origFind(identifier);
+			};
+
+			await signOutBrowser(instance.baseURL, browser);
+		});
+
+		it("runs verification delete hooks only for the signing-out browser and honors a veto", async () => {
+			const identifier = "saml-session:workforce-saml:test@email.com";
+			const before: string[] = [];
+			const after: string[] = [];
+			let veto = false;
+			const { auth, baseURL } = await createSLOInstance(
+				{},
+				{
+					databaseHooks: {
+						verification: {
+							delete: {
+								async before(row: Verification) {
+									if (row.identifier !== identifier) return;
+									before.push(JSON.parse(row.value).sessionId);
+									if (veto) return false;
+								},
+								async after(row: Verification) {
+									if (row.identifier === identifier) {
+										after.push(JSON.parse(row.value).sessionId);
+									}
+								},
+							},
+						},
+					},
+				},
+			);
+			const { adapter } = await auth.$context;
+			const storedSessionIds = async () => {
+				const rows = await adapter.findMany<Verification>({
+					model: "verification",
+					where: [{ field: "identifier", value: identifier }],
+				});
+				return rows.map((row) => JSON.parse(row.value).sessionId);
+			};
+			const first = await signInWithSessionIndex(baseURL, "idx-hook-1");
+			const second = await signInWithSessionIndex(baseURL, "idx-hook-2");
+			const firstId = (await getSessionBody(baseURL, first))!.session.id;
+			const secondId = (await getSessionBody(baseURL, second))!.session.id;
+
+			await signOutBrowser(baseURL, first);
+			expect((await getSessionBody(baseURL, second))?.session.id).toBe(
+				secondId,
+			);
+			expect(before).toEqual([firstId]);
+			expect(after).toEqual([firstId]);
+			expect(await storedSessionIds()).toEqual([secondId]);
+
+			veto = true;
+			await signOutBrowser(baseURL, second);
+			expect(before).toEqual([firstId, secondId]);
+			expect(after).toEqual([firstId]);
+			expect(await storedSessionIds()).toEqual([secondId]);
 		});
 	});
 });

@@ -98,6 +98,7 @@ import {
 	createIdP,
 	createSAMLPostForm,
 	createSP,
+	deleteOwnSAMLSessionRecord,
 	deleteSAMLSessionRecord,
 	findOwnSAMLSessionRecord,
 	findSAMLProvider,
@@ -2549,12 +2550,12 @@ async function handleLogoutRequest(
 	const currentLookup = currentLookupKey
 		? await ctx.context.internalAdapter.findVerificationValue(currentLookupKey)
 		: null;
-	const currentBelongsToKey = Boolean(key && currentLookup?.value === key);
+	const currentBelongsToKey = key && currentLookup?.value === key;
 
 	const secondaryStorageOnly = isSecondaryStorageOnly(ctx.context);
 	const recordsToCheck =
 		key && stored
-			? secondaryStorageOnly
+			? secondaryStorageOnly || !hasRequestedSessionIndex
 				? [stored]
 				: await findSAMLSessionRecords(ctx.context, stored.identifier)
 			: [];
@@ -2668,11 +2669,27 @@ async function handleLogoutRequest(
 	if (currentSession?.session) {
 		if (deletedSessionTokens.has(currentSession.session.token)) {
 			deleteSessionCookie(ctx);
-		} else if (!currentSessionDeleteFailed && !hasRequestedSessionIndex) {
+		} else if (
+			!currentSessionDeleteFailed &&
+			!hasRequestedSessionIndex &&
+			currentBelongsToKey
+		) {
 			await ctx.context.internalAdapter.deleteSession(
 				currentSession.session.token,
 			);
-			if (currentBelongsToKey && currentLookupKey) {
+			if (!secondaryStorageOnly) {
+				await deleteOwnSAMLSessionRecord(
+					ctx.context,
+					key,
+					currentSession.session.id,
+				).catch((error: unknown) =>
+					ctx.context.logger.warn(
+						"Failed to clean up the browser's SAML session",
+						error,
+					),
+				);
+			}
+			if (currentLookupKey) {
 				await ctx.context.internalAdapter
 					.deleteVerificationByIdentifier(currentLookupKey)
 					.catch((e: unknown) =>
