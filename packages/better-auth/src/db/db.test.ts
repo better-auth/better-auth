@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { twoFactor } from "../plugins/two-factor";
+import { createSecondaryStorage } from "../test-utils/fixtures/verification";
 import { getTestInstance } from "../test-utils/test-instance";
 import type { User } from "../types";
 
@@ -949,5 +950,54 @@ describe("db", async () => {
 		expect(userAfter).not.toHaveBeenCalled();
 		expect(updatedUser?.name).toBe("Original");
 		updateSpy.mockRestore();
+	});
+
+	it("skips secondary storage writes and after hooks when hooks strip the whole update", async () => {
+		const values = new Map<string, string>();
+		const after = vi.fn();
+		const { auth, signInWithTestUser } = await getTestInstance({
+			secondaryStorage: createSecondaryStorage(values),
+			databaseHooks: {
+				session: {
+					update: {
+						async before(session) {
+							Reflect.deleteProperty(session, "userAgent");
+						},
+						after,
+					},
+				},
+				verification: {
+					update: {
+						async before() {
+							return { data: { value: undefined } };
+						},
+						after,
+					},
+				},
+			},
+		});
+		const { internalAdapter } = await auth.$context;
+		const { user } = await signInWithTestUser();
+		const session = await internalAdapter.createSession(user.id);
+		const stored = await internalAdapter.createVerificationValue({
+			identifier: "empty-update",
+			value: "original",
+			expiresAt: new Date(Date.now() + 60_000),
+		});
+		expect(stored).toBeTruthy();
+		after.mockClear();
+		const write = vi.spyOn(values, "set");
+		const unchanged = await internalAdapter.updateSession(session.token, {
+			userAgent: "changed",
+		});
+		expect(unchanged?.id).toBe(session.id);
+		expect(unchanged?.userAgent).toBe(session.userAgent);
+		const verification = await internalAdapter.updateVerificationByIdentifier(
+			"empty-update",
+			{ value: "changed" },
+		);
+		expect(verification?.value).toBe("original");
+		expect(write).not.toHaveBeenCalled();
+		expect(after).not.toHaveBeenCalled();
 	});
 });

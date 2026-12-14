@@ -1491,6 +1491,7 @@ export const createInternalAdapter = (
 				)
 					return null;
 				return updateWithHooks<Session>(session, where, "session", {
+					findCurrent: () => parseSessionOutput(ctx.options, cached.session),
 					async fn(data) {
 						const updated = parseSessionOutput(ctx.options, {
 							...cached.session,
@@ -2259,11 +2260,12 @@ export const createInternalAdapter = (
 				await resolveVerificationIdentifiers(identifier);
 
 			const cacheKey = `verification:${storedIdentifier}`;
+			const readCache = async () => {
+				const cached = await secondaryStorage?.get(cacheKey);
+				return cached ? safeJSONParse<Verification>(cached) : null;
+			};
 			const writeCache = async (update: Partial<Verification>) => {
-				const cached = secondaryStorage
-					? await secondaryStorage.get(cacheKey)
-					: null;
-				const parsed = cached ? safeJSONParse<Verification>(cached) : null;
+				const parsed = await readCache();
 				if (!secondaryStorage || !parsed) return null;
 				const updated = { ...parsed, ...update };
 				const expiresAt = updated.expiresAt ?? parsed.expiresAt;
@@ -2281,7 +2283,7 @@ export const createInternalAdapter = (
 					data,
 					[{ field: "identifier", value: storedIdentifier }],
 					"verification",
-					{ fn: writeCache },
+					{ fn: writeCache, findCurrent: readCache },
 				);
 			}
 			// The database decides whether the update happened, so the cached copy

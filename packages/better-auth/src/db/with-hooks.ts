@@ -200,6 +200,8 @@ export function getWithHooks(
 			| {
 					fn?: (data: Record<string, any>) => void | Promise<any>;
 					executeMainFn?: boolean;
+					/** Returns the current record when hooks remove every field from a custom write. */
+					findCurrent?: () => T | null | Promise<T | null>;
 					/** Runs after a successful update and before the `update.after` hooks. */
 					onUpdated?: (updated: T) => Promise<void>;
 			  }
@@ -226,11 +228,10 @@ export function getWithHooks(
 			await runActiveWriteFence(model);
 		}
 
-		if (
-			hookPatched &&
-			(!customUpdateFn || customUpdateFn.executeMainFn) &&
-			!hasDefinedField(actualData)
-		) {
+		if (hookPatched && !hasDefinedField(actualData)) {
+			if (customUpdateFn && !customUpdateFn.executeMainFn) {
+				return customUpdateFn.findCurrent?.() ?? null;
+			}
 			return (await getCurrentAdapter(adapter)).findOne<T>({
 				model,
 				where,
@@ -311,11 +312,7 @@ export function getWithHooks(
 		const actualData = beforeResult.data;
 		const { hookPatched } = beforeResult;
 
-		if (
-			hookPatched &&
-			(!customUpdateFn || customUpdateFn.executeMainFn) &&
-			!hasDefinedField(actualData)
-		) {
+		if (hookPatched && !hasDefinedField(actualData)) {
 			return 0;
 		}
 
