@@ -60,6 +60,63 @@ describe("request-state", () => {
 				expect(await get()).toEqual({ value: 2 });
 			});
 		});
+
+		it("initializes a shared value once for parallel reads in one request", async () => {
+			const init = vi.fn(() => new Map<string, number>());
+			const state = defineRequestState(init);
+			await runWithRequestState(new WeakMap(), async () => {
+				const [first, second] = await Promise.all([state.get(), state.get()]);
+				expect(first).toBe(second);
+				expect(init).toHaveBeenCalledTimes(1);
+			});
+		});
+
+		it("keeps an explicit value set while initialization is pending", async () => {
+			let finish!: (value: string) => void;
+			let started!: () => void;
+			const initializing = new Promise<void>((resolve) => {
+				started = resolve;
+			});
+			const state = defineRequestState(
+				() =>
+					new Promise<string>((resolve) => {
+						finish = resolve;
+						started();
+					}),
+			);
+			await runWithRequestState(new WeakMap(), async () => {
+				const first = state.get();
+				await initializing;
+				await state.set("explicit");
+				finish("initial");
+				expect(await first).toBe("initial");
+				expect(await state.get()).toBe("explicit");
+			});
+		});
+
+		it.each(["throws", "rejects"] as const)(
+			"shares the error when initialization %s and retries on the next read",
+			async (failure) => {
+				const error = new Error("unavailable");
+				const init = vi
+					.fn<() => string | Promise<string>>(() => "ready")
+					.mockImplementationOnce(() => {
+						if (failure === "throws") throw error;
+						return Promise.reject(error);
+					});
+				const state = defineRequestState(init);
+				await runWithRequestState(new WeakMap(), async () => {
+					const results = await Promise.allSettled([state.get(), state.get()]);
+					expect(results).toEqual([
+						{ status: "rejected", reason: error },
+						{ status: "rejected", reason: error },
+					]);
+					expect(init).toHaveBeenCalledTimes(1);
+					await expect(state.get()).resolves.toBe("ready");
+					expect(init).toHaveBeenCalledTimes(2);
+				});
+			},
+		);
 	});
 
 	describe("hasRequestState", () => {
