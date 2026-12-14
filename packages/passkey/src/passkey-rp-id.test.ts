@@ -1,3 +1,4 @@
+import type { AuthContext } from "@better-auth/core";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createAuthenticator } from "../test/webauthn";
@@ -547,5 +548,30 @@ describe("passkey rpID function", () => {
 		expectTypeOf(plugin.options).toEqualTypeOf<DynamicPasskeyOptions>();
 		expect(plugin.options?.rpID).toBe(rpIDPerClient.rpID);
 		expectTypeOf(plugin.options.rpID).toBeFunction();
+	});
+
+	it("preserves the configured RP ID type through getPlugin", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [passkey({ rpID: "localhost" })],
+		});
+		const context = await auth.$context;
+		const fixed = context.getPlugin("passkey")?.options?.rpID;
+		expectTypeOf(fixed).toEqualTypeOf<string | undefined>();
+		expect(fixed).toBe("localhost");
+
+		const { auth: dynamicAuth } = await getTestInstance({
+			plugins: [passkey(rpIDPerClient)],
+		});
+		const dynamic = (await dynamicAuth.$context).getPlugin("passkey")?.options
+			?.rpID;
+		expectTypeOf(dynamic).toEqualTypeOf<
+			DynamicPasskeyOptions["rpID"] | undefined
+		>();
+		expect(dynamic).toBe(rpIDPerClient.rpID);
+
+		const read = (ctx: AuthContext) => ctx.getPlugin("passkey")?.options?.rpID;
+		expectTypeOf(read).returns.toEqualTypeOf<
+			string | DynamicPasskeyOptions["rpID"] | undefined
+		>();
 	});
 });

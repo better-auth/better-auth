@@ -29,7 +29,11 @@ import { PACKAGE_VERSION } from "./version";
 declare module "@better-auth/core" {
 	interface BetterAuthPluginRegistry<AuthOptions, Options> {
 		passkey: {
-			creator: typeof createPasskey;
+			creator: [Options] extends [never]
+				? typeof createPasskey
+				: [Options] extends [PasskeyPluginOptions | undefined]
+					? (options: Options) => ConfiguredPasskey<Options>
+					: typeof createPasskey;
 		};
 	}
 }
