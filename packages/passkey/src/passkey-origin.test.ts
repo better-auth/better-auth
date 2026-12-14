@@ -403,32 +403,21 @@ describe("passkey expected origin", () => {
 			covers: false,
 		},
 		{ allowedHosts: ["*.Localhost:3000"], rpID: "localhost.", covers: true },
-		{
-			allowedHosts: ["*.localhost:3000"],
-			rpID: undefined,
-			allowedRPIDs: ["extension-id", "localhost"],
-			covers: true,
-		},
 	])(
-		"treats allowedHosts $allowedHosts as covering rpID $rpID, expectedRPID $expectedRPID, or allowedRPIDs $allowedRPIDs: $covers",
+		"treats allowedHosts $allowedHosts as covering rpID $rpID or expectedRPID $expectedRPID: $covers",
 		({
 			allowedHosts,
 			rpID,
 			expectedRPID,
-			allowedRPIDs,
 			covers,
 		}: {
 			allowedHosts: string[];
 			rpID: string | undefined;
 			expectedRPID?: string | string[];
-			allowedRPIDs?: string[];
 			covers: boolean;
 		}) => {
 			expect(
-				wildcardHostCoversRpID(
-					{ rpID, expectedRPID, allowedRPIDs },
-					{ allowedHosts },
-				),
+				wildcardHostCoversRpID({ rpID, expectedRPID }, { allowedHosts }),
 			).toBe(covers);
 		},
 	);

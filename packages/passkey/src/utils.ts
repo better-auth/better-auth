@@ -6,66 +6,24 @@ import { safeJSONParse } from "@better-auth/core/utils/json";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import type { PasskeyOptions } from "./types";
 
-function getRpID(options: PasskeyOptions, baseURL?: string | undefined) {
+export function getRpID(options: PasskeyOptions, baseURL?: string | undefined) {
 	return (
-		(typeof options.rpID === "string" && options.rpID) ||
-		(baseURL ? new URL(baseURL).hostname : "localhost") // default rpID
+		options.rpID || (baseURL ? new URL(baseURL).hostname : "localhost") // default rpID
 	);
 }
 
-const isAllowedRPID = (
-	options: PasskeyOptions,
-	rpID: string | undefined,
-): rpID is string => !!rpID && !!options.allowedRPIDs?.includes(rpID);
-
 /**
- * The RP ID to send in the options, or `null` when an `rpID` function returns
- * a value that `allowedRPIDs` does not list.
- */
-export async function resolveRPID(
-	options: PasskeyOptions,
-	ctx: GenericEndpointContext,
-	baseURL: string | undefined,
-): Promise<string | null> {
-	if (typeof options.rpID !== "function") {
-		return getRpID(options, baseURL);
-	}
-	const rpID = await options.rpID({ ctx });
-	return isAllowedRPID(options, rpID) ? rpID : null;
-}
-
-/**
- * The RP ID a challenge was issued for. An `rpID` function's choice is stored
- * with the challenge and read back, so the verify request cannot choose
- * another one, and `allowedRPIDs` must still list it. A static or default
- * `rpID` is resolved again.
- */
-function getIssuedRPID(
-	options: PasskeyOptions,
-	baseURL: string | undefined,
-	storedRPID: string | undefined,
-): string | null {
-	if (typeof options.rpID !== "function") {
-		return getRpID(options, baseURL);
-	}
-	return isAllowedRPID(options, storedRPID) ? storedRPID : null;
-}
-
-/**
- * The RP IDs a ceremony response may be bound to, or `null` when the RP ID
- * stored with the challenge is missing or `allowedRPIDs` no longer lists it.
- * The plugin rejects an empty `expectedRPID` when it is created, because the
- * verifier skips the RP ID check for an empty value.
+ * The RP IDs a ceremony response may be bound to. The plugin rejects an empty
+ * `expectedRPID` when it is created, because the verifier skips the RP ID
+ * check for an empty value.
  */
 export function getExpectedRPID(
 	options: PasskeyOptions,
-	baseURL: string | undefined,
-	storedRPID: string | undefined,
-): string | string[] | null {
-	const issuedRPID = getIssuedRPID(options, baseURL, storedRPID);
+	baseURL?: string | undefined,
+): string | string[] {
 	const { expectedRPID } = options;
-	if (!issuedRPID || expectedRPID === undefined) {
-		return issuedRPID;
+	if (expectedRPID === undefined) {
+		return getRpID(options, baseURL);
 	}
 	return typeof expectedRPID === "string" ? expectedRPID : [...expectedRPID];
 }
@@ -145,11 +103,10 @@ function getReportedOrigin(clientDataJSON: unknown): string | null {
  * A wildcard allowed host can resolve to any sibling under a shared RP ID,
  * and every sibling can produce assertions for it, so the request host cannot
  * stand in for the relying party's origin there. Every RP ID the verifier
- * can accept counts: a set `rpID`, each `expectedRPID`, and each of
- * `allowedRPIDs`, which bounds what an `rpID` function returns.
+ * accepts counts: a set `rpID` and each `expectedRPID`.
  */
 export function wildcardHostCoversRpID(
-	options: Pick<PasskeyOptions, "rpID" | "expectedRPID" | "allowedRPIDs">,
+	options: Pick<PasskeyOptions, "rpID" | "expectedRPID">,
 	baseURL: BetterAuthOptions["baseURL"],
 ) {
 	if (typeof baseURL !== "object") {
@@ -157,11 +114,7 @@ export function wildcardHostCoversRpID(
 	}
 	// Host names compare case-insensitively, and a trailing dot names the same host.
 	const normalize = (host: string) => host.toLowerCase().replace(/\.$/, "");
-	const rpIDs = [
-		typeof options.rpID === "string" ? options.rpID : undefined,
-		options.expectedRPID,
-		options.allowedRPIDs,
-	]
+	const rpIDs = [options.rpID, options.expectedRPID ?? []]
 		.flat()
 		.filter((rpID): rpID is string => !!rpID)
 		.map(normalize);
