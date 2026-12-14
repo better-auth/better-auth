@@ -40,10 +40,12 @@ describe("admin field authority across create-user and update-user", async () =>
 	const hookChanges: {
 		create?: Record<string, unknown>;
 		update?: Record<string, unknown>;
+		updateInPlace?: Record<string, unknown>;
 	} = {};
 	afterEach(() => {
 		hookChanges.create = undefined;
 		hookChanges.update = undefined;
+		hookChanges.updateInPlace = undefined;
 	});
 
 	const { auth, signInWithUser } = await getTestInstance(
@@ -75,7 +77,11 @@ describe("admin field authority across create-user and update-user", async () =>
 						},
 					},
 					update: {
-						before: async () => {
+						before: async (user) => {
+							if (hookChanges.updateInPlace) {
+								Object.assign(user, hookChanges.updateInPlace);
+								return;
+							}
 							if (!hookChanges.update) return;
 							return { data: hookChanges.update };
 						},
@@ -475,6 +481,63 @@ describe("admin field authority across create-user and update-user", async () =>
 				headers: adminHeaders,
 			});
 			expect(await ctx.internalAdapter.listSessions(target.id)).toHaveLength(0);
+		});
+
+		it.for([
+			{
+				changes: { twoFactorEnabled: false },
+				code: "FIELD_NOT_ALLOWED",
+			},
+			{
+				changes: { emailVerified: true },
+				code: "YOU_ARE_NOT_ALLOWED_TO_SET_USERS_EMAIL",
+			},
+			{
+				changes: { banned: true },
+				code: "YOU_ARE_NOT_ALLOWED_TO_BAN_USERS",
+			},
+		])(
+			"checks permissions for $changes applied in place by an update hook",
+			async ({ changes, code }) => {
+				const target = await createTarget({ twoFactorEnabled: true });
+				hookChanges.updateInPlace = changes;
+				await expect(
+					auth.api.adminUpdateUser({
+						body: { userId: target.id, data: { name: "Renamed" } },
+						headers: supportHeaders,
+					}),
+				).rejects.toMatchObject({ body: { code } });
+				expect(await ctx.internalAdapter.findUserById(target.id)).toMatchObject(
+					{
+						name: "Target",
+						twoFactorEnabled: true,
+						emailVerified: false,
+						banned: false,
+					},
+				);
+			},
+		);
+
+		it("normalizes role and banExpires set in place by an update hook", async () => {
+			const target = await createTarget();
+			hookChanges.updateInPlace = {
+				role: ["admin", "user"],
+				banned: true,
+				banExpires: "2099-01-01T00:00:00.000Z",
+			};
+			await auth.api.adminUpdateUser({
+				body: { userId: target.id, data: { name: "Hook Updated" } },
+				headers: adminHeaders,
+			});
+			const stored = (await ctx.internalAdapter.findUserById(target.id)) as {
+				role: string;
+				banned: boolean;
+				banExpires: Date;
+			} | null;
+			expect(stored?.role).toBe("admin,user");
+			expect(stored?.banned).toBe(true);
+			expect(stored?.banExpires).toBeInstanceOf(Date);
+			expect(stored?.banExpires.toISOString()).toBe("2099-01-01T00:00:00.000Z");
 		});
 	});
 });

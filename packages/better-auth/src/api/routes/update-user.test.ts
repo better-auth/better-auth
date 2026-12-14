@@ -1821,6 +1821,59 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 		expect(session.data?.user.name).toBe("Persisted:Submitted");
 	});
 
+	it("keeps in-place name changes in the database, after hooks, and cookie cache", async () => {
+		const afterRows: Array<Record<string, unknown>> = [];
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await createCookieCacheInstance({
+				user: {
+					additionalFields: {
+						internalNote: {
+							type: "string",
+							required: false,
+							defaultValue: "hidden-note",
+							returned: false,
+						},
+					},
+				},
+				databaseHooks: {
+					user: {
+						update: {
+							async before(user) {
+								user.name = `Normalized:${String(user.name ?? "").trim()}`;
+							},
+							async after(user) {
+								afterRows.push({ ...user });
+							},
+						},
+					},
+				},
+			});
+
+		const { headers, user } = await signInWithTestUser();
+		const res = await auth.api.updateUser({
+			body: { name: "  From request  " },
+			headers,
+			asResponse: true,
+		});
+		cookieSetter(headers)({ response: res });
+
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ status: true });
+
+		const ctx = await auth.$context;
+		const stored = await ctx.internalAdapter.findUserById(user.id);
+		expect(stored?.name).toBe("Normalized:From request");
+
+		expect(afterRows).toHaveLength(1);
+		expect(afterRows[0]?.name).toBe("Normalized:From request");
+
+		const session = await client.getSession({
+			fetchOptions: { headers },
+		});
+		expect(session.data?.user.name).toBe("Normalized:From request");
+		expect(session.data?.user).not.toHaveProperty("internalNote");
+	});
+
 	it("rejects a vetoed update without updating the cookie cache", async () => {
 		const { auth, client, signInWithTestUser, cookieSetter } =
 			await createCookieCacheInstance({
@@ -2298,6 +2351,7 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 
 	it("supports DB-less stateless updateUser with hook transformations and vetoes", async () => {
 		let vetoUpdate = false;
+		let mutateInPlace = false;
 		const { createAuthEndpoint } = await import("@better-auth/core/api");
 		const { betterAuth } = await import("../../index");
 		const { setSessionCookie } = await import("../../cookies");
@@ -2347,6 +2401,10 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 						async before(user) {
 							if (vetoUpdate) {
 								return false;
+							}
+							if (mutateInPlace) {
+								user.name = `InPlace:${user.name ?? ""}`;
+								return;
 							}
 							return {
 								data: {
@@ -2403,6 +2461,24 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 		});
 		expect(sessionAfterOk?.user.name).toBe("Stateless:Updated");
 
+		mutateInPlace = true;
+		const inPlaceRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/update-user", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: buildCookieHeader(),
+				},
+				body: JSON.stringify({ name: "Updated" }),
+			}),
+		);
+		expect(inPlaceRes.status).toBe(200);
+		applySetCookies(inPlaceRes.headers);
+		const sessionAfterInPlace = await auth.api.getSession({
+			headers: new Headers({ cookie: buildCookieHeader() }),
+		});
+		expect(sessionAfterInPlace?.user.name).toBe("InPlace:Updated");
+
 		// Vetoed stateless update rejects and leaves cookie unchanged
 		vetoUpdate = true;
 		const vetoRes = await auth.handler(
@@ -2419,7 +2495,7 @@ describe("updateUser cookie cache refresh from persisted row", () => {
 		const sessionAfterVeto = await auth.api.getSession({
 			headers: new Headers({ cookie: buildCookieHeader() }),
 		});
-		expect(sessionAfterVeto?.user.name).toBe("Stateless:Updated");
+		expect(sessionAfterVeto?.user.name).toBe("InPlace:Updated");
 	});
 });
 

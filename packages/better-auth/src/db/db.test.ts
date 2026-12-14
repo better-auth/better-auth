@@ -336,6 +336,7 @@ describe("db", async () => {
 		const observedBySecondHook: Array<Record<string, unknown>> = [];
 		const observedHasImageKey: boolean[] = [];
 		let stripImage = true;
+		let firstInput: Record<string, unknown> | undefined;
 
 		const { auth, db } = await getTestInstance(
 			{
@@ -357,13 +358,12 @@ describe("db", async () => {
 										user: {
 											update: {
 												async before(user) {
-													// Mutating the passed copy without returning it must not leak
-													(user as Record<string, unknown>).leakedMutation =
-														"should-not-leak";
+													firstInput = user;
+													user.image = "changed-in-hook.png";
 													return {
 														data: {
 															name: `${user.name ?? ""}-plugin`,
-															...(stripImage ? { image: undefined } : {}),
+															image: stripImage ? undefined : null,
 														},
 													};
 												},
@@ -379,6 +379,8 @@ describe("db", async () => {
 					user: {
 						update: {
 							async before(user) {
+								expect(user).not.toBe(firstInput);
+								if (firstInput) firstInput.leakedMutation = "too-late";
 								observedBySecondHook.push({ ...user });
 								observedHasImageKey.push("image" in user);
 								return {
@@ -619,5 +621,333 @@ describe("db", async () => {
 
 		updateSpy.mockRestore();
 		updateManySpy.mockRestore();
+	});
+
+	it.each(["the same object", "a copy", "a partial patch"])(
+		"keeps fields deleted in place out of the update when the hook returns %s",
+		async (result) => {
+			const { auth, db } = await getTestInstance(
+				{
+					databaseHooks: {
+						user: {
+							update: {
+								async before(user) {
+									Reflect.deleteProperty(user, "image");
+									user.name = "Normalized";
+									if (result === "the same object") return { data: user };
+									if (result === "a copy") return { data: { ...user } };
+									return { data: { emailVerified: true } };
+								},
+							},
+						},
+					},
+				},
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			const created = await ctx.internalAdapter.createUser(
+				{ email: "mixed@test.com", name: "Original", image: "original.png" },
+				{ method: "test" },
+			);
+			const input = { name: "Caller", image: "submitted.png" };
+			await ctx.internalAdapter.updateUser(created.id, input);
+			expect(input).toEqual({ name: "Caller", image: "submitted.png" });
+			expect(
+				await db.findOne<User>({
+					model: "user",
+					where: [{ field: "id", value: created.id }],
+				}),
+			).toMatchObject({
+				name: "Normalized",
+				image: "original.png",
+				emailVerified: result === "a partial patch",
+			});
+		},
+	);
+
+	it("passes in-place changes to later update hooks without modifying the caller's object", async () => {
+		const observedBySecondHook: Array<Record<string, unknown>> = [];
+		const observedHasImageKey: boolean[] = [];
+		const userAfter = vi.fn();
+		let mode: "strip-undefined" | "delete-key" | "clear-null" | "veto" =
+			"strip-undefined";
+
+		const { auth, db } = await getTestInstance(
+			{
+				user: {
+					additionalFields: {
+						nickname: {
+							type: "string",
+							required: false,
+						},
+					},
+				},
+				plugins: [
+					{
+						id: "first-in-place-update-hook",
+						init() {
+							return {
+								options: {
+									databaseHooks: {
+										user: {
+											update: {
+												async before(user) {
+													if ("name" in user) {
+														user.name = `${user.name ?? ""}-plugin`;
+													}
+													if (mode === "strip-undefined") {
+														user.image = undefined;
+													} else if (mode === "delete-key") {
+														Reflect.deleteProperty(user, "image");
+													} else if (mode === "clear-null") {
+														user.image = null;
+													}
+												},
+											},
+										},
+									},
+								},
+							};
+						},
+					},
+				],
+				databaseHooks: {
+					user: {
+						update: {
+							async before(user) {
+								observedBySecondHook.push({ ...user });
+								observedHasImageKey.push("image" in user);
+								if (mode === "veto") {
+									return false;
+								}
+								if ("name" in user) {
+									user.name = `${user.name ?? ""}-user`;
+								}
+							},
+							async after(user) {
+								userAfter(user);
+							},
+						},
+					},
+					account: {
+						update: {
+							async before(account) {
+								account.scope = "hook-updated-scope";
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.createUser(
+			{
+				email: "inplace-update@test.com",
+				name: "Initial",
+				image: "https://example.com/original.png",
+			},
+			{ method: "test" },
+		);
+		const account = await ctx.internalAdapter.createAccount({
+			userId: created.id,
+			providerId: "credential",
+			accountId: created.id,
+			scope: "initial-scope",
+		});
+
+		const updated = await ctx.internalAdapter.updateUser(created.id, {
+			name: "Next",
+			image: "https://example.com/override.png",
+			nickname: "nick",
+		});
+
+		expect(observedBySecondHook).toEqual([
+			expect.objectContaining({
+				name: "Next-plugin",
+				nickname: "nick",
+			}),
+		]);
+		expect(observedHasImageKey).toEqual([false]);
+		expect(updated?.name).toBe("Next-plugin-user");
+		expect(updated?.image).toBe("https://example.com/original.png");
+		expect(userAfter).toHaveBeenCalledWith(
+			expect.objectContaining({ name: "Next-plugin-user" }),
+		);
+
+		mode = "delete-key";
+		const deletedKey = await ctx.internalAdapter.updateUser(created.id, {
+			name: "DeletedKey",
+			image: "https://example.com/override-2.png",
+		});
+		expect(observedHasImageKey).toEqual([false, false]);
+		expect(deletedKey?.name).toBe("DeletedKey-plugin-user");
+		expect(deletedKey?.image).toBe("https://example.com/original.png");
+
+		mode = "clear-null";
+		const cleared = await ctx.internalAdapter.updateUser(created.id, {
+			image: "https://example.com/ignored.png",
+		});
+		expect(cleared?.image).toBeNull();
+
+		// Veto after first hook mutates in-place still aborts without persisting
+		mode = "veto";
+		userAfter.mockClear();
+		const vetoed = await ctx.internalAdapter.updateUser(created.id, {
+			name: "ShouldNotPersist",
+		});
+		expect(vetoed).toBeNull();
+		expect(userAfter).not.toHaveBeenCalled();
+		const storedAfterVeto = await db.findOne<User>({
+			model: "user",
+			where: [{ field: "id", value: created.id }],
+		});
+		expect(storedAfterVeto?.name).toBe("DeletedKey-plugin-user");
+
+		// Caller isolation: caller's input object must not be mutated in place
+		const callerInput = { scope: "caller-scope" };
+		const updatedAccount = await ctx.internalAdapter.updateAccount(
+			account.id,
+			callerInput,
+		);
+		expect(callerInput.scope).toBe("caller-scope");
+		expect(updatedAccount?.scope).toBe("hook-updated-scope");
+	});
+
+	it("honors in-place changes to bulk updates and skips empty writes", async () => {
+		const observedBySecondHook: Array<Record<string, unknown>> = [];
+		const observedHasScopeKey: boolean[] = [];
+		const accountAfter = vi.fn();
+		let stripAll = false;
+
+		const { auth, db } = await getTestInstance(
+			{
+				plugins: [
+					{
+						id: "first-in-place-updatemany-hook",
+						init() {
+							return {
+								options: {
+									databaseHooks: {
+										account: {
+											update: {
+												async before(account) {
+													if (stripAll) {
+														account.password = undefined;
+														return;
+													}
+													account.password = `${account.password ?? ""}-plugin`;
+													account.scope = "temporary";
+													return { data: { scope: undefined } };
+												},
+											},
+										},
+									},
+								},
+							};
+						},
+					},
+				],
+				databaseHooks: {
+					account: {
+						update: {
+							async before(account) {
+								if (stripAll) return;
+								observedBySecondHook.push({ ...account });
+								observedHasScopeKey.push("scope" in account);
+								account.password = `${account.password ?? ""}-user`;
+							},
+							async after(account) {
+								accountAfter(account);
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.createUser(
+			{
+				email: "inplace-updatemany@test.com",
+				name: "Bulk",
+			},
+			{ method: "test" },
+		);
+		await ctx.internalAdapter.createAccount({
+			userId: created.id,
+			providerId: "credential",
+			accountId: created.id,
+			password: "old-password",
+			scope: "keep-scope",
+		});
+
+		await ctx.internalAdapter.updatePassword(created.id, "new-password");
+
+		expect(observedBySecondHook).toEqual([
+			expect.objectContaining({
+				password: "new-password-plugin",
+			}),
+		]);
+		expect(observedHasScopeKey).toEqual([false]);
+		expect(accountAfter).toHaveBeenCalledTimes(1);
+
+		const account = await db.findOne<{ password?: string; scope?: string }>({
+			model: "account",
+			where: [{ field: "userId", value: created.id }],
+		});
+		expect(account?.password).toBe("new-password-plugin-user");
+		expect(account?.scope).toBe("keep-scope");
+
+		stripAll = true;
+		accountAfter.mockClear();
+		const updateManySpy = vi.spyOn(ctx.adapter, "updateMany");
+		await ctx.internalAdapter.updatePassword(created.id, "stripped-password");
+		expect(updateManySpy).not.toHaveBeenCalled();
+		expect(accountAfter).not.toHaveBeenCalled();
+		updateManySpy.mockRestore();
+
+		const afterStrip = await ctx.internalAdapter.findCredentialAccount(
+			created.id,
+		);
+		expect(afterStrip?.password).toBe("new-password-plugin-user");
+	});
+
+	it("skips the write when an update hook removes every field in place", async () => {
+		const userAfter = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					user: {
+						update: {
+							async before(user) {
+								Reflect.deleteProperty(user, "name");
+							},
+							async after(user) {
+								userAfter(user);
+							},
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+
+		const ctx = await auth.$context;
+		const created = await ctx.internalAdapter.createUser(
+			{ email: "empty-inplace-update@test.com", name: "Original" },
+			{ method: "test" },
+		);
+		const updateSpy = vi.spyOn(ctx.adapter, "update");
+
+		const updatedUser = await ctx.internalAdapter.updateUser(created.id, {
+			name: "Stripped",
+		});
+		expect(updateSpy).not.toHaveBeenCalled();
+		expect(userAfter).not.toHaveBeenCalled();
+		expect(updatedUser?.name).toBe("Original");
+		updateSpy.mockRestore();
 	});
 });

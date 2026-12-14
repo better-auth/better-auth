@@ -2,4 +2,6 @@
 "better-auth": patch
 ---
 
-`update.before` and `updateMany.before` database hooks now receive a shallow copy of the accumulated payload from earlier hooks (so hooks must return `{ data }` to modify fields), and `create.before`, `update.before`, and `updateMany.before` hooks preserve omitted fields, remove keys explicitly set to `undefined`, and tolerate `null` returns.
+Each database update hook now receives the changes made by earlier hooks, including in-place edits.
+
+For single and bulk updates, a hook can delete a field to omit it from the write. If the hook also returns `{ data }`, the returned fields take precedence over its edits. Create and update hooks skip fields set to `undefined` and tolerate a `null` return.

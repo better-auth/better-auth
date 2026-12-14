@@ -1,4 +1,8 @@
-import type { BetterAuthOptions, UserWriteOptions } from "@better-auth/core";
+import type {
+	BetterAuthOptions,
+	GenericEndpointContext,
+	UserWriteOptions,
+} from "@better-auth/core";
 import {
 	getCurrentAdapter,
 	queueAfterTransactionHook,
@@ -148,6 +152,46 @@ export function getWithHooks(
 		return created;
 	}
 
+	async function runUpdateBeforeHooks(
+		data: Record<string, unknown>,
+		model: BaseModelNames,
+		hookType: "update.before" | "updateMany.before",
+		context: ReturnType<typeof tryGetCurrentAuthEndpointContext>,
+	) {
+		let hookPatched = false;
+		let ranBeforeHook = false;
+		for (const { source, hooks } of hooksEntries) {
+			const before = hooks[model]?.update?.before;
+			if (!before) continue;
+			ranBeforeHook = true;
+
+			const input = { ...data };
+			const result = await withSpan(
+				`db ${hookType} ${model}`,
+				{
+					[ATTR_HOOK_TYPE]: hookType,
+					[ATTR_DB_COLLECTION_NAME]: model,
+					[ATTR_CONTEXT]: source,
+				},
+				() => before(input, context as GenericEndpointContext),
+			);
+			if (result === false) return null;
+
+			const patch = extractBeforeHookData(result);
+			if (
+				patch ||
+				Object.keys(data).some((key) => !Object.hasOwn(input, key)) ||
+				Object.keys(input).some((key) => !Object.is(input[key], data[key]))
+			) {
+				// Starting from the edited copy keeps deleted fields out of the write.
+				data = mergeBeforeHookData({}, patch ? { ...input, ...patch } : input);
+				hookPatched = true;
+			}
+		}
+
+		return { data, hookPatched, ranBeforeHook };
+	}
+
 	async function updateWithHooks<T extends Record<string, any>>(
 		data: any,
 		where: Where[],
@@ -163,35 +207,15 @@ export function getWithHooks(
 		validateWrite?: UserWriteOptions["validateWrite"],
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
-		let actualData = data;
-		let hookPatched = false;
-		let ranBeforeHook = false;
-
-		for (const { source, hooks } of hooksEntries) {
-			const toRun = hooks[model]?.update?.before;
-			if (toRun) {
-				ranBeforeHook = true;
-				const result = await withSpan(
-					`db update.before ${model}`,
-					{
-						[ATTR_HOOK_TYPE]: "update.before",
-						[ATTR_DB_COLLECTION_NAME]: model,
-						[ATTR_CONTEXT]: source,
-					},
-					() =>
-						// @ts-expect-error context type mismatch
-						toRun({ ...actualData } as any, context),
-				);
-				if (result === false) {
-					return null;
-				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					hookPatched = true;
-					actualData = mergeBeforeHookData(actualData, patch);
-				}
-			}
-		}
+		const beforeResult = await runUpdateBeforeHooks(
+			data,
+			model,
+			"update.before",
+			context,
+		);
+		if (!beforeResult) return null;
+		let actualData = beforeResult.data;
+		const { hookPatched, ranBeforeHook } = beforeResult;
 
 		const validated = await validateWrite?.(actualData);
 		if (validated) {
@@ -277,33 +301,15 @@ export function getWithHooks(
 			| undefined,
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
-		let actualData = data;
-		let hookPatched = false;
-
-		for (const { source, hooks } of hooksEntries) {
-			const toRun = hooks[model]?.update?.before;
-			if (toRun) {
-				const result = await withSpan(
-					`db updateMany.before ${model}`,
-					{
-						[ATTR_HOOK_TYPE]: "updateMany.before",
-						[ATTR_DB_COLLECTION_NAME]: model,
-						[ATTR_CONTEXT]: source,
-					},
-					() =>
-						// @ts-expect-error context type mismatch
-						toRun({ ...actualData } as any, context),
-				);
-				if (result === false) {
-					return null;
-				}
-				const patch = extractBeforeHookData(result);
-				if (patch) {
-					hookPatched = true;
-					actualData = mergeBeforeHookData(actualData, patch);
-				}
-			}
-		}
+		const beforeResult = await runUpdateBeforeHooks(
+			data,
+			model,
+			"updateMany.before",
+			context,
+		);
+		if (!beforeResult) return null;
+		const actualData = beforeResult.data;
+		const { hookPatched } = beforeResult;
 
 		if (
 			hookPatched &&
