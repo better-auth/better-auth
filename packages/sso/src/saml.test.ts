@@ -9111,14 +9111,14 @@ describe("SAML user resolution HTTP", () => {
 		/**
 		 * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf#page=61 SAML Core 2.0 §3.7.3.1
 		 */
-		it("ends all matching sessions after verifying a signed POST without SessionIndex", async () => {
+		it("ends all matching sessions across pages after verifying a signed POST without SessionIndex", async () => {
 			const postIdpMetadata = idpMetadata.replace(
 				'<md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://localhost:8081/api/sso/saml2/idp/slo"/>',
 				'<md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://localhost:8081/api/sso/saml2/idp/slo"/><md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="http://localhost:8081/api/sso/saml2/idp/slo"/>',
 			);
 			const instance = await createSLOInstance(
 				{},
-				{},
+				{ advanced: { database: { defaultFindManyLimit: 2 } } },
 				{ wantLogoutRequestSigned: true },
 			);
 			const first = await signInWithSessionIndex(
