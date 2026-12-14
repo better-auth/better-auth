@@ -15,7 +15,6 @@ export const DPOP_PROOF_TYPE = "dpop+jwt";
 
 export const DPOP_SIGNING_ALGORITHMS = [
 	"EdDSA",
-	"Ed25519",
 	"ES256",
 	"ES512",
 	"PS256",

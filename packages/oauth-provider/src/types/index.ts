@@ -875,7 +875,7 @@ export interface OAuthOptions<
 	 * Clients whose keys only use algorithms left out of this list cannot
 	 * authenticate.
 	 *
-	 * @default ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519"]
+	 * @default ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]
 	 */
 	assertionSigningAlgorithms?: ClientAssertionSigningAlgorithm[];
 	/**
@@ -1667,7 +1667,7 @@ export interface OAuthOptions<
 		/**
 		 * Supported JWS algorithms for DPoP proof JWTs.
 		 *
-		 * @default ["EdDSA", "Ed25519", "ES256", "ES512", "PS256", "RS256"]
+		 * @default ["EdDSA", "ES256", "ES512", "PS256", "RS256"]
 		 */
 		signingAlgorithms?: JWSAlgorithms[];
 	};

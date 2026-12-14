@@ -14,7 +14,6 @@ export const PRIVATE_KEY_JWT_SIGNING_ALGORITHMS = [
 	"ES384",
 	"ES512",
 	"EdDSA",
-	"Ed25519",
 ] as const;
 
 export type PrivateKeyJwtSigningAlgorithm =

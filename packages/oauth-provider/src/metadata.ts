@@ -113,9 +113,8 @@ export function authServerMetadata(
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
 		dpop_signing_alg_values_supported:
-			overrides?.dpop_signing_alg_values_supported ?? [
-				...DPOP_SIGNING_ALGORITHMS,
-			],
+			overrides?.dpop_signing_alg_values_supported ??
+			([...DPOP_SIGNING_ALGORITHMS] as JWSAlgorithms[]),
 		backchannel_logout_supported: backchannelSupported,
 		backchannel_logout_session_supported: backchannelSupported,
 	};
