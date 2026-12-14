@@ -1,5 +1,4 @@
 totp
-hotp
 otps
 pkce
 unban
