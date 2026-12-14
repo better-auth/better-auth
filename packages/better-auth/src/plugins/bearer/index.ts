@@ -4,7 +4,6 @@ import { createHMAC } from "@better-auth/utils/hmac";
 import { serializeSignedCookie } from "better-call";
 import { parseSetCookieHeader } from "../../cookies";
 import { setRequestCookie } from "../../cookies/cookie-utils";
-import { verifyWithSecrets } from "../../crypto";
 import { PACKAGE_VERSION } from "../../version";
 
 declare module "@better-auth/core" {
@@ -84,24 +83,19 @@ export const bearer = (options?: BearerOptions | undefined) => {
 							).replace("=", "");
 							decodedToken = tryDecode(signed);
 						}
-						const [value, signature] = decodedToken.split(".");
-						const isValid = await verifyWithSecrets(
-							c.context.secretConfig,
-							async (secret) => {
-								try {
-									return (
-										(await createHMAC("SHA-256", "base64urlnopad").verify(
-											secret,
-											value!,
-											signature!,
-										)) || false
-									);
-								} catch {
-									return null;
-								}
-							},
-						);
-						if (!isValid) {
+						try {
+							const isValid = await createHMAC(
+								"SHA-256",
+								"base64urlnopad",
+							).verify(
+								c.context.secret,
+								decodedToken.split(".")[0]!,
+								decodedToken.split(".")[1]!,
+							);
+							if (!isValid) {
+								return;
+							}
+						} catch {
 							return;
 						}
 						const existingHeaders = (c.request?.headers ||

@@ -12,7 +12,6 @@ import { getAuthoritativeSessionFromCtx, getSessionFromCtx } from "../../api";
 import {
 	deleteSessionCookie,
 	expireCookie,
-	getSignedCookie,
 	setSessionCookie,
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
@@ -1181,9 +1180,9 @@ export const impersonateUser = (opts: AdminOptions) =>
 			}
 			const authCookies = ctx.context.authCookies;
 			deleteSessionCookie(ctx);
-			const dontRememberMeCookie = await getSignedCookie(
-				ctx,
+			const dontRememberMeCookie = await ctx.getSignedCookie(
 				ctx.context.authCookies.dontRememberToken.name,
+				ctx.context.secret,
 			);
 			const adminCookieProp = ctx.context.createAuthCookie("admin_session");
 			await ctx.setSignedCookie(
@@ -1254,7 +1253,10 @@ export const stopImpersonating = () =>
 			}
 			const adminSessionCookie = ctx.context.createAuthCookie("admin_session");
 
-			const adminCookie = await getSignedCookie(ctx, adminSessionCookie.name);
+			const adminCookie = await ctx.getSignedCookie(
+				adminSessionCookie.name,
+				ctx.context.secret,
+			);
 
 			if (!adminCookie) {
 				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {

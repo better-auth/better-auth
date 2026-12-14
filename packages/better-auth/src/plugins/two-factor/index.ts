@@ -15,12 +15,7 @@ import {
 	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "../../api";
-import {
-	deleteSessionCookie,
-	expireCookie,
-	getSignedCookie,
-} from "../../cookies";
-import { verifyWithSecrets } from "../../crypto";
+import { deleteSessionCookie, expireCookie } from "../../cookies";
 import { generateRandomString } from "../../crypto/random";
 import { mergeSchema } from "../../db/schema";
 import { shouldRequirePassword, validatePassword } from "../../utils/password";
@@ -78,7 +73,10 @@ async function readSignInTwoFactorState(
 		maxAge: trustDeviceMaxAge,
 	});
 	// Check for trust device cookie
-	const trustDeviceCookie = await getSignedCookie(ctx, cookie.name);
+	const trustDeviceCookie = await ctx.getSignedCookie(
+		cookie.name,
+		ctx.context.secret,
+	);
 	if (!trustDeviceCookie) {
 		return {
 			requiresTwoFactor: true,
@@ -92,16 +90,11 @@ async function readSignInTwoFactorState(
 			trustDeviceCookie,
 		};
 	}
-	const tokenIsValid = await verifyWithSecrets(
-		ctx.context.secretConfig,
-		async (secret) =>
-			(await createHMAC("SHA-256", "base64urlnopad").verify(
-				secret,
-				`${data.user.id}!${trustIdentifier}`,
-				token,
-			)) || false,
+	const expectedToken = await createHMAC("SHA-256", "base64urlnopad").sign(
+		ctx.context.secret,
+		`${data.user.id}!${trustIdentifier}`,
 	);
-	if (!tokenIsValid) {
+	if (token !== expectedToken) {
 		return {
 			requiresTwoFactor: true,
 			trustDeviceCookie,
@@ -484,9 +477,9 @@ export const twoFactor = <O extends TwoFactorOptions>(options?: O) => {
 							maxAge: trustDeviceMaxAge,
 						},
 					);
-					const disableTrustValue = await getSignedCookie(
-						ctx,
+					const disableTrustValue = await ctx.getSignedCookie(
 						disableTrustCookie.name,
+						ctx.context.secret,
 					);
 					if (disableTrustValue) {
 						const [, trustId] = disableTrustValue.split("!");

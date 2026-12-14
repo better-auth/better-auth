@@ -9,11 +9,7 @@ import {
 	getSessionFromCtx,
 	sensitiveSessionMiddleware,
 } from "../../api";
-import {
-	getSignedCookie,
-	setCookieCache,
-	setSessionCookie,
-} from "../../cookies";
+import { setCookieCache, setSessionCookie } from "../../cookies";
 import { symmetricDecrypt } from "../../crypto";
 import { revokeUnprovenAccountAccess } from "../../db/revoke-unproven-account-access";
 import { parseUserInput, parseUserOutput } from "../../db/schema";
@@ -529,9 +525,9 @@ export const verifyEmailOTP = (opts: RequiredEmailOTPOptions) =>
 				updatedUser.emailVerified &&
 				currentSession.user.id === updatedUser.id
 			) {
-				const dontRememberMeCookie = await getSignedCookie(
-					ctx,
+				const dontRememberMeCookie = await ctx.getSignedCookie(
 					ctx.context.authCookies.dontRememberToken.name,
+					ctx.context.secret,
 				);
 				await setCookieCache(
 					ctx,
