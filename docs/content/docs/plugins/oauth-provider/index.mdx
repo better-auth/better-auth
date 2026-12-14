@@ -156,6 +156,8 @@ When the authorize endpoint cannot trust the client or its `redirect_uri`, it sh
 With `NODE_ENV=production`, the built-in page redirects to your app's root path with the error in the query string, unless you set `onAPIError.customizeDefaultErrorPage`. To show these errors on a page of your own, set `errorURL`:
 
 ```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+
 export const auth = betterAuth({
   onAPIError: {
     errorURL: "/auth/error", // [!code highlight]
