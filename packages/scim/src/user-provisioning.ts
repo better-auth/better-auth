@@ -66,7 +66,6 @@ import {
 	serializeSCIMUserAttributes,
 } from "./user-attributes";
 import { serializeSCIMEmails } from "./user-email";
-import type { SCIMUserPatchState } from "./user-patch";
 import {
 	applySCIMUserPatch,
 	patchSCIMUserBodySchema,
@@ -239,20 +238,6 @@ async function findSCIMUserByExternalIdKey(
 		throw createSCIMError("CONFLICT", {
 			detail:
 				"The connection provisioningDomainId changed after resources were created",
-		});
-	}
-	return scimUser;
-}
-
-async function requireSCIMUser(
-	adapter: Pick<DBAdapter, "findOne">,
-	connection: SCIMConnection,
-	scimUserId: string,
-): Promise<SCIMUser> {
-	const scimUser = await findSCIMUser(adapter, connection, scimUserId);
-	if (!scimUser) {
-		throw createSCIMError("NOT_FOUND", {
-			detail: "SCIM User not found",
 		});
 	}
 	return scimUser;
@@ -1066,11 +1051,16 @@ export function getSCIMUser(authMiddleware: SCIMConnectionMiddleware) {
 				ctx.query ?? {},
 			);
 			const adapter: DBAdapter = ctx.context.adapter;
-			const scimUser = await requireSCIMUser(
+			const scimUser = await findSCIMUser(
 				adapter,
 				ctx.context.scimConnection,
 				ctx.params.userId,
 			);
+			if (!scimUser) {
+				throw createSCIMError("NOT_FOUND", {
+					detail: "SCIM User not found",
+				});
+			}
 
 			return ctx.json(
 				projectSCIMResourceAttributes(
@@ -1204,11 +1194,16 @@ export function replaceSCIMUser(
 			const attributeProjection = requireUserAttributeProjection(
 				ctx.query ?? {},
 			);
-			const scimUser = await requireSCIMUser(
+			const scimUser = await findSCIMUser(
 				adapter,
 				connection,
 				ctx.params.userId,
 			);
+			if (!scimUser) {
+				throw createSCIMError("NOT_FOUND", {
+					detail: "SCIM User not found",
+				});
+			}
 
 			const profile = createCanonicalSCIMUserProfile(ctx.body);
 			const userNameKey = createUserNameKey(
@@ -1231,11 +1226,16 @@ export function replaceSCIMUser(
 			const updatedSCIMUser = await runSCIMWriteWithUniquenessCheck(
 				() =>
 					runIdentityMutationTransaction(adapter, async (trx) => {
-						const currentSource = await requireSCIMUser(
+						const currentSource = await findSCIMUser(
 							trx,
 							connection,
 							scimUser.id,
 						);
+						if (!currentSource) {
+							throw createSCIMError("NOT_FOUND", {
+								detail: "SCIM User not found",
+							});
+						}
 						const updatedSource = await replaceSCIMUserSource(trx, {
 							auth: ctx.context,
 							connection,
@@ -1294,19 +1294,6 @@ function scimUserMatchesSnapshot(left: SCIMUser, right: SCIMUser): boolean {
 	);
 }
 
-function evaluateSCIMUserPatch(
-	source: SCIMUser,
-	operations: Parameters<typeof applySCIMUserPatch>[1],
-	patchLimits: ResolvedSCIMPatchOptions,
-): { patch: SCIMUserPatchState; changesState: boolean } {
-	const attributes = readSCIMUserAttributes(source);
-	const patch = applySCIMUserPatch(source, operations, patchLimits, attributes);
-	return {
-		patch,
-		changesState: scimUserPatchChangesState(source, patch, attributes),
-	};
-}
-
 export function patchSCIMUser(
 	authMiddleware: SCIMConnectionMiddleware,
 	identity: SCIMIdentityCoordinator,
@@ -1341,23 +1328,35 @@ export function patchSCIMUser(
 			const query = ctx.query ?? {};
 			const attributeProjection = requireUserAttributeProjection(query);
 			const connection = ctx.context.scimConnection;
-			const scimUser = await requireSCIMUser(
+			const scimUser = await findSCIMUser(
 				adapter,
 				connection,
 				ctx.params.userId,
 			);
+			if (!scimUser) {
+				throw createSCIMError("NOT_FOUND", {
+					detail: "SCIM User not found",
+				});
+			}
 
 			// Validate and compute the PATCH delta before opening a transaction or locking the subject.
-			const initialEvaluation = evaluateSCIMUserPatch(
+			const initialAttributes = readSCIMUserAttributes(scimUser);
+			const initialPatch = applySCIMUserPatch(
 				scimUser,
 				ctx.body.Operations,
 				patchLimits,
+				initialAttributes,
 			);
-			if (initialEvaluation.changesState) {
+			const initialChangesState = scimUserPatchChangesState(
+				scimUser,
+				initialPatch,
+				initialAttributes,
+			);
+			if (initialChangesState) {
 				await assertSCIMUserPatchPreconditions(adapter, {
 					connectionId: connection.id,
 					source: scimUser,
-					patch: initialEvaluation.patch,
+					patch: initialPatch,
 				});
 			}
 
@@ -1368,22 +1367,38 @@ export function patchSCIMUser(
 				() =>
 					runIdentityMutationTransaction(adapter, async (trx) => {
 						attemptedUpdate = undefined;
-						const sourceBeforeLock = await requireSCIMUser(
+						const sourceBeforeLock = await findSCIMUser(
 							trx,
 							connection,
 							scimUser.id,
 						);
-						const preLockEvaluation = scimUserMatchesSnapshot(
+						if (!sourceBeforeLock) {
+							throw createSCIMError("NOT_FOUND", {
+								detail: "SCIM User not found",
+							});
+						}
+						const sameAsInitial = scimUserMatchesSnapshot(
 							scimUser,
 							sourceBeforeLock,
-						)
-							? initialEvaluation
-							: evaluateSCIMUserPatch(
-									sourceBeforeLock,
-									ctx.body.Operations,
-									patchLimits,
-								);
-						if (!preLockEvaluation.changesState) {
+						);
+						let preLockPatch = initialPatch;
+						let preLockChangesState = initialChangesState;
+						if (!sameAsInitial) {
+							const preLockAttributes =
+								readSCIMUserAttributes(sourceBeforeLock);
+							preLockPatch = applySCIMUserPatch(
+								sourceBeforeLock,
+								ctx.body.Operations,
+								patchLimits,
+								preLockAttributes,
+							);
+							preLockChangesState = scimUserPatchChangesState(
+								sourceBeforeLock,
+								preLockPatch,
+								preLockAttributes,
+							);
+						}
+						if (!preLockChangesState) {
 							await fenceActiveSCIMConnection(trx, connection.id);
 							return sourceBeforeLock;
 						}
@@ -1394,7 +1409,7 @@ export function patchSCIMUser(
 						await assertSCIMUserPatchPreconditions(trx, {
 							connectionId: connection.id,
 							source: sourceBeforeLock,
-							patch: preLockEvaluation.patch,
+							patch: preLockPatch,
 							subject: subjectBeforeLock,
 						});
 						const updatedAt = new Date();
@@ -1403,31 +1418,41 @@ export function patchSCIMUser(
 							subjectBeforeLock,
 							updatedAt,
 						);
-						const currentSource = await requireSCIMUser(
+						const currentSource = await findSCIMUser(
 							trx,
 							connection,
 							sourceBeforeLock.id,
 						);
+						if (!currentSource) {
+							throw createSCIMError("NOT_FOUND", {
+								detail: "SCIM User not found",
+							});
+						}
 						if (currentSource.userId !== sourceBeforeLock.userId) {
 							throw createSCIMError("CONFLICT", {
 								detail: "The SCIM User identity changed concurrently",
 							});
 						}
-						const postLockEvaluation = scimUserMatchesSnapshot(
-							sourceBeforeLock,
-							currentSource,
-						)
-							? preLockEvaluation
-							: evaluateSCIMUserPatch(
+						let patch = preLockPatch;
+						if (!scimUserMatchesSnapshot(sourceBeforeLock, currentSource)) {
+							const currentAttributes = readSCIMUserAttributes(currentSource);
+							patch = applySCIMUserPatch(
+								currentSource,
+								ctx.body.Operations,
+								patchLimits,
+								currentAttributes,
+							);
+							if (
+								!scimUserPatchChangesState(
 									currentSource,
-									ctx.body.Operations,
-									patchLimits,
-								);
-						if (!postLockEvaluation.changesState) {
-							await fenceActiveSCIMConnection(trx, connection.id);
-							return currentSource;
+									patch,
+									currentAttributes,
+								)
+							) {
+								await fenceActiveSCIMConnection(trx, connection.id);
+								return currentSource;
+							}
 						}
-						const { patch } = postLockEvaluation;
 						const userNameKey = createUserNameKey(
 							connection.id,
 							patch.userName.toLowerCase(),
@@ -1554,18 +1579,28 @@ export function deleteSCIMUser(
 		},
 		async (ctx) => {
 			const adapter: DBAdapter = ctx.context.adapter;
-			const scimUser = await requireSCIMUser(
+			const scimUser = await findSCIMUser(
 				adapter,
 				ctx.context.scimConnection,
 				ctx.params.userId,
 			);
+			if (!scimUser) {
+				throw createSCIMError("NOT_FOUND", {
+					detail: "SCIM User not found",
+				});
+			}
 
 			await runGroupMutationTransaction(adapter, async (trx) => {
-				const sourceBeforeLocks = await requireSCIMUser(
+				const sourceBeforeLocks = await findSCIMUser(
 					trx,
 					ctx.context.scimConnection,
 					scimUser.id,
 				);
+				if (!sourceBeforeLocks) {
+					throw createSCIMError("NOT_FOUND", {
+						detail: "SCIM User not found",
+					});
+				}
 				const subjectBeforeLocks = await requireSCIMSubject(
 					trx,
 					sourceBeforeLocks.userId,
@@ -1592,11 +1627,16 @@ export function deleteSCIMUser(
 					subjectBeforeLocks,
 					now,
 				);
-				const currentSource = await requireSCIMUser(
+				const currentSource = await findSCIMUser(
 					trx,
 					ctx.context.scimConnection,
 					sourceBeforeLocks.id,
 				);
+				if (!currentSource) {
+					throw createSCIMError("NOT_FOUND", {
+						detail: "SCIM User not found",
+					});
+				}
 				if (currentSource.userId !== sourceBeforeLocks.userId) {
 					throw createSCIMError("CONFLICT", {
 						detail: "The SCIM User identity changed concurrently",
