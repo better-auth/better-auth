@@ -524,14 +524,10 @@ const resolveExtensions = async (
 	return extensions;
 };
 
-/**
- * Resolves who the passkey is registered for, and whether a session (rather
- * than `registration.resolveUser`) authorized the registration.
- */
 const resolveRegistrationUser = async (
 	opts: RequiredPassKeyOptions,
 	ctx: GenericEndpointContext,
-): Promise<{ user: PasskeyRegistrationUser; fromSession: boolean }> => {
+): Promise<PasskeyRegistrationUser> => {
 	const requireSession = opts.registration?.requireSession ?? true;
 	if (requireSession) {
 		const session = ctx.context?.session;
@@ -540,12 +536,9 @@ const resolveRegistrationUser = async (
 		}
 		const sessionName = session.user.email || session.user.id;
 		return {
-			user: {
-				id: session.user.id,
-				name: sessionName,
-				displayName: sessionName,
-			},
-			fromSession: true,
+			id: session.user.id,
+			name: sessionName,
+			displayName: sessionName,
 		};
 	}
 
@@ -553,12 +546,9 @@ const resolveRegistrationUser = async (
 	if (session?.user?.id) {
 		const sessionName = session.user.email || session.user.id;
 		return {
-			user: {
-				id: session.user.id,
-				name: sessionName,
-				displayName: sessionName,
-			},
-			fromSession: true,
+			id: session.user.id,
+			name: sessionName,
+			displayName: sessionName,
 		};
 	}
 
@@ -581,7 +571,7 @@ const resolveRegistrationUser = async (
 		);
 	}
 
-	return { user: resolvedUser, fromSession: false };
+	return resolvedUser;
 };
 
 // WebAuthn caps the user handle at 64 bytes.
@@ -814,7 +804,7 @@ export const generatePasskeyRegistrationOptions = (
 			},
 		},
 		async (ctx) => {
-			const { user, fromSession } = await resolveRegistrationUser(opts, ctx);
+			const user = await resolveRegistrationUser(opts, ctx);
 			const sessionToken = ctx.context.session?.session?.token;
 			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
 				model: "passkey",
@@ -825,24 +815,6 @@ export const generatePasskeyRegistrationOptions = (
 					},
 				],
 			});
-			// A session alone must not add the passkey that later confirms
-			// actions, so the first one needs the app's own check. Existing
-			// passkeys confirm later ones through the `stepUp` options below.
-			if (
-				opts.stepUp?.enabled &&
-				fromSession &&
-				!userPasskeys.length &&
-				(await opts.stepUp.authorizeFirstPasskey?.({
-					ctx,
-					user,
-					context: ctx.query?.context ?? null,
-				})) !== true
-			) {
-				throw APIError.from(
-					"FORBIDDEN",
-					PASSKEY_ERROR_CODES.FIRST_PASSKEY_AUTHORIZATION_REQUIRED,
-				);
-			}
 			const registrationExtensions = await resolveExtensions(
 				opts.registration?.extensions,
 				ctx,
