@@ -13,7 +13,6 @@ import {
 	ATTR_HOOK_TYPE,
 	createWithSpan,
 } from "@better-auth/core/instrumentation";
-import { recordObservedUserUpdate, runActiveWriteFence } from "./write-fence";
 
 export type DatabaseHooksEntry = {
 	source: string;
@@ -79,11 +78,9 @@ export function getWithHooks(
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
-		let ranBeforeHook = false;
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.create?.before;
 			if (toRun) {
-				ranBeforeHook = true;
 				const result = await withSpan(
 					`db create.before ${model}`,
 					{
@@ -108,10 +105,6 @@ export function getWithHooks(
 		const validated = await validateWrite?.(actualData);
 		if (validated) {
 			actualData = validated as T;
-		}
-
-		if (ranBeforeHook) {
-			await runActiveWriteFence(model);
 		}
 
 		let created: any = null;
@@ -165,12 +158,10 @@ export function getWithHooks(
 		const context = tryGetCurrentAuthEndpointContext();
 		let actualData = data;
 		let hookPatched = false;
-		let ranBeforeHook = false;
 
 		for (const { source, hooks } of hooksEntries) {
 			const toRun = hooks[model]?.update?.before;
 			if (toRun) {
-				ranBeforeHook = true;
 				const result = await withSpan(
 					`db update.before ${model}`,
 					{
@@ -198,10 +189,6 @@ export function getWithHooks(
 			actualData = validated;
 		}
 
-		if (ranBeforeHook) {
-			await runActiveWriteFence(model);
-		}
-
 		if (
 			hookPatched &&
 			(!customUpdateFn || customUpdateFn.executeMainFn) &&
@@ -227,10 +214,6 @@ export function getWithHooks(
 				: customUpdated;
 		// Nothing matched, so there is no record to hand to the after hooks.
 		if (!updated) return updated;
-
-		if (model === "user") {
-			await recordObservedUserUpdate(updated as Record<string, unknown>);
-		}
 
 		// The update already happened, so the after hooks run even when this
 		// fails; the failure is rethrown once they are queued.
