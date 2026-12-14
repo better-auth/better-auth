@@ -82,9 +82,6 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 				{
 					method: "GET",
 					requireHeaders: true,
-					metadata: {
-						noStore: true,
-					},
 				},
 				async (ctx) => {
 					const cookieHeader = ctx.headers?.get("cookie");

@@ -744,19 +744,9 @@ export const listSessions = <Option extends BetterAuthOptions>() =>
 						Session<Option["session"], Option["plugins"]>
 					>[],
 				);
-			} catch (error) {
-				if (isAPIError(error)) {
-					throw error;
-				}
-				ctx.context.logger.error("Failed to list sessions", error);
-				throw APIError.from(
-					"INTERNAL_SERVER_ERROR",
-					{
-						message: "Internal Server Error",
-						code: "INTERNAL_SERVER_ERROR",
-					},
-					{ cause: error },
-				);
+			} catch (e: any) {
+				ctx.context.logger.error(e);
+				throw ctx.error("INTERNAL_SERVER_ERROR");
 			}
 		},
 	);
@@ -819,36 +809,29 @@ export const revokeSession = createAuthEndpoint(
 	},
 	async (ctx) => {
 		const token = ctx.body.token;
-		try {
-			const session = await ctx.context.internalAdapter.findSession(token);
+		const session = await ctx.context.internalAdapter.findSession(token);
 
-			if (session?.session.userId === ctx.context.session.user.id) {
+		if (session?.session.userId === ctx.context.session.user.id) {
+			try {
 				await ctx.context.internalAdapter.deleteSession(token);
-				const remaining = await ctx.context.internalAdapter.findSession(token);
-				if (remaining) {
-					return ctx.json({
-						status: false,
-					});
-				}
-			}
-		} catch (error) {
-			if (isAPIError(error)) {
-				throw error;
-			}
-			ctx.context.logger.error(
-				error && typeof error === "object" && "name" in error
-					? (error.name as string)
-					: "",
-				error,
-			);
-			throw APIError.from(
-				"INTERNAL_SERVER_ERROR",
-				{
+			} catch (error) {
+				ctx.context.logger.error(
+					error && typeof error === "object" && "name" in error
+						? (error.name as string)
+						: "",
+					error,
+				);
+				throw APIError.from("INTERNAL_SERVER_ERROR", {
 					message: "Internal Server Error",
 					code: "INTERNAL_SERVER_ERROR",
-				},
-				{ cause: error },
-			);
+				});
+			}
+			const remaining = await ctx.context.internalAdapter.findSession(token);
+			if (remaining) {
+				return ctx.json({
+					status: false,
+				});
+			}
 		}
 		if (token === ctx.context.session.session.token) {
 			deleteSessionCookie(ctx);
@@ -899,23 +882,16 @@ export const revokeSessions = createAuthEndpoint(
 				ctx.context.session.user.id,
 			);
 		} catch (error) {
-			if (isAPIError(error)) {
-				throw error;
-			}
 			ctx.context.logger.error(
 				error && typeof error === "object" && "name" in error
 					? (error.name as string)
 					: "",
 				error,
 			);
-			throw APIError.from(
-				"INTERNAL_SERVER_ERROR",
-				{
-					message: "Internal Server Error",
-					code: "INTERNAL_SERVER_ERROR",
-				},
-				{ cause: error },
-			);
+			throw APIError.from("INTERNAL_SERVER_ERROR", {
+				message: "Internal Server Error",
+				code: "INTERNAL_SERVER_ERROR",
+			});
 		}
 		deleteSessionCookie(ctx);
 		return ctx.json({
@@ -965,77 +941,61 @@ export const revokeOtherSessions = createAuthEndpoint(
 				code: "UNAUTHORIZED",
 			});
 		}
-		try {
-			const sessions = await ctx.context.internalAdapter.listSessions(
-				session.user.id,
-				{ onlyActiveSessions: true },
-			);
-			const now = new Date();
-			const activeSessions = sessions.filter((s) => {
-				return s.expiresAt > now;
-			});
-			const otherSessions = activeSessions.filter(
-				(s) => s.token !== ctx.context.session.session.token,
-			);
-			const deleteErrors: unknown[] = [];
-			// Serialize when secondary storage is enabled so active-session index
-			// updates do not race; otherwise bound concurrency for large session sets.
-			const concurrency = ctx.context.options.secondaryStorage ? 1 : 8;
-			await mapConcurrent(
-				otherSessions,
-				async (otherSession) => {
-					try {
-						await ctx.context.internalAdapter.deleteSession(otherSession.token);
-					} catch (error) {
-						deleteErrors.push(error);
-					}
-				},
-				{ concurrency },
-			);
-			if (deleteErrors.length > 0) {
-				if (deleteErrors.every((error) => isAPIError(error))) {
-					throw deleteErrors[0];
+		const sessions = await ctx.context.internalAdapter.listSessions(
+			session.user.id,
+			{ onlyActiveSessions: true },
+		);
+		const now = new Date();
+		const activeSessions = sessions.filter((s) => {
+			return s.expiresAt > now;
+		});
+		const otherSessions = activeSessions.filter(
+			(s) => s.token !== ctx.context.session.session.token,
+		);
+		const deleteErrors: unknown[] = [];
+		// Serialize when secondary storage is enabled so active-session index
+		// updates do not race; otherwise bound concurrency for large session sets.
+		const concurrency = ctx.context.options.secondaryStorage ? 1 : 8;
+		await mapConcurrent(
+			otherSessions,
+			async (otherSession) => {
+				try {
+					await ctx.context.internalAdapter.deleteSession(otherSession.token);
+				} catch (error) {
+					deleteErrors.push(error);
 				}
-				if (deleteErrors.length === 1) {
-					throw deleteErrors[0];
-				}
-				throw new AggregateError(
-					deleteErrors,
-					`Failed to revoke ${deleteErrors.length} sessions`,
-				);
-			}
-			if (otherSessions.length > 0) {
-				const remainingSessions =
-					await ctx.context.internalAdapter.listSessions(session.user.id, {
-						onlyActiveSessions: true,
-					});
-				const checkTime = new Date();
-				const targetedTokens = new Set(otherSessions.map((s) => s.token));
-				const stillActive = remainingSessions.some(
-					(s) => s.expiresAt > checkTime && targetedTokens.has(s.token),
-				);
-				if (stillActive) {
-					return ctx.json({
-						status: false,
-					});
-				}
-			}
-			return ctx.json({
-				status: true,
-			});
-		} catch (error) {
-			if (isAPIError(error)) {
-				throw error;
-			}
-			ctx.context.logger.error("Failed to revoke other sessions", error);
-			throw APIError.from(
-				"INTERNAL_SERVER_ERROR",
-				{
-					message: "Internal Server Error",
-					code: "INTERNAL_SERVER_ERROR",
-				},
-				{ cause: error },
+			},
+			{ concurrency },
+		);
+		if (deleteErrors.length === 1) {
+			throw deleteErrors[0];
+		}
+		if (deleteErrors.length > 1) {
+			throw new AggregateError(
+				deleteErrors,
+				`Failed to revoke ${deleteErrors.length} sessions`,
 			);
 		}
+		if (otherSessions.length > 0) {
+			const remainingSessions = await ctx.context.internalAdapter.listSessions(
+				session.user.id,
+				{
+					onlyActiveSessions: true,
+				},
+			);
+			const checkTime = new Date();
+			const targetedTokens = new Set(otherSessions.map((s) => s.token));
+			const stillActive = remainingSessions.some(
+				(s) => s.expiresAt > checkTime && targetedTokens.has(s.token),
+			);
+			if (stillActive) {
+				return ctx.json({
+					status: false,
+				});
+			}
+		}
+		return ctx.json({
+			status: true,
+		});
 	},
 );

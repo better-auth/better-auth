@@ -809,7 +809,6 @@ export const listUserSessions = (opts: AdminOptions) =>
 			use: [adminMiddleware],
 			body: listUserSessionsBodySchema,
 			metadata: {
-				noStore: true,
 				openapi: {
 					operationId: "adminListUserSessions",
 					summary: "List user sessions",
