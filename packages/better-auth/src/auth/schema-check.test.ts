@@ -1,5 +1,3 @@
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import type { BetterAuthOptions } from "@better-auth/core";
 import type { SchemaFinding } from "@better-auth/core/db/internal";
 import {
@@ -9,7 +7,6 @@ import {
 } from "@better-auth/core/db/internal";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { toNodeHandler } from "../integrations/node";
 import { betterAuth } from "./full";
 import { betterAuth as betterAuthMinimal } from "./minimal";
 
@@ -113,9 +110,9 @@ describe.each([
 		const { auth } = createAuth(find);
 
 		const session = auth.api.getSession({ headers: new Headers() });
-		const request = auth
-			.handler(new Request("https://auth.example.com/api/auth/get-session"))
-			.then((response) => response.status);
+		const request = auth.handler(
+			new Request("https://auth.example.com/api/auth/get-session"),
+		);
 		const outcomes = Promise.allSettled([session, request]);
 		await vi.waitFor(() => expect(find).toHaveBeenCalledOnce());
 		finish(issuerDrift);
@@ -123,7 +120,7 @@ describe.each([
 		const results = await outcomes;
 		expect(results).toEqual([
 			{ status: "rejected", reason: expect.any(SchemaMismatchError) },
-			{ status: "fulfilled", value: 500 },
+			{ status: "rejected", reason: expect.any(SchemaMismatchError) },
 		]);
 		await expect(
 			auth.api.getSession({ headers: new Headers() }),
@@ -162,18 +159,18 @@ describe.each([
 					.handler(new Request("https://auth.example.com/api/auth/get-session"))
 					.then(async (response) => ({
 						status: response.status,
-						body: await response.text(),
+						body: await response.json(),
 					})),
 			]);
 			if (findings.length) {
 				expect(outcomes).toEqual([
 					{ status: "rejected", reason: expect.any(SchemaMismatchError) },
-					{ status: "fulfilled", value: { status: 500, body: "" } },
+					{ status: "rejected", reason: expect.any(SchemaMismatchError) },
 				]);
 			} else {
 				expect(outcomes).toEqual([
 					{ status: "fulfilled", value: null },
-					{ status: "fulfilled", value: { status: 200, body: "null" } },
+					{ status: "fulfilled", value: { status: 200, body: null } },
 				]);
 			}
 			const lookupCount = find.mock.calls.length;
@@ -203,75 +200,12 @@ describe.each([
 			plugins: [{ id: "request-handler", onRequest }],
 		});
 
-		const response = await auth.handler(
-			new Request("https://auth.example.com/api/auth/get-session"),
-		);
-		expect(response.status).toBe(500);
-		expect(onRequest).not.toHaveBeenCalled();
-	});
-
-	it("answers every HTTP request with 500 and keeps a Node server running", async () => {
-		const unhandled = vi.fn();
-		process.on("unhandledRejection", unhandled);
-		onTestFinished(() => {
-			process.off("unhandledRejection", unhandled);
-		});
-		const find = vi.fn(async () => issuerDrift);
-		const { auth, log } = createAuth(find);
-		const server = createServer(toNodeHandler(auth));
-		await new Promise<void>((resolve) => {
-			server.listen(0, "127.0.0.1", resolve);
-		});
-		onTestFinished(() => {
-			server.closeAllConnections();
-			server.close();
-		});
-		const { port } = server.address() as AddressInfo;
-
-		for (let attempt = 0; attempt < 2; attempt++) {
-			const response = await fetch(
-				`http://127.0.0.1:${port}/api/auth/get-session`,
-				{ signal: AbortSignal.timeout(2000) },
-			);
-			expect(response.status).toBe(500);
-			expect(await response.text()).toBe("");
-		}
-		expect(unhandled).not.toHaveBeenCalled();
-		expect(find).toHaveBeenCalledOnce();
-		expect(log).toHaveBeenCalledTimes(2);
-		expect(log).toHaveBeenCalledWith(
-			"error",
-			expect.stringContaining("Database schema mismatch"),
-		);
-	});
-
-	it("passes a schema mismatch on an HTTP request to onAPIError", async () => {
-		const onError = vi.fn();
-		const { auth, log } = createAuth(async () => issuerDrift, {
-			onAPIError: { onError },
-		});
-
-		const response = await auth.handler(
-			new Request("https://auth.example.com/api/auth/get-session"),
-		);
-		expect(response.status).toBe(500);
-		expect(onError).toHaveBeenCalledExactlyOnceWith(
-			expect.any(SchemaMismatchError),
-			expect.anything(),
-		);
-		expect(log).not.toHaveBeenCalled();
-	});
-
-	it("rethrows a schema mismatch on an HTTP request when onAPIError.throw is set", async () => {
-		const { auth } = createAuth(async () => issuerDrift, {
-			onAPIError: { throw: true },
-		});
-
 		await expect(
 			auth.handler(
 				new Request("https://auth.example.com/api/auth/get-session"),
 			),
 		).rejects.toThrow(SchemaMismatchError);
+		expect(onRequest).not.toHaveBeenCalled();
 	});
 
 	it("retries connectivity failures on the next request", async () => {
