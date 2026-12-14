@@ -39,7 +39,8 @@ export const de: TranslationDictionary = {
 	INVALID_TOKEN: "Ungültiges Token",
 	INVALID_USER: "Ungültiger Benutzer",
 	INVALID_USERNAME: "Benutzername ist ungültig",
-	INVALID_USERNAME_OR_PASSWORD: "Ungültiger Benutzername oder Passwort",
+	INVALID_USERNAME_OR_PASSWORD:
+		"Ungültiger Benutzername oder ungültiges Passwort",
 	LINKED_ACCOUNT_ALREADY_EXISTS: "Verknüpftes Konto existiert bereits",
 	METHOD_NOT_ALLOWED_DEFER_SESSION_REQUIRED:
 		"POST-Methode erfordert, dass deferSessionRefresh in der Sitzungskonfiguration aktiviert ist",
@@ -63,7 +64,7 @@ export const de: TranslationDictionary = {
 	USER_EMAIL_NOT_FOUND: "Benutzer-E-Mail nicht gefunden",
 	USER_NOT_FOUND: "Benutzer nicht gefunden",
 	USERNAME_IS_ALREADY_TAKEN:
-		"Benutzername ist bereits vergeben. Bitte versuche einen anderen.",
+		"Benutzername ist bereits vergeben. Bitte versuchen Sie es mit einem anderen.",
 	USERNAME_TOO_LONG: "Benutzername ist zu lang",
 	USERNAME_TOO_SHORT: "Benutzername ist zu kurz",
 	VALIDATION_ERROR: "Validierungsfehler",

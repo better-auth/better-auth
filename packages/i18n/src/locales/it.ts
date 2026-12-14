@@ -26,7 +26,7 @@ export const it: TranslationDictionary = {
 	FIELD_NOT_ALLOWED: "Campo non consentito da impostare",
 	ID_TOKEN_NOT_SUPPORTED: "id_token non supportato",
 	INVALID_CALLBACK_URL: "callbackURL non valido",
-	INVALID_DISPLAY_USERNAME: "Il nome visualizzato non è valido",
+	INVALID_DISPLAY_USERNAME: "Il nome utente visualizzato non è valido",
 	INVALID_EMAIL: "Indirizzo e-mail non valido",
 	INVALID_EMAIL_OR_PASSWORD: "Indirizzo e-mail o password non validi",
 	INVALID_ERROR_CALLBACK_URL: "errorCallbackURL non valido",
