@@ -357,38 +357,6 @@ export const createInternalAdapter = (
 		return readCachedSession(token);
 	}
 
-	/**
-	 * Resolves a cached session lookup for `findSession` and `findSessions`.
-	 * Returns `"database"` when only the database can serve the token.
-	 */
-	async function lookupCachedSession(
-		token: string,
-	): Promise<CachedSession | "database" | null> {
-		if (!secondaryStorage) return "database";
-		if (isReservedSessionStorageKey(token)) return null;
-		const raw = await secondaryStorage.get(token);
-		// A tombstone prevents fallback to a revoked session in the database.
-		if (!raw) {
-			return databaseSessionFallbackEnabled &&
-				!(await secondaryStorage.get(tombstoneKey(token)))
-				? "database"
-				: null;
-		}
-		const cached = await parseCachedSession(raw, token);
-		if (!cached) return null;
-		const expiresAt = new Date(cached.session.expiresAt);
-		const active = getSessionTTLSeconds(expiresAt) > 0;
-		if (
-			!Number.isFinite(expiresAt.getTime()) ||
-			(!active && !databaseSessionFallbackEnabled) ||
-			(await isRevokedSession(cached))
-		) {
-			return null;
-		}
-		if (!active) return "database";
-		return { ...cached, session: { ...cached.session, expiresAt } };
-	}
-
 	async function writeCachedSession(cached: CachedSession, index = false) {
 		if (!secondaryStorage) return false;
 		const { session } = cached;
@@ -1324,25 +1292,49 @@ export const createInternalAdapter = (
 			user: User & Record<string, any>;
 		} | null> => {
 			if (secondaryStorage) {
-				const cached = await lookupCachedSession(token);
-				if (!cached) return null;
-				if (cached !== "database") {
-					const user = cached.user ?? (await findUser(cached.session.userId));
-					if (!user) return null;
-					const parsedSession = parseSessionOutput(ctx.options, {
-						...cached.session,
-						createdAt: new Date(cached.session.createdAt),
-						updatedAt: new Date(cached.session.updatedAt),
-					});
-					const parsedUser = parseUserOutput(ctx.options, {
-						...user,
-						createdAt: new Date(user.createdAt),
-						updatedAt: new Date(user.updatedAt),
-					});
-					return {
-						session: parsedSession,
-						user: parsedUser,
-					};
+				if (isReservedSessionStorageKey(token)) return null;
+				const sessionStringified = await secondaryStorage.get(token);
+				// When preserveSessionInDatabase is enabled, revoked sessions
+				// remain in the database for audit purposes. Skip the database
+				// fallback to prevent those revoked sessions from being restored.
+				if (
+					!sessionStringified &&
+					(!databaseSessionFallbackEnabled ||
+						(await secondaryStorage.get(tombstoneKey(token))))
+				) {
+					return null;
+				}
+				if (sessionStringified) {
+					const s = await parseCachedSession(sessionStringified, token);
+					if (!s) return null;
+					const expiresAt = new Date(s.session.expiresAt);
+					const active = getSessionTTLSeconds(expiresAt) > 0;
+					if (
+						!Number.isFinite(expiresAt.getTime()) ||
+						(!active && !databaseSessionFallbackEnabled) ||
+						(await isRevokedSession(s))
+					) {
+						return null;
+					}
+					if (active) {
+						const user = s.user ?? (await findUser(s.session.userId));
+						if (!user) return null;
+						const parsedSession = parseSessionOutput(ctx.options, {
+							...s.session,
+							expiresAt,
+							createdAt: new Date(s.session.createdAt),
+							updatedAt: new Date(s.session.updatedAt),
+						});
+						const parsedUser = parseUserOutput(ctx.options, {
+							...user,
+							createdAt: new Date(user.createdAt),
+							updatedAt: new Date(user.updatedAt),
+						});
+						return {
+							session: parsedSession,
+							user: parsedUser,
+						};
+					}
 				}
 			}
 
@@ -1391,29 +1383,64 @@ export const createInternalAdapter = (
 				string,
 				{ session: Session; user: User }
 			>();
-			const databaseTokens: string[] = secondaryStorage ? [] : uniqueTokens;
+			const missingTokens: string[] = [];
+			const cachedSessions: {
+				token: string;
+				session: Session;
+				user: User | null;
+			}[] = [];
 			if (secondaryStorage) {
-				const cachedSessions: [string, CachedSession][] = [];
-				// Read every cached entry before any user lookup.
 				for (const token of uniqueTokens) {
-					const cached = await lookupCachedSession(token);
-					if (cached === "database") databaseTokens.push(token);
-					else if (cached) cachedSessions.push([token, cached]);
-				}
-				for (const [token, cached] of cachedSessions) {
-					const user = cached.user ?? (await findUser(cached.session.userId));
-					if (!user) continue;
-					sessionsByToken.set(token, {
-						session: cached.session,
-						user: {
-							...user,
-							createdAt: new Date(user.createdAt),
-							updatedAt: new Date(user.updatedAt),
+					if (isReservedSessionStorageKey(token)) continue;
+					const raw = await secondaryStorage.get(token);
+					if (!raw) {
+						if (
+							databaseSessionFallbackEnabled &&
+							!(await secondaryStorage.get(tombstoneKey(token)))
+						) {
+							missingTokens.push(token);
+						}
+						continue;
+					}
+					const cached = await parseCachedSession(raw, token);
+					if (!cached) continue;
+					const expiresAt = new Date(cached.session.expiresAt);
+					const active = getSessionTTLSeconds(expiresAt) > 0;
+					if (
+						!Number.isFinite(expiresAt.getTime()) ||
+						(!active && !databaseSessionFallbackEnabled) ||
+						(await isRevokedSession(cached))
+					) {
+						continue;
+					}
+					if (!active) {
+						missingTokens.push(token);
+						continue;
+					}
+					cachedSessions.push({
+						token,
+						session: {
+							...cached.session,
+							expiresAt,
 						},
+						user: cached.user,
 					});
 				}
 			}
+			for (const cached of cachedSessions) {
+				const user = cached.user ?? (await findUser(cached.session.userId));
+				if (!user) continue;
+				sessionsByToken.set(cached.token, {
+					session: cached.session,
+					user: {
+						...user,
+						createdAt: new Date(user.createdAt),
+						updatedAt: new Date(user.updatedAt),
+					},
+				});
+			}
 
+			const databaseTokens = secondaryStorage ? missingTokens : uniqueTokens;
 			if (
 				databaseTokens.length > 0 &&
 				(!secondaryStorage || databaseSessionFallbackEnabled)
