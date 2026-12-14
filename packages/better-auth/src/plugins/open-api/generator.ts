@@ -108,7 +108,8 @@ function getOpenApiTypeFromZodType(zodType: z.ZodType<unknown>) {
 }
 
 export type FieldSchema = {
-	type: DBFieldType | "array";
+	/** Omitted for `json` fields, which accept any JSON value. */
+	type?: DBFieldType | "array" | undefined;
 	/** Element schema for `type: "array"` (JSON Schema / OpenAPI array shape). */
 	items?: { type: string };
 	/** Allowed values of an enum field. */
@@ -127,7 +128,8 @@ export type OpenAPIModelSchema = {
 function getFieldSchema(field: DBFieldAttribute) {
 	// Array DB field types ("string[]"/"number[]") map to a JSON Schema array,
 	// and the enum form (a list of literals) to a string `enum`: neither type
-	// value is a valid OpenAPI type keyword.
+	// value is a valid OpenAPI type keyword. `json` fields accept any JSON
+	// value, so they get an empty schema (as in `dbFieldToRequestBodyProperty`).
 	const arrayMatch =
 		typeof field.type === "string"
 			? /^(string|number)\[\]$/.exec(field.type)
@@ -136,10 +138,12 @@ function getFieldSchema(field: DBFieldAttribute) {
 		? { type: "string", enum: [...field.type] }
 		: arrayMatch
 			? { type: "array", items: { type: arrayMatch[1]! } }
-			: {
-					type: field.type === "date" ? "string" : field.type,
-					...(field.type === "date" && { format: "date-time" }),
-				};
+			: field.type === "json"
+				? {}
+				: {
+						type: field.type === "date" ? "string" : field.type,
+						...(field.type === "date" && { format: "date-time" }),
+					};
 
 	if (field.defaultValue !== undefined) {
 		if (typeof field.defaultValue !== "function") {
