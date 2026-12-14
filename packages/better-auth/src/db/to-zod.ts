@@ -48,8 +48,6 @@ export function toZodSchema<
 
 		if (field?.required === false) {
 			schema = schema.nullish();
-		} else if (isClientSide && field?.defaultValue !== undefined) {
-			schema = schema.optional();
 		}
 		if (!isClientSide && field?.returned === false) {
 			return acc;
@@ -82,11 +80,7 @@ export type FieldAttributeToSchema<
 	// if it's client side, then field attributes of `input` that are false should be removed
 	isClientSide extends boolean = false,
 > = Field extends DBFieldAttribute
-	? GetSchemaForSide<
-			isClientSide,
-			Field,
-			GetRequired<Field, GetType<Field>, isClientSide>
-		>
+	? GetSchemaForSide<isClientSide, Field, GetRequired<Field, GetType<Field>>>
 	: Record<string, never>;
 
 type GetType<F extends DBFieldAttribute> = F extends {
@@ -104,16 +98,9 @@ type GetType<F extends DBFieldAttribute> = F extends {
 type GetRequired<
 	F extends DBFieldAttribute,
 	Schema extends z.core.SomeType,
-	IsClientSide extends boolean = false,
 > = F extends { required: false }
 	? z.ZodOptional<z.ZodNullable<Schema>>
-	: IsClientSide extends true
-		? F extends { defaultValue: infer D }
-			? undefined extends D
-				? Schema
-				: z.ZodOptional<Schema>
-			: Schema
-		: Schema;
+	: Schema;
 
 type GetSchemaForSide<
 	isClientSide extends boolean,
