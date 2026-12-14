@@ -2,6 +2,4 @@
 "@better-auth/oauth-provider": patch
 ---
 
-New pairwise OAuth clients and changes to their redirect URIs now require a non-loopback host. Existing clients with a host keep their subjects across the upgrade, including loopback clients whose redirect URIs stay unchanged.
-
-If the first redirect URI has no host, choose one non-loopback hostname and port before upgrading. Replace the entire redirect list with HTTPS URLs that use that hostname and port. Otherwise, token issuance and UserInfo requests that need a pairwise subject fail. The new host changes each user's `sub`, so migrate the client's account mappings as well.
+Pairwise OAuth client registrations and redirect or subject updates now reject redirect URIs with an empty or loopback host. Existing pairwise clients with non-empty hosts keep their existing subjects unchanged; existing pairwise clients whose first redirect URI has no host now fail when subjects are derived and must use a redirect URI with a host.
