@@ -199,9 +199,11 @@ To add or register a passkey make sure a user is authenticated and then call the
   Setting `throw: true` in the fetch options has no effect for the register and sign-in passkey responses — they will always return a data object containing the error object.
 </Callout>
 
-Use `authClient.passkey.addPasskey({ label: "Work laptop" })` to name a device in your app. The account name defaults to the user's email or user ID. For passkey-first registration, it comes from `registration.resolveUser`.
+Use `authClient.passkey.addPasskey({ label: "Work laptop" })` to name a device in your app without changing the account name in the password manager.
 
-If you pass only `name`, the authenticator and your app both use it. If you omit both options, the passkey has no stored name unless `registration.afterVerification` supplies one.
+To set the account name, pass `name`. If you omit it, Better Auth uses the signed-in user's email, falling back to their user ID. For registration without a session, it uses the `name` returned by `registration.resolveUser`.
+
+If you pass only `name`, it also becomes the passkey label. If you omit both options, the passkey has no stored label unless `registration.afterVerification` supplies one.
 
 ### Handle passkey errors
 
