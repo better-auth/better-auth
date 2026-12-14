@@ -28,7 +28,7 @@ const DEFAULT_GRANT_TYPES = [
 	"refresh_token",
 ] as const satisfies BuiltInGrantType[];
 
-export const BUILT_IN_CONFIDENTIAL_AUTH_METHODS = [
+const BUILT_IN_CONFIDENTIAL_AUTH_METHODS = [
 	"client_secret_basic",
 	"client_secret_post",
 	"private_key_jwt",
