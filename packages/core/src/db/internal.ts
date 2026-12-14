@@ -1,8 +1,4 @@
 export {
-	hasActiveTransaction,
-	runWithDeferredAfterTransactionHooks,
-} from "../context/transaction";
-export {
 	encodeDeterministicId,
 	encodeDeterministicIdCandidates,
 } from "./adapter/get-id-field";

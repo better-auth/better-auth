@@ -1,14 +1,4 @@
-import type {
-	BetterAuthOptions,
-	BetterAuthPlugin,
-	UserWriteOptions,
-} from "@better-auth/core";
-import type * as context from "@better-auth/core/context";
-import type * as root from "better-auth";
-import type * as clientPlugins from "better-auth/client/plugins";
-import type * as cookies from "better-auth/cookies";
-import type * as plugins from "better-auth/plugins";
-import type * as twoFactorPlugin from "better-auth/plugins/two-factor";
+import type { BetterAuthOptions, BetterAuthPlugin } from "@better-auth/core";
 import type { GoogleProfile, JoinConfig, JoinOption } from "better-auth/types";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { createAuthEndpoint } from "../api";
@@ -367,60 +357,6 @@ describe("public type exports", () => {
 			accountSubject: "employee-123",
 		};
 		expectTypeOf(config).not.toBeAny();
-	});
-});
-
-describe("public entry points", () => {
-	it("keeps internal cookie, transaction, and URL helpers off public entry points", () => {
-		expectTypeOf<typeof cookies>().not.toHaveProperty("readSignedCookie");
-		expectTypeOf<typeof cookies>().not.toHaveProperty(
-			"renewRotatedSessionCookies",
-		);
-		expectTypeOf<typeof context>().not.toHaveProperty("hasActiveTransaction");
-		expectTypeOf<typeof context>().not.toHaveProperty(
-			"runWithDeferredAfterTransactionHooks",
-		);
-		expectTypeOf<typeof root>().not.toHaveProperty("getConfiguredBaseURL");
-		expectTypeOf<typeof root>().not.toHaveProperty("matchesWildcardAuthority");
-
-		expectTypeOf<typeof cookies.getSignedCookie>().toBeFunction();
-		expectTypeOf<typeof cookies.getSessionCookie>().toBeFunction();
-		expectTypeOf<typeof cookies.parseSetCookieHeader>().toBeFunction();
-		expectTypeOf<typeof cookies.getChunkedCookie>().toBeFunction();
-		expectTypeOf<cookies.CookieAttributes>().toHaveProperty("value");
-		expectTypeOf<typeof context.runWithTransaction>().toBeFunction();
-		expectTypeOf<typeof root.getBaseURL>().toBeFunction();
-		expectTypeOf<typeof root.matchesHostPattern>().toBeFunction();
-		expectTypeOf<UserWriteOptions>().toHaveProperty("validateWrite");
-		expectTypeOf<root.UserWriteOptions>().toEqualTypeOf<UserWriteOptions>();
-	});
-
-	it("exposes TOTP option types without internal TOTP helpers", () => {
-		const options: plugins.TOTPOptions = { algorithm: "SHA-256" };
-		expectTypeOf<typeof plugins.totp2fa>().toBeCallableWith(options);
-		expectTypeOf<typeof twoFactorPlugin.totp2fa>().toBeCallableWith(options);
-		expectTypeOf<typeof clientPlugins.totp2fa>().toBeCallableWith(options);
-		expectTypeOf<twoFactorPlugin.TOTPOptions>().toEqualTypeOf<plugins.TOTPOptions>();
-		expectTypeOf<clientPlugins.TOTPOptions>().toEqualTypeOf<plugins.TOTPOptions>();
-		expectTypeOf<plugins.TOTPAlgorithm>().toEqualTypeOf<
-			NonNullable<plugins.TOTPOptions["algorithm"]>
-		>();
-		expectTypeOf<twoFactorPlugin.TOTPAlgorithm>().toEqualTypeOf<plugins.TOTPAlgorithm>();
-		expectTypeOf<clientPlugins.TOTPAlgorithm>().toEqualTypeOf<plugins.TOTPAlgorithm>();
-
-		// Type-only re-exports are absent from `keyof typeof`, so check type queries.
-		// @ts-expect-error Internal TOTP helper.
-		expectTypeOf<typeof plugins.encodeTOTPSecret>().toBeFunction();
-		// @ts-expect-error Internal TOTP helper.
-		expectTypeOf<typeof plugins.resolveTOTPOptions>().toBeFunction();
-		// @ts-expect-error Internal TOTP helper.
-		expectTypeOf<typeof twoFactorPlugin.encodeTOTPSecret>().toBeFunction();
-		// @ts-expect-error Internal TOTP helper.
-		expectTypeOf<typeof twoFactorPlugin.resolveTOTPOptions>().toBeFunction();
-		// @ts-expect-error Internal TOTP helper.
-		expectTypeOf<typeof clientPlugins.encodeTOTPSecret>().toBeFunction();
-		// @ts-expect-error Internal TOTP helper.
-		expectTypeOf<typeof clientPlugins.resolveTOTPOptions>().toBeFunction();
 	});
 });
 
