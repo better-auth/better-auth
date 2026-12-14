@@ -352,6 +352,7 @@ async function loadJwks(
 function getJwksCacheKey(client: SchemaClient<Scope[]>): string {
 	return `${client.clientDiscoveryId ?? "managed"}:${client.jwksUri ?? ""}`;
 }
+const ALGORITHMS_LIST: string[] = [...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS];
 
 // RFC 7519 §4.1.4 allows leeway "usually no more than a few minutes". Raising
 // this cap later is compatible; lowering it would not be.
@@ -914,10 +915,7 @@ export async function verifyClientAssertion(
 			error: "invalid_client",
 		});
 	}
-	const algorithms: string[] = opts.assertionSigningAlgorithms ?? [
-		...PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
-	];
-	if (!header.alg || !algorithms.includes(header.alg)) {
+	if (!header.alg || !ALGORITHMS_LIST.includes(header.alg)) {
 		throw new APIError("BAD_REQUEST", {
 			error_description: `unsupported assertion signing algorithm: ${header.alg}`,
 			error: "invalid_client",
@@ -986,7 +984,7 @@ export async function verifyClientAssertion(
 		issuer: clientId,
 		subject: clientId,
 		audience: acceptedAudiences,
-		algorithms,
+		algorithms: ALGORITHMS_LIST,
 		clockTolerance: getAssertionClockTolerance(opts),
 	};
 
@@ -1002,11 +1000,6 @@ export async function verifyClientAssertion(
 			verifyOpts,
 		));
 	} catch (verifyErr) {
-		if (verifyErr instanceof Error && verifyErr.name === "NotSupportedError") {
-			ctx.context.logger.error(
-				`oauth-provider cannot verify ${header.alg} client assertions because this runtime's WebCrypto does not implement it`,
-			);
-		}
 		// Only refetch JWKS on key-related errors (e.g., no matching key after
 		// rotation). Claim validation failures (expired, bad audience) should
 		// not trigger a refetch.

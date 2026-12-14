@@ -78,11 +78,6 @@ describe("validatePublicClientJwks", () => {
 			x: "public-x",
 			alg: "EdDSA",
 		},
-		{
-			kty: "AKP",
-			pub: "public",
-			alg: "ML-DSA-65",
-		},
 	])("accepts $alg for a compatible public $kty key", (key) => {
 		expect(validatePublicClientJwks({ keys: [key] })).toMatchObject({
 			valid: true,
@@ -123,16 +118,8 @@ describe("validatePublicClientJwks", () => {
 			jwks: { keys: [{ kty: "RSA", n: "n" }] },
 		},
 		{
-			name: "unknown key type",
-			jwks: { keys: [{ kty: "unknown", x: "public-x" }] },
-		},
-		{
-			name: "AKP key without its required alg",
-			jwks: { keys: [{ kty: "AKP", pub: "public" }] },
-		},
-		{
-			name: "AKP key with an RSA algorithm",
-			jwks: { keys: [{ kty: "AKP", alg: "RS256", pub: "public" }] },
+			name: "unsupported key type",
+			jwks: { keys: [{ kty: "AKP", alg: "ML-DSA-65", pub: "public" }] },
 		},
 		{
 			name: "symmetric RSA algorithm",
@@ -229,7 +216,7 @@ describe("validatePublicClientJwks", () => {
 		expect(
 			validatePublicClientJwks({
 				keys: [
-					{ kty: "OKP", crv: "X25519", x: "public-x" },
+					{ kty: "AKP", alg: "ML-DSA-65", pub: "public" },
 					{ kty: "OKP", crv: "Ed448", x: "public-x" },
 					rsaKey,
 				],

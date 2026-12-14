@@ -250,10 +250,6 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 		);
 	}
 
-	if (opts.assertionSigningAlgorithms?.length === 0) {
-		throw new BetterAuthError("assertionSigningAlgorithms cannot be empty");
-	}
-
 	// TODO: device_code grant also allows for refresh tokens
 	if (
 		opts.grantTypes &&
