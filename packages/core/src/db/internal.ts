@@ -16,11 +16,6 @@ export {
 export { isUniqueViolation, isValueTooLong } from "./errors";
 export { getAuthTablesWithResolvedIndexes } from "./get-tables";
 export {
-	chunkArray,
-	findAllPages,
-	isPaginationProgressError,
-} from "./paginate";
-export {
 	checksSchema,
 	createSchemaCheck,
 	invalidateSchemaChecks,

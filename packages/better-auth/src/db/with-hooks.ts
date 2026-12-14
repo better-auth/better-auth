@@ -6,7 +6,6 @@ import {
 } from "@better-auth/core/context";
 import type { BaseModelNames } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { findAllPages } from "@better-auth/core/db/internal";
 import {
 	ATTR_CONTEXT,
 	ATTR_DB_COLLECTION_NAME,
@@ -375,24 +374,11 @@ export function getWithHooks(
 			| undefined,
 	) {
 		const context = tryGetCurrentAuthEndpointContext();
-		const hasDeleteHooks = hooksEntries.some(
-			({ hooks }) =>
-				Boolean(hooks[model]?.delete?.before) ||
-				Boolean(hooks[model]?.delete?.after),
-		);
-		const entitiesToDelete = hasDeleteHooks
-			? await findAllPages<T>(
-					await getCurrentAdapter(adapter),
-					{
-						model,
-						where,
-					},
-					{
-						defaultPageSize:
-							ctx.options.advanced?.database?.defaultFindManyLimit,
-					},
-				)
-			: [];
+		const currentAdapter = await getCurrentAdapter(adapter);
+		const entitiesToDelete = await currentAdapter.findMany<T>({
+			model,
+			where,
+		});
 
 		for (const entity of entitiesToDelete) {
 			for (const { source, hooks } of hooksEntries) {
