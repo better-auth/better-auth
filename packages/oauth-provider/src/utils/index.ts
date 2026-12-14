@@ -430,6 +430,7 @@ export function assertNotTrustedClient(
 
 // RFC 6749 A.1
 const CLIENT_ID = /^[\x20-\x7E]+$/;
+export const MAX_CLIENT_ID_LENGTH = 255;
 
 /**
  * Get a client by ID, checking trusted clients first, then database
@@ -439,7 +440,13 @@ export async function getClient(
 	options: OAuthOptions<Scope[]>,
 	clientId: string,
 ) {
-	if (!CLIENT_ID.test(clientId)) return null;
+	if (
+		typeof clientId !== "string" ||
+		clientId.length === 0 ||
+		!CLIENT_ID.test(clientId)
+	) {
+		return null;
+	}
 	const trustedClientCache = getTrustedClientCache(options);
 	const trustedClient = trustedClientCache.get(clientId);
 	if (trustedClient && !trustedClient.clientDiscoveryId) {
@@ -511,6 +518,42 @@ const defaultHasher = async (value: string) => {
 };
 
 /**
+ * The client secret storage in effect, including the default when the option
+ * is unset.
+ *
+ * @internal
+ */
+export function getClientSecretStorage(opts: OAuthOptions<Scope[]>) {
+	return (
+		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed")
+	);
+}
+
+/**
+ * Whether the configured storage can return the original client secret, which
+ * HS256 ID tokens and their logout hints need when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+function isClientSecretRecoverable(opts: OAuthOptions<Scope[]>) {
+	const storageMethod = getClientSecretStorage(opts);
+	return (
+		storageMethod === "encrypted" ||
+		(typeof storageMethod === "object" && "decrypt" in storageMethod)
+	);
+}
+
+/**
+ * Whether the provider can sign ID tokens, either with the JWT plugin or with
+ * a recoverable client secret when the JWT plugin is disabled.
+ *
+ * @internal
+ */
+export function canSignIdTokens(opts: OAuthOptions<Scope[]>) {
+	return !opts.disableJwtPlugin || isClientSecretRecoverable(opts);
+}
+
+/**
  * Decrypts a storedClientSecret for signing
  *
  * @internal
@@ -545,8 +588,7 @@ async function verifyStoredClientSecret(
 	storedClientSecret: string,
 	clientSecret?: string,
 ): Promise<boolean> {
-	const storageMethod =
-		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed");
+	const storageMethod = getClientSecretStorage(opts);
 
 	if (clientSecret && opts.prefix?.clientSecret) {
 		if (!clientSecret.startsWith(opts.prefix.clientSecret)) {
@@ -617,8 +659,7 @@ export async function storeClientSecret(
 	opts: OAuthOptions<Scope[]>,
 	clientSecret: string,
 ) {
-	const storageMethod =
-		opts.storeClientSecret ?? (opts.disableJwtPlugin ? "encrypted" : "hashed");
+	const storageMethod = getClientSecretStorage(opts);
 
 	if (storageMethod === "encrypted") {
 		return await symmetricEncrypt({
@@ -1100,6 +1141,18 @@ export async function extractClientCredentials(
 				clientId: body.client_id as string | undefined,
 				expectedAudience,
 			});
+			if (typeof result.clientId !== "string" || result.clientId.length === 0) {
+				throw new APIError("BAD_REQUEST", {
+					error_description: "client assertion must identify a valid client_id",
+					error: "invalid_client",
+				});
+			}
+			if (body.client_id !== undefined && body.client_id !== result.clientId) {
+				throw new APIError("BAD_REQUEST", {
+					error_description: "client_id in body does not match assertion",
+					error: "invalid_client",
+				});
+			}
 			return {
 				kind: "pre_verified",
 				method: extensionStrategy.method,
@@ -1208,7 +1261,13 @@ function getSectorIdentifier(client: SchemaClient<Scope[]>): string {
 			"Client has no redirect URIs for sector identifier",
 		);
 	}
-	return new URL(uri).host;
+	const host = new URL(uri).host;
+	if (!host) {
+		throw new BetterAuthError(
+			"Client redirect URI has no host for sector identifier",
+		);
+	}
+	return host;
 }
 
 /**

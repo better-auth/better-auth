@@ -310,7 +310,12 @@ describe("oauthClient", async () => {
 	it("should get user's clients", async () => {
 		const clients = await authClient.oauth2.getClients();
 		expect(clients?.data?.length).toBe(3);
-		const [client, clientPublic] = clients.data ?? [];
+		const client = clients.data?.find(
+			(c) => c.client_id === oauthClient.client_id,
+		);
+		const clientPublic = clients.data?.find(
+			(c) => c.client_id === oauthPublicClient.client_id,
+		);
 		const { client_secret, ...check } = client ?? {};
 		const { client_secret: _clientSecret, ...expected } = oauthClient;
 		expect(client_secret).toBeUndefined();
@@ -602,6 +607,148 @@ describe("oauthClient - trusted clients", async () => {
 			expect(await response.json(), path).toMatchObject({
 				error: "invalid_client",
 			});
+		}
+	});
+});
+
+describe("oauthClient - list beyond defaultFindManyLimit", () => {
+	const redirectUri = "https://rp.example.com/callback";
+
+	it("returns every client owned by userId beyond defaultFindManyLimit with secrets redacted and owner isolation", async () => {
+		const { auth, client, signInWithTestUser, signInWithUser } =
+			await getTestInstance(
+				{
+					advanced: {
+						database: {
+							defaultFindManyLimit: 2,
+						},
+					},
+					plugins: [
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+						}),
+						jwt(),
+					],
+				},
+				{
+					clientOptions: {
+						plugins: [oauthProviderClient()],
+					},
+				},
+			);
+
+		const { headers } = await signInWithTestUser();
+		const createdIds: string[] = [];
+		for (let i = 0; i < 3; i++) {
+			const created = await auth.api.createOAuthClient({
+				headers,
+				body: {
+					client_name: `User Client ${i}`,
+					redirect_uris: [redirectUri],
+				},
+			});
+			expect(created.client_secret).toBeDefined();
+			createdIds.push(created.client_id);
+		}
+
+		await auth.api.signUpEmail({
+			body: {
+				email: "other-client-owner@test.com",
+				password: "password123",
+				name: "Other Client Owner",
+			},
+		});
+		const { headers: otherHeaders } = await signInWithUser(
+			"other-client-owner@test.com",
+			"password123",
+		);
+		const otherClient = await auth.api.createOAuthClient({
+			headers: otherHeaders,
+			body: {
+				client_name: "Other User Client",
+				redirect_uris: [redirectUri],
+			},
+		});
+
+		const listed = await client.oauth2.getClients({
+			fetchOptions: { headers },
+		});
+		expect(listed.error).toBeNull();
+		expect(listed.data).toHaveLength(3);
+		expect(listed.data?.map((c) => c.client_id).sort()).toEqual(
+			createdIds.sort(),
+		);
+		expect(listed.data?.map((c) => c.client_id)).not.toContain(
+			otherClient.client_id,
+		);
+		for (const item of listed.data ?? []) {
+			expect(item.client_secret).toBeUndefined();
+		}
+	});
+
+	it("returns every client owned by referenceId beyond defaultFindManyLimit with secrets redacted and owner isolation", async () => {
+		let activeReferenceId = "org-a";
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				advanced: {
+					database: {
+						defaultFindManyLimit: 2,
+					},
+				},
+				plugins: [
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						clientReference: () => activeReferenceId,
+					}),
+					jwt(),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [oauthProviderClient()],
+				},
+			},
+		);
+
+		const { headers } = await signInWithTestUser();
+		const orgAClientIds: string[] = [];
+		for (let i = 0; i < 3; i++) {
+			const created = await auth.api.createOAuthClient({
+				headers,
+				body: {
+					client_name: `Org A Client ${i}`,
+					redirect_uris: [redirectUri],
+				},
+			});
+			expect(created.client_secret).toBeDefined();
+			orgAClientIds.push(created.client_id);
+		}
+
+		activeReferenceId = "org-b";
+		const orgBClient = await auth.api.createOAuthClient({
+			headers,
+			body: {
+				client_name: "Org B Client",
+				redirect_uris: [redirectUri],
+			},
+		});
+
+		activeReferenceId = "org-a";
+		const listed = await client.oauth2.getClients({
+			fetchOptions: { headers },
+		});
+		expect(listed.error).toBeNull();
+		expect(listed.data).toHaveLength(3);
+		expect(listed.data?.map((c) => c.client_id).sort()).toEqual(
+			orgAClientIds.sort(),
+		);
+		expect(listed.data?.map((c) => c.client_id)).not.toContain(
+			orgBClient.client_id,
+		);
+		for (const item of listed.data ?? []) {
+			expect(item.client_secret).toBeUndefined();
 		}
 	});
 });

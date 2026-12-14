@@ -1201,3 +1201,139 @@ describe("open-api", async () => {
 		expect(requestBodySchema.required).not.toContain("preprocessedOptional");
 	});
 });
+
+/**
+ * @see https://www.w3.org/TR/SRI/
+ */
+describe("open-api reference HTML", () => {
+	it("pins Scalar with SRI, crossorigin, nosniff, and no executable inline script", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [openAPI({ theme: "moon", nonce: "abc123" })],
+		});
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/reference"),
+		);
+		const html = await res.text();
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+		expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(html).toContain('<meta property="csp-nonce" content="abc123" />');
+		expect(html).toContain(
+			'src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.87.1/dist/browser/standalone.js"',
+		);
+		expect(html).toContain(
+			'integrity="sha384-YfnkC9iq1snsT68j3AW/rvMG5aX/CARjtg3Tou/l5rhf1PlV3S0vObPxeocU4ksK"',
+		);
+		expect(html).toContain('crossorigin="anonymous"');
+		expect(html).toContain('nonce="abc123"');
+		expect(html).not.toMatch(
+			/<script(?![^>]*(?:\bsrc=|type="application\/json"))[^>]*>[\s\S]*?<\/script>/,
+		);
+		expect(html).toContain("data-configuration=");
+	});
+
+	it("escapes schema script content, nonce, and theme values", async () => {
+		const xssDescription = "Desc </script><script>alert(1)</script> & <!--";
+		const xssPlugin = {
+			id: "xss-description-test",
+			endpoints: {
+				testXss: createAuthEndpoint(
+					"/test/xss-desc",
+					{
+						method: "GET",
+						metadata: {
+							openapi: {
+								description: xssDescription,
+							},
+						},
+					},
+					async () => ({ ok: true }),
+				),
+			},
+		} satisfies BetterAuthPlugin;
+
+		const { auth } = await getTestInstance({
+			plugins: [
+				xssPlugin,
+				openAPI({
+					nonce: 'bad" onload="alert(1)',
+					theme: 'default"};alert(1);//' as unknown as "default",
+				}),
+			],
+		});
+
+		const res = await auth.handler(
+			new Request("http://localhost:3000/api/auth/reference"),
+		);
+		const html = await res.text();
+
+		expect(html).not.toContain("</script><script>alert(1)</script>");
+		expect(html).not.toContain('onload="alert(1)');
+		expect(html).toContain('nonce="bad&quot; onload=&quot;alert(1)"');
+
+		const match = html.match(
+			/<script\s+id="api-reference"\s+type="application\/json"\s+data-configuration="([^"]*)">([\s\S]*?)<\/script>/,
+		);
+		expect(match).not.toBeNull();
+		expect(match![1]).not.toContain('"');
+		const decodedConfig = match![1]!
+			.replace(/&quot;/g, '"')
+			.replace(/&#39;/g, "'")
+			.replace(/&lt;/g, "<")
+			.replace(/&gt;/g, ">")
+			.replace(/&amp;/g, "&");
+		const parsedConfig = JSON.parse(decodedConfig) as { theme?: string };
+		expect(parsedConfig.theme).toBe('default"};alert(1);//');
+		const parsedSchema = JSON.parse(match![2]!) as {
+			paths: Record<string, { get?: { description?: string } }>;
+		};
+		expect(parsedSchema.paths["/test/xss-desc"]?.get?.description).toBe(
+			xssDescription,
+		);
+	});
+
+	it("supports custom self-hosted scriptUrl and rejects unsafe or relative schemes", async () => {
+		const { auth: selfHostedAuth } = await getTestInstance({
+			plugins: [openAPI({ scriptUrl: "/vendor/scalar.js" })],
+		});
+		const selfHostedHtml = await (
+			await selfHostedAuth.handler(
+				new Request("http://localhost:3000/api/auth/reference"),
+			)
+		).text();
+		expect(selfHostedHtml).toContain(
+			'<script src="/vendor/scalar.js"></script>',
+		);
+		expect(selfHostedHtml).not.toContain("integrity=");
+		expect(selfHostedHtml).not.toContain("crossorigin=");
+
+		const { auth: customCdnAuth } = await getTestInstance({
+			plugins: [
+				openAPI({
+					scriptUrl: "https://cdn.example.com/scalar.js",
+				}),
+			],
+		});
+		const customCdnHtml = await (
+			await customCdnAuth.handler(
+				new Request("http://localhost:3000/api/auth/reference"),
+			)
+		).text();
+		expect(customCdnHtml).toContain(
+			'<script src="https://cdn.example.com/scalar.js"></script>',
+		);
+		expect(customCdnHtml).not.toContain("integrity=");
+
+		expect(() => openAPI({ scriptUrl: "javascript:alert(1)" })).toThrow();
+		expect(() =>
+			openAPI({ scriptUrl: "//evil.example.com/scalar.js" }),
+		).toThrow();
+		expect(() =>
+			openAPI({ scriptUrl: "/\\evil.example.com/scalar.js" }),
+		).toThrow();
+		expect(() => openAPI({ scriptUrl: "scalar.js" })).toThrow();
+		expect(() => openAPI({ scriptUrl: "" })).toThrow();
+	});
+});

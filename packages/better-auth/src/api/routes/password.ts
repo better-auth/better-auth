@@ -6,6 +6,10 @@ import * as z from "zod";
 import { assertCredentialLinkAuthority } from "../../utils/credential-link";
 import { getDate } from "../../utils/date";
 import {
+	applyGenericResponseFloor,
+	encodeCallbackURL,
+} from "../../utils/generic-response";
+import {
 	assertPasswordNotTooLong,
 	assertPasswordNotTooShort,
 	resetCredentialPassword,
@@ -104,67 +108,73 @@ export const requestPasswordReset = createAuthEndpoint(
 		}
 		assertCredentialLinkAuthority(ctx.context);
 		const { email, redirectTo } = ctx.body;
+		const callbackURL = encodeCallbackURL(
+			redirectTo,
+			"",
+			BASE_ERROR_CODES.INVALID_REDIRECT_URL,
+		);
 
-		const user = await ctx.context.internalAdapter.findUserByEmail(email, {
-			includeAccounts: true,
-		});
-		if (!user) {
-			/**
-			 * We simulate the verification token generation and the database lookup
-			 * to mitigate timing attacks.
-			 */
-			generateId(24);
-			await ctx.context.internalAdapter.findVerificationValue(
-				"dummy-verification-token",
+		return applyGenericResponseFloor(async () => {
+			const user = await ctx.context.internalAdapter.findUserByEmail(email, {
+				includeAccounts: true,
+			});
+			if (!user) {
+				/**
+				 * We simulate the verification token generation and the database lookup
+				 * to mitigate timing attacks.
+				 */
+				generateId(24);
+				await ctx.context.internalAdapter.findVerificationValue(
+					"dummy-verification-token",
+				);
+				ctx.context.logger.warn("Reset Password: User not found");
+				return ctx.json({
+					status: true,
+					message:
+						"If this email exists in our system, check your email for the reset link",
+				});
+			}
+			const defaultExpiresIn = 60 * 60 * 1;
+			const expiresAt = getDate(
+				ctx.context.options.emailAndPassword?.resetPasswordTokenExpiresIn ||
+					defaultExpiresIn,
+				"sec",
 			);
-			ctx.context.logger.warn("Reset Password: User not found");
+			const verificationToken = generateId(24);
+			const verification =
+				await ctx.context.internalAdapter.createVerificationValue({
+					value: user.user.id,
+					identifier: `reset-password:${verificationToken}`,
+					expiresAt,
+				});
+			// A vetoed token is not sent, and the response matches the one for an
+			// unknown email so it does not reveal that the account exists.
+			if (!verification) {
+				ctx.context.logger.warn(
+					"Reset Password: a verification hook vetoed the reset token",
+				);
+				return ctx.json({
+					status: true,
+					message:
+						"If this email exists in our system, check your email for the reset link",
+				});
+			}
+			const url = `${ctx.context.baseURL}/reset-password/${verificationToken}?callbackURL=${callbackURL}`;
+			await ctx.context.runInBackgroundOrAwait(
+				ctx.context.options.emailAndPassword!.sendResetPassword!(
+					{
+						user: user.user,
+						url,
+						token: verificationToken,
+					},
+					ctx.request,
+				),
+			);
 			return ctx.json({
 				status: true,
 				message:
 					"If this email exists in our system, check your email for the reset link",
 			});
-		}
-		const defaultExpiresIn = 60 * 60 * 1;
-		const expiresAt = getDate(
-			ctx.context.options.emailAndPassword.resetPasswordTokenExpiresIn ||
-				defaultExpiresIn,
-			"sec",
-		);
-		const verificationToken = generateId(24);
-		const verification =
-			await ctx.context.internalAdapter.createVerificationValue({
-				value: user.user.id,
-				identifier: `reset-password:${verificationToken}`,
-				expiresAt,
-			});
-		// A vetoed token is not sent, and the response matches the one for an
-		// unknown email so it does not reveal that the account exists.
-		if (!verification) {
-			ctx.context.logger.warn(
-				"Reset Password: a verification hook vetoed the reset token",
-			);
-			return ctx.json({
-				status: true,
-				message:
-					"If this email exists in our system, check your email for the reset link",
-			});
-		}
-		const callbackURL = redirectTo ? encodeURIComponent(redirectTo) : "";
-		const url = `${ctx.context.baseURL}/reset-password/${verificationToken}?callbackURL=${callbackURL}`;
-		await ctx.context.runInBackgroundOrAwait(
-			ctx.context.options.emailAndPassword.sendResetPassword(
-				{
-					user: user.user,
-					url,
-					token: verificationToken,
-				},
-				ctx.request,
-			),
-		);
-		return ctx.json({
-			status: true,
-			message:
-				"If this email exists in our system, check your email for the reset link",
 		});
 	},
 );

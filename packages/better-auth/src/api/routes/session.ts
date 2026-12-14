@@ -7,6 +7,7 @@ import {
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { mapConcurrent } from "@better-auth/core/utils/async";
 
 import * as z from "zod";
 import { hasServerSessionStore } from "../../context/store-capabilities";
@@ -40,6 +41,7 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			// POST only triggers a refresh, so a bodyless one must not hit the media type check.
 			disableBody: true,
 			metadata: {
+				noStore: true,
 				openapi: {
 					operationId: "getSession",
 					description: "Get the current session",
@@ -74,8 +76,6 @@ export const getSession = <Option extends BetterAuthOptions>() =>
 			session: Session<Option["session"], Option["plugins"]>;
 			user: User<Option["user"], Option["plugins"]>;
 		} | null> => {
-			ctx.setHeader("cache-control", "no-store");
-			ctx.setHeader("pragma", "no-cache");
 			// Hooks may read the session only when this request returns one.
 			ctx.context.session = null;
 
@@ -706,6 +706,7 @@ export const listSessions = <Option extends BetterAuthOptions>() =>
 			use: [freshSessionMiddleware],
 			requireHeaders: true,
 			metadata: {
+				noStore: true,
 				openapi: {
 					operationId: "listUserSessions",
 					description: "List all active sessions for the user",
@@ -743,9 +744,19 @@ export const listSessions = <Option extends BetterAuthOptions>() =>
 						Session<Option["session"], Option["plugins"]>
 					>[],
 				);
-			} catch (e: any) {
-				ctx.context.logger.error(e);
-				throw ctx.error("INTERNAL_SERVER_ERROR");
+			} catch (error) {
+				if (isAPIError(error)) {
+					throw error;
+				}
+				ctx.context.logger.error("Failed to list sessions", error);
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					{
+						message: "Internal Server Error",
+						code: "INTERNAL_SERVER_ERROR",
+					},
+					{ cause: error },
+				);
 			}
 		},
 	);
@@ -808,29 +819,36 @@ export const revokeSession = createAuthEndpoint(
 	},
 	async (ctx) => {
 		const token = ctx.body.token;
-		const session = await ctx.context.internalAdapter.findSession(token);
+		try {
+			const session = await ctx.context.internalAdapter.findSession(token);
 
-		if (session?.session.userId === ctx.context.session.user.id) {
-			try {
+			if (session?.session.userId === ctx.context.session.user.id) {
 				await ctx.context.internalAdapter.deleteSession(token);
-			} catch (error) {
-				ctx.context.logger.error(
-					error && typeof error === "object" && "name" in error
-						? (error.name as string)
-						: "",
-					error,
-				);
-				throw APIError.from("INTERNAL_SERVER_ERROR", {
+				const remaining = await ctx.context.internalAdapter.findSession(token);
+				if (remaining) {
+					return ctx.json({
+						status: false,
+					});
+				}
+			}
+		} catch (error) {
+			if (isAPIError(error)) {
+				throw error;
+			}
+			ctx.context.logger.error(
+				error && typeof error === "object" && "name" in error
+					? (error.name as string)
+					: "",
+				error,
+			);
+			throw APIError.from(
+				"INTERNAL_SERVER_ERROR",
+				{
 					message: "Internal Server Error",
 					code: "INTERNAL_SERVER_ERROR",
-				});
-			}
-			const remaining = await ctx.context.internalAdapter.findSession(token);
-			if (remaining) {
-				return ctx.json({
-					status: false,
-				});
-			}
+				},
+				{ cause: error },
+			);
 		}
 		if (token === ctx.context.session.session.token) {
 			deleteSessionCookie(ctx);
@@ -881,16 +899,23 @@ export const revokeSessions = createAuthEndpoint(
 				ctx.context.session.user.id,
 			);
 		} catch (error) {
+			if (isAPIError(error)) {
+				throw error;
+			}
 			ctx.context.logger.error(
 				error && typeof error === "object" && "name" in error
 					? (error.name as string)
 					: "",
 				error,
 			);
-			throw APIError.from("INTERNAL_SERVER_ERROR", {
-				message: "Internal Server Error",
-				code: "INTERNAL_SERVER_ERROR",
-			});
+			throw APIError.from(
+				"INTERNAL_SERVER_ERROR",
+				{
+					message: "Internal Server Error",
+					code: "INTERNAL_SERVER_ERROR",
+				},
+				{ cause: error },
+			);
 		}
 		deleteSessionCookie(ctx);
 		return ctx.json({
@@ -940,22 +965,77 @@ export const revokeOtherSessions = createAuthEndpoint(
 				code: "UNAUTHORIZED",
 			});
 		}
-		const sessions = await ctx.context.internalAdapter.listSessions(
-			session.user.id,
-		);
-		const activeSessions = sessions.filter((session) => {
-			return session.expiresAt > new Date();
-		});
-		const otherSessions = activeSessions.filter(
-			(session) => session.token !== ctx.context.session.session.token,
-		);
-		await Promise.all(
-			otherSessions.map((session) =>
-				ctx.context.internalAdapter.deleteSession(session.token),
-			),
-		);
-		return ctx.json({
-			status: true,
-		});
+		try {
+			const sessions = await ctx.context.internalAdapter.listSessions(
+				session.user.id,
+				{ onlyActiveSessions: true },
+			);
+			const now = new Date();
+			const activeSessions = sessions.filter((s) => {
+				return s.expiresAt > now;
+			});
+			const otherSessions = activeSessions.filter(
+				(s) => s.token !== ctx.context.session.session.token,
+			);
+			const deleteErrors: unknown[] = [];
+			// Serialize when secondary storage is enabled so active-session index
+			// updates do not race; otherwise bound concurrency for large session sets.
+			const concurrency = ctx.context.options.secondaryStorage ? 1 : 8;
+			await mapConcurrent(
+				otherSessions,
+				async (otherSession) => {
+					try {
+						await ctx.context.internalAdapter.deleteSession(otherSession.token);
+					} catch (error) {
+						deleteErrors.push(error);
+					}
+				},
+				{ concurrency },
+			);
+			if (deleteErrors.length > 0) {
+				if (deleteErrors.every((error) => isAPIError(error))) {
+					throw deleteErrors[0];
+				}
+				if (deleteErrors.length === 1) {
+					throw deleteErrors[0];
+				}
+				throw new AggregateError(
+					deleteErrors,
+					`Failed to revoke ${deleteErrors.length} sessions`,
+				);
+			}
+			if (otherSessions.length > 0) {
+				const remainingSessions =
+					await ctx.context.internalAdapter.listSessions(session.user.id, {
+						onlyActiveSessions: true,
+					});
+				const checkTime = new Date();
+				const targetedTokens = new Set(otherSessions.map((s) => s.token));
+				const stillActive = remainingSessions.some(
+					(s) => s.expiresAt > checkTime && targetedTokens.has(s.token),
+				);
+				if (stillActive) {
+					return ctx.json({
+						status: false,
+					});
+				}
+			}
+			return ctx.json({
+				status: true,
+			});
+		} catch (error) {
+			if (isAPIError(error)) {
+				throw error;
+			}
+			ctx.context.logger.error("Failed to revoke other sessions", error);
+			throw APIError.from(
+				"INTERNAL_SERVER_ERROR",
+				{
+					message: "Internal Server Error",
+					code: "INTERNAL_SERVER_ERROR",
+				},
+				{ cause: error },
+			);
+		}
 	},
 );

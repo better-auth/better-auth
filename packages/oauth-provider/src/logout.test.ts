@@ -161,7 +161,7 @@ describe("oauth logout", async () => {
 		expect(confirmation.response.status).toBe(200);
 		expect(confirmation.response.headers.get("cache-control")).toBe("no-store");
 		expect(confirmation.response.headers.get("content-security-policy")).toBe(
-			"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+			"default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
 		);
 		expect(confirmation.body).toContain("Confirm logout");
 		const completed = await requestConfirmation({
@@ -506,6 +506,10 @@ describe("oauth logout", async () => {
 		expect(confirmation.response.status).toBe(200);
 		expect(confirmation.response.headers.get("location")).toBeNull();
 		expect(confirmation.body).toContain("data-oidc-logout-confirmation");
+		// form-action would also govern the redirect below and block it.
+		expect(
+			confirmation.response.headers.get("content-security-policy"),
+		).not.toContain("form-action");
 
 		const completed = await requestConfirmation({ accept: "text/html" });
 		expect(completed.response.status).toBe(302);
@@ -597,6 +601,32 @@ describe("oauth logout", async () => {
 		expect(result.body).toContain("data-oidc-logout-confirmation");
 		expect(result.body).not.toContain("evil.example");
 		expect(await auth.api.getSession({ headers })).not.toBeNull();
+	});
+
+	/**
+	 * @see https://openid.net/specs/openid-connect-rpinitiated-1_0.html#ValidationAndErrorHandling
+	 */
+	it("does not redirect after confirming an invalid hint for an identified client", async () => {
+		const redirectClient = await createLogoutRedirectClient();
+		const confirmation = await requestEndSession({
+			query: {
+				id_token_hint: "not-a-jwt",
+				client_id: redirectClient.client_id,
+				post_logout_redirect_uri: logoutRedirectUri,
+				state: "invalid-hint-state",
+			},
+			accept: "text/html",
+		});
+		captureResponseCookies(confirmation.response);
+		expect(confirmation.response.status).toBe(200);
+		expect(confirmation.body).toContain("data-oidc-logout-confirmation");
+
+		const completed = await requestConfirmation({ accept: "text/html" });
+		expect(completed.response.status).toBe(200);
+		expect(completed.response.headers.get("location")).toBeNull();
+		expect(completed.body).toContain('data-oidc-logout-state="logged-out"');
+		expect(completed.body).not.toContain("invalid-hint-state");
+		expect(await auth.api.getSession({ headers })).toBeNull();
 	});
 
 	/**

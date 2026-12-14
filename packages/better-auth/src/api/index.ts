@@ -15,9 +15,10 @@ import {
 } from "@better-auth/core/instrumentation";
 import { normalizePathname } from "@better-auth/core/utils/url";
 import type { Endpoint, Middleware } from "better-call";
-import { createRouter } from "better-call";
+import { createRouter, toResponse } from "better-call";
 import type { OverrideMerge, UnionToIntersection } from "../types";
 import { isAPIError } from "../utils/is-api-error";
+import { mergeAPIErrorHeaders } from "./dispatch";
 import { originCheckMiddleware } from "./middlewares";
 import { onRequestRateLimit } from "./rate-limiter";
 import {
@@ -279,7 +280,7 @@ export const router = <Option extends BetterAuthOptions>(
 	const { api, middlewares } = getEndpoints(ctx, options);
 	const basePath = new URL(ctx.baseURL).pathname;
 
-	const onError = async (e: unknown) => {
+	const reportError = async (e: unknown) => {
 		if (isAPIError(e) && e.status === "FOUND") {
 			return;
 		}
@@ -335,6 +336,20 @@ export const router = <Option extends BetterAuthOptions>(
 		}
 	};
 
+	// Answer every error here. Otherwise better-call's fallback also prints
+	// unexpected errors with console.error, bypassing the logger and onAPIError.
+	const onError = async (e: unknown): Promise<Response> => {
+		await reportError(e);
+		if (isAPIError(e)) {
+			const headers = mergeAPIErrorHeaders(e);
+			return toResponse(e, headers ? { headers } : undefined);
+		}
+		return new Response(null, {
+			status: 500,
+			statusText: "Internal Server Error",
+		});
+	};
+
 	return createRouter(api, {
 		routerContext: ctx,
 		openapi: {
@@ -359,19 +374,7 @@ export const router = <Option extends BetterAuthOptions>(
 			}
 
 			const pendingSchemaCheck = ctx.checkSchema?.();
-			if (pendingSchemaCheck) {
-				try {
-					await pendingSchemaCheck;
-				} catch (error) {
-					// The router reports only endpoint errors, and a rejected handler
-					// ends a plain Node server, so fail this request on its own.
-					await onError(error);
-					return new Response(null, {
-						status: 500,
-						statusText: "Internal Server Error",
-					});
-				}
-			}
+			if (pendingSchemaCheck) await pendingSchemaCheck;
 
 			let currentRequest = req;
 
@@ -438,6 +441,7 @@ export { generateGenericState, parseGenericState } from "../state";
 export { isAPIError } from "../utils/is-api-error";
 export { type DispatchContext, dispatchAuthEndpoint } from "./dispatch";
 export * from "./middlewares";
+export { onRequestRateLimit } from "./rate-limiter";
 export * from "./routes";
 export { addOAuthServerContext, getOAuthState } from "./state/oauth";
 export { markSessionOutsideStore } from "./state/session-source";

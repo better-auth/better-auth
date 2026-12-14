@@ -1,5 +1,12 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
+import {
+	chunkArray,
+	findAllPages,
+	isPaginationProgressError,
+} from "@better-auth/core/db/internal";
+import { mapConcurrent } from "@better-auth/core/utils/async";
 import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import {
 	classifyHost,
@@ -20,6 +27,7 @@ import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import {
 	decryptStoredClientSecret,
 	getClient,
+	getClientSecretStorage,
 	getJwksSource,
 	getJwtPlugin,
 	isRedirectUriTransportAllowed,
@@ -40,6 +48,7 @@ const LOGOUT_TOKEN_LIFETIME_SECONDS = 120;
 const BACKCHANNEL_DISPATCH_TIMEOUT_MS = 5_000;
 
 const BACKCHANNEL_DNS_CONCURRENCY = 16;
+const BACKCHANNEL_DELIVERY_CONCURRENCY = 16;
 let activeDnsLookups = 0;
 const dnsWaiters: Array<() => void> = [];
 
@@ -250,19 +259,31 @@ async function prepareBackchannelLogoutPlan(
 	if (!userId) return null;
 
 	const logger = ctx.context.logger;
+	const defaultPageSize =
+		ctx.context.options.advanced?.database?.defaultFindManyLimit;
 	try {
 		const adapter = await getCurrentAdapter(ctx.context.adapter);
 		const where = [{ field: "sessionId", value: sessionId }];
 
 		const [accessTokens, refreshTokens] = await Promise.all([
-			adapter.findMany<TokenRow>({
-				model: "oauthAccessToken",
-				where,
-			}),
-			adapter.findMany<TokenRow>({
-				model: "oauthRefreshToken",
-				where,
-			}),
+			findAllPages<TokenRow>(
+				adapter,
+				{
+					model: "oauthAccessToken",
+					where,
+					select: ["id", "clientId", "scopes", "revoked"],
+				},
+				{ defaultPageSize },
+			),
+			findAllPages<TokenRow>(
+				adapter,
+				{
+					model: "oauthRefreshToken",
+					where,
+					select: ["id", "clientId", "scopes", "revoked"],
+				},
+				{ defaultPageSize },
+			),
 		]);
 
 		const affectedClientIds = new Set<string>();
@@ -270,16 +291,24 @@ async function prepareBackchannelLogoutPlan(
 		for (const t of refreshTokens) affectedClientIds.add(t.clientId);
 		if (affectedClientIds.size === 0) return null;
 
-		const clients = await adapter.findMany<SchemaClient<Scope[]>>({
-			model: "oauthClient",
-			where: [
+		const clients: SchemaClient<Scope[]>[] = [];
+		for (const clientIdChunk of chunkArray(Array.from(affectedClientIds))) {
+			const chunkClients = await findAllPages<SchemaClient<Scope[]>>(
+				adapter,
 				{
-					field: "clientId",
-					operator: "in",
-					value: Array.from(affectedClientIds),
+					model: "oauthClient",
+					where: [
+						{
+							field: "clientId",
+							operator: "in",
+							value: clientIdChunk,
+						},
+					],
 				},
-			],
-		});
+				{ defaultPageSize },
+			);
+			clients.push(...chunkClients);
+		}
 
 		// Access tokens are always revoked (OP hardening). Refresh tokens follow
 		// §2.7: revoke unless `offline_access` was granted. The non-offline_access
@@ -325,7 +354,39 @@ async function prepareBackchannelLogoutPlan(
 		};
 	} catch (error) {
 		logger.error("back-channel logout planning failed", error);
+		if (isPaginationProgressError(error)) {
+			throw error;
+		}
 		return null;
+	}
+}
+
+async function revokeTokenRows(
+	adapter: Pick<DBAdapter, "updateMany">,
+	model: "oauthAccessToken" | "oauthRefreshToken",
+	ids: readonly string[],
+	revokedAt: Date,
+): Promise<void> {
+	const errors: unknown[] = [];
+	for (const idChunk of chunkArray(ids)) {
+		try {
+			await adapter.updateMany({
+				model,
+				where: [{ field: "id", operator: "in", value: idChunk }],
+				update: { revoked: revokedAt },
+			});
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		throw new AggregateError(
+			errors,
+			`Failed to revoke ${errors.length} ${model} batches`,
+		);
 	}
 }
 
@@ -342,18 +403,20 @@ async function applyBackchannelLogoutPlan(
 	const adapter = await getCurrentAdapter(ctx.context.adapter);
 	const revocations = await Promise.allSettled([
 		plan.accessTokenIds.length > 0
-			? adapter.updateMany({
-					model: "oauthAccessToken",
-					where: [{ field: "id", operator: "in", value: plan.accessTokenIds }],
-					update: { revoked: revokedAt },
-				})
+			? revokeTokenRows(
+					adapter,
+					"oauthAccessToken",
+					plan.accessTokenIds,
+					revokedAt,
+				)
 			: Promise.resolve(),
 		plan.refreshTokenIds.length > 0
-			? adapter.updateMany({
-					model: "oauthRefreshToken",
-					where: [{ field: "id", operator: "in", value: plan.refreshTokenIds }],
-					update: { revoked: revokedAt },
-				})
+			? revokeTokenRows(
+					adapter,
+					"oauthRefreshToken",
+					plan.refreshTokenIds,
+					revokedAt,
+				)
 			: Promise.resolve(),
 	]);
 	// The refresh grant and introspection check the session at use, but
@@ -391,16 +454,15 @@ async function deliverBackchannelLogoutTokens(
 	const logger = ctx.context.logger;
 	const jwtPluginOptions = getJwtPlugin(ctx.context)?.options;
 	const iss = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
-	const iat = Math.floor(Date.now() / 1000);
-	const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 	// Resolve the signing key once and reuse it for every RP target. A custom
 	// remote signer (`jwt.sign`) owns its own key material, so skip resolution.
 	const resolvedKey = jwtPluginOptions?.jwt?.sign
 		? null
 		: await resolveSigningKey(ctx, jwtPluginOptions);
 
-	await Promise.allSettled(
-		plan.targets.map(async ({ client, sub }) => {
+	await mapConcurrent(
+		plan.targets,
+		async ({ client, sub }) => {
 			try {
 				const uri = client.backchannelLogoutUri!;
 				const signal = AbortSignal.timeout(BACKCHANNEL_DISPATCH_TIMEOUT_MS);
@@ -415,6 +477,8 @@ async function deliverBackchannelLogoutTokens(
 					);
 					return;
 				}
+				const iat = Math.floor(Date.now() / 1000);
+				const exp = iat + LOGOUT_TOKEN_LIFETIME_SECONDS;
 				const jti = generateRandomString(32, "a-z", "A-Z", "0-9");
 				const token = await signLogoutToken(
 					ctx,
@@ -454,7 +518,8 @@ async function deliverBackchannelLogoutTokens(
 					error,
 				);
 			}
-		}),
+		},
+		{ concurrency: BACKCHANNEL_DELIVERY_CONCURRENCY },
 	);
 }
 
@@ -522,15 +587,27 @@ function isBrowserNavigation(ctx: GenericEndpointContext): boolean {
 	);
 }
 
-function logoutPage(title: string, body: string, status = 200): Response {
+const LOGOUT_PAGE_CSP =
+	"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+// Browsers apply form-action to every redirect that follows the confirmation
+// POST, so it would block the post-logout redirect to the client and any
+// redirect the client makes after it.
+const LOGOUT_CONFIRMATION_PAGE_CSP =
+	"default-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+function logoutPage(
+	title: string,
+	body: string,
+	status = 200,
+	contentSecurityPolicy = LOGOUT_PAGE_CSP,
+): Response {
 	return new Response(
 		`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body>${body}</body></html>`,
 		{
 			status,
 			headers: {
 				"cache-control": "no-store",
-				"content-security-policy":
-					"default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+				"content-security-policy": contentSecurityPolicy,
 				"content-type": "text/html; charset=utf-8",
 				pragma: "no-cache",
 				"x-content-type-options": "nosniff",
@@ -557,6 +634,8 @@ function logoutConfirmationPage(ctx: GenericEndpointContext): Response {
 	return logoutPage(
 		"Confirm logout",
 		`<main><h1>Confirm logout</h1><p>Do you want to log out of this account?</p><form method="post" data-oidc-logout-confirmation action="${escapeHtml(action)}"><button type="submit" name="action" value="confirm">Confirm logout</button></form></main>`,
+		200,
+		LOGOUT_CONFIRMATION_PAGE_CSP,
 	);
 }
 
@@ -818,7 +897,7 @@ async function verifyLogoutHint(
 			if (!client.clientSecret) return null;
 			const secret = await decryptStoredClientSecret(
 				ctx,
-				opts.storeClientSecret,
+				getClientSecretStorage(opts),
 				client.clientSecret,
 			);
 			const { payload: verifiedPayload } = await compactVerify(
@@ -1118,12 +1197,9 @@ export async function rpInitiatedLogoutEndpoint(
 		client,
 	);
 	if (!idTokenPayload) {
+		// RP-Initiated Logout §4 forbids post-logout redirection after a failed validation.
 		if (currentSession && isBrowserNavigation(ctx)) {
-			return confirmationRequired(
-				ctx,
-				currentSession,
-				request.client_id ? getLogoutConfirmationContext(client, request) : {},
-			);
+			return confirmationRequired(ctx, currentSession);
 		}
 		return logoutProtocolError(
 			ctx,

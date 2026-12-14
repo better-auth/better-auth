@@ -563,6 +563,14 @@ describe("validateCimdMetadata", () => {
 			{
 				keys: [{ kty: "OKP", crv: "Ed448", x: "x", alg: "EdDSA" }],
 			},
+			{
+				keys: Array.from({ length: 101 }, (_, i) => ({
+					kty: "OKP",
+					crv: "Ed25519",
+					x: "x",
+					kid: `k-${i}`,
+				})),
+			},
 		]) {
 			const result = validateCimdMetadata(
 				fetchUrl,

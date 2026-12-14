@@ -1,5 +1,4 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
-import type { SecondaryStorage } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { base32 } from "@better-auth/utils/base32";
 import { createOTP } from "@better-auth/utils/otp";
@@ -9,6 +8,12 @@ import { createAuthClient } from "../../client";
 import { applySetCookies, parseSetCookieHeader } from "../../cookies";
 import { symmetricDecrypt, symmetricEncrypt } from "../../crypto";
 import { generateRandomString } from "../../crypto/random";
+import {
+	createGate,
+	createSecondaryStorage,
+	verificationStorageOptions,
+	verificationStorages,
+} from "../../test-utils/fixtures/verification";
 import { convertSetCookieToCookie } from "../../test-utils/headers";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { DEFAULT_SECRET } from "../../utils/constants";
@@ -2063,42 +2068,12 @@ describe("OTP resent while a wrong guess is checked", () => {
 		vi.useRealTimers();
 	});
 
-	function createSecondaryStorage(): SecondaryStorage {
-		const values = new Map<string, string>();
-		return {
-			get: (key) => values.get(key) ?? null,
-			getAndDelete: (key) => {
-				const value = values.get(key) ?? null;
-				values.delete(key);
-				return value;
-			},
-			increment: (key) => {
-				const value = Number(values.get(key) ?? 0) + 1;
-				values.set(key, String(value));
-				return value;
-			},
-			set: (key, value) => {
-				values.set(key, value);
-			},
-			delete: (key) => {
-				values.delete(key);
-			},
-		};
-	}
-
 	it.for(["database", "secondary", "mirrored"] as const)(
 		"accepts the resent code in %s storage",
 		async (storage) => {
 			const codes: string[] = [];
 			let heldGuess: string | undefined;
-			let releaseCheck: () => void = () => {};
-			const checkReleased = new Promise<void>((resolve) => {
-				releaseCheck = resolve;
-			});
-			let signalCheck: () => void = () => {};
-			const checkStarted = new Promise<void>((resolve) => {
-				signalCheck = resolve;
-			});
+			const gate = createGate();
 			const { auth, signInWithTestUser, testUser } = await getTestInstance({
 				secret: DEFAULT_SECRET,
 				...(storage === "database"
@@ -2120,8 +2095,7 @@ describe("OTP resent while a wrong guess is checked", () => {
 									// The wrong guess is compared after it consumed the code.
 									if (token === heldGuess) {
 										heldGuess = undefined;
-										signalCheck();
-										await checkReleased;
+										await gate.hold();
 									}
 									return `custom_${token}`;
 								},
@@ -2152,11 +2126,11 @@ describe("OTP resent while a wrong guess is checked", () => {
 				body: { code: wrong },
 				asResponse: true,
 			});
-			await checkStarted;
+			await gate.started;
 			vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
 			await auth.api.sendTwoFactorOTP({ headers, body: {} });
 			vi.setSystemTime(new Date("2026-01-01T00:00:03.000Z"));
-			releaseCheck();
+			gate.release();
 
 			expect((await guess).status).toBe(401);
 			expect(codes).toHaveLength(2);
@@ -2498,6 +2472,221 @@ describe("TOTP secret storage", async () => {
 			});
 			expect(res.status).toBe(200);
 		});
+	});
+});
+
+/**
+ * A code sent and used while a wrong code is compared against an older one
+ * must stay the only valid one.
+ *
+ * @see https://github.com/better-auth/better-auth/issues/11105
+ */
+describe("OTP guessed while a newer code was used", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it.for(verificationStorages)(
+		"does not revive the older code in %s storage",
+		async (storage) => {
+			const codes: string[] = [];
+			let heldGuess: string | undefined;
+			const gate = createGate();
+			const { auth, signInWithTestUser, testUser } = await getTestInstance({
+				secret: DEFAULT_SECRET,
+				...verificationStorageOptions(storage),
+				plugins: [
+					twoFactor({
+						otpOptions: {
+							sendOTP({ otp }) {
+								codes.push(otp);
+							},
+							storeOTP: {
+								async hash(token) {
+									// Hold the wrong guess while it is compared.
+									if (token === heldGuess) {
+										heldGuess = undefined;
+										await gate.hold();
+									}
+									return `custom_${token}`;
+								},
+							},
+						},
+					}),
+				],
+			});
+			const { headers: signInHeaders } = await signInWithTestUser();
+			const enableRes = await auth.api.enableTwoFactor({
+				body: { password: testUser.password, method: "otp" },
+				headers: signInHeaders,
+				asResponse: true,
+			});
+			const headers = convertSetCookieToCookie(enableRes.headers);
+			const current = await auth.api.getSession({ headers });
+			const identifier = `2fa-otp-${current!.user.id}!${current!.session.id}`;
+			await auth.api.sendTwoFactorOTP({ headers, body: {} });
+
+			const wrong = codes[0] === "000000" ? "111111" : "000000";
+			heldGuess = wrong;
+			const guess = auth.api.verifyTwoFactorOTP({
+				headers,
+				body: { code: wrong },
+				asResponse: true,
+			});
+			await gate.started;
+			// Two-factor sends keep earlier rows, so the newer one needs a later
+			// creation time to be the latest.
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date(Date.now() + 1_000));
+			await auth.api.sendTwoFactorOTP({ headers, body: {} });
+			const newer = await auth.api.verifyTwoFactorOTP({
+				headers,
+				body: { code: codes[1]! },
+				asResponse: true,
+			});
+			gate.release();
+			vi.useRealTimers();
+
+			expect(newer.status).toBe(200);
+			expect((await guess).status).toBe(401);
+			const { internalAdapter } = await auth.$context;
+			expect(
+				await internalAdapter.findVerificationValue(identifier),
+			).toBeNull();
+			const stale = await auth.api.verifyTwoFactorOTP({
+				headers,
+				body: { code: codes[0]! },
+				asResponse: true,
+			});
+			expect(stale.status).toBe(400);
+		},
+	);
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11105
+ */
+describe("OTP attempts counted in place", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	async function setup(storage: (typeof verificationStorages)[number]) {
+		const codes: string[] = [];
+		let compared = 0;
+		let hold: Promise<void> | undefined;
+		const { auth, signInWithTestUser, testUser } = await getTestInstance({
+			secret: DEFAULT_SECRET,
+			...verificationStorageOptions(storage),
+			plugins: [
+				twoFactor({
+					otpOptions: {
+						allowedAttempts: 3,
+						sendOTP({ otp }) {
+							codes.push(otp);
+						},
+					},
+				}),
+			],
+		});
+		const { headers: signInHeaders } = await signInWithTestUser();
+		const enableRes = await auth.api.enableTwoFactor({
+			body: { password: testUser.password, method: "otp" },
+			headers: signInHeaders,
+			asResponse: true,
+		});
+		const headers = convertSetCookieToCookie(enableRes.headers);
+		const { internalAdapter } = await auth.$context;
+		const verifyValue = internalAdapter.verifyVerificationValue;
+		// Slow every comparison so concurrent requests overlap.
+		vi.spyOn(internalAdapter, "verifyVerificationValue").mockImplementation(
+			(id, options) =>
+				verifyValue(id, {
+					...options,
+					async matches(storedCode) {
+						compared++;
+						await (hold ?? new Promise((resolve) => setTimeout(resolve, 5)));
+						return options.matches(storedCode);
+					},
+				}),
+		);
+		const verify = (code: string) =>
+			auth.api.verifyTwoFactorOTP({
+				headers,
+				body: { code },
+				asResponse: true,
+			});
+		return {
+			auth,
+			headers,
+			codes,
+			verify,
+			compared: () => compared,
+			holdComparisons(gate: Promise<void>) {
+				hold = gate;
+			},
+		};
+	}
+
+	it.for(verificationStorages)(
+		"accepts the same code once when it is submitted twice at once in %s storage",
+		async (storage) => {
+			const { auth, headers, codes, verify } = await setup(storage);
+			await auth.api.sendTwoFactorOTP({ headers, body: {} });
+
+			const results = await Promise.all([verify(codes[0]!), verify(codes[0]!)]);
+
+			expect(results.map((res) => res.status).sort()).toEqual([200, 400]);
+		},
+	);
+
+	it.for(verificationStorages)(
+		"compares no more than the allowed attempts of a burst of codes in %s storage",
+		async (storage) => {
+			const { auth, headers, codes, verify, compared } = await setup(storage);
+			await auth.api.sendTwoFactorOTP({ headers, body: {} });
+			const wrong = (index: number) =>
+				String((Number(codes[0]) + index + 1) % 1_000_000).padStart(6, "0");
+
+			const results = await Promise.all(
+				Array.from({ length: 10 }, (_, index) => verify(wrong(index))),
+			);
+
+			expect(compared()).toBe(3);
+			for (const res of results) {
+				expect([400, 401]).toContain(res.status);
+			}
+			expect((await verify(codes[0]!)).status).toBe(400);
+		},
+	);
+
+	it("keeps the code sent while a wrong guess waits to be compared", async () => {
+		const { auth, headers, codes, verify, compared, holdComparisons } =
+			await setup("database");
+		await auth.api.sendTwoFactorOTP({ headers, body: {} });
+		let release: () => void = () => {};
+		holdComparisons(
+			new Promise<void>((resolve) => {
+				release = resolve;
+			}),
+		);
+		const wrong = codes[0] === "000000" ? "111111" : "000000";
+		const guess = verify(wrong);
+		await vi.waitFor(() => expect(compared()).toBe(1));
+
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date(Date.now() + 1_000));
+		await auth.api.sendTwoFactorOTP({ headers, body: {} });
+		vi.setSystemTime(new Date(Date.now() + 1_000));
+		await auth.api.sendTwoFactorOTP({ headers, body: {} });
+		vi.useRealTimers();
+		holdComparisons(Promise.resolve());
+		release();
+
+		expect((await guess).status).toBe(401);
+		// Only the newest code is accepted.
+		expect((await verify(codes[1]!)).status).toBe(401);
+		expect((await verify(codes[2]!)).status).toBe(200);
 	});
 });
 
@@ -3286,6 +3475,52 @@ describe("two-factor session rotation", () => {
 		expect(rotated?.session.token).not.toBe(source!.session.token);
 		expect(rotated?.session.deviceKey).toEqual(expect.any(String));
 		expect(rotated?.session.deviceKey).not.toBe(source!.session.deviceKey);
+	});
+
+	it("preserves non-defaulted additional fields while regenerating defaulted fields on rotation", async () => {
+		const { auth, client, cookieSetter } = await getTestInstance(
+			{
+				secret: DEFAULT_SECRET,
+				session: {
+					additionalFields: {
+						deviceKey: {
+							type: "string",
+							unique: true,
+							defaultValue: () => crypto.randomUUID(),
+						},
+						tenantId: {
+							type: "string",
+							required: false,
+						},
+					},
+				},
+				plugins: [anonymous(), twoFactor({ allowPasswordless: true })],
+			},
+			{ disableTestUser: true },
+		);
+		const headers = new Headers();
+		await client.$fetch("/sign-in/anonymous", {
+			method: "POST",
+			onSuccess: cookieSetter(headers),
+		});
+		const source = await auth.api.getSession({ headers });
+		const ctx = await auth.$context;
+		await ctx.internalAdapter.updateSession(source!.session.token, {
+			tenantId: "tenant-alpha",
+		});
+
+		const res = await client.$fetch("/two-factor/disable", {
+			method: "POST",
+			body: {},
+			headers,
+			onSuccess: cookieSetter(headers),
+		});
+		expect(res.error).toBeNull();
+
+		const rotated = await auth.api.getSession({ headers });
+		expect(rotated?.session.token).not.toBe(source!.session.token);
+		expect(rotated?.session.deviceKey).not.toBe(source!.session.deviceKey);
+		expect(rotated?.session.tenantId).toBe("tenant-alpha");
 	});
 });
 

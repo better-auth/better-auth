@@ -1,4 +1,8 @@
 export {
+	hasActiveTransaction,
+	runWithDeferredAfterTransactionHooks,
+} from "../context/transaction";
+export {
 	encodeDeterministicId,
 	encodeDeterministicIdCandidates,
 } from "./adapter/get-id-field";
@@ -15,6 +19,11 @@ export {
 } from "./database-index";
 export { isUniqueViolation, isValueTooLong } from "./errors";
 export { getAuthTablesWithResolvedIndexes } from "./get-tables";
+export {
+	chunkArray,
+	findAllPages,
+	isPaginationProgressError,
+} from "./paginate";
 export {
 	checksSchema,
 	createSchemaCheck,

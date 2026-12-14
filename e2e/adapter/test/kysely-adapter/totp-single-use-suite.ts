@@ -60,11 +60,6 @@ export async function verifyOneCodeConcurrently(
 		where: [{ field: "userId", value: user!.user.id }],
 	});
 	const secret = await symmetricDecrypt({ key: SECRET, data: row!.secret });
-	// Start early in a time step so the codes below stay in the window.
-	const elapsed = Date.now() % 30_000;
-	if (elapsed > 20_000) {
-		await new Promise((resolve) => setTimeout(resolve, 30_000 - elapsed));
-	}
 	const step = Math.floor(Date.now() / 30_000);
 
 	const enrolled = await auth.api.verifyTOTP({

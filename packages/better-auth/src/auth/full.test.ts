@@ -348,9 +348,6 @@ describe("auth with dynamic baseURL (allowedHosts)", () => {
 		expect(tenantBCount).toBe(1);
 	});
 
-	/**
-	 * @see https://www.better-auth.com/docs/reference/options#trustedorigins
-	 */
 	test("should match IPv4 range allowedHosts by address and port", async () => {
 		let baseURL: string | undefined;
 		const createRequest = (host: string) =>

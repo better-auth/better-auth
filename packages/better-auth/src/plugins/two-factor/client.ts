@@ -87,5 +87,5 @@ export const twoFactorClient = (
 
 export type * from "./backup-codes";
 export type * from "./otp";
-export type * from "./totp";
+export type { TOTPAlgorithm, TOTPOptions, totp2fa } from "./totp";
 export type * from "./types";

@@ -1,8 +1,13 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createAuthClient } from "../../client";
 import { setCookieToHeader } from "../../cookies";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { isAPIError } from "../../utils/is-api-error";
+import { admitTeamMember } from "./adapter";
 import { organizationClient } from "./client";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
 import { organization } from "./organization";
@@ -528,7 +533,7 @@ describe("team", async () => {
  * @see https://github.com/better-auth/better-auth/issues/9237
  */
 describe("setActiveTeam org scoping", async () => {
-	const { auth, db, signInWithTestUser } = await getTestInstance({
+	const { auth, db, signInWithTestUser, cookieSetter } = await getTestInstance({
 		plugins: [
 			organization({
 				async sendInvitationEmail() {},
@@ -784,6 +789,60 @@ describe("setActiveTeam org scoping", async () => {
 			(sessionAfterMissingOrganization.data?.session as any)
 				.activeOrganizationId,
 		).toBeNull();
+	});
+
+	it("should reject setting an active team when the user has a teamMember row but is not an organization member", async () => {
+		const { user: nonOrgUser } = await auth.api.signUpEmail({
+			body: {
+				email: "stray-team-member@example.com",
+				password: "password123",
+				name: "Stray Team Member",
+			},
+		});
+		const nonOrgHeaders = new Headers();
+		await client.signIn.email({
+			email: "stray-team-member@example.com",
+			password: "password123",
+			fetchOptions: {
+				onSuccess: cookieSetter(nonOrgHeaders),
+			},
+		});
+		const nonOrgSession = await client.getSession({
+			fetchOptions: { headers: nonOrgHeaders },
+		});
+		const nonOrgSessionToken = nonOrgSession.data?.session.token as string;
+
+		// Point the session at the organization and seed a stray teamMember row without a member row.
+		await db.update({
+			model: "session",
+			where: [{ field: "token", value: nonOrgSessionToken }],
+			update: { activeOrganizationId },
+		});
+		await db.create({
+			model: "teamMember",
+			data: {
+				teamId: scopedTeamId,
+				userId: nonOrgUser.id,
+				createdAt: new Date(),
+			},
+		});
+
+		const result = await client.organization.setActiveTeam(
+			{ teamId: scopedTeamId },
+			{ headers: nonOrgHeaders },
+		);
+		expect(result.error?.status).toBe(403);
+		expect(result.error?.code).toBe(
+			ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION.code,
+		);
+		expect(result.data).toBeNull();
+
+		// Unsetting the active team with teamId: null continues to work.
+		const unsetResult = await client.organization.setActiveTeam(
+			{ teamId: null },
+			{ headers: nonOrgHeaders },
+		);
+		expect(unsetResult.error).toBeNull();
 	});
 });
 
@@ -1849,7 +1908,7 @@ describe("invitation team ids are scoped to the invited organization", async () 
 });
 
 describe("accept-invitation validates team capacity before adding the member", async () => {
-	const { auth, client, signInWithTestUser, cookieSetter } =
+	const { auth, client, db, signInWithTestUser, cookieSetter } =
 		await getTestInstance({
 			plugins: [
 				organization({
@@ -2149,6 +2208,84 @@ describe("accept-invitation validates team capacity before adding the member", a
 		expect(teamAfter?.memberCount).toBe(2);
 	});
 
+	it("releases the reserved seat when the same user is admitted between reservation and insert", async () => {
+		const team = await auth.api.createTeam({
+			headers: owner.headers,
+			body: { name: "Interleaved Admission Team", organizationId: org.id },
+		});
+		const memberCount = async () =>
+			(
+				await ctx.adapter.findOne<{ memberCount: number }>({
+					model: "team",
+					where: [{ field: "id", value: team.id }],
+				})
+			)?.memberCount;
+		const admitOwner = () =>
+			admitTeamMember(db, {
+				teamId: team.id,
+				userId: owner.user.id,
+				maximumMembersPerTeam: 2,
+			});
+		const competing: {
+			model: string;
+			result: Awaited<ReturnType<typeof admitOwner>>;
+		}[] = [];
+		// Both calls share one SQLite transaction. Let the second call reserve
+		// and insert first so the original insert hits the unique membership key.
+		const admitted = await runWithTransaction(db, async () => {
+			const trx = await getCurrentAdapter(db);
+			const create = trx.create.bind(trx);
+			const createSpy = vi.spyOn(trx, "create").mockImplementationOnce((async (
+				args: Parameters<typeof create>[0],
+			) => {
+				competing.push({ model: args.model, result: await admitOwner() });
+				return create(args);
+			}) as typeof create);
+			try {
+				return await admitOwner();
+			} finally {
+				createSpy.mockRestore();
+			}
+		});
+
+		const rows = await ctx.adapter.findMany<{ id: string }>({
+			model: "teamMember",
+			where: [{ field: "teamId", value: team.id }],
+			limit: 3,
+		});
+		expect(rows).toHaveLength(1);
+		const winnerId = rows[0]?.id;
+		expect(competing).toMatchObject([
+			{
+				model: "teamMember",
+				result: { status: "added", created: true, member: { id: winnerId } },
+			},
+		]);
+		expect(admitted).toMatchObject({
+			status: "added",
+			created: false,
+			member: { id: winnerId, userId: owner.user.id },
+		});
+		expect(await memberCount()).toBe(1);
+
+		const { user } = await auth.api.signUpEmail({
+			body: {
+				name: "Second Seat",
+				email: "second-seat@email.com",
+				password: "password12345",
+			},
+		});
+		await auth.api.addMember({
+			body: { organizationId: org.id, userId: user.id, role: "member" },
+		});
+		const second = await auth.api.addTeamMember({
+			headers: owner.headers,
+			body: { teamId: team.id, userId: user.id, organizationId: org.id },
+		});
+		expect(second.userId).toBe(user.id);
+		expect(await memberCount()).toBe(2);
+	});
+
 	it("accepts only once when the same invitation is accepted concurrently", async () => {
 		const team = await auth.api.createTeam({
 			headers: owner.headers,
@@ -2226,5 +2363,172 @@ describe("accept-invitation validates team capacity before adding the member", a
 			where: [{ field: "id", value: invitationId }],
 		});
 		expect(invitationAfter?.status).toBe("rejected");
+	});
+
+	it("omits team memberCount and returned:false additional fields from getFullOrganization", async () => {
+		const {
+			auth: teamAuth,
+			client: teamClient,
+			signInWithTestUser: signIn,
+		} = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						teams: { enabled: true },
+						schema: {
+							team: {
+								additionalFields: {
+									publicLabel: { type: "string", required: false },
+									internalSecret: {
+										type: "string",
+										required: false,
+										returned: false,
+									},
+								},
+							},
+						},
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [organizationClient({ teams: { enabled: true } })],
+				},
+			},
+		);
+
+		const { headers: ownerHeaders } = await signIn();
+		const createdOrg = await teamClient.organization.create({
+			name: "Team Visibility Org",
+			slug: "team-visibility-org",
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const organizationId = createdOrg.data!.id;
+
+		const createdTeam = await teamAuth.api.createTeam({
+			headers: ownerHeaders,
+			body: {
+				name: "Secret Team",
+				organizationId,
+				publicLabel: "visible-team",
+				internalSecret: "hidden-team-secret",
+			} as any,
+		});
+		expect("memberCount" in createdTeam).toBe(false);
+		expect("internalSecret" in createdTeam).toBe(false);
+		expect((createdTeam as any).publicLabel).toBe("visible-team");
+
+		const fullOrg = await teamClient.organization.getFullOrganization({
+			query: { organizationId },
+			fetchOptions: { headers: ownerHeaders },
+		});
+		const teamInFullOrg = fullOrg.data?.teams?.find(
+			(t) => t.id === createdTeam.id,
+		);
+		expect(teamInFullOrg).toBeDefined();
+		expect("memberCount" in (teamInFullOrg ?? {})).toBe(false);
+		expect("internalSecret" in (teamInFullOrg ?? {})).toBe(false);
+		expect((teamInFullOrg as any).publicLabel).toBe("visible-team");
+	});
+});
+
+describe("team member count without maximumMembersPerTeam", () => {
+	it("counts each distinct member once", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			plugins: [organization({ teams: { enabled: true } })],
+		});
+		const ctx = await auth.$context;
+		const { headers, user: owner } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Seat Count Org", slug: "seat-count-org" },
+		});
+		const team = await auth.api.createTeam({
+			headers,
+			body: { name: "Seat Count Team", organizationId: org!.id },
+		});
+		const { user } = await auth.api.signUpEmail({
+			body: {
+				name: "Seat Count",
+				email: "seat-count@email.com",
+				password: "password12345",
+			},
+		});
+		await auth.api.addMember({
+			body: { organizationId: org!.id, userId: user.id, role: "member" },
+		});
+		const addToTeam = (userId: string) =>
+			auth.api.addTeamMember({
+				headers,
+				body: { teamId: team.id, userId, organizationId: org!.id },
+			});
+		// The next admission can correct a low count from the stored rows,
+		// hiding a missed increment.
+		const memberCount = async () =>
+			(
+				await ctx.adapter.findOne<{ memberCount: number }>({
+					model: "team",
+					where: [{ field: "id", value: team.id }],
+				})
+			)?.memberCount;
+
+		const first = await addToTeam(owner.id);
+		expect(await memberCount()).toBe(1);
+		const repeat = await addToTeam(owner.id);
+		expect(repeat.id).toBe(first.id);
+		expect(await memberCount()).toBe(1);
+		const second = await addToTeam(user.id);
+		expect(await memberCount()).toBe(2);
+
+		const rows = await ctx.adapter.findMany<{ id: string }>({
+			model: "teamMember",
+			where: [{ field: "teamId", value: team.id }],
+			limit: 3,
+		});
+		expect(rows.map((row) => row.id).sort()).toEqual(
+			[first.id, second.id].sort(),
+		);
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12698
+ */
+describe("team checks past the default findMany limit", () => {
+	const teamOptions = {
+		advanced: { database: { defaultFindManyLimit: 2 } },
+	};
+
+	it("refuses a team past maximumTeams", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance({
+			...teamOptions,
+			plugins: [
+				organization({
+					teams: {
+						enabled: true,
+						defaultTeam: { enabled: false },
+						maximumTeams: 3,
+					},
+				}),
+			],
+		});
+		const { headers } = await signInWithTestUser();
+		const org = await auth.api.createOrganization({
+			headers,
+			body: { name: "Org", slug: "org" },
+		});
+		const createTeam = (name: string) =>
+			auth.api.createTeam({
+				headers,
+				body: { name, organizationId: org!.id },
+			});
+		await createTeam("first");
+		await createTeam("second");
+		await createTeam("third");
+
+		await expect(createTeam("fourth")).rejects.toThrow(
+			ORGANIZATION_ERROR_CODES.YOU_HAVE_REACHED_THE_MAXIMUM_NUMBER_OF_TEAMS
+				.message,
+		);
 	});
 });

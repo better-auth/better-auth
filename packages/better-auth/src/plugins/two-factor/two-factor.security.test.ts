@@ -639,6 +639,69 @@ describe("two-factor security: 2FA challenge is single-use and expiry-bounded", 
 		const sessionsAfter = await countSessions();
 		expect(sessionsAfter.length).toBe(sessionsBefore.length + 1);
 	});
+
+	it("consumes the challenge and expires its cookie when verifying a backup code with disableSession", async () => {
+		const backupCode = enrollment.backupCodes?.[0];
+		if (!backupCode) {
+			throw new Error("expected backup codes from enrollment");
+		}
+		const challengeHeaders = await startChallenge();
+		const challengeRow = await findChallengeRow(challengeHeaders);
+		const sessionsBefore = await countSessions();
+		sentOTPs.length = 0;
+
+		const res = await auth.api.verifyBackupCode({
+			body: { code: backupCode, disableSession: true, trustDevice: true },
+			headers: challengeHeaders,
+			asResponse: true,
+		});
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as {
+			token?: string;
+			user?: { id: string };
+		};
+		expect(body.user?.id).toBe(userId);
+		expect(body.token).toBeUndefined();
+
+		const setCookies = extractSetCookies(res);
+		const twoFactorCookies = setCookies.filter((entry) =>
+			entry.startsWith("better-auth.two_factor="),
+		);
+		expect(twoFactorCookies.length).toBeGreaterThan(0);
+		for (const entry of twoFactorCookies) {
+			expect(getCookieValue(entry)).toBe("");
+			expect(entry).toContain("Max-Age=0");
+		}
+		expect(
+			setCookies.some(
+				(entry) =>
+					entry.startsWith("better-auth.session_token=") ||
+					entry.startsWith("better-auth.trust_device="),
+			),
+		).toBe(false);
+
+		const remainingChallenge = await db.findOne<Verification>({
+			model: "verification",
+			where: [{ field: "id", value: challengeRow.id }],
+		});
+		expect(remainingChallenge).toBeNull();
+		expect((await countSessions()).length).toBe(sessionsBefore.length);
+
+		// Replaying the same challenge cookie against OTP must be rejected now
+		// that the backup-code verification completed the challenge.
+		const replayOtp = await auth.api.sendTwoFactorOTP({
+			body: {},
+			headers: challengeHeaders,
+			asResponse: true,
+		});
+		expect(replayOtp.status).toBe(401);
+		const replayJson = (await replayOtp.json()) as { message: string };
+		expect(replayJson.message).toBe(
+			TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE.message,
+		);
+		expect(sentOTPs).toEqual([]);
+		expect((await countSessions()).length).toBe(sessionsBefore.length);
+	});
 });
 
 /**

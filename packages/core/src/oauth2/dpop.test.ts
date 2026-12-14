@@ -22,6 +22,7 @@ const issuer = "https://issuer.example.com";
 async function createProof(
 	overrides: {
 		accessToken?: string;
+		alg?: string;
 		headerJwk?: JWK;
 		htm?: string;
 		htu?: string;
@@ -31,9 +32,10 @@ async function createProof(
 		publicJwk?: JWK;
 	} = {},
 ) {
+	const alg = overrides.alg ?? "ES256";
 	const keyPair = overrides.privateKey
 		? undefined
-		: await generateKeyPair("ES256", { extractable: true });
+		: await generateKeyPair(alg, { extractable: true });
 	const privateKey = overrides.privateKey ?? keyPair?.privateKey;
 	if (!privateKey) {
 		throw new Error("missing private key");
@@ -54,7 +56,7 @@ async function createProof(
 	})
 		.setProtectedHeader({
 			typ: "dpop+jwt",
-			alg: "ES256",
+			alg,
 			jwk: overrides.headerJwk ?? publicJwk,
 		})
 		.sign(privateKey);
@@ -286,6 +288,85 @@ describe("verifyDpopProof", () => {
 				remoteVerifyOptions(),
 			),
 		).rejects.toThrow("authorization scheme must be Bearer or DPoP");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11348
+	 */
+	describe("Ed25519 (RFC 9864)", () => {
+		it("accepts a DPoP proof signed with an Ed25519 key and alg Ed25519 by default", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const publicJwk = await exportJWK(publicKey);
+			const proofJwt = await createProof({
+				alg: "Ed25519",
+				privateKey,
+				publicJwk,
+			});
+
+			const proof = await verifyDpopProof({
+				proofJwt,
+				method,
+				url,
+				nowSeconds,
+			});
+
+			expect(proof.jkt).toBe(await deriveDpopJkt(publicJwk));
+		});
+
+		it("accepts both EdDSA and Ed25519 when the header JWK omits alg", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const publicJwk = await exportJWK(publicKey);
+			const expectedJkt = await deriveDpopJkt(publicJwk);
+
+			const edDsaProof = await createProof({
+				alg: "EdDSA",
+				privateKey,
+				publicJwk,
+				jti: "okp-eddsa",
+			});
+			const ed25519Proof = await createProof({
+				alg: "Ed25519",
+				privateKey,
+				publicJwk,
+				jti: "okp-ed25519",
+			});
+
+			await expect(
+				verifyDpopProof({ proofJwt: edDsaProof, method, url, nowSeconds }),
+			).resolves.toMatchObject({ jkt: expectedJkt });
+			await expect(
+				verifyDpopProof({ proofJwt: ed25519Proof, method, url, nowSeconds }),
+			).resolves.toMatchObject({ jkt: expectedJkt });
+		});
+
+		it("rejects Ed25519 when signingAlgorithms only allows EdDSA", async () => {
+			const { privateKey, publicKey } = await generateKeyPair("Ed25519", {
+				extractable: true,
+			});
+			const publicJwk = await exportJWK(publicKey);
+			const proofJwt = await createProof({
+				alg: "Ed25519",
+				privateKey,
+				publicJwk,
+			});
+
+			await expect(
+				verifyDpopProof({
+					proofJwt,
+					method,
+					url,
+					nowSeconds,
+					signingAlgorithms: ["EdDSA"],
+				}),
+			).rejects.toMatchObject({
+				code: "invalid_dpop_proof",
+				message: "DPoP proof uses an unsupported JWS algorithm",
+			});
+		});
 	});
 });
 

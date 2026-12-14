@@ -21,211 +21,23 @@ import {
 	count,
 	desc,
 	eq,
-	gt,
-	gte,
 	inArray,
-	isNotNull,
 	isNull,
-	lt,
-	lte,
-	ne,
-	notInArray,
 	or,
 	sql,
 } from "drizzle-orm";
 import { fromDriverDate, toDriverDate } from "../date-columns";
+import { getAffectedRowCount } from "../driver-result";
 import type { RelationKeysByModel } from "../join-relation-key";
 import {
 	buildRelationKeysByModel,
 	getOneToOneRelationKey,
 } from "../join-relation-key";
-import {
-	escapedLike,
-	insensitiveEq,
-	insensitiveInArray,
-	insensitiveNe,
-	insensitiveNotInArray,
-} from "../query-builders";
+import { applyWhereOperator, readMySqlUpdatedRow } from "../query-builders";
 import { findDrizzleSchemaProblems } from "../schema-check";
 
 export interface DB {
 	[key: string]: any;
-}
-
-function escapeLikePattern(
-	value: string | number | boolean | string[] | number[] | Date | null,
-): string {
-	if (value == null) return "";
-	// Escape the backslash first so the `\` added for `%` and `_` is not
-	// re-escaped, and a literal backslash in the input stays literal under the
-	// `ESCAPE '\'` clause.
-	return String(value)
-		.replace(/\\/g, "\\\\")
-		.replace(/%/g, "\\%")
-		.replace(/_/g, "\\_");
-}
-
-function readDriverRowCount(result: unknown): unknown {
-	if (!result || typeof result !== "object") return undefined;
-	if ("affectedRows" in result) return result.affectedRows;
-	if ("rowsAffected" in result) return result.rowsAffected;
-	if ("changes" in result) return result.changes;
-
-	// Cloudflare D1 nests the affected-row count under `meta.changes`.
-	// @see https://developers.cloudflare.com/d1/worker-api/return-object/
-	if ("meta" in result) {
-		const meta = result.meta;
-		if (meta && typeof meta === "object" && "changes" in meta) {
-			return meta.changes;
-		}
-	}
-
-	return undefined;
-}
-
-function hasDriverRowCount(result: unknown): boolean {
-	return readDriverRowCount(result) !== undefined;
-}
-
-function getMySqlAffectedRows(result: unknown): number | undefined {
-	const header = Array.isArray(result) ? result[0] : result;
-	if (!header || typeof header !== "object") return undefined;
-	const record = header as Record<string, unknown>;
-	if (typeof record.affectedRows === "number") return record.affectedRows;
-	if (typeof record.rowsAffected === "number") return record.rowsAffected;
-	return undefined;
-}
-
-function getAffectedRowCount(
-	result: unknown,
-	operation: "updateMany" | "deleteMany" | "consumeOne",
-	context: { model: string; where: Where[] },
-): number {
-	let count: unknown = 0;
-	if (result && typeof result === "object" && "rowCount" in result) {
-		// node-postgres / neon expose `rowCount`.
-		count = (result as { rowCount: unknown }).rowCount;
-	} else if (
-		result &&
-		typeof result === "object" &&
-		typeof (result as { count?: unknown }).count === "number"
-	) {
-		// postgres-js / bun-sql return an Array subclass carrying `count`.
-		count = (result as { count: number }).count;
-	} else if (Array.isArray(result)) {
-		// mysql2 returns a `[ResultSetHeader]` tuple.
-		count =
-			result.length > 0 && hasDriverRowCount(result[0])
-				? readDriverRowCount(result[0])
-				: result.length;
-	} else if (hasDriverRowCount(result)) {
-		count = readDriverRowCount(result);
-	}
-	if (typeof count !== "number" || !Number.isFinite(count)) {
-		logger.error(
-			`[Drizzle Adapter] The result of the ${operation} operation is not a finite number. This is likely a bug in the adapter. Please report this issue to the Better Auth team.`,
-			{ result, ...context },
-		);
-		throw new BetterAuthError(
-			`Drizzle adapter ${operation} returned an invalid affected row count`,
-		);
-	}
-	return count;
-}
-
-/**
- * Maps a single Where entry to a drizzle SQL expression.
- * Shared by convertWhereClause across single / AND / OR branches.
- */
-function applyWhereOperator(
-	column: any,
-	w: Where,
-	fieldLabel: string,
-	provider: "pg" | "mysql" | "sqlite",
-): SQL<unknown> {
-	const mode = w.mode ?? "sensitive";
-	const isInsensitive =
-		mode === "insensitive" &&
-		(typeof w.value === "string" ||
-			(Array.isArray(w.value) && w.value.every((v) => typeof v === "string")));
-
-	if (w.operator === "in") {
-		if (!Array.isArray(w.value)) {
-			throw new BetterAuthError(
-				`The value for the field "${fieldLabel}" must be an array when using the "in" operator.`,
-			);
-		}
-		if (isInsensitive) {
-			return insensitiveInArray(column, w.value as string[]);
-		}
-		return inArray(column, w.value);
-	}
-	if (w.operator === "not_in") {
-		if (!Array.isArray(w.value)) {
-			throw new BetterAuthError(
-				`The value for the field "${fieldLabel}" must be an array when using the "not_in" operator.`,
-			);
-		}
-		if (isInsensitive) {
-			return insensitiveNotInArray(column, w.value as string[]);
-		}
-		return notInArray(column, w.value);
-	}
-	const likeMode =
-		isInsensitive && typeof w.value === "string" ? "insensitive" : "sensitive";
-	if (w.operator === "contains") {
-		return escapedLike(
-			column,
-			`%${escapeLikePattern(w.value)}%`,
-			provider,
-			likeMode,
-		);
-	}
-	if (w.operator === "starts_with") {
-		return escapedLike(
-			column,
-			`${escapeLikePattern(w.value)}%`,
-			provider,
-			likeMode,
-		);
-	}
-	if (w.operator === "ends_with") {
-		return escapedLike(
-			column,
-			`%${escapeLikePattern(w.value)}`,
-			provider,
-			likeMode,
-		);
-	}
-	if (w.operator === "lt") {
-		return lt(column, w.value);
-	}
-	if (w.operator === "lte") {
-		return lte(column, w.value);
-	}
-	if (w.operator === "ne") {
-		if (w.value === null) {
-			return isNotNull(column);
-		}
-		if (isInsensitive && typeof w.value === "string") {
-			return insensitiveNe(column, w.value);
-		}
-		return ne(column, w.value);
-	}
-	if (w.operator === "gt") {
-		return gt(column, w.value);
-	}
-	if (w.operator === "gte") {
-		return gte(column, w.value);
-	}
-	// eq operator (default)
-	if (w.value === null) {
-		return isNull(column);
-	}
-	if (isInsensitive && typeof w.value === "string") {
-		return insensitiveEq(column, w.value);
-	}
-	return eq(column, w.value);
 }
 
 export interface DrizzleAdapterConfig {
@@ -379,34 +191,6 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				if (config.usePlural || joinModel.endsWith("s")) return joinModel;
 				return `${joinModel}s`;
 			}
-			// A MySQL driver that reports changed rows (`-FOUND_ROWS`, PlanetScale)
-			// returns 0 when the predicate matched but every assignment already
-			// held. Return a row only when it still satisfies the predicate and
-			// holds the assigned values, so a missed guard stays null. The read
-			// locks so it sees the current row, as the UPDATE did, rather than an
-			// older REPEATABLE READ snapshot.
-			const findUnchangedRow = async (
-				model: string,
-				modelKey: string,
-				where: Where[],
-				data: Record<string, unknown>,
-			) => {
-				const table = getSchema(model);
-				const conditions = [...convertWhereClause(where, model, modelKey)];
-				for (const [column, value] of Object.entries(data)) {
-					if (value === undefined || !table[column]) continue;
-					conditions.push(
-						value === null ? isNull(table[column]) : eq(table[column], value),
-					);
-				}
-				const rows = await db
-					.select()
-					.from(table)
-					.where(and(...conditions))
-					.for("update")
-					.limit(1);
-				return rows[0] ?? null;
-			};
 			const withReturning = async (
 				model: string,
 				modelKey: string,
@@ -432,52 +216,15 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				const schemaModel = getSchema(model);
 				const builderVal = builder.config?.values;
 				if (where?.length) {
-					// mysql2 wraps the result header in an array. A driver whose
-					// result carries no count keeps the read-back below.
-					const affectedRows = getMySqlAffectedRows(insertResult);
-					if (affectedRows === 0) {
-						return findUnchangedRow(model, modelKey, where, data);
-					}
-
-					// For AND-only predicates, omit non-equality guards on updated fields
-					// (e.g. `expiresAt > now`) from the follow-up SELECT: the UPDATE
-					// already enforced them, and re-comparing with `eq` can miss when
-					// MySQL truncates/rounds sub-second precision on `timestamp`/`datetime`
-					// columns. Fall back to `eq` rewrites if there is an OR connector or
-					// if omitting guards would leave no predicates.
-					const hasOrConnector = where.some((w) => w.connector === "OR");
-					const filteredWhere = hasOrConnector
-						? []
-						: where.flatMap((w) => {
-								if (data[w.field] === undefined) {
-									return [w];
-								}
-								if (w.operator === undefined || w.operator === "eq") {
-									return [{ ...w, value: data[w.field] }];
-								}
-								return [];
-							});
-
-					const updatedWhere =
-						filteredWhere.length > 0
-							? filteredWhere
-							: where.map((w) => {
-									if (data[w.field] !== undefined) {
-										return {
-											...w,
-											operator: "eq" as const,
-											value: data[w.field],
-										};
-									}
-									return w;
-								});
-
-					const clause = convertWhereClause(updatedWhere, model, modelKey);
-					const res = await db
-						.select()
-						.from(schemaModel)
-						.where(...clause);
-					return res[0];
+					return readMySqlUpdatedRow({
+						db,
+						table: schemaModel,
+						insertResult,
+						where,
+						data,
+						convertWhere: (targetWhere) =>
+							convertWhereClause(targetWhere, model, modelKey),
+					});
 				}
 
 				const fetchInserted = async (tx: DB) => {
@@ -610,7 +357,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						w,
 						fieldsAlreadyMapped,
 					);
-					return [applyWhereOperator(column, w, w.field, config.provider)];
+					return [applyWhereOperator(column, w, config.provider)];
 				}
 				const andGroup = where.filter(
 					(w) => w.connector === "AND" || !w.connector,
@@ -625,7 +372,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							w,
 							fieldsAlreadyMapped,
 						);
-						return applyWhereOperator(column, w, w.field, config.provider);
+						return applyWhereOperator(column, w, config.provider);
 					}),
 				);
 				const orClause = or(
@@ -636,7 +383,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 							w,
 							fieldsAlreadyMapped,
 						);
-						return applyWhereOperator(column, w, w.field, config.provider);
+						return applyWhereOperator(column, w, config.provider);
 					}),
 				);
 
@@ -662,7 +409,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 				// and the callback form lets Drizzle supply the aliased column.
 				const rawCondition = (w: Where, field: string) => ({
 					RAW: (table: Record<string, any>) =>
-						applyWhereOperator(table[field], w, w.field, config.provider),
+						applyWhereOperator(table[field], w, config.provider),
 				});
 
 				const convertWhereToColumn = (w: Where) => {

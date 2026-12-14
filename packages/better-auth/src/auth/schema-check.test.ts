@@ -216,6 +216,12 @@ describe.each([
 		onTestFinished(() => {
 			process.off("unhandledRejection", unhandled);
 		});
+		const consoleError = vi
+			.spyOn(console, "error")
+			.mockImplementation(() => {});
+		onTestFinished(() => {
+			consoleError.mockRestore();
+		});
 		const find = vi.fn(async () => issuerDrift);
 		const { auth, log } = createAuth(find);
 		const server = createServer(toNodeHandler(auth));
@@ -237,6 +243,8 @@ describe.each([
 			expect(await response.text()).toBe("");
 		}
 		expect(unhandled).not.toHaveBeenCalled();
+		// Only the configured logger reports the mismatch.
+		expect(consoleError).not.toHaveBeenCalled();
 		expect(find).toHaveBeenCalledOnce();
 		expect(log).toHaveBeenCalledTimes(2);
 		expect(log).toHaveBeenCalledWith(

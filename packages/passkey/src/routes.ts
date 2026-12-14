@@ -1,9 +1,12 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import {
 	getCurrentAdapter,
+	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
+import type { DBAdapter } from "@better-auth/core/db/adapter";
+import { findAllPages, isUniqueViolation } from "@better-auth/core/db/internal";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { base64 } from "@better-auth/utils/base64";
@@ -37,11 +40,16 @@ import { PASSKEY_ERROR_CODES } from "./error-codes";
 import type {
 	Passkey,
 	PasskeyExtensionsResolver,
-	PasskeyOptions,
+	PasskeyPluginOptions,
 	PasskeyRegistrationUser,
 	WebAuthnChallengeValue,
 } from "./types";
-import { getExpectedOrigins, getExpectedRPID, resolveRPID } from "./utils";
+import {
+	getBaseURLString,
+	getExpectedOrigins,
+	getExpectedRPID,
+	resolveRPID,
+} from "./utils";
 
 type PasskeyCeremony = "registration" | "authentication" | "step-up";
 
@@ -82,6 +90,21 @@ type StoredChallengeValue = WebAuthnChallengeValue & {
 const hashSessionToken = (token: string) =>
 	createHash("SHA-256", "base64urlnopad").digest(token);
 
+const listUserPasskeys = (
+	context: Pick<AuthContext, "adapter" | "options">,
+	userId: string,
+) =>
+	findAllPages<Passkey>(
+		context.adapter,
+		{
+			model: "passkey",
+			where: [{ field: "userId", value: userId }],
+		},
+		{
+			defaultPageSize: context.options.advanced?.database?.defaultFindManyLimit,
+		},
+	);
+
 async function registrationSourceMatches(
 	source: StoredChallengeValue["registrationSource"],
 	sessionToken: string | undefined,
@@ -110,8 +133,8 @@ async function registrationSourceFor(
 
 type WithRequired<T, K extends keyof T> = T & { [P in K]-?: T[P] };
 
-type RequiredPassKeyOptions = WithRequired<PasskeyOptions, "advanced"> & {
-	advanced: Required<PasskeyOptions["advanced"]>;
+type RequiredPassKeyOptions = WithRequired<PasskeyPluginOptions, "advanced"> & {
+	advanced: Required<PasskeyPluginOptions["advanced"]>;
 };
 
 const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
@@ -121,6 +144,24 @@ const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
 		PASSKEY_ERROR_CODES.ORIGIN_NOT_CONFIGURED,
 	);
 };
+
+function requireExpectedOrigins(
+	options: RequiredPassKeyOptions,
+	ctx: GenericEndpointContext,
+	clientDataJSON: unknown,
+	emptyOriginError: (typeof PASSKEY_ERROR_CODES)[
+		| "AUTHENTICATION_FAILED"
+		| "FAILED_TO_VERIFY_REGISTRATION"],
+) {
+	const expectedOrigin = getExpectedOrigins(options, ctx, clientDataJSON);
+	if (!expectedOrigin) {
+		throw expectedOriginUnavailable(ctx);
+	}
+	if (expectedOrigin.length === 0) {
+		throw APIError.from("BAD_REQUEST", emptyOriginError);
+	}
+	return expectedOrigin;
+}
 
 const rpIDNotAllowed = (ctx: GenericEndpointContext) => {
 	ctx.context.logger.error(PASSKEY_ERROR_CODES.RP_ID_NOT_ALLOWED.message);
@@ -132,7 +173,7 @@ const rpIDNotAllowed = (ctx: GenericEndpointContext) => {
  * options and enforced by its verifier.
  */
 const getUserVerification = (
-	opts: PasskeyOptions,
+	opts: PasskeyPluginOptions,
 	ceremony: PasskeyCeremony,
 ) =>
 	ceremony === "step-up"
@@ -187,6 +228,85 @@ async function storeChallenge(
 }
 
 /**
+ * Consumes the challenge the signed cookie points at, which must have been
+ * stored for `ceremony`.
+ */
+async function consumeChallenge(
+	ctx: GenericEndpointContext,
+	options: RequiredPassKeyOptions,
+	ceremony: PasskeyCeremony,
+) {
+	const webAuthnCookie = ctx.context.createAuthCookie(
+		options.advanced.webAuthnChallengeCookie,
+	);
+	const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
+	if (!verificationToken) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	const data =
+		await ctx.context.internalAdapter.consumeVerificationValue(
+			verificationToken,
+		);
+	if (!data) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	const challenge = JSON.parse(data.value) as StoredChallengeValue;
+	if (challenge.type !== ceremony) {
+		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
+	}
+	return challenge;
+}
+
+async function hasOtherPasskeyWithCredentialId(
+	adapter: Pick<DBAdapter, "findMany">,
+	credentialID: string,
+	passkeyId: string,
+): Promise<boolean> {
+	const rows = await adapter.findMany<Passkey>({
+		model: "passkey",
+		where: [{ field: "credentialID", value: credentialID }],
+		limit: 2,
+	});
+	return rows.some((row) => String(row.id) !== String(passkeyId));
+}
+
+/**
+ * Resolves a single passkey by `credentialID` globally across all users.
+ * Rejects ambiguous duplicate `credentialID` rows rather than silently picking
+ * an arbitrary record.
+ */
+async function findUniquePasskeyByCredentialId(
+	ctx: GenericEndpointContext,
+	credentialID: string,
+	expectedUserId?: string,
+): Promise<Passkey | null> {
+	const adapter = await getCurrentAdapter(ctx.context.adapter);
+	const passkeys = await adapter.findMany<Passkey>({
+		model: "passkey",
+		where: [{ field: "credentialID", value: credentialID }],
+		limit: 2,
+	});
+	if (passkeys.length > 1) {
+		ctx.context.logger.error(
+			"Rejected passkey assertion due to duplicate credentialID records",
+			{ credentialID },
+		);
+		throw APIError.from(
+			"UNAUTHORIZED",
+			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+		);
+	}
+	const passkey = passkeys[0] ?? null;
+	if (!passkey) {
+		return null;
+	}
+	if (expectedUserId !== undefined && passkey.userId !== expectedUserId) {
+		return null;
+	}
+	return passkey;
+}
+
+/**
  * Saves a verified signature counter. Only a larger value is written, so a
  * concurrent verification that finishes later cannot move it back.
  */
@@ -224,38 +344,13 @@ async function verifyAssertion(
 		checkChallenge?: (challenge: StoredChallengeValue) => Promise<void>;
 	},
 ) {
-	const expectedOrigin = getExpectedOrigins(
+	const expectedOrigin = requireExpectedOrigins(
 		options,
 		ctx,
 		response?.response?.clientDataJSON,
+		PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
 	);
-	if (!expectedOrigin) {
-		throw expectedOriginUnavailable(ctx);
-	}
-	if (expectedOrigin.length === 0) {
-		throw APIError.from(
-			"BAD_REQUEST",
-			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
-		);
-	}
-	const webAuthnCookie = ctx.context.createAuthCookie(
-		options.advanced.webAuthnChallengeCookie,
-	);
-	const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
-	if (!verificationToken) {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
-	}
-	const data =
-		await ctx.context.internalAdapter.consumeVerificationValue(
-			verificationToken,
-		);
-	if (!data) {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
-	}
-	const challenge = JSON.parse(data.value) as StoredChallengeValue;
-	if (challenge.type !== ceremony) {
-		throw APIError.from("BAD_REQUEST", PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND);
-	}
+	const challenge = await consumeChallenge(ctx, options, ceremony);
 	await checkChallenge?.(challenge);
 	const passkey = await findPasskey(response.id);
 	if (!passkey) {
@@ -364,13 +459,7 @@ async function verifySessionStepUp(
 				}
 			},
 			findPasskey: (credentialID) =>
-				ctx.context.adapter.findOne<Passkey>({
-					model: "passkey",
-					where: [
-						{ field: "credentialID", value: credentialID },
-						{ field: "userId", value: session.user.id },
-					],
-				}),
+				findUniquePasskeyByCredentialId(ctx, credentialID, session.user.id),
 		},
 	);
 	await finishStepUp(ctx, options, {
@@ -404,27 +493,17 @@ async function verifyRegistrationStepUp(
 	if (!response?.id) {
 		throw APIError.from("FORBIDDEN", PASSKEY_ERROR_CODES.STEP_UP_REQUIRED);
 	}
-	const expectedOrigin = getExpectedOrigins(
+	const expectedOrigin = requireExpectedOrigins(
 		options,
 		ctx,
 		response.response?.clientDataJSON,
+		PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
 	);
-	if (!expectedOrigin) {
-		throw expectedOriginUnavailable(ctx);
-	}
-	if (expectedOrigin.length === 0) {
-		throw APIError.from(
-			"BAD_REQUEST",
-			PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
-		);
-	}
-	const passkey = await ctx.context.adapter.findOne<Passkey>({
-		model: "passkey",
-		where: [
-			{ field: "credentialID", value: response.id },
-			{ field: "userId", value: userId },
-		],
-	});
+	const passkey = await findUniquePasskeyByCredentialId(
+		ctx,
+		response.id,
+		userId,
+	);
 	if (!passkey) {
 		throw APIError.from("UNAUTHORIZED", PASSKEY_ERROR_CODES.PASSKEY_NOT_FOUND);
 	}
@@ -467,11 +546,7 @@ async function checkAssertion(
 	},
 ) {
 	try {
-		const authBaseURL =
-			typeof ctx.context.options.baseURL === "string"
-				? ctx.context.options.baseURL
-				: undefined;
-		const expectedRPID = getExpectedRPID(options, authBaseURL, storedRPID);
+		const expectedRPID = getExpectedRPID(options, ctx, storedRPID);
 		if (!expectedRPID) {
 			throw rpIDNotAllowed(ctx);
 		}
@@ -813,15 +888,7 @@ export const generatePasskeyRegistrationOptions = (
 		async (ctx) => {
 			const { user, fromSession } = await resolveRegistrationUser(opts, ctx);
 			const sessionToken = ctx.context.session?.session?.token;
-			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
-				model: "passkey",
-				where: [
-					{
-						field: "userId",
-						value: user.id,
-					},
-				],
-			});
+			const userPasskeys = await listUserPasskeys(ctx.context, user.id);
 			// A session alone must not add the passkey that later confirms
 			// actions, so the first one needs the app's own check. Existing
 			// passkeys confirm later ones through the `stepUp` options below.
@@ -845,11 +912,7 @@ export const generatePasskeyRegistrationOptions = (
 				ctx,
 			);
 			const userID = await resolveUserHandle(opts, ctx, user);
-			const baseURLString =
-				typeof ctx.context.options.baseURL === "string"
-					? ctx.context.options.baseURL
-					: undefined;
-			const rpID = await resolveRPID(opts, ctx, baseURLString);
+			const rpID = await resolveRPID(opts, ctx, getBaseURLString(ctx));
 			if (!rpID) {
 				throw rpIDNotAllowed(ctx);
 			}
@@ -1042,20 +1105,9 @@ export const generatePasskeyAuthenticationOptions = (
 			const session = await getSessionFromCtx(ctx);
 			let userPasskeys: Passkey[] = [];
 			if (session) {
-				userPasskeys = await ctx.context.adapter.findMany<Passkey>({
-					model: "passkey",
-					where: [
-						{
-							field: "userId",
-							value: session.user.id,
-						},
-					],
-				});
+				userPasskeys = await listUserPasskeys(ctx.context, session.user.id);
 			}
-			const baseURLString =
-				typeof ctx.context.options.baseURL === "string"
-					? ctx.context.options.baseURL
-					: undefined;
+			const baseURLString = getBaseURLString(ctx);
 			const authenticationExtensions = await resolveExtensions(
 				opts.authentication?.extensions,
 				ctx,
@@ -1156,56 +1208,20 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 		},
 		async (ctx) => {
 			const resp = ctx.body.response;
-			const expectedOrigin = getExpectedOrigins(
+			const expectedOrigin = requireExpectedOrigins(
 				options,
 				ctx,
 				resp?.response?.clientDataJSON,
+				PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
 			);
-			if (!expectedOrigin) {
-				throw expectedOriginUnavailable(ctx);
-			}
-			if (expectedOrigin.length === 0) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
-				);
-			}
-			const webAuthnCookie = ctx.context.createAuthCookie(
-				options.advanced.webAuthnChallengeCookie,
-			);
-			const verificationToken = await getSignedCookie(ctx, webAuthnCookie.name);
-			if (!verificationToken) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
-				);
-			}
-
-			const data =
-				await ctx.context.internalAdapter.consumeVerificationValue(
-					verificationToken,
-				);
-			if (!data) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
-				);
-			}
 			const {
-				type: ceremony,
 				registrationSource,
 				expectedChallenge,
 				userData,
 				context,
 				rpID: storedRPID,
 				stepUpChallenge,
-			} = JSON.parse(data.value) as StoredChallengeValue;
-			if (ceremony !== "registration") {
-				throw APIError.from(
-					"BAD_REQUEST",
-					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
-				);
-			}
+			} = await consumeChallenge(ctx, options, "registration");
 
 			const session = requireSession
 				? ctx.context.session
@@ -1239,15 +1255,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 			}
 
 			try {
-				const verifyBaseURL =
-					typeof ctx.context.options.baseURL === "string"
-						? ctx.context.options.baseURL
-						: undefined;
-				const expectedRPID = getExpectedRPID(
-					options,
-					verifyBaseURL,
-					storedRPID,
-				);
+				const expectedRPID = getExpectedRPID(options, ctx, storedRPID);
 				if (!expectedRPID) {
 					throw rpIDNotAllowed(ctx);
 				}
@@ -1277,7 +1285,52 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 				}
 				const { aaguid, credentialDeviceType, credentialBackedUp, credential } =
 					registrationInfo;
+				// Check global credentialID uniqueness before running afterVerification
+				// callbacks (which may create a new user in passkey-first flows).
+				const preCheckAdapter = await getCurrentAdapter(ctx.context.adapter);
+				const existingCredential = await preCheckAdapter.findMany<Passkey>({
+					model: "passkey",
+					where: [{ field: "credentialID", value: credential.id }],
+					limit: 1,
+				});
+				if (existingCredential.length > 0) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
+					);
+				}
+
+				const reconcileInsertedPasskey = async (
+					targetAdapter: Pick<DBAdapter, "findMany" | "deleteMany">,
+					createdPasskeyId: string,
+					createdSessionToken?: string,
+				) => {
+					if (
+						await hasOtherPasskeyWithCredentialId(
+							targetAdapter,
+							credential.id,
+							createdPasskeyId,
+						)
+					) {
+						await targetAdapter.deleteMany({
+							model: "passkey",
+							where: [{ field: "id", value: createdPasskeyId }],
+						});
+						if (createdSessionToken) {
+							await ctx.context.internalAdapter.deleteSession(
+								createdSessionToken,
+							);
+						}
+						throw APIError.from(
+							"BAD_REQUEST",
+							PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
+						);
+					}
+				};
+
+				let passkeyInsertUniqueViolation = false;
 				const persistRegistration = async () => {
+					passkeyInsertUniqueViolation = false;
 					const resolvedUser: PasskeyRegistrationUser = {
 						id: userData.id,
 						name: userData.name || userData.id,
@@ -1329,7 +1382,8 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 						);
 					}
 
-					const adapter = await getCurrentAdapter(ctx.context.adapter);
+					const baseAdapter = ctx.context.adapter;
+					const adapter = await getCurrentAdapter(baseAdapter);
 					// The confirmation covers the user the options were issued for. A
 					// passkey going to another user, or options issued before the user
 					// had a passkey, needs the owner to have no passkeys yet.
@@ -1346,23 +1400,63 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 							PASSKEY_ERROR_CODES.STEP_UP_REQUIRED,
 						);
 					}
-					const pubKey = base64.encode(credential.publicKey);
-					const passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
+					// Re-check immediately before insert after hooks/callbacks so
+					// interleaved registrations fail before creating a row.
+					const existingBeforeInsert = await adapter.findMany<Passkey>({
 						model: "passkey",
-						data: {
-							name: resolvedName,
-							userId: targetUserId,
-							credentialID: credential.id,
-							publicKey: pubKey,
-							counter: credential.counter,
-							deviceType: credentialDeviceType,
-							transports: resp.response.transports?.join(",") ?? "",
-							backedUp: credentialBackedUp,
-							createdAt: new Date(),
-							aaguid,
-						},
+						where: [{ field: "credentialID", value: credential.id }],
+						limit: 1,
 					});
+					if (existingBeforeInsert.length > 0) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
+						);
+					}
+					const pubKey = base64.encode(credential.publicKey);
+					let passkey: Passkey;
+					try {
+						passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
+							model: "passkey",
+							data: {
+								name: resolvedName,
+								userId: targetUserId,
+								credentialID: credential.id,
+								publicKey: pubKey,
+								counter: credential.counter,
+								deviceType: credentialDeviceType,
+								transports: resp.response.transports?.join(",") ?? "",
+								backedUp: credentialBackedUp,
+								createdAt: new Date(),
+								aaguid,
+							},
+						});
+					} catch (error) {
+						if (isUniqueViolation(error)) {
+							passkeyInsertUniqueViolation = true;
+						}
+						throw error;
+					}
+					if (!passkey) {
+						throw APIError.from(
+							"INTERNAL_SERVER_ERROR",
+							PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
+						);
+					}
+					await reconcileInsertedPasskey(adapter, passkey.id);
 					if (!user) {
+						if (adapter !== baseAdapter) {
+							await queueAfterTransactionHook(
+								async () => {
+									await reconcileInsertedPasskey(baseAdapter, passkey.id);
+								},
+								{
+									onError: (error) => {
+										throw error;
+									},
+								},
+							);
+						}
 						return { passkey };
 					}
 
@@ -1380,11 +1474,53 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 							PASSKEY_ERROR_CODES.UNABLE_TO_CREATE_SESSION,
 						);
 					}
+					if (adapter !== baseAdapter) {
+						await queueAfterTransactionHook(
+							async () => {
+								await reconcileInsertedPasskey(
+									baseAdapter,
+									passkey.id,
+									createdSession.token,
+								);
+							},
+							{
+								onError: (error) => {
+									throw error;
+								},
+							},
+						);
+					}
 					return { passkey, session: createdSession, user };
 				};
-				const registration = ctx.body.createSession
-					? await runWithTransaction(ctx.context.adapter, persistRegistration)
-					: await persistRegistration();
+				let registration: Awaited<ReturnType<typeof persistRegistration>>;
+				try {
+					registration = ctx.body.createSession
+						? await runWithTransaction(ctx.context.adapter, persistRegistration)
+						: await persistRegistration();
+				} catch (error) {
+					if (passkeyInsertUniqueViolation && isUniqueViolation(error)) {
+						// Run the conflict lookup after any transaction opened here has
+						// rolled back and released its connection; if still inside a
+						// caller's outer transaction, query that transaction adapter only.
+						const currentAdapter = await getCurrentAdapter(ctx.context.adapter);
+						let hasConflict = false;
+						try {
+							const conflicting = await currentAdapter.findMany<Passkey>({
+								model: "passkey",
+								where: [{ field: "credentialID", value: credential.id }],
+								limit: 1,
+							});
+							hasConflict = conflicting.length > 0;
+						} catch {}
+						if (hasConflict) {
+							throw APIError.from(
+								"BAD_REQUEST",
+								PASSKEY_ERROR_CODES.PREVIOUSLY_REGISTERED,
+							);
+						}
+					}
+					throw error;
+				}
 
 				if (registration.session && registration.user) {
 					await setSessionCookie(ctx, {
@@ -1465,10 +1601,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 				ceremony: "authentication",
 				response: resp,
 				findPasskey: (credentialID) =>
-					ctx.context.adapter.findOne<Passkey>({
-						model: "passkey",
-						where: [{ field: "credentialID", value: credentialID }],
-					}),
+					findUniquePasskeyByCredentialId(ctx, credentialID),
 			});
 			try {
 				if (options.authentication?.afterVerification) {
@@ -1580,21 +1713,14 @@ export const generatePasskeyStepUpOptions = (
 		async (ctx) => {
 			assertStepUpEnabled(opts);
 			const { session, user } = ctx.context.session;
-			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
-				model: "passkey",
-				where: [{ field: "userId", value: user.id }],
-			});
+			const userPasskeys = await listUserPasskeys(ctx.context, user.id);
 			if (!userPasskeys.length) {
 				throw APIError.from(
 					"BAD_REQUEST",
 					PASSKEY_ERROR_CODES.NO_PASSKEYS_REGISTERED,
 				);
 			}
-			const baseURLString =
-				typeof ctx.context.options.baseURL === "string"
-					? ctx.context.options.baseURL
-					: undefined;
-			const rpID = await resolveRPID(opts, ctx, baseURLString);
+			const rpID = await resolveRPID(opts, ctx, getBaseURLString(ctx));
 			if (!rpID) {
 				throw rpIDNotAllowed(ctx);
 			}
@@ -1722,10 +1848,10 @@ export const listPasskeys = createAuthEndpoint(
 		},
 	},
 	async (ctx) => {
-		const passkeys = await ctx.context.adapter.findMany<Passkey>({
-			model: "passkey",
-			where: [{ field: "userId", value: ctx.context.session.user.id }],
-		});
+		const passkeys = await listUserPasskeys(
+			ctx.context,
+			ctx.context.session.user.id,
+		);
 		return ctx.json(passkeys, {
 			status: 200,
 		});

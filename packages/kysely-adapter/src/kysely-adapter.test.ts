@@ -2,10 +2,19 @@ import { DatabaseSync } from "node:sqlite";
 import {
 	DummyDriver,
 	Kysely,
+	MssqlAdapter,
+	MssqlIntrospector,
+	MssqlQueryCompiler,
+	MysqlAdapter,
+	MysqlIntrospector,
+	MysqlQueryCompiler,
 	PostgresAdapter,
 	PostgresIntrospector,
 	PostgresQueryCompiler,
+	SqliteAdapter,
 	SqliteDialect,
+	SqliteIntrospector,
+	SqliteQueryCompiler,
 } from "kysely";
 import { describe, expect, it, vi } from "vitest";
 import { kyselyAdapter } from "./kysely-adapter";
@@ -236,6 +245,161 @@ describe("kysely-adapter", () => {
 				update: { json: { done: true } },
 			});
 			expect(parameters).toEqual([[{ done: true }, 1, 2, 3, 4]]);
+		});
+	});
+
+	describe("LIKE wildcard escaping", () => {
+		const createCompilingAdapter = (
+			type: "sqlite" | "postgres" | "mysql" | "mssql",
+		) => {
+			const queries: { sql: string; parameters: unknown[] }[] = [];
+			const dialectByType = {
+				sqlite: {
+					createAdapter: () => new SqliteAdapter(),
+					createDriver: () => new DummyDriver(),
+					createIntrospector: (db: Kysely<unknown>) =>
+						new SqliteIntrospector(db),
+					createQueryCompiler: () => new SqliteQueryCompiler(),
+				},
+				postgres: {
+					createAdapter: () => new PostgresAdapter(),
+					createDriver: () => new DummyDriver(),
+					createIntrospector: (db: Kysely<unknown>) =>
+						new PostgresIntrospector(db),
+					createQueryCompiler: () => new PostgresQueryCompiler(),
+				},
+				mysql: {
+					createAdapter: () => new MysqlAdapter(),
+					createDriver: () => new DummyDriver(),
+					createIntrospector: (db: Kysely<unknown>) =>
+						new MysqlIntrospector(db),
+					createQueryCompiler: () => new MysqlQueryCompiler(),
+				},
+				mssql: {
+					createAdapter: () => new MssqlAdapter(),
+					createDriver: () => new DummyDriver(),
+					createIntrospector: (db: Kysely<unknown>) =>
+						new MssqlIntrospector(db),
+					createQueryCompiler: () => new MssqlQueryCompiler(),
+				},
+			}[type];
+			const db = new Kysely<unknown>({
+				dialect: dialectByType,
+				log: (event) => {
+					queries.push({
+						sql: event.query.sql,
+						parameters: [...event.query.parameters],
+					});
+				},
+			});
+			return {
+				adapter: kyselyAdapter(db, { type })({}),
+				queries,
+			};
+		};
+
+		it.each([
+			{
+				type: "sqlite" as const,
+				expectedEscaped: "!![!%!_\\",
+				insensitiveUsesIlike: false,
+			},
+			{
+				type: "postgres" as const,
+				expectedEscaped: "!![!%!_\\",
+				insensitiveUsesIlike: true,
+			},
+			{
+				type: "mysql" as const,
+				expectedEscaped: "!![!%!_\\",
+				insensitiveUsesIlike: false,
+			},
+			{
+				type: "mssql" as const,
+				expectedEscaped: "!!![!%!_\\",
+				insensitiveUsesIlike: false,
+			},
+		])(
+			"compiles ESCAPE '!' and dialect escaping for $type",
+			async ({ type, expectedEscaped, insensitiveUsesIlike }) => {
+				const { adapter, queries } = createCompilingAdapter(type);
+				const input = "![%_\\";
+
+				for (const operator of [
+					"contains",
+					"starts_with",
+					"ends_with",
+				] as const) {
+					const expectedPattern =
+						operator === "contains"
+							? `%${expectedEscaped}%`
+							: operator === "starts_with"
+								? `${expectedEscaped}%`
+								: `%${expectedEscaped}`;
+
+					const expectedParameters =
+						type === "mssql" ? [expectedPattern] : [expectedPattern, 100];
+
+					queries.length = 0;
+					await adapter.findMany({
+						model: "user",
+						where: [{ field: "name", operator, value: input }],
+					});
+					expect(queries).toHaveLength(1);
+					expect(queries[0]!.sql).toContain("LIKE");
+					expect(queries[0]!.sql).toContain("ESCAPE '!'");
+					expect(queries[0]!.sql).not.toContain("ILIKE");
+					expect(queries[0]!.parameters).toEqual(expectedParameters);
+
+					queries.length = 0;
+					await adapter.findMany({
+						model: "user",
+						where: [
+							{ field: "name", operator, value: input, mode: "insensitive" },
+						],
+					});
+					expect(queries).toHaveLength(1);
+					expect(queries[0]!.sql).toContain("ESCAPE '!'");
+					if (insensitiveUsesIlike) {
+						expect(queries[0]!.sql).toContain("ILIKE");
+						expect(queries[0]!.sql).not.toContain("LOWER(");
+					} else {
+						expect(queries[0]!.sql).toContain("LOWER(");
+						expect(queries[0]!.sql).toContain("LIKE LOWER(");
+					}
+					expect(queries[0]!.parameters).toEqual(expectedParameters);
+				}
+			},
+		);
+
+		it("coerces numbers and booleans and rejects nullish or object LIKE operands", async () => {
+			const { adapter, queries } = createCompilingAdapter("sqlite");
+
+			await adapter.findMany({
+				model: "user",
+				where: [{ field: "name", operator: "contains", value: 100 }],
+			});
+			await adapter.findMany({
+				model: "user",
+				where: [{ field: "name", operator: "starts_with", value: true }],
+			});
+			expect(queries.map((q) => q.parameters)).toEqual([
+				["%100%", 100],
+				["true%", 100],
+			]);
+
+			for (const invalid of [null, undefined, { nested: 1 }, ["a"]]) {
+				await expect(
+					adapter.findMany({
+						model: "user",
+						where: [
+							{ field: "name", operator: "contains", value: invalid as never },
+						],
+					}),
+				).rejects.toThrow(
+					'The value for the field "name" must be a string, number, or boolean when using the "contains" operator.',
+				);
+			}
 		});
 	});
 });

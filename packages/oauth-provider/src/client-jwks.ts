@@ -1,10 +1,16 @@
 import { BetterAuthError } from "@better-auth/core/error";
-import type { ClientAssertionSigningAlgorithm } from "@better-auth/core/oauth2";
+import type {
+	ClientAssertionSigningAlgorithm,
+	PrivateKeyJwtSigningAlgorithm,
+} from "@better-auth/core/oauth2";
 import {
 	CLIENT_ASSERTION_SIGNING_ALGORITHMS,
 	PRIVATE_KEY_JWT_SIGNING_ALGORITHMS,
 } from "@better-auth/core/oauth2";
-import { hasPrivateJwkMember } from "@better-auth/core/oauth2/internal";
+import {
+	hasPrivateJwkMember,
+	runtimeCanVerifyJws,
+} from "@better-auth/core/oauth2/internal";
 import { APIError } from "better-auth/api";
 import type { JSONWebKeySet } from "jose";
 import type { OAuthClient } from "./types/oauth";
@@ -12,15 +18,41 @@ import type { OAuthClient } from "./types/oauth";
 /** A client's inline public JWK Set, as registration and key rotation accept it. */
 export type ClientJwks = NonNullable<OAuthClient["jwks"]>;
 
-const EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE = {
-	"P-256": "ES256",
-	"P-384": "ES384",
-	"P-521": "ES512",
-} as const satisfies Record<
-	string,
-	(typeof PRIVATE_KEY_JWT_SIGNING_ALGORITHMS)[number]
->;
-const OKP_PRIVATE_KEY_JWT_SIGNING_CURVES = ["Ed25519"] as const;
+export const MAX_CLIENT_JWKS_KEYS = 100;
+export const MAX_CLIENT_JWKS_BYTES = 64 * 1024;
+
+const utf8Encoder = new TextEncoder();
+
+/**
+ * Returns `true` when `serialized` exceeds {@link MAX_CLIENT_JWKS_BYTES} in
+ * UTF-8 bytes. Each UTF-16 code unit encodes to between 1 and 3 UTF-8 bytes
+ * (surrogate pairs: 2 units to 4 bytes), so `length <= bytes <= length * 3`.
+ */
+export function exceedsMaxClientJwksStringBytes(serialized: string): boolean {
+	if (serialized.length > MAX_CLIENT_JWKS_BYTES) return true;
+	if (serialized.length * 3 <= MAX_CLIENT_JWKS_BYTES) return false;
+	return utf8Encoder.encode(serialized).byteLength > MAX_CLIENT_JWKS_BYTES;
+}
+
+/** Returns `true` when `value` cannot serialize within {@link MAX_CLIENT_JWKS_BYTES} UTF-8 bytes. */
+export function exceedsMaxClientJwksBytes(value: unknown): boolean {
+	let serialized: string | undefined;
+	try {
+		serialized = JSON.stringify(value);
+	} catch {
+		return true;
+	}
+	return (
+		typeof serialized !== "string" ||
+		exceedsMaxClientJwksStringBytes(serialized)
+	);
+}
+
+const EC_ALGORITHM_BY_CURVE = new Map<unknown, PrivateKeyJwtSigningAlgorithm>([
+	["P-256", "ES256"],
+	["P-384", "ES384"],
+	["P-521", "ES512"],
+]);
 
 /**
  * Throws unless `algorithms` is a non-empty list of distinct algorithms the
@@ -38,6 +70,11 @@ export function assertValidAssertionSigningAlgorithms(
 		if (!supported.includes(algorithm)) {
 			throw new BetterAuthError(
 				`assertionSigningAlgorithms does not support ${algorithm}. Use one of ${supported.join(", ")}.`,
+			);
+		}
+		if (!runtimeCanVerifyJws(algorithm)) {
+			throw new BetterAuthError(
+				`assertionSigningAlgorithms includes ${algorithm}, which this runtime's WebCrypto cannot verify`,
 			);
 		}
 		if (seen.has(algorithm)) {
@@ -67,6 +104,8 @@ export type PublicClientJwksValidationResult =
 			valid: false;
 			error:
 				| "jwks must be an RFC 7517 JWK Set object with a non-empty keys array"
+				| "jwks must contain at most 100 keys"
+				| "jwks must not exceed 64 KiB"
 				| "jwks must contain only public asymmetric keys"
 				| "jwks keys must be supported public JWKs with required key parameters"
 				| "jwks key alg must be supported for private_key_jwt and compatible with its key type and signing curve";
@@ -83,38 +122,18 @@ function hasStringMember(
 	return typeof key[memberName] === "string" && key[memberName].length > 0;
 }
 
-function isSupportedEcSigningCurve(
-	curve: unknown,
-): curve is keyof typeof EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE {
-	return (
-		typeof curve === "string" &&
-		Object.prototype.hasOwnProperty.call(
-			EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE,
-			curve,
-		)
-	);
-}
-
-function isSupportedOkpSigningCurve(
-	curve: unknown,
-): curve is (typeof OKP_PRIVATE_KEY_JWT_SIGNING_CURVES)[number] {
-	return OKP_PRIVATE_KEY_JWT_SIGNING_CURVES.some(
-		(signingCurve) => signingCurve === curve,
-	);
-}
-
 function isSupportedPublicJwk(key: Record<string, unknown>): boolean {
 	switch (key.kty) {
 		case "RSA":
 			return hasStringMember(key, "n") && hasStringMember(key, "e");
 		case "EC":
 			return (
-				isSupportedEcSigningCurve(key.crv) &&
+				EC_ALGORITHM_BY_CURVE.has(key.crv) &&
 				hasStringMember(key, "x") &&
 				hasStringMember(key, "y")
 			);
 		case "OKP":
-			return isSupportedOkpSigningCurve(key.crv) && hasStringMember(key, "x");
+			return key.crv === "Ed25519" && hasStringMember(key, "x");
 		case "AKP":
 			return hasStringMember(key, "alg") && hasStringMember(key, "pub");
 		default:
@@ -130,12 +149,12 @@ function canSignWith(
 		case "RSA":
 			return algorithm.startsWith("RS") || algorithm.startsWith("PS");
 		case "EC":
-			return (
-				isSupportedEcSigningCurve(key.crv) &&
-				EC_PRIVATE_KEY_JWT_ALGORITHM_BY_CURVE[key.crv] === algorithm
-			);
+			return EC_ALGORITHM_BY_CURVE.get(key.crv) === algorithm;
 		case "OKP":
-			return isSupportedOkpSigningCurve(key.crv) && algorithm === "EdDSA";
+			return (
+				key.crv === "Ed25519" &&
+				(algorithm === "EdDSA" || algorithm === "Ed25519")
+			);
 		case "AKP":
 			return algorithm.startsWith("ML-DSA-");
 		default:
@@ -151,11 +170,11 @@ function hasUsableAlgorithm(
 	key: Record<string, unknown>,
 	algorithms: readonly ClientAssertionSigningAlgorithm[],
 ): boolean {
-	if (key.alg === undefined) {
-		return algorithms.some((algorithm) => canSignWith(key, algorithm));
-	}
-	const algorithm = algorithms.find((candidate) => candidate === key.alg);
-	return algorithm !== undefined && canSignWith(key, algorithm);
+	return algorithms.some(
+		(algorithm) =>
+			(key.alg === undefined || key.alg === algorithm) &&
+			canSignWith(key, algorithm),
+	);
 }
 
 /**
@@ -179,6 +198,18 @@ export function validatePublicClientJwks(
 			valid: false,
 			error:
 				"jwks must be an RFC 7517 JWK Set object with a non-empty keys array",
+		};
+	}
+	if (keys.length > MAX_CLIENT_JWKS_KEYS) {
+		return {
+			valid: false,
+			error: "jwks must contain at most 100 keys",
+		};
+	}
+	if (exceedsMaxClientJwksBytes(input)) {
+		return {
+			valid: false,
+			error: "jwks must not exceed 64 KiB",
 		};
 	}
 

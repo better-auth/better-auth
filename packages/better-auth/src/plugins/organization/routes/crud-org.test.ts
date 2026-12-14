@@ -790,3 +790,198 @@ describe("updateOrganization", async () => {
 		expect(org?.logo).toBeNull();
 	});
 });
+
+describe("side-effect-free GET reads and deleteOrganization session cleanup", () => {
+	it("does not clear a valid activeOrganizationId when getOrganization or getFullOrganization returns 403", async () => {
+		const { auth, client, signInWithTestUser, cookieSetter } =
+			await getTestInstance(
+				{
+					plugins: [organization()],
+				},
+				{
+					clientOptions: {
+						plugins: [organizationClient()],
+					},
+				},
+			);
+
+		const { headers: ownerHeaders } = await signInWithTestUser();
+		const otherOrg = await auth.api.createOrganization({
+			body: { name: "Other Org", slug: "other-org" },
+			headers: ownerHeaders,
+		});
+
+		const memberHeaders = new Headers();
+		await client.signUp.email(
+			{
+				email: "member-read@test.com",
+				password: "password123",
+				name: "Member Read",
+			},
+			{ onSuccess: cookieSetter(memberHeaders) },
+		);
+		const memberOrg = await auth.api.createOrganization({
+			body: { name: "Member Org", slug: "member-org" },
+			headers: memberHeaders,
+		});
+		await auth.api.setActiveOrganization({
+			body: { organizationId: memberOrg!.id },
+			headers: memberHeaders,
+		});
+
+		const getOrgRes = await client.organization.getOrganization({
+			query: { organizationId: otherOrg!.id },
+			fetchOptions: { headers: memberHeaders },
+		});
+		expect(getOrgRes.error?.status).toBe(403);
+		expect(getOrgRes.error?.code).toBe(
+			ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION.code,
+		);
+
+		const sessionAfterGetOrg = await auth.api.getSession({
+			headers: memberHeaders,
+		});
+		expect(sessionAfterGetOrg?.session.activeOrganizationId).toBe(
+			memberOrg!.id,
+		);
+
+		const getFullOrgRes = await client.organization.getFullOrganization({
+			query: { organizationId: otherOrg!.id },
+			fetchOptions: { headers: memberHeaders },
+		});
+		expect(getFullOrgRes.error?.status).toBe(403);
+		expect(getFullOrgRes.error?.code).toBe(
+			ORGANIZATION_ERROR_CODES.USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION.code,
+		);
+
+		const sessionAfterGetFull = await auth.api.getSession({
+			headers: memberHeaders,
+		});
+		expect(sessionAfterGetFull?.session.activeOrganizationId).toBe(
+			memberOrg!.id,
+		);
+	});
+
+	it.for([
+		{ mode: "database" as const },
+		{ mode: "secondaryStorage" as const },
+	])(
+		"clears activeOrganizationId and activeTeamId across all member sessions on deleteOrganization ($mode)",
+		async ({ mode }) => {
+			const store = new Map<string, string>();
+			const { auth, client, signInWithTestUser, cookieSetter, testUser } =
+				await getTestInstance(
+					{
+						...(mode === "secondaryStorage"
+							? {
+									secondaryStorage: {
+										get: async (key) => store.get(key) ?? null,
+										getAndDelete: async (key) => {
+											const val = store.get(key) ?? null;
+											store.delete(key);
+											return val;
+										},
+										increment: async (key) => {
+											const next = Number(store.get(key) ?? "0") + 1;
+											store.set(key, String(next));
+											return next;
+										},
+										set: async (key, value) => {
+											store.set(key, value);
+										},
+										delete: async (key) => {
+											store.delete(key);
+										},
+									},
+								}
+							: {}),
+						plugins: [organization({ teams: { enabled: true } })],
+					},
+					{
+						clientOptions: {
+							plugins: [organizationClient({ teams: { enabled: true } })],
+						},
+					},
+				);
+
+			const { headers: ownerSession1, user: ownerUser } =
+				await signInWithTestUser();
+			const ownerSession2 = new Headers();
+			await client.signIn.email(
+				{ email: testUser.email, password: testUser.password },
+				{ onSuccess: cookieSetter(ownerSession2) },
+			);
+
+			const memberSession1 = new Headers();
+			const signUpRes = await client.signUp.email(
+				{
+					email: `del-member-${mode}@test.com`,
+					password: "password123",
+					name: "Del Member",
+				},
+				{ onSuccess: cookieSetter(memberSession1) },
+			);
+			const memberSession2 = new Headers();
+			await client.signIn.email(
+				{
+					email: `del-member-${mode}@test.com`,
+					password: "password123",
+				},
+				{ onSuccess: cookieSetter(memberSession2) },
+			);
+
+			const org = await auth.api.createOrganization({
+				body: { name: `Delete Org ${mode}`, slug: `delete-org-${mode}` },
+				headers: ownerSession1,
+			});
+			const team = await auth.api.createTeam({
+				body: { name: "Core Team", organizationId: org!.id },
+				headers: ownerSession1,
+			});
+			await auth.api.addTeamMember({
+				body: { teamId: team!.id, userId: ownerUser.id },
+				headers: ownerSession1,
+			});
+			await auth.api.addMember({
+				body: {
+					organizationId: org!.id,
+					userId: signUpRes.data!.user.id,
+					role: "member",
+					teamId: team!.id,
+				},
+			});
+
+			for (const headers of [
+				ownerSession1,
+				ownerSession2,
+				memberSession1,
+				memberSession2,
+			]) {
+				await auth.api.setActiveOrganization({
+					body: { organizationId: org!.id },
+					headers,
+				});
+				await auth.api.setActiveTeam({
+					body: { teamId: team!.id },
+					headers,
+				});
+			}
+
+			await auth.api.deleteOrganization({
+				body: { organizationId: org!.id },
+				headers: ownerSession1,
+			});
+
+			for (const headers of [
+				ownerSession1,
+				ownerSession2,
+				memberSession1,
+				memberSession2,
+			]) {
+				const active = await auth.api.getSession({ headers });
+				expect(active?.session.activeOrganizationId).toBeNull();
+				expect(active?.session.activeTeamId).toBeNull();
+			}
+		},
+	);
+});

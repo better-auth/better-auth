@@ -15,6 +15,7 @@ export const DPOP_PROOF_TYPE = "dpop+jwt";
 
 export const DPOP_SIGNING_ALGORITHMS = [
 	"EdDSA",
+	"Ed25519",
 	"ES256",
 	"ES512",
 	"PS256",
@@ -536,6 +537,13 @@ export interface EnforceDpopBindingParams {
 	replayStore?: DpopReplayStore;
 	proofMaxAgeSeconds?: number;
 	signingAlgorithms?: readonly string[];
+	/**
+	 * When `true`, reject unbound access tokens and require a DPoP-bound token
+	 * accompanied by a valid DPoP proof.
+	 *
+	 * @default false
+	 */
+	required?: boolean;
 }
 
 /**
@@ -547,7 +555,9 @@ export interface EnforceDpopBindingParams {
  *
  * Throws a {@link DpopBindingError} on any mismatch so callers map the
  * `invalid_token` / `invalid_dpop_proof` code into their own transport. Returns
- * normally for a valid bearer token (no `cnf.jkt`, no DPoP scheme).
+ * normally for a valid bearer token (no `cnf.jkt`, no DPoP scheme) when
+ * `required` is `false`; rejects unbound tokens with `invalid_token` when
+ * `required` is `true`.
  */
 export async function enforceDpopBinding({
 	payload,
@@ -558,6 +568,7 @@ export async function enforceDpopBinding({
 	replayStore,
 	proofMaxAgeSeconds,
 	signingAlgorithms,
+	required = false,
 }: EnforceDpopBindingParams): Promise<void> {
 	const dpopJkt = getDpopJktFromPayload(payload);
 
@@ -566,6 +577,12 @@ export async function enforceDpopBinding({
 			throw createDpopBindingError(
 				"invalid_token",
 				"DPoP authorization requires a DPoP-bound access token",
+			);
+		}
+		if (required) {
+			throw createDpopBindingError(
+				"invalid_token",
+				"DPoP-bound access token is required",
 			);
 		}
 		return;

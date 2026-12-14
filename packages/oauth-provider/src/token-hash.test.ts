@@ -25,6 +25,7 @@ describe("ID Token hash claims", () => {
 		["ES384", SHA_384_AT_HASH],
 		["ES512", SHA_512_AT_HASH],
 		["EdDSA", SHA_512_AT_HASH],
+		["Ed25519", SHA_512_AT_HASH],
 		["ML-DSA-44", SHAKE256_64_AT_HASH],
 		["ML-DSA-65", SHAKE256_64_AT_HASH],
 		["ML-DSA-87", SHAKE256_64_AT_HASH],

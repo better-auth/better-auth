@@ -30,6 +30,7 @@ const DIGEST_BY_ALGORITHM = new Map<string, TokenHashDigest>(
 		ES512: SHA_512,
 		// The JWT plugin creates EdDSA keys only on Ed25519.
 		EdDSA: SHA_512,
+		Ed25519: SHA_512,
 		"ML-DSA-44": SHAKE256_64,
 		"ML-DSA-65": SHAKE256_64,
 		"ML-DSA-87": SHAKE256_64,

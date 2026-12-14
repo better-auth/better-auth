@@ -32,7 +32,6 @@ import { checkPassword } from "../utils/password";
 import {
 	getBaseURL,
 	getConfiguredBaseURL,
-	getOrigin,
 	isDynamicBaseURLConfig,
 } from "../utils/url";
 import {
@@ -300,7 +299,7 @@ Most of the features of Better Auth will not work correctly.`,
 
 	const initialTrustedOrigins = options.trustedOrigins;
 	const initialBaseURL = options.baseURL;
-	const { trustedOrigins, configuredTrustedOrigins } = await getTrustedOrigins(
+	const { trustedOrigins, isConfiguredTrustedOrigin } = await getTrustedOrigins(
 		isDynamicConfig ? options : { ...options, baseURL: configuredBaseURL },
 	);
 	if (baseURL && !configuredBaseURL) {
@@ -327,12 +326,8 @@ Most of the features of Better Auth will not work correctly.`,
 		},
 		tables,
 		trustedOrigins,
-		configuredTrustedOrigins,
 		trustedProviders,
-		isConfiguredTrustedOrigin(url) {
-			const origin = getOrigin(url);
-			return origin !== null && this.configuredTrustedOrigins.includes(origin);
-		},
+		isConfiguredTrustedOrigin,
 		isTrustedOrigin(url, settings) {
 			return this.trustedOrigins.some((origin) =>
 				matchesOriginPattern(url, origin, settings),
@@ -486,7 +481,7 @@ Most of the features of Better Auth will not work correctly.`,
 			refreshedOrigins.trustedOrigins.unshift(new URL(baseURL).origin);
 		}
 		ctx.trustedOrigins = refreshedOrigins.trustedOrigins;
-		ctx.configuredTrustedOrigins = refreshedOrigins.configuredTrustedOrigins;
+		ctx.isConfiguredTrustedOrigin = refreshedOrigins.isConfiguredTrustedOrigin;
 	}
 
 	ctx.checkSchema = runtimeSchemaCheckFor(ctx.adapter);

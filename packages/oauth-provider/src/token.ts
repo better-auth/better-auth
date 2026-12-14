@@ -56,12 +56,14 @@ import type { GrantType } from "./types/oauth";
 import { verificationValueSchema } from "./types/zod";
 import { pickClaims } from "./userinfo";
 import {
+	canSignIdTokens,
 	clientAllowsGrant,
 	decryptStoredClientSecret,
 	destructureCredentials,
 	extractClientCredentials,
 	getAuthEndpointUrl,
 	getClient,
+	getClientSecretStorage,
 	getJwtPlugin,
 	getStoredToken,
 	isInvalidJwtError,
@@ -304,8 +306,8 @@ async function createJwtAccessToken(
 }
 
 /**
- * Creates a user id token in code_authorization with scope of 'openid'
- * and hybrid/implicit (not yet implemented) flows
+ * Creates an ID token for a user token grant whose effective scope includes
+ * `openid`.
  */
 async function createIdToken(
 	ctx: GenericEndpointContext,
@@ -389,7 +391,7 @@ async function createIdToken(
 					new TextEncoder().encode(
 						await decryptStoredClientSecret(
 							ctx,
-							opts.storeClientSecret,
+							getClientSecretStorage(opts),
 							client.clientSecret!,
 						),
 					),
@@ -1281,6 +1283,13 @@ async function createUserTokens(
 		});
 	}
 	const isJwtAccessToken = audienceClaim && !opts.disableJwtPlugin;
+	if (user && effectiveScopes.includes("openid") && !canSignIdTokens(opts)) {
+		throw new APIError("BAD_REQUEST", {
+			error_description:
+				"openid scope is not supported when ID tokens cannot be signed",
+			error: "invalid_scope",
+		});
+	}
 	const isIdToken = user && effectiveScopes.includes("openid");
 	const metadata = parseClientMetadata(client.metadata);
 	const additionalIdTokenClaims =

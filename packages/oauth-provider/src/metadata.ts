@@ -7,6 +7,7 @@ import { getAssertionSigningAlgorithms } from "./client-jwks";
 import {
 	applyOAuthProviderMetadataExtensions,
 	assertAdvertisedAuthMethodsSupported,
+	BUILT_IN_CONFIDENTIAL_AUTH_METHODS,
 	getClientDiscoveries,
 	getSupportedAuthMethods,
 	getSupportedGrantTypes,
@@ -51,9 +52,11 @@ export function authServerMetadata(
 			...(overrides?.public_client_supported
 				? (["none"] satisfies TokenEndpointAuthMethod[])
 				: []),
-			"client_secret_basic",
-			"client_secret_post",
-			"private_key_jwt",
+			...BUILT_IN_CONFIDENTIAL_AUTH_METHODS,
+		];
+	const endpointAuthMethods: TokenEndpointAuthMethod[] =
+		overrides?.endpoint_auth_methods_supported ?? [
+			...BUILT_IN_CONFIDENTIAL_AUTH_METHODS,
 		];
 	const endpointAuthSigningAlgorithms = getAssertionSigningAlgorithms({
 		assertionSigningAlgorithms:
@@ -88,12 +91,7 @@ export function authServerMetadata(
 		token_endpoint_auth_signing_alg_values_supported: [
 			...endpointAuthSigningAlgorithms,
 		],
-		introspection_endpoint_auth_methods_supported:
-			overrides?.endpoint_auth_methods_supported ?? [
-				"client_secret_basic",
-				"client_secret_post",
-				"private_key_jwt",
-			],
+		introspection_endpoint_auth_methods_supported: endpointAuthMethods,
 		introspection_endpoint_auth_signing_alg_values_supported: [
 			...endpointAuthSigningAlgorithms,
 		],
@@ -101,11 +99,7 @@ export function authServerMetadata(
 			...(tokenEndpointAuthMethods.includes("none")
 				? (["none"] satisfies TokenEndpointAuthMethod[])
 				: []),
-			...(overrides?.endpoint_auth_methods_supported ?? [
-				"client_secret_basic",
-				"client_secret_post",
-				"private_key_jwt",
-			]),
+			...endpointAuthMethods,
 		],
 		revocation_endpoint_auth_signing_alg_values_supported: [
 			...endpointAuthSigningAlgorithms,
@@ -113,8 +107,9 @@ export function authServerMetadata(
 		code_challenge_methods_supported: ["S256"],
 		authorization_response_iss_parameter_supported: true,
 		dpop_signing_alg_values_supported:
-			overrides?.dpop_signing_alg_values_supported ??
-			([...DPOP_SIGNING_ALGORITHMS] as JWSAlgorithms[]),
+			overrides?.dpop_signing_alg_values_supported ?? [
+				...DPOP_SIGNING_ALGORITHMS,
+			],
 		backchannel_logout_supported: backchannelSupported,
 		backchannel_logout_session_supported: backchannelSupported,
 	};
@@ -135,26 +130,23 @@ function buildAuthServerMetadata(
 		: getJwtPlugin(ctx.context).options;
 	const clientDiscoveries = getClientDiscoveries(opts);
 	// Any contributed `clientDiscovery` implicitly produces public clients
-	// (CIMD, wallet attestation, etc.), so it flips `public_client_supported`
-	// and the advertised `"none"` auth method alongside unauthenticated DCR.
+	// (CIMD, wallet attestation, etc.), so it enables the advertised `"none"`
+	// auth method alongside unauthenticated DCR.
 	// `advertisedMetadata.token_endpoint_auth_methods_supported` overrides the
 	// derivation, so a provider with protected DCR can still advertise that its
 	// token endpoint accepts public clients.
 	assertAdvertisedAuthMethodsSupported(opts);
-	const advertisedAuthMethods =
-		opts.advertisedMetadata?.token_endpoint_auth_methods_supported;
-	const publicClientSupported = advertisedAuthMethods
-		? advertisedAuthMethods.includes("none")
-		: opts.allowUnauthenticatedClientRegistration ||
-			clientDiscoveries.length > 0;
 	const authMetadata = authServerMetadata(ctx, jwtPluginOptions, {
 		scopes_supported: opts.advertisedMetadata?.scopes_supported ?? opts.scopes,
 		dynamic_client_registration_supported: opts.allowDynamicClientRegistration,
-		public_client_supported: publicClientSupported,
 		grant_types_supported: getSupportedGrantTypes(opts),
 		token_endpoint_auth_methods_supported:
-			advertisedAuthMethods ??
-			getSupportedAuthMethods(opts, { includeNone: publicClientSupported }),
+			opts.advertisedMetadata?.token_endpoint_auth_methods_supported ??
+			getSupportedAuthMethods(opts, {
+				includeNone:
+					opts.allowUnauthenticatedClientRegistration ||
+					clientDiscoveries.length > 0,
+			}),
 		endpoint_auth_methods_supported: getSupportedAuthMethods(opts),
 		jwt_disabled: opts.disableJwtPlugin,
 		dpop_signing_alg_values_supported: opts.dpop?.signingAlgorithms,

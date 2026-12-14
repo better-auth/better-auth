@@ -593,3 +593,28 @@ describe("memory adapter serial ids", () => {
 		expect(db.widget!.map((row) => row.name).sort()).toEqual(["a", "b"]);
 	});
 });
+
+it("returns the remaining row when cursor paging across mixed-case string ids", async () => {
+	const { adapter } = setup();
+	await seedWidget(adapter, "a-provider", "first");
+	await seedWidget(adapter, "Z-provider", "second");
+
+	const firstPage = await adapter.findMany<{ id: string }>({
+		model: "widget",
+		sortBy: { field: "id", direction: "asc" },
+		limit: 1,
+	});
+	expect(firstPage).toHaveLength(1);
+
+	const secondPage = await adapter.findMany<{ id: string }>({
+		model: "widget",
+		where: [{ field: "id", value: firstPage[0]!.id, operator: "gt" }],
+		sortBy: { field: "id", direction: "asc" },
+		limit: 1,
+	});
+
+	expect(secondPage).toHaveLength(1);
+	expect(new Set([...firstPage, ...secondPage].map((row) => row.id))).toEqual(
+		new Set(["a-provider", "Z-provider"]),
+	);
+});

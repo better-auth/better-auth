@@ -1,6 +1,11 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import type { JWTPayload } from "jose";
-import { decodeProtectedHeader, generateKeyPair } from "jose";
+import {
+	createLocalJWKSet,
+	decodeProtectedHeader,
+	generateKeyPair,
+	jwtVerify,
+} from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { jwt } from ".";
@@ -470,6 +475,113 @@ describe("JWKs without a stored algorithm", () => {
 			});
 		},
 	);
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/11348
+ * @see https://www.rfc-editor.org/rfc/rfc9864.html
+ */
+describe("Ed25519 keys and the EdDSA label", () => {
+	const options = {
+		jwks: {
+			keyPairConfig: { alg: "Ed25519" },
+			disablePrivateKeyEncryption: true,
+		},
+	} as const;
+
+	it("keeps signing EdDSA with an Ed25519 key that has no stored algorithm", async () => {
+		const { auth } = await getTestInstance({ plugins: [jwt(options)] });
+		const ctx = asShim(await auth.$context);
+		const legacy = await provisionKey(ctx, {
+			alg: "EdDSA",
+			persistAlg: false,
+		});
+
+		await expect(auth.api.getJwks()).resolves.toMatchObject({
+			keys: [{ kid: legacy.id, alg: "EdDSA" }],
+		});
+		const token = await signJWT(makeSignCtx(ctx), {
+			options,
+			payload: { sub: "u1" },
+			signingKeyId: legacy.id,
+		});
+		expect(decodeProtectedHeader(token)).toMatchObject({
+			alg: "EdDSA",
+			kid: legacy.id,
+		});
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "u1" } });
+	});
+
+	it("signs Ed25519 with a key whose public JWK is labelled Ed25519", async () => {
+		const { auth } = await getTestInstance({
+			plugins: [jwt({ jwks: { disablePrivateKeyEncryption: true } })],
+		});
+		const ctx = asShim(await auth.$context);
+		const { publicWebKey, privateWebKey } = await generateExportedKeyPair({
+			jwks: { keyPairConfig: { alg: "Ed25519" } },
+		});
+		const key = await ctx.adapter.create<Omit<Jwk, "id">, Jwk>({
+			model: "jwks",
+			data: {
+				publicKey: JSON.stringify({ ...publicWebKey, alg: "Ed25519" }),
+				privateKey: JSON.stringify(privateWebKey),
+				createdAt: new Date(),
+			},
+		});
+
+		await expect(auth.api.getJwks()).resolves.toMatchObject({
+			keys: [{ kid: key.id, alg: "Ed25519" }],
+		});
+		const token = await signJWT(makeSignCtx(ctx), {
+			options: { jwks: { disablePrivateKeyEncryption: true } },
+			payload: { sub: "u1" },
+			signingKeyId: key.id,
+		});
+		expect(decodeProtectedHeader(token)).toMatchObject({
+			alg: "Ed25519",
+			kid: key.id,
+		});
+		await expect(
+			auth.api.verifyJWT({ body: { token } }),
+		).resolves.toMatchObject({ payload: { sub: "u1" } });
+	});
+
+	it("moves to an Ed25519 key once the EdDSA key expires, and old tokens keep verifying", async () => {
+		const { auth } = await getTestInstance({ plugins: [jwt(options)] });
+		const ctx = asShim(await auth.$context);
+		const eddsa = await provisionKey(ctx, { alg: "EdDSA" });
+		const signCtx = makeSignCtx(ctx);
+
+		const oldToken = await signJWT(signCtx, {
+			options,
+			payload: { sub: "u1" },
+		});
+		expect(decodeProtectedHeader(oldToken)).toMatchObject({
+			alg: "EdDSA",
+			kid: eddsa.id,
+		});
+
+		await ctx.adapter.update({
+			model: "jwks",
+			where: [{ field: "id", value: eddsa.id }],
+			update: { expiresAt: new Date(Date.now() - 1000) },
+		});
+		const newToken = await signJWT(signCtx, {
+			options,
+			payload: { sub: "u1" },
+		});
+		const newHeader = decodeProtectedHeader(newToken);
+		expect(newHeader.alg).toBe("Ed25519");
+		expect(newHeader.kid).not.toBe(eddsa.id);
+
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys.map((k) => k.alg).sort()).toEqual(["Ed25519", "EdDSA"]);
+		const keySet = createLocalJWKSet(jwks);
+		await expect(jwtVerify(oldToken, keySet)).resolves.toBeDefined();
+		await expect(jwtVerify(newToken, keySet)).resolves.toBeDefined();
+	});
 });
 
 /**

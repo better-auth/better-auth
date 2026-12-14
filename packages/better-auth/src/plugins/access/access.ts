@@ -118,7 +118,9 @@ export function role<
 			for (const [requestedResource, requestedActions] of Object.entries(
 				request,
 			)) {
-				const allowedActions = statements[requestedResource];
+				const allowedActions = Object.hasOwn(statements, requestedResource)
+					? statements[requestedResource]
+					: undefined;
 				if (!allowedActions) {
 					if (connector === "AND") {
 						return unknownResourceResponse(requestedResource);

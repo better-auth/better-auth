@@ -475,7 +475,7 @@ describe("mongodb-adapter", () => {
 			identifier: "magic-link-token",
 		});
 		expect(findOneAndDelete).toHaveBeenCalledWith(
-			{ identifier: "magic-link-token" },
+			{ identifier: { $eq: "magic-link-token" } },
 			expect.objectContaining({ includeResultMetadata: true }),
 		);
 	});
@@ -546,7 +546,7 @@ describe("mongodb-adapter", () => {
 		// `$inc` fails on an explicit null; `$ifNull` starts null and missing
 		// counters from 0 in the same atomic update.
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
-			{ key: "a" },
+			{ key: { $eq: "a" } },
 			[{ $set: { count: { $add: [{ $ifNull: ["$count", 0] }, 1] } } }],
 			expect.anything(),
 		);
@@ -571,7 +571,7 @@ describe("mongodb-adapter", () => {
 		});
 
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
-			{ key: "a" },
+			{ key: { $eq: "a" } },
 			[{ $set: expect.objectContaining({ key: { $literal: "$count" } }) }],
 			expect.anything(),
 		);
@@ -627,7 +627,7 @@ describe("mongodb-adapter", () => {
 		});
 
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
-			{ email: "user@example.com" },
+			{ email: { $eq: "user@example.com" } },
 			[
 				{
 					$set: {
@@ -667,7 +667,7 @@ describe("mongodb-adapter", () => {
 			lastRequest: 1700000000000,
 		});
 		expect(findOneAndUpdate).toHaveBeenCalledWith(
-			{ key: "a" },
+			{ key: { $eq: "a" } },
 			{ $set: { lastRequest: 1700000000000 } },
 			expect.objectContaining({
 				returnDocument: "after",
@@ -888,6 +888,340 @@ describe("uuid support", () => {
 
 		expect(result).not.toBeNull();
 		expect((result as Record<string, unknown>).id).toBe(uuid);
+	});
+});
+
+describe("where value conformance", () => {
+	const createCapturingAdapter = (options: BetterAuthOptions = {}) => {
+		const matches: unknown[] = [];
+		const aggregate = vi.fn((pipeline: { $match?: unknown }[]) => {
+			matches.push(pipeline[0]?.$match);
+			return { toArray: async () => [] };
+		});
+		const findOneAndUpdate = vi.fn(async (where: unknown) => {
+			matches.push(where);
+			return { value: null };
+		});
+		const deleteOne = vi.fn(async (where: unknown) => {
+			matches.push(where);
+			return { deletedCount: 0 };
+		});
+		const db = {
+			collection: vi.fn(() => ({
+				aggregate,
+				createIndex: vi.fn(async () => "index"),
+				deleteOne,
+				findOneAndUpdate,
+				listIndexes: vi.fn(() => ({ toArray: async () => [] })),
+			})),
+		} as unknown as Db;
+		const adapter = mongodbAdapter(db, { transaction: false })(options);
+		return { adapter, matches };
+	};
+
+	it.each([
+		["eq", { $ne: null }],
+		["eq", { nested: "value" }],
+		["eq", new ObjectId()],
+		["eq", /abc/],
+		["eq", undefined],
+		["ne", { nested: "value" }],
+		["gt", [1, 2]],
+		["in", [{ nested: "value" }]],
+		["in", [true, false]],
+		["in", ["one", 2]],
+		["in", [new Date("2026-01-01T00:00:00.000Z")]],
+		["in", [new ObjectId()]],
+		["contains", 42],
+		["starts_with", null],
+		["ends_with", { $regex: ".*" }],
+	] as const)("rejects a non-scalar %s operand", async (operator, value) => {
+		const { adapter, matches } = createCapturingAdapter();
+
+		await expect(
+			adapter.findOne({
+				model: "user",
+				where: [{ field: "email", operator, value: value as never }],
+			}),
+		).rejects.toThrow("Invalid where value");
+		expect(matches).toEqual([]);
+	});
+
+	it("reports UNSUPPORTED_OPERATOR for unknown operators regardless of operand shape", async () => {
+		const { adapter, matches } = createCapturingAdapter();
+
+		for (const value of ["scalar", ["a"], { nested: "value" }]) {
+			await expect(
+				adapter.findOne({
+					model: "user",
+					where: [
+						{
+							field: "email",
+							operator: "unknown_op" as never,
+							value: value as never,
+						},
+					],
+				}),
+			).rejects.toMatchObject({
+				code: "UNSUPPORTED_OPERATOR",
+				message: "Unsupported operator: unknown_op",
+			});
+		}
+		expect(matches).toEqual([]);
+	});
+
+	it.each([
+		["email", "value@example.com", { email: { $eq: "value@example.com" } }],
+		["emailVerified", true, { emailVerified: { $eq: true } }],
+		["image", null, { image: { $eq: null } }],
+	] as const)(
+		"uses literal equality for %s",
+		async (field, value, expectedMatch) => {
+			const { adapter, matches } = createCapturingAdapter();
+
+			await adapter.findOne({
+				model: "user",
+				where: [{ field, value }],
+			});
+
+			expect(matches).toEqual([expectedMatch]);
+		},
+	);
+
+	it("preserves date equality and range filters", async () => {
+		const createdAt = new Date("2026-01-01T00:00:00.000Z");
+		const { adapter, matches } = createCapturingAdapter();
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "createdAt", value: createdAt }],
+		});
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "createdAt", operator: "gte", value: createdAt }],
+		});
+
+		expect(matches).toEqual([
+			{ createdAt: { $eq: createdAt } },
+			{ createdAt: { $gte: createdAt } },
+		]);
+	});
+
+	it("preserves declared array-field equality and range filters", async () => {
+		const { adapter, matches } = createCapturingAdapter({
+			user: {
+				additionalFields: {
+					tags: { type: "string[]" },
+					scores: { type: "number[]" },
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "tags", value: ["a", "b"] }],
+		});
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "scores", operator: "gt", value: [1, 2] }],
+		});
+
+		expect(matches).toEqual([
+			{ tags: { $eq: ["a", "b"] } },
+			{ scores: { $gt: [1, 2] } },
+		]);
+	});
+
+	it("preserves configured BSON IDs on ID fields", async () => {
+		const objectId = new ObjectId();
+		const uuid = new UUID();
+		const objectIdAdapter = createCapturingAdapter();
+		const uuidAdapter = createCapturingAdapter({
+			advanced: { database: { generateId: "uuid" } },
+		});
+
+		await objectIdAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", value: objectId as never }],
+		});
+		await uuidAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", value: uuid as never }],
+		});
+		await objectIdAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", operator: "in", value: [objectId] as never }],
+		});
+		await uuidAdapter.adapter.findOne({
+			model: "user",
+			where: [{ field: "id", operator: "in", value: [uuid] as never }],
+		});
+
+		expect(objectIdAdapter.matches).toEqual([
+			{ _id: { $eq: objectId } },
+			{ _id: { $in: [objectId] } },
+		]);
+		expect(uuidAdapter.matches).toEqual([
+			{ _id: { $eq: uuid } },
+			{ _id: { $in: [uuid] } },
+		]);
+	});
+
+	it("preserves transformed ID arrays in update filters", async () => {
+		const nativeId = new ObjectId();
+		const legacyId = "legacy-id";
+		const { adapter, matches } = createCapturingAdapter({
+			user: {
+				additionalFields: {
+					memberIds: {
+						type: "string[]",
+						references: { model: "user", field: "id" },
+					},
+				},
+			},
+		});
+
+		await adapter.update({
+			model: "user",
+			where: [
+				{
+					field: "id",
+					operator: "in",
+					value: [nativeId.toHexString(), legacyId],
+				},
+			],
+			update: { name: "Updated User" },
+		});
+		await adapter.update({
+			model: "user",
+			where: [
+				{
+					field: "memberIds",
+					value: [nativeId.toHexString(), legacyId],
+				},
+			],
+			update: { name: "Updated User" },
+		});
+
+		expect(matches).toEqual([
+			{ _id: { $in: [nativeId, legacyId] } },
+			{ memberIds: { $eq: [nativeId, legacyId] } },
+		]);
+	});
+
+	it("preserves JSON object filters after adapter input transforms", async () => {
+		const { adapter, matches } = createCapturingAdapter({
+			user: { additionalFields: { profile: { type: "json" } } },
+		});
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "profile", value: { nested: "value" } as never }],
+		});
+
+		expect(matches).toEqual([{ profile: { $eq: '{"nested":"value"}' } }]);
+	});
+
+	it("wraps eq in $eq and validates operands even when a custom generateId is configured", async () => {
+		const hexId = new ObjectId().toHexString();
+		const { adapter, matches } = createCapturingAdapter({
+			advanced: {
+				database: {
+					generateId: () => "custom-id",
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "id", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", value: hexId }],
+		});
+
+		expect(matches).toEqual([
+			{ _id: { $eq: hexId } },
+			{ userId: { $eq: hexId } },
+		]);
+
+		await expect(
+			adapter.findOne({
+				model: "user",
+				where: [{ field: "id", value: { $ne: null } as never }],
+			}),
+		).rejects.toThrow("Invalid where value");
+	});
+
+	it("serializes renamed ID reference fields using the logical schema field", async () => {
+		const objectId = new ObjectId();
+		const hexId = objectId.toHexString();
+		const legacyId = "legacy-user-id";
+		const { adapter, matches } = createCapturingAdapter({
+			session: {
+				fields: {
+					userId: "user_id",
+				},
+			},
+			user: {
+				additionalFields: {
+					memberIds: {
+						type: "string[]",
+						fieldName: "member_ids",
+						references: { model: "user", field: "id" },
+					},
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", operator: "ne", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", operator: "in", value: [hexId, legacyId] }],
+		});
+		await adapter.delete({
+			model: "session",
+			where: [{ field: "userId", operator: "gt", value: hexId }],
+		});
+		await adapter.findOne({
+			model: "user",
+			where: [{ field: "memberIds", value: [hexId, legacyId] }],
+		});
+
+		expect(matches).toEqual([
+			{ user_id: { $eq: objectId } },
+			{ user_id: { $ne: objectId } },
+			{ user_id: { $in: [objectId, legacyId] } },
+			{ user_id: { $gt: objectId } },
+			{ member_ids: { $eq: [objectId, legacyId] } },
+		]);
+	});
+
+	it("serializes renamed UUID reference fields when generateId is 'uuid'", async () => {
+		const uuidStr = "550e8400-e29b-41d4-a716-446655440000";
+		const { adapter, matches } = createCapturingAdapter({
+			advanced: { database: { generateId: "uuid" } },
+			session: {
+				fields: {
+					userId: "user_id",
+				},
+			},
+		});
+
+		await adapter.findOne({
+			model: "session",
+			where: [{ field: "userId", value: uuidStr }],
+		});
+
+		expect(matches).toEqual([{ user_id: { $eq: new UUID(uuidStr) } }]);
 	});
 });
 

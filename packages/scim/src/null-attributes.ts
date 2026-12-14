@@ -1,3 +1,4 @@
+import { SCIM_MAX_VALUE_DEPTH } from "./patch-limits";
 import { createSCIMError } from "./scim-error";
 
 /**
@@ -8,7 +9,7 @@ import { createSCIMError } from "./scim-error";
  */
 
 /** Deeper values are left as-is for schema validation to reject. */
-const SCIM_NULL_STRIP_MAX_DEPTH = 32;
+const SCIM_NULL_STRIP_MAX_DEPTH = SCIM_MAX_VALUE_DEPTH;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -123,7 +124,9 @@ function splitNullAttributes(
 			target.kind === "merge" ? readSingleRecord(entry) : undefined;
 		if (target.kind === "merge" && record) {
 			const nested = splitNullAttributes(record, target.subPath, resolveTarget);
-			removals.push(...nested.removals);
+			for (const removal of nested.removals) {
+				removals.push(removal);
+			}
 			const keepEntry =
 				Object.keys(nested.value).length > 0 ||
 				Object.keys(record).length === 0;

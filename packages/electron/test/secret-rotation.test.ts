@@ -16,11 +16,13 @@ const unknownSecret = {
 	value: "secret-c-that-is-at-least-32-chars-long",
 };
 
-const transferPayload = JSON.stringify({
-	client_id: "electron",
-	code_challenge: "challenge-from-cookie",
-	state: "state-from-cookie",
-});
+const makeTransferPayload = (expiresAt = Date.now() + 60_000) =>
+	JSON.stringify({
+		client_id: "electron",
+		code_challenge: "challenge-from-cookie",
+		state: "state-from-cookie",
+		expiresAt,
+	});
 
 async function signedCookie(name: string, value: string, secret: string) {
 	const signature = await makeSignature(value, secret);
@@ -64,6 +66,7 @@ async function setup() {
 describe("secret rotation for the electron transfer cookie", () => {
 	it("completes a sign-in transfer started under an earlier secret", async () => {
 		const { rotated, signIn } = await setup();
+		const transferPayload = makeTransferPayload();
 
 		const response = await signIn(
 			await signedCookie(
@@ -93,6 +96,7 @@ describe("secret rotation for the electron transfer cookie", () => {
 
 	it("ignores a transfer cookie no configured secret signed", async () => {
 		const { signIn } = await setup();
+		const transferPayload = makeTransferPayload();
 
 		const response = await signIn(
 			await signedCookie(
@@ -107,9 +111,11 @@ describe("secret rotation for the electron transfer cookie", () => {
 		expect(body.electron_authorization_code).toBeUndefined();
 	});
 
-	it("refreshes a transfer cookie an earlier secret signed under the current secret", async () => {
+	it("refreshes a transfer cookie an earlier secret signed under the current secret without extending its deadline", async () => {
 		const { before, rotated } = await setup();
 		const { headers } = await before.signInWithTestUser();
+		const expiresAt = Date.now() + 45_000;
+		const transferPayload = makeTransferPayload(expiresAt);
 
 		const response = await rotated.auth.handler(
 			new Request("http://localhost:3000/api/auth/change-password", {
@@ -144,5 +150,8 @@ describe("secret rotation for the electron transfer cookie", () => {
 		expect(cookieValue).toBe(
 			`${transferPayload}.${await makeSignature(transferPayload, secretB.value)}`,
 		);
+		const maxAgeMatch = refreshed!.match(/Max-Age=(\d+)/i);
+		expect(maxAgeMatch).not.toBeNull();
+		expect(Number(maxAgeMatch![1])).toBeLessThanOrEqual(45);
 	});
 });

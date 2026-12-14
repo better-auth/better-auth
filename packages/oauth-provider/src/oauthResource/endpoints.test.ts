@@ -219,6 +219,43 @@ describe("resource admin CRUD", () => {
 		expect(ids).toContain("https://api.example.com/a");
 		expect(ids).toContain("https://api.example.com/b");
 	});
+
+	it("list returns every resource beyond defaultFindManyLimit", async () => {
+		const opts = {
+			loginPage: "/login",
+			consentPage: "/consent",
+		} as OAuthOptions<Scope[]>;
+		const instance = await getTestInstance({
+			advanced: {
+				database: {
+					defaultFindManyLimit: 2,
+				},
+			},
+			plugins: [jwt(), oauthProvider(opts)],
+		});
+		resetSeedStateForTests();
+		const ctx = await instance.auth.$context;
+		await seedResourcesOnce(ctx as unknown as AuthContext, opts);
+		const { headers } = await instance.signInWithTestUser();
+
+		const expected = [
+			"https://api.example.com/r1",
+			"https://api.example.com/r2",
+			"https://api.example.com/r3",
+		];
+		for (const identifier of expected) {
+			await instance.auth.api.adminCreateOAuthResource({
+				body: { identifier },
+				headers,
+			});
+		}
+
+		const list = (await instance.auth.api.adminListOAuthResources({
+			headers,
+		})) as OAuthResource[];
+		expect(list).toHaveLength(3);
+		expect(list.map((r) => r.identifier).sort()).toEqual(expected);
+	});
 });
 
 describe("resourcePrivileges gate", () => {
@@ -599,7 +636,18 @@ describe("resource admin CRUD — signingAlgorithm validation (bug #10)", () => 
 	it("accepts every supported JWS asymmetric algorithm", async () => {
 		const instance = await boot();
 		const headers = await signedInHeaders(instance);
-		const algs = ["EdDSA", "ES256", "ES512", "PS256", "RS256"] as const;
+		const algs = [
+			"EdDSA",
+			"Ed25519",
+			"ES256",
+			"ES384",
+			"ES512",
+			"ML-DSA-44",
+			"ML-DSA-65",
+			"ML-DSA-87",
+			"PS256",
+			"RS256",
+		] as const;
 		for (const alg of algs) {
 			const id = `https://api.example.com/alg-${alg.toLowerCase()}`;
 			await expect(

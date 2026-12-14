@@ -5593,3 +5593,260 @@ describe("api key custom storage errors", async () => {
 		expect(output).not.toContain(created!.key);
 	});
 });
+
+describe("api-key storage failure redaction", async () => {
+	it("redacts raw storage errors on update and delete while logging them internally", async () => {
+		let failWrites = false;
+		let failDeletes = false;
+		const store = new Map<string, string>();
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				logger: {
+					level: "error",
+					log(level, message, ...args) {
+						if (level === "error") {
+							loggedErrors.push({ message, args });
+						}
+					},
+				},
+				plugins: [
+					apiKey({
+						storage: "secondary-storage",
+						customStorage: {
+							set(key, value) {
+								if (failWrites) {
+									throw new Error(
+										"FATAL: relation secret_internal_table violates constraint",
+									);
+								}
+								store.set(key, value);
+							},
+							get(key) {
+								return store.get(key) ?? null;
+							},
+							getAndDelete(key) {
+								const value = store.get(key) ?? null;
+								store.delete(key);
+								return value;
+							},
+							increment(key) {
+								const count = Number(store.get(key) ?? 0) + 1;
+								store.set(key, String(count));
+								return count;
+							},
+							delete(key) {
+								if (failDeletes) {
+									throw new Error(
+										"FATAL: redis://internal-host:6379 connection refused",
+									);
+								}
+								store.delete(key);
+							},
+						},
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [apiKeyClient()] } },
+		);
+
+		const { headers } = await signInWithTestUser();
+		const { data: created } = await client.apiKey.create(
+			{ name: "initial-name" },
+			{ headers },
+		);
+		expect(created?.id).toBeTruthy();
+
+		failWrites = true;
+		loggedErrors.length = 0;
+		const updateRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/update", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({
+					keyId: created!.id,
+					name: "updated-name",
+				}),
+			}),
+		);
+		failWrites = false;
+
+		expect(updateRes.status).toBe(500);
+		const updateBody = await updateRes.text();
+		expect(updateBody).toContain(ERROR_CODES.FAILED_TO_UPDATE_API_KEY.code);
+		expect(updateBody).toContain(ERROR_CODES.FAILED_TO_UPDATE_API_KEY.message);
+		expect(updateBody).not.toContain("secret_internal_table");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.message).toBe("Failed to update API key:");
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"secret_internal_table",
+		);
+
+		failDeletes = true;
+		loggedErrors.length = 0;
+		const deleteRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/delete", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({
+					keyId: created!.id,
+				}),
+			}),
+		);
+		failDeletes = false;
+
+		expect(deleteRes.status).toBe(500);
+		const deleteBody = await deleteRes.text();
+		expect(deleteBody).toContain(ERROR_CODES.FAILED_TO_DELETE_API_KEY.code);
+		expect(deleteBody).toContain(ERROR_CODES.FAILED_TO_DELETE_API_KEY.message);
+		expect(deleteBody).not.toContain("internal-host:6379");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.message).toBe("Failed to delete API key:");
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"internal-host:6379",
+		);
+	});
+
+	it("redacts adapter errors in deleteAllExpiredApiKeys while keeping background cleanup non-throwing", async () => {
+		const loggedErrors: Array<{ message: string; args: unknown[] }> = [];
+		const { auth, client, signInWithTestUser } = await getTestInstance(
+			{
+				logger: {
+					level: "error",
+					log(level, message, ...args) {
+						if (level === "error") {
+							loggedErrors.push({ message, args });
+						}
+					},
+				},
+				plugins: [apiKey()],
+			},
+			{ clientOptions: { plugins: [apiKeyClient()] } },
+		);
+		const { headers } = await signInWithTestUser();
+		const { adapter } = await auth.$context;
+		const originalDeleteMany = adapter.deleteMany.bind(adapter);
+
+		let mode: "pass" | "reject" | "sync-throw" = "reject";
+		vi.spyOn(adapter, "deleteMany").mockImplementation((input) => {
+			if (input.model === "apikey") {
+				if (mode === "reject") {
+					return Promise.reject(
+						new Error("FATAL: postgres://db-internal:5432/prod timeout"),
+					);
+				}
+				if (mode === "sync-throw") {
+					throw new Error("FATAL: sync driver crash on internal-replica");
+				}
+			}
+			return originalDeleteMany(input);
+		});
+
+		const asyncRes = await auth.api.deleteAllExpiredApiKeys();
+		expect(asyncRes).toEqual({
+			success: false,
+			error: {
+				code: "FAILED_TO_DELETE_EXPIRED_API_KEYS",
+				message: "Failed to delete expired API keys",
+			},
+		});
+		expect(JSON.stringify(asyncRes)).not.toContain("db-internal");
+		expect(loggedErrors).toHaveLength(1);
+		expect(loggedErrors[0]?.args[0]).toBeInstanceOf(Error);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"db-internal",
+		);
+
+		loggedErrors.length = 0;
+		mode = "sync-throw";
+		const syncRes = await auth.api.deleteAllExpiredApiKeys({
+			asResponse: true,
+		});
+		expect(syncRes.status).toBe(200);
+		const syncBody = await syncRes.json();
+		expect(syncBody).toEqual({
+			success: false,
+			error: {
+				code: "FAILED_TO_DELETE_EXPIRED_API_KEYS",
+				message: "Failed to delete expired API keys",
+			},
+		});
+		expect(JSON.stringify(syncBody)).not.toContain("internal-replica");
+		expect(loggedErrors).toHaveLength(1);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"internal-replica",
+		);
+
+		// Advance past the 10-second cleanup cooldown so background cleanup runs
+		// and verifies a synchronous adapter throw is caught and logged cleanly.
+		loggedErrors.length = 0;
+		const now = Date.now();
+		vi.useFakeTimers({ toFake: ["Date"], now: now + 11_000 });
+		try {
+			const listRes = await client.apiKey.list({
+				fetchOptions: { headers },
+			});
+			expect(listRes.error).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(loggedErrors).toHaveLength(1);
+		expect((loggedErrors[0]?.args[0] as Error).message).toContain(
+			"internal-replica",
+		);
+	});
+});
+
+describe("api-key create response caching", () => {
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc9111#section-5.2.2.5
+	 */
+	it("sets no-store cache headers on POST /api-key/create responses", async () => {
+		const { auth, signInWithTestUser } = await getTestInstance(
+			{
+				plugins: [apiKey()],
+			},
+			{ clientOptions: { plugins: [apiKeyClient()] } },
+		);
+		const { headers } = await signInWithTestUser();
+
+		const okRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/create", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ name: "no-store-key" }),
+			}),
+		);
+		expect(okRes.status).toBe(200);
+		expect(okRes.headers.get("cache-control")).toBe("no-store");
+		expect(okRes.headers.get("pragma")).toBe("no-cache");
+		const okBody = (await okRes.json()) as { key?: string };
+		expect(okBody.key).toBeTruthy();
+
+		const errRes = await auth.handler(
+			new Request("http://localhost:3000/api/auth/api-key/create", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					cookie: headers.get("cookie") || "",
+				},
+				body: JSON.stringify({ name: "bad-key", remaining: 5 }),
+			}),
+		);
+		expect(errRes.status).toBe(400);
+		expect(errRes.headers.get("cache-control")).toBe("no-store");
+		expect(errRes.headers.get("pragma")).toBe("no-cache");
+	});
+});
