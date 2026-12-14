@@ -40,7 +40,7 @@ import type {
 	PasskeyRegistrationUser,
 	WebAuthnChallengeValue,
 } from "./types";
-import { getExpectedOrigins, getExpectedRPID, getRpID } from "./utils";
+import { getExpectedOrigins, getRpID } from "./utils";
 
 type PasskeyCeremony = "registration" | "authentication";
 
@@ -772,7 +772,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					response: resp,
 					expectedChallenge,
 					expectedOrigin,
-					expectedRPID: getExpectedRPID(options, verifyBaseURL),
+					expectedRPID: getRpID(options, verifyBaseURL),
 					requireUserVerification:
 						getUserVerification(options, "registration") === "required",
 				}).catch((e) => {
@@ -1027,7 +1027,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 					response: resp as AuthenticationResponseJSON,
 					expectedChallenge,
 					expectedOrigin,
-					expectedRPID: getExpectedRPID(options, authBaseURL),
+					expectedRPID: getRpID(options, authBaseURL),
 					credential: {
 						id: passkey.credentialID,
 						publicKey: base64.decode(passkey.publicKey),

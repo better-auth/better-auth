@@ -13,22 +13,6 @@ export function getRpID(options: PasskeyOptions, baseURL?: string | undefined) {
 }
 
 /**
- * The RP IDs a ceremony response may be bound to. The plugin rejects an empty
- * `expectedRPID` when it is created, because the verifier skips the RP ID
- * check for an empty value.
- */
-export function getExpectedRPID(
-	options: PasskeyOptions,
-	baseURL?: string | undefined,
-): string | string[] {
-	const { expectedRPID } = options;
-	if (expectedRPID === undefined) {
-		return getRpID(options, baseURL);
-	}
-	return typeof expectedRPID === "string" ? expectedRPID : [...expectedRPID];
-}
-
-/**
  * The origins a ceremony may come from, decided by server configuration so the
  * request cannot choose its verification target. Without an explicit `origin`,
  * that is the `baseURL` origin plus the origin the credential reports when
@@ -100,28 +84,21 @@ function getReportedOrigin(clientDataJSON: unknown): string | null {
 }
 
 /**
- * A wildcard allowed host can resolve to any sibling under a shared RP ID,
+ * A wildcard allowed host can resolve to any sibling under a shared `rpID`,
  * and every sibling can produce assertions for it, so the request host cannot
- * stand in for the relying party's origin there. Every RP ID the verifier
- * accepts counts: a set `rpID` and each `expectedRPID`.
+ * stand in for the relying party's origin there.
  */
 export function wildcardHostCoversRpID(
-	options: Pick<PasskeyOptions, "rpID" | "expectedRPID">,
+	options: PasskeyOptions,
 	baseURL: BetterAuthOptions["baseURL"],
 ) {
-	if (typeof baseURL !== "object") {
+	const rpID = options.rpID;
+	if (!rpID || typeof baseURL !== "object") {
 		return false;
 	}
-	// Host names compare case-insensitively, and a trailing dot names the same host.
-	const normalize = (host: string) => host.toLowerCase().replace(/\.$/, "");
-	const rpIDs = [options.rpID, options.expectedRPID ?? []]
-		.flat()
-		.filter((rpID): rpID is string => !!rpID)
-		.map(normalize);
 	return baseURL.allowedHosts.some((pattern) => {
-		const hostname = normalize(
-			pattern.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[:/]/)[0] ?? "",
-		);
+		const hostname =
+			pattern.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[:/]/)[0] ?? "";
 		const wildcard = Math.max(
 			hostname.lastIndexOf("*"),
 			hostname.lastIndexOf("?"),
@@ -130,12 +107,11 @@ export function wildcardHostCoversRpID(
 			return false;
 		}
 		const suffix = hostname.slice(wildcard + 1).replace(/^\./, "");
-		return rpIDs.some(
-			(rpID) =>
-				!suffix ||
-				suffix === rpID ||
-				suffix.endsWith(`.${rpID}`) ||
-				rpID.endsWith(`.${suffix}`),
+		return (
+			!suffix ||
+			suffix === rpID ||
+			suffix.endsWith(`.${rpID}`) ||
+			rpID.endsWith(`.${suffix}`)
 		);
 	});
 }
