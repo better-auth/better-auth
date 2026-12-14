@@ -495,51 +495,6 @@ function stripTeamMembershipKeys(members: StoredTeamMember[]): TeamMember[] {
 	return members.map(stripTeamMembershipKey);
 }
 
-async function attachUsersToMembers<M extends { userId: string }>(
-	adapter: Pick<DBAdapter, "findMany">,
-	members: readonly M[],
-) {
-	// An empty `in` list is a syntax error on Postgres and MSSQL.
-	if (members.length === 0) {
-		return [];
-	}
-	// Bound each chunk query to its size so low defaultFindManyLimit values
-	// cannot truncate a chunk while staying within D1's 100 bound parameters.
-	const userMap = new Map<string, User>();
-	const userIds = [...new Set(members.map((member) => member.userId))];
-	for (const userIdChunk of chunkArray(userIds)) {
-		const users = await adapter.findMany<User>({
-			model: "user",
-			where: [
-				{
-					field: "id",
-					value: userIdChunk,
-					operator: "in",
-				},
-			],
-			limit: userIdChunk.length,
-		});
-		for (const user of users) {
-			userMap.set(user.id, user);
-		}
-	}
-	return members.map((member) => {
-		const user = userMap.get(member.userId);
-		if (!user) {
-			throw new BetterAuthError("Unexpected error: User not found for member");
-		}
-		return {
-			...member,
-			user: {
-				id: user.id,
-				name: user.name,
-				email: user.email,
-				image: user.image,
-			},
-		};
-	});
-}
-
 export const getOrgAdapter = <O extends OrganizationOptions>(
 	context: AuthContext,
 	options?: O | undefined,
@@ -722,8 +677,51 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					],
 				}),
 			]);
+			// An empty `in` list is a syntax error on Postgres and MSSQL.
+			if (members[0].length === 0) {
+				return {
+					members: [],
+					total: members[1],
+				};
+			}
+			// Bound each chunk query to its size so low defaultFindManyLimit values
+			// cannot truncate a chunk while staying within D1's 100 bound parameters.
+			const userMap = new Map<string, User>();
+			const userIds = [...new Set(members[0].map((member) => member.userId))];
+			for (const userIdChunk of chunkArray(userIds)) {
+				const users = await adapter.findMany<User>({
+					model: "user",
+					where: [
+						{
+							field: "id",
+							value: userIdChunk,
+							operator: "in",
+						},
+					],
+					limit: userIdChunk.length,
+				});
+				for (const user of users) {
+					userMap.set(user.id, user);
+				}
+			}
 			return {
-				members: await attachUsersToMembers(adapter, members[0]),
+				members: members[0].map((member) => {
+					const user = userMap.get(member.userId);
+					if (!user) {
+						throw new BetterAuthError(
+							"Unexpected error: User not found for member",
+						);
+					}
+					return {
+						...member,
+						user: {
+							id: user.id,
+							name: user.name,
+							email: user.email,
+							image: user.image,
+						},
+					};
+				}),
 				total: members[1],
 			};
 		},
@@ -1307,7 +1305,35 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				team: teams,
 				...org
 			} = result;
-			const membersWithUsers = await attachUsersToMembers(adapter, members);
+			const userIds = [...new Set(members.map((member) => member.userId))];
+			const userMap = new Map<string, User>();
+			for (const userIdChunk of chunkArray(userIds)) {
+				const users = await adapter.findMany<User>({
+					model: "user",
+					where: [{ field: "id", value: userIdChunk, operator: "in" }],
+					limit: userIdChunk.length,
+				});
+				for (const user of users) {
+					userMap.set(user.id, user);
+				}
+			}
+			const membersWithUsers = members.map((member) => {
+				const user = userMap.get(member.userId);
+				if (!user) {
+					throw new BetterAuthError(
+						"Unexpected error: User not found for member",
+					);
+				}
+				return {
+					...member,
+					user: {
+						id: user.id,
+						name: user.name,
+						email: user.email,
+						image: user.image,
+					},
+				};
+			});
 
 			const filteredOrg = filterOutputFields(org, orgAdditionalFields);
 			const filteredTeams = teams?.map(
