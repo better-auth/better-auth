@@ -7,9 +7,11 @@ import { defaultRoles } from "./access";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
 import type {
 	HasPermissionBaseInput,
+	PermissionRoles,
 	PreparedPermissionCheck,
 } from "./permission";
 import {
+	canonicalizeRequestedPermissions,
 	evaluatePreparedPermission,
 	preparePermissionCheck,
 } from "./permission";
@@ -58,10 +60,7 @@ export function canonicalizePermissions(
 	return JSON.stringify(normalized);
 }
 
-type ResolvedRoles = Map<
-	string,
-	Parameters<typeof evaluatePreparedPermission>[2]
->;
+type ResolvedRoles = Map<string, PermissionRoles>;
 
 /**
  * Request-scoped role cache, isolated by adapter and organization options before
@@ -97,62 +96,35 @@ export async function invalidateOrganizationRoleCache(
 	cache?.delete(organizationId);
 }
 
-export const hasPermission = async (
-	input: {
-		organizationId: string;
-		/**
-		 * Reuse roles already loaded for this organization in the current request.
-		 * The cache ends with the request.
-		 *
-		 * @default false
-		 */
-		useMemoryCache?: boolean | undefined;
-	} & HasPermissionBaseInput,
+type HasPermissionInput = {
+	organizationId: string;
+	/**
+	 * Reuse roles already loaded for this organization in the current request.
+	 * The cache ends with the request.
+	 *
+	 * @default false
+	 */
+	useMemoryCache?: boolean | undefined;
+} & HasPermissionBaseInput;
+
+async function loadResolvedOrganizationRoles(
+	input: HasPermissionInput,
 	ctx: GenericEndpointContext,
-) => {
-	const prepared = preparePermissionCheck(input);
-	if (!prepared.ok) {
-		if (prepared.reason === "missing_permissions") {
-			return false;
-		}
-		throwPermissionCheckError(prepared.reason);
-	}
-	if (prepared.roles.length === 0) {
-		return false;
-	}
-	const creatorRole = input.options.creatorRole || "owner";
-	if (
-		input.allowCreatorAllPermissions &&
-		prepared.roles.includes(creatorRole)
-	) {
-		return true;
-	}
-	if (prepared.resourceCount === 0) {
-		return false;
-	}
-
-	const staticRoles: Parameters<typeof evaluatePreparedPermission>[2] =
-		input.options.roles || defaultRoles;
-	const acRoles: Parameters<typeof evaluatePreparedPermission>[2] =
-		Object.assign(Object.create(null), staticRoles);
-	const ac = input.options.ac;
-	if (
-		!ctx ||
-		!input.organizationId ||
-		!input.options.dynamicAccessControl?.enabled ||
-		!ac
-	) {
-		return evaluatePreparedPermission(prepared, input, acRoles);
-	}
-
+	staticRoles: PermissionRoles,
+): Promise<PermissionRoles> {
+	const ac = input.options.ac!;
 	const cache = await getRequestScopedRolesCache(ctx, input.options);
 	const cached = input.useMemoryCache
 		? cache?.get(input.organizationId)
 		: undefined;
 	if (cached) {
-		return evaluatePreparedPermission(prepared, input, cached);
+		return cached;
 	}
 
+	const acRoles: PermissionRoles = Object.assign(
+		Object.create(null),
+		staticRoles,
+	);
 	const roles = await findAllPages<
 		Omit<OrganizationRole, "permission"> & { permission: string }
 	>(
@@ -232,7 +204,40 @@ export const hasPermission = async (
 	}
 
 	cache?.set(input.organizationId, acRoles);
-	return evaluatePreparedPermission(prepared, input, acRoles);
+	return acRoles;
+}
+
+export const hasPermission = async (
+	input: HasPermissionInput,
+	ctx: GenericEndpointContext,
+) => {
+	const requested = canonicalizeRequestedPermissions(input.permissions);
+	let roles: PermissionRoles = input.options.roles || defaultRoles;
+	let prepared = preparePermissionCheck(input, roles, requested);
+	// Dynamic roles can add permissions to a configured role or define a missing name.
+	const needsRoles = prepared.ok
+		? prepared.decision === undefined
+		: prepared.reason === "too_many_roles";
+	if (
+		needsRoles &&
+		ctx &&
+		input.organizationId &&
+		input.options.dynamicAccessControl?.enabled &&
+		input.options.ac
+	) {
+		roles = await loadResolvedOrganizationRoles(input, ctx, roles);
+		prepared = preparePermissionCheck(
+			input,
+			roles,
+			requested,
+			prepared.ok ? prepared.roles : undefined,
+		);
+	}
+	if (!prepared.ok) {
+		if (prepared.reason === "missing_permissions") return false;
+		throwPermissionCheckError(prepared.reason);
+	}
+	return evaluatePreparedPermission(prepared, roles);
 };
 
 /**

@@ -48,6 +48,30 @@ describe("parseBoundedRoleList", () => {
 			overflow: true,
 		});
 	});
+
+	it("evaluates known configured roles beyond maxDistinct while keeping unknown-role bounds order-independent", () => {
+		const knownRoles = { r1: true, r2: true, r3: true };
+		expect(parseBoundedRoleList("r1, r2, r3", 2, { knownRoles })).toEqual({
+			roles: ["r1", "r2", "r3"],
+			overflow: false,
+		});
+
+		expect(
+			parseBoundedRoleList("r1, r2, r3, stale-1, stale-2", 2, { knownRoles }),
+		).toEqual({
+			roles: ["r1", "r2", "r3", "stale-1", "stale-2"],
+			overflow: false,
+		});
+
+		expect(
+			parseBoundedRoleList("r1, r2, u1, u2, toString", 2, { knownRoles })
+				.overflow,
+		).toBe(true);
+		expect(
+			parseBoundedRoleList("toString, u1, u2, r1, r2", 2, { knownRoles })
+				.overflow,
+		).toBe(true);
+	});
 });
 
 describe("parseRoles", () => {

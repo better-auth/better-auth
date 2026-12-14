@@ -2,9 +2,12 @@ import type { Role, RoleAuthorizeRequest, Statements } from "../access";
 import { parseBoundedRoleList } from "./roles";
 import type { OrganizationOptions } from "./types";
 
-const MAX_ROLES_PER_CHECK = 64;
+const MAX_UNKNOWN_ROLES = 64;
 const MAX_RESOURCES_PER_CHECK = 64;
 const MAX_ACTIONS_PER_CHECK = 256;
+// Preserve the maximum work of checking 64 roles against a full request.
+const MAX_PERMISSION_CHECKS =
+	64 * (MAX_RESOURCES_PER_CHECK + MAX_ACTIONS_PER_CHECK);
 
 export type CanonicalPermissionActions =
 	| unknown[]
@@ -28,13 +31,14 @@ export type CanonicalPermissionsResult =
 				| "too_many_actions";
 	  };
 
+export type PermissionRoles = Record<string, Role<Statements> | undefined>;
+
 export type PreparedPermissionCheck =
 	| {
 			ok: true;
 			roles: string[];
 			permissions: CanonicalPermissionMap;
-			resourceCount: number;
-			actionCount: number;
+			decision?: boolean;
 	  }
 	| {
 			ok: false;
@@ -141,55 +145,53 @@ export function canonicalizeRequestedPermissions(
 }
 
 export function preparePermissionCheck(
-	input: Pick<HasPermissionBaseInput, "role" | "permissions">,
+	input: HasPermissionBaseInput,
+	knownRoles: PermissionRoles,
+	requested = canonicalizeRequestedPermissions(input.permissions),
+	parsedRoles?: string[],
 ): PreparedPermissionCheck {
-	const parsedRoles = parseBoundedRoleList(input.role, MAX_ROLES_PER_CHECK);
-	if (parsedRoles.overflow) {
-		return { ok: false, reason: "too_many_roles" };
+	if (!requested.ok) return requested;
+	const creator = input.allowCreatorAllPermissions
+		? input.options.creatorRole || "owner"
+		: undefined;
+	if (!parsedRoles) {
+		const parsed = parseBoundedRoleList(input.role, MAX_UNKNOWN_ROLES, {
+			knownRoles,
+			extraKnownRole: creator,
+		});
+		if (parsed.overflow) return { ok: false, reason: "too_many_roles" };
+		parsedRoles = parsed.roles;
 	}
-
-	const canonicalPermissions = canonicalizeRequestedPermissions(
-		input.permissions,
-	);
-	if (!canonicalPermissions.ok) {
-		return canonicalPermissions;
-	}
-
-	return {
-		ok: true,
-		roles: parsedRoles.roles,
-		permissions: canonicalPermissions.permissions,
-		resourceCount: canonicalPermissions.resourceCount,
-		actionCount: canonicalPermissions.actionCount,
+	const prepared = {
+		ok: true as const,
+		roles: parsedRoles,
+		permissions: requested.permissions,
 	};
+	if (creator && parsedRoles.includes(creator))
+		return { ...prepared, decision: true };
+	if (!parsedRoles.length || !requested.resourceCount)
+		return { ...prepared, decision: false };
+
+	const checksPerRole = requested.resourceCount + requested.actionCount;
+	let remaining = MAX_PERMISSION_CHECKS;
+	for (const role of parsedRoles) {
+		if (!Object.hasOwn(knownRoles, role)) continue;
+		remaining -= checksPerRole;
+		if (remaining < 0) return { ok: false, reason: "too_many_actions" };
+	}
+	return prepared;
 }
 
 export function evaluatePreparedPermission(
 	prepared: Extract<PreparedPermissionCheck, { ok: true }>,
-	input: Pick<HasPermissionBaseInput, "options" | "allowCreatorAllPermissions">,
-	acRoles: {
-		[x: string]: Role<Statements> | undefined;
-	},
+	acRoles: PermissionRoles,
 ): boolean {
-	if (prepared.roles.length === 0) {
-		return false;
-	}
-
-	const creatorRole = input.options.creatorRole || "owner";
-	const isCreator = prepared.roles.includes(creatorRole);
-
-	const allowCreatorsAllPermissions = input.allowCreatorAllPermissions || false;
-	if (isCreator && allowCreatorsAllPermissions) return true;
-
-	if (prepared.resourceCount === 0) {
-		return false;
-	}
-
+	if (prepared.decision !== undefined) return prepared.decision;
 	for (const role of prepared.roles) {
 		if (!Object.hasOwn(acRoles, role)) {
 			continue;
 		}
-		const _role = acRoles[role as keyof typeof acRoles];
+		const _role = acRoles[role];
 		const result = _role?.authorize(
 			prepared.permissions as RoleAuthorizeRequest<Statements>,
 		);
@@ -202,15 +204,10 @@ export function evaluatePreparedPermission(
 
 export const hasPermissionFn = (
 	input: HasPermissionBaseInput,
-	acRoles: {
-		[x: string]: Role<Statements> | undefined;
-	},
+	acRoles: PermissionRoles,
 ) => {
-	const prepared = preparePermissionCheck(input);
-	if (!prepared.ok) {
-		return false;
-	}
-	return evaluatePreparedPermission(prepared, input, acRoles);
+	const prepared = preparePermissionCheck(input, acRoles);
+	return prepared.ok && evaluatePreparedPermission(prepared, acRoles);
 };
 
 export type PermissionExclusive = {

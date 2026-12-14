@@ -326,7 +326,7 @@ describe("hasPermission canonicalization and bounds", () => {
 		);
 	});
 
-	it("rejects member role overflow before dynamic role DB queries, even with creator bypass", async () => {
+	it("rejects 65 genuinely unknown roles even with creator bypass, and rejects static-only overflow before DB queries", async () => {
 		const { auth } = await getTestInstance({
 			plugins: [organization(options)],
 		});
@@ -334,16 +334,38 @@ describe("hasPermission canonicalization and bounds", () => {
 		const ctx = { context } as unknown as GenericEndpointContext;
 		const findManySpy = vi.spyOn(context.adapter, "findMany");
 
-		const tooManyRoles = [
+		const tooManyUnknownRoles = [
 			"owner",
-			...Array.from({ length: 64 }, (_, index) => `role-${index}`),
+			...Array.from({ length: 65 }, (_, index) => `role-${index}`),
 		].join(",");
 
 		await expect(
 			hasPermission(
 				{
 					organizationId: "org-1",
-					role: tooManyRoles,
+					role: tooManyUnknownRoles,
+					permissions: { project: ["read"] },
+					options: {
+						...options,
+						dynamicAccessControl: { enabled: false },
+					},
+					allowCreatorAllPermissions: true,
+				},
+				ctx,
+			),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.TOO_MANY_MEMBER_ROLES.code,
+			},
+		});
+		expect(findManySpy).not.toHaveBeenCalled();
+
+		await expect(
+			hasPermission(
+				{
+					organizationId: "org-1",
+					role: tooManyUnknownRoles,
 					permissions: { project: ["read"] },
 					options,
 					allowCreatorAllPermissions: true,
@@ -356,7 +378,7 @@ describe("hasPermission canonicalization and bounds", () => {
 				code: ORGANIZATION_ERROR_CODES.TOO_MANY_MEMBER_ROLES.code,
 			},
 		});
-		expect(findManySpy).not.toHaveBeenCalled();
+		expect(findManySpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("rejects oversized permission requests before dynamic role DB queries", async () => {
@@ -508,5 +530,484 @@ describe("hasPermission canonicalization and bounds", () => {
 		});
 		expect(protoRes.error).toBeNull();
 		expect(protoRes.data).toEqual({ error: null, success: false });
+	});
+});
+
+/**
+ * @see https://www.better-auth.com/docs/plugins/organization#access-control-usage
+ */
+describe("members with more than 64 roles", () => {
+	const customStatements = {
+		...defaultStatements,
+		document: ["view", "edit", "publish", "delete"],
+	} as const;
+	const ac = createAccessControl(customStatements);
+
+	const baseRoles = {
+		owner: ac.newRole(customStatements),
+		admin: ac.newRole({
+			...adminAc.statements,
+			document: ["view", "edit"],
+		}),
+		member: ac.newRole({
+			...memberAc.statements,
+			document: ["view"],
+		}),
+	};
+	const configuredRoles: Record<string, ReturnType<typeof ac.newRole>> = {
+		...baseRoles,
+	};
+	for (let i = 1; i <= 130; i++) {
+		if (i === 1) {
+			configuredRoles[`custom-${i}`] = ac.newRole({ document: ["view"] });
+		} else if (i === 65) {
+			configuredRoles[`custom-${i}`] = ac.newRole({
+				document: ["edit"],
+				organization: ["update"],
+			});
+		} else if (i === 130) {
+			configuredRoles[`custom-${i}`] = ac.newRole({ document: ["publish"] });
+		} else {
+			configuredRoles[`custom-${i}`] = ac.newRole({ document: [] });
+		}
+	}
+
+	const staticOptions = {
+		ac,
+		roles: configuredRoles,
+	} satisfies OrganizationOptions;
+
+	async function setupStaticInstance(optionsOverride?: {
+		roles?: Record<string, ReturnType<typeof ac.newRole>>;
+		dynamicAccessControl?: { enabled: boolean };
+	}) {
+		const roles = optionsOverride?.roles ?? configuredRoles;
+		const dynamicAccessControl = optionsOverride?.dynamicAccessControl;
+		const instance = await getTestInstance(
+			{
+				plugins: [
+					organization({
+						ac,
+						roles,
+						...(dynamicAccessControl ? { dynamicAccessControl } : {}),
+					}),
+				],
+			},
+			{
+				clientOptions: {
+					plugins: [
+						organizationClient({
+							ac,
+							roles,
+							...(dynamicAccessControl ? { dynamicAccessControl } : {}),
+						}),
+					],
+				},
+			},
+		);
+		const { headers: ownerHeaders } = await instance.signInWithTestUser();
+		const org = await instance.auth.api.createOrganization({
+			body: { name: "Large Role Org", slug: `org-${crypto.randomUUID()}` },
+			headers: ownerHeaders,
+		});
+		if (!org) throw new Error("Organization not created");
+
+		async function createMemberWithRoles(email: string, role: string[]) {
+			const { user } = await instance.auth.api.signUpEmail({
+				body: { email, password: "password123", name: email },
+			});
+			await instance.auth.api.addMember({
+				body: {
+					organizationId: org!.id,
+					userId: user.id,
+					role: role as never,
+				},
+			});
+			const { headers } = await instance.signInWithUser(email, "password123");
+			await instance.auth.api.setActiveOrganization({
+				body: { organizationId: org!.id },
+				headers,
+			});
+			return headers;
+		}
+
+		return { ...instance, org, createMemberWithRoles };
+	}
+
+	it("checks every configured role without combining grants across roles", async () => {
+		const { client, org, createMemberWithRoles } = await setupStaticInstance();
+
+		for (const count of [64, 65, 130]) {
+			const headers = await createMemberWithRoles(
+				`member-${count}@example.com`,
+				Array.from({ length: count }, (_, i) => `custom-${i + 1}`),
+			);
+
+			for (const [actions, expected] of [
+				[["view"], true],
+				[["edit"], count >= 65],
+				[["publish"], count >= 130],
+				[["delete"], false],
+				[["view", "edit"], false],
+			] as const) {
+				const result = await client.organization.hasPermission({
+					organizationId: org.id,
+					permissions: { document: [...actions] },
+					fetchOptions: { headers },
+				});
+				expect(result.error).toBeNull();
+				expect(result.data?.success).toBe(expected);
+			}
+		}
+	});
+
+	it("honors organization grants and the creator role past position 64", async () => {
+		const { auth, org, createMemberWithRoles } = await setupStaticInstance();
+		const updaterHeaders = await createMemberWithRoles(
+			"late-updater@example.com",
+			Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`),
+		);
+
+		const updatedOrg = await auth.api.updateOrganization({
+			headers: updaterHeaders,
+			body: {
+				organizationId: org.id,
+				data: { name: "Updated Name" },
+			},
+		});
+		expect(updatedOrg?.name).toBe("Updated Name");
+
+		await expect(
+			auth.api.createInvitation({
+				headers: updaterHeaders,
+				body: {
+					organizationId: org.id,
+					email: "invitee@example.com",
+					role: "member",
+				},
+			}),
+		).rejects.toMatchObject({
+			status: "FORBIDDEN",
+		});
+
+		const lateOwnerHeaders = await createMemberWithRoles(
+			"late-owner@example.com",
+			[...Array.from({ length: 64 }, (_, i) => `custom-${i + 1}`), "owner"],
+		);
+		const createdInvite = await auth.api.createInvitation({
+			headers: lateOwnerHeaders,
+			body: {
+				organizationId: org.id,
+				email: "invitee@example.com",
+				role: "member",
+			},
+		});
+		expect(createdInvite.email).toBe("invitee@example.com");
+	});
+
+	it("checks configured roles past position 64 in synchronous helpers", () => {
+		const role65 = Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`).join(
+			",",
+		);
+		const role130 = Array.from(
+			{ length: 130 },
+			(_, i) => `custom-${i + 1}`,
+		).join(",");
+
+		expect(
+			hasPermissionFn(
+				{
+					role: role65,
+					permissions: { document: ["edit"] },
+					options: staticOptions,
+				},
+				configuredRoles,
+			),
+		).toBe(true);
+		expect(
+			clientSideHasPermission({
+				role: role130,
+				permissions: { document: ["publish"] },
+				options: staticOptions,
+			}),
+		).toBe(true);
+		expect(
+			clientSideHasPermission({
+				role: role130,
+				permissions: { document: ["view", "edit"] },
+				options: staticOptions,
+			}),
+		).toBe(false);
+		expect(
+			clientSideHasPermission({
+				role: role130,
+				permissions: { document: ["delete"] },
+				options: staticOptions,
+			}),
+		).toBe(false);
+	});
+
+	it("limits the total work for large checks before loading dynamic roles", async () => {
+		const { auth, client, org, createMemberWithRoles } =
+			await setupStaticInstance({
+				dynamicAccessControl: { enabled: true },
+			});
+		const context = await auth.$context;
+		const ctx = { context } as unknown as GenericEndpointContext;
+		const findManySpy = vi.spyOn(context.adapter, "findMany");
+
+		const maxActionsPerCheck = Array.from(
+			{ length: 256 },
+			(_, i) => `act-${i}`,
+		);
+		const maxCheckPermissions: Record<string, string[]> = {
+			"res-0": maxActionsPerCheck,
+		};
+		for (let i = 1; i < 64; i++) {
+			maxCheckPermissions[`res-${i}`] = [];
+		}
+
+		const headers64 = await createMemberWithRoles(
+			"budget-64@example.com",
+			Array.from({ length: 64 }, (_, i) => `custom-${i + 1}`),
+		);
+		const withinBudgetRes = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: maxCheckPermissions as never,
+			fetchOptions: { headers: headers64 },
+		});
+		expect(withinBudgetRes.error).toBeNull();
+		expect(withinBudgetRes.data?.success).toBe(false);
+
+		const headers65 = await createMemberWithRoles(
+			"budget-65@example.com",
+			Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`),
+		);
+		findManySpy.mockClear();
+		const overBudgetRes = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: maxCheckPermissions as never,
+			fetchOptions: { headers: headers65 },
+		});
+		expect(overBudgetRes.error?.status).toBe(400);
+		expect(overBudgetRes.error?.code).toBe(
+			ORGANIZATION_ERROR_CODES.PERMISSION_CHECK_LIMIT_EXCEEDED.code,
+		);
+		expect(
+			findManySpy.mock.calls.some(
+				([query]) =>
+					(query as { model?: string })?.model === "organizationRole",
+			),
+		).toBe(false);
+
+		expect(
+			clientSideHasPermission({
+				role: Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`).join(","),
+				permissions: {
+					document: ["view"],
+					...Object.fromEntries(
+						Array.from({ length: 63 }, (_, i) => [`res-${i}`, []]),
+					),
+					"res-63": Array.from({ length: 255 }, (_, i) => `act-${i}`),
+				},
+				options: staticOptions,
+			}),
+		).toBe(false);
+
+		await expect(
+			hasPermission(
+				{
+					organizationId: org.id,
+					role: Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`).join(
+						",",
+					),
+					permissions: maxCheckPermissions,
+					options: {
+						...staticOptions,
+						dynamicAccessControl: { enabled: true },
+					},
+				},
+				ctx,
+			),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: {
+				code: ORGANIZATION_ERROR_CODES.PERMISSION_CHECK_LIMIT_EXCEEDED.code,
+			},
+		});
+		expect(findManySpy).not.toHaveBeenCalled();
+	});
+
+	it("honors a late dynamic grant unless its role definitions conflict", async () => {
+		const { auth, client, org, createMemberWithRoles } =
+			await setupStaticInstance({
+				roles: baseRoles,
+				dynamicAccessControl: { enabled: true },
+			});
+
+		const context = await auth.$context;
+		for (let i = 1; i <= 65; i++) {
+			await context.adapter.create({
+				model: "organizationRole",
+				data: {
+					organizationId: org.id,
+					role: `dyn-${i}`,
+					permission: JSON.stringify(
+						i === 1
+							? { document: ["view"] }
+							: i === 65
+								? { document: ["publish"] }
+								: { document: [] },
+					),
+					createdAt: new Date(),
+				},
+			});
+		}
+
+		const dynRoleList = Array.from({ length: 65 }, (_, i) => `dyn-${i + 1}`);
+		const headers = await createMemberWithRoles(
+			"dyn-65@example.com",
+			dynRoleList,
+		);
+
+		const lateGrant = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: { document: ["publish"] },
+			fetchOptions: { headers },
+		});
+		expect(lateGrant.error).toBeNull();
+		expect(lateGrant.data?.success).toBe(true);
+
+		const ctx = { context } as unknown as GenericEndpointContext;
+		const dynamicOpts = {
+			ac,
+			roles: baseRoles,
+			dynamicAccessControl: { enabled: true },
+		} satisfies OrganizationOptions;
+		expect(
+			await hasPermission(
+				{
+					organizationId: org.id,
+					role: dynRoleList.join(","),
+					permissions: { document: ["publish"] },
+					options: dynamicOpts,
+				},
+				ctx,
+			),
+		).toBe(true);
+
+		const denial = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: { document: ["delete"] },
+			fetchOptions: { headers },
+		});
+		expect(denial.error).toBeNull();
+		expect(denial.data?.success).toBe(false);
+
+		const crossRoleMerge = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: { document: ["view", "publish"] },
+			fetchOptions: { headers },
+		});
+		expect(crossRoleMerge.error).toBeNull();
+		expect(crossRoleMerge.data?.success).toBe(false);
+
+		await context.adapter.create({
+			model: "organizationRole",
+			data: {
+				organizationId: org.id,
+				role: "dyn-65",
+				permission: JSON.stringify({ document: ["view"] }),
+				createdAt: new Date(),
+			},
+		});
+		const afterConflict = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: { document: ["publish"] },
+			fetchOptions: { headers },
+		});
+		expect(afterConflict.error).toBeNull();
+		expect(afterConflict.data?.success).toBe(false);
+	});
+
+	it("counts only unresolved roles toward the 64-name limit", async () => {
+		const { auth, client, org, createMemberWithRoles } =
+			await setupStaticInstance();
+		const context = await auth.$context;
+		const ctx = { context } as unknown as GenericEndpointContext;
+
+		const bogusHeaders = await createMemberWithRoles(
+			"bogus-65@example.com",
+			Array.from({ length: 65 }, (_, i) => `unknown-${i + 1}`),
+		);
+		const bogusRes = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: { document: ["view"] },
+			fetchOptions: { headers: bogusHeaders },
+		});
+		expect(bogusRes.error?.status).toBe(400);
+		expect(bogusRes.error?.code).toBe(
+			ORGANIZATION_ERROR_CODES.TOO_MANY_MEMBER_ROLES.code,
+		);
+
+		const staleRoleList = [
+			...Array.from({ length: 64 }, (_, i) => `custom-${i + 1}`),
+			"deleted-legacy-role",
+		];
+		const staleHeaders = await createMemberWithRoles(
+			"stale-plus-64@example.com",
+			staleRoleList,
+		);
+		const staleRes = await client.organization.hasPermission({
+			organizationId: org.id,
+			permissions: { document: ["view"] },
+			fetchOptions: { headers: staleHeaders },
+		});
+		expect(staleRes.error).toBeNull();
+		expect(staleRes.data?.success).toBe(true);
+		expect(
+			await hasPermission(
+				{
+					organizationId: org.id,
+					role: staleRoleList.join(","),
+					permissions: { document: ["view"] },
+					options: staticOptions,
+				},
+				ctx,
+			),
+		).toBe(true);
+		expect(
+			clientSideHasPermission({
+				role: staleRoleList.join(","),
+				permissions: { document: ["view"] },
+				options: staticOptions,
+			}),
+		).toBe(true);
+
+		const role65 = Array.from({ length: 65 }, (_, i) => `custom-${i + 1}`).join(
+			",",
+		);
+		expect(
+			await hasPermission(
+				{
+					organizationId: "org-static-direct",
+					role: role65,
+					permissions: { document: ["edit"] },
+					options: staticOptions,
+				},
+				ctx,
+			),
+		).toBe(true);
+		expect(
+			await hasPermission(
+				{
+					organizationId: "org-static-direct",
+					role: role65,
+					permissions: { document: ["view", "edit"] },
+					options: staticOptions,
+				},
+				ctx,
+			),
+		).toBe(false);
 	});
 });

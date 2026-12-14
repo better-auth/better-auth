@@ -1,14 +1,23 @@
+type ParseBoundedRoleListOptions = {
+	knownRoles?: Readonly<Record<string, unknown>> | undefined;
+	extraKnownRole?: string | undefined;
+};
+
 /**
  * Splits a role value into distinct trimmed, non-empty role names in first-seen
- * order, stopping early if the distinct count exceeds `maxDistinct`.
+ * order, stopping early when `maxDistinct` is exceeded. When `knownRoles` or
+ * `extraKnownRole` is provided, only roles absent from that set count toward
+ * `maxDistinct`.
  */
 export function parseBoundedRoleList(
 	roles: string | readonly string[],
 	maxDistinct: number,
+	options?: ParseBoundedRoleListOptions | undefined,
 ): { roles: string[]; overflow: boolean } {
 	const entries = Array.isArray(roles) ? roles : [roles];
 	const seen = new Set<string>();
 	const result: string[] = [];
+	let unknownCount = 0;
 
 	for (const entry of entries) {
 		if (typeof entry !== "string" || entry.length === 0) {
@@ -20,7 +29,10 @@ export function parseBoundedRoleList(
 			const end = commaIndex === -1 ? entry.length : commaIndex;
 			const role = entry.slice(start, end).trim();
 			if (role.length > 0 && !seen.has(role)) {
-				if (seen.size >= maxDistinct) {
+				const known =
+					role === options?.extraKnownRole ||
+					(options?.knownRoles && Object.hasOwn(options.knownRoles, role));
+				if (!known && ++unknownCount > maxDistinct) {
 					return { roles: result, overflow: true };
 				}
 				seen.add(role);

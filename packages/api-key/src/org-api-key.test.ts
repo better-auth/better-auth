@@ -1,3 +1,4 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { createAccessControl } from "better-auth/plugins/access";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +8,10 @@ import {
 	memberAc,
 	ownerAc,
 } from "../../better-auth/src/plugins/organization/access";
-import { organization } from "../../better-auth/src/plugins/organization/organization";
+import {
+	hasPermission,
+	organization,
+} from "../../better-auth/src/plugins/organization/organization";
 import { apiKey, API_KEY_ERROR_CODES as ERROR_CODES } from ".";
 import { apiKeyClient } from "./client";
 
@@ -631,6 +635,208 @@ describe("organization API keys", async () => {
 			);
 			expect(getResult.error).toBeDefined();
 			expect(getResult.error?.status).toBe(404);
+		});
+	});
+
+	/**
+	 * @see https://www.better-auth.com/docs/plugins/organization#access-control-usage
+	 */
+	describe("organization key creation with more than 64 roles", () => {
+		const ac = createAccessControl({
+			...defaultStatements,
+			apiKey: ["create", "read", "update", "delete"],
+		});
+
+		const staticRoles: Record<string, ReturnType<typeof ac.newRole>> = {
+			owner: ac.newRole({
+				...ownerAc.statements,
+				apiKey: ["create", "read", "update", "delete"],
+			}),
+			member: ac.newRole(memberAc.statements),
+		};
+		for (let i = 1; i <= 65; i++) {
+			staticRoles[`c-${i}`] = ac.newRole(
+				i === 65 ? { apiKey: ["create", "read"] } : {},
+			);
+		}
+
+		async function setupOrgAndMember(config: {
+			dynamic: boolean;
+			memberRoles: string[];
+			dynamicRoles?: Array<{
+				role: string;
+				permission: Record<string, string[]>;
+			}>;
+		}) {
+			const orgOptions = {
+				ac,
+				roles: staticRoles,
+				...(config.dynamic ? { dynamicAccessControl: { enabled: true } } : {}),
+			};
+			const apiKeyPlugin = apiKey([
+				{
+					configId: "org-keys",
+					defaultPrefix: "org_",
+					references: "organization",
+				},
+			]);
+			const { auth, client, signInWithTestUser, signInWithUser, db } =
+				await getTestInstance(
+					{
+						plugins: [organization(orgOptions), apiKeyPlugin],
+					},
+					{
+						clientOptions: {
+							plugins: [apiKeyClient()],
+						},
+					},
+				);
+			const { headers: ownerHeaders } = await signInWithTestUser();
+			const org = await auth.api.createOrganization({
+				body: {
+					name: "Extended Roles Org",
+					slug: `ext-${crypto.randomUUID()}`,
+				},
+				headers: ownerHeaders,
+			});
+			const context = await auth.$context;
+			if (config.dynamicRoles) {
+				for (const dynRole of config.dynamicRoles) {
+					await context.adapter.create({
+						model: "organizationRole",
+						data: {
+							organizationId: org.id,
+							role: dynRole.role,
+							permission: JSON.stringify(dynRole.permission),
+							createdAt: new Date(),
+						},
+					});
+				}
+			}
+			const email = `ext-${crypto.randomUUID()}@test.com`;
+			const { user } = await auth.api.signUpEmail({
+				body: { email, password: "password123", name: "Ext Member" },
+			});
+			await auth.api.addMember({
+				body: {
+					organizationId: org.id,
+					userId: user.id,
+					role: config.memberRoles as never,
+				},
+			});
+			const { headers } = await signInWithUser(email, "password123");
+			const member = await db.findOne<{ role: string }>({
+				model: "member",
+				where: [
+					{ field: "organizationId", value: org.id },
+					{ field: "userId", value: user.id },
+				],
+			});
+			return {
+				auth,
+				client,
+				db,
+				org,
+				headers,
+				orgOptions,
+				role: member!.role,
+				ctx: { context } as GenericEndpointContext,
+			};
+		}
+
+		it.each([
+			{
+				name: "64 configured roles and one stale role",
+				dynamic: false,
+				memberRoles: [
+					"stale-legacy-role",
+					...Array.from({ length: 64 }, (_, i) => `c-${i + 2}`),
+				],
+			},
+			{
+				name: "a grant from the 65th dynamic role",
+				dynamic: true,
+				dynamicRoles: Array.from({ length: 65 }, (_, i) => ({
+					role: `d-${i + 1}`,
+					permission: (i === 64
+						? { apiKey: ["create", "read"] }
+						: {}) as Record<string, string[]>,
+				})),
+				memberRoles: Array.from({ length: 65 }, (_, i) => `d-${i + 1}`),
+			},
+		])("agrees with organization permissions for $name", async (config) => {
+			const { auth, client, org, headers, orgOptions, role, ctx } =
+				await setupOrgAndMember(config);
+			const orgRes = await auth.api.hasPermission({
+				headers,
+				body: { organizationId: org.id, permissions: { apiKey: ["create"] } },
+			});
+			expect(orgRes.success).toBe(true);
+
+			expect(
+				await hasPermission(
+					{
+						organizationId: org.id,
+						role,
+						options: orgOptions,
+						permissions: { apiKey: ["create"] },
+					},
+					ctx,
+				),
+			).toBe(true);
+
+			const keyRes = await client.apiKey.create(
+				{ configId: "org-keys", organizationId: org.id },
+				{ headers },
+			);
+			expect(keyRes.error).toBeNull();
+			expect(keyRes.data?.referenceId).toBe(org.id);
+		});
+
+		it("rejects 65 unresolved roles even when the member also holds owner", async () => {
+			const { auth, client, org, headers, orgOptions, role, ctx } =
+				await setupOrgAndMember({
+					dynamic: true,
+					memberRoles: [
+						"owner",
+						...Array.from({ length: 65 }, (_, i) => `unresolved-${i + 1}`),
+					],
+				});
+
+			await expect(
+				auth.api.hasPermission({
+					headers,
+					body: { organizationId: org.id, permissions: { apiKey: ["create"] } },
+				}),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: { code: "TOO_MANY_MEMBER_ROLES" },
+			});
+
+			await expect(
+				hasPermission(
+					{
+						organizationId: org.id,
+						role,
+						options: orgOptions,
+						permissions: { apiKey: ["create"] },
+						allowCreatorAllPermissions: true,
+					},
+					ctx,
+				),
+			).rejects.toMatchObject({
+				status: "BAD_REQUEST",
+				body: { code: "TOO_MANY_MEMBER_ROLES" },
+			});
+
+			const keyRes = await client.apiKey.create(
+				{ configId: "org-keys", organizationId: org.id },
+				{ headers },
+			);
+			expect(keyRes.error?.status).toBe(403);
+			expect(keyRes.error?.code).toBe(
+				ERROR_CODES.INSUFFICIENT_API_KEY_PERMISSIONS.code,
+			);
 		});
 	});
 });

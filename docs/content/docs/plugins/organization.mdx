@@ -1469,7 +1469,11 @@ const canCreateProjectAndCreateSale =
   Please use the [hasPermission](#access-control-usage) APIs to include checks for any dynamic roles & permissions.
 </Callout>
 
-Each permission check deduplicates the member's roles and requested actions and enforces per-check bounds of up to 64 distinct roles per member, 64 resources, and 256 distinct actions. Server checks that exceed these limits return `400` with `TOO_MANY_MEMBER_ROLES` or `PERMISSION_CHECK_LIMIT_EXCEEDED`, while `checkRolePermission` returns `false`.
+Members can have more than 64 configured or dynamic roles. Each permission check counts distinct roles and deduplicates actions within each resource. A single role must grant the requested permissions.
+
+A check can include up to 64 unrecognized role names, 64 resources, and 256 actions. For large checks, multiply the number of recognized roles by the sum of the resource and action counts. If the result exceeds 20,480, request fewer resources or actions at a time. For example, a member with 65 roles can check one action on one resource, but a check for 64 resources and 256 actions exceeds the limit.
+
+The server returns `400` with `TOO_MANY_MEMBER_ROLES` for excess unrecognized roles or `PERMISSION_CHECK_LIMIT_EXCEEDED` for oversized checks. The client helper `checkRolePermission` returns `false` when a check exceeds a limit.
 
 ***
 
