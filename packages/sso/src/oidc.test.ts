@@ -21,13 +21,14 @@ import { sso } from ".";
 import { ssoClient } from "./client";
 import type { SSOOptions } from "./types";
 
+const server = new OAuth2Server();
+
 const mlDsaSupported = await generateKeyPair("ML-DSA-65").then(
 	() => true,
 	() => false,
 );
 
 describe("SSO", async () => {
-	const server = new OAuth2Server();
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
 		await getTestInstance({
 			trustedOrigins: ["http://localhost:8080"],
@@ -708,7 +709,6 @@ describe("SSO", async () => {
 });
 
 describe("SSO disable implicit sign in", async () => {
-	const server = new OAuth2Server();
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
 		await getTestInstance({
 			trustedOrigins: ["http://localhost:8080"],
@@ -746,7 +746,6 @@ describe("SSO disable implicit sign in", async () => {
 	});
 
 	server.service.on("beforeTokenSigning", (token, req) => {
-		token.payload.sub = "oauth2";
 		token.payload.email = "sso-user@localhost:8000.com";
 		token.payload.email_verified = true;
 		token.payload.name = "Test User";
@@ -872,7 +871,6 @@ describe("SSO disable implicit sign in", async () => {
 });
 
 describe("provisioning", async (ctx) => {
-	const server = new OAuth2Server();
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
 		await getTestInstance({
 			trustedOrigins: ["http://localhost:8080"],
@@ -940,7 +938,6 @@ describe("provisioning", async (ctx) => {
 	});
 
 	server.service.on("beforeTokenSigning", (token, req) => {
-		token.payload.sub = "oauth2";
 		token.payload.email = "sso-user@localhost:8000.com";
 		token.payload.email_verified = true;
 		token.payload.name = "Test User";
@@ -1033,7 +1030,6 @@ describe("provisioning", async (ctx) => {
  * @see https://github.com/better-auth/better-auth/issues/7857
  */
 describe("provisionUser should only be called for new users", async () => {
-	const server = new OAuth2Server();
 	const provisionUserFn = vi.fn();
 	const validateUserInfoFn = vi.fn();
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
@@ -1199,7 +1195,6 @@ describe("provisionUser should only be called for new users", async () => {
  * @see https://github.com/better-auth/better-auth/issues/8630
  */
 describe("provisionUserOnEveryLogin should call provisionUser on every sign-in", async () => {
-	const server = new OAuth2Server();
 	const provisionUserFn = vi.fn();
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
 		await getTestInstance({
@@ -1337,7 +1332,6 @@ describe("provisionUserOnEveryLogin should call provisionUser on every sign-in",
  * @see https://github.com/better-auth/better-auth/issues/7693
  */
 describe("SSO shared redirectURI", async () => {
-	const server = new OAuth2Server();
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
 		await getTestInstance({
 			trustedOrigins: ["http://localhost:8080"],
@@ -1601,7 +1595,6 @@ describe("SSO sign-in domain lookup normalization", () => {
 });
 
 describe("OIDC SSO with defaultSSO array", async () => {
-	const server = new OAuth2Server();
 	const { customFetchImpl, cookieSetter } = await getTestInstance({
 		trustedOrigins: ["http://localhost:8080"],
 		plugins: [
@@ -1849,7 +1842,6 @@ describe("OIDC SSO with defaultSSO array", async () => {
 });
 
 describe("OIDC SSO with private_key_jwt", async () => {
-	const server = new OAuth2Server();
 	let privateJwk: JsonWebKey;
 	let publicJwk: JsonWebKey;
 	let capturedTokenRequest: Record<string, any> | undefined;
@@ -2278,7 +2270,6 @@ describe("OIDC SSO with private_key_jwt", async () => {
  * @see https://github.com/better-auth/better-auth/issues/8269
  */
 describe("SSO OIDC UserInfo endpoint sub claim mapping", async () => {
-	const server = new OAuth2Server();
 	const { auth, signInWithTestUser, customFetchImpl, cookieSetter } =
 		await getTestInstance({
 			trustedOrigins: ["http://localhost:8080"],
@@ -2843,7 +2834,6 @@ describe("SSO OIDC hook rejection redirect", async () => {
 });
 
 describe("SSO OIDC IDP-initiated bounce", async () => {
-	const server = new OAuth2Server();
 	const { customFetchImpl } = await getTestInstance({
 		trustedOrigins: ["http://localhost:8080"],
 		plugins: [
@@ -3457,7 +3447,6 @@ describe("SSO domain lookup with domain verification", () => {
  * @see https://github.com/better-auth/better-auth/issues/13071
  */
 describe("OIDC JWKS reuse between sign-ins", async () => {
-	const server = new OAuth2Server();
 	const createInstance = () =>
 		getTestInstance(
 			{
