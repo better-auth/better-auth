@@ -1,13 +1,15 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import {
 	getCurrentAdapter,
+	queueAfterTransactionHook,
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type {
 	DBTransactionAdapter,
+	Where,
 	WhereOperator,
 } from "@better-auth/core/db/adapter";
-import { BetterAuthError } from "@better-auth/core/error";
+import { APIError, BetterAuthError } from "@better-auth/core/error";
 import { filterOutputFields } from "@better-auth/core/utils/db";
 import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
@@ -15,6 +17,7 @@ import { parseJSON } from "../../client/parser";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../db";
 import type { Session, User } from "../../types";
 import { getDate } from "../../utils/date";
+import { ORGANIZATION_ERROR_CODES } from "./error-codes";
 import type {
 	InferInvitation,
 	InferMember,
@@ -175,11 +178,86 @@ function stripTeamMembershipKeys(members: StoredTeamMember[]): TeamMember[] {
 	return members.map(stripTeamMembershipKey);
 }
 
+type InvitationReconciliationRow = {
+	id: string;
+	createdAt?: Date | string | number | null;
+	expiresAt?: Date | string | number | null;
+};
+
+/**
+ * Initial stored `createdAt` for an invitation that has not been settled yet.
+ * Uses one second after the Unix epoch because MySQL `timestamp(3)` columns
+ * reject the epoch itself in strict mode. A reconciler replaces it exactly
+ * once with a settlement time that is never updated again, so every concurrent
+ * reconciler compares the same claimed values and cannot disagree about the
+ * winner.
+ */
+const UNCLAIMED_INVITATION_CREATED_AT = new Date(1_000);
+
+/**
+ * Keeps an expired pending invitation from blocking a new invitation or being
+ * treated as the winner of a concurrent create.
+ */
+function isLiveInvitation(invitation: InvitationReconciliationRow): boolean {
+	return new Date(invitation.expiresAt ?? 0) > new Date();
+}
+
+function invitationCreatedAtTime(invitation: InvitationReconciliationRow) {
+	const time = new Date(invitation.createdAt ?? 0).getTime();
+	return Number.isFinite(time) ? time : 0;
+}
+
+function isUnclaimedInvitation(
+	invitation: InvitationReconciliationRow,
+): boolean {
+	return (
+		invitationCreatedAtTime(invitation) <=
+		UNCLAIMED_INVITATION_CREATED_AT.getTime()
+	);
+}
+
+/**
+ * Orders settled invitations by their immutable claim value, then by id. A
+ * claimed value never changes, so concurrent reconcilers always agree.
+ */
+function compareClaimedInvitations(
+	a: InvitationReconciliationRow,
+	b: InvitationReconciliationRow,
+): number {
+	const aTime = invitationCreatedAtTime(a);
+	const bTime = invitationCreatedAtTime(b);
+	if (aTime !== bTime) {
+		return aTime - bTime;
+	}
+	const aId = String(a.id);
+	const bId = String(b.id);
+	return aId < bId ? -1 : aId > bId ? 1 : 0;
+}
+
+async function deleteInvitationById(
+	adapter: Pick<DBTransactionAdapter, "deleteMany">,
+	data: {
+		invitationId: string;
+		organizationId: string;
+	},
+): Promise<number> {
+	return adapter.deleteMany({
+		model: "invitation",
+		where: [
+			{ field: "id", value: data.invitationId },
+			{ field: "organizationId", value: data.organizationId },
+			{ field: "status", value: "pending" },
+		],
+	});
+}
+
 export const getOrgAdapter = <O extends OrganizationOptions>(
 	context: AuthContext,
 	options?: O | undefined,
 ) => {
 	const baseAdapter = context.adapter;
+	const defaultPageSize =
+		context.options.advanced?.database?.defaultFindManyLimit;
 	const orgAdditionalFields = options?.schema?.organization?.additionalFields;
 	const memberAdditionalFields = options?.schema?.member?.additionalFields;
 	const invitationAdditionalFields =
@@ -1192,6 +1270,7 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 		createInvitation: async ({
 			invitation,
 			user,
+			afterSettled,
 		}: {
 			invitation: {
 				email: string;
@@ -1200,16 +1279,76 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 				teamIds: string[];
 			} & Record<string, any>; // This represents the additionalFields for the invitation
 			user: User;
+			afterSettled?:
+				| ((invitation: InferInvitation<O, false>) => Promise<void>)
+				| undefined;
 		}) => {
 			const adapter = await getCurrentAdapter(baseAdapter);
+			const email = invitation.email.toLowerCase();
+			const pendingInvitationWhere: Where[] = [
+				{ field: "email", value: email },
+				{ field: "organizationId", value: invitation.organizationId },
+				{ field: "status", value: "pending" },
+			];
+			const pageSize =
+				typeof defaultPageSize === "number" &&
+				Number.isInteger(defaultPageSize) &&
+				defaultPageSize > 0
+					? defaultPageSize
+					: 100;
+			const findLivePendingInvitations = async (
+				targetAdapter: Pick<DBTransactionAdapter, "findMany">,
+			): Promise<InvitationReconciliationRow[]> => {
+				const invitations: InvitationReconciliationRow[] = [];
+				const seenIds = new Set<string>();
+				let offset = 0;
+				while (true) {
+					const page =
+						await targetAdapter.findMany<InvitationReconciliationRow>({
+							model: "invitation",
+							where: pendingInvitationWhere,
+							sortBy: { field: "id", direction: "asc" },
+							limit: pageSize,
+							offset,
+						});
+					let added = 0;
+					for (const row of page) {
+						const id = String(row.id);
+						if (seenIds.has(id)) {
+							continue;
+						}
+						seenIds.add(id);
+						invitations.push(row);
+						added++;
+					}
+					if (page.length < pageSize || added === 0) {
+						break;
+					}
+					offset += page.length;
+				}
+				return invitations.filter(isLiveInvitation);
+			};
+
+			// Two requests can both pass the route's pending-invitation check
+			// before either writes. Re-check here, then settle after the insert so
+			// the request that claims the row first is the only one left pending.
+			const livePendingInvitations = await findLivePendingInvitations(adapter);
+			if (livePendingInvitations.length > 0) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION,
+				);
+			}
+
 			const defaultExpiration = 60 * 60 * 48;
 			const expiresAt = getDate(
 				options?.invitationExpiresIn || defaultExpiration,
 				"sec",
 			);
+			const provisionalCreatedAt = new Date();
 			// Invitation ids gate unverified accepts, so they must stay opaque even
 			// when the adapter's own default id is sequential (e.g. MongoDB ObjectId).
-			const invite = await adapter.create<
+			const insertedInvite = await adapter.create<
 				InvitationInput,
 				InferInvitation<O, false>
 			>({
@@ -1220,13 +1359,120 @@ export const getOrgAdapter = <O extends OrganizationOptions>(
 					}),
 					status: "pending",
 					expiresAt,
-					createdAt: new Date(),
 					inviterId: user.id,
 					...invitation,
+					email,
 					teamId:
 						invitation.teamIds.length > 0 ? invitation.teamIds.join(",") : null,
+					createdAt: UNCLAIMED_INVITATION_CREATED_AT,
 				},
 				forceAllowId: true,
+			});
+			const invite = {
+				...insertedInvite,
+				createdAt: provisionalCreatedAt,
+			} as InferInvitation<O, false>;
+
+			const duplicateInvitationError = () =>
+				APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.USER_IS_ALREADY_INVITED_TO_THIS_ORGANIZATION,
+				);
+			const reconcile = async (
+				targetAdapter: Pick<
+					DBTransactionAdapter,
+					"findMany" | "deleteMany" | "incrementOne"
+				>,
+			) => {
+				const pending = await findLivePendingInvitations(targetAdapter);
+				const own = pending.find((row) => String(row.id) === String(invite.id));
+				if (!own) {
+					throw duplicateInvitationError();
+				}
+				if (isUnclaimedInvitation(own)) {
+					// If another pending row already holds an immutable claim, this
+					// request arrived after the winner and must remove itself.
+					const hasClaimedOther = pending.some(
+						(row) =>
+							String(row.id) !== String(invite.id) &&
+							!isUnclaimedInvitation(row),
+					);
+					if (hasClaimedOther) {
+						await deleteInvitationById(targetAdapter, {
+							invitationId: String(invite.id),
+							organizationId: invite.organizationId,
+						});
+						throw duplicateInvitationError();
+					}
+					// Claim this row exactly once. The claimed timestamp is never
+					// updated again, so concurrent reconcilers compare stable values.
+					const claimedAt = new Date();
+					const settled = await targetAdapter.incrementOne<
+						InferInvitation<O, false>
+					>({
+						model: "invitation",
+						where: [
+							{ field: "id", value: invite.id },
+							{ field: "organizationId", value: invite.organizationId },
+							{ field: "status", value: "pending" },
+							{
+								field: "createdAt",
+								operator: "lte",
+								value: UNCLAIMED_INVITATION_CREATED_AT,
+							},
+						],
+						increment: {},
+						set: { createdAt: claimedAt },
+					});
+					if (!settled) {
+						throw duplicateInvitationError();
+					}
+					invite.createdAt = settled.createdAt ?? claimedAt;
+				}
+
+				while (true) {
+					const rows = await findLivePendingInvitations(targetAdapter);
+					const ownRow = rows.find(
+						(row) => String(row.id) === String(invite.id),
+					);
+					if (!ownRow) {
+						throw duplicateInvitationError();
+					}
+					if (isUnclaimedInvitation(ownRow)) {
+						throw duplicateInvitationError();
+					}
+					const otherRows = rows.filter(
+						(row) => String(row.id) !== String(invite.id),
+					);
+					if (otherRows.length === 0) {
+						return;
+					}
+					const losesToClaimedRow = otherRows.some(
+						(row) =>
+							!isUnclaimedInvitation(row) &&
+							compareClaimedInvitations(row, ownRow) < 0,
+					);
+					if (losesToClaimedRow) {
+						await deleteInvitationById(targetAdapter, {
+							invitationId: String(invite.id),
+							organizationId: invite.organizationId,
+						});
+						throw duplicateInvitationError();
+					}
+					// This row is settled and wins over every unclaimed or later
+					// claimed row, so clean up all of them before returning.
+					for (const row of otherRows) {
+						await deleteInvitationById(targetAdapter, {
+							invitationId: String(row.id),
+							organizationId: invite.organizationId,
+						});
+					}
+				}
+			};
+
+			await queueAfterTransactionHook(async () => {
+				await reconcile(baseAdapter);
+				await afterSettled?.(invite);
 			});
 
 			return invite;
