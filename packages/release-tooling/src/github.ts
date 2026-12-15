@@ -11,6 +11,7 @@ export interface GitHubPullRequest {
 	labels: string[];
 	isFork: boolean;
 	changedFiles: string[];
+	addedFiles: string[];
 	diff: string;
 }
 
@@ -128,6 +129,9 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 				),
 				isFork: pullRequest.data.head.repo?.full_name !== repositorySlug,
 				changedFiles: files.map((file) => file.filename),
+				addedFiles: files
+					.filter((file) => file.status === "added")
+					.map((file) => file.filename),
 				diff,
 			};
 		},
