@@ -638,4 +638,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/internetdata.png",
 		},
 	},
+	{
+		name: "@rolebook/better-auth",
+		url: "https://github.com/rolebook-authz/rolebook/tree/main/packages/better-auth",
+		description:
+			"Authorization for Better Auth applications. Role-based and attribute-based permissions, resource sharing and invitations, with data stored in your own database.",
+		author: {
+			name: "Rolebook",
+			github: "rolebook-authz",
+			avatar: "https://github.com/rolebook-authz.png",
+		},
+	},
 ];
