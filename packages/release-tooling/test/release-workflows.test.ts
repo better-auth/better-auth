@@ -108,6 +108,7 @@ const releaseWorkflow = readWorkflow("release.yml");
 const autoChangesetWorkflow = readWorkflow("auto-changeset.yml");
 const verifyChangesetsWorkflow = readWorkflow("verify-changesets.yml");
 const backportWorkflow = readWorkflow("backport.yml");
+const autoRetargetWorkflow = readWorkflow("auto-retarget.yml");
 
 describe("release notes command security", () => {
 	it("bounds every privileged release job", () => {
@@ -428,6 +429,7 @@ describe("release notes command security", () => {
 			releaseWorkflow,
 			autoChangesetWorkflow,
 			verifyChangesetsWorkflow,
+			autoRetargetWorkflow,
 		]) {
 			for (const job of Object.values(file.workflow.jobs)) {
 				for (const reference of actionReferences(job)) {
@@ -785,6 +787,25 @@ describe("changeset workflows", () => {
 		expect(getStep(verify, "Verify changesets").env?.SKIP_CHANGESET).toBe(
 			"${{ contains(github.event.pull_request.labels.*.name, 'skip-changeset') }}",
 		);
+	});
+
+	it("creates the release App token only after detect decides to retarget", () => {
+		const detect = getJob(autoRetargetWorkflow, "detect");
+		const retarget = getJob(autoRetargetWorkflow, "retarget");
+
+		expect(detect.permissions).toEqual({
+			contents: "read",
+			"pull-requests": "read",
+		});
+		expect(JSON.stringify(detect)).not.toContain("secrets.");
+		expect(actionReferences(detect)).not.toContainEqual(
+			expect.stringContaining("create-github-app-token@"),
+		);
+		expect(retarget.needs).toBe("detect");
+		expect(retarget.permissions).toEqual({});
+		expect(actionReferences(retarget)).toEqual([
+			expect.stringContaining("create-github-app-token@"),
+		]);
 	});
 });
 

@@ -15,7 +15,7 @@ const statusTimeoutMs = 120_000;
  * Matches the files `changeset status` reads: top-level `.changeset/*.md`
  * except the README.
  */
-function isChangesetFile(path: string) {
+export function isChangesetFile(path: string) {
 	const [directory, name, ...nested] = path.split("/");
 	return (
 		directory === ".changeset" &&
@@ -29,7 +29,7 @@ function isChangesetFile(path: string) {
  * The highest bump the authors declared, ignoring `fixed` groups and
  * dependents that `changeset version` would bump along with them.
  */
-function highestBump(changesets: Pick<NewChangeset, "releases">[]) {
+export function highestBump(changesets: Pick<NewChangeset, "releases">[]) {
 	const declared = new Set(
 		changesets.flatMap(({ releases }) => releases.map(({ type }) => type)),
 	);

@@ -60,7 +60,7 @@ export function parseGitHubRepository(value: string): GitHubRepository {
 	return { owner, repo };
 }
 
-function createOctokit(
+export function createOctokit(
 	options: Omit<GitHubReaderOptions, "repository">,
 ): Octokit {
 	const fetchImplementation = options.fetch ?? globalThis.fetch;
