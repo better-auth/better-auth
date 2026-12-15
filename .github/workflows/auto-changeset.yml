@@ -287,9 +287,9 @@ jobs:
           # Only supersede changeset files that THIS PR introduced —
           # never touch files inherited from parent branches (stacked PRs).
           SUPERSEDED=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
-            --paginate --jq '.[] | select(.filename | startswith(".changeset/")) |
-              select(.filename | endswith(".md")) |
-              select(.filename | endswith("README.md") | not) |
+            --paginate --jq '.[] | select(.status == "added") |
+              select(.filename | test("^\\.changeset/[^/]+\\.md$")) |
+              select(.filename | ascii_downcase != ".changeset/readme.md") |
               .filename' 2>/dev/null \
             | grep -v "^${FILE_PATH}$" || true)
 
