@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # One group with apply so cleanup and commit never interleave. queue: max
-    # keeps every pending request instead of only the newest.
+    # keeps up to 100 pending requests instead of only the newest.
     concurrency:
       group: ${{ github.workflow }}-${{ github.event.issue.number }}
       cancel-in-progress: false
@@ -144,9 +144,10 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number }}
           NEW_COMMENT_ID: ${{ steps.post-skip.outputs.comment_id || steps.post-changeset.outputs.comment_id }}
         run: |
+          # A checked recommendation may still have an apply run queued behind this job.
           gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
             | jq -r --argjson keep "$NEW_COMMENT_ID" \
-              '.[] | select(.id != $keep and (.body | startswith("<!-- auto-changeset -->")) and (.user.login == "better-release[bot]" or .user.login == "github-actions[bot]")) | .id' \
+              '.[] | select(.id != $keep and (.body | startswith("<!-- auto-changeset -->")) and (.body | contains("- [x] **Commit this changeset**") | not) and (.user.login == "better-release[bot]" or .user.login == "github-actions[bot]")) | .id' \
             | xargs -r -I{} gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/{}" 2>/dev/null || true
 
   # Apply changeset — triggered when someone checks the commit checkbox

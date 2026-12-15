@@ -1492,6 +1492,11 @@ describe("comment command authorization", () => {
 					comment(2, "<!-- auto-changeset -->\nspoof", "someone"),
 					comment(3, "hello", "better-release[bot]"),
 					comment(4, "<!-- auto-changeset -->\nnew", "better-release[bot]"),
+					comment(
+						5,
+						"<!-- auto-changeset -->\n- [x] **Commit this changeset** to the PR",
+						"better-release[bot]",
+					),
 				]),
 			},
 		);

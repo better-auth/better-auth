@@ -26,8 +26,8 @@ jobs:
       )
     runs-on: ${{ github.repository == 'better-auth/better-auth' && 'starsling-ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 30
-    # One run per thread at a time. queue: max keeps every pending request
-    # instead of only the newest.
+    # One run per thread at a time. queue: max keeps up to 100 pending
+    # requests instead of only the newest.
     concurrency:
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: false
