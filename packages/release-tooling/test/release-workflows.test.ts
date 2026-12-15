@@ -156,6 +156,7 @@ const autoChangesetWorkflow = readWorkflow("auto-changeset.yml");
 const verifyChangesetsWorkflow = readWorkflow("verify-changesets.yml");
 const backportWorkflow = readWorkflow("backport.yml");
 const autoRetargetWorkflow = readWorkflow("auto-retarget.yml");
+const claudeWorkflow = readWorkflow("claude.yml");
 
 const writePermissionGate = "$/.github/actions/require-write-permission";
 const writePermissionContent = readFileSync(writePermissionAction, "utf-8");
@@ -1078,6 +1079,14 @@ function mintsAppToken(step: WorkflowStep) {
 	return step.uses?.startsWith("actions/create-github-app-token@") ?? false;
 }
 
+function canWrite({ job }: (typeof commentJobs)[number]) {
+	if (job.steps?.some(mintsAppToken)) return true;
+	if (typeof job.permissions === "string") {
+		return job.permissions === "write-all";
+	}
+	return Object.values(job.permissions ?? {}).includes("write");
+}
+
 // These let a step run after an earlier step failed.
 const statusFunction = /\b(always|failure|cancelled)\(/;
 
@@ -1172,6 +1181,18 @@ describe("comment command authorization", () => {
 			for (const step of steps.filter(mintsAppToken)) {
 				expect(step.if ?? "", id).not.toMatch(statusFunction);
 			}
+		}
+	});
+
+	it("queues every comment job that can write", () => {
+		const writing = commentJobs.filter(canWrite);
+
+		expect(writing.map(({ id }) => id)).toContain("claude.yml claude");
+		for (const { id, job, workflowConcurrency } of writing) {
+			expect(job.concurrency ?? workflowConcurrency, id).toMatchObject({
+				"cancel-in-progress": false,
+				queue: "max",
+			});
 		}
 	});
 
@@ -1525,5 +1546,27 @@ describe("comment command authorization", () => {
 		expect(retry.writes).not.toContain("POST repos/o/r/git/commits");
 		expect(retry.writes).not.toContain("PATCH repos/o/r/git/refs/heads/feat/x");
 		expect(retry.writes).toContain("PATCH repos/o/r/issues/comments/55");
+	});
+
+	it("bounds every job a comment or issue can start", () => {
+		expect(commentWorkflows.map(({ name }) => name)).toContain("claude.yml");
+		for (const { id, job } of commentJobs) {
+			expect(job["timeout-minutes"], id).toBeGreaterThan(0);
+		}
+	});
+
+	it("bounds Claude runs and keeps the action's write gate", () => {
+		const claude = getJob(claudeWorkflow, "claude");
+		const action = claude.steps.find((step) =>
+			step.uses?.startsWith("anthropics/claude-code-action@"),
+		);
+
+		expect(claudeWorkflow.workflow.on).toMatchObject({
+			issues: { types: ["opened"] },
+		});
+		expect(claude.permissions).not.toHaveProperty("id-token");
+		expect(action?.with?.claude_args).toContain("--max-turns");
+		expect(action?.with).not.toHaveProperty("allowed_non_write_users");
+		expect(action?.with).not.toHaveProperty("allowed_bots");
 	});
 });
