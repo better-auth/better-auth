@@ -673,7 +673,7 @@ The Stripe plugin adds the following tables to your database:
 
 ### User
 
-Table Name: `user`
+Table Name: `user` <small className="text-xs">(not added when `organization.only` is `true`)</small>
 
 export const stripeUserTableFields = [
 	{
@@ -900,6 +900,7 @@ stripe({
 | Option                    | Type       | Description                                                                                                |
 | ------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------- |
 | `enabled`                 | `boolean`  | Enable Organization Customer support. **Required.**                                                        |
+| `only`                    | `boolean`  | Bill organizations only. See [Organization-only billing](#organization-only-billing). Default: `false`.    |
 | `getCustomerCreateParams` | `function` | Customize Stripe customer creation parameters for organizations. Receives `organization` and context.      |
 | `onCustomerCreate`        | `function` | Called after an organization customer is created. Receives `{ stripeCustomer, organization }` and context. |
 
@@ -951,6 +952,24 @@ await authClient.subscription.upgrade({
     cancelUrl: "/org/billing"
 });
 ```
+
+#### Organization-only billing
+
+If only organizations are billed, set `organization.only` to `true`:
+
+```ts title="auth.ts"
+organization: {
+    enabled: true,
+    only: true // [!code highlight]
+}
+```
+
+In this mode:
+
+* The plugin does not add a `stripeCustomerId` column to the `user` table.
+* Subscription endpoints default to `customerType: "organization"` and use the active organization when no `referenceId` is passed. Requests with `customerType: "user"` are refused with `USER_SUBSCRIPTION_NOT_ENABLED`.
+* `createCustomerOnSignUp` is ignored.
+* Webhooks for subscriptions created outside the plugin, such as in the Stripe dashboard, look up the customer on organizations only.
 
 #### Authorization
 

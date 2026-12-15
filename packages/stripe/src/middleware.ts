@@ -33,10 +33,20 @@ export const referenceMiddleware = (
 			throw APIError.from("UNAUTHORIZED", STRIPE_ERROR_CODES.UNAUTHORIZED);
 		}
 
+		const organizationOnly = !!options.organization?.only;
 		const customerType: CustomerType =
-			ctx.body?.customerType || ctx.query?.customerType;
+			ctx.body?.customerType ||
+			ctx.query?.customerType ||
+			(organizationOnly ? "organization" : undefined);
 		const explicitReferenceId: string | undefined =
 			ctx.body?.referenceId || ctx.query?.referenceId;
+
+		if (organizationOnly && customerType !== "organization") {
+			throw APIError.from(
+				"BAD_REQUEST",
+				STRIPE_ERROR_CODES.USER_SUBSCRIPTION_NOT_ENABLED,
+			);
+		}
 
 		// Resolve once and expose on the context so the handler reads this exact id instead of re-deriving it.
 		if (customerType === "organization") {

@@ -453,6 +453,16 @@ export interface StripeOptions {
 				 */
 				enabled: true;
 				/**
+				 * Bill organizations only. Users are never Stripe customers:
+				 * the plugin does not add `stripeCustomerId` to the user table,
+				 * subscription endpoints default to `customerType: "organization"`
+				 * and refuse `customerType: "user"`, and `createCustomerOnSignUp`
+				 * is ignored.
+				 *
+				 * @default false
+				 */
+				only?: boolean | undefined;
+				/**
 				 * A custom function to get the customer create params
 				 * for organization customers.
 				 *

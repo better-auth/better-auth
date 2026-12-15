@@ -2313,3 +2313,163 @@ describe("stripe - organizationHooks integration", () => {
 		},
 	);
 });
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/13051
+ */
+describe("stripe - organization-only customers", () => {
+	const testUser = {
+		email: "org-only@email.com",
+		password: "password",
+		name: "Org Only User",
+	};
+
+	const buildOrgOnlyOptions = (mock: StripeMock) => {
+		const base = buildOrgStripeOptions(mock);
+		return {
+			...base,
+			organization: { enabled: true as const, only: true },
+		} satisfies StripeOptions;
+	};
+
+	async function setup(options: StripeOptions) {
+		const { client, auth, sessionSetter } = await getTestInstance(
+			{
+				plugins: [organization(), stripe(options)],
+			},
+			{
+				disableTestUser: true,
+				clientOptions: {
+					plugins: [organizationClient(), stripeClient({ subscription: true })],
+				},
+			},
+		);
+		await client.signUp.email(testUser, { throw: true });
+		const headers = new Headers();
+		await client.signIn.email(testUser, {
+			throw: true,
+			onSuccess: sessionSetter(headers),
+		});
+		const org = await client.organization.create({
+			name: "Org Only",
+			slug: "org-only",
+			fetchOptions: { headers },
+		});
+		const orgId = org.data?.id as string;
+		return { client, auth, headers, orgId };
+	}
+
+	test("should not add stripeCustomerId to the user table", async ({
+		stripeMock,
+	}) => {
+		const plugin = stripe(buildOrgOnlyOptions(stripeMock));
+		expect(plugin.schema).not.toHaveProperty("user");
+		expect(plugin.schema).toHaveProperty("organization");
+		expect(plugin.schema).toHaveProperty("subscription");
+
+		const mixed = stripe(buildOrgStripeOptions(stripeMock));
+		expect(mixed.schema).toHaveProperty("user");
+	});
+
+	test("should record a dashboard-created organization subscription without querying users", async ({
+		stripeMock,
+	}) => {
+		const mockEvent = createSubscriptionEvent("customer.subscription.created", {
+			id: "sub_org_only_123",
+			customer: "cus_org_only_123",
+			items: {
+				object: "list",
+				data: [
+					createSubscriptionItem({
+						price: createPrice({ id: TEST_PRICES.starter, lookup_key: null }),
+					}),
+				],
+				has_more: false,
+				url: "/v1/subscription_items",
+			},
+		});
+		const options: StripeOptions = {
+			...buildOrgOnlyOptions(stripeMock),
+			stripeClient: {
+				...stripeMock,
+				webhooks: {
+					constructEventAsync: vi.fn().mockResolvedValue(mockEvent),
+				},
+			} as unknown as Stripe,
+		};
+		const { auth, orgId } = await setup(options);
+		const ctx = await auth.$context;
+		await ctx.adapter.update({
+			model: "organization",
+			update: { stripeCustomerId: "cus_org_only_123" },
+			where: [{ field: "id", value: orgId }],
+		});
+
+		const response = await auth.handler(
+			new Request("http://localhost:3000/api/auth/stripe/webhook", {
+				method: "POST",
+				headers: { "stripe-signature": "test_signature" },
+				body: JSON.stringify(mockEvent),
+			}),
+		);
+		expect(response.status).toBe(200);
+
+		const subscription = await ctx.adapter.findOne<Subscription>({
+			model: "subscription",
+			where: [{ field: "stripeSubscriptionId", value: "sub_org_only_123" }],
+		});
+		expect(subscription?.referenceId).toBe(orgId);
+		expect(subscription?.plan).toBe("starter");
+	});
+
+	test("should default subscription endpoints to the active organization", async ({
+		stripeMock,
+	}) => {
+		const { client, headers, orgId } = await setup(
+			buildOrgOnlyOptions(stripeMock),
+		);
+
+		const res = await client.subscription.upgrade({
+			plan: "starter",
+			fetchOptions: { headers },
+		});
+		expect(res.error).toBeNull();
+		expect(stripeMock.customers.create).toHaveBeenCalledWith(
+			expect.objectContaining({
+				metadata: expect.objectContaining({
+					organizationId: orgId,
+					customerType: "organization",
+				}),
+			}),
+		);
+	});
+
+	test("should refuse user subscriptions", async ({ stripeMock }) => {
+		const { client, headers } = await setup(buildOrgOnlyOptions(stripeMock));
+
+		const res = await client.subscription.upgrade({
+			plan: "starter",
+			customerType: "user",
+			fetchOptions: { headers },
+		});
+		expect(res.error?.status).toBe(400);
+		expect(res.error?.code).toBe("USER_SUBSCRIPTION_NOT_ENABLED");
+		expect(stripeMock.customers.create).not.toHaveBeenCalled();
+	});
+
+	test("should not create a user customer on sign-up", async ({
+		stripeMock,
+	}) => {
+		const { auth } = await setup({
+			...buildOrgOnlyOptions(stripeMock),
+			createCustomerOnSignUp: true,
+		});
+		const ctx = await auth.$context;
+		const user = await ctx.adapter.findOne<{ id: string }>({
+			model: "user",
+			where: [{ field: "email", value: testUser.email }],
+		});
+		expect(user?.id).toBeDefined();
+		expect(stripeMock.customers.create).not.toHaveBeenCalled();
+	});
+});

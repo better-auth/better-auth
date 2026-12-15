@@ -28,6 +28,8 @@ export const STRIPE_ERROR_CODES = defineErrorCodes({
 	ORGANIZATION_NOT_FOUND: "Organization not found",
 	ORGANIZATION_SUBSCRIPTION_NOT_ENABLED:
 		"Organization subscription is not enabled",
+	USER_SUBSCRIPTION_NOT_ENABLED:
+		"User subscriptions are not enabled. Only organizations can subscribe",
 	AUTHORIZE_REFERENCE_REQUIRED:
 		"Organization subscriptions require authorizeReference callback to be configured",
 	ORGANIZATION_HAS_ACTIVE_SUBSCRIPTION:

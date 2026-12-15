@@ -103,7 +103,11 @@ export const organization = {
 	},
 } satisfies BetterAuthPluginDBSchema;
 
-type GetSchemaResult<O extends StripeOptions> = typeof user &
+type GetSchemaResult<O extends StripeOptions> = (O["organization"] extends {
+	only: true;
+}
+	? {}
+	: typeof user) &
 	(O["subscription"] extends { enabled: true } ? typeof subscriptions : {}) &
 	(O["organization"] extends { enabled: true } ? typeof organization : {});
 
@@ -115,10 +119,12 @@ export const getSchema = <O extends StripeOptions>(
 	if (options.subscription?.enabled) {
 		baseSchema = {
 			...subscriptions,
-			...user,
 		};
-	} else {
+	}
+
+	if (!options.organization?.only) {
 		baseSchema = {
+			...baseSchema,
 			...user,
 		};
 	}

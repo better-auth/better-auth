@@ -295,6 +295,7 @@ export const stripe = <O extends StripeOptions>(options: O) => {
 									if (
 										!ctx ||
 										!options.createCustomerOnSignUp ||
+										options.organization?.only || // Users are never customers
 										user.stripeCustomerId // Skip if user already has a Stripe customer ID
 									) {
 										return;
