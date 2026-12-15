@@ -15,82 +15,69 @@ import * as z from "zod";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
 
-const workflowSchema = z.looseObject({
-	jobs: z.record(
-		z.string(),
-		z.looseObject({
-			permissions: z.record(z.string(), z.string()).optional(),
-			steps: z.array(
-				z.looseObject({
-					name: z.string().optional(),
-					run: z.string().optional(),
-				}),
-			),
-		}),
-	),
+const stepSchema = z.looseObject({
+	name: z.string().optional(),
+	uses: z.string().optional(),
+	run: z.string().optional(),
+	env: z.record(z.string(), z.string()).optional(),
+	with: z.record(z.string(), z.unknown()).optional(),
 });
+type Step = z.infer<typeof stepSchema>;
 
-const workflow = workflowSchema.parse(
-	parse(
-		readFileSync(
-			join(repositoryRoot, ".github/workflows/npm-dist-tag.yml"),
-			"utf8",
+const readYaml = (path: string) =>
+	parse(readFileSync(join(repositoryRoot, path), "utf8"));
+
+const workflow = z
+	.looseObject({
+		jobs: z.record(
+			z.string(),
+			z.looseObject({
+				permissions: z.record(z.string(), z.string()).optional(),
+				steps: z.array(stepSchema),
+			}),
 		),
-	),
-);
+	})
+	.parse(readYaml(".github/workflows/npm-dist-tag.yml"));
+
+const [checkRegistry] = z
+	.looseObject({ runs: z.looseObject({ steps: z.tuple([stepSchema]) }) })
+	.parse(readYaml(".github/actions/check-npm-dist-tag/action.yml")).runs.steps;
+
+function workflowStep(job: string, name: string) {
+	const step = workflow.jobs[job]?.steps.find(
+		(candidate) => candidate.name === name,
+	);
+	if (!step) {
+		throw new Error(`No step "${name}" in job "${job}"`);
+	}
+	return step;
+}
 
 const fakeBin = mkdtempSync(join(tmpdir(), "npm-dist-tag-bin-"));
 
-// Serves `view` from $FIXTURES/registry.json and records every call. It accepts
-// only argv shapes that real npm parses as intended: options after `--` become
-// positional arguments, so `view -- <name> dist-tags --json` prints no JSON.
 writeFileSync(
 	join(fakeBin, "npm"),
 	`#!/usr/bin/env bash
-printf '[%s]' "$@" >> "$NPM_LOG"
-echo >> "$NPM_LOG"
+echo "$*" >> "$NPM_LOG"
 registry="$FIXTURES/registry.json"
-if [[ $# -eq 1 && "$1" == "--version" ]]; then
-  echo 11.21.3
-  exit 0
-fi
-if [[ $# -eq 4 && "$1 $2 $4" == "view -- version" ]]; then
-  if jq -er --arg name "\${3%@*}" --arg version "\${3##*@}" '(.[$name].versions // []) | if index($version) == null then empty else $version end' "$registry"; then
-    exit 0
-  fi
-  echo "npm error code E404" >&2
-  exit 1
-fi
-if [[ $# -eq 5 && "$1 $2 $3 $5" == "view --json -- dist-tags" ]]; then
-  jq -c --arg name "$4" '.[$name]["dist-tags"] // {}' "$registry"
-  exit 0
-fi
-if [[ $# -eq 5 && "$1 $2 $3" == "dist-tag add --" ]]; then
-  exit 0
-fi
-echo "unexpected npm call: $*" >&2
-exit 99
+case "$1 $2 $3" in
+  "view -- "*) jq -e --arg name "\${3%@*}" --arg version "\${3##*@}" '.[$name].versions | index($version)' "$registry" > /dev/null ;;
+  "dist-tag ls --") jq -er --arg name "$4" '.[$name]["dist-tags"] | to_entries[] | "\\(.key): \\(.value)"' "$registry" ;;
+  "dist-tag add --") jq -e --arg name "\${4%@*}" 'has($name)' "$registry" > /dev/null ;;
+  *) exit 99 ;;
+esac
 `,
 );
 
-// Serves environments from env vars and tagged files from $FIXTURES/tags/<tag>.json.
 writeFileSync(
 	join(fakeBin, "gh"),
 	`#!/usr/bin/env bash
 path="\${*: -1}"
 case "$path" in
-  */deployment-branch-policies) body="$GH_BRANCHES" ;;
-  */environments/*) body="$GH_ENVIRONMENT" ;;
-  *"/contents/.changeset/config.json?ref=refs/tags/"*)
-    file="$FIXTURES/tags/\${path##*refs/tags/}.json"
-    body="$(cat "$file" 2> /dev/null)" ;;
-  *) body="" ;;
+  */environments/npm-dist-tag) file="$FIXTURES/environment.json" ;;
+  *"/contents/.changeset/config.json?ref=refs/tags/"*) file="$FIXTURES/tags/\${path##*refs/tags/}.json" ;;
 esac
-if [[ -z "$body" ]]; then
-  echo "HTTP 404: Not Found" >&2
-  exit 1
-fi
-printf '%s' "$body"
+cat "$file" 2> /dev/null || { echo "HTTP 404: Not Found" >&2; exit 1; }
 `,
 );
 
@@ -102,78 +89,55 @@ afterAll(() => {
 });
 
 const fixedGroup = ["fixture-core", "@fixture/plugin"];
-const changesetConfig = { fixed: [fixedGroup] };
 
-const defaultRegistry = Object.fromEntries(
-	fixedGroup.map((name) => [
-		name,
-		{
-			versions: ["1.7.29", "1.7.30", "1.8.0-beta.13"],
-			"dist-tags": { latest: "1.7.29" },
-		},
-	]),
-);
+const published = (latest: string, ...versions: string[]) => ({
+	versions: [latest, ...versions],
+	"dist-tags": { latest },
+});
 
-const latestAhead = {
-	...defaultRegistry,
-	"fixture-core": {
-		versions: ["1.7.30", "1.7.31"],
-		"dist-tags": { latest: "1.7.31" },
-	},
+type Setup = {
+	ref?: string;
+	registry?: object;
+	environment?: object;
+	tags?: Record<string, object>;
 };
 
-const unpublished = {
-	...defaultRegistry,
-	"@fixture/plugin": {
-		versions: ["1.7.29"],
-		"dist-tags": { latest: "1.7.29" },
-	},
-};
-
-type Fixtures = {
-	registry?: typeof defaultRegistry;
-	tags?: Record<string, unknown>;
-};
-
-function stepScript(name: string) {
-	const step = Object.values(workflow.jobs)
-		.flatMap((job) => job.steps)
-		.find((candidate) => candidate.name === name);
-	if (!step?.run) {
-		throw new Error(`Step "${name}" has no run script`);
-	}
-	return step.run;
-}
-
-function runStep(
-	name: string,
-	env: Record<string, string>,
-	fixtures: Fixtures = {},
-) {
+/**
+ * Runs a step's script with its `env` resolved from `context`, the way the
+ * runner expands `${{ }}` expressions.
+ */
+function run(step: Step, context: Record<string, string>, setup: Setup = {}) {
 	const directory = mkdtempSync(join(tmpdir(), "npm-dist-tag-run-"));
 	mkdirSync(join(directory, "tags"));
-	writeFileSync(
-		join(directory, "registry.json"),
-		JSON.stringify(fixtures.registry ?? defaultRegistry),
-	);
-	const tags = fixtures.tags ?? {
-		"v1.7.30": changesetConfig,
-		"v1.8.0-beta.13": changesetConfig,
+	const tags = setup.tags ?? { "v1.7.30": { fixed: [fixedGroup] } };
+	const files = {
+		"registry.json": setup.registry ?? {},
+		"environment.json": setup.environment,
+		...Object.fromEntries(
+			Object.entries(tags).map(([tag, config]) => [`tags/${tag}.json`, config]),
+		),
 	};
-	for (const [tag, config] of Object.entries(tags)) {
-		writeFileSync(
-			join(directory, "tags", `${tag}.json`),
-			JSON.stringify(config),
-		);
+	for (const [file, content] of Object.entries(files)) {
+		if (content) {
+			writeFileSync(join(directory, file), JSON.stringify(content));
+		}
 	}
-	const output = join(directory, "output");
-	const npmLog = join(directory, "npm.log");
-	writeFileSync(output, "");
-	writeFileSync(npmLog, "");
+	for (const file of ["output", "summary", "npm.log"]) {
+		writeFileSync(join(directory, file), "");
+	}
 
+	const env = Object.fromEntries(
+		Object.entries(step.env ?? {}).map(([key, value]) => [
+			key,
+			value.replace(
+				/\$\{\{\s*([\w.-]+)\s*\}\}/g,
+				(_, path: string) => context[path] ?? "",
+			),
+		]),
+	);
 	const result = spawnSync(
 		"bash",
-		["--noprofile", "--norc", "-eo", "pipefail", "-c", stepScript(name)],
+		["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run ?? ""],
 		{
 			cwd: directory,
 			encoding: "utf8",
@@ -181,326 +145,307 @@ function runStep(
 				PATH: `${fakeBin}:${process.env.PATH}`,
 				HOME: directory,
 				FIXTURES: directory,
-				NPM_LOG: npmLog,
-				GITHUB_OUTPUT: output,
+				NPM_LOG: join(directory, "npm.log"),
+				GITHUB_OUTPUT: join(directory, "output"),
 				GITHUB_STEP_SUMMARY: join(directory, "summary"),
 				GITHUB_REPOSITORY: "better-auth/better-auth",
-				GITHUB_REF: "refs/heads/main",
-				GITHUB_SHA: "0000000000000000000000000000000000000000",
-				GITHUB_TRIGGERING_ACTOR: "maintainer",
-				DRY_RUN: "true",
-				ALLOW_DOWNGRADE: "false",
+				GITHUB_REF: setup.ref ?? "refs/heads/main",
 				...env,
 			},
 		},
 	);
 
+	const read = (file: string) => readFileSync(join(directory, file), "utf8");
 	const outcome = {
 		status: result.status,
 		log: `${result.stdout}${result.stderr}`,
-		output: readFileSync(output, "utf8"),
-		npmCalls: readFileSync(npmLog, "utf8").split("\n").filter(Boolean),
+		output: Object.fromEntries(
+			read("output")
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => line.split(/=(.*)/s).slice(0, 2)),
+		),
+		summary: read("summary"),
+		npmCalls: read("npm.log").split("\n").filter(Boolean),
 	};
 	rmSync(directory, { recursive: true, force: true });
 	return outcome;
 }
 
-const plan = (env: Record<string, string>, fixtures?: Fixtures) =>
-	runStep("Plan dist-tag change", env, fixtures);
+const checkEnvironment = (environment?: object) =>
+	run(workflowStep("validate", "Check environment"), {}, { environment });
 
-const add = (env: Record<string, string>, fixtures?: Fixtures) =>
-	runStep("Add dist-tag", env, fixtures);
+const checkRelease = (version: string, tag: string, setup?: Setup) =>
+	run(
+		workflowStep("validate", "Check release"),
+		{
+			"inputs.version": version,
+			"inputs.tag": tag,
+		},
+		setup,
+	);
+
+const checkLatest = (registry: object, allowDowngrade = "false") =>
+	run(
+		checkRegistry,
+		{
+			"inputs.packages": JSON.stringify(fixedGroup),
+			"inputs.version": "1.7.30",
+			"inputs.tag": "latest",
+			"inputs.allow-downgrade": allowDowngrade,
+		},
+		{ registry },
+	);
+
+const addDistTag = (registry: object) =>
+	run(
+		workflowStep("dist-tag", "Add dist-tag"),
+		{
+			"steps.registry.outputs.moves": JSON.stringify(fixedGroup),
+			"inputs.version": "1.7.30",
+			"inputs.tag": "latest",
+		},
+		{ registry },
+	);
 
 describe("npm-dist-tag workflow", () => {
-	it("rejects a run from a ref other than main", () => {
-		const result = plan({
-			VERSION: "1.7.30",
-			TAG: "latest",
-			GITHUB_REF: "refs/heads/next",
+	it.for([
+		["a missing environment", undefined, "does not exist"],
+		[
+			"an environment without rules",
+			{ protection_rules: [] },
+			"must require reviewers",
+		],
+		[
+			"an environment without reviewers",
+			{ protection_rules: [{ type: "required_reviewers", reviewers: [] }] },
+			"must require reviewers",
+		],
+	] as const)("rejects %s", ([, environment, error]) => {
+		const result = checkEnvironment(environment);
+
+		expect(result.status).not.toBe(0);
+		expect(result.log).toContain(
+			`::error::The npm-dist-tag environment ${error}`,
+		);
+	});
+
+	it("accepts an environment that requires reviewers", () => {
+		const result = checkEnvironment({
+			protection_rules: [
+				{
+					type: "required_reviewers",
+					reviewers: [{ type: "User" }],
+				},
+			],
+		});
+
+		expect(result.status, result.log).toBe(0);
+	});
+
+	/**
+	 * npm reads a tag that starts with `-` as an option, trims the tag, and
+	 * writes `latest` for an empty one.
+	 */
+	it.for([
+		["1.7.30", "-latest", "Tag must be latest"],
+		["1.7.30", "--foo", "Tag must be latest"],
+		["1.7.30", "latest ", "Tag must be latest"],
+		["1.7.30", "", "Tag must be latest"],
+		["1.7.30", "vx", "Tag must be latest"],
+		["v1.7.30", "latest", "Version must be an exact SemVer version"],
+		["1.8.0-beta.13", "latest", "Cannot tag a pre-release version"],
+		["1.7.30", "release-1.6", "release-1.6 must point at a stable 1.6.x"],
+		[
+			"1.8.0-beta.13",
+			"release-1.8",
+			"release-1.8 must point at a stable 1.8.x",
+		],
+	] as const)('rejects %s with tag "%s"', ([version, tag, error]) => {
+		const result = checkRelease(version, tag);
+
+		expect(result.status).not.toBe(0);
+		expect(result.log).toContain(`::error::${error}`);
+		expect(result.output).toEqual({});
+	});
+
+	it("rejects a run from a branch other than main", () => {
+		const result = checkRelease("1.7.30", "latest", {
+			ref: "refs/heads/next",
 		});
 
 		expect(result.status).not.toBe(0);
 		expect(result.log).toContain("::error::Run this workflow from main.");
 	});
 
-	/**
-	 * npm reads a tag that starts with `-` as an option, trims the tag, and falls
-	 * back to `latest` for an empty one.
-	 */
 	it.for([
-		{
-			version: "1.7.30",
-			tag: "-latest",
-			error: "Tag must be latest",
-		},
-		{
-			version: "1.7.30",
-			tag: "--foo",
-			error: "Tag must be latest",
-		},
-		{
-			version: "1.7.30",
-			tag: "latest ",
-			error: "Tag must be latest",
-		},
-		{
-			version: "1.7.30",
-			tag: "",
-			error: "Tag must be latest",
-		},
-		{
-			version: "1.8.0-beta.13",
-			tag: "latest",
-			error: "Cannot tag a pre-release version (1.8.0-beta.13) as latest.",
-		},
-		{
-			version: "1.7.30",
-			tag: "release-1.6",
-			error: "release-1.6 must point at a stable 1.6.x version.",
-		},
-		{
-			version: "1.8.0-beta.13",
-			tag: "release-1.8",
-			error: "release-1.8 must point at a stable 1.8.x version.",
-		},
-	])(
-		'rejects "$tag" on $version before any npm call, even with allow_downgrade',
-		({ version, tag, error }) => {
-			const result = plan({
-				VERSION: version,
-				TAG: tag,
-				ALLOW_DOWNGRADE: "true",
-			});
+		["1.7.30", "latest"],
+		["1.6.35", "release-1.6"],
+		["1.8.0-beta.13", "beta"],
+	] as const)('accepts %s with tag "%s"', ([version, tag]) => {
+		const result = checkRelease(version, tag, {
+			tags: { [`v${version}`]: { fixed: [fixedGroup] } },
+		});
 
-			expect(result.status).not.toBe(0);
-			expect(result.log).toContain(`::error::${error}`);
-			expect(result.npmCalls).toEqual([]);
-		},
-	);
+		expect(result.status, result.log).toBe(0);
+		expect(result.output).toEqual({ packages: JSON.stringify(fixedGroup) });
+	});
 
-	it("reads the package set from .changeset/config.json at the version's git tag", () => {
-		const tagged = plan(
-			{
-				VERSION: "1.7.30",
-				TAG: "latest",
-			},
-			{
-				tags: { "v1.7.30": { fixed: [["fixture-core"]] } },
-			},
-		);
-		const untagged = plan(
-			{
-				VERSION: "1.7.30",
-				TAG: "latest",
-			},
-			{
-				tags: {},
-			},
-		);
+	it("reads the one fixed group from the version's git tag", () => {
+		const tags = {
+			"v1.7.30": { fixed: [fixedGroup] },
+			"v1.7.31": { fixed: [["fixture-core"]] },
+			"v1.7.32": { fixed: [["fixture-core"], ["@fixture/plugin"]] },
+		};
+		const tagged = checkRelease("1.7.31", "latest", { tags });
+		const split = checkRelease("1.7.32", "latest", { tags });
+		const untagged = checkRelease("1.7.33", "latest", { tags });
 
 		expect(tagged.status, tagged.log).toBe(0);
-		expect(tagged.output).toContain('packages=["fixture-core"]\n');
+		expect(tagged.output).toEqual({ packages: '["fixture-core"]' });
+		expect(split.status).not.toBe(0);
+		expect(split.log).toContain(
+			"::error::.changeset/config.json at v1.7.32 must have exactly one fixed group of package names.",
+		);
 		expect(untagged.status).not.toBe(0);
 		expect(untagged.log).toContain(
-			"::error::Tag v1.7.30 or its .changeset/config.json does not exist.",
+			"::error::Tag v1.7.33 or its .changeset/config.json does not exist.",
 		);
 	});
 
-	it("plans nothing when one package lacks the version", () => {
-		const result = plan(
-			{
-				VERSION: "1.7.30",
-				TAG: "latest",
-			},
-			{
-				registry: unpublished,
-			},
-		);
+	it("moves only packages not on the version yet, so running again finishes a partial move", () => {
+		const result = checkLatest({
+			"fixture-core": published("1.7.9", "1.7.30"),
+			"@fixture/plugin": published("1.7.30"),
+		});
+
+		expect(result.status, result.log).toBe(0);
+		expect(result.output).toEqual({ moves: '["fixture-core"]' });
+		expect(result.summary).toContain("- `fixture-core`: 1.7.9 -> 1.7.30");
+		expect(result.summary).toContain("- `@fixture/plugin`: already 1.7.30");
+	});
+
+	it("moves nothing when a package lacks the version", () => {
+		const result = checkLatest({
+			"fixture-core": published("1.7.29", "1.7.30"),
+			"@fixture/plugin": published("1.7.29"),
+		});
 
 		expect(result.status).not.toBe(0);
 		expect(result.log).toContain(
-			"::error::1.7.30 is not published for: @fixture/plugin. Nothing was changed.",
+			"::error::Cannot read @fixture/plugin@1.7.30 from npm.",
 		);
-		expect(result.output).toBe("");
+		expect(result.output).toEqual({});
 	});
 
-	it("moves latest to a lower version only with allow_downgrade", () => {
-		const refused = plan(
-			{
-				VERSION: "1.7.30",
-				TAG: "latest",
-			},
-			{
-				registry: latestAhead,
-			},
-		);
-		const allowed = plan(
-			{
-				VERSION: "1.7.30",
-				TAG: "latest",
-				ALLOW_DOWNGRADE: "true",
-			},
-			{
-				registry: latestAhead,
-			},
-		);
+	it.for([
+		["registry check", checkRegistry, "inputs.packages"],
+		[
+			"write",
+			workflowStep("dist-tag", "Add dist-tag"),
+			"steps.registry.outputs.moves",
+		],
+	] as const)(
+		"fails before calling npm when the %s gets no package list",
+		([, step, packages]) => {
+			const result = run(step, {
+				[packages]: "",
+				"inputs.version": "1.7.30",
+				"inputs.tag": "latest",
+				"inputs.allow-downgrade": "false",
+			});
+
+			expect(result.status).not.toBe(0);
+			expect(result.npmCalls).toEqual([]);
+			expect(result.output).toEqual({});
+		},
+	);
+
+	it("moves latest back only with allow_downgrade", () => {
+		const registry = {
+			"fixture-core": published("1.7.31", "1.7.30"),
+			"@fixture/plugin": published("1.8.0", "1.7.30"),
+		};
+		const refused = checkLatest(registry);
+		const allowed = checkLatest(registry, "true");
 
 		expect(refused.status).not.toBe(0);
 		expect(refused.log).toContain(
 			"::error::latest of fixture-core is 1.7.31. Moving it back to 1.7.30 needs allow_downgrade.",
 		);
+		expect(refused.log).toContain(
+			"::error::latest of @fixture/plugin is 1.8.0.",
+		);
+		expect(refused.output).toEqual({});
 		expect(allowed.status, allowed.log).toBe(0);
+		expect(allowed.output).toEqual({ moves: JSON.stringify(fixedGroup) });
 	});
 
-	/**
-	 * A run can wait for approval, or its job can be re-run, long after the plan.
-	 */
-	it.for([
-		{
-			name: "latest moved",
-			registry: latestAhead,
-			error:
-				"::error::latest changed since the plan for: fixture-core (planned 1.7.29, now 1.7.31). Nothing was changed.",
-		},
-		{
-			name: "the version was unpublished",
-			registry: unpublished,
-			error:
-				"::error::1.7.30 is not published for: @fixture/plugin. Nothing was changed.",
-		},
-	])("writes nothing when $name after the plan", ({ registry, error }) => {
-		const result = add(
-			{
-				PACKAGES: JSON.stringify(fixedGroup),
-				VERSION: "1.7.30",
-				TAG: "latest",
-				PLANNED: JSON.stringify({
-					"fixture-core": "1.7.29",
-					"@fixture/plugin": "1.7.29",
-				}),
-			},
-			{
-				registry,
-			},
-		);
+	it("ends npm options before the package and the tag it writes", () => {
+		const result = addDistTag({
+			"fixture-core": published("1.7.30"),
+			"@fixture/plugin": published("1.7.30"),
+		});
 
-		expect(result.status).not.toBe(0);
-		expect(result.log).toContain(error);
-		expect(
-			result.npmCalls.filter((call) => call.startsWith("[dist-tag]")),
-		).toEqual([]);
+		expect(result.status, result.log).toBe(0);
+		expect(result.npmCalls).toEqual([
+			"dist-tag add -- fixture-core@1.7.30 latest",
+			"dist-tag add -- @fixture/plugin@1.7.30 latest",
+		]);
 	});
 
-	it("never calls npm from the write step with an empty tag", () => {
-		const result = add({
-			PACKAGES: JSON.stringify(fixedGroup),
-			VERSION: "1.7.30",
-			TAG: "",
-			PLANNED: JSON.stringify({
-				"fixture-core": "",
-				"@fixture/plugin": "",
-			}),
+	it("stops at the first failed write and says how to finish", () => {
+		const result = addDistTag({
+			"@fixture/plugin": published("1.7.30"),
 		});
 
 		expect(result.status).not.toBe(0);
-		expect(result.log).toContain("::error::Validated inputs are missing.");
-		expect(result.npmCalls).toEqual([]);
-	});
-
-	const requiredReviewers = {
-		type: "required_reviewers",
-		prevent_self_review: true,
-		reviewers: [{ type: "User", reviewer: { login: "maintainer" } }],
-	};
-	const protectedEnvironment = {
-		can_admins_bypass: false,
-		deployment_branch_policy: { custom_branch_policies: true },
-		protection_rules: [requiredReviewers],
-	};
-	const weak =
-		"::error::The npm-dist-tag environment must require reviewers, prevent self-review, and block admin bypass.";
-
-	it.for([
-		{
-			name: "does not exist",
-			env: { GH_ENVIRONMENT: "" },
-			error: "::error::The npm-dist-tag environment does not exist.",
-		},
-		{
-			name: "lets admins bypass",
-			env: {
-				GH_ENVIRONMENT: JSON.stringify({
-					...protectedEnvironment,
-					can_admins_bypass: true,
-				}),
-			},
-			error: weak,
-		},
-		{
-			name: "has no reviewers",
-			env: {
-				GH_ENVIRONMENT: JSON.stringify({
-					...protectedEnvironment,
-					protection_rules: [{ ...requiredReviewers, reviewers: [] }],
-				}),
-			},
-			error: weak,
-		},
-		{
-			name: "allows self-review",
-			env: {
-				GH_ENVIRONMENT: JSON.stringify({
-					...protectedEnvironment,
-					protection_rules: [
-						{ ...requiredReviewers, prevent_self_review: false },
-					],
-				}),
-			},
-			error: weak,
-		},
-		{
-			name: "deploys from branches other than main",
-			env: {
-				GH_BRANCHES: JSON.stringify({
-					branch_policies: [
-						{ type: "branch", name: "main" },
-						{ type: "branch", name: "v*.*.x" },
-					],
-				}),
-			},
-			error:
-				"::error::The npm-dist-tag environment must deploy from main only.",
-		},
-	])("rejects an environment that $name", ({ env, error }) => {
-		const result = runStep("Check environment protection", {
-			GH_ENVIRONMENT: JSON.stringify(protectedEnvironment),
-			GH_BRANCHES: JSON.stringify({
-				branch_policies: [{ type: "branch", name: "main" }],
-			}),
-			...env,
-		});
-
-		expect(result.status).not.toBe(0);
-		expect(result.log).toContain(error);
-	});
-
-	it("gives the OIDC token only to the approved write job, one run at a time", () => {
-		const [job, ...others] = Object.values(workflow.jobs).filter(
-			(candidate) => candidate.permissions?.["id-token"] === "write",
+		expect(result.log).toContain(
+			"::error::Moving latest failed for fixture-core. Re-run this job: packages already on 1.7.30 are skipped.",
 		);
+		expect(result.npmCalls).toEqual([
+			"dist-tag add -- fixture-core@1.7.30 latest",
+		]);
+	});
 
-		expect(others).toEqual([]);
-		expect(job?.permissions).toEqual({ "id-token": "write" });
-		expect(job).toMatchObject({
-			environment: "npm-dist-tag",
+	it("checks the registry again in the job that holds the OIDC token", () => {
+		const { validate, "dist-tag": distTag } = workflow.jobs;
+		const isCheck = (step: Step) =>
+			step.uses === "$/.github/actions/check-npm-dist-tag";
+		const inputs = {
+			version: "${{ inputs.version }}",
+			tag: "${{ inputs.tag }}",
+			"allow-downgrade": "${{ inputs.allow_downgrade }}",
+		};
+
+		expect(Object.keys(workflow.jobs)).toEqual(["validate", "dist-tag"]);
+		expect(distTag).toMatchObject({
 			needs: "validate",
 			if: "inputs.dry_run == false",
-			"timeout-minutes": expect.any(Number),
+			environment: "npm-dist-tag",
+			"timeout-minutes": 5,
 			concurrency: {
 				group: "npm-dist-tag",
 				"cancel-in-progress": false,
 				queue: "max",
 			},
+		});
+		expect(distTag?.permissions).toEqual({ "id-token": "write" });
+		expect(distTag?.steps.map((step) => step.name ?? step.uses)).toEqual([
+			expect.stringContaining("actions/setup-node@"),
+			"Check registry",
+			"Add dist-tag",
+		]);
+		expect(distTag?.steps.find(isCheck)?.with).toEqual({
+			packages: "${{ needs.validate.outputs.packages }}",
+			...inputs,
+		});
+		expect(validate?.outputs).toEqual({
+			packages: "${{ steps.release.outputs.packages }}",
+		});
+		expect(validate?.steps.find(isCheck)?.with).toEqual({
+			packages: "${{ steps.release.outputs.packages }}",
+			...inputs,
 		});
 	});
 });

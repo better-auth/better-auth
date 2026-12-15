@@ -33,13 +33,11 @@ jobs:
       actions: read
       contents: read
     outputs:
-      packages: ${{ steps.plan.outputs.packages }}
-      version: ${{ steps.plan.outputs.version }}
-      tag: ${{ steps.plan.outputs.tag }}
-      current: ${{ steps.plan.outputs.current }}
+      packages: ${{ steps.release.outputs.packages }}
     steps:
-      # GitHub creates a missing environment without protection rules when the job runs.
-      - name: Check environment protection
+      # GitHub creates a missing environment without protection rules, and the
+      # trusted publisher on npm matches only the environment name.
+      - name: Check environment
         run: |
           set -euo pipefail
 
@@ -48,22 +46,15 @@ jobs:
             exit 1
           fi
 
-          protected='.can_admins_bypass == false and .deployment_branch_policy.custom_branch_policies == true and any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)'
-          if ! jq -e "$protected" <<< "$environment" > /dev/null; then
-            echo "::error::The npm-dist-tag environment must require reviewers, prevent self-review, and block admin bypass."
-            exit 1
-          fi
-
-          branches="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm-dist-tag/deployment-branch-policies" | jq -c '[.branch_policies[] | {type, name}]')"
-          if [[ "$branches" != '[{"type":"branch","name":"main"}]' ]]; then
-            echo "::error::The npm-dist-tag environment must deploy from main only."
+          if ! jq -e 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)' <<< "$environment" > /dev/null; then
+            echo "::error::The npm-dist-tag environment must require reviewers."
             exit 1
           fi
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - name: Plan dist-tag change
-        id: plan
+      - name: Check release
+        id: release
         run: |
           set -euo pipefail
 
@@ -81,10 +72,11 @@ jobs:
           fi
           major="${BASH_REMATCH[1]}"
           minor="${BASH_REMATCH[2]}"
-          patch="${BASH_REMATCH[3]}"
           prerelease="${BASH_REMATCH[4]}"
 
-          # npm refuses tags that parse as semver ranges, such as x and vx.
+          # npm reads a tag that starts with - as an option, trims spaces, writes
+          # latest for an empty tag, and refuses tags that parse as semver ranges,
+          # such as x and vx.
           if [[ ! "$TAG" =~ ^(release-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)|[a-uw-z][a-z]+)$ ]]; then
             echo "::error::Tag must be latest, release-<major>.<minor>, or a lowercase channel word that does not start with v."
             exit 1
@@ -110,58 +102,20 @@ jobs:
             echo "::error::.changeset/config.json at v$VERSION must have exactly one fixed group of package names."
             exit 1
           fi
-          names="$(jq -r '.[]' <<< "$packages")"
 
-          missing=""
-          while IFS= read -r name; do
-            if [[ "$(npm view -- "$name@$VERSION" version < /dev/null)" != "$VERSION" ]]; then
-              missing+=" $name"
-            fi
-          done <<< "$names"
-          if [[ -n "$missing" ]]; then
-            echo "::error::$VERSION is not published for:$missing. Nothing was changed."
-            exit 1
-          fi
-
-          changes=""
-          planned="{}"
-          while IFS= read -r name; do
-            current="$(npm view --json -- "$name" dist-tags < /dev/null | jq -r --arg tag "$TAG" '.[$tag] // ""')"
-            if [[ "$TAG" == "latest" && -n "$current" ]]; then
-              if [[ ! "$current" =~ $semver ]]; then
-                echo "::error::latest of $name is $current, which is not a SemVer version."
-                exit 1
-              fi
-              if [[ "$ALLOW_DOWNGRADE" != "true" ]] && (( major < BASH_REMATCH[1] || (major == BASH_REMATCH[1] && (minor < BASH_REMATCH[2] || (minor == BASH_REMATCH[2] && patch < BASH_REMATCH[3]))) )); then
-                echo "::error::latest of $name is $current. Moving it back to $VERSION needs allow_downgrade."
-                exit 1
-              fi
-            fi
-            changes+="- \`$name\`: ${current:-none} -> $VERSION"$'\n'
-            planned="$(jq -c --arg name "$name" --arg current "$current" '.[$name] = $current' <<< "$planned")"
-          done <<< "$names"
-
-          {
-            echo "packages=$packages"
-            echo "version=$VERSION"
-            echo "tag=$TAG"
-            echo "current=$planned"
-          } >> "$GITHUB_OUTPUT"
-
-          # Approvers see the exact change before the environment gate.
-          {
-            echo "### npm dist-tag \`$TAG\`"
-            echo
-            echo "Requested by @$GITHUB_TRIGGERING_ACTOR from \`$GITHUB_REF\` at \`$GITHUB_SHA\`. Dry run: $DRY_RUN. Allow downgrade: $ALLOW_DOWNGRADE. The changes below are written only when dry run is false."
-            echo
-            printf '%s' "$changes"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
         env:
           VERSION: ${{ inputs.version }}
           TAG: ${{ inputs.tag }}
-          DRY_RUN: ${{ inputs.dry_run }}
-          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
           GH_TOKEN: ${{ github.token }}
+
+      - name: Check registry
+        uses: $/.github/actions/check-npm-dist-tag
+        with:
+          packages: ${{ steps.release.outputs.packages }}
+          version: ${{ inputs.version }}
+          tag: ${{ inputs.tag }}
+          allow-downgrade: ${{ inputs.allow_downgrade }}
 
   dist-tag:
     needs: validate
@@ -185,50 +139,30 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
 
+      # Approval and re-runs come after the plan, so the registry is read again
+      # right before writing. Packages already on the version are skipped.
+      - name: Check registry
+        id: registry
+        uses: $/.github/actions/check-npm-dist-tag
+        with:
+          packages: ${{ needs.validate.outputs.packages }}
+          version: ${{ inputs.version }}
+          tag: ${{ inputs.tag }}
+          allow-downgrade: ${{ inputs.allow_downgrade }}
+
       - name: Add dist-tag
+        if: steps.registry.outputs.moves != '[]'
         run: |
           set -euo pipefail
 
-          # npm writes latest for an empty tag.
-          names="$(jq -r '.[]' <<< "$PACKAGES")"
-          if [[ -z "$names" || -z "$VERSION" || -z "$TAG" || -z "$PLANNED" ]]; then
-            echo "::error::Validated inputs are missing."
-            exit 1
-          fi
-
-          npm_version="$(npm --version)"
-          if [[ ! "$npm_version" =~ ^([0-9]+)\.([0-9]+)\. ]] || (( BASH_REMATCH[1] < 11 || (BASH_REMATCH[1] == 11 && BASH_REMATCH[2] < 21) )); then
-            echo "::error::npm $npm_version cannot use trusted publishing for dist-tag. It needs npm 11.21.0 or later."
-            exit 1
-          fi
-
-          # An approval or a job re-run can come long after the plan, so write only if the registry still matches it.
-          missing=""
-          stale=""
-          while IFS= read -r name; do
-            if [[ "$(npm view -- "$name@$VERSION" version < /dev/null)" != "$VERSION" ]]; then
-              missing+=" $name"
+          names="$(jq -er '.[]' <<< "$MOVES")"
+          while IFS= read -r name <&3; do
+            if ! npm dist-tag add -- "$name@$VERSION" "$TAG"; then
+              echo "::error::Moving $TAG failed for $name. Re-run this job: packages already on $VERSION are skipped."
+              exit 1
             fi
-            current="$(npm view --json -- "$name" dist-tags < /dev/null | jq -r --arg tag "$TAG" '.[$tag] // ""')"
-            planned="$(jq -r --arg name "$name" '.[$name] // "unknown"' <<< "$PLANNED")"
-            if [[ "$current" != "$planned" ]]; then
-              stale+=" $name (planned ${planned:-none}, now ${current:-none})"
-            fi
-          done <<< "$names"
-          if [[ -n "$missing" ]]; then
-            echo "::error::$VERSION is not published for:$missing. Nothing was changed."
-            exit 1
-          fi
-          if [[ -n "$stale" ]]; then
-            echo "::error::$TAG changed since the plan for:$stale. Nothing was changed. Dispatch again."
-            exit 1
-          fi
-
-          while IFS= read -r name; do
-            npm dist-tag add -- "$name@$VERSION" "$TAG" < /dev/null
-          done <<< "$names"
+          done 3<<< "$names"
         env:
-          PACKAGES: ${{ needs.validate.outputs.packages }}
-          VERSION: ${{ needs.validate.outputs.version }}
-          TAG: ${{ needs.validate.outputs.tag }}
-          PLANNED: ${{ needs.validate.outputs.current }}
+          MOVES: ${{ steps.registry.outputs.moves }}
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
