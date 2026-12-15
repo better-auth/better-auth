@@ -764,6 +764,30 @@ describe("release publication security", () => {
 	});
 });
 
+describe("changeset workflows", () => {
+	it("loads changeset tooling from the called workflow revision", () => {
+		const verify = getJob(verifyChangesetsWorkflow, "verify");
+
+		expect(getStep(verify, "Checkout release tooling").with).toMatchObject({
+			repository: "${{ job.workflow_repository }}",
+			ref: "${{ job.workflow_sha }}",
+			path: ".release-tooling",
+			"persist-credentials": false,
+		});
+		expect(getStep(verify, "Verify changesets").run).toBe(
+			"node .release-tooling/packages/release-tooling/src/commands/verify-changesets.ts",
+		);
+	});
+
+	it("matches the skip label as a whole label name", () => {
+		const verify = getJob(verifyChangesetsWorkflow, "verify");
+
+		expect(getStep(verify, "Verify changesets").env?.SKIP_CHANGESET).toBe(
+			"${{ contains(github.event.pull_request.labels.*.name, 'skip-changeset') }}",
+		);
+	});
+});
+
 describe("backport workflow", () => {
 	it("retains narrowly scoped credentials for the backport push", () => {
 		const backport = getJob(backportWorkflow, "backport");
@@ -852,14 +876,5 @@ describe("release tooling package boundary", () => {
 			expect(step.run).toContain("issues/${PR_NUMBER}/comments");
 			expect(step.run).not.toContain("gh pr comment");
 		}
-	});
-
-	it("does not require public changesets for private release tooling", () => {
-		const check = getStep(
-			getJob(verifyChangesetsWorkflow, "verify"),
-			"Check package changes require changeset",
-		);
-
-		expect(check.run).toContain(":(exclude)packages/release-tooling/**");
 	});
 });
