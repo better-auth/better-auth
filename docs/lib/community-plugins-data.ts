@@ -627,4 +627,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/JonasLaux.png",
 		},
 	},
+	{
+		name: "internetdata-better-auth",
+		url: "https://github.com/internetdata/sdk-nodejs-better-auth",
+		description:
+			"Looks up the address behind each sign-up with the InternetData API and refuses the ones your rule matches (a country, a network, or a VPN, proxy, Tor or hosting address) with a 403 before the user is created. Fails open if the API is slow or down.",
+		author: {
+			name: "InternetData",
+			github: "internetdata",
+			avatar: "https://github.com/internetdata.png",
+		},
+	},
 ];
