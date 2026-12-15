@@ -3,7 +3,7 @@ import { isBrowserFetchRequest } from "@better-auth/core/utils/fetch-metadata";
 import { isLoopbackIP } from "@better-auth/core/utils/host";
 import { INSECURE_REDIRECT_URI_MESSAGE } from "@better-auth/core/utils/redirect-uri";
 import { appendQueryParams } from "@better-auth/core/utils/url";
-import { getSessionFromCtx } from "better-auth/api";
+import { getSessionFromCtx, isAPIError } from "better-auth/api";
 import { generateRandomString, makeSignature } from "better-auth/crypto";
 import type { Verification } from "better-auth/db";
 import { APIError } from "better-call";
@@ -200,6 +200,19 @@ export function validateIssuerUrl(issuer: string): string {
 	}
 }
 
+function getConfiguredIssuer(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+): string {
+	if (opts.disableJwtPlugin) return ctx.context.baseURL;
+	try {
+		const jwtPluginOptions = getJwtPlugin(ctx.context).options;
+		return jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
+	} catch {
+		return ctx.context.baseURL;
+	}
+}
+
 /**
  * Gets the issuer identifier
  */
@@ -207,20 +220,21 @@ export function getIssuer(
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 ): string {
-	let issuer: string;
+	return validateIssuerUrl(getConfiguredIssuer(ctx, opts));
+}
 
-	if (opts.disableJwtPlugin) {
-		issuer = ctx.context.baseURL;
-	} else {
-		try {
-			const jwtPluginOptions = getJwtPlugin(ctx.context).options;
-			issuer = jwtPluginOptions?.jwt?.issuer ?? ctx.context.baseURL;
-		} catch {
-			issuer = ctx.context.baseURL;
-		}
-	}
-
-	return validateIssuerUrl(issuer);
+/**
+ * Gets every `iss` value this server's own tokens can carry: the published
+ * issuer and, when it differs, the configured value that issued tokens
+ * carry, such as a base URL with a trailing slash.
+ */
+export function getAcceptedIssuers(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+): string[] {
+	const configured = getConfiguredIssuer(ctx, opts);
+	const issuer = validateIssuerUrl(configured);
+	return configured === issuer ? [issuer] : [issuer, configured];
 }
 
 /**
@@ -640,7 +654,13 @@ export async function authorizeEndpoint(
 	if (!isValidRedirectUri) {
 		return handleRedirect(
 			ctx,
-			getErrorURL(ctx, "invalid_redirect", "invalid redirect uri"),
+			getErrorURL(
+				ctx,
+				"invalid_redirect",
+				query.redirect_uri
+					? "invalid redirect uri"
+					: "redirect_uri is required",
+			),
 		);
 	}
 	// Check for invalid scopes if requested from query
@@ -662,6 +682,18 @@ export async function authorizeEndpoint(
 				),
 			);
 		}
+	}
+	if (opts.requireOpenId && !requestedScopes?.includes("openid")) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				query.redirect_uri,
+				"invalid_scope",
+				"the openid scope is required",
+				query.state,
+				getIssuer(ctx, opts),
+			),
+		);
 	}
 	// Always set default scopes if not originally sent
 	if (!requestedScopes) {
@@ -725,7 +757,7 @@ export async function authorizeEndpoint(
 				requestedScopes,
 			});
 		} catch (err) {
-			if (err instanceof APIError) {
+			if (isAPIError(err)) {
 				const error =
 					(err.body as { error?: string })?.error ?? "invalid_target";
 				const description =
@@ -1056,10 +1088,23 @@ async function redirectWithAuthorizationCode(
 			resource: verificationValue.resource,
 		} satisfies VerificationValue),
 	};
-	await ctx.context.internalAdapter.createVerificationValue({
+	const stored = await ctx.context.internalAdapter.createVerificationValue({
 		...data,
 		createdAt: new Date(iat * 1000),
 	});
+	// A verification.create.before hook can veto the create by returning false.
+	if (!stored) {
+		return handleRedirect(
+			ctx,
+			formatErrorURL(
+				verificationValue.query.redirect_uri,
+				"server_error",
+				"unable to issue an authorization code",
+				verificationValue.query.state,
+				getIssuer(ctx, opts),
+			),
+		);
+	}
 
 	const redirectUriWithCode = new URL(verificationValue.query.redirect_uri);
 	redirectUriWithCode.searchParams.set("code", code);

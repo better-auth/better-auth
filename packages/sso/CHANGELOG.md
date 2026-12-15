@@ -1,5 +1,35 @@
 # @better-auth/sso
 
+## 1.7.30
+
+## 1.7.29
+
+### Patch Changes
+
+- [#12958](https://github.com/better-auth/better-auth/pull/12958) [`bde96d1`](https://github.com/better-auth/better-auth/commit/bde96d18d5f64b956d190e5cf092db50e862781a) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - SSO no longer returns a domain verification token, or redirects to a SAML identity provider, when a `verification.create.before` database hook returns `false` for the record that backs it. Provider registration with domain verification, `/sso/request-domain-verification`, and SAML sign-in with `InResponseTo` validation now fail with `FAILED_TO_CREATE_VERIFICATION` (HTTP 500). A failed registration does not leave the provider behind, with or without database transactions, so it can be retried. SP-initiated SAML logout still revokes the local session, because the logout response does not require the stored request.
+
+## 1.7.28
+
+### Patch Changes
+
+- [#12929](https://github.com/better-auth/better-auth/pull/12929) [`be3a757`](https://github.com/better-auth/better-auth/commit/be3a757479b2495bfda97f3682a6b655c07e47ce) Thanks [@jonathansamines](https://github.com/jonathansamines)! - SSO provider registration now enforces `providersLimit` even when the account already has more providers than `findMany` would return.
+
+## 1.7.27
+
+## 1.7.26
+
+## 1.7.25
+
+## 1.7.24
+
+### Patch Changes
+
+- [#12502](https://github.com/better-auth/better-auth/pull/12502) [`0597f4c`](https://github.com/better-auth/better-auth/commit/0597f4c2f3e576c90e22866bfcf81384c7af308f) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Official packages now accept any `better-call` 1.4 patch release from 1.4.5 as a peer.
+
+- [#12503](https://github.com/better-auth/better-auth/pull/12503) [`87ede79`](https://github.com/better-auth/better-auth/commit/87ede7984d4df152ae3c0f5a58a2d08299b24281) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Fixed errors from hooks and endpoints turning into generic 500 responses or skipping their error handling in the OAuth provider, Client ID Metadata Document, passkey, SSO, SCIM, and Stripe plugins when the app installs more than one copy of `better-call`.
+
+## 1.7.23
+
 ## 1.7.22
 
 ## 1.7.21

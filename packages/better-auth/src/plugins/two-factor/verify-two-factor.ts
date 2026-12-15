@@ -51,7 +51,10 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 			await ctx.context.internalAdapter.findVerificationValue(
 				signedTwoFactorCookie,
 			);
-		if (!verificationToken) {
+		if (
+			!verificationToken ||
+			!(new Date(verificationToken.expiresAt).getTime() > Date.now())
+		) {
 			throw APIError.from(
 				"UNAUTHORIZED",
 				TWO_FACTOR_ERROR_CODES.INVALID_TWO_FACTOR_COOKIE,
@@ -124,19 +127,23 @@ export async function verifyTwoFactor(ctx: GenericEndpointContext) {
 						ctx.context.secret,
 						`${user.id}!${trustIdentifier}`,
 					);
-					await ctx.context.internalAdapter.createVerificationValue({
-						value: user.id,
-						identifier: trustIdentifier,
-						expiresAt: new Date(Date.now() + maxAge * 1000),
-					});
-					await ctx.setSignedCookie(
-						trustDeviceCookie.name,
-						`${token}!${trustIdentifier}`,
-						ctx.context.secret,
-						trustDeviceCookie.attributes,
-					);
-					// delete the dont remember me cookie
-					expireCookie(ctx, ctx.context.authCookies.dontRememberToken);
+					const trustRecord =
+						await ctx.context.internalAdapter.createVerificationValue({
+							value: user.id,
+							identifier: trustIdentifier,
+							expiresAt: new Date(Date.now() + maxAge * 1000),
+						});
+					// A vetoed record leaves the device untrusted.
+					if (trustRecord) {
+						await ctx.setSignedCookie(
+							trustDeviceCookie.name,
+							`${token}!${trustIdentifier}`,
+							ctx.context.secret,
+							trustDeviceCookie.attributes,
+						);
+						// delete the dont remember me cookie
+						expireCookie(ctx, ctx.context.authCookies.dontRememberToken);
+					}
 				}
 				return ctx.json({
 					token: session.token,

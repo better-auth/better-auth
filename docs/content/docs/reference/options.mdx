@@ -356,6 +356,7 @@ export const auth = betterAuth({
 * `redirectURI`: Custom redirect URI for the OAuth callback (optional)
 * `scope`: Additional OAuth scopes to request (optional)
 * `mapProfileToUser`: Custom function to map the provider profile to a user (optional)
+* `getAccountFields`: Custom function that returns values for the fields you declare in `account.additionalFields`. Better Auth stores them on the provider account when it creates or links it, and updates them on sign-in while `account.updateAccountOnSignIn` is not `false` (optional)
 * `disableSignUp`: Disable sign up for new users (optional)
 * `disableImplicitSignUp`: Disable implicit sign up for new users (optional)
 * `overrideUserInfoOnSignIn`: Override user info with provider user info on sign in (optional)
@@ -577,7 +578,7 @@ export const auth = betterAuth({
 
 * `modelName`: The model name for the verification table
 * `fields`: Map fields to different column names
-* `disableCleanup`: Disable cleaning up expired values when a verification value is fetched
+* `disableCleanup`: Disable deleting expired verification rows in the database. Without it, a verification lookup that finds an expired row deletes that row. Once a minute per server instance, a lookup also deletes every expired row.
 * `storeIdentifier`: How to store verification identifiers such as tokens and OTP keys. Supports `"plain"`, `"hashed"`, or a custom hasher. You can also use `{ default, overrides }` to apply different strategies per identifier prefix.
 * `storeInDatabase`: Store verification records in the database even when `secondaryStorage` is configured. Default is `false`.
 

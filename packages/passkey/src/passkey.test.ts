@@ -269,6 +269,82 @@ describe("passkey", async () => {
 		expect(serverMocks.verifyRegistrationResponse).not.toHaveBeenCalled();
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/11729
+	 */
+	it("should answer 400 when the registration response fails verification", async () => {
+		const { headers } = await signInWithTestUser();
+		headers.set("origin", "http://localhost:3000");
+		await client.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		headers.set("content-type", "application/json");
+		// @simplewebauthn/server throws on a challenge/origin/RP ID mismatch
+		// instead of returning `verified: false`.
+		serverMocks.verifyRegistrationResponse.mockRejectedValue(
+			new Error(
+				'Unexpected registration response challenge "wrong", expected "secret-challenge"',
+			),
+		);
+
+		const response = await customFetchImpl(
+			"http://localhost:3000/api/auth/passkey/verify-registration",
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({ response: mockRegistrationResponse }),
+			},
+		);
+
+		expect(response.status).toBe(400);
+		const body = await response.text();
+		expect(body).toContain("FAILED_TO_VERIFY_REGISTRATION");
+		expect(body).not.toContain("secret-challenge");
+	});
+
+	it("should still answer 500 when registration fails after verification", async () => {
+		const {
+			auth: failingAuth,
+			client: failingClient,
+			cookieSetter: failingCookieSetter,
+		} = await getTestInstance({
+			plugins: [
+				passkey({
+					registration: {
+						requireSession: false,
+						resolveUser: async () => ({
+							id: "after-verification-user",
+							name: "after-verification@example.com",
+						}),
+						afterVerification: async () => {
+							throw new Error("database unavailable");
+						},
+					},
+				}),
+			],
+		});
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		await failingClient.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			onResponse: failingCookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValue(
+			mockRegistrationVerification,
+		);
+
+		await expect(
+			failingAuth.api.verifyPasskeyRegistration({
+				headers,
+				body: { response: mockRegistrationResponse },
+			}),
+		).rejects.toMatchObject({
+			status: "INTERNAL_SERVER_ERROR",
+			body: { code: "FAILED_TO_VERIFY_REGISTRATION" },
+		});
+	});
+
 	it("should generate register options", async () => {
 		const { headers } = await signInWithTestUser();
 		const options = await auth.api.generatePasskeyRegistrationOptions({
@@ -478,6 +554,84 @@ describe("passkey", async () => {
 		});
 		expect(passkeys).toHaveLength(0);
 		expect(await context.internalAdapter.findUserById(userId)).toBeNull();
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/9012
+	 */
+	it("should keep an APIError from another copy of better-call during registration", async () => {
+		const {
+			auth: preAuth,
+			client: preAuthClient,
+			cookieSetter,
+		} = await getTestInstance({
+			database: memoryAdapter({
+				user: [],
+				session: [],
+				account: [],
+				verification: [],
+				passkey: [],
+			}),
+			plugins: [
+				passkey({
+					registration: {
+						requireSession: false,
+						resolveUser: async () => ({
+							id: "pending-foreign-error-registration",
+							name: "foreign-error@example.com",
+						}),
+						afterVerification: async ({ ctx }) => {
+							const user = await ctx.context.internalAdapter.createUser(
+								{
+									name: "Foreign Error",
+									email: "foreign-error@example.com",
+								},
+								{ method: "test" },
+							);
+							return { userId: user.id };
+						},
+					},
+				}),
+			],
+		});
+		const headers = new Headers({ origin: "http://localhost:3000" });
+		await preAuthClient.$fetch("/passkey/generate-register-options", {
+			method: "GET",
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyRegistrationResponse.mockResolvedValue(
+			mockRegistrationVerification,
+		);
+		// Stands in for an APIError from a second better-call install, such as
+		// one a session hook throws, which fails `instanceof` against this copy.
+		const foreignAPIError = Object.assign(new Error("session blocked"), {
+			name: "APIError",
+			status: "FORBIDDEN",
+			statusCode: 403,
+			headers: new Headers(),
+			body: { code: "SESSION_BLOCKED", message: "session blocked" },
+		});
+		const context = await preAuth.$context;
+		const createSession = vi
+			.spyOn(context.internalAdapter, "createSession")
+			.mockRejectedValueOnce(foreignAPIError);
+
+		try {
+			await expect(
+				preAuth.api.verifyPasskeyRegistration({
+					headers,
+					body: {
+						response: mockRegistrationResponse,
+						createSession: true,
+					},
+				}),
+			).rejects.toMatchObject({
+				statusCode: 403,
+				body: { code: "SESSION_BLOCKED" },
+			});
+		} finally {
+			createSession.mockRestore();
+		}
 	});
 
 	it("should require resolveUser when session is not available", async () => {
