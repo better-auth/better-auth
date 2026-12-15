@@ -8,14 +8,12 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: backport-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: false
-
 jobs:
   backport:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # author_association only keeps unrelated comments from starting a runner.
+    # The write permission step authorizes.
     if: >
       github.repository == 'better-auth/better-auth' && (
         (
@@ -34,53 +32,97 @@ jobs:
           startsWith(github.event.comment.body, '/backport')
         )
       )
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
-      contents: write
-      pull-requests: write
+      pull-requests: read
     steps:
+      # Triage users can apply labels and the events do not say who applied
+      # them, so the last applier of each backport label must have write too.
+      # The backport step uses only the labels verified here.
+      - name: Resolve backport labels
+        id: labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          # Labels first, so a label re-added while this runs has a newer event.
+          labels=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
+            --jq '[.[].name | select(startswith("backport"))]')
+          applied_by=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/events" \
+            --jq '.[] | select(.event == "labeled") | [.id, .label.name, .actor.login]' \
+            | jq -s 'sort_by(.[0]) | map({(.[1]): .[2]}) | add // {}')
+          appliers=$(jq -r --argjson applied_by "$applied_by" \
+            'map($applied_by[.] // error("no labeled event for \(.)")) | unique | join(" ")' <<< "$labels")
+          target_branches=$(jq -r 'map(select(test("^backport \\S+$")) | ltrimstr("backport ")) | join(" ")' <<< "$labels")
+          auto_merge=$(jq 'any(. == "backport-auto-merge")' <<< "$labels")
+          {
+            echo "appliers=${appliers}"
+            echo "target_branches=${target_branches}"
+            echo "auto_merge=${auto_merge}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Require write permission
+        uses: $/.github/actions/require-write-permission
+        with:
+          # The merger already has write, and merge-queue merges are sent by a bot.
+          users: >-
+            ${{ github.event_name == 'issue_comment' && github.event.sender.login || '' }}
+            ${{ steps.labels.outputs.appliers }}
+
+      - name: Require the exact command
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          if [ "$EVENT_NAME" = issue_comment ] && [[ ! "$COMMENT_BODY" =~ ^/backport[[:space:]]*$ ]]; then
+            echo "::error::The supported command is /backport"
+            exit 1
+          fi
+
       - name: Generate App Token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        if: vars.RELEASE_APP_ID != ''
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Check PR state and labels
-        id: pr
+      - name: Check PR state
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
-          PR_DATA=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels)
-          STATE=$(echo "$PR_DATA" | jq -r '.state')
+          STATE=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state)
           if [ "$STATE" != "MERGED" ]; then
             echo "::error::PR #$PR_NUMBER is not merged (state: $STATE). Backport requires a merged PR."
             exit 1
           fi
-          HAS_LABEL=$(echo "$PR_DATA" | jq '[.labels[].name] | any(. == "backport-auto-merge")')
-          echo "auto_merge=$HAS_LABEL" >> "$GITHUB_OUTPUT"
 
       # Credentials stay available because backport-action pushes the generated branch.
       # zizmor: ignore[artipacked]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: true
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Create backport PRs
         id: backport
         uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
         with:
-          github_token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          label_pattern: '^backport ([^ ]+)$'
+          github_token: ${{ steps.app-token.outputs.token }}
+          # Empty disables the action's own label lookup.
+          label_pattern: ''
+          target_branches: ${{ steps.labels.outputs.target_branches }}
           pull_title: '[backport ${target_branch}] ${pull_title}'
           comment_style: summary
           copy_assignees: true
           add_author_as_reviewer: true
-          auto_merge_enabled: ${{ steps.pr.outputs.auto_merge }}
+          auto_merge_enabled: ${{ steps.labels.outputs.auto_merge }}
           auto_merge_method: squash
           experimental: '{"conflict_resolution": "draft_commit_conflicts"}'
 
