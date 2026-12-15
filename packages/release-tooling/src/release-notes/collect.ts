@@ -240,19 +240,21 @@ function resolveChangesetPR(id: string, ref: string): number | null {
 	const prMatch = id.match(/^pr-(\d+)$/);
 	if (!prMatch) return findChangesetSourcePR(id, ref);
 
-	// Any PR can add a pr-N file, so the name counts only when PR N touched it or no PR added it.
+	// Any PR can add a pr-N file, so the name counts only when PR N wrote it or no PR added it.
+	// A release PR that only deleted the file did not write it.
 	const namedPR = Number(prMatch[1]);
 	const subjects = runGit([
 		"log",
+		"--diff-filter=d",
 		"--format=%s",
 		ref,
 		"--",
 		`.changeset/${id}.md`,
 	]);
-	const touchedByNamedPR = subjects
+	const writtenByNamedPR = subjects
 		.split("\n")
 		.some((subject) => Number(subject.match(/\(#(\d+)\)$/)?.[1]) === namedPR);
-	if (touchedByNamedPR) return namedPR;
+	if (writtenByNamedPR) return namedPR;
 
 	// A release revert adds the file again, so the first addition is the one that introduced it.
 	const firstAddition = runGit([

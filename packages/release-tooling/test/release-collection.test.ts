@@ -997,6 +997,58 @@ describe("changeset PR attribution", () => {
 		]);
 	});
 
+	it("keeps a backported pr-N changeset on the backport PR after a release revert restores it", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "fix(session): require explicit migration (#50)",
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+			{
+				subject: "chore: release v1.0.1 (#70)",
+				changesets: { "pr-42": null },
+			},
+			{
+				subject: 'Revert "chore: release v1.0.1" (#71)',
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-50",
+				prNumber: 50,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
+	it("does not credit PR N for only deleting a pr-N changeset", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "fix(session): require explicit migration (#50)",
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+			{
+				subject: "chore: release v1.0.1 (#42)",
+				changesets: { "pr-42": null },
+			},
+			{
+				subject: 'Revert "chore: release v1.0.1" (#71)',
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-50",
+				prNumber: 50,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
 	it("keeps a pr-N changeset on PR N when another PR added the file first", async () => {
 		const entries = await collectAttribution([
 			{
