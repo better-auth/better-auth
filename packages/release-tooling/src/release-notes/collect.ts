@@ -253,7 +253,21 @@ function resolveChangesetPR(id: string, ref: string): number | null {
 		.split("\n")
 		.some((subject) => Number(subject.match(/\(#(\d+)\)$/)?.[1]) === namedPR);
 	if (touchedByNamedPR) return namedPR;
-	return findChangesetSourcePR(id, ref) ?? namedPR;
+
+	// A release revert adds the file again, so the first addition is the one that introduced it.
+	const firstAddition = runGit([
+		"log",
+		"--diff-filter=A",
+		"--format=%s",
+		ref,
+		"--",
+		`.changeset/${id}.md`,
+	])
+		.trim()
+		.split("\n")
+		.at(-1);
+	const addedBy = firstAddition?.match(/\(#(\d+)\)$/)?.[1];
+	return addedBy ? Number(addedBy) : namedPR;
 }
 
 const ignoredChangesetFiles = new Set(["README", "config"]);
