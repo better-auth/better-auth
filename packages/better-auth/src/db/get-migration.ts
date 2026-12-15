@@ -550,10 +550,13 @@ export function matchType(
 	function normalize(type: string) {
 		return type.toLowerCase().split("(")[0]!.trim();
 	}
-	if (fieldType === "string[]" || fieldType === "number[]") {
-		return columnDataType.toLowerCase().includes("json");
-	}
 	const types = map[dbType];
+	// Array fields are stored as JSON, which SQLite and MSSQL keep in text columns.
+	if (fieldType === "string[]" || fieldType === "number[]") {
+		return types.json
+			.map((t) => t.toLowerCase())
+			.includes(normalize(columnDataType));
+	}
 	const expected = Array.isArray(fieldType)
 		? types["string"].map((t) => t.toLowerCase())
 		: types[fieldType].map((t) => t.toLowerCase());

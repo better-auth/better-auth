@@ -971,6 +971,60 @@ describe("matchType", () => {
 	it("should still accept the spelled-out bigint name", () => {
 		expect(matchType("bigint", "number", "postgres")).toBe(true);
 	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13443
+	 */
+	describe("array fields", () => {
+		it("should accept the text column SQLite creates for array fields", () => {
+			expect(matchType("TEXT", "string[]", "sqlite")).toBe(true);
+			expect(matchType("text", "number[]", "sqlite")).toBe(true);
+		});
+
+		it("should accept the varchar column MSSQL creates for array fields", () => {
+			expect(matchType("varchar", "string[]", "mssql")).toBe(true);
+			expect(matchType("nvarchar", "number[]", "mssql")).toBe(true);
+		});
+
+		it("should keep accepting JSON columns on PostgreSQL and MySQL", () => {
+			expect(matchType("jsonb", "string[]", "postgres")).toBe(true);
+			expect(matchType("json", "number[]", "postgres")).toBe(true);
+			expect(matchType("json", "string[]", "mysql")).toBe(true);
+		});
+
+		it("should still reject a non JSON column for array fields", () => {
+			expect(matchType("text", "string[]", "postgres")).toBe(false);
+			expect(matchType("varchar", "number[]", "mysql")).toBe(false);
+			expect(matchType("INTEGER", "string[]", "sqlite")).toBe(false);
+		});
+
+		it("should not warn about SQLite array columns on a subsequent run", async () => {
+			const warnings: string[] = [];
+			const config: BetterAuthOptions = {
+				database: new DatabaseSync(":memory:"),
+				user: {
+					additionalFields: {
+						tags: { type: "string[]", required: false },
+						scores: { type: "number[]", required: false },
+					},
+				},
+				logger: {
+					log: (level, message) => {
+						if (level === "warn") warnings.push(message);
+					},
+				},
+			};
+
+			await (await getMigrations(config)).runMigrations();
+			const second = await getMigrations(config);
+
+			expect(second.toBeCreated).toHaveLength(0);
+			expect(second.toBeAdded).toHaveLength(0);
+			expect(
+				warnings.filter((w) => w.includes("has a different type")),
+			).toEqual([]);
+		});
+	});
 });
 
 /**
