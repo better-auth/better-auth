@@ -1155,6 +1155,7 @@ describe("get-migration: core table indexes from options", () => {
 		const nextMigration = await getMigrations(config);
 		expect(nextMigration.toBeAdded).toHaveLength(0);
 		expect(nextMigration.toBeCreated).toHaveLength(0);
+		expect(nextMigration.toBeAddedIndexes).toHaveLength(0);
 	});
 
 	it("merges option indexes with plugin indexes on the same core table", async () => {
