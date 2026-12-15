@@ -14,7 +14,10 @@ import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { oauthProvider } from "./oauth";
 import { getOAuthProviderApi } from "./token";
-import type { StoredAuthorizationQuery } from "./types";
+import type {
+	OAuthBeforeTokenIssuanceInput,
+	StoredAuthorizationQuery,
+} from "./types";
 import type { OAuthClient } from "./types/oauth";
 import { storeToken } from "./utils";
 
@@ -1407,6 +1410,15 @@ describe("provider.issueAuthorizationCode with serverContext", async () => {
 
 	// What `customTokenResponseFields` saw on each authorization_code exchange.
 	const seen: (Record<string, unknown> | undefined)[] = [];
+	// What the other issuance callbacks saw, keyed by callback.
+	const seenByHook: Record<string, (Record<string, unknown> | undefined)[]> =
+		{};
+	const record =
+		(hook: string) =>
+		({ grantType, verificationValue }: OAuthBeforeTokenIssuanceInput) => {
+			if (grantType !== "authorization_code") return;
+			(seenByHook[hook] ??= []).push(verificationValue?.serverContext);
+		};
 	const { auth, client, signInWithTestUser } = await getTestInstance({
 		baseURL: "http://localhost:3000/api/auth/",
 		advanced: { skipTrailingSlashes: true },
@@ -1418,6 +1430,17 @@ describe("provider.issueAuthorizationCode with serverContext", async () => {
 				consentPage: "/consent",
 				resources: [resource],
 				enforcePerClientResources: false,
+				beforeTokenIssuance: record("beforeTokenIssuance"),
+				extensions: [
+					{
+						name: "server-context-reader",
+						beforeTokenIssuance: record("extension.beforeTokenIssuance"),
+						tokenResponseFields: (input) => {
+							record("extension.tokenResponseFields")(input);
+							return {};
+						},
+					},
+				],
 				customTokenResponseFields: ({ grantType, verificationValue }) => {
 					if (grantType !== "authorization_code") return {};
 					seen.push(verificationValue?.serverContext);
@@ -1508,6 +1531,23 @@ describe("provider.issueAuthorizationCode with serverContext", async () => {
 		const tokens = await redeem(issued.data!.code, verifier);
 		expect(seen).toEqual([serverContext]);
 		expect(tokens.auth_session).toBe("row-1");
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12871
+	 */
+	it("passes serverContext to beforeTokenIssuance and extension hooks", async () => {
+		const { query, verifier } = await codeQuery();
+		const serverContext = { "my-plugin": { rowId: "row-2" } };
+		const issued = await issue(query, serverContext);
+		expect(issued.error).toBeNull();
+		for (const key of Object.keys(seenByHook)) delete seenByHook[key];
+		await redeem(issued.data!.code, verifier);
+		expect(seenByHook).toEqual({
+			"extension.beforeTokenIssuance": [serverContext],
+			beforeTokenIssuance: [serverContext],
+			"extension.tokenResponseFields": [serverContext],
+		});
 	});
 
 	it("cannot replace the fields the provider stores with the code", async () => {

@@ -330,7 +330,25 @@ Only your server sets `serverContext`, with the same guarantee as the `serverCon
 
 The callback runs for every code a client redeems, whichever endpoint issued it. When more than one endpoint sets `serverContext`, nest each endpoint's values under its own key, so the callback reads only the values that endpoint stored. A plugin that other apps install should use its plugin ID as the key, as in `serverContext: { "my-plugin": { signInId } }`.
 
-Your app's `customTokenResponseFields` is the only reader of `serverContext`. A plugin has no callback of its own for it, so the plugin must document its key, and the app reads that key in `customTokenResponseFields` and returns the fields to add.
+`customTokenResponseFields` is not the only reader. On the redemption, `verificationValue.serverContext` also reaches the [`beforeTokenIssuance`](/docs/plugins/oauth-provider/tokens#refuse-token-issuance) option and a [provider extension's](/docs/plugins/oauth-provider/reference#provider-extensions) `beforeTokenIssuance` and `tokenResponseFields`. A plugin that sets `serverContext` can read it back itself with an extension, without asking the app to wire up `customTokenResponseFields`:
+
+```ts title="my-plugin.ts"
+init(ctx) {
+  extendOAuthProvider(ctx, {
+    name: "my-plugin",
+    tokenResponseFields: async ({ grantType, verificationValue }) => {
+      const ours = verificationValue?.serverContext?.["my-plugin"] as
+        | { signInId?: unknown }
+        | undefined;
+      const signInId = ours?.signInId;
+      if (grantType !== "authorization_code" || typeof signInId !== "string") {
+        return {};
+      }
+      return { handle: await renewSignInHandle(signInId) };
+    },
+  });
+},
+```
 
 The value must be a JSON object. The callback reads it back in its JSON form. For example, a `Date` inside it arrives as a string. Any other value fails with a 500 `server_error`, and no code is issued. The provider stores the values as plain JSON with the code. Store a reference, such as a record ID, rather than a secret or personal data. Refresh requests do not receive the values.
 

@@ -497,9 +497,12 @@ export interface IssueAuthorizationCodeParams {
 	/**
 	 * Values your endpoint stores with the code and reads back on the token
 	 * request that redeems it, such as the ID of a record your endpoint keeps
-	 * for the flow. `customTokenResponseFields` receives them as
-	 * `verificationValue.serverContext`, and it is the only reader: a plugin has
-	 * no callback of its own for them. Refresh requests do not receive them.
+	 * for the flow. They arrive as `verificationValue.serverContext` in every
+	 * callback that receives the token request's issuance input: the
+	 * `beforeTokenIssuance` and `customTokenResponseFields` options, and a
+	 * provider extension's `beforeTokenIssuance` and `tokenResponseFields`. A
+	 * plugin can therefore read its own values through an extension registered
+	 * with `extendOAuthProvider`. Refresh requests do not receive them.
 	 *
 	 * Only your server sets them, as with `serverContext` on the OAuth state:
 	 * `/oauth2/authorize` never stores any, and the provider never copies the
@@ -1019,8 +1022,9 @@ export interface OAuthBeforeTokenIssuanceInput {
 	/** See {@link OAuthClaimExtensionInput.grantId}. */
 	grantId?: string;
 	/**
-	 * The redeemed authorization code's stored authorization request. Only
-	 * for the `authorization_code` grant.
+	 * The redeemed authorization code's stored authorization request,
+	 * including the `serverContext` a plugin endpoint passed to
+	 * `issueAuthorizationCode`. Only for the `authorization_code` grant.
 	 */
 	verificationValue?: VerificationValue;
 	/**
