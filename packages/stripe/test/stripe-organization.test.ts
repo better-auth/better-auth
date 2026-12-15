@@ -2404,6 +2404,7 @@ describe("stripe - organization-only customers", () => {
 			update: { stripeCustomerId: "cus_org_only_123" },
 			where: [{ field: "id", value: orgId }],
 		});
+		const findMany = vi.spyOn(ctx.adapter, "findMany");
 
 		const response = await auth.handler(
 			new Request("http://localhost:3000/api/auth/stripe/webhook", {
@@ -2413,6 +2414,9 @@ describe("stripe - organization-only customers", () => {
 			}),
 		);
 		expect(response.status).toBe(200);
+		const queriedModels = findMany.mock.calls.map(([query]) => query.model);
+		expect(queriedModels).toContain("organization");
+		expect(queriedModels).not.toContain("user");
 
 		const subscription = await ctx.adapter.findOne<Subscription>({
 			model: "subscription",
