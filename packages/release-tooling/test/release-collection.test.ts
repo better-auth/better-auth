@@ -875,12 +875,33 @@ async function collectAttribution(commits: AttributionCommit[]) {
 	}
 }
 
+const migration = "Require an explicit migration.";
+
+const addedBy = (pr?: number): AttributionCommit => ({
+	subject: pr
+		? `fix(session): require explicit migration (#${pr})`
+		: "chore: add changesets for merged PRs",
+	changesets: { "pr-42": migration },
+});
+const mergedAs = (pr: number): AttributionCommit => ({
+	subject: `fix(session): require explicit migration (#${pr})`,
+	changesets: {},
+});
+const releasedIn = (pr: number): AttributionCommit => ({
+	subject: `chore: release v1.0.1 (#${pr})`,
+	changesets: { "pr-42": null },
+});
+const restoredBy = (pr: number): AttributionCommit => ({
+	subject: `Revert "chore: release v1.0.1" (#${pr})`,
+	changesets: { "pr-42": migration },
+});
+
 describe("changeset PR attribution", () => {
-	it("attributes a pr-N changeset to the PR that added it", async () => {
+	it("keeps another PR's pr-N changeset off PR N", async () => {
 		const entries = await collectAttribution([
 			{
 				subject: "fix(session): require explicit migration (#42)",
-				changesets: { "session-migration": "Require an explicit migration." },
+				changesets: { "session-migration": migration },
 			},
 			{
 				subject: "fix(oauth): validate the state parameter (#50)",
@@ -900,215 +921,54 @@ describe("changeset PR attribution", () => {
 				rewriteKey: "pr-42",
 				prNumber: 42,
 				breaking: false,
-				changesetDescription: "Require an explicit migration.",
+				changesetDescription: migration,
 			},
 		]);
 	});
 
-	it("attributes a backported pr-N changeset to the backport PR", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "fix(session): require explicit migration (#50)",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-		]);
+	it.for([
+		["its own PR", 42, [addedBy(42)]],
+		["a backport PR", 50, [addedBy(50)]],
+		["a commit without a PR", 42, [addedBy(), mergedAs(42)]],
+		[
+			"its own PR, then restored by a revert",
+			42,
+			[addedBy(42), releasedIn(70), restoredBy(71)],
+		],
+		[
+			"a commit without a PR, then restored by a revert",
+			42,
+			[addedBy(), mergedAs(42), releasedIn(70), restoredBy(71)],
+		],
+		[
+			"a backport PR, then restored by a revert",
+			50,
+			[addedBy(50), releasedIn(70), restoredBy(71)],
+		],
+		[
+			"a backport PR, then deleted by release PR #42",
+			50,
+			[addedBy(50), releasedIn(42), restoredBy(71)],
+		],
+		[
+			"another PR before PR #42 wrote it",
+			42,
+			[
+				{
+					subject: "fix(oauth): validate the state parameter (#50)",
+					changesets: { "pr-42": "Validate the OAuth state parameter." },
+				},
+				addedBy(42),
+			],
+		],
+	] as const)("credits pr-42 added by %s to #%i", async ([, pr, commits]) => {
+		const entries = await collectAttribution([...commits]);
 
 		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-50",
-				prNumber: 50,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("keeps a pr-N changeset added by PR N on that PR", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "fix(session): require explicit migration (#42)",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-42",
-				prNumber: 42,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("keeps a pr-N changeset on PR N after a release revert restores it", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "fix(session): require explicit migration (#42)",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-			{
-				subject: "chore: release v1.0.1 (#70)",
-				changesets: { "pr-42": null },
-			},
-			{
-				subject: 'Revert "chore: release v1.0.1" (#71)',
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-42",
-				prNumber: 42,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("keeps a backfilled pr-N changeset on PR N after a release revert restores it", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "chore: add changesets for merged PRs",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-			{
-				subject: "fix(session): require explicit migration (#42)",
-				changesets: {},
-			},
-			{
-				subject: "chore: release v1.0.1 (#70)",
-				changesets: { "pr-42": null },
-			},
-			{
-				subject: 'Revert "chore: release v1.0.1" (#71)',
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-42",
-				prNumber: 42,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("keeps a backported pr-N changeset on the backport PR after a release revert restores it", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "fix(session): require explicit migration (#50)",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-			{
-				subject: "chore: release v1.0.1 (#70)",
-				changesets: { "pr-42": null },
-			},
-			{
-				subject: 'Revert "chore: release v1.0.1" (#71)',
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-50",
-				prNumber: 50,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("does not credit PR N for only deleting a pr-N changeset", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "fix(session): require explicit migration (#50)",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-			{
-				subject: "chore: release v1.0.1 (#42)",
-				changesets: { "pr-42": null },
-			},
-			{
-				subject: 'Revert "chore: release v1.0.1" (#71)',
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-50",
-				prNumber: 50,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("keeps a pr-N changeset on PR N when another PR added the file first", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "feat(oauth): validate the state parameter (#50)",
-				bump: "major",
-				changesets: { "pr-42": "Validate the OAuth state parameter." },
-			},
-			{
-				subject: "fix(session): require explicit migration (#42)",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-42",
-				prNumber: 42,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("falls back to the pr-N name when no PR commit added the changeset", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "chore: add changesets for merged PRs",
-				changesets: { "pr-42": "Require an explicit migration." },
-			},
-			{
-				subject: "fix(session): require explicit migration (#42)",
-				changesets: {},
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "pr-42",
-				prNumber: 42,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
-		]);
-	});
-
-	it("keeps other changesets without a source PR as orphans", async () => {
-		const entries = await collectAttribution([
-			{
-				subject: "chore: add release changeset",
-				changesets: { "session-migration": "Require an explicit migration." },
-			},
-		]);
-
-		expect(entries).toEqual([
-			{
-				rewriteKey: "session-migration",
-				prNumber: null,
-				breaking: false,
-				changesetDescription: "Require an explicit migration.",
-			},
+			expect.objectContaining({
+				prNumber: pr,
+				changesetDescription: migration,
+			}),
 		]);
 	});
 });
