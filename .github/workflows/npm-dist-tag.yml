@@ -3,42 +3,257 @@ name: npm dist-tag
 on:
   workflow_dispatch:
     inputs:
-      package:
-        description: 'Package name (e.g., better-auth, @better-auth/core)'
-        required: true
-        type: string
       version:
-        description: 'Version to tag (e.g., 1.4.21)'
+        description: 'Released version (e.g., 1.7.30). Every package in its changesets fixed group is tagged.'
         required: true
         type: string
       tag:
-        description: 'npm dist-tag to apply (e.g., latest)'
+        description: 'latest, release-<major>.<minor>, or a lowercase channel word (e.g., beta)'
         required: true
         type: string
-        default: 'latest'
+      dry_run:
+        description: 'Show the change without writing it'
+        required: true
+        type: boolean
+        default: true
+      allow_downgrade:
+        description: 'Allow latest to move to a lower version (rollback)'
+        required: true
+        type: boolean
+        default: false
 
 permissions: {}
 
 jobs:
-  dist-tag:
+  validate:
     if: github.repository == 'better-auth/better-auth'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      current: ${{ steps.plan.outputs.current }}
     steps:
+      # GitHub creates a missing environment without protection rules when the job runs.
+      - name: Check environment protection
+        run: |
+          set -euo pipefail
+
+          if ! environment="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm-dist-tag")"; then
+            echo "::error::The npm-dist-tag environment does not exist."
+            exit 1
+          fi
+
+          protected='.can_admins_bypass == false and .deployment_branch_policy.custom_branch_policies == true and any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)'
+          if ! jq -e "$protected" <<< "$environment" > /dev/null; then
+            echo "::error::The npm-dist-tag environment must require reviewers, prevent self-review, and block admin bypass."
+            exit 1
+          fi
+
+          branches="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm-dist-tag/deployment-branch-policies" | jq -c '[.branch_policies[] | {type, name}]')"
+          if [[ "$branches" != '[{"type":"branch","name":"main"}]' ]]; then
+            echo "::error::The npm-dist-tag environment must deploy from main only."
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Plan dist-tag change
+        id: plan
+        run: |
+          set -euo pipefail
+
+          # The environment branch policy is the boundary. This only catches mistakes.
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Run this workflow from main."
+            exit 1
+          fi
+
+          # The version becomes part of a git ref below, so it must parse first.
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ ! "$VERSION" =~ $semver ]]; then
+            echo "::error::Version must be an exact SemVer version without a leading v or build metadata."
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+          prerelease="${BASH_REMATCH[4]}"
+
+          # npm refuses tags that parse as semver ranges, such as x and vx.
+          if [[ ! "$TAG" =~ ^(release-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)|[a-uw-z][a-z]+)$ ]]; then
+            echo "::error::Tag must be latest, release-<major>.<minor>, or a lowercase channel word that does not start with v."
+            exit 1
+          fi
+
+          if [[ "$TAG" == "latest" && -n "$prerelease" ]]; then
+            echo "::error::Cannot tag a pre-release version ($VERSION) as latest."
+            exit 1
+          fi
+
+          if [[ "$TAG" == release-* && ( "$TAG" != "release-$major.$minor" || -n "$prerelease" ) ]]; then
+            echo "::error::$TAG must point at a stable ${TAG#release-}.x version."
+            exit 1
+          fi
+
+          if ! config="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/.changeset/config.json?ref=refs/tags/v$VERSION")"; then
+            echo "::error::Tag v$VERSION or its .changeset/config.json does not exist."
+            exit 1
+          fi
+
+          package_name='^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$'
+          if ! packages="$(jq -ec --arg name "$package_name" '.fixed | select(length == 1) | .[0] | select(length > 0 and all(.[]; test($name)))' <<< "$config")"; then
+            echo "::error::.changeset/config.json at v$VERSION must have exactly one fixed group of package names."
+            exit 1
+          fi
+          names="$(jq -r '.[]' <<< "$packages")"
+
+          missing=""
+          while IFS= read -r name; do
+            if [[ "$(npm view -- "$name@$VERSION" version < /dev/null)" != "$VERSION" ]]; then
+              missing+=" $name"
+            fi
+          done <<< "$names"
+          if [[ -n "$missing" ]]; then
+            echo "::error::$VERSION is not published for:$missing. Nothing was changed."
+            exit 1
+          fi
+
+          changes=""
+          planned="{}"
+          while IFS= read -r name; do
+            current="$(npm view --json -- "$name" dist-tags < /dev/null | jq -r --arg tag "$TAG" '.[$tag] // ""')"
+            if [[ "$TAG" == "latest" && -n "$current" ]]; then
+              if [[ ! "$current" =~ $semver ]]; then
+                echo "::error::latest of $name is $current, which is not a SemVer version."
+                exit 1
+              fi
+              if [[ "$ALLOW_DOWNGRADE" != "true" ]] && (( major < BASH_REMATCH[1] || (major == BASH_REMATCH[1] && (minor < BASH_REMATCH[2] || (minor == BASH_REMATCH[2] && patch < BASH_REMATCH[3]))) )); then
+                echo "::error::latest of $name is $current. Moving it back to $VERSION needs allow_downgrade."
+                exit 1
+              fi
+            fi
+            changes+="- \`$name\`: ${current:-none} -> $VERSION"$'\n'
+            planned="$(jq -c --arg name "$name" --arg current "$current" '.[$name] = $current' <<< "$planned")"
+          done <<< "$names"
+
+          {
+            echo "packages=$packages"
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "current=$planned"
+          } >> "$GITHUB_OUTPUT"
+
+          # Approvers see the exact change before the environment gate.
+          {
+            echo "### npm dist-tag \`$TAG\`"
+            echo
+            echo "Requested by @$GITHUB_TRIGGERING_ACTOR from \`$GITHUB_REF\` at \`$GITHUB_SHA\`. Dry run: $DRY_RUN. Allow downgrade: $ALLOW_DOWNGRADE. The changes below are written only when dry run is false."
+            echo
+            printf '%s' "$changes"
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
+          GH_TOKEN: ${{ github.token }}
+
+  dist-tag:
+    needs: validate
+    # A dry run ends at the plan, before approval and before any OIDC token exists.
+    if: inputs.dry_run == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: npm-dist-tag
+    # Writes never overlap. Dry runs stop before this job and are not queued.
+    concurrency:
+      group: npm-dist-tag
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      id-token: write
+    steps:
+      # Bundles npm 11.21.3. Trusted publishing covers dist-tag from npm 11.21.0.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.x
+          node-version: 26.15.0
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
 
       - name: Add dist-tag
         run: |
-          if [[ "$TAG" == "latest" && "$VERSION" == *"-"* ]]; then
+          set -euo pipefail
+
+          # npm reads a tag that starts with - as an option, trims spaces, and writes latest
+          # for an empty tag, so the values npm receives are checked again here.
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ ! "$VERSION" =~ $semver ]]; then
+            echo "::error::Version must be an exact SemVer version without a leading v or build metadata."
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          prerelease="${BASH_REMATCH[4]}"
+
+          if [[ ! "$TAG" =~ ^(release-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)|[a-uw-z][a-z]+)$ ]]; then
+            echo "::error::Tag must be latest, release-<major>.<minor>, or a lowercase channel word that does not start with v."
+            exit 1
+          fi
+
+          if [[ "$TAG" == "latest" && -n "$prerelease" ]]; then
             echo "::error::Cannot tag a pre-release version ($VERSION) as latest."
             exit 1
           fi
-          npm dist-tag add "${PACKAGE}@${VERSION}" "${TAG}"
+
+          if [[ "$TAG" == release-* && ( "$TAG" != "release-$major.$minor" || -n "$prerelease" ) ]]; then
+            echo "::error::$TAG must point at a stable ${TAG#release-}.x version."
+            exit 1
+          fi
+
+          names="$(jq -r '.[]' <<< "$PACKAGES")"
+          if [[ -z "$names" || -z "$PLANNED" ]]; then
+            echo "::error::Validated inputs are missing."
+            exit 1
+          fi
+
+          npm_version="$(npm --version)"
+          if [[ ! "$npm_version" =~ ^([0-9]+)\.([0-9]+)\. ]] || (( BASH_REMATCH[1] < 11 || (BASH_REMATCH[1] == 11 && BASH_REMATCH[2] < 21) )); then
+            echo "::error::npm $npm_version cannot use trusted publishing for dist-tag. It needs npm 11.21.0 or later."
+            exit 1
+          fi
+
+          # An approval or a job re-run can come long after the plan, so write only if the registry still matches it.
+          missing=""
+          stale=""
+          while IFS= read -r name; do
+            if [[ "$(npm view -- "$name@$VERSION" version < /dev/null)" != "$VERSION" ]]; then
+              missing+=" $name"
+            fi
+            current="$(npm view --json -- "$name" dist-tags < /dev/null | jq -r --arg tag "$TAG" '.[$tag] // ""')"
+            planned="$(jq -r --arg name "$name" '.[$name] // "unknown"' <<< "$PLANNED")"
+            if [[ "$current" != "$planned" ]]; then
+              stale+=" $name (planned ${planned:-none}, now ${current:-none})"
+            fi
+          done <<< "$names"
+          if [[ -n "$missing" ]]; then
+            echo "::error::$VERSION is not published for:$missing. Nothing was changed."
+            exit 1
+          fi
+          if [[ -n "$stale" ]]; then
+            echo "::error::$TAG changed since the plan for:$stale. Nothing was changed. Dispatch again."
+            exit 1
+          fi
+
+          while IFS= read -r name; do
+            npm dist-tag add -- "$name@$VERSION" "$TAG" < /dev/null
+          done <<< "$names"
         env:
-          PACKAGE: ${{ inputs.package }}
-          VERSION: ${{ inputs.version }}
-          TAG: ${{ inputs.tag }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PACKAGES: ${{ needs.validate.outputs.packages }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PLANNED: ${{ needs.validate.outputs.current }}
