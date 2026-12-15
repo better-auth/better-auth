@@ -802,10 +802,19 @@ describe("changeset workflows", () => {
 			expect.stringContaining("create-github-app-token@"),
 		);
 		expect(retarget.needs).toBe("detect");
+		expect(retarget.if).toBe(
+			"needs.detect.outputs.bump == 'minor' || needs.detect.outputs.bump == 'major'",
+		);
 		expect(retarget.permissions).toEqual({});
 		expect(actionReferences(retarget)).toEqual([
 			expect.stringContaining("create-github-app-token@"),
 		]);
+		expect(
+			appTokenPermissions(getStep(retarget, "Generate App Token")),
+		).toEqual({
+			"permission-contents": "read",
+			"permission-pull-requests": "write",
+		});
 	});
 });
 
