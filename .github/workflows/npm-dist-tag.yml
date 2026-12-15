@@ -189,34 +189,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # npm reads a tag that starts with - as an option, trims spaces, and writes latest
-          # for an empty tag, so the values npm receives are checked again here.
-          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
-          if [[ ! "$VERSION" =~ $semver ]]; then
-            echo "::error::Version must be an exact SemVer version without a leading v or build metadata."
-            exit 1
-          fi
-          major="${BASH_REMATCH[1]}"
-          minor="${BASH_REMATCH[2]}"
-          prerelease="${BASH_REMATCH[4]}"
-
-          if [[ ! "$TAG" =~ ^(release-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)|[a-uw-z][a-z]+)$ ]]; then
-            echo "::error::Tag must be latest, release-<major>.<minor>, or a lowercase channel word that does not start with v."
-            exit 1
-          fi
-
-          if [[ "$TAG" == "latest" && -n "$prerelease" ]]; then
-            echo "::error::Cannot tag a pre-release version ($VERSION) as latest."
-            exit 1
-          fi
-
-          if [[ "$TAG" == release-* && ( "$TAG" != "release-$major.$minor" || -n "$prerelease" ) ]]; then
-            echo "::error::$TAG must point at a stable ${TAG#release-}.x version."
-            exit 1
-          fi
-
+          # npm writes latest for an empty tag.
           names="$(jq -r '.[]' <<< "$PACKAGES")"
-          if [[ -z "$names" || -z "$PLANNED" ]]; then
+          if [[ -z "$names" || -z "$VERSION" || -z "$TAG" || -z "$PLANNED" ]]; then
             echo "::error::Validated inputs are missing."
             exit 1
           fi
