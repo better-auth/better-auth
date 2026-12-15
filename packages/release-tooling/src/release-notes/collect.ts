@@ -236,6 +236,26 @@ function findChangesetSourcePR(id: string, ref: string): number | null {
 	return prMatch ? Number(prMatch[1]) : null;
 }
 
+function resolveChangesetPR(id: string, ref: string): number | null {
+	const prMatch = id.match(/^pr-(\d+)$/);
+	if (!prMatch) return findChangesetSourcePR(id, ref);
+
+	// Any PR can add a pr-N file, so the name counts only when PR N touched it or no PR added it.
+	const namedPR = Number(prMatch[1]);
+	const subjects = runGit([
+		"log",
+		"--format=%s",
+		ref,
+		"--",
+		`.changeset/${id}.md`,
+	]);
+	const touchedByNamedPR = subjects
+		.split("\n")
+		.some((subject) => Number(subject.match(/\(#(\d+)\)$/)?.[1]) === namedPR);
+	if (touchedByNamedPR) return namedPR;
+	return findChangesetSourcePR(id, ref) ?? namedPR;
+}
+
 const ignoredChangesetFiles = new Set(["README", "config"]);
 const changesetIdPattern = /^[A-Za-z0-9_-]+$/;
 
@@ -414,10 +434,7 @@ function buildChangesetIndex(
 			packageNames: Object.keys(packages),
 		};
 
-		const prMatch = id.match(/^pr-(\d+)$/);
-		const prNumber = prMatch
-			? Number(prMatch[1])
-			: findChangesetSourcePR(id, effectiveRef);
+		const prNumber = resolveChangesetPR(id, effectiveRef);
 		if (prNumber) {
 			// A PR can add several changesets; each keeps the PR's title.
 			byPR.set(prNumber, [...(byPR.get(prNumber) ?? []), entry]);

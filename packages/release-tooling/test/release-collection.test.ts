@@ -796,3 +796,237 @@ describe("release changeset collection", () => {
 		}
 	});
 });
+
+interface AttributionCommit {
+	subject: string;
+	bump?: "patch" | "major";
+	/** A null description deletes the changeset. */
+	changesets: Record<string, string | null>;
+}
+
+/** Releases 1.0.1 from the given commits and returns how each changeset was attributed. */
+async function collectAttribution(commits: AttributionCommit[]) {
+	const workspace = mkdtempSync(resolve(tmpdir(), "release-attribution-"));
+	const cwd = process.cwd();
+	try {
+		git(workspace, ["init", "--initial-branch=main"]);
+		git(workspace, ["config", "user.email", "release-test@example.com"]);
+		git(workspace, ["config", "user.name", "Release Test"]);
+		git(workspace, ["config", "commit.gpgsign", "false"]);
+		writeFixtureFile(
+			workspace,
+			"packages/better-auth/package.json",
+			JSON.stringify({ name: "better-auth", version: "1.0.0" }),
+		);
+		git(workspace, ["add", "."]);
+		git(workspace, ["commit", "-m", "chore: initialize release fixture"]);
+		git(workspace, ["tag", "v1.0.0"]);
+
+		for (const [index, commit] of commits.entries()) {
+			const { subject, bump = "patch", changesets } = commit;
+			for (const [id, description] of Object.entries(changesets)) {
+				const file = `.changeset/${id}.md`;
+				if (description === null) {
+					rmSync(resolve(workspace, file));
+					continue;
+				}
+				writeFixtureFile(
+					workspace,
+					file,
+					["---", `"better-auth": ${bump}`, "---", "", description].join("\n"),
+				);
+			}
+			writeFixtureFile(
+				workspace,
+				`packages/better-auth/src/change-${index}.ts`,
+				`export const change = ${index};`,
+			);
+			git(workspace, ["add", "."]);
+			git(workspace, ["commit", "-m", subject]);
+		}
+
+		rmSync(resolve(workspace, ".changeset"), { recursive: true, force: true });
+		writeFixtureFile(
+			workspace,
+			"packages/better-auth/package.json",
+			JSON.stringify({ name: "better-auth", version: "1.0.1" }),
+		);
+		git(workspace, ["add", "."]);
+		git(workspace, ["commit", "-m", "chore: release v1.0.1"]);
+
+		process.chdir(workspace);
+		const entries = await collectEntries(
+			undefined,
+			"1.0.1",
+			"HEAD",
+			git(workspace, ["rev-parse", "HEAD"]),
+		);
+		return entries.map(
+			({ rewriteKey, prNumber, breaking, changesetDescription }) => ({
+				rewriteKey,
+				prNumber,
+				breaking,
+				changesetDescription,
+			}),
+		);
+	} finally {
+		process.chdir(cwd);
+		rmSync(workspace, { recursive: true });
+	}
+}
+
+describe("changeset PR attribution", () => {
+	it("attributes a pr-N changeset to the PR that added it", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "fix(session): require explicit migration (#42)",
+				changesets: { "session-migration": "Require an explicit migration." },
+			},
+			{
+				subject: "fix(oauth): validate the state parameter (#50)",
+				bump: "major",
+				changesets: { "pr-42": "Validate the OAuth state parameter." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-50",
+				prNumber: 50,
+				breaking: true,
+				changesetDescription: "Validate the OAuth state parameter.",
+			},
+			{
+				rewriteKey: "pr-42",
+				prNumber: 42,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
+	it("attributes a backported pr-N changeset to the backport PR", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "fix(session): require explicit migration (#50)",
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-50",
+				prNumber: 50,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
+	it("keeps a pr-N changeset added by PR N on that PR", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "fix(session): require explicit migration (#42)",
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-42",
+				prNumber: 42,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
+	it("keeps a pr-N changeset on PR N after a release revert restores it", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "fix(session): require explicit migration (#42)",
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+			{
+				subject: "chore: release v1.0.1 (#70)",
+				changesets: { "pr-42": null },
+			},
+			{
+				subject: 'Revert "chore: release v1.0.1" (#71)',
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-42",
+				prNumber: 42,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
+	it("keeps a pr-N changeset on PR N when another PR added the file first", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "feat(oauth): validate the state parameter (#50)",
+				bump: "major",
+				changesets: { "pr-42": "Validate the OAuth state parameter." },
+			},
+			{
+				subject: "fix(session): require explicit migration (#42)",
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-42",
+				prNumber: 42,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
+	it("falls back to the pr-N name when no PR commit added the changeset", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "chore: add changesets for merged PRs",
+				changesets: { "pr-42": "Require an explicit migration." },
+			},
+			{
+				subject: "fix(session): require explicit migration (#42)",
+				changesets: {},
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "pr-42",
+				prNumber: 42,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+
+	it("keeps other changesets without a source PR as orphans", async () => {
+		const entries = await collectAttribution([
+			{
+				subject: "chore: add release changeset",
+				changesets: { "session-migration": "Require an explicit migration." },
+			},
+		]);
+
+		expect(entries).toEqual([
+			{
+				rewriteKey: "session-migration",
+				prNumber: null,
+				breaking: false,
+				changesetDescription: "Require an explicit migration.",
+			},
+		]);
+	});
+});
