@@ -60,13 +60,12 @@ export function parseGitHubRepository(value: string): GitHubRepository {
 	return { owner, repo };
 }
 
-export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
-	const { repository } = options;
-	const { owner, repo } = repository;
-	const repositorySlug = `${owner}/${repo}`;
+function createOctokit(
+	options: Omit<GitHubReaderOptions, "repository">,
+): Octokit {
 	const fetchImplementation = options.fetch ?? globalThis.fetch;
 	const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
-	const octokit = new Octokit({
+	return new Octokit({
 		auth: options.token,
 		baseUrl: options.baseUrl ?? "https://api.github.com",
 		userAgent: "better-auth-release-tooling",
@@ -80,6 +79,13 @@ export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
 			}) satisfies typeof fetch,
 		},
 	});
+}
+
+export function createGitHubReader(options: GitHubReaderOptions): GitHubReader {
+	const { repository } = options;
+	const { owner, repo } = repository;
+	const repositorySlug = `${owner}/${repo}`;
+	const octokit = createOctokit(options);
 
 	return {
 		async getPullRequest(number) {
