@@ -965,10 +965,12 @@ describe("changeset PR attribution", () => {
 		const entries = await collectAttribution([...commits]);
 
 		expect(entries).toEqual([
-			expect.objectContaining({
+			{
+				rewriteKey: `pr-${pr}`,
 				prNumber: pr,
+				breaking: false,
 				changesetDescription: migration,
-			}),
+			},
 		]);
 	});
 });
