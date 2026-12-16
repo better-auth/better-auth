@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { appendQueryParams } from "@better-auth/core/utils/url";
 import type {
+	BackchannelDeliveryFetch,
 	OAuthInteractionRequestHandler,
 	SchemaClient,
 	Scope,
@@ -75,6 +76,7 @@ async function recordDecision(
 	id: string,
 	userId: string,
 	fields: Partial<CibaRequest>,
+	deliveryFetch?: BackchannelDeliveryFetch,
 ) {
 	const decided = await ctx.context.adapter.incrementOne<CibaRequest>({
 		model: "cibaRequest",
@@ -88,7 +90,7 @@ async function recordDecision(
 		set: fields,
 	});
 	if (!decided) return unknownRequest();
-	await pingClient(ctx, decided, isConfiguredOrigin);
+	await pingClient(ctx, decided, isConfiguredOrigin, deliveryFetch);
 }
 
 /**
@@ -99,6 +101,7 @@ async function recordDecision(
 export function cibaApprovalRequest(
 	resultPage: string,
 	isConfiguredOrigin: IsConfiguredOrigin,
+	deliveryFetch?: BackchannelDeliveryFetch,
 ): OAuthInteractionRequestHandler {
 	const resultURL = (ctx: GenericEndpointContext, status?: string) => {
 		const url = new URL(resultPage, ctx.context.baseURL).toString();
@@ -160,6 +163,7 @@ export function cibaApprovalRequest(
 							acr: approval.acr ?? null,
 							...(approval.amr?.length ? { amr: approval.amr } : {}),
 						},
+						deliveryFetch,
 					);
 					return resultURL(ctx, "approved");
 				},
@@ -167,9 +171,16 @@ export function cibaApprovalRequest(
 		},
 		deny: async ({ ctx, value, userId }) => {
 			if (!userId) unknownRequest();
-			await recordDecision(ctx, isConfiguredOrigin, value, userId, {
-				status: "denied",
-			});
+			await recordDecision(
+				ctx,
+				isConfiguredOrigin,
+				value,
+				userId,
+				{
+					status: "denied",
+				},
+				deliveryFetch,
+			);
 			return resultURL(ctx, "denied");
 		},
 		errorPage: ({ ctx }) => resultURL(ctx),
@@ -216,9 +227,16 @@ export const createCompleteCibaRequest = (
 		async (ctx) => {
 			const { requestId, userId, decision, acr, amr } = ctx.body;
 			if (decision === "denied") {
-				await recordDecision(ctx, isConfiguredOrigin, requestId, userId, {
-					status: "denied",
-				});
+				await recordDecision(
+					ctx,
+					isConfiguredOrigin,
+					requestId,
+					userId,
+					{
+						status: "denied",
+					},
+					options.deliveryFetch,
+				);
 				return ctx.json({ status: true });
 			}
 			const request = await ctx.context.adapter.findOne<CibaRequest>({
@@ -264,14 +282,21 @@ export const createCompleteCibaRequest = (
 				);
 				authorizationDetails = storeAuthorizationDetails(granted);
 			}
-			await recordDecision(ctx, isConfiguredOrigin, requestId, userId, {
-				status: "approved",
-				scope: scopes.join(" "),
-				authTime: ctx.body.authTime ?? null,
-				acr: acr ?? null,
-				...(amr?.length ? { amr } : {}),
-				authorizationDetails,
-			});
+			await recordDecision(
+				ctx,
+				isConfiguredOrigin,
+				requestId,
+				userId,
+				{
+					status: "approved",
+					scope: scopes.join(" "),
+					authTime: ctx.body.authTime ?? null,
+					acr: acr ?? null,
+					...(amr?.length ? { amr } : {}),
+					authorizationDetails,
+				},
+				options.deliveryFetch,
+			);
 			return ctx.json({ status: true });
 		},
 	);

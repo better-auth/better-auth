@@ -755,6 +755,7 @@ export const oauthProvider = <O extends OAuthOptions<Scope[]>>(options: O) => {
 										hookCtx,
 										plan,
 										(url) => ctx.isTrustedOrigin(url),
+										opts.deliveryFetch,
 									).catch((error) => {
 										hookCtx.context.logger.error(
 											"Logout notification failed after session deletion",

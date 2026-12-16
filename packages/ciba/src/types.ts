@@ -1,5 +1,6 @@
 import type { Awaitable, GenericEndpointContext } from "@better-auth/core";
 import type {
+	BackchannelDeliveryFetch,
 	OAuthActorClaim,
 	OAuthAuthorizationDetail,
 	SchemaClient,
@@ -228,6 +229,14 @@ export interface CibaSharedOptions {
 	 * ```
 	 */
 	authorizationDetailsTypes?: Record<string, CibaAuthorizationDetailsType>;
+
+	/**
+	 * Custom HTTP transport for CIBA `ping` callbacks. Inherits
+	 * `oauthProvider({ deliveryFetch })` when omitted. Pass a custom transport
+	 * (such as `createPinnedDeliveryFetch()` from `@better-auth/oauth-provider/node`)
+	 * to override it for CIBA ping deliveries.
+	 */
+	deliveryFetch?: BackchannelDeliveryFetch;
 
 	/** Rename the `cibaRequest` model or its fields. */
 	schema?: InferOptionSchema<typeof schema>;

@@ -149,6 +149,21 @@ export type ClientMetadataResourceFetch = (
 ) => Awaitable<Response>;
 
 /**
+ * Custom HTTP transport for server-to-client back-channel POST deliveries,
+ * such as OIDC back-channel logout notifications and CIBA ping callbacks.
+ *
+ * When omitted, the provider checks the target hostname with DNS resolution
+ * and sends the request with `globalThis.fetch` and `redirect: "manual"`. On
+ * Node.js, pass `createPinnedDeliveryFetch()` from
+ * `@better-auth/oauth-provider/node` (or an egress-proxy `fetch`) to pin
+ * connections to the validated IP addresses.
+ */
+export type BackchannelDeliveryFetch = (
+	input: RequestInfo | URL,
+	init?: RequestInit,
+) => Awaitable<Response>;
+
+/**
  * Describes how to resolve a `client_id` from an external source (a URL-based
  * metadata document, a federated registry, an attestation header, etc.) and
  * what fields that source contributes to discovery metadata.
@@ -2099,6 +2114,18 @@ export interface OAuthOptions<
 	clientRegistrationEnableEndSession?:
 		| boolean
 		| ((input: ClientRegistrationEndSessionInput) => Awaitable<boolean>);
+	/**
+	 * Custom HTTP transport for server-to-client back-channel POST deliveries,
+	 * including OIDC back-channel logout notifications and CIBA ping callbacks
+	 * (inherited by `@better-auth/ciba` unless overridden there).
+	 *
+	 * By default, the provider validates the target hostname via DNS resolution
+	 * and posts using `globalThis.fetch` with `redirect: "manual"`. On Node.js,
+	 * pass `createPinnedDeliveryFetch()` from `@better-auth/oauth-provider/node`
+	 * to resolve DNS once and pin the TLS connection to the validated addresses,
+	 * or pass a custom `fetch` backed by your egress proxy.
+	 */
+	deliveryFetch?: BackchannelDeliveryFetch;
 	/**
 	 * Default `application_type` for dynamic client registrations that omit the
 	 * field.
