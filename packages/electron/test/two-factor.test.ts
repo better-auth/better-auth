@@ -89,9 +89,6 @@ async function setup(order: "electron-first" | "two-factor-first") {
 	};
 }
 
-/**
- * @see https://www.better-auth.com/docs/plugins/2fa#sign-in-with-2fa
- */
 describe("Electron sign-in with two-factor authentication", () => {
 	for (const order of ["electron-first", "two-factor-first"] as const) {
 		it(`does not issue a code before verification (${order})`, async () => {

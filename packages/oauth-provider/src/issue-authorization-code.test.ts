@@ -1631,7 +1631,6 @@ describe("provider.issueAuthorizationCode with serverContext", async () => {
 
 /**
  * @see https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1
- * @see https://better-auth.com/docs/concepts/database#database-hooks
  */
 describe("provider.issueAuthorizationCode vetoed by a verification hook", async () => {
 	const redirectUri = "https://client.example.com/callback";

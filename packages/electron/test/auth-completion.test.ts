@@ -60,9 +60,6 @@ async function exchange(
 	);
 }
 
-/**
- * @see https://www.better-auth.com/docs/plugins/2fa#sign-in-with-2fa
- */
 describe("Electron authentication completion", () => {
 	afterEach(() => {
 		vi.useRealTimers();
