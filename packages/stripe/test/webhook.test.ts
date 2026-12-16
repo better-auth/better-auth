@@ -2962,6 +2962,69 @@ describe("stripe webhook", () => {
 			// endedAt should be the actual termination time (now), not the cancellation request time
 			expect(updatedSub!.endedAt!.getTime()).toBe(now * 1000);
 		});
+
+		/**
+		 * @see https://github.com/better-auth/better-auth/issues/12642
+		 */
+		test("should keep a subscription canceled when deleted arrives before created", async ({
+			memory,
+			stripeOptions,
+			stripeMock,
+		}) => {
+			const { auth } = await getTestInstance(
+				{ database: memory, plugins: [stripe(stripeOptions)] },
+				{ disableTestUser: true },
+			);
+			const ctx = await auth.$context;
+			await ctx.adapter.create({
+				model: "user",
+				data: {
+					email: "deleted-first@test.com",
+					stripeCustomerId: "cus_deleted_first",
+				},
+			});
+			const subscription = {
+				id: "sub_deleted_first",
+				customer: "cus_deleted_first",
+				items: {
+					object: "list" as const,
+					data: [
+						createSubscriptionItem({
+							price: createPrice({ id: TEST_PRICES.starter }),
+						}),
+					],
+					has_more: false,
+					url: "/v1/subscription_items",
+				},
+			};
+			for (const event of [
+				createSubscriptionEvent("customer.subscription.deleted", {
+					...subscription,
+					status: "canceled",
+				}),
+				createSubscriptionEvent("customer.subscription.created", {
+					...subscription,
+					status: "active",
+				}),
+			]) {
+				stripeMock.webhooks.constructEventAsync.mockResolvedValueOnce(event);
+				const response = await auth.handler(
+					new Request("http://localhost:3000/api/auth/stripe/webhook", {
+						method: "POST",
+						headers: { "stripe-signature": "test_signature" },
+						body: JSON.stringify(event),
+					}),
+				);
+				expect(response.status).toBe(200);
+			}
+
+			const rows = await ctx.adapter.findMany<Subscription>({
+				model: "subscription",
+				where: [{ field: "stripeSubscriptionId", value: "sub_deleted_first" }],
+			});
+			expect(rows).toHaveLength(1);
+			expect(rows[0]!.status).toBe("canceled");
+		});
 	});
 
 	/**
