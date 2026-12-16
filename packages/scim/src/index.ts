@@ -1,3 +1,4 @@
+import type { BetterAuthPluginDBSchema } from "@better-auth/core/db";
 import { BetterAuthError } from "@better-auth/core/error";
 import type { BetterAuthPlugin, Status } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
@@ -609,7 +610,9 @@ function createSCIMPlugin(options: SCIMOptions) {
 			],
 		},
 		schema: {
-			...(options.managedConnections ? managedSCIMSchema : {}),
+			...((options.managedConnections
+				? managedSCIMSchema
+				: {}) as BetterAuthPluginDBSchema),
 			scimConnectionBinding: {
 				fields: {
 					connectionId: {
