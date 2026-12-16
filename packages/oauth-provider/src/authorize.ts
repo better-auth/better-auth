@@ -965,7 +965,7 @@ async function validateAuthorizationRequest(
 	if (!isValidRedirectUri) {
 		return invalidAuthorizationRequest(
 			"invalid_redirect",
-			"invalid redirect uri",
+			query.redirect_uri ? "invalid redirect uri" : "redirect_uri is required",
 			"server",
 		);
 	}

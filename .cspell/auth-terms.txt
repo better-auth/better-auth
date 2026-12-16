@@ -43,5 +43,3 @@ reissuance
 TOCTOU
 SSOOIDC
 fapi
-cnsa
-eddsa

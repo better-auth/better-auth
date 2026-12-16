@@ -346,17 +346,6 @@ export const communityPlugins: CommunityPlugin[] = [
 		},
 	},
 	{
-		name: "@amank-root/better-auth-razorpay",
-		url: "https://github.com/Amank-root/better-auth-razorpay",
-		description:
-			"Full Razorpay integration plugin for Better Auth — subscriptions, one-time payments, invoices, refunds, customers, add-ons, items, and webhook handling.",
-		author: {
-			name: "Aman Kushwaha",
-			github: "Amank-root",
-			avatar: "https://github.com/Amank-root.png",
-		},
-	},
-	{
 		name: "better-auth-instagram",
 		url: "https://github.com/rajatsandeepsen/better-auth-instagram",
 		description: "Instagram Provider for Better Auth",
@@ -581,6 +570,83 @@ export const communityPlugins: CommunityPlugin[] = [
 			name: "SeeReal",
 			github: "SeeReal-email",
 			avatar: "https://github.com/SeeReal-email.png",
+		},
+	},
+	{
+		name: "vpndetection-better-auth",
+		url: "https://github.com/vpndetection-io/sdk-nodejs-better-auth",
+		description:
+			"Checks the address behind each sign-up with the VPNDetection API and refuses the kinds of address you choose (VPN, Tor, relay, proxy or hosting) with a 403 before the user is created. Fails open if the API is slow or down.",
+		author: {
+			name: "VPNDetection",
+			github: "vpndetection-io",
+			avatar: "https://github.com/vpndetection-io.png",
+		},
+	},
+	{
+		name: "@agentregistrar/better-auth-wag",
+		url: "https://github.com/agentregistrar/better-auth-wag",
+		description:
+			"OAuth Provider companion plugin for Workload Authorization Grant (WAG / RFC 7523 jwt-bearer) and MCP Enterprise-Managed Authorization (ID-JAG).",
+		author: {
+			name: "Agent Registrar",
+			github: "agentregistrar",
+			avatar: "https://github.com/agentregistrar.png",
+		},
+	},
+	{
+		name: "better-auth-claude-billing",
+		url: "https://github.com/uziiuzair/better-auth-claude-billing",
+		description:
+			"Claude Platform linked billing: users link their own Claude organization, and the Claude API calls you make for them are billed to it, not you. No API key changes hands.",
+		author: {
+			name: "Uzair Hayat",
+			github: "uziiuzair",
+			avatar: "https://github.com/uziiuzair.png",
+		},
+	},
+	{
+		name: "better-auth-nitro-ui",
+		url: "https://github.com/rohanskalkat/better-auth-nitro-ui",
+		description:
+			"Server and client plugins that run Better Auth in NitroUI apps on iOS, Android, and macOS — secure cookie storage, browser OAuth sessions, deep links, and session refetch.",
+		author: {
+			name: "rohanskalkat",
+			github: "rohanskalkat",
+			avatar: "https://github.com/rohanskalkat.png",
+		},
+	},
+	{
+		name: "better-auth-rebac",
+		url: "https://github.com/JonasLaux/better-auth-rebac",
+		description:
+			"Type-safe relationship-based authorization for individual resources, with direct and team roles stored in one PostgreSQL table.",
+		author: {
+			name: "Jonas Laux",
+			github: "JonasLaux",
+			avatar: "https://github.com/JonasLaux.png",
+		},
+	},
+	{
+		name: "internetdata-better-auth",
+		url: "https://github.com/internetdata/sdk-nodejs-better-auth",
+		description:
+			"Looks up the address behind each sign-up with the InternetData API and refuses the ones your rule matches (a country, a network, or a VPN, proxy, Tor or hosting address) with a 403 before the user is created. Fails open if the API is slow or down.",
+		author: {
+			name: "InternetData",
+			github: "internetdata",
+			avatar: "https://github.com/internetdata.png",
+		},
+	},
+	{
+		name: "@rolebook/better-auth",
+		url: "https://github.com/rolebook-authz/rolebook/tree/main/packages/better-auth",
+		description:
+			"Authorization for Better Auth applications. Role-based and attribute-based permissions, resource sharing and invitations, with data stored in your own database.",
+		author: {
+			name: "Rolebook",
+			github: "rolebook-authz",
+			avatar: "https://github.com/rolebook-authz.png",
 		},
 	},
 ];

@@ -136,7 +136,7 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 																kty: {
 																	type: "string",
 																	description:
-																		"Key type (e.g., 'RSA', 'EC', 'OKP', 'AKP')",
+																		"Key type (e.g., 'RSA', 'EC', 'OKP')",
 																},
 																alg: {
 																	type: "string",
@@ -178,12 +178,6 @@ export const jwt = <O extends JwtOptions>(options?: O) => {
 																	type: "string",
 																	description:
 																		"Y coordinate for elliptic curve keys (base64url-encoded)",
-																	nullable: true,
-																},
-																pub: {
-																	type: "string",
-																	description:
-																		"Public key for AKP keys such as ML-DSA (base64url-encoded)",
 																	nullable: true,
 																},
 															},
