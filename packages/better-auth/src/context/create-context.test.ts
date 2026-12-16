@@ -1,12 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { createAuthEndpoint } from "../api";
+import * as cookies from "../cookies";
 import { getAdapter } from "../db/adapter-kysely";
 import { jwt } from "../plugins";
 import { getTestInstance } from "../test-utils/test-instance";
 import type { BetterAuthOptions } from "../types";
 import { createAuthContext } from "./create-context";
-import { getAwaitableValue } from "./helpers";
+import { getAwaitableValue, resolveRequestContext } from "./helpers";
 
 describe("base context creation", () => {
 	const initBase = async (options: Partial<BetterAuthOptions> = {}) => {
@@ -18,6 +19,30 @@ describe("base context creation", () => {
 		const getDatabaseType = () => "memory";
 		return createAuthContext(adapter, opts, getDatabaseType);
 	};
+
+	it("keeps the configured protocol for automatic secure cookies", async () => {
+		const baseURL = {
+			allowedHosts: ["app.example.com"],
+			protocol: "https" as const,
+		};
+		const ctx = await initBase({
+			baseURL,
+			advanced: { useSecureCookies: "auto" },
+		});
+		const request = new Request("https://app.example.com/api/auth");
+		const decide = vi.spyOn(cookies, "resolvePerRequestSecureCookies");
+		try {
+			const resolved = await resolveRequestContext(ctx, request);
+			expect(decide).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ baseURL }),
+				request,
+			);
+			expect(resolved.options.baseURL).toBe("https://app.example.com");
+			expect(resolved.authCookies.sessionToken.attributes.secure).toBe(true);
+		} finally {
+			decide.mockRestore();
+		}
+	});
 
 	it("should infer BASE_URL from env", async () => {
 		vi.stubEnv("BETTER_AUTH_URL", "http://localhost:5147");
