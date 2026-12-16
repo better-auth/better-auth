@@ -1,5 +1,24 @@
 # better-auth
 
+## 1.8.0-beta.14
+
+### Minor Changes
+
+- [#13361](https://github.com/better-auth/better-auth/pull/13361) [`b496cc2`](https://github.com/better-auth/better-auth/commit/b496cc299be010cc780a57d4c5cb20081fff5fa7) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `auth.api.verifyJWT` now returns `{ payload: null }` when the expected issuer or audience is missing. Configure `baseURL` or set both `jwt.issuer` and `jwt.audience` in the JWT plugin. With a dynamic `baseURL`, pass `headers: request.headers` or `request` to direct calls, or configure `baseURL.fallback`.
+
+### Patch Changes
+
+- [#13462](https://github.com/better-auth/better-auth/pull/13462) [`d0e3a4e`](https://github.com/better-auth/better-auth/commit/d0e3a4e181aab6e265acbc39291c822feca8c380) Thanks [@bytaesu](https://github.com/bytaesu)! - The ML-DSA and ES384 JWT signing keys added in 1.8.0-beta.13 are removed for now and will be reworked. If you use one, switch `keyPairConfig.alg` or the resource `signingAlgorithm` to a supported algorithm such as EdDSA, ES256, or RS256, and rotate any stored ML-DSA or ES384 key, because tokens keep being signed with it until it is replaced.
+
+- Updated dependencies []:
+  - @better-auth/core@1.8.0-beta.14
+  - @better-auth/drizzle-adapter@1.8.0-beta.14
+  - @better-auth/kysely-adapter@1.8.0-beta.14
+  - @better-auth/memory-adapter@1.8.0-beta.14
+  - @better-auth/mongo-adapter@1.8.0-beta.14
+  - @better-auth/prisma-adapter@1.8.0-beta.14
+  - @better-auth/telemetry@1.8.0-beta.14
+
 ## 1.8.0-beta.13
 
 ### Patch Changes
