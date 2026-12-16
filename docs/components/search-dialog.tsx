@@ -17,11 +17,13 @@ import {
 	useSearch,
 } from "fumadocs-ui/components/dialog/search";
 import { ArrowRight, Search } from "lucide-react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useMemo } from "react";
 import { Client } from "typesense";
+import type { TypesenseDocument } from "typesense-fumadocs-adapter";
 import { useTypesenseSearch } from "typesense-fumadocs-adapter/client";
 import { usePages } from "@/app/docs/provider";
+import { getVersionFromPathname } from "@/lib/docs-versions";
 
 const typesenseClient = (() => {
 	const url = process.env.NEXT_PUBLIC_TYPESENSE_SERVER_URL;
@@ -56,15 +58,33 @@ const typesenseClient = (() => {
 	});
 })();
 
+const typesenseCollectionName = "better-auth-docs";
+
+function searchDocs(query: string, tag?: string) {
+	return typesenseClient
+		.collections<TypesenseDocument>(typesenseCollectionName)
+		.documents()
+		.search({
+			q: query,
+			query_by: "searchable_title,section,content",
+			query_by_weights: "3,2,1",
+			text_match_type: "sum_score",
+			group_by: "page_id",
+			exclude_fields: "out_of,search_time_ms",
+			group_limit: 3,
+			limit: 10,
+			filter_by: tag ? `tag:${tag}` : undefined,
+		});
+}
+
 export default function CustomSearchDialog(props: SharedProps) {
+	const pathname = usePathname() || "/docs";
+	const version = getVersionFromPathname(pathname);
 	const { search, setSearch, query } = useTypesenseSearch({
-		typesenseCollectionName: "better-auth-docs",
+		typesenseCollectionName,
 		client: typesenseClient!,
-		/**
-		 * Non-legacy mode leaves raw <mark> tags in content at the moment,
-		 * which renders as plain text in fumadocs-ui
-		 */
-		legacy: true,
+		tag: version.id,
+		onSearch: searchDocs,
 	});
 	const pages = usePages();
 	const router = useRouter();

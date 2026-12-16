@@ -145,6 +145,12 @@ describe("Host Classification", () => {
 			expect(classifyHost("254.255.255.254").kind).toBe("reserved");
 		});
 
+		it("should identify 6to4 relay anycast 192.88.99.0/24 as reserved (RFC 7526)", () => {
+			expect(classifyHost("192.88.99.1").kind).toBe("reserved");
+			expect(classifyHost("192.88.99.255").kind).toBe("reserved");
+			expect(isPublicRoutableHost("192.88.99.1")).toBe(false);
+		});
+
 		it("should identify public addresses", () => {
 			expect(classifyHost("8.8.8.8").kind).toBe("public");
 			expect(classifyHost("1.1.1.1").kind).toBe("public");
@@ -192,6 +198,12 @@ describe("Host Classification", () => {
 			expect(classifyHost("2001:0db8:abcd::1").kind).toBe("documentation");
 		});
 
+		it("should flag deprecated site-local fec0::/10 (RFC 3879)", () => {
+			expect(classifyHost("fec0::1").kind).toBe("reserved");
+			expect(classifyHost("fef0::1").kind).toBe("reserved");
+			expect(isPublicRoutableHost("fec0::1")).toBe(false);
+		});
+
 		it("should identify public IPv6", () => {
 			expect(classifyHost("2606:4700:4700::1111").kind).toBe("public");
 			expect(classifyHost("2a00:1450:4001:828::200e").kind).toBe("public");
@@ -231,6 +243,15 @@ describe("Host Classification", () => {
 				expect(classifyHost("2001:0:0:0:0:0:80ff:fffe").kind).toBe("reserved");
 				// 169.254.169.254 XOR 0xFFFFFFFF → 5601:5601
 				expect(classifyHost("2001:0:0:0:0:0:5601:5601").kind).toBe("reserved");
+			});
+
+			it("should flag deprecated IPv4-compatible ::/96 (RFC 4291 §2.5.5.1)", () => {
+				// WHATWG URL normalizes [::127.0.0.1] to [::7f00:1] (no ::ffff: marker)
+				expect(classifyHost("::7f00:1").kind).toBe("reserved"); // 127.0.0.1
+				expect(classifyHost("::a9fe:a9fe").kind).toBe("reserved"); // IMDS
+				expect(classifyHost("::a00:1").kind).toBe("reserved"); // 10.0.0.1
+				expect(classifyHost("::808:808").kind).toBe("reserved"); // 8.8.8.8 (deprecated form)
+				expect(isPublicRoutableHost("::7f00:1")).toBe(false);
 			});
 		});
 
@@ -471,6 +492,80 @@ describe("Host Classification", () => {
 		it("should prevent hex-encoded IPv4-mapped bypass", () => {
 			// ::ffff:a9fe:a9fe = ::ffff:169.254.169.254 = AWS IMDS
 			expect(isPublicRoutableHost("::ffff:a9fe:a9fe")).toBe(false);
+		});
+
+		it("should prevent IPv4-translated bypass", () => {
+			// ::ffff:0:7f00:1 is the RFC 2765 form of 127.0.0.1, distinct from the
+			// IPv4-mapped ::ffff:7f00:1.
+			expect(isPublicRoutableHost("::ffff:0:7f00:1")).toBe(false);
+			expect(isPublicRoutableHost("::ffff:0:a9fe:a9fe")).toBe(false);
+			expect(isPublicRoutableHost("::ffff:0:a00:5")).toBe(false);
+		});
+
+		/**
+		 * @see https://www.rfc-editor.org/rfc/rfc6052#section-3.1
+		 */
+		it("should classify the well-known NAT64 prefix by its embedded IPv4", () => {
+			// A DNS64 resolver synthesizes 64:ff9b::/96 answers for names with only
+			// an A record, and the prefix only represents global IPv4 addresses.
+			expect(classifyHost("64:ff9b::808:808").kind).toBe("public"); // 8.8.8.8
+			expect(isPublicRoutableHost("64:ff9b::5db8:d822")).toBe(true); // 93.184.216.34
+			expect(classifyHost("64:ff9b::7f00:1").kind).toBe("reserved"); // 127.0.0.1
+			expect(classifyHost("64:ff9b::a9fe:a9fe").kind).toBe("reserved"); // IMDS
+			expect(classifyHost("64:ff9b::").kind).toBe("reserved"); // 0.0.0.0
+			expect(isLoopbackIP("64:ff9b::808:808")).toBe(false);
+		});
+
+		it("should reject every address in 0000::/8 that is not mapped IPv4", () => {
+			// 0000::/8 is IETF-reserved and has no publicly routable allocation.
+			// Sibling encodings of an embedded IPv4 must not slip through as public.
+			for (const host of [
+				"::200:5efe:7f00:1",
+				"::5efe:7f00:1",
+				"0:1::1",
+				"0:0:0:1::7f00:1",
+				"1::1",
+				"::ffff:0:7f00:1",
+				"::ffff:808:127.0.0.1",
+				"::ffff:0:127.0.0.1",
+				"64:ff9b:1::1",
+				"ff::1",
+			]) {
+				expect(classifyHost(host).kind).toBe("reserved");
+				expect(isPublicRoutableHost(host)).toBe(false);
+			}
+		});
+
+		it("should reject every address outside global unicast 2000::/3 unless it has a more specific kind", () => {
+			// Only 2000::/3 is allocated for global unicast. Everything else is
+			// IETF-reserved, even when no special-purpose entry names it.
+			for (const host of [
+				"100:0:0:1::1",
+				"200::1",
+				"400::1",
+				"800::1",
+				"1000::1",
+				"4000::1",
+				"6000::1",
+				"8000::1",
+				"a000::1",
+				"c000::1",
+				"e000::1",
+				"f000::1",
+				"f800::1",
+				"fe00::1",
+				"0:1::1",
+			]) {
+				expect(classifyHost(host).kind).toBe("reserved");
+				expect(isPublicRoutableHost(host)).toBe(false);
+			}
+		});
+
+		it("should keep the edges of global unicast 2000::/3 public", () => {
+			expect(classifyHost("2000::1").kind).toBe("public");
+			expect(classifyHost("3ffe::1").kind).toBe("public");
+			expect(classifyHost("3fff:1000::1").kind).toBe("public");
+			expect(isPublicRoutableHost("2a00:1450:4001:828::200e")).toBe(true);
 		});
 
 		it("should prevent zone-id smuggling", () => {

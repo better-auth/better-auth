@@ -1,5 +1,11 @@
 import type { BetterAuthPlugin } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
+import { BASE_ERROR_CODES } from "@better-auth/core/error";
+import { createPlaceholderEmail } from "@better-auth/core/utils/email";
 import * as z from "zod";
 import { APIError } from "../../api";
 import { setSessionCookie } from "../../cookies";
@@ -7,7 +13,6 @@ import { mergeSchema } from "../../db/schema";
 import type { InferOptionSchema, User } from "../../types";
 import { toChecksumAddress } from "../../utils/hashing";
 import { isAPIError } from "../../utils/is-api-error";
-import { getOrigin } from "../../utils/url";
 import { PACKAGE_VERSION } from "../../version";
 import { normalizeSiweDomain, parseSiweMessage } from "./parse-message";
 import type { WalletAddressSchema } from "./schema";
@@ -37,21 +42,26 @@ export interface SIWEPluginOptions {
 	schema?: InferOptionSchema<typeof schema> | undefined;
 }
 
-const walletAddressInputSchema = z
+const signedWalletAddressSchema = z
 	.string()
-	.regex(/^0[xX][a-fA-F0-9]{40}$/i)
+	.regex(/^0x[a-fA-F0-9]{40}$/)
 	.length(42);
 
-const getSiweNonceBodySchema = z
-	.object({
-		walletAddress: walletAddressInputSchema.optional(),
-		address: walletAddressInputSchema.optional(),
-		chainId: z.number().int().positive().optional().default(1),
-	})
-	.refine((body) => body.walletAddress || body.address, {
-		message: "walletAddress or address is required",
-		path: ["walletAddress"],
-	});
+const SIWE_VERIFICATION_IDENTIFIER_PREFIX = "siwe:";
+// MySQL adapter schemas cap verification.identifier at 255 characters.
+const VERIFICATION_IDENTIFIER_MAX_LENGTH = 255;
+const SIWE_NONCE_MAX_LENGTH =
+	VERIFICATION_IDENTIFIER_MAX_LENGTH -
+	SIWE_VERIFICATION_IDENTIFIER_PREFIX.length;
+const SIWE_NONCE_ALPHANUMERIC_REGEX = /^[a-zA-Z0-9]+$/;
+
+const isValidSiweNonce = (nonce: string | undefined): nonce is string =>
+	typeof nonce === "string" &&
+	nonce.length >= 8 &&
+	nonce.length <= SIWE_NONCE_MAX_LENGTH &&
+	SIWE_NONCE_ALPHANUMERIC_REGEX.test(nonce);
+
+const getSiweNonceBodySchema = z.object({}).strict().optional();
 
 export const siwe = (options: SIWEPluginOptions) => {
 	const createSiweNonceEndpoint = (path: "/siwe/nonce" | "/siwe/get-nonce") =>
@@ -62,23 +72,27 @@ export const siwe = (options: SIWEPluginOptions) => {
 				body: getSiweNonceBodySchema,
 			},
 			async (ctx) => {
-				const rawWalletAddress = ctx.body.walletAddress ?? ctx.body.address;
-				if (!rawWalletAddress) {
-					throw APIError.fromStatus("BAD_REQUEST", {
-						message: "walletAddress or address is required",
-						status: 400,
+				const nonce = await options.getNonce();
+				if (!isValidSiweNonce(nonce)) {
+					throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
+						message: `SIWE getNonce must return an ERC-4361 nonce: 8-${SIWE_NONCE_MAX_LENGTH} alphanumeric characters.`,
+						status: 500,
+						code: "SIWE_INVALID_NONCE",
 					});
 				}
-				const { chainId } = ctx.body;
-				const walletAddress = toChecksumAddress(rawWalletAddress);
-				const nonce = await options.getNonce();
 
-				// Store nonce with wallet address and chain ID context
-				await ctx.context.internalAdapter.createVerificationValue({
-					identifier: `siwe:${walletAddress}:${chainId}`,
-					value: nonce,
-					expiresAt: new Date(Date.now() + 15 * 60 * 1000),
-				});
+				const verification =
+					await ctx.context.internalAdapter.createVerificationValue({
+						identifier: `${SIWE_VERIFICATION_IDENTIFIER_PREFIX}${nonce}`,
+						value: nonce,
+						expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+					});
+				if (!verification) {
+					throw APIError.from(
+						"INTERNAL_SERVER_ERROR",
+						BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+					);
+				}
 
 				return ctx.json({ nonce });
 			},
@@ -99,13 +113,9 @@ export const siwe = (options: SIWEPluginOptions) => {
 						.object({
 							message: z.string().min(1),
 							signature: z.string().min(1),
-							walletAddress: z
-								.string()
-								.regex(/^0[xX][a-fA-F0-9]{40}$/i)
-								.length(42),
-							chainId: z.number().int().positive().optional().default(1),
 							email: z.email().optional(),
 						})
+						.strict()
 						.refine((data) => options.anonymous !== false || !!data.email, {
 							message:
 								"Email is required when the anonymous plugin option is disabled.",
@@ -114,14 +124,7 @@ export const siwe = (options: SIWEPluginOptions) => {
 					requireRequest: true,
 				},
 				async (ctx) => {
-					const {
-						message,
-						signature,
-						walletAddress: rawWalletAddress,
-						chainId,
-						email,
-					} = ctx.body;
-					const walletAddress = toChecksumAddress(rawWalletAddress);
+					const { message, signature, email } = ctx.body;
 					const isAnon = options.anonymous ?? true;
 
 					if (!isAnon && !email) {
@@ -132,6 +135,20 @@ export const siwe = (options: SIWEPluginOptions) => {
 					}
 
 					try {
+						// The signed ERC-4361 message is the source of truth for wallet
+						// identity. Nonce issuance happens before the wallet connection is
+						// known, so address and chain ID are verified from the signed
+						// message instead of being pre-bound at the nonce endpoint.
+						const parsedMessage = parseSiweMessage(message);
+						if (!isValidSiweNonce(parsedMessage.nonce)) {
+							throw APIError.fromStatus("UNAUTHORIZED", {
+								message:
+									"Unauthorized: SIWE message does not match the expected nonce, domain, address, or chain ID",
+								status: 401,
+								code: "UNAUTHORIZED_SIWE_MESSAGE_MISMATCH",
+							});
+						}
+
 						// Atomically consume the single-use nonce before any signature
 						// work or state mutation. The first concurrent request wins; every
 						// racer gets null, so the same nonce can never replay a login.
@@ -139,7 +156,7 @@ export const siwe = (options: SIWEPluginOptions) => {
 						// a failed attempt and applies the built-in expiry gate.
 						const verification =
 							await ctx.context.internalAdapter.consumeVerificationValue(
-								`siwe:${walletAddress}:${chainId}`,
+								`${SIWE_VERIFICATION_IDENTIFIER_PREFIX}${parsedMessage.nonce}`,
 							);
 
 						if (!verification) {
@@ -151,7 +168,7 @@ export const siwe = (options: SIWEPluginOptions) => {
 						}
 
 						// Verify SIWE message with enhanced parameters
-						const { value: nonce } = verification;
+						const nonce = parsedMessage.nonce;
 
 						// Bind the *signed* message to server state before accepting the
 						// signature. Signature recovery alone (the documented `verifyMessage`
@@ -159,24 +176,24 @@ export const siwe = (options: SIWEPluginOptions) => {
 						// produced signature (stale, for another domain, or over an
 						// arbitrary string) could otherwise be presented alongside a freshly
 						// minted nonce. Parse the ERC-4361 message ourselves and require the
-						// nonce, address, chain id, and domain to match the server-issued
-						// values, plus honor the signed time bounds.
-						const parsedMessage = parseSiweMessage(message);
-						const nonceMatches = parsedMessage.nonce === nonce;
-						const addressMatches =
-							!!parsedMessage.address &&
-							parsedMessage.address.toLowerCase() ===
-								walletAddress.toLowerCase();
-						const chainMatches = parsedMessage.chainId === chainId;
+						// signed nonce, address, chain ID, and domain to satisfy the plugin
+						// contract, plus honor the signed time bounds.
+						const parsedWalletAddress = signedWalletAddressSchema.safeParse(
+							parsedMessage.address,
+						);
+						const walletAddress = parsedWalletAddress.success
+							? toChecksumAddress(parsedWalletAddress.data)
+							: null;
+						const chainId = parsedMessage.chainId;
 						const domainMatches =
 							!!parsedMessage.domain &&
 							normalizeSiweDomain(parsedMessage.domain) ===
 								normalizeSiweDomain(options.domain);
 
 						if (
-							!nonceMatches ||
-							!addressMatches ||
-							!chainMatches ||
+							!walletAddress ||
+							typeof chainId !== "number" ||
+							chainId <= 0 ||
 							!domainMatches
 						) {
 							throw APIError.fromStatus("UNAUTHORIZED", {
@@ -286,54 +303,117 @@ export const siwe = (options: SIWEPluginOptions) => {
 
 						// Create new user if none exists
 						if (!user) {
-							const domain =
-								options.emailDomainName ?? getOrigin(ctx.context.baseURL);
 							const normalizedEmail = email?.toLowerCase();
+							const walletEmail = options.emailDomainName
+								? `${walletAddress}@${options.emailDomainName}`
+								: createPlaceholderEmail({
+										identifier: walletAddress,
+										namespace: "siwe",
+									});
 							// SIWE proves wallet control, not email ownership: bind the caller
-							// email only when unclaimed, else keep the wallet-derived address.
+							// email only when unclaimed and atomically reserved, else keep
+							// the wallet-derived address.
 							// Silent fallback (no distinct error) avoids an enumeration oracle.
 							// FIXME(siwe-contact-ownership): non-breaking floor; the durable fix
 							// drops the `email` body field and attaches a verified email via a
 							// separate authenticated link flow. Land on `next` after main->next sync.
-							let userEmail = `${walletAddress}@${domain}`;
+							let userEmail = walletEmail;
+							let emailClaimIdentifier: string | undefined;
 							if (!isAnon && normalizedEmail) {
-								const existingUser =
-									await ctx.context.internalAdapter.findUserByEmail(
-										normalizedEmail,
-									);
-								if (!existingUser) {
-									userEmail = normalizedEmail;
+								const identifier = `siwe-email-claim-${normalizedEmail}`;
+								let reserved = false;
+								try {
+									reserved =
+										await ctx.context.internalAdapter.reserveVerificationValue({
+											identifier,
+											value: walletAddress,
+											expiresAt: new Date(Date.now() + 60_000),
+										});
+								} catch {
+									// Email claims are opportunistic. If exclusivity cannot be
+									// reserved, keep the wallet-derived email and let the normal
+									// user creation path surface any primary adapter failure.
+									reserved = false;
+								}
+								if (reserved) {
+									emailClaimIdentifier = identifier;
+									const existingUser =
+										await ctx.context.internalAdapter.findUserByEmail(
+											normalizedEmail,
+										);
+									if (!existingUser) {
+										userEmail = normalizedEmail;
+									}
 								}
 							}
 							const { name, avatar } =
 								(await options.ensLookup?.({ walletAddress })) ?? {};
+							const createSIWEUser = (email: string) =>
+								runWithTransaction(ctx.context.adapter, async () => {
+									const createdUser =
+										await ctx.context.internalAdapter.createUser(
+											{
+												name: name ?? walletAddress,
+												email,
+												image: avatar ?? "",
+											},
+											{ method: "siwe" },
+										);
+									const adapter = await getCurrentAdapter(ctx.context.adapter);
 
-							user = await ctx.context.internalAdapter.createUser({
-								name: name ?? walletAddress,
-								email: userEmail,
-								image: avatar ?? "",
-							});
+									// Create wallet address record
+									await adapter.create({
+										model: "walletAddress",
+										data: {
+											userId: createdUser.id,
+											address: walletAddress,
+											chainId,
+											isPrimary: true, // First address is primary
+											createdAt: new Date(),
+										},
+									});
 
-							// Create wallet address record
-							await ctx.context.adapter.create({
-								model: "walletAddress",
-								data: {
-									userId: user.id,
-									address: walletAddress,
-									chainId,
-									isPrimary: true, // First address is primary
-									createdAt: new Date(),
-								},
-							});
+									// Create account record for wallet authentication
+									await ctx.context.internalAdapter.createAccount({
+										userId: createdUser.id,
+										providerId: "siwe",
+										accountId: `${walletAddress}:${chainId}`,
+										createdAt: new Date(),
+										updatedAt: new Date(),
+									});
+									return createdUser;
+								});
 
-							// Create account record for wallet authentication
-							await ctx.context.internalAdapter.createAccount({
-								userId: user.id,
-								providerId: "siwe",
-								accountId: `${walletAddress}:${chainId}`,
-								createdAt: new Date(),
-								updatedAt: new Date(),
-							});
+							try {
+								user = await createSIWEUser(userEmail);
+							} catch (error) {
+								if (userEmail !== normalizedEmail || !normalizedEmail) {
+									throw error;
+								}
+								const claimedUser =
+									await ctx.context.internalAdapter.findUserByEmail(
+										normalizedEmail,
+									);
+								// A registered wallet means this sign-up already committed.
+								const registeredWallet = await ctx.context.adapter.findOne({
+									model: "walletAddress",
+									where: [
+										{ field: "address", operator: "eq", value: walletAddress },
+										{ field: "chainId", operator: "eq", value: chainId },
+									],
+								});
+								if (!claimedUser || registeredWallet) {
+									throw error;
+								}
+								userEmail = walletEmail;
+								user = await createSIWEUser(userEmail);
+							} finally {
+								if (emailClaimIdentifier) {
+									await ctx.context.internalAdapter
+										.consumeVerificationValue(emailClaimIdentifier)
+										.catch(() => {});
+								}
+							}
 						} else {
 							// User exists, but check if this specific address/chain combo exists
 							if (!existingWalletAddress) {
@@ -384,9 +464,9 @@ export const siwe = (options: SIWEPluginOptions) => {
 						});
 					} catch (error: unknown) {
 						if (isAPIError(error)) throw error;
+						ctx.context.logger.error("Failed to verify SIWE message", error);
 						throw APIError.fromStatus("UNAUTHORIZED", {
 							message: "Something went wrong. Please try again later.",
-							error: error instanceof Error ? error.message : "Unknown error",
 							status: 401,
 						});
 					}

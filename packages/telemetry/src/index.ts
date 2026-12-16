@@ -9,8 +9,9 @@ import { detectEnvironment, detectRuntime } from "./detectors/detect-runtime";
 import { detectSystemInfo } from "./detectors/detect-system-info";
 import { getProjectId } from "./project-id";
 import type { TelemetryContext, TelemetryEvent } from "./types";
-export { getTelemetryAuthConfig };
+
 export type { TelemetryEvent } from "./types";
+export { getTelemetryAuthConfig };
 
 const noop: (event: TelemetryEvent) => Promise<void> = async function noop() {};
 
@@ -59,10 +60,13 @@ export async function createTelemetry(
 	let anonymousId: string | undefined;
 
 	if (enabled) {
+		// Workers forbid random values outside a request, so `publish` retries.
 		anonymousId = await getProjectId(
 			typeof options.baseURL === "string" ? options.baseURL : undefined,
-		);
+		).catch(() => undefined);
+	}
 
+	if (anonymousId) {
 		const payload = {
 			config: await getTelemetryAuthConfig(options, context),
 			runtime: detectRuntime(),

@@ -1,7 +1,13 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { APIError } from "@better-auth/core/error";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
+import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import { isAPIError } from "@better-auth/core/utils/is-api-error";
 import { base64 } from "@better-auth/utils/base64";
+import { createHash } from "@better-auth/utils/hash";
 import type {
 	AuthenticationExtensionsClientInputs,
 	AuthenticationResponseJSON,
@@ -15,12 +21,16 @@ import {
 } from "@simplewebauthn/server";
 import {
 	freshSessionMiddleware,
+	getAuthoritativeSessionFromCtx,
 	getSessionFromCtx,
+	isStateful,
 	requireResourceOwnership,
+	sensitiveSessionMiddleware,
 	sessionMiddleware,
 } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
 import { generateRandomString } from "better-auth/crypto";
+import type { OpenAPIParameter } from "better-call";
 import * as z from "zod";
 import { PASSKEY_ERROR_CODES } from "./error-codes";
 import type {
@@ -30,7 +40,7 @@ import type {
 	PasskeyRegistrationUser,
 	WebAuthnChallengeValue,
 } from "./types";
-import { getRpID } from "./utils";
+import { getExpectedOrigins, getRpID } from "./utils";
 
 type PasskeyCeremony = "registration" | "authentication";
 
@@ -41,12 +51,56 @@ type PasskeyCeremony = "registration" | "authentication";
  */
 type StoredChallengeValue = WebAuthnChallengeValue & {
 	type?: PasskeyCeremony;
+	registrationSource?:
+		| { type: "session"; tokenHash: string }
+		| { type: "resolver" };
 };
+
+/**
+ * Challenge rows are readable by hooks and exports, so they hold a digest of
+ * the session token rather than the token itself.
+ */
+const hashSessionToken = (token: string) =>
+	createHash("SHA-256", "base64urlnopad").digest(token);
+
+async function registrationSourceMatches(
+	source: StoredChallengeValue["registrationSource"],
+	sessionToken: string | undefined,
+) {
+	if (source?.type === "resolver") return true;
+	if (source?.type !== "session" || !sessionToken) return false;
+	return source.tokenHash === (await hashSessionToken(sessionToken));
+}
+
+/**
+ * How a registration that does not require a session started: from a
+ * session, bound by its digest, or through `resolveUser`. Nothing is recorded
+ * when a session is required or sessions are not stored.
+ */
+async function registrationSourceFor(
+	recordSource: boolean,
+	sessionToken: string | undefined,
+): Promise<StoredChallengeValue["registrationSource"]> {
+	if (!recordSource) return undefined;
+	if (!sessionToken) return { type: "resolver" };
+	return {
+		type: "session",
+		tokenHash: await hashSessionToken(sessionToken),
+	};
+}
 
 type WithRequired<T, K extends keyof T> = T & { [P in K]-?: T[P] };
 
 type RequiredPassKeyOptions = WithRequired<PasskeyOptions, "advanced"> & {
 	advanced: Required<PasskeyOptions["advanced"]>;
+};
+
+const expectedOriginUnavailable = (ctx: GenericEndpointContext) => {
+	ctx.context.logger.error(PASSKEY_ERROR_CODES.ORIGIN_NOT_CONFIGURED.message);
+	return APIError.from(
+		"INTERNAL_SERVER_ERROR",
+		PASSKEY_ERROR_CODES.ORIGIN_NOT_CONFIGURED,
+	);
 };
 
 const resolveExtensions = async (
@@ -80,7 +134,7 @@ const resolveRegistrationUser = async (
 		};
 	}
 
-	const session = await getSessionFromCtx(ctx);
+	const session = await getAuthoritativeSessionFromCtx(ctx);
 	if (session?.user?.id) {
 		const sessionName = session.user.email || session.user.id;
 		return {
@@ -120,6 +174,41 @@ const generatePasskeyQuerySchema = z
 	})
 	.optional();
 
+const generatePasskeyRegistrationOptionsOpenAPIParameters: OpenAPIParameter[] =
+	[
+		{
+			name: "authenticatorAttachment",
+			in: "query",
+			required: false,
+			description: `Type of authenticator to use for registration.
+                          "platform" for device-specific authenticators,
+                          "cross-platform" for authenticators that can be used across devices.`,
+			schema: {
+				type: "string",
+				enum: ["platform", "cross-platform"],
+			},
+		},
+		{
+			name: "name",
+			in: "query",
+			required: false,
+			description: `Optional custom name for the passkey.
+                          This can help identify the passkey when managing multiple credentials.`,
+			schema: {
+				type: "string",
+			},
+		},
+		{
+			name: "context",
+			in: "query",
+			required: false,
+			description: "Optional context for passkey-first registration flows.",
+			schema: {
+				type: "string",
+			},
+		},
+	];
+
 export const generatePasskeyRegistrationOptions = (
 	opts: RequiredPassKeyOptions,
 	{ maxAgeInSeconds }: { maxAgeInSeconds: number },
@@ -129,45 +218,15 @@ export const generatePasskeyRegistrationOptions = (
 		"/passkey/generate-register-options",
 		{
 			method: "GET",
-			use: requireSession ? [freshSessionMiddleware] : [],
+			use: requireSession
+				? [sensitiveSessionMiddleware, freshSessionMiddleware]
+				: [],
 			query: generatePasskeyQuerySchema,
 			metadata: {
 				openapi: {
 					operationId: "generatePasskeyRegistrationOptions",
 					description: "Generate registration options for a new passkey",
-					parameters: [
-						{
-							name: "authenticatorAttachment",
-							in: "query",
-							required: false,
-							description: `Type of authenticator to use for registration.
-                          "platform" for device-specific authenticators,
-                          "cross-platform" for authenticators that can be used across devices.`,
-							schema: {
-								type: "string",
-							},
-						},
-						{
-							name: "name",
-							in: "query",
-							required: false,
-							description: `Optional custom name for the passkey.
-                          This can help identify the passkey when managing multiple credentials.`,
-							schema: {
-								type: "string",
-							},
-						},
-						{
-							name: "context",
-							in: "query",
-							required: false,
-							description:
-								"Optional context for passkey-first registration flows.",
-							schema: {
-								type: "string",
-							},
-						},
-					],
+					parameters: generatePasskeyRegistrationOptionsOpenAPIParameters,
 					responses: {
 						200: {
 							description: "Success",
@@ -273,6 +332,7 @@ export const generatePasskeyRegistrationOptions = (
 		},
 		async (ctx) => {
 			const user = await resolveRegistrationUser(opts, ctx);
+			const sessionToken = ctx.context.session?.session?.token;
 			const userPasskeys = await ctx.context.adapter.findMany<Passkey>({
 				model: "passkey",
 				where: [
@@ -294,6 +354,9 @@ export const generatePasskeyRegistrationOptions = (
 					? ctx.context.options.baseURL
 					: undefined;
 			const options = await generateRegistrationOptions({
+				supportedAlgorithmIDs: opts.registration?.supportedAlgorithmIDs && [
+					...opts.registration.supportedAlgorithmIDs,
+				],
 				rpName: opts.rpName || ctx.context.appName,
 				rpID: getRpID(opts, baseURLString),
 				userID,
@@ -322,6 +385,32 @@ export const generatePasskeyRegistrationOptions = (
 			const webAuthnCookie = ctx.context.createAuthCookie(
 				opts.advanced.webAuthnChallengeCookie,
 			);
+			const expirationTime = new Date(Date.now() + maxAgeInSeconds * 1000);
+			const verification =
+				await ctx.context.internalAdapter.createVerificationValue({
+					identifier: verificationToken,
+					value: JSON.stringify({
+						type: "registration",
+						registrationSource: await registrationSourceFor(
+							!requireSession && isStateful(ctx),
+							sessionToken,
+						),
+						expectedChallenge: options.challenge,
+						userData: {
+							id: user.id,
+							name: user.name,
+							displayName: user.displayName,
+						},
+						context: ctx.query?.context ?? null,
+					} satisfies StoredChallengeValue),
+					expiresAt: expirationTime,
+				});
+			if (!verification) {
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+				);
+			}
 			await ctx.setSignedCookie(
 				webAuthnCookie.name,
 				verificationToken,
@@ -331,21 +420,6 @@ export const generatePasskeyRegistrationOptions = (
 					maxAge: maxAgeInSeconds,
 				},
 			);
-			const expirationTime = new Date(Date.now() + maxAgeInSeconds * 1000);
-			await ctx.context.internalAdapter.createVerificationValue({
-				identifier: verificationToken,
-				value: JSON.stringify({
-					type: "registration",
-					expectedChallenge: options.challenge,
-					userData: {
-						id: user.id,
-						name: user.name,
-						displayName: user.displayName,
-					},
-					context: ctx.query?.context ?? null,
-				} satisfies StoredChallengeValue),
-				expiresAt: expirationTime,
-			});
 			return ctx.json(options, {
 				status: 200,
 			});
@@ -477,7 +551,8 @@ export const generatePasskeyAuthenticationOptions = (
 			);
 			const options = await generateAuthenticationOptions({
 				rpID: getRpID(opts, baseURLString),
-				userVerification: "preferred",
+				userVerification:
+					opts.authenticatorSelection?.userVerification ?? "preferred",
 				extensions: authenticationExtensions,
 				...(userPasskeys.length
 					? {
@@ -501,6 +576,19 @@ export const generatePasskeyAuthenticationOptions = (
 			const webAuthnCookie = ctx.context.createAuthCookie(
 				opts.advanced.webAuthnChallengeCookie,
 			);
+			const expirationTime = new Date(Date.now() + maxAgeInSeconds * 1000);
+			const verification =
+				await ctx.context.internalAdapter.createVerificationValue({
+					identifier: verificationToken,
+					value: JSON.stringify(data),
+					expiresAt: expirationTime,
+				});
+			if (!verification) {
+				throw APIError.from(
+					"INTERNAL_SERVER_ERROR",
+					BASE_ERROR_CODES.FAILED_TO_CREATE_VERIFICATION,
+				);
+			}
 			await ctx.setSignedCookie(
 				webAuthnCookie.name,
 				verificationToken,
@@ -510,12 +598,6 @@ export const generatePasskeyAuthenticationOptions = (
 					maxAge: maxAgeInSeconds,
 				},
 			);
-			const expirationTime = new Date(Date.now() + maxAgeInSeconds * 1000);
-			await ctx.context.internalAdapter.createVerificationValue({
-				identifier: verificationToken,
-				value: JSON.stringify(data),
-				expiresAt: expirationTime,
-			});
 			return ctx.json(options, {
 				status: 200,
 			});
@@ -531,7 +613,27 @@ const verifyPasskeyRegistrationBodySchema = z.object({
 			description: "Name of the passkey",
 		})
 		.optional(),
+	createSession: z
+		.boolean()
+		.meta({
+			description: "Create a session after registering the passkey",
+		})
+		.optional(),
 });
+
+const passkeyRegistrationResponseSchema = {
+	type: "object",
+	allOf: [
+		{ $ref: "#/components/schemas/Passkey" },
+		{
+			type: "object",
+			properties: {
+				session: { $ref: "#/components/schemas/Session" },
+				user: { $ref: "#/components/schemas/User" },
+			},
+		},
+	],
+} as const;
 
 export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 	const requireSession = options.registration?.requireSession ?? true;
@@ -540,7 +642,9 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 		{
 			method: "POST",
 			body: verifyPasskeyRegistrationBodySchema,
-			use: requireSession ? [freshSessionMiddleware] : [],
+			use: requireSession
+				? [sensitiveSessionMiddleware, freshSessionMiddleware]
+				: [],
 			metadata: {
 				openapi: {
 					operationId: "passkeyVerifyRegistration",
@@ -550,9 +654,7 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 							description: "Success",
 							content: {
 								"application/json": {
-									schema: {
-										$ref: "#/components/schemas/Passkey",
-									},
+									schema: passkeyRegistrationResponseSchema,
 								},
 							},
 						},
@@ -564,14 +666,21 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 			},
 		},
 		async (ctx) => {
-			const origin = options?.origin || ctx.headers?.get("origin") || "";
-			if (!origin) {
+			const resp = ctx.body.response;
+			const expectedOrigin = getExpectedOrigins(
+				options,
+				ctx,
+				resp?.response?.clientDataJSON,
+			);
+			if (!expectedOrigin) {
+				throw expectedOriginUnavailable(ctx);
+			}
+			if (expectedOrigin.length === 0) {
 				throw APIError.from(
 					"BAD_REQUEST",
 					PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
 				);
 			}
-			const resp = ctx.body.response;
 			const webAuthnCookie = ctx.context.createAuthCookie(
 				options.advanced.webAuthnChallengeCookie,
 			);
@@ -598,14 +707,12 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 			}
 			const {
 				type: ceremony,
+				registrationSource,
 				expectedChallenge,
 				userData,
 				context,
 			} = JSON.parse(data.value) as StoredChallengeValue;
-			// A challenge minted before this marker existed has no `type`; accept it
-			// so in-flight verifications survive an upgrade. Only reject a challenge
-			// explicitly tagged for the other ceremony.
-			if (ceremony !== undefined && ceremony !== "registration") {
+			if (ceremony !== "registration") {
 				throw APIError.from(
 					"BAD_REQUEST",
 					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
@@ -614,7 +721,20 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 
 			const session = requireSession
 				? ctx.context.session
-				: await getSessionFromCtx(ctx);
+				: await getAuthoritativeSessionFromCtx(ctx);
+			if (
+				!requireSession &&
+				isStateful(ctx) &&
+				!(await registrationSourceMatches(
+					registrationSource,
+					session?.session.token,
+				))
+			) {
+				throw APIError.from(
+					"UNAUTHORIZED",
+					PASSKEY_ERROR_CODES.SESSION_REQUIRED,
+				);
+			}
 			if (session?.user?.id && userData.id !== session.user.id) {
 				throw APIError.from(
 					"UNAUTHORIZED",
@@ -627,15 +747,25 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 					typeof ctx.context.options.baseURL === "string"
 						? ctx.context.options.baseURL
 						: undefined;
+				// The verifier throws on a rejected response (origin, user verification),
+				// which is a client error, not a server failure.
 				const verification = await verifyRegistrationResponse({
+					supportedAlgorithmIDs: options.registration
+						?.supportedAlgorithmIDs && [
+						...options.registration.supportedAlgorithmIDs,
+					],
 					response: resp,
 					expectedChallenge,
-					expectedOrigin: origin,
+					expectedOrigin,
 					expectedRPID: getRpID(options, verifyBaseURL),
-					requireUserVerification: false,
+					requireUserVerification:
+						options.authenticatorSelection?.userVerification === "required",
+				}).catch((e) => {
+					ctx.context.logger.error("Failed to verify registration", e);
+					return null;
 				});
-				const { verified, registrationInfo } = verification;
-				if (!verified || !registrationInfo) {
+				const registrationInfo = verification?.registrationInfo;
+				if (!verification?.verified || !registrationInfo) {
 					throw APIError.from(
 						"BAD_REQUEST",
 						PASSKEY_ERROR_CODES.FAILED_TO_VERIFY_REGISTRATION,
@@ -643,71 +773,120 @@ export const verifyPasskeyRegistration = (options: RequiredPassKeyOptions) => {
 				}
 				const { aaguid, credentialDeviceType, credentialBackedUp, credential } =
 					registrationInfo;
-				const resolvedUser: PasskeyRegistrationUser = {
-					id: userData.id,
-					name: userData.name || userData.id,
-					displayName: userData.displayName,
-				};
-				let targetUserId = resolvedUser.id;
-				let resolvedName = ctx.body.name || undefined;
-				if (options.registration?.afterVerification) {
-					const result = await options.registration.afterVerification({
-						ctx,
-						verification,
-						user: resolvedUser,
-						clientData: resp,
-						context,
+				const persistRegistration = async () => {
+					const resolvedUser: PasskeyRegistrationUser = {
+						id: userData.id,
+						name: userData.name || userData.id,
+						displayName: userData.displayName,
+					};
+					let targetUserId = resolvedUser.id;
+					let resolvedName = ctx.body.name || undefined;
+					if (options.registration?.afterVerification) {
+						const result = await options.registration.afterVerification({
+							ctx,
+							verification,
+							user: resolvedUser,
+							clientData: resp,
+							context,
+						});
+						if (result?.userId) {
+							if (typeof result.userId !== "string" || !result.userId) {
+								throw APIError.from(
+									"BAD_REQUEST",
+									PASSKEY_ERROR_CODES.RESOLVED_USER_INVALID,
+								);
+							}
+							if (session?.user?.id && result.userId !== session.user.id) {
+								throw APIError.from(
+									"UNAUTHORIZED",
+									PASSKEY_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY,
+								);
+							}
+							targetUserId = result.userId;
+						}
+						if (!resolvedName) {
+							resolvedName = result?.name?.trim() || undefined;
+						}
+					}
+					if (!targetUserId) {
+						throw APIError.from(
+							"BAD_REQUEST",
+							PASSKEY_ERROR_CODES.RESOLVED_USER_INVALID,
+						);
+					}
+
+					const user = ctx.body.createSession
+						? await ctx.context.internalAdapter.findUserById(targetUserId)
+						: null;
+					if (ctx.body.createSession && !user) {
+						throw APIError.from(
+							"INTERNAL_SERVER_ERROR",
+							PASSKEY_ERROR_CODES.USER_NOT_FOUND,
+						);
+					}
+
+					const pubKey = base64.encode(credential.publicKey);
+					const adapter = await getCurrentAdapter(ctx.context.adapter);
+					const passkey = await adapter.create<Omit<Passkey, "id">, Passkey>({
+						model: "passkey",
+						data: {
+							name: resolvedName,
+							userId: targetUserId,
+							credentialID: credential.id,
+							publicKey: pubKey,
+							counter: credential.counter,
+							deviceType: credentialDeviceType,
+							transports: resp.response.transports?.join(",") ?? "",
+							backedUp: credentialBackedUp,
+							createdAt: new Date(),
+							aaguid,
+						},
 					});
-					if (result?.userId) {
-						if (typeof result.userId !== "string" || !result.userId) {
-							throw APIError.from(
-								"BAD_REQUEST",
-								PASSKEY_ERROR_CODES.RESOLVED_USER_INVALID,
-							);
-						}
-						if (session?.user?.id && result.userId !== session.user.id) {
-							throw APIError.from(
-								"UNAUTHORIZED",
-								PASSKEY_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_REGISTER_THIS_PASSKEY,
-							);
-						}
-						targetUserId = result.userId;
+					if (!user) {
+						return { passkey };
 					}
-					if (!resolvedName) {
-						resolvedName = result?.name?.trim() || undefined;
+
+					const createdSession =
+						await ctx.context.internalAdapter.createSession(
+							targetUserId,
+							undefined,
+							undefined,
+							undefined,
+							{ deferSecondaryStorageWrites: true },
+						);
+					if (!createdSession) {
+						throw APIError.from(
+							"INTERNAL_SERVER_ERROR",
+							PASSKEY_ERROR_CODES.UNABLE_TO_CREATE_SESSION,
+						);
 					}
-				}
-				if (!targetUserId) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						PASSKEY_ERROR_CODES.RESOLVED_USER_INVALID,
+					return { passkey, session: createdSession, user };
+				};
+				const registration = ctx.body.createSession
+					? await runWithTransaction(ctx.context.adapter, persistRegistration)
+					: await persistRegistration();
+
+				if (registration.session && registration.user) {
+					await setSessionCookie(ctx, {
+						session: registration.session,
+						user: registration.user,
+					});
+					return ctx.json(
+						{
+							...registration.passkey,
+							session: registration.session,
+							user: registration.user,
+						},
+						{
+							status: 200,
+						},
 					);
 				}
-				const pubKey = base64.encode(credential.publicKey);
-				const newPasskey: Omit<Passkey, "id"> = {
-					name: resolvedName,
-					userId: targetUserId,
-					credentialID: credential.id,
-					publicKey: pubKey,
-					counter: credential.counter,
-					deviceType: credentialDeviceType,
-					transports: resp.response.transports?.join(",") ?? "",
-					backedUp: credentialBackedUp,
-					createdAt: new Date(),
-					aaguid: aaguid,
-				};
-				const newPasskeyRes = await ctx.context.adapter.create<
-					Omit<Passkey, "id">,
-					Passkey
-				>({
-					model: "passkey",
-					data: newPasskey,
-				});
-				return ctx.json(newPasskeyRes, {
+				return ctx.json(registration.passkey, {
 					status: 200,
 				});
 			} catch (e) {
-				if (e instanceof APIError) throw e;
+				if (isAPIError(e)) throw e;
 				ctx.context.logger.error("Failed to verify registration", e);
 				throw APIError.from(
 					"INTERNAL_SERVER_ERROR",
@@ -761,13 +940,21 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 			},
 		},
 		async (ctx) => {
-			const origin = options?.origin || ctx.headers?.get("origin") || "";
-			if (!origin) {
-				throw new APIError("BAD_REQUEST", {
-					message: "origin missing",
-				});
-			}
 			const resp = ctx.body.response;
+			const expectedOrigin = getExpectedOrigins(
+				options,
+				ctx,
+				resp?.response?.clientDataJSON,
+			);
+			if (!expectedOrigin) {
+				throw expectedOriginUnavailable(ctx);
+			}
+			if (expectedOrigin.length === 0) {
+				throw APIError.from(
+					"BAD_REQUEST",
+					PASSKEY_ERROR_CODES.AUTHENTICATION_FAILED,
+				);
+			}
 			const webAuthnCookie = ctx.context.createAuthCookie(
 				options.advanced.webAuthnChallengeCookie,
 			);
@@ -795,10 +982,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 			const { type: ceremony, expectedChallenge } = JSON.parse(
 				data.value,
 			) as StoredChallengeValue;
-			// A challenge minted before this marker existed has no `type`; accept it
-			// so in-flight verifications survive an upgrade. Only reject a challenge
-			// explicitly tagged for the other ceremony.
-			if (ceremony !== undefined && ceremony !== "authentication") {
+			if (ceremony !== "authentication") {
 				throw APIError.from(
 					"BAD_REQUEST",
 					PASSKEY_ERROR_CODES.CHALLENGE_NOT_FOUND,
@@ -827,7 +1011,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 				const verification = await verifyAuthenticationResponse({
 					response: resp as AuthenticationResponseJSON,
 					expectedChallenge,
-					expectedOrigin: origin,
+					expectedOrigin,
 					expectedRPID: getRpID(options, authBaseURL),
 					credential: {
 						id: passkey.credentialID,
@@ -837,7 +1021,8 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 							",",
 						) as AuthenticatorTransportFuture[],
 					},
-					requireUserVerification: false,
+					requireUserVerification:
+						options.authenticatorSelection?.userVerification === "required",
 				});
 				const { verified } = verification;
 				if (!verified)
@@ -898,7 +1083,7 @@ export const verifyPasskeyAuthentication = (options: RequiredPassKeyOptions) =>
 					},
 				);
 			} catch (e) {
-				if (e instanceof APIError) throw e;
+				if (isAPIError(e)) throw e;
 				ctx.context.logger.error("Failed to verify authentication", e);
 				throw APIError.from(
 					"BAD_REQUEST",
