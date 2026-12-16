@@ -1,10 +1,14 @@
-import type { BetterAuthPlugin } from "@better-auth/core";
+import type {
+	BetterAuthPlugin,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import {
 	createAuthEndpoint,
 	createAuthMiddleware,
 } from "@better-auth/core/api";
 import * as z from "zod";
-import { APIError, sessionMiddleware } from "../../api";
+import { APIError, findSessionForRequest, sessionMiddleware } from "../../api";
+import { checkSessionForRequest } from "../../api/session-for-request";
 import {
 	deleteSessionCookie,
 	expireCookie,
@@ -14,6 +18,7 @@ import {
 	setSessionCookie,
 } from "../../cookies";
 import { parseSessionOutput, parseUserOutput } from "../../db/schema";
+import { isAPIError } from "../../utils/is-api-error";
 import { PACKAGE_VERSION } from "../../version";
 
 declare module "@better-auth/core" {
@@ -48,6 +53,29 @@ const revokeDeviceSessionBodySchema = z.object({
 		description: "The session token to revoke",
 	}),
 });
+
+/**
+ * The live sessions for `tokens` that every plugin accepts for this request,
+ * in the order of `tokens`.
+ */
+async function findAcceptedSessions(
+	ctx: GenericEndpointContext,
+	tokens: string[],
+	options?: { onlyActiveSessions?: boolean },
+) {
+	const stored = await ctx.context.internalAdapter.findSessions(
+		tokens,
+		options,
+	);
+	const results = await Promise.all(
+		stored.map((session) => checkSessionForRequest(ctx, session)),
+	);
+	return results.flatMap((result) =>
+		result.status === "accepted"
+			? [{ session: result.session, user: result.user }]
+			: [],
+	);
+}
 
 export const multiSession = (options?: MultiSessionConfig | undefined) => {
 	const opts = {
@@ -99,13 +127,9 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					).filter((v) => typeof v === "string");
 
 					if (!sessionTokens.length) return ctx.json([]);
-					const sessions = await ctx.context.internalAdapter.findSessions(
-						sessionTokens,
-						{ onlyActiveSessions: true },
-					);
-					const validSessions = sessions.filter(
-						(session) => session && session.session.expiresAt > new Date(),
-					);
+					const validSessions = await findAcceptedSessions(ctx, sessionTokens, {
+						onlyActiveSessions: true,
+					});
 					const uniqueUserSessions = validSessions.reduce(
 						(acc, session) => {
 							if (!acc.find((s) => s.user.id === session.user.id)) {
@@ -187,22 +211,26 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					// name, so a request must not be able to pair a validly-signed cookie
 					// with a different token to activate a session it does not hold a
 					// cookie for.
-					const session =
-						await ctx.context.internalAdapter.findSession(sessionCookie);
-					if (!session || session.session.expiresAt < new Date()) {
-						expireCookie(ctx, {
-							name: multiSessionCookieName,
-							attributes: ctx.context.authCookies.sessionToken.attributes,
-						});
+					const result = await findSessionForRequest(ctx, sessionCookie);
+					if (result.status !== "accepted") {
+						// A rejected session keeps its cookie, so the account stays
+						// listed in this browser.
+						if (result.status !== "rejected") {
+							expireCookie(ctx, {
+								name: multiSessionCookieName,
+								attributes: ctx.context.authCookies.sessionToken.attributes,
+							});
+						}
 						throw APIError.from(
 							"UNAUTHORIZED",
 							ERROR_CODES.INVALID_SESSION_TOKEN,
 						);
 					}
-					await setSessionCookie(ctx, session);
+					const { session, user } = result;
+					await setSessionCookie(ctx, { session, user });
 					return ctx.json({
-						session: parseSessionOutput(ctx.context.options, session.session),
-						user: parseUserOutput(ctx.context.options, session.user),
+						session: parseSessionOutput(ctx.context.options, session),
+						user: parseUserOutput(ctx.context.options, user),
 					});
 				},
 			),
@@ -270,6 +298,15 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 					// Revoke the session proven by the signed cookie value, not the
 					// request-named token, so possession of one valid multi-session
 					// cookie cannot revoke a different session.
+					// A session that is not accepted for this request, such as one sent
+					// with a copied cookie, is not revoked.
+					const { status } = await findSessionForRequest(ctx, sessionCookie);
+					if (status === "rejected") {
+						throw APIError.from(
+							"UNAUTHORIZED",
+							ERROR_CODES.INVALID_SESSION_TOKEN,
+						);
+					}
 					await ctx.context.internalAdapter.deleteSession(sessionCookie);
 					expireCookie(ctx, {
 						name: multiSessionCookieName,
@@ -292,13 +329,11 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 									),
 							)
 						).filter((v) => typeof v === "string");
-						const internalAdapter = ctx.context.internalAdapter;
 
 						if (sessionTokens.length > 0) {
-							const sessions =
-								await internalAdapter.findSessions(sessionTokens);
-							const validSessions = sessions.filter(
-								(session) => session && session.session.expiresAt > new Date(),
+							const validSessions = await findAcceptedSessions(
+								ctx,
+								sessionTokens,
 							);
 
 							if (validSessions.length > 0) {
@@ -345,9 +380,22 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 						for (const key of multiSessionKeys) {
 							const token = await ctx.getSignedCookie(key, ctx.context.secret);
 							if (!token) continue;
-							const session =
-								await ctx.context.internalAdapter.findSession(token);
-							if (session?.user.id === newSession.user.id) {
+							// A session that a plugin rejects for this request, or fails to
+							// check, is left alone so it cannot fail this sign-in.
+							const result = await findSessionForRequest(ctx, token).catch(
+								(e) => {
+									ctx.context.logger.error(
+										"Failed to check a previous session during sign-in",
+										e,
+									);
+									return null;
+								},
+							);
+							if (
+								(result?.status === "accepted" ||
+									result?.status === "expired") &&
+								result.user.id === newSession.user.id
+							) {
 								tokensToDelete.push(token);
 								ctx.setCookie(key, "", {
 									...sessionCookieConfig.attributes,
@@ -377,38 +425,80 @@ export const multiSession = (options?: MultiSessionConfig | undefined) => {
 				{
 					matcher: (context) => context.path === "/sign-out",
 					handler: createAuthMiddleware(async (ctx) => {
+						// A sign-out that failed changed nothing, so neither does this.
+						if (isAPIError(ctx.context.returned)) return;
 						const cookieHeader = ctx.headers?.get("cookie");
 						if (!cookieHeader) return;
 						const cookies = Object.fromEntries(parseCookies(cookieHeader));
 						const multiSessionKeys = Object.keys(cookies).filter((key) =>
 							isMultiSessionCookie(key),
 						);
-						const verifiedTokens = (
+						const verified = (
 							await Promise.all(
 								multiSessionKeys.map(async (key) => {
-									const verifiedToken = await ctx.getSignedCookie(
+									const token = await ctx.getSignedCookie(
 										key,
 										ctx.context.secret,
 									);
-									if (verifiedToken) {
-										expireCookie(ctx, {
-											name: key
-												.toLowerCase()
-												.replace(
-													SECURE_COOKIE_PREFIX.toLowerCase(),
-													SECURE_COOKIE_PREFIX,
-												),
-											attributes:
-												ctx.context.authCookies.sessionToken.attributes,
-										});
-										return verifiedToken;
-									}
-									return null;
+									return token ? { key, token } : null;
 								}),
 							)
-						).filter((v) => typeof v === "string");
-						if (verifiedTokens.length > 0) {
-							await ctx.context.internalAdapter.deleteSessions(verifiedTokens);
+						).filter((v) => v !== null);
+						if (verified.length === 0) return;
+						// This browser is signed out of every session it holds.
+						for (const { key } of verified) {
+							expireCookie(ctx, {
+								name: key
+									.toLowerCase()
+									.replace(
+										SECURE_COOKIE_PREFIX.toLowerCase(),
+										SECURE_COOKIE_PREFIX,
+									),
+								attributes: ctx.context.authCookies.sessionToken.attributes,
+							});
+						}
+						// With a plugin that checks sessions per request, only sessions
+						// that were read and accepted are deleted. A session that a plugin
+						// rejects, or that could not be read or checked, might belong to
+						// another device. Without such a plugin, every signed session is
+						// deleted, even when the read fails.
+						const checksSessions = (ctx.context.options.plugins ?? []).some(
+							(plugin) => plugin.validateSession,
+						);
+						const tokens = verified.map((v) => v.token);
+						const stored = await ctx.context.internalAdapter
+							.findSessions(tokens)
+							.catch((e) => {
+								ctx.context.logger.error(
+									"Failed to read sessions during sign-out",
+									e,
+								);
+								return null;
+							});
+						if (!stored && checksSessions) return;
+						const deletable = new Set<string>();
+						await Promise.all(
+							(stored ?? []).map(async (session) => {
+								const status = await checkSessionForRequest(ctx, session).then(
+									(result) => result.status,
+									(e) => {
+										ctx.context.logger.error(
+											"Failed to check sessions during sign-out",
+											e,
+										);
+										return "failed" as const;
+									},
+								);
+								if (status !== "rejected" && status !== "failed") {
+									deletable.add(session.session.token);
+								}
+							}),
+						);
+						const tokensToDelete = checksSessions
+							? tokens.filter((token) => deletable.has(token))
+							: tokens;
+						if (tokensToDelete.length > 0) {
+							await ctx.context.internalAdapter.deleteSessions(tokensToDelete);
 						}
 					}),
 				},
