@@ -1184,6 +1184,9 @@ importers:
       '@better-auth/expo':
         specifier: workspace:*
         version: link:../../../../../packages/expo
+      '@better-auth/i18n':
+        specifier: workspace:*
+        version: link:../../../../../packages/i18n
       '@better-auth/mcp':
         specifier: workspace:*
         version: link:../../../../../packages/mcp
