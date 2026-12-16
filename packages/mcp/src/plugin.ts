@@ -10,6 +10,7 @@ import {
 	metadataResponse,
 	oauthProvider,
 } from "@better-auth/oauth-provider";
+import { getResource } from "@better-auth/oauth-provider/internal";
 import { DPOP_SIGNING_ALGORITHMS } from "better-auth/oauth2";
 import { validateMcpResource } from "./handler";
 
@@ -88,11 +89,11 @@ const appendResourceIdentifier = (
  * advertises scopes that apply to the protected resource itself; OIDC identity
  * scopes and refresh-token scopes stay authorization-server metadata.
  */
-const buildResourceServerMetadata = (
+const buildResourceServerMetadata = async (
 	ctx: GenericEndpointContext,
 	providerOptions: OAuthOptions<Scope[]>,
 	resource: string,
-): ResourceServerMetadata => {
+): Promise<ResourceServerMetadata> => {
 	const scopes =
 		providerOptions.advertisedMetadata?.scopes_supported ??
 		providerOptions.scopes ??
@@ -100,12 +101,9 @@ const buildResourceServerMetadata = (
 	const resourceScopes = scopes.filter(
 		(scope) => !AUTHORIZATION_SERVER_ONLY_SCOPES.has(scope),
 	);
-	const configuredResource = providerOptions.resources?.find(
-		(configuredResource) => resourceIdentifier(configuredResource) === resource,
-	);
+	const resolvedResource = await getResource(ctx, providerOptions, resource);
 	const dpopBoundAccessTokensRequired =
-		typeof configuredResource === "object" &&
-		configuredResource.dpopBoundAccessTokensRequired === true;
+		resolvedResource?.dpopBoundAccessTokensRequired === true;
 	const metadata: ResourceServerMetadata = {
 		resource,
 		authorization_servers: [getIssuer(ctx, providerOptions)],
@@ -174,7 +172,7 @@ export const mcp = (options: McpOptions): ReturnType<typeof oauthProvider> => {
 		...oauthOptions
 	} = options;
 	const resource = validateMcpResource(configuredResource);
-	const provider = oauthProvider({
+	const providerOptions: OAuthOptions<Scope[]> = {
 		refreshTokenReuseInterval,
 		...oauthOptions,
 		// RFC 8707: bind issued tokens to the MCP resource so the resource server
@@ -184,7 +182,8 @@ export const mcp = (options: McpOptions): ReturnType<typeof oauthProvider> => {
 			oauthOptions.clientRegistrationDefaultResources,
 			resource,
 		),
-	});
+	};
+	const provider = oauthProvider(providerOptions);
 
 	// The MCP server is the OAuth resource server, so it serves the RFC 9728
 	// protected resource metadata. The provider's discovery hook runs first
@@ -226,9 +225,9 @@ export const mcp = (options: McpOptions): ReturnType<typeof oauthProvider> => {
 				};
 			}
 			const response = metadataResponse(
-				buildResourceServerMetadata(
+				await buildResourceServerMetadata(
 					{ context: ctx } as GenericEndpointContext,
-					oauthOptions,
+					providerOptions,
 					resource,
 				),
 			);

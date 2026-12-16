@@ -1,13 +1,12 @@
-import type { AuthContext } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProvider } from "./oauth";
 import {
-	resetSeedStateForTests,
+	ensureResourceRow,
+	RESOURCE_POLICY_VERSION,
 	resolveResourcePolicy,
-	seedResourcesOnce,
 } from "./resources";
 import type {
 	OAuthClientResource,
@@ -26,9 +25,7 @@ const bootProvider = async (options: Partial<OAuthOptions<Scope[]>> = {}) => {
 	const instance = await getTestInstance({
 		plugins: [jwt(), oauthProvider(opts)],
 	});
-	resetSeedStateForTests();
 	const ctx = await instance.auth.$context;
-	await seedResourcesOnce(ctx as unknown as AuthContext, opts);
 	return { ...instance, ctx, opts };
 };
 
@@ -143,16 +140,10 @@ describe("resolveResourcePolicy — entity path", () => {
 	});
 
 	it("rejects disabled resources", async () => {
-		const { auth, ctx, opts } = await bootProvider({
-			resources: ["https://api.example.com/disabled"],
-		});
-		// Mark the row as disabled directly via the adapter.
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [
-				{ field: "identifier", value: "https://api.example.com/disabled" },
+		const { ctx, opts } = await bootProvider({
+			resources: [
+				{ identifier: "https://api.example.com/disabled", disabled: true },
 			],
-			update: { disabled: true },
 		});
 		await expect(
 			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
@@ -163,20 +154,13 @@ describe("resolveResourcePolicy — entity path", () => {
 		).rejects.toMatchObject({
 			body: expect.objectContaining({ error: "invalid_target" }),
 		});
-		void auth; // silence unused
 	});
 
 	it("returns per-resource TTL when set", async () => {
 		const { ctx, opts } = await bootProvider({
-			resources: ["https://api.example.com/ttl-test"],
-		});
-		// Update the row with an explicit TTL after seeding.
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [
-				{ field: "identifier", value: "https://api.example.com/ttl-test" },
+			resources: [
+				{ identifier: "https://api.example.com/ttl-test", accessTokenTtl: 120 },
 			],
-			update: { accessTokenTtl: 120 },
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: "https://api.example.com/ttl-test",
@@ -193,19 +177,12 @@ describe("resolveResourcePolicy — entity path", () => {
 			"https://api.example.com/c",
 		];
 		const { ctx, opts } = await bootProvider({
-			resources: ids,
+			resources: [
+				{ identifier: ids[0]!, accessTokenTtl: 300 },
+				{ identifier: ids[1]!, accessTokenTtl: 60 },
+				{ identifier: ids[2]!, accessTokenTtl: 900 },
+			],
 		});
-		for (const [id, ttl] of [
-			[ids[0], 300],
-			[ids[1], 60],
-			[ids[2], 900],
-		] as const) {
-			await ctx.adapter.update({
-				model: "oauthResource",
-				where: [{ field: "identifier", value: id! }],
-				update: { accessTokenTtl: ttl },
-			});
-		}
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: ids,
 			clientId: "client-x",
@@ -233,12 +210,7 @@ describe("resolveResourcePolicy — entity path", () => {
 		// ["read:public"] → effectiveScopes = ["read:public"], not a reject.
 		const id = "https://api.example.com/scope-restricted";
 		const { ctx, opts } = await bootProvider({
-			resources: [id],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: id }],
-			update: { allowedScopes: ["read:public"] },
+			resources: [{ identifier: id, allowedScopes: ["read:public"] }],
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: id,
@@ -254,12 +226,7 @@ describe("resolveResourcePolicy — entity path", () => {
 		// useful and would mask the misconfiguration.
 		const id = "https://api.example.com/scope-no-intersect";
 		const { ctx, opts } = await bootProvider({
-			resources: [id],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: id }],
-			update: { allowedScopes: ["read:public"] },
+			resources: [{ identifier: id, allowedScopes: ["read:public"] }],
 		});
 		await expect(
 			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
@@ -275,12 +242,7 @@ describe("resolveResourcePolicy — entity path", () => {
 	it("passes when requested scopes are within allowedScopes", async () => {
 		const id = "https://api.example.com/scope-ok";
 		const { ctx, opts } = await bootProvider({
-			resources: [id],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: id }],
-			update: { allowedScopes: ["read", "write"] },
+			resources: [{ identifier: id, allowedScopes: ["read", "write"] }],
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: id,
@@ -292,13 +254,18 @@ describe("resolveResourcePolicy — entity path", () => {
 
 	it("treats null allowedScopes as 'no restriction'", async () => {
 		const id = "https://api.example.com/unrestricted";
-		const { ctx, opts } = await bootProvider({
-			resources: [id],
-		});
-		await ctx.adapter.update({
+		const { ctx, opts } = await bootProvider();
+		await ctx.adapter.create({
 			model: "oauthResource",
-			where: [{ field: "identifier", value: id }],
-			update: { allowedScopes: null, policyVersion: 1 },
+			data: {
+				identifier: id,
+				name: id,
+				allowedScopes: null,
+				policyVersion: 1,
+				disabled: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: id,
@@ -311,16 +278,20 @@ describe("resolveResourcePolicy — entity path", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/11725
 	 */
-	it("keeps a newly seeded resource unrestricted when the adapter stores an empty list", async () => {
+	it("keeps a placeholder resource unrestricted when the adapter stores an empty list", async () => {
 		const id = "https://api.example.com/stored-empty";
 		const { ctx, opts } = await bootProvider({
 			resources: [id],
 		});
+		await ensureResourceRow(fakeEndpointCtx(ctx), opts, id);
 		const row = await ctx.adapter.findOne<OAuthResource>({
 			model: "oauthResource",
 			where: [{ field: "identifier", value: id }],
 		});
-		expect(row).toMatchObject({ allowedScopes: [], policyVersion: 2 });
+		expect(row).toMatchObject({
+			allowedScopes: [],
+			policyVersion: RESOURCE_POLICY_VERSION,
+		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: id,
 			clientId: "client-x",
@@ -333,15 +304,13 @@ describe("resolveResourcePolicy — entity path", () => {
 	it("returns single-resource signing config", async () => {
 		const id = "https://api.example.com/signed";
 		const { ctx, opts } = await bootProvider({
-			resources: [id],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: id }],
-			update: {
-				signingAlgorithm: "EdDSA",
-				signingKeyId: "kid-xyz",
-			},
+			resources: [
+				{
+					identifier: id,
+					signingAlgorithm: "EdDSA",
+					signingKeyId: "kid-xyz",
+				},
+			],
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: id,
@@ -356,17 +325,10 @@ describe("resolveResourcePolicy — entity path", () => {
 		const idA = "https://api.example.com/sig-a";
 		const idB = "https://api.example.com/sig-b";
 		const { ctx, opts } = await bootProvider({
-			resources: [idA, idB],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idA }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: "kid-a" },
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idB }],
-			update: { signingAlgorithm: "ES256", signingKeyId: "kid-b" },
+			resources: [
+				{ identifier: idA, signingAlgorithm: "EdDSA", signingKeyId: "kid-a" },
+				{ identifier: idB, signingAlgorithm: "ES256", signingKeyId: "kid-b" },
+			],
 		});
 		await expect(
 			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
@@ -389,17 +351,18 @@ describe("resolveResourcePolicy — entity path", () => {
 		const idA = "https://api.example.com/sig-agree-a";
 		const idB = "https://api.example.com/sig-agree-b";
 		const { ctx, opts } = await bootProvider({
-			resources: [idA, idB],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idA }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: "kid-shared" },
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idB }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: "kid-shared" },
+			resources: [
+				{
+					identifier: idA,
+					signingAlgorithm: "EdDSA",
+					signingKeyId: "kid-shared",
+				},
+				{
+					identifier: idB,
+					signingAlgorithm: "EdDSA",
+					signingKeyId: "kid-shared",
+				},
+			],
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: [idA, idB],
@@ -420,17 +383,10 @@ describe("resolveResourcePolicy — entity path", () => {
 		const idA = "https://api.example.com/sig-mixed-a";
 		const idB = "https://api.example.com/sig-mixed-b";
 		const { ctx, opts } = await bootProvider({
-			resources: [idA, idB],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idA }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: null },
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idB }],
-			update: { signingAlgorithm: null, signingKeyId: "kid-shared" },
+			resources: [
+				{ identifier: idA, signingAlgorithm: "EdDSA" },
+				{ identifier: idB, signingKeyId: "kid-shared" },
+			],
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: [idA, idB],
@@ -448,14 +404,15 @@ describe("resolveResourcePolicy — entity path", () => {
 		const idA = "https://api.example.com/sig-partial-a";
 		const idB = "https://api.example.com/sig-partial-b";
 		const { ctx, opts } = await bootProvider({
-			resources: [idA, idB],
+			resources: [
+				{
+					identifier: idA,
+					signingAlgorithm: "EdDSA",
+					signingKeyId: "kid-only-a",
+				},
+				idB,
+			],
 		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idA }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: "kid-only-a" },
-		});
-		// idB stays at default (signingAlgorithm: null, signingKeyId: null)
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: [idA, idB],
 			clientId: "client-x",
@@ -469,17 +426,10 @@ describe("resolveResourcePolicy — entity path", () => {
 		const idA = "https://api.example.com/sig-kid-conflict-a";
 		const idB = "https://api.example.com/sig-kid-conflict-b";
 		const { ctx, opts } = await bootProvider({
-			resources: [idA, idB],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idA }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: "kid-a" },
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idB }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: "kid-b" },
+			resources: [
+				{ identifier: idA, signingAlgorithm: "EdDSA", signingKeyId: "kid-a" },
+				{ identifier: idB, signingAlgorithm: "EdDSA", signingKeyId: "kid-b" },
+			],
 		});
 		await expect(
 			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
@@ -499,17 +449,18 @@ describe("resolveResourcePolicy — entity path", () => {
 		const idA = "https://api.example.com/sig-alg-conflict-a";
 		const idB = "https://api.example.com/sig-alg-conflict-b";
 		const { ctx, opts } = await bootProvider({
-			resources: [idA, idB],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idA }],
-			update: { signingAlgorithm: "EdDSA", signingKeyId: "kid-shared" },
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idB }],
-			update: { signingAlgorithm: "ES256", signingKeyId: "kid-shared" },
+			resources: [
+				{
+					identifier: idA,
+					signingAlgorithm: "EdDSA",
+					signingKeyId: "kid-shared",
+				},
+				{
+					identifier: idB,
+					signingAlgorithm: "ES256",
+					signingKeyId: "kid-shared",
+				},
+			],
 		});
 		await expect(
 			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
@@ -529,17 +480,16 @@ describe("resolveResourcePolicy — entity path", () => {
 		const idA = "https://api.example.com/claims-a";
 		const idB = "https://api.example.com/claims-b";
 		const { ctx, opts } = await bootProvider({
-			resources: [idA, idB],
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idA }],
-			update: { customClaims: { dept: "finance", iss: "evil-A" } },
-		});
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: idB }],
-			update: { customClaims: { dept: "ops", region: "us" } },
+			resources: [
+				{
+					identifier: idA,
+					customClaims: { dept: "finance", iss: "evil-A" },
+				},
+				{
+					identifier: idB,
+					customClaims: { dept: "ops", region: "us" },
+				},
+			],
 		});
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: [idA, idB],
@@ -577,10 +527,12 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 
 	const seedClientLink = async (
 		ctx: Awaited<ReturnType<typeof bootProvider>>["ctx"],
+		opts: OAuthOptions<Scope[]>,
 		clientId: string,
 		resourceId: string,
 	) => {
 		await seedClient(ctx, clientId);
+		await ensureResourceRow(fakeEndpointCtx(ctx), opts, resourceId);
 		await ctx.adapter.create<Omit<OAuthClientResource, never>>({
 			model: "oauthClientResource",
 			data: {
@@ -614,7 +566,7 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 			resources: [id],
 			enforcePerClientResources: true,
 		});
-		await seedClientLink(ctx, "client-linked", id);
+		await seedClientLink(ctx, opts, "client-linked", id);
 		const policy = await resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
 			resource: id,
 			clientId: "client-linked",
@@ -642,7 +594,7 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 				updatedAt: new Date(),
 			},
 		});
-		await seedClientLink(ctx, "legacy-client", identifier);
+		await seedClientLink(ctx, opts, "legacy-client", identifier);
 
 		await expect(
 			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {
@@ -677,7 +629,7 @@ describe("resolveResourcePolicy — enforcePerClientResources", () => {
 				updatedAt: new Date(),
 			},
 		});
-		await seedClientLink(ctx, "null-version-client", identifier);
+		await seedClientLink(ctx, opts, "null-version-client", identifier);
 
 		await expect(
 			resolveResourcePolicy(fakeEndpointCtx(ctx), opts, {

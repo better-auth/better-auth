@@ -8,24 +8,24 @@ import { jwt } from "better-auth/plugins/jwt";
 
 const resource = "https://api.example.com";
 let stallURL = "";
-let holdSeed = false;
+let holdResourceQuery = false;
 
 /** Holds the next `oauthResource` query on a fetch to the test's stall server. */
-function heldSeedDatabase(database: D1Database): D1Database {
+function heldResourceDatabase(database: D1Database): D1Database {
 	function statement(
 		prepared: D1PreparedStatement,
-		seedQuery: boolean,
+		resourceQuery: boolean,
 	): D1PreparedStatement {
 		return new Proxy(prepared, {
 			get(target, property) {
 				if (property === "bind") {
 					return (...values: unknown[]) =>
-						statement(target.bind(...values), seedQuery);
+						statement(target.bind(...values), resourceQuery);
 				}
 				if (property === "all") {
 					return async <T>() => {
-						if (seedQuery && holdSeed) {
-							holdSeed = false;
+						if (resourceQuery && holdResourceQuery) {
+							holdResourceQuery = false;
 							await (await fetch(`${stallURL}/seed`)).text();
 						}
 						return target.all<T>();
@@ -51,7 +51,7 @@ function heldSeedDatabase(database: D1Database): D1Database {
 const options = {
 	baseURL: "http://localhost:8787",
 	secret: "plugin-retry-test-secret-at-least-32-characters",
-	database: heldSeedDatabase(env.DB),
+	database: heldResourceDatabase(env.DB),
 	advanced: { database: { validateSchema: false } },
 	plugins: [
 		genericOAuth({
@@ -84,8 +84,9 @@ const options = {
 	],
 } satisfies BetterAuthOptions;
 
-// Module scope, where I/O throws: startup discovery and seeding fail, so both
-// are retried by later requests.
+// Module scope, where I/O throws: genericOAuth startup discovery fails and is
+// retried on later requests, while oauthProvider does no database I/O at init
+// and creates a placeholder row on demand without an in-process lock.
 const auth = betterAuth(options);
 
 const operations = {
@@ -116,8 +117,8 @@ export default {
 		}
 		const operation = operations[op];
 		if (url.pathname === "/start") {
-			// Respond once the stall server holds this retry's I/O, so this request ends first.
-			holdSeed = op === "seed";
+			// Respond once the stall server holds this request's I/O, so this request ends first.
+			holdResourceQuery = op === "seed";
 			void operation().catch(() => {});
 			await fetch(`${stallURL}/held?path=/${op}`);
 			return new Response(null, { status: 204 });

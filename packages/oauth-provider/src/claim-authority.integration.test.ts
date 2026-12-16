@@ -9,7 +9,6 @@
  * JWT path covers the same `isIntrospectionAuthorized` gate at mint-aware
  * verification.
  */
-import type { AuthContext } from "@better-auth/core";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import { createAuthorizationURL } from "better-auth/oauth2";
@@ -18,7 +17,6 @@ import { getTestInstance } from "better-auth/test";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
-import { resetSeedStateForTests, seedResourcesOnce } from "./resources";
 import type { OAuthClaimExtensionInput, OAuthOptions, Scope } from "./types";
 import type { OAuthClient } from "./types/oauth";
 
@@ -42,8 +40,6 @@ async function bootHarness(
 	config: Partial<OAuthOptions<Scope[]>> = {},
 	scopes: string[] = ["openid", "profile", "email", "offline_access"],
 ) {
-	resetSeedStateForTests();
-
 	const opts = {
 		loginPage: "/login",
 		consentPage: "/consent",
@@ -61,8 +57,6 @@ async function bootHarness(
 				: [jwt({ jwt: { issuer: authServerBaseUrl } })]),
 		],
 	});
-	const seedCtx = await auth.$context;
-	await seedResourcesOnce(seedCtx as unknown as AuthContext, opts);
 
 	const { headers, user } = await signInWithTestUser();
 	const client = createAuthClient({
@@ -163,14 +157,9 @@ async function bootHarness(
 		);
 
 	const linkClientToResource = async (clientId: string, resourceId: string) => {
-		const ctx = await auth.$context;
-		await ctx.adapter.create({
-			model: "oauthClientResource",
-			data: {
-				clientId,
-				resourceId,
-				createdAt: new Date(),
-			} as never,
+		await auth.api.adminLinkClientResource({
+			params: { identifier: resourceId, client_id: clientId },
+			headers,
 		});
 	};
 
@@ -339,15 +328,14 @@ describe("introspection authorization (#8267)", async () => {
 });
 
 describe("opaque introspection — resource lifecycle", async () => {
-	// Deleting a resource row revokes outstanding opaque tokens bound to it
-	// (mirrors the JWT delete contract); disabling a row blocks new issuance but
+	// Deleting a stored resource row revokes outstanding opaque tokens bound to it
+	// (mirrors the JWT delete contract); disabling a resource blocks new issuance but
 	// keeps existing tokens, and their claims, valid until expiry.
 	const deletedResource = "https://api.example.com/lifecycle-deleted";
 	const disabledResource = "https://api.example.com/lifecycle-disabled";
 	const harness = await bootHarness({
 		disableJwtPlugin: true,
 		resources: [
-			{ identifier: deletedResource, customClaims: { dept: "ops" } },
 			{ identifier: disabledResource, customClaims: { dept: "sec" } },
 		],
 	});
@@ -355,6 +343,10 @@ describe("opaque introspection — resource lifecycle", async () => {
 
 	beforeAll(async () => {
 		oauthClient = await harness.registerClient();
+		await harness.auth.api.adminCreateOAuthResource({
+			body: { identifier: deletedResource, customClaims: { dept: "ops" } },
+			headers: harness.headers,
+		});
 	});
 
 	it("reports inactive once the bound resource row is deleted", async () => {
@@ -369,10 +361,9 @@ describe("opaque introspection — resource lifecycle", async () => {
 		expect(before.data?.active).toBe(true);
 		expect(before.data?.dept).toBe("ops");
 
-		const ctx = await harness.auth.$context;
-		await ctx.adapter.delete({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: deletedResource }],
+		await harness.auth.api.adminDeleteOAuthResource({
+			params: { identifier: deletedResource },
+			headers: harness.headers,
 		});
 
 		const after = await harness.introspect({
@@ -387,11 +378,10 @@ describe("opaque introspection — resource lifecycle", async () => {
 		const token = await harness.mintToken(oauthClient, {
 			resource: disabledResource,
 		});
-		const ctx = await harness.auth.$context;
-		await ctx.adapter.update({
-			model: "oauthResource",
-			where: [{ field: "identifier", value: disabledResource }],
-			update: { disabled: true },
+		await harness.auth.api.adminUpdateOAuthResource({
+			params: { identifier: disabledResource },
+			body: { disabled: true },
+			headers: harness.headers,
 		});
 
 		const introspection = await harness.introspect({

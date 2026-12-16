@@ -2784,12 +2784,11 @@ describe("oauth token - refresh_token", async () => {
 			it("refuses a refresh whose resource policy drops offline_access once the session ended, keeping the presented token", async () => {
 				const { sessionId, tokens } = await signInAndAuthorize();
 				await expireSession(sessionId);
-				const context = await authorizationServer.$context;
 				const setAllowedScopes = (allowedScopes: string[] | null) =>
-					context.adapter.update({
-						model: "oauthResource",
-						where: [{ field: "identifier", value: validResource }],
-						update: { allowedScopes },
+					authorizationServer.api.adminUpdateOAuthResource({
+						params: { identifier: validResource },
+						body: { allowedScopes },
+						headers,
 					});
 
 				await setAllowedScopes(["openid", "profile"]);
