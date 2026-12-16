@@ -1345,9 +1345,6 @@ describe("reset password onPasswordReset callback", async () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/plugins/phone-number#sendotp
- */
 describe("phone verification without OTP delivery configured", () => {
 	// @ts-expect-error Model configuration supplied by an untyped caller.
 	const plugin = phoneNumber({ requireVerification: true });
@@ -1461,9 +1458,6 @@ describe("phone number verification requirement", async () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/plugins/phone-number#verify-phone-number
- */
 describe("phone proof requires ownership of an unverified account", () => {
 	let otp = "";
 	let resetOtp = "";
@@ -1703,9 +1697,6 @@ describe("phone proof requires ownership of an unverified account", () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/plugins/phone-number#requireverification
- */
 describe("sessionless phone verification after a correct password", () => {
 	let otp = "";
 	const setup = async () => {
@@ -1815,9 +1806,6 @@ describe("sessionless phone verification after a correct password", () => {
 	});
 });
 
-/**
- * @see https://www.better-auth.com/docs/plugins/phone-number#verifyotp
- */
 describe("phone verification with a custom OTP provider", () => {
 	const callbackOnVerification = vi.fn();
 	const setup = async () => {
