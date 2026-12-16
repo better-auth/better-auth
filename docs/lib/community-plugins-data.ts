@@ -649,4 +649,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/rolebook-authz.png",
 		},
 	},
+	{
+		name: "Ripvex",
+		url: "https://www.ripvex.com/docs/integrations/better-auth",
+		description:
+			"Checks a consented web session after email and password signup so your app can review trial eligibility before granting credits. Requires automatic sign-in.",
+		author: {
+			name: "Ripvex",
+			github: "omair445",
+			avatar: "https://github.com/omair445.png",
+		},
+	},
 ];
