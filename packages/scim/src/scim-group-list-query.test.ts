@@ -160,8 +160,8 @@ describe("SCIM Group collection queries", () => {
 		);
 
 		await expect(auth.api.listSCIMGroups({ headers })).rejects.toMatchObject({
-			statusCode: 500,
-			body: expect.objectContaining({ status: "500" }),
+			statusCode: 413,
+			body: expect.objectContaining({ status: "413" }),
 		});
 	});
 });

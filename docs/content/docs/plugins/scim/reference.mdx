@@ -17,6 +17,7 @@ This reference describes the SCIM operations and configuration supported by `@be
 | `identity`           | `SCIMIdentity`                     | Optional. Links existing users and applies global lifecycle state.                                                                                  |
 | `projection`         | `SCIMProjection`                   | Optional. Maps Groups to roles and applies application access state.                                                                                |
 | `compatibility`      | `SCIMCompatibilityOptions`         | Optional. Enables narrow, provider-specific HTTP ingress shapes.                                                                                    |
+| `groups`             | `SCIMGroupsOptions`                | Optional. Limits how many unique members a Group may contain. Defaults to 1,000.                                                                    |
 
 ### Connection options
 
@@ -27,6 +28,29 @@ This reference describes the SCIM operations and configuration supported by `@be
 | `provisioningDomainId` | `string`                                 | Optional application boundary. It must be trimmed, nonempty, and no longer than 255 characters. It defaults to the connection ID and may be shared by several connections. |
 
 A connection owns its Users, Groups, and memberships. Changing `provisioningDomainId` after the connection first authenticates returns `409 Conflict`.
+
+### Group options
+
+| Option       | Type             | Description                                                                              |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------- |
+| `maxMembers` | `number \| null` | Maximum unique User members in one Group. Defaults to `1000`. `null` disables the limit. |
+
+A Group may contain up to `groups.maxMembers` unique members. Exceeding the limit returns `413 Payload Too Large` and leaves the Group unchanged.
+
+Raise the value when your directory Groups are larger. Group responses include the full `members` array unless the request omits it with `attributes` or `excludedAttributes`.
+
+```ts title="auth.ts"
+scim({
+  connections,
+  groups: {
+    maxMembers: 5_000,
+  },
+});
+```
+
+<Callout type="warn">
+  `maxMembers: null` lets the provisioning client send and receive Groups of any size in one request. Prefer a finite limit. A list page can include up to 100 Groups, each with its full `members` array.
+</Callout>
 
 ### Bearer credential options
 
@@ -305,7 +329,7 @@ PATCH accepts standard Enterprise paths such as `urn:ietf:params:scim:schemas:ex
 
 `displayName` is required and unique case-insensitively within the connection. `externalId` is optional and unique exactly as supplied.
 
-Each `members[].value` must contain a SCIM User ID from the same connection. Members may be direct Users only. When `type` is present, it must equal `User` case-insensitively. Duplicate references are collapsed, and a Group may contain up to 1,000 unique members.
+Each `members[].value` must contain a SCIM User ID from the same connection. Members may be direct Users only. When `type` is present, it must equal `User` case-insensitively. Duplicate references are collapsed. A Group may contain up to `groups.maxMembers` unique members, which defaults to 1,000. Exceeding the limit returns `413`. See [Group options](/docs/plugins/scim/reference#group-options).
 
 ## Discovery
 
