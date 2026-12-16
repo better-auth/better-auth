@@ -1,4 +1,5 @@
 name: npm dist-tag
+run-name: npm dist-tag ${{ inputs.tag }} to ${{ inputs.version }}
 
 on:
   workflow_dispatch:
@@ -8,35 +9,31 @@ on:
         required: true
         type: string
       tag:
-        description: 'latest, release-<major>.<minor>, or a lowercase channel word (e.g., beta)'
+        description: 'npm dist-tag to apply (e.g., latest)'
         required: true
         type: string
-      dry_run:
-        description: 'Show the change without writing it'
-        required: true
-        type: boolean
-        default: true
-      allow_downgrade:
-        description: 'Allow latest to move to a lower version (rollback)'
-        required: true
-        type: boolean
-        default: false
+        default: 'latest'
 
 permissions: {}
 
 jobs:
-  validate:
+  dist-tag:
     if: github.repository == 'better-auth/better-auth'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The trusted publisher on npm matches this workflow file and environment.
+    environment: npm-dist-tag
+    concurrency:
+      group: npm-dist-tag
+      cancel-in-progress: false
+      queue: max
     permissions:
       actions: read
       contents: read
-    outputs:
-      packages: ${{ steps.release.outputs.packages }}
+      id-token: write
     steps:
-      # GitHub creates a missing environment without protection rules, and the
-      # trusted publisher on npm matches only the environment name.
+      # GitHub creates a missing environment without protection rules, so the
+      # approval this job waited for may not have come from another person.
       - name: Check environment
         run: |
           set -euo pipefail
@@ -46,39 +43,35 @@ jobs:
             exit 1
           fi
 
-          if ! jq -e 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)' <<< "$environment" > /dev/null; then
-            echo "::error::The npm-dist-tag environment must require reviewers."
+          if ! jq -e 'any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)' <<< "$environment" > /dev/null; then
+            echo "::error::The npm-dist-tag environment must require reviewers and prevent self-review."
             exit 1
           fi
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - name: Check release
-        id: release
+      # Bundles npm 11.21.3. Trusted publishing covers dist-tag from npm 11.21.0.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Add dist-tag
         run: |
           set -euo pipefail
 
-          # The environment branch policy is the boundary. This only catches mistakes.
-          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
-            echo "::error::Run this workflow from main."
-            exit 1
-          fi
-
-          # The version becomes part of a git ref below, so it must parse first.
           semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
           if [[ ! "$VERSION" =~ $semver ]]; then
-            echo "::error::Version must be an exact SemVer version without a leading v or build metadata."
+            echo "::error::Version must be an exact SemVer version, such as 1.7.30."
             exit 1
           fi
-          major="${BASH_REMATCH[1]}"
-          minor="${BASH_REMATCH[2]}"
           prerelease="${BASH_REMATCH[4]}"
 
-          # npm reads a tag that starts with - as an option, trims spaces, writes
-          # latest for an empty tag, and refuses tags that parse as semver ranges,
-          # such as x and vx.
-          if [[ ! "$TAG" =~ ^(release-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)|[a-uw-z][a-z]+)$ ]]; then
-            echo "::error::Tag must be latest, release-<major>.<minor>, or a lowercase channel word that does not start with v."
+          # npm reads an argument that starts with - as an option, trims the tag,
+          # and writes latest when the tag is empty.
+          if [[ ! "$TAG" =~ ^[a-z][a-z0-9.-]*$ ]]; then
+            echo "::error::Tag must start with a lowercase letter and contain only lowercase letters, digits, dots and dashes."
             exit 1
           fi
 
@@ -87,82 +80,17 @@ jobs:
             exit 1
           fi
 
-          if [[ "$TAG" == release-* && ( "$TAG" != "release-$major.$minor" || -n "$prerelease" ) ]]; then
-            echo "::error::$TAG must point at a stable ${TAG#release-}.x version."
+          if ! packages="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/.changeset/config.json?ref=refs/tags/v$VERSION" | jq -er '.fixed | select(length == 1) | .[0][]')"; then
+            echo "::error::Cannot read one fixed group from .changeset/config.json at v$VERSION."
             exit 1
           fi
 
-          if ! config="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/.changeset/config.json?ref=refs/tags/v$VERSION")"; then
-            echo "::error::Tag v$VERSION or its .changeset/config.json does not exist."
-            exit 1
-          fi
-
-          package_name='^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$'
-          if ! packages="$(jq -ec --arg name "$package_name" '.fixed | select(length == 1) | .[0] | select(length > 0 and all(.[]; test($name)))' <<< "$config")"; then
-            echo "::error::.changeset/config.json at v$VERSION must have exactly one fixed group of package names."
-            exit 1
-          fi
-
-          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          # npm skips packages whose tag is already on the version, so running
+          # the job again finishes a move that stopped partway.
+          while IFS= read -r package <&3; do
+            npm dist-tag add -- "$package@$VERSION" "$TAG"
+          done 3<<< "$packages"
         env:
           VERSION: ${{ inputs.version }}
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
-
-      - name: Check registry
-        uses: $/.github/actions/check-npm-dist-tag
-        with:
-          packages: ${{ steps.release.outputs.packages }}
-          version: ${{ inputs.version }}
-          tag: ${{ inputs.tag }}
-          allow-downgrade: ${{ inputs.allow_downgrade }}
-
-  dist-tag:
-    needs: validate
-    # A dry run ends at the plan, before approval and before any OIDC token exists.
-    if: inputs.dry_run == false
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment: npm-dist-tag
-    # Writes never overlap. Dry runs stop before this job and are not queued.
-    concurrency:
-      group: npm-dist-tag
-      cancel-in-progress: false
-      queue: max
-    permissions:
-      id-token: write
-    steps:
-      # Bundles npm 11.21.3. Trusted publishing covers dist-tag from npm 11.21.0.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 26.15.0
-          registry-url: 'https://registry.npmjs.org'
-          package-manager-cache: false
-
-      # Approval and re-runs come after the plan, so the registry is read again
-      # right before writing. Packages already on the version are skipped.
-      - name: Check registry
-        id: registry
-        uses: $/.github/actions/check-npm-dist-tag
-        with:
-          packages: ${{ needs.validate.outputs.packages }}
-          version: ${{ inputs.version }}
-          tag: ${{ inputs.tag }}
-          allow-downgrade: ${{ inputs.allow_downgrade }}
-
-      - name: Add dist-tag
-        if: steps.registry.outputs.moves != '[]'
-        run: |
-          set -euo pipefail
-
-          names="$(jq -er '.[]' <<< "$MOVES")"
-          while IFS= read -r name <&3; do
-            if ! npm dist-tag add -- "$name@$VERSION" "$TAG"; then
-              echo "::error::Moving $TAG failed for $name. Re-run this job: packages already on $VERSION are skipped."
-              exit 1
-            fi
-          done 3<<< "$names"
-        env:
-          MOVES: ${{ steps.registry.outputs.moves }}
-          VERSION: ${{ inputs.version }}
-          TAG: ${{ inputs.tag }}
