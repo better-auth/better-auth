@@ -298,8 +298,31 @@ export interface SCIMTransactionContext {
 	database: DBTransactionAdapter;
 }
 
+type SCIMIdentityReconcile = {
+	/**
+	 * Reconciles global enabled or disabled state inside the SCIM transaction.
+	 * Implementations must be idempotent and must use the supplied transaction
+	 * for database writes.
+	 */
+	reconcileUser?(
+		input: SCIMIdentityState,
+		context: SCIMTransactionContext,
+	): void | Promise<void>;
+	/**
+	 * Reconciles global enabled or disabled state for every user in one work
+	 * chunk. When present, this callback is used instead of `reconcileUser`,
+	 * including chunks of length 1. Implementations must be idempotent and must
+	 * use the supplied transaction for database writes. Throwing fails the
+	 * entire chunk and rolls back the SCIM transaction.
+	 */
+	reconcileUserBatch?(
+		states: readonly SCIMIdentityState[],
+		context: SCIMTransactionContext,
+	): void | Promise<void>;
+};
+
 /** Explicit identity linking and application lifecycle reconciliation. */
-export interface SCIMIdentity {
+export interface SCIMIdentity extends SCIMIdentityReconcile {
 	/**
 	 * Resolves a stable application-owned mapping. Returning `link` must not be
 	 * based on an unverified email match.
@@ -308,11 +331,6 @@ export interface SCIMIdentity {
 		input: SCIMIdentityResolutionInput,
 		context: SCIMIdentityResolutionContext,
 	): SCIMIdentityResolution | Promise<SCIMIdentityResolution>;
-	/** Reconciles global enabled or disabled state inside the SCIM transaction. */
-	reconcileUser?(
-		input: SCIMIdentityState,
-		context: SCIMTransactionContext,
-	): void | Promise<void>;
 }
 
 /** A SCIM Group used as an application authorization source. */
@@ -372,18 +390,49 @@ export interface SCIMRoleProjection {
 	): boolean | Promise<boolean>;
 }
 
-/** Maps canonical SCIM facts to an application's access model. */
-export interface SCIMProjection {
-	roles?: SCIMRoleProjection;
+type SCIMProjectionReconcile = {
 	/**
-	 * Reconciles the complete effective state. Implementations must be
-	 * idempotent and must use the supplied transaction for database writes.
+	 * Reconciles the complete effective state for one Better Auth user in one
+	 * provisioning domain. Implementations must be idempotent and must use the
+	 * supplied transaction for database writes.
 	 */
-	reconcileUser(
+	reconcileUser?(
 		input: SCIMProjectedUserState,
 		context: SCIMTransactionContext,
 	): void | Promise<void>;
-}
+	/**
+	 * Reconciles complete effective state for every user in one work chunk.
+	 * When present, this callback is used instead of `reconcileUser`, including
+	 * chunks of length 1. Implementations must be idempotent and must use the
+	 * supplied transaction for database writes. Throwing fails the entire chunk
+	 * and rolls back the SCIM transaction.
+	 */
+	reconcileUserBatch?(
+		states: readonly SCIMProjectedUserState[],
+		context: SCIMTransactionContext,
+	): void | Promise<void>;
+};
+
+/**
+ * Maps canonical SCIM facts to an application's access model.
+ *
+ * At least one of `reconcileUser` or `reconcileUserBatch` is required.
+ * `projection: { roles }` without a reconcile hook is invalid. When both
+ * callbacks are present, only `reconcileUserBatch` runs.
+ */
+export type SCIMProjection = {
+	roles?: SCIMRoleProjection;
+} & SCIMProjectionReconcile &
+	(
+		| {
+				reconcileUser: NonNullable<SCIMProjectionReconcile["reconcileUser"]>;
+		  }
+		| {
+				reconcileUserBatch: NonNullable<
+					SCIMProjectionReconcile["reconcileUserBatch"]
+				>;
+		  }
+	);
 
 /** Microsoft Entra provisioning client compatibility. */
 export interface SCIMMicrosoftEntraCompatibilityOptions {
