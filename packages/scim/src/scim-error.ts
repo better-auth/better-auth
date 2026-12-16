@@ -110,6 +110,11 @@ export const SCIMErrorOpenAPISchemas = {
 		description: "Conflict. A resource uniqueness constraint was violated.",
 		content: createSCIMOpenAPIContent(SCIMErrorOpenAPISchema),
 	},
+	"413": {
+		description:
+			"Payload Too Large. The Group members array exceeds groups.maxMembers.",
+		content: createSCIMOpenAPIContent(SCIMErrorOpenAPISchema),
+	},
 	"415": {
 		description: "Unsupported Media Type.",
 		content: createSCIMOpenAPIContent(SCIMErrorOpenAPISchema),

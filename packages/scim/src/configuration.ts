@@ -400,6 +400,17 @@ export interface SCIMCompatibilityOptions {
 	microsoftEntra?: SCIMMicrosoftEntraCompatibilityOptions;
 }
 
+/** Group resource limits. */
+export interface SCIMGroupsOptions {
+	/**
+	 * Maximum unique User members a Group may contain. Also the maximum
+	 * `members` array size accepted on create, replace, and PATCH. Defaults
+	 * to `1000`. `null` disables the count cap; GET and list still embed the
+	 * complete `members` array unless the client omits it.
+	 */
+	maxMembers?: number | null;
+}
+
 /** Configuration for the SCIM plugin. */
 export interface SCIMOptions {
 	/**
@@ -418,4 +429,6 @@ export interface SCIMOptions {
 	projection?: SCIMProjection;
 	/** Narrow ingress compatibility for documented provider request shapes. */
 	compatibility?: SCIMCompatibilityOptions;
+	/** Optional Group resource limits. */
+	groups?: SCIMGroupsOptions;
 }

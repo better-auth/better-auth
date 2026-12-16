@@ -22,6 +22,7 @@ import {
 	getSCIMSchemas,
 	getSCIMServiceProviderConfig,
 } from "./discovery";
+import { resolveSCIMMaxGroupMembers } from "./group-members";
 import {
 	canonicalizeSCIMGroupPatchValue,
 	createSCIMGroup,
@@ -123,6 +124,7 @@ declare module "@better-auth/core" {
 }
 
 function validateConnections(options: SCIMOptions): void {
+	resolveSCIMMaxGroupMembers(options.groups?.maxMembers);
 	const authenticationProvided = options.authentication !== undefined;
 	const managedConnectionsProvided = options.managedConnections !== undefined;
 	const hasBearerTokenVerifier =
@@ -252,6 +254,9 @@ function validateConnections(options: SCIMOptions): void {
  * provisioned identity as an authentication account.
  */
 function createSCIMPlugin(options: SCIMOptions) {
+	const maxGroupMembers = resolveSCIMMaxGroupMembers(
+		options.groups?.maxMembers,
+	);
 	const connectionMiddleware = createSCIMConnectionMiddleware(options);
 	const identity = createSCIMIdentityCoordinator(options);
 	const projection = createSCIMProjectionCoordinator(options);
@@ -405,12 +410,24 @@ function createSCIMPlugin(options: SCIMOptions) {
 				options,
 				projection,
 			),
-			createSCIMGroup: createSCIMGroup(connectionMiddleware, projection),
+			createSCIMGroup: createSCIMGroup(
+				connectionMiddleware,
+				projection,
+				maxGroupMembers,
+			),
 			deleteSCIMGroup: deleteSCIMGroup(connectionMiddleware, projection),
-			getSCIMGroup: getSCIMGroup(connectionMiddleware),
-			listSCIMGroups: listSCIMGroups(connectionMiddleware),
-			patchSCIMGroup: patchSCIMGroup(connectionMiddleware, projection),
-			replaceSCIMGroup: replaceSCIMGroup(connectionMiddleware, projection),
+			getSCIMGroup: getSCIMGroup(connectionMiddleware, maxGroupMembers),
+			listSCIMGroups: listSCIMGroups(connectionMiddleware, maxGroupMembers),
+			patchSCIMGroup: patchSCIMGroup(
+				connectionMiddleware,
+				projection,
+				maxGroupMembers,
+			),
+			replaceSCIMGroup: replaceSCIMGroup(
+				connectionMiddleware,
+				projection,
+				maxGroupMembers,
+			),
 			createSCIMUser: createSCIMUser(
 				connectionMiddleware,
 				identity,
@@ -932,6 +949,7 @@ export type {
 	SCIMEmail,
 	SCIMEnterpriseUser,
 	SCIMGroupAuthorizationSource,
+	SCIMGroupsOptions,
 	SCIMIdentity,
 	SCIMIdentityResolution,
 	SCIMIdentityResolutionContext,

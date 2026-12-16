@@ -143,7 +143,7 @@ function createCardinalityRaceAdapter(
 	};
 }
 
-function createFixture() {
+function createFixture(groups?: { maxMembers?: number | null }) {
 	const data = {
 		user: [] as User[],
 		session: [] as { id: string }[],
@@ -174,6 +174,7 @@ function createFixture() {
 						],
 					},
 				],
+				...(groups ? { groups } : {}),
 			}),
 		],
 	});
@@ -228,13 +229,16 @@ async function createGroupWithPersistedMembers(
 	return group;
 }
 
-function expectCardinalityError(error: unknown, expectSCIMType = true) {
+function expectCardinalityError(error: unknown) {
 	expect(error).toMatchObject({
-		statusCode: 400,
+		statusCode: 413,
 		body: expect.objectContaining({
-			status: "400",
-			...(expectSCIMType ? { scimType: "invalidValue" } : {}),
+			status: "413",
+			detail: expect.stringMatching(/cannot contain more than \d+ members/),
 		}),
+	});
+	expect(error).not.toMatchObject({
+		body: expect.objectContaining({ scimType: expect.anything() }),
 	});
 }
 
@@ -253,7 +257,7 @@ describe("SCIM Group direct-member cardinality", () => {
 			});
 			throw new Error("Expected Group creation to fail");
 		} catch (error) {
-			expectCardinalityError(error, false);
+			expectCardinalityError(error);
 		}
 
 		expect(data.scimGroup).toEqual([]);
@@ -287,7 +291,7 @@ describe("SCIM Group direct-member cardinality", () => {
 			});
 			throw new Error("Expected Group replacement to fail");
 		} catch (error) {
-			expectCardinalityError(error, false);
+			expectCardinalityError(error);
 		}
 
 		expect(data.scimGroup.find((row) => row.id === group.id)).toMatchObject({
@@ -368,9 +372,16 @@ describe("SCIM Group direct-member cardinality", () => {
 				headers,
 			}),
 		).rejects.toMatchObject({
-			statusCode: 500,
-			body: expect.objectContaining({ status: "500" }),
+			statusCode: 413,
+			body: expect.objectContaining({ status: "413" }),
 		});
+		await expect(
+			auth.api.getSCIMGroup({
+				params: { groupId: group.id },
+				query: { excludedAttributes: "members" },
+				headers,
+			}),
+		).resolves.toMatchObject({ id: group.id });
 	});
 
 	/**
@@ -497,10 +508,9 @@ describe("SCIM Group direct-member cardinality", () => {
 		expect(rejectedMutation).toMatchObject({
 			status: "rejected",
 			reason: {
-				statusCode: 400,
+				statusCode: 413,
 				body: expect.objectContaining({
-					status: "400",
-					scimType: "invalidValue",
+					status: "413",
 				}),
 			},
 		});
@@ -512,5 +522,118 @@ describe("SCIM Group direct-member cardinality", () => {
 		await expect(
 			auth.api.getSCIMGroup({ params: { groupId: group.id }, headers }),
 		).resolves.toMatchObject({ id: group.id });
+	});
+
+	it("rejects invalid groups.maxMembers at construction", () => {
+		const connections = [
+			{
+				id: "workforce",
+				credentials: [
+					{
+						type: "bearer" as const,
+						id: "test-scim-token",
+						token: "test-scim-token",
+					},
+				],
+			},
+		];
+		const expected =
+			"SCIM groups.maxMembers must be a positive integer or null.";
+
+		expect(() => scim({ connections, groups: { maxMembers: 0 } })).toThrow(
+			expected,
+		);
+		expect(() => scim({ connections, groups: { maxMembers: 1.5 } })).toThrow(
+			expected,
+		);
+		expect(() =>
+			scim({ connections, groups: { maxMembers: Number.POSITIVE_INFINITY } }),
+		).toThrow(expected);
+		expect(() =>
+			scim({ connections, groups: { maxMembers: null } }),
+		).not.toThrow();
+	});
+
+	it("honors a configured groups.maxMembers cap", async () => {
+		const { auth, data, headers } = createFixture({ maxMembers: 2 });
+		const first = await auth.api.createSCIMUser({
+			body: { schemas: [USER_SCHEMA], userName: "ada@example.com" },
+			headers,
+		});
+		const second = await auth.api.createSCIMUser({
+			body: { schemas: [USER_SCHEMA], userName: "grace@example.com" },
+			headers,
+		});
+		const third = await auth.api.createSCIMUser({
+			body: { schemas: [USER_SCHEMA], userName: "alan@example.com" },
+			headers,
+		});
+
+		await expect(
+			auth.api.createSCIMGroup({
+				body: {
+					schemas: [GROUP_SCHEMA],
+					displayName: "Engineering",
+					members: [
+						{ value: first.id },
+						{ value: second.id },
+						{ value: third.id },
+					],
+				},
+				headers,
+			}),
+		).rejects.toMatchObject({
+			statusCode: 413,
+			body: expect.objectContaining({
+				status: "413",
+				detail: "Groups cannot contain more than 2 members",
+			}),
+		});
+		expect(data.scimGroup).toEqual([]);
+
+		const group = await auth.api.createSCIMGroup({
+			body: {
+				schemas: [GROUP_SCHEMA],
+				displayName: "Engineering",
+				members: [{ value: first.id }, { value: second.id }],
+			},
+			headers,
+		});
+		expect(group.members).toHaveLength(2);
+	});
+
+	it("creates and returns Groups with more than 1000 members when maxMembers is null", async () => {
+		const fixture = createFixture({ maxMembers: null });
+		const { auth, data, headers } = fixture;
+		const members = Array.from(
+			{ length: SCIM_MAX_GROUP_MEMBERS + 1 },
+			(_, index) => ({
+				id: `member-${index}`,
+				connectionId: "workforce",
+				displayName: `member-${index}`,
+			}),
+		);
+		data.scimUser.push(...members);
+
+		const group = await auth.api.createSCIMGroup({
+			body: {
+				schemas: [GROUP_SCHEMA],
+				displayName: "Engineering",
+				members: members.map((member) => ({ value: member.id })),
+			},
+			headers,
+		});
+
+		expect(data.scimGroupMember).toHaveLength(SCIM_MAX_GROUP_MEMBERS + 1);
+		expect(group.members).toHaveLength(SCIM_MAX_GROUP_MEMBERS + 1);
+		await expect(
+			auth.api.getSCIMGroup({
+				params: { groupId: group.id },
+				headers,
+			}),
+		).resolves.toMatchObject({
+			id: group.id,
+			members: expect.objectContaining({ length: SCIM_MAX_GROUP_MEMBERS + 1 }),
+		});
 	});
 });
