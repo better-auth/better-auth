@@ -1619,3 +1619,168 @@ describe("configured resources in admin endpoints", () => {
 		expect(policyAfterHandover.effectiveScopes).toEqual(["read", "write"]);
 	});
 });
+
+describe("resource serverClientIds", () => {
+	const identifier = "https://api.example.com/served";
+
+	it("stores [] by default and updates through the admin endpoints", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		const created = (await instance.auth.api.adminCreateOAuthResource({
+			body: { identifier },
+			headers,
+		})) as OAuthResource;
+		expect(created.serverClientIds).toEqual([]);
+
+		const updated = (await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier },
+			body: { serverClientIds: ["rs-client"] },
+			headers,
+		})) as OAuthResource;
+		expect(updated.serverClientIds).toEqual(["rs-client"]);
+	});
+
+	it("reads serverClientIds from the resources option and rejects admin updates to it", async () => {
+		const instance = await boot({
+			resources: [{ identifier, serverClientIds: ["rs-client"] }],
+		});
+		const headers = await signedInHeaders(instance);
+		const fetched = (await instance.auth.api.adminGetOAuthResource({
+			params: { identifier },
+			headers,
+		})) as OAuthResource;
+		expect(fetched.serverClientIds).toEqual(["rs-client"]);
+
+		await expect(
+			instance.auth.api.adminUpdateOAuthResource({
+				params: { identifier },
+				body: { serverClientIds: ["other-client"] },
+				headers,
+			}),
+		).rejects.toMatchObject({
+			status: "BAD_REQUEST",
+			body: expect.objectContaining({
+				error: "invalid_request",
+				error_description: expect.stringMatching(/serverClientIds/),
+			}),
+		});
+	});
+
+	it("is not changed by linking a client to the resource", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		await instance.ctx.adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId: "consumer-client",
+				redirectUris: ["https://example.com/callback"],
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			} as never,
+		});
+		await instance.auth.api.adminCreateOAuthResource({
+			body: { identifier },
+			headers,
+		});
+		await instance.auth.api.adminLinkClientResource({
+			params: { identifier, client_id: "consumer-client" },
+			headers,
+		});
+		const fetched = (await instance.auth.api.adminGetOAuthResource({
+			params: { identifier },
+			headers,
+		})) as OAuthResource;
+		expect(fetched.serverClientIds).toEqual([]);
+	});
+
+	it("stores policyVersion 2 and keeps scopes unrestricted when created with serverClientIds and no allowedScopes", async () => {
+		const instance = await boot({
+			scopes: ["openid", "read", "write"],
+			clientPrivileges: () => true,
+		});
+		const headers = await signedInHeaders(instance);
+		await instance.auth.api.adminCreateOAuthResource({
+			body: { identifier, serverClientIds: ["rs-client"] },
+			headers,
+		});
+
+		const stored = await instance.ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+		});
+		expect(stored).toMatchObject({
+			identifier,
+			serverClientIds: ["rs-client"],
+			allowedScopes: [],
+			policyVersion: 2,
+		});
+
+		const caller = (await instance.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				grant_types: ["client_credentials"],
+				redirect_uris: ["https://app.example.com/cb"],
+				token_endpoint_auth_method: "client_secret_post",
+				scope: "read write",
+				client_credentials_scopes: ["read", "write"],
+				resources: [identifier],
+			},
+		})) as { client_id: string; client_secret: string };
+
+		const tokenRes = await instance.client.$fetch<{
+			access_token: string;
+			scope: string;
+		}>("/oauth2/token", {
+			method: "POST",
+			headers: {
+				accept: "application/json",
+				"content-type": "application/x-www-form-urlencoded",
+			},
+			body: new URLSearchParams({
+				grant_type: "client_credentials",
+				client_id: caller.client_id,
+				client_secret: caller.client_secret,
+				scope: "read write",
+				resource: identifier,
+			}).toString(),
+		});
+		expect(tokenRes.error).toBeNull();
+		expect(tokenRes.data?.scope).toBe("read write");
+	});
+
+	it("reads a legacy row without the column as [] and accepts it back through PATCH", async () => {
+		const instance = await boot();
+		const headers = await signedInHeaders(instance);
+		const ctx = await instance.auth.$context;
+		await ctx.adapter.create({
+			model: "oauthResource",
+			data: {
+				identifier,
+				name: "Legacy",
+				allowedScopes: [],
+				disabled: false,
+				policyVersion: 1,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+		const raw = await ctx.adapter.findOne<OAuthResource>({
+			model: "oauthResource",
+			where: [{ field: "identifier", value: identifier }],
+		});
+		expect(raw?.serverClientIds ?? null).toBeNull();
+
+		const fetched = (await instance.auth.api.adminGetOAuthResource({
+			params: { identifier },
+			headers,
+		})) as OAuthResource;
+		expect(fetched.serverClientIds).toEqual([]);
+
+		const updated = (await instance.auth.api.adminUpdateOAuthResource({
+			params: { identifier },
+			body: { serverClientIds: fetched.serverClientIds ?? undefined },
+			headers,
+		})) as OAuthResource;
+		expect(updated.serverClientIds).toEqual([]);
+	});
+});
