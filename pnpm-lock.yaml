@@ -1175,6 +1175,18 @@ importers:
       '@better-auth/api-key':
         specifier: workspace:*
         version: link:../../../../../packages/api-key
+      '@better-auth/cimd':
+        specifier: workspace:*
+        version: link:../../../../../packages/cimd
+      '@better-auth/electron':
+        specifier: workspace:*
+        version: link:../../../../../packages/electron
+      '@better-auth/expo':
+        specifier: workspace:*
+        version: link:../../../../../packages/expo
+      '@better-auth/mcp':
+        specifier: workspace:*
+        version: link:../../../../../packages/mcp
       '@better-auth/oauth-provider':
         specifier: workspace:*
         version: link:../../../../../packages/oauth-provider
@@ -1199,6 +1211,21 @@ importers:
 
   e2e/smoke/test/fixtures/tsconfig-exact-optional-property-types:
     dependencies:
+      '@better-auth/api-key':
+        specifier: workspace:*
+        version: link:../../../../../packages/api-key
+      '@better-auth/cimd':
+        specifier: workspace:*
+        version: link:../../../../../packages/cimd
+      '@better-auth/electron':
+        specifier: workspace:*
+        version: link:../../../../../packages/electron
+      '@better-auth/expo':
+        specifier: workspace:*
+        version: link:../../../../../packages/expo
+      '@better-auth/i18n':
+        specifier: workspace:*
+        version: link:../../../../../packages/i18n
       '@better-auth/mcp':
         specifier: workspace:*
         version: link:../../../../../packages/mcp
@@ -1214,18 +1241,60 @@ importers:
       '@better-auth/sso':
         specifier: workspace:*
         version: link:../../../../../packages/sso
+      '@better-auth/stripe':
+        specifier: workspace:*
+        version: link:../../../../../packages/stripe
       better-auth:
         specifier: workspace:*
         version: link:../../../../../packages/better-auth
+      stripe:
+        specifier: ^23.0.0
+        version: 23.0.0(@types/node@25.9.4)
 
   e2e/smoke/test/fixtures/tsconfig-isolated-module-bundler:
     dependencies:
+      '@better-auth/api-key':
+        specifier: workspace:*
+        version: link:../../../../../packages/api-key
+      '@better-auth/cimd':
+        specifier: workspace:*
+        version: link:../../../../../packages/cimd
+      '@better-auth/electron':
+        specifier: workspace:*
+        version: link:../../../../../packages/electron
+      '@better-auth/expo':
+        specifier: workspace:*
+        version: link:../../../../../packages/expo
+      '@better-auth/i18n':
+        specifier: workspace:*
+        version: link:../../../../../packages/i18n
+      '@better-auth/mcp':
+        specifier: workspace:*
+        version: link:../../../../../packages/mcp
+      '@better-auth/oauth-provider':
+        specifier: workspace:*
+        version: link:../../../../../packages/oauth-provider
+      '@better-auth/passkey':
+        specifier: workspace:*
+        version: link:../../../../../packages/passkey
+      '@better-auth/scim':
+        specifier: workspace:*
+        version: link:../../../../../packages/scim
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../../packages/sso
+      '@better-auth/stripe':
+        specifier: workspace:*
+        version: link:../../../../../packages/stripe
       better-auth:
         specifier: workspace:*
         version: link:../../../../../packages/better-auth
       better-auth-harmony:
         specifier: ^1.3.0
         version: 1.3.0(better-auth@packages+better-auth)
+      stripe:
+        specifier: ^23.0.0
+        version: 23.0.0(@types/node@25.9.4)
 
   e2e/smoke/test/fixtures/tsconfig-skip-lib-check-false:
     dependencies:
@@ -1235,12 +1304,45 @@ importers:
 
   e2e/smoke/test/fixtures/tsconfig-verbatim-module-syntax-node10:
     dependencies:
+      '@better-auth/api-key':
+        specifier: workspace:*
+        version: link:../../../../../packages/api-key
+      '@better-auth/cimd':
+        specifier: workspace:*
+        version: link:../../../../../packages/cimd
+      '@better-auth/electron':
+        specifier: workspace:*
+        version: link:../../../../../packages/electron
       '@better-auth/expo':
         specifier: workspace:*
         version: link:../../../../../packages/expo
+      '@better-auth/i18n':
+        specifier: workspace:*
+        version: link:../../../../../packages/i18n
+      '@better-auth/mcp':
+        specifier: workspace:*
+        version: link:../../../../../packages/mcp
+      '@better-auth/oauth-provider':
+        specifier: workspace:*
+        version: link:../../../../../packages/oauth-provider
+      '@better-auth/passkey':
+        specifier: workspace:*
+        version: link:../../../../../packages/passkey
+      '@better-auth/scim':
+        specifier: workspace:*
+        version: link:../../../../../packages/scim
+      '@better-auth/sso':
+        specifier: workspace:*
+        version: link:../../../../../packages/sso
+      '@better-auth/stripe':
+        specifier: workspace:*
+        version: link:../../../../../packages/stripe
       better-auth:
         specifier: workspace:*
         version: link:../../../../../packages/better-auth
+      stripe:
+        specifier: ^23.0.0
+        version: 23.0.0(@types/node@25.9.4)
 
   e2e/smoke/test/fixtures/vite:
     dependencies:
