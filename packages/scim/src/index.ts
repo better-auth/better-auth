@@ -971,4 +971,5 @@ export type {
 } from "./managed-connections";
 export { SCIM_MANAGED_CREATION_REQUEST_ID_CONFLICT } from "./managed-connections";
 export { SCIM_REQUIRES_NATIVE_TRANSACTIONS } from "./transaction";
+export type { SCIMDiscoveryAttribute } from "./user-schemas";
 export { acquireActiveSCIMUserLink };
