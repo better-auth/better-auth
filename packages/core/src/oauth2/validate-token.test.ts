@@ -2,7 +2,7 @@ import type { JWK } from "jose";
 import { CompactEncrypt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { validateToken } from "./validate-authorization-code";
-import { jwksCache, verifyJwsAccessToken } from "./verify";
+import { defaultJwksCache, verifyJwsAccessToken } from "./verify";
 
 describe("validateToken", () => {
 	const jwksEndpoint = "https://example.com/.well-known/jwks";
@@ -10,7 +10,7 @@ describe("validateToken", () => {
 
 	beforeEach(() => {
 		mockedFetch.mockReset();
-		jwksCache.clear();
+		defaultJwksCache.clear();
 		vi.stubGlobal("fetch", mockedFetch);
 	});
 

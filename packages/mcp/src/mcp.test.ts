@@ -1180,11 +1180,10 @@ describe("requireMcpAuth with the JWT plugin's jwks.remoteUrl", async () => {
 	const authorizationServer = "https://remote-keys-auth.example.test";
 	const baseURL = `${authorizationServer}/api/auth`;
 	const configuredIssuer = `${authorizationServer}/tenant/`;
-	const remoteUrl = "https://keys.remote-keys.example.test/jwks";
 	type TestInstance = { auth: Parameters<typeof requireMcpAuth>[0] };
 	const getContext = async (instance: TestInstance) =>
 		(await instance.auth.$context) as unknown as AuthContext;
-	const jwtPlugin = () =>
+	const jwtPlugin = (remoteUrl: string) =>
 		jwt({
 			jwt: { issuer: configuredIssuer },
 			jwks: { remoteUrl, keyPairConfig: { alg: "EdDSA" } },
@@ -1244,7 +1243,7 @@ describe("requireMcpAuth with the JWT plugin's jwks.remoteUrl", async () => {
 		const instance = await getTestInstance({
 			baseURL: authorizationServer,
 			advanced: { useSecureCookies: false },
-			plugins: [jwtPlugin()],
+			plugins: [jwtPlugin("https://keys.remote-keys.example.test/jwks/remote")],
 		});
 		const { headers } = await instance.signInWithTestUser();
 		await instance.auth.api.getToken({ headers });
@@ -1277,7 +1276,7 @@ describe("requireMcpAuth with the JWT plugin's jwks.remoteUrl", async () => {
 			baseURL: authorizationServer,
 			advanced: { useSecureCookies: false },
 			plugins: [
-				jwtPlugin(),
+				jwtPlugin("https://keys.remote-keys.example.test/jwks/provider"),
 				mcp({
 					loginPage: "/login",
 					consentPage: "/consent",
