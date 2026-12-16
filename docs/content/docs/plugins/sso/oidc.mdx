@@ -55,7 +55,7 @@ When the email claim is a list, Better Auth uses the first address. If your IdP 
 
 ### Prefer the ID token
 
-Some IdPs, such as Microsoft Entra ID, recommend reading claims from the ID token instead of calling UserInfo. To do that, set `preferIdToken: true`. When the token response includes an ID token, Better Auth validates it and maps claims from it without calling UserInfo, even when discovery stored a `userInfoEndpoint`. When the response has no ID token, Better Auth falls back to UserInfo.
+Some IdPs, such as Microsoft Entra ID, recommend reading claims from the ID token instead of calling UserInfo. To do that, set `preferIdToken: true`. When the token response includes an ID token, Better Auth validates it and maps claims from it without calling UserInfo, even when discovery stored a `userInfoEndpoint`. When the response has no ID token, Better Auth falls back to UserInfo. The ID token must contain the `mapping.email` claim (default `email`), because Better Auth does not fall back to UserInfo for it. Entra ID omits `email` from ID tokens unless you configure the optional claim, or you can set `mapping.email` to a claim that is present, such as `preferred_username`.
 
 ```ts title="register-entra-provider.ts"
 await authClient.sso.register({
