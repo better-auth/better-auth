@@ -58,6 +58,20 @@ const hooksSourceWeakMap = new WeakMap<
 	`user` | `plugin:${string}`
 >();
 
+const completedHandlerContexts = new WeakSet<object>();
+
+/**
+ * Reports whether the endpoint handler completed without throwing an
+ * `APIError` for the current dispatch context. Used by built-in after hooks
+ * that perform cleanup only when the handler ran, even if another after hook
+ * later replaces `ctx.context.returned`.
+ *
+ * @internal
+ */
+export function didEndpointHandlerComplete(context: object): boolean {
+	return completedHandlerContexts.has(context);
+}
+
 /**
  * Resolves the operation id used for spans, preferring an explicit
  * `operationId`, then the OpenAPI one, then the caller's `fallback` (the
@@ -157,6 +171,55 @@ function mergeAPIErrorHeaders(error: APIError): Headers | null {
 	return headers;
 }
 
+/**
+ * Tracks header sets already merged from an `APIError` during a dispatch so
+ * after hooks that rethrow `returned` or construct a replacement error reusing
+ * `returned.headers` (including `c.redirect()`, where `headers === ctxHeaders`)
+ * do not duplicate `Set-Cookie` headers.
+ */
+type MergedAPIErrorHeaderState = {
+	ctxHeaders: WeakSet<Headers>;
+	explicitErrorHeaders: WeakSet<HeadersInit>;
+};
+
+function recordMergedAPIErrorHeaders(
+	error: APIError,
+	state: MergedAPIErrorHeaderState,
+) {
+	const ctxHeaders = (
+		error as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+	)[kAPIErrorHeaderSymbol];
+	if (ctxHeaders) {
+		state.ctxHeaders.add(ctxHeaders);
+	}
+	if (error.headers) {
+		state.explicitErrorHeaders.add(error.headers);
+	}
+}
+
+function mergeUnseenAPIErrorHeaders(
+	target: InternalContext["context"],
+	error: APIError,
+	state: MergedAPIErrorHeaderState,
+) {
+	const ctxHeaders = (
+		error as APIError & { [kAPIErrorHeaderSymbol]?: Headers }
+	)[kAPIErrorHeaderSymbol];
+	if (ctxHeaders && !state.ctxHeaders.has(ctxHeaders)) {
+		state.ctxHeaders.add(ctxHeaders);
+		mergeResponseHeaders(target, ctxHeaders);
+	}
+	if (
+		error.headers &&
+		error.headers !== ctxHeaders &&
+		!state.explicitErrorHeaders.has(error.headers) &&
+		!(error.headers instanceof Headers && state.ctxHeaders.has(error.headers))
+	) {
+		state.explicitErrorHeaders.add(error.headers);
+		mergeResponseHeaders(target, new Headers(error.headers));
+	}
+}
+
 async function runBeforeHooks(
 	context: InternalContext,
 	hooks: Hook[],
@@ -247,6 +310,7 @@ async function runAfterHooks(
 	hooks: Hook[],
 	endpoint: Endpoint,
 	operationId: string,
+	mergedHeaderState: MergedAPIErrorHeaderState,
 ) {
 	const withSpan = createWithSpan(context.context.options);
 	for (const hook of hooks) {
@@ -268,9 +332,9 @@ async function runAfterHooks(
 				if (shouldPublishLog(context.context.logger.level, "debug")) {
 					e.stack = e.errorStack;
 				}
+				mergeUnseenAPIErrorHeaders(context.context, e, mergedHeaderState);
 				return {
 					response: e,
-					headers: mergeAPIErrorHeaders(e),
 				};
 			}
 			throw e;
@@ -381,69 +445,103 @@ export async function dispatchAuthEndpoint(
 		async () =>
 			runWithEndpointContext(internalContext, async () => {
 				const { beforeHooks, afterHooks } = getHooks(internalContext.context);
-				const before = await runBeforeHooks(
-					internalContext,
-					beforeHooks,
-					endpoint,
-					operationId,
-				);
-				if (
-					"context" in before &&
-					before.context &&
-					typeof before.context === "object"
-				) {
-					const { headers, ...rest } = before.context as { headers: Headers };
-					// Request-header overrides from the hook merge into the request
-					// headers; response headers are already accumulated separately.
-					if (headers) {
-						if (!internalContext.headers) {
-							internalContext.headers = new Headers();
-						}
-						const requestHeaders = internalContext.headers;
-						headers.forEach((value, key) => {
-							requestHeaders.set(key, value);
-						});
+				let beforeError: APIError | undefined;
+				let before: Awaited<ReturnType<typeof runBeforeHooks>> | undefined;
+				try {
+					before = await runBeforeHooks(
+						internalContext,
+						beforeHooks,
+						endpoint,
+						operationId,
+					);
+				} catch (e: unknown) {
+					if (isAPIError(e)) {
+						beforeError = e;
+					} else {
+						throw e;
 					}
-					internalContext = defuReplaceArrays(rest, internalContext);
-				} else if (before) {
-					// A before hook short-circuited. Serialize the response headers it
-					// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
-					const responseHeaders = internalContext.context.responseHeaders;
-					return shouldReturnResponse
-						? toResponse(before, { headers: responseHeaders })
-						: input.returnHeaders
-							? { headers: responseHeaders, response: before }
-							: before;
+				}
+				if (!beforeError && before) {
+					if (
+						"context" in before &&
+						before.context &&
+						typeof before.context === "object"
+					) {
+						const { headers, ...rest } = before.context as { headers: Headers };
+						// Request-header overrides from the hook merge into the request
+						// headers; response headers are already accumulated separately.
+						if (headers) {
+							if (!internalContext.headers) {
+								internalContext.headers = new Headers();
+							}
+							const requestHeaders = internalContext.headers;
+							headers.forEach((value, key) => {
+								requestHeaders.set(key, value);
+							});
+						}
+						internalContext = defuReplaceArrays(rest, internalContext);
+					} else {
+						// A before hook short-circuited. Serialize the response headers it
+						// accumulated (`c.setHeader` / `c.setCookie`), not the request headers.
+						const responseHeaders = internalContext.context.responseHeaders;
+						return shouldReturnResponse
+							? toResponse(before, { headers: responseHeaders })
+							: input.returnHeaders
+								? { headers: responseHeaders, response: before }
+								: before;
+					}
 				}
 
 				internalContext.asResponse = false;
 				internalContext.returnHeaders = true;
 				internalContext.returnStatus = true;
-				const result = (await runWithEndpointContext(internalContext, () =>
-					withSpan(
-						`handler ${route}`,
-						{
-							[ATTR_HTTP_ROUTE]: route,
-							[ATTR_OPERATION_ID]: operationId,
-						},
-						() => (endpoint as any)(internalContext as any),
-					),
-				).catch((e: unknown) => {
-					if (isAPIError(e)) {
-						return {
-							response: e,
-							status: e.statusCode,
-							headers: mergeAPIErrorHeaders(e),
-						};
-					}
-					throw e;
-				})) as
-					| Response
-					| { headers: Headers | null; response: any; status?: number };
+				const mergedHeaderState: MergedAPIErrorHeaderState = {
+					ctxHeaders: new WeakSet<Headers>(),
+					explicitErrorHeaders: new WeakSet<HeadersInit>(),
+				};
 
-				// A raw Response skips after hooks and post-processing.
-				if (result instanceof Response) {
-					return result;
+				let result:
+					| Response
+					| { headers: Headers | null; response: unknown; status?: number };
+				if (beforeError) {
+					recordMergedAPIErrorHeaders(beforeError, mergedHeaderState);
+					result = {
+						response: beforeError,
+						status: beforeError.statusCode,
+						headers: mergeAPIErrorHeaders(beforeError),
+					};
+				} else {
+					result = (await runWithEndpointContext(internalContext, () =>
+						withSpan(
+							`handler ${route}`,
+							{
+								[ATTR_HTTP_ROUTE]: route,
+								[ATTR_OPERATION_ID]: operationId,
+							},
+							() => (endpoint as any)(internalContext as any),
+						),
+					).catch((e: unknown) => {
+						if (isAPIError(e)) {
+							recordMergedAPIErrorHeaders(e, mergedHeaderState);
+							return {
+								response: e,
+								status: e.statusCode,
+								headers: mergeAPIErrorHeaders(e),
+							};
+						}
+						throw e;
+					})) as
+						| Response
+						| { headers: Headers | null; response: unknown; status?: number };
+
+					// A raw Response skips after hooks and post-processing.
+					if (result instanceof Response) {
+						return result;
+					}
+
+					if (!isAPIError(result.response)) {
+						completedHandlerContexts.add(internalContext.context);
+					}
 				}
 
 				internalContext.context.returned = result.response;
@@ -455,6 +553,7 @@ export async function dispatchAuthEndpoint(
 					afterHooks,
 					endpoint,
 					operationId,
+					mergedHeaderState,
 				);
 				if (after.response !== undefined) {
 					result.response = after.response;

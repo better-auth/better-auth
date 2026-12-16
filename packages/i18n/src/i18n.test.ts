@@ -1,3 +1,5 @@
+import { isAPIError } from "better-auth/api";
+import { username } from "better-auth/plugins";
 import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
 import { i18n } from ".";
@@ -470,6 +472,102 @@ describe("i18n plugin", async () => {
 					).toBeGreaterThan(0);
 				}
 			}
+		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13263
+	 */
+	describe("before hook error translation", () => {
+		it("should translate errors thrown from plugin before hooks on HTTP requests and auth.api calls", async () => {
+			const { auth: authWithUsername } = await getTestInstance({
+				plugins: [
+					username(),
+					i18n({
+						defaultLocale: "en",
+						detection: ["header"],
+						translations: {
+							de: {
+								USERNAME_IS_ALREADY_TAKEN: "[de] Username is already taken",
+							},
+						},
+					}),
+				],
+			});
+
+			await authWithUsername.api.signUpEmail({
+				body: {
+					email: "user1@example.com",
+					password: "password123",
+					name: "User 1",
+					username: "takenuser",
+				},
+			});
+
+			const httpResponse = await authWithUsername.handler(
+				new Request("http://localhost:3000/api/auth/sign-up/email", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"accept-language": "de",
+						origin: "http://localhost:3000",
+					},
+					body: JSON.stringify({
+						email: "user2@example.com",
+						password: "password123",
+						name: "User 2",
+						username: "takenuser",
+					}),
+				}),
+			);
+			expect(httpResponse.status).toBe(400);
+			expect(await httpResponse.json()).toEqual({
+				code: "USERNAME_IS_ALREADY_TAKEN",
+				message: "[de] Username is already taken",
+				originalMessage: "Username is already taken. Please try another.",
+			});
+
+			const apiResponse = await authWithUsername.api.signUpEmail({
+				body: {
+					email: "user3@example.com",
+					password: "password123",
+					name: "User 3",
+					username: "takenuser",
+				},
+				headers: {
+					"Accept-Language": "de",
+				},
+				asResponse: true,
+			});
+			expect(apiResponse.status).toBe(400);
+			expect(await apiResponse.json()).toEqual({
+				code: "USERNAME_IS_ALREADY_TAKEN",
+				message: "[de] Username is already taken",
+				originalMessage: "Username is already taken. Please try another.",
+			});
+
+			let caught: unknown;
+			try {
+				await authWithUsername.api.signUpEmail({
+					body: {
+						email: "user4@example.com",
+						password: "password123",
+						name: "User 4",
+						username: "takenuser",
+					},
+					headers: {
+						"Accept-Language": "de",
+					},
+				});
+			} catch (e) {
+				caught = e;
+			}
+			expect(isAPIError(caught)).toBe(true);
+			expect((caught as { body?: unknown }).body).toEqual({
+				code: "USERNAME_IS_ALREADY_TAKEN",
+				message: "[de] Username is already taken",
+				originalMessage: "Username is already taken. Please try another.",
+			});
 		});
 	});
 });
