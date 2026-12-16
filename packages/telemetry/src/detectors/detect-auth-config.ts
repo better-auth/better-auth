@@ -126,7 +126,12 @@ export async function getTelemetryAuthConfig(
 				generateId: options.advanced?.database?.generateId,
 				defaultFindManyLimit: options.advanced?.database?.defaultFindManyLimit,
 			},
-			useSecureCookies: options.advanced?.useSecureCookies,
+			useSecureCookies:
+				typeof options.advanced?.useSecureCookies === "boolean"
+					? options.advanced.useSecureCookies
+					: options.advanced?.useSecureCookies === undefined
+						? undefined
+						: "dynamic",
 			ipAddress: {
 				disableIpTracking: options.advanced?.ipAddress?.disableIpTracking,
 				ipAddressHeaders: options.advanced?.ipAddress?.ipAddressHeaders,
