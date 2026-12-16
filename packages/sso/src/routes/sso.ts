@@ -661,7 +661,7 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 			// so the row this request inserted is removed by its id. A known veto
 			// removes it directly. After any other failure, the provider stays only
 			// when this request's token is stored, because an after hook can throw
-			// once both records exist (inside the write, without AsyncLocalStorage).
+			// once both records exist.
 			// When that check fails, only the provider is removed: the token row may
 			// not be this request's, and a retry writes a fresh one.
 			let createdId: string | undefined;
