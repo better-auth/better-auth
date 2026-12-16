@@ -79,7 +79,7 @@ const sqliteMap = {
 	number: ["INTEGER", "REAL", "BIGINT"],
 	boolean: ["INTEGER", "BOOLEAN"], // 0 or 1
 	date: ["DATE", "INTEGER"],
-	json: ["TEXT"],
+	json: ["TEXT", "JSON", "JSONB"],
 };
 
 const mssqlMap = {
@@ -87,7 +87,7 @@ const mssqlMap = {
 	number: ["int", "bigint", "smallint", "decimal", "float", "double"],
 	boolean: ["bit", "smallint"],
 	date: ["datetime2", "date", "datetime"],
-	json: ["varchar", "nvarchar"],
+	json: ["varchar", "nvarchar", "json"],
 };
 
 const map = {
@@ -550,10 +550,12 @@ export function matchType(
 	function normalize(type: string) {
 		return type.toLowerCase().split("(")[0]!.trim();
 	}
-	if (fieldType === "string[]" || fieldType === "number[]") {
-		return columnDataType.toLowerCase().includes("json");
-	}
 	const types = map[dbType];
+	if (fieldType === "string[]" || fieldType === "number[]") {
+		return types.json
+			.map((t) => t.toLowerCase())
+			.includes(normalize(columnDataType));
+	}
 	const expected = Array.isArray(fieldType)
 		? types["string"].map((t) => t.toLowerCase())
 		: types[fieldType].map((t) => t.toLowerCase());
