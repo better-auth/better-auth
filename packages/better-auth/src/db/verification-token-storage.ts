@@ -2,12 +2,18 @@ import { base64Url } from "@better-auth/utils/base64";
 import { createHash } from "@better-auth/utils/hash";
 import type { StoreIdentifierOption } from "../types";
 
-const defaultKeyHasher = async (identifier: string) => {
+/**
+ * SHA-256 of the secret, base64url-encoded without padding. Used for
+ * `storeIdentifier: "hashed"` and for secrets that are always stored hashed.
+ */
+export const hashVerificationSecret = async (secret: string) => {
 	const hash = await createHash("SHA-256").digest(
-		new TextEncoder().encode(identifier),
+		new TextEncoder().encode(secret),
 	);
 	return base64Url.encode(new Uint8Array(hash), { padding: false });
 };
+
+const defaultKeyHasher = hashVerificationSecret;
 
 export async function processIdentifier(
 	identifier: string,

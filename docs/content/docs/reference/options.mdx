@@ -582,7 +582,7 @@ export const auth = betterAuth({
 * `storeIdentifier`: How to store verification identifiers such as tokens and OTP keys. Supports `"plain"`, `"hashed"`, or a custom hasher. You can also use `{ default, overrides }` to apply different strategies per identifier prefix.
 * `storeInDatabase`: Store verification records in the database even when `secondaryStorage` is configured. Default is `false`.
 
-When using `storeIdentifier.overrides`, Magic Link identifiers start with `magic-link:`, and database-backed OAuth and SAML relay state identifiers start with `auth-state:`. Overrides match these prefixes before the identifier is stored or hashed. These prefixes are used for verification storage; the token sent in a Magic Link and the state sent to an OAuth provider or SAML identity provider remain unchanged.
+When using `storeIdentifier.overrides`, Magic Link identifiers start with `magic-link:`, and database-backed OAuth and SAML relay state identifiers start with `auth-state:`. Password reset identifiers start with `reset-password:` followed by a hash of the reset token, whatever `storeIdentifier` is set to; the strategy you choose is applied on top of that. Overrides match these prefixes before the identifier is stored or hashed. These prefixes are used for verification storage; the token sent in a Magic Link and the state sent to an OAuth provider or SAML identity provider remain unchanged.
 
 Custom `storeIdentifier` hashers should hash the complete identifier, including its purpose prefix. Removing the prefix can cause unrelated verification values to share a storage key and interrupt pending sign-ins.
 
