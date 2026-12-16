@@ -550,6 +550,9 @@ describe("SCIM Group direct-member cardinality", () => {
 			scim({ connections, groups: { maxMembers: Number.POSITIVE_INFINITY } }),
 		).toThrow(expected);
 		expect(() =>
+			scim({ connections, groups: { maxMembers: Number.MAX_VALUE } }),
+		).toThrow(expected);
+		expect(() =>
 			scim({ connections, groups: { maxMembers: null } }),
 		).not.toThrow();
 	});

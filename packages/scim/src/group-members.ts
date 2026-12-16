@@ -14,7 +14,7 @@ export function resolveSCIMMaxGroupMembers(
 ): SCIMMaxGroupMembers {
 	if (maxMembers === undefined) return SCIM_MAX_GROUP_MEMBERS;
 	if (maxMembers === null) return null;
-	if (!Number.isInteger(maxMembers) || maxMembers < 1) {
+	if (!Number.isSafeInteger(maxMembers) || maxMembers < 1) {
 		throw new BetterAuthError(
 			"SCIM groups.maxMembers must be a positive integer or null.",
 		);
