@@ -602,6 +602,55 @@ describe("SCIM Group direct-member cardinality", () => {
 		expect(group.members).toHaveLength(2);
 	});
 
+	it("counts unique members after collapsing duplicate references", async () => {
+		const { auth, data, headers } = createFixture({ maxMembers: 2 });
+		const first = await auth.api.createSCIMUser({
+			body: { schemas: [USER_SCHEMA], userName: "ada@example.com" },
+			headers,
+		});
+		const second = await auth.api.createSCIMUser({
+			body: { schemas: [USER_SCHEMA], userName: "grace@example.com" },
+			headers,
+		});
+
+		const group = await auth.api.createSCIMGroup({
+			body: {
+				schemas: [GROUP_SCHEMA],
+				displayName: "Engineering",
+				members: [
+					{ value: first.id },
+					{ value: first.id },
+					{ value: second.id },
+				],
+			},
+			headers,
+		});
+
+		expect(
+			data.scimGroupMember
+				.filter((membership) => membership.groupId === group.id)
+				.map((membership) => membership.scimUserId)
+				.sort(),
+		).toEqual([first.id, second.id].sort());
+		expect(group.members).toHaveLength(2);
+
+		const patched = await auth.api.patchSCIMGroup({
+			params: { groupId: group.id },
+			body: {
+				schemas: [PATCH_SCHEMA],
+				Operations: [
+					{
+						op: "add",
+						path: "members",
+						value: [{ value: first.id }, { value: first.id }],
+					},
+				],
+			},
+			headers,
+		});
+		expect(patched.members).toHaveLength(2);
+	});
+
 	it("creates and returns Groups with more than 1000 members when maxMembers is null", async () => {
 		const fixture = createFixture({ maxMembers: null });
 		const { auth, data, headers } = fixture;

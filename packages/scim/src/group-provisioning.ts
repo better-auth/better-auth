@@ -244,17 +244,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readPatchMemberIds(
-	value: unknown,
-	maxMembers: SCIMMaxGroupMembers,
-): string[] {
+function readPatchMemberIds(value: unknown): string[] {
 	if (!Array.isArray(value)) {
 		throw createSCIMError("BAD_REQUEST", {
 			detail: "members must be an array",
 			scimType: "invalidValue",
 		});
 	}
-	assertSCIMGroupMemberCount(value.length, maxMembers);
 	const members = value.map((member) => {
 		if (!isRecord(member)) {
 			throw createSCIMError("BAD_REQUEST", {
@@ -320,7 +316,6 @@ interface IncrementalMembershipPatch {
 
 function parseIncrementalMembershipPatch(
 	operations: z.infer<typeof patchSCIMGroupBodySchema>["Operations"],
-	maxMembers: SCIMMaxGroupMembers,
 ): IncrementalMembershipPatch | undefined {
 	const desiredMembershipByUserId = new Map<string, boolean>();
 	const memberIdsToValidate = new Set<string>();
@@ -333,7 +328,7 @@ function parseIncrementalMembershipPatch(
 			if (operation.op === "replace" || operation.value === undefined) {
 				return undefined;
 			}
-			const memberIds = readPatchMemberIds(operation.value, maxMembers);
+			const memberIds = readPatchMemberIds(operation.value);
 			const desired = operation.op === "add";
 			for (const memberId of memberIds) {
 				desiredMembershipByUserId.set(memberId, desired);
@@ -450,7 +445,7 @@ function applyGroupPatch(
 					continue;
 				}
 				if (normalizedAttribute === "members") {
-					const patchMemberIds = readPatchMemberIds(value, maxMembers);
+					const patchMemberIds = readPatchMemberIds(value);
 					if (operation.op === "replace") memberIds.clear();
 					for (const memberId of patchMemberIds) memberIds.add(memberId);
 					continue;
@@ -461,20 +456,14 @@ function applyGroupPatch(
 		}
 		if (normalizeGroupPatchPath(path).toLowerCase() === "members") {
 			if (operation.op === "add") {
-				for (const memberId of readPatchMemberIds(
-					operation.value,
-					maxMembers,
-				)) {
+				for (const memberId of readPatchMemberIds(operation.value)) {
 					memberIds.add(memberId);
 				}
 				continue;
 			}
 			if (operation.op === "replace") {
 				memberIds.clear();
-				for (const memberId of readPatchMemberIds(
-					operation.value,
-					maxMembers,
-				)) {
+				for (const memberId of readPatchMemberIds(operation.value)) {
 					memberIds.add(memberId);
 				}
 				continue;
@@ -483,7 +472,7 @@ function applyGroupPatch(
 				memberIds.clear();
 				continue;
 			}
-			for (const memberId of readPatchMemberIds(operation.value, maxMembers)) {
+			for (const memberId of readPatchMemberIds(operation.value)) {
 				memberIds.delete(memberId);
 			}
 			continue;
@@ -940,7 +929,6 @@ export function createSCIMGroup(
 					scimType: "invalidValue",
 				});
 			}
-			assertSCIMGroupMemberCount(ctx.body.members?.length ?? 0, maxMembers);
 			const scimUserIds = normalizeGroupMemberIds(ctx.body.members ?? []);
 			assertSCIMGroupMemberCount(scimUserIds.length, maxMembers);
 			const externalIdKey = createGroupExternalIdKey(
@@ -1238,7 +1226,6 @@ export function replaceSCIMGroup(
 					scimType: "invalidValue",
 				});
 			}
-			assertSCIMGroupMemberCount(ctx.body.members?.length ?? 0, maxMembers);
 			const scimUserIds = normalizeGroupMemberIds(ctx.body.members ?? []);
 			assertSCIMGroupMemberCount(scimUserIds.length, maxMembers);
 			const externalIdKey = createGroupExternalIdKey(
@@ -1425,10 +1412,7 @@ export function patchSCIMGroup(
 				ctx.body.Operations,
 				resolveSCIMGroupPatchValueTarget,
 			);
-			const incrementalPatch = parseIncrementalMembershipPatch(
-				operations,
-				maxMembers,
-			);
+			const incrementalPatch = parseIncrementalMembershipPatch(operations);
 			let attemptedKeys:
 				| { displayNameKey: string; externalIdKey: string | undefined }
 				| undefined;
