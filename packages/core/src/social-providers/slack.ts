@@ -6,35 +6,35 @@ import {
 	validateAuthorizationCode,
 } from "../oauth2";
 
-export interface SlackProfile extends Record<string, any> {
+export interface SlackProfile extends Record<string, unknown> {
 	ok: boolean;
 	sub: string;
 	"https://slack.com/user_id": string;
 	"https://slack.com/team_id": string;
-	email: string;
-	email_verified: boolean;
-	date_email_verified: number;
-	name: string;
-	picture: string;
-	given_name: string;
-	family_name: string;
-	locale: string;
-	"https://slack.com/team_name": string;
-	"https://slack.com/team_domain": string;
-	"https://slack.com/user_image_24": string;
-	"https://slack.com/user_image_32": string;
-	"https://slack.com/user_image_48": string;
-	"https://slack.com/user_image_72": string;
-	"https://slack.com/user_image_192": string;
-	"https://slack.com/user_image_512": string;
-	"https://slack.com/team_image_34": string;
-	"https://slack.com/team_image_44": string;
-	"https://slack.com/team_image_68": string;
-	"https://slack.com/team_image_88": string;
-	"https://slack.com/team_image_102": string;
-	"https://slack.com/team_image_132": string;
-	"https://slack.com/team_image_230": string;
-	"https://slack.com/team_image_default": boolean;
+	email?: string | undefined;
+	email_verified?: boolean | undefined;
+	date_email_verified?: number | undefined;
+	name?: string | undefined;
+	picture?: string | undefined;
+	given_name?: string | undefined;
+	family_name?: string | undefined;
+	locale?: string | undefined;
+	"https://slack.com/team_name"?: string | undefined;
+	"https://slack.com/team_domain"?: string | undefined;
+	"https://slack.com/user_image_24"?: string | undefined;
+	"https://slack.com/user_image_32"?: string | undefined;
+	"https://slack.com/user_image_48"?: string | undefined;
+	"https://slack.com/user_image_72"?: string | undefined;
+	"https://slack.com/user_image_192"?: string | undefined;
+	"https://slack.com/user_image_512"?: string | undefined;
+	"https://slack.com/team_image_34"?: string | undefined;
+	"https://slack.com/team_image_44"?: string | undefined;
+	"https://slack.com/team_image_68"?: string | undefined;
+	"https://slack.com/team_image_88"?: string | undefined;
+	"https://slack.com/team_image_102"?: string | undefined;
+	"https://slack.com/team_image_132"?: string | undefined;
+	"https://slack.com/team_image_230"?: string | undefined;
+	"https://slack.com/team_image_default"?: boolean | undefined;
 }
 
 export interface SlackOptions extends ProviderOptions<SlackProfile> {
@@ -43,6 +43,8 @@ export interface SlackOptions extends ProviderOptions<SlackProfile> {
 
 export const slack = (options: SlackOptions) => {
 	const tokenEndpoint = "https://slack.com/api/openid.connect.token";
+	const userInfoEndpoint =
+		options.userInfoEndpoint ?? "https://slack.com/api/openid.connect.userInfo";
 	return {
 		id: "slack",
 		name: "Slack",
@@ -68,7 +70,7 @@ export const slack = (options: SlackOptions) => {
 				code,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 		refreshAccessToken: options.refreshAccessToken
@@ -81,7 +83,7 @@ export const slack = (options: SlackOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -89,15 +91,16 @@ export const slack = (options: SlackOptions) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error } = await betterFetch<SlackProfile>(
-				"https://slack.com/api/openid.connect.userInfo",
+				userInfoEndpoint,
 				{
+					method: "POST",
 					headers: {
 						authorization: `Bearer ${token.accessToken}`,
 					},
 				},
 			);
 
-			if (error) {
+			if (error || !profile || !profile.ok) {
 				return null;
 			}
 
@@ -106,7 +109,7 @@ export const slack = (options: SlackOptions) => {
 				user: {
 					name: profile.name || "",
 					email: profile.email,
-					emailVerified: profile.email_verified,
+					emailVerified: profile.email_verified ?? false,
 					image: profile.picture || profile["https://slack.com/user_image_512"],
 					...userMap,
 				},

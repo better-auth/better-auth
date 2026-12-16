@@ -1,3 +1,4 @@
+import type { BetterFetchOption } from "@better-fetch/fetch";
 import type { AwaitableFunction } from "../types";
 import type { OAuth2Tokens, ProviderOptions } from "./oauth-provider";
 import { fetchRefusingRedirects } from "./reject-redirects";
@@ -5,7 +6,10 @@ import type {
 	TokenEndpointAuth,
 	TokenEndpointSecretAuthentication,
 } from "./token-endpoint-auth";
-import { applyTokenEndpointAuth } from "./token-endpoint-auth";
+import {
+	applyTokenEndpointAuth,
+	setCallerTokenRequestHeaders,
+} from "./token-endpoint-auth";
 import { parseScopeField } from "./utils";
 
 interface RefreshAccessTokenRequestInput {
@@ -14,11 +18,16 @@ interface RefreshAccessTokenRequestInput {
 	authentication?: TokenEndpointSecretAuthentication | undefined;
 	tokenEndpointAuth?: TokenEndpointAuth | undefined;
 	tokenEndpoint?: string | undefined;
+	/**
+	 * The authorization server's issuer identifier, passed to client assertion
+	 * getters and custom authentication hooks.
+	 */
+	issuer?: string | undefined;
 	extraParams?: Record<string, string> | undefined;
 	resource?: (string | string[]) | undefined;
 	/**
-	 * Extra headers to send to the token endpoint. Client authentication
-	 * headers are applied after these and take precedence.
+	 * Extra headers to send to the token endpoint. `Authorization` is rejected;
+	 * set it from `tokenEndpointAuth: { method: "custom", customizeRequest }`.
 	 */
 	headers?: Record<string, string> | undefined;
 }
@@ -34,6 +43,13 @@ interface RefreshAccessTokenRequestBaseInput {
 interface RefreshAccessTokenInput extends RefreshAccessTokenRequestInput {
 	options: Partial<ProviderOptions>;
 	tokenEndpoint: string;
+	/**
+	 * The fetch implementation for the request, such as one from
+	 * `createDpopFetch` to send DPoP proofs (RFC 9449).
+	 *
+	 * @default globalThis.fetch
+	 */
+	fetch?: BetterFetchOption["customFetchImpl"];
 }
 
 /**
@@ -57,6 +73,7 @@ export async function refreshAccessTokenRequest({
 	authentication,
 	tokenEndpointAuth,
 	tokenEndpoint,
+	issuer,
 	extraParams,
 	resource,
 	headers,
@@ -76,6 +93,7 @@ export async function refreshAccessTokenRequest({
 		options,
 		tokenEndpoint: tokenEndpoint ?? "",
 		grantType: "refresh_token",
+		issuer,
 		tokenEndpointAuth,
 		authentication,
 	});
@@ -106,10 +124,7 @@ function buildRefreshAccessTokenRequest({
 		"content-type": "application/x-www-form-urlencoded",
 		accept: "application/json",
 	};
-	// Lowercase keys so client authentication, written lowercase, replaces any caller value.
-	for (const [key, value] of Object.entries(extraHeaders ?? {})) {
-		headers[key.toLowerCase()] = value;
-	}
+	setCallerTokenRequestHeaders(headers, extraHeaders);
 
 	body.set("grant_type", "refresh_token");
 	body.set("refresh_token", refreshToken);
@@ -138,16 +153,21 @@ export async function refreshAccessToken({
 	tokenEndpoint,
 	authentication,
 	tokenEndpointAuth,
+	issuer,
 	extraParams,
 	resource,
 	headers: extraHeaders,
+	fetch,
 }: RefreshAccessTokenInput): Promise<OAuth2Tokens> {
+	// A client assertion's audience must be the endpoint that receives it.
+	const requestEndpoint = options.tokenEndpoint ?? tokenEndpoint;
 	const { body, headers } = await refreshAccessTokenRequest({
 		refreshToken,
 		options,
 		authentication,
 		tokenEndpointAuth,
-		tokenEndpoint,
+		tokenEndpoint: requestEndpoint,
+		issuer,
 		extraParams,
 		resource,
 		headers: extraHeaders,
@@ -161,10 +181,11 @@ export async function refreshAccessToken({
 		token_type?: string | undefined;
 		scope?: unknown;
 		id_token?: string | undefined;
-	}>(tokenEndpoint, {
+	}>(requestEndpoint, {
 		method: "POST",
 		body,
 		headers,
+		customFetchImpl: fetch,
 	});
 	if (error) {
 		throw error;

@@ -13,7 +13,7 @@ import { createEmailVerificationToken } from "../api";
 import { isStateful } from "../api/routes/session";
 import { setAccountCookie } from "../cookies/session-store";
 import { symmetricDecrypt } from "../crypto";
-import { derivePurposeKey } from "../crypto/purpose";
+import { deriveEncryptionKey } from "../crypto/purpose";
 import { parseAdditionalUserInputFromProviderProfile } from "../db";
 import type { StateData } from "../state";
 import type { Account, User } from "../types";
@@ -73,16 +73,19 @@ function linkOAuthAccountFailure(
 
 /**
  * Whether the session that started a link is still live when the provider
- * returns. Links whose state carries no session token (started before the
- * token was recorded, or built by a direct caller) are not checked.
+ * returns. Links whose state carries no session token are refused.
  */
 async function isLinkSessionLive(
 	c: GenericEndpointContext,
 	link: LinkOAuthAccountOptions["link"],
 ) {
-	if (!link.encryptedSessionToken || !isStateful(c)) return true;
+	if (!isStateful(c)) return true;
+	if (!link.encryptedSessionToken) return false;
 	const sessionToken = await symmetricDecrypt({
-		key: derivePurposeKey(c.context.secretConfig, "oauth-link-session-token"),
+		key: deriveEncryptionKey(
+			c.context.secretConfig,
+			"oauth-link-session-token",
+		),
 		data: link.encryptedSessionToken,
 	}).catch(() => null);
 	if (!sessionToken) return false;
@@ -672,22 +675,12 @@ export async function handleOAuthUserInfo(
 		(c.context.options.emailVerification?.sendOnSignUp ??
 			requireEmailVerification)
 	) {
-		await dispatchVerificationEmail(
-			c,
-			user,
-			callbackURL,
-			opts.deferNonDatabaseWrites,
-		);
+		await dispatchVerificationEmail(c, user, callbackURL);
 	}
 
 	if (requireEmailVerification && !user.emailVerified) {
 		if (!isRegister && c.context.options.emailVerification?.sendOnSignIn) {
-			await dispatchVerificationEmail(
-				c,
-				user,
-				callbackURL,
-				opts.deferNonDatabaseWrites,
-			);
+			await dispatchVerificationEmail(c, user, callbackURL);
 		}
 		return {
 			error: OAUTH_CALLBACK_ERROR_CODES.EMAIL_NOT_VERIFIED,
@@ -701,7 +694,10 @@ export async function handleOAuthUserInfo(
 		undefined,
 		undefined,
 		undefined,
-		{ deferSecondaryStorageWrites: opts.deferNonDatabaseWrites === true },
+		// Inside a transaction the work can roll back or, on MongoDB, run again,
+		// so the cached copy waits for the commit. Outside one it is written at
+		// once.
+		{ deferSecondaryStorageWrites: true },
 	);
 	if (!session) {
 		return {
@@ -735,7 +731,6 @@ async function dispatchVerificationEmail(
 	c: GenericEndpointContext,
 	user: User,
 	callbackURL: string | undefined,
-	deferUntilAfterTransaction?: boolean | undefined,
 ) {
 	const sendVerificationEmail =
 		c.context.options.emailVerification?.sendVerificationEmail;
@@ -768,11 +763,9 @@ async function dispatchVerificationEmail(
 			c.context.logger.error("Failed to send OAuth verification email", e);
 		}
 	};
-	if (deferUntilAfterTransaction) {
-		await queueAfterTransactionHook(send);
-	} else {
-		await send();
-	}
+	// Inside a transaction the work can roll back or, on MongoDB, run again, so
+	// the email waits for the commit. Outside one, the hook runs at once.
+	await queueAfterTransactionHook(send);
 }
 
 /**

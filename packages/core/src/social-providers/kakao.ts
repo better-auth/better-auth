@@ -93,7 +93,7 @@ export interface KakaoProfile {
 	/** Custom user properties */
 	properties?: Record<string, any> | undefined;
 	/** Kakao account info */
-	kakao_account: KakaoAccount;
+	kakao_account?: KakaoAccount;
 	/** Partner info */
 	for_partner?: Partner | undefined;
 }
@@ -162,6 +162,7 @@ export const kakao = (options: KakaoOptions) => {
 				options,
 				authorizationEndpoint: "https://kauth.kakao.com/oauth/authorize",
 				scopes: _scopes,
+				scopeJoiner: ",",
 				state,
 				codeVerifier,
 				redirectURI,
@@ -175,7 +176,7 @@ export const kakao = (options: KakaoOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 		refreshAccessToken: options.refreshAccessToken
@@ -188,13 +189,16 @@ export const kakao = (options: KakaoOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		idToken: {
 			// https://developers.kakao.com/docs/en/kakaologin/rest-api#oidc-find-public-key
 			jwks: createRemoteJWKSet(
-				new URL("https://kauth.kakao.com/.well-known/jwks.json"),
+				new URL(
+					options.jwksEndpoint ??
+						"https://kauth.kakao.com/.well-known/jwks.json",
+				),
 			),
 			issuer: "https://kauth.kakao.com",
 			audience: options.clientId,
@@ -223,7 +227,7 @@ export const kakao = (options: KakaoOptions) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error } = await betterFetch<KakaoProfile>(
-				"https://kapi.kakao.com/v2/user/me",
+				options.userInfoEndpoint ?? "https://kapi.kakao.com/v2/user/me",
 				{
 					headers: {
 						Authorization: `Bearer ${token.accessToken}`,

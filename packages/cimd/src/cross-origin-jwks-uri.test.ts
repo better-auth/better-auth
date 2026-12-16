@@ -141,6 +141,7 @@ async function createServer(
 		const assertion = await signPrivateKeyJwtClientAssertion({
 			clientId: input.clientId,
 			tokenEndpoint,
+			audience: `${baseURL}/api/auth`,
 			privateKeyJwk: input.key.privateKeyJwk,
 			kid: input.key.kid,
 			algorithm: "ES256",

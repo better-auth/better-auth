@@ -12,7 +12,7 @@ An OAuth client is an app that signs users in with your provider or calls your A
 Two properties of a client are independent:
 
 * **Public or confidential** ([RFC 6749 §2.1](https://datatracker.ietf.org/doc/html/rfc6749#section-2.1)). Set `token_endpoint_auth_method` to `"none"` for a public client. For a confidential client, use `client_secret_basic`, `client_secret_post`, or [`private_key_jwt`](#private-key-jwt).
-* **`application_type`** ([OIDC Registration §2](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata)). `web` or `native`. It controls only which [redirect URIs](#redirect-uri-forms) the client may register. It defaults to `web`. For dynamic registration, [`clientRegistrationDefaultApplicationType`](#dynamic-client-registration) sets the default, and its `"infer"` value picks `web` or `native` from the redirect URIs. A [CIMD](/docs/plugins/cimd) document that omits it may register any web or native redirect URI form.
+* **`application_type`** ([OIDC Registration §2](https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata)). `web` or `native`. It controls only which [redirect URIs](#redirect-uri-forms) the client may register. It defaults to `web`. For dynamic registration, [`clientRegistrationDefaultApplicationType`](#dynamic-client-registration) sets the default. The `"infer"` value picks `web` or `native` from the redirect URIs. A [CIMD](/docs/plugins/cimd) document that omits it may register any web or native redirect URI form.
 
 A native client may be confidential, and a web client may be public. A secret shipped inside a mobile, desktop, or single-page app can be extracted, so register such an app as a public client ([RFC 8252 §8.5](https://datatracker.ietf.org/doc/html/rfc8252#section-8.5)). Use a confidential client only when the secret stays on a server you run.
 
@@ -64,9 +64,9 @@ Most of the other client endpoints take a `client_id`. Each requires a session, 
 | `rotateClientSecret`           | `/oauth2/client/rotate-secret`   | `POST`  | Issue a new secret. The old one stops working at once.     |
 | `deleteOAuthClient`            | `/oauth2/delete-client`          | `POST`  | Delete the client.                                         |
 
-You cannot change `token_endpoint_auth_method` after creation, and an update cannot set the secret. Client secrets do not expire, so to retire one, rotate it with `rotateClientSecret`.
+You cannot change `token_endpoint_auth_method` after creation, and an update cannot set the secret. To retire a secret, rotate it with `rotateClientSecret`. The new secret keeps the client's `client_secret_expires_at`.
 
-An update takes the fields from the create request, except `jwks`, `jwks_uri`, and `subject_type`. It ignores those fields, and any other field it does not accept, without returning an error. Only `adminUpdateOAuthClient` can change `dpop_bound_access_tokens`. To let a client replace its own inline `jwks`, see [Rotating client keys](#rotating-client-keys). Omitted fields keep their current values, with one exception: an update that removes `client_credentials` from `grant_types` also clears `client_credentials_scopes`. Adding the grant back does not restore them, so set them again with `adminUpdateOAuthClient`.
+An update takes the fields from the create request, except `jwks`, `jwks_uri`, and `subject_type`. It ignores those fields, and any other field it does not accept, without returning an error. Only `adminUpdateOAuthClient` can change `dpop_bound_access_tokens` and `require_pushed_authorization_requests`. To let a client replace its own inline `jwks`, see [Rotating client keys](#rotating-client-keys). Omitted fields keep their current values, with one exception: an update that removes `client_credentials` from `grant_types` also clears `client_credentials_scopes`. Adding the grant back does not restore them, so set them again with `adminUpdateOAuthClient`. To remove a logout URI, send `null` for `backchannel_logout_uri` or `frontchannel_logout_uri`. Better Auth also clears the matching `backchannel_logout_session_required` or `frontchannel_logout_session_required` flag, and the client stops receiving [back-channel](/docs/plugins/oauth-provider/openid-connect#back-channel-logout) or [front-channel](/docs/plugins/oauth-provider/openid-connect#front-channel-logout) logout notifications.
 
 To read a client's public fields on the login page, set `allowPublicClientPrelogin: true`, which turns on `getOAuthClientPublicPrelogin`. The method needs a valid signed `oauth_query`, and `client_id` must match the client in that query; a request for any other client gets a `401`. Anyone can get a signed query by starting an authorization request, so a client's public fields, including `contacts`, are readable without an account by anyone who knows its `client_id` and a registered redirect URI.
 
@@ -75,12 +75,13 @@ To read a client's public fields on the login page, set `allowPublicClientPrelog
 Only the server-only `adminCreateOAuthClient` and `adminUpdateOAuthClient` methods can set these fields:
 
 * `skip_consent`: skip the consent screen. Use it for [trusted clients](#trusted-clients).
-* `enable_end_session`: allow the client to [end the user's session](/docs/plugins/oauth-provider/openid-connect#rp-initiated-logout).
+* `enable_end_session`: allow the client to [end the user's session](/docs/plugins/oauth-provider/openid-connect#rp-initiated-logout). To allow it for registered clients, see [Registered clients](/docs/plugins/oauth-provider/openid-connect#registered-clients).
 * `require_pkce`: create only. Set `false` to let a confidential client skip [PKCE](/docs/plugins/oauth-provider/tokens#pkce). This removes the protection against intercepted and injected authorization codes. Keep the default, `true`.
-* `client_credentials_scopes`: see [Client credentials scopes](#client-credentials-scopes).
+* `client_credentials_scopes`: see [Client credentials scopes](#client-credentials-scopes). Protected dynamic registration can also set it through `validateInitialAccessToken`.
 * `resources`: create only. Links the client to [resources](/docs/plugins/oauth-provider/tokens#resources). When `resourcePrivileges` is set, it must approve the `link` action for each one.
+* `client_secret_expires_at`: when a confidential client's secret expires, as Unix seconds or a time span from now such as `"90d"`. `0`, the default, means it never expires. Update it to a later time to extend the expiry, or to `0` to remove it. After that time, the token, introspection, and revocation endpoints reject the secret with `invalid_client`.
 * `disabled`: update only. Pauses the client.
-* `metadata`: data attached to the client. The public endpoints do not return it, but the client's owner can read it, and so can members of an [owning organization](#an-organization-owns-the-client). Do not store secrets here. A non-empty `metadata` value in `adminUpdateOAuthClient` replaces the whole stored object, so include every key you want to keep. An empty object, or one that holds only reserved keys such as client field names, leaves the stored metadata unchanged.
+* `metadata`: data attached to the client. The public endpoints do not return it, but the client's owner can read it, and so can members of an [owning organization](#an-organization-owns-the-client). Do not store secrets here. Fields that extensions declare, such as the `backchannel_token_delivery_mode` of [CIBA (Client-Initiated Backchannel Authentication)](/docs/plugins/ciba), are stored here too. A `metadata` value in `adminUpdateOAuthClient` replaces the whole stored object, including those fields. Include every key you want to keep. See [Client registration metadata](/docs/plugins/oauth-provider/reference#client-registration-metadata).
 
 Both methods:
 
@@ -88,7 +89,7 @@ Both methods:
 * run [`clientPrivileges`](#client-crud-privileges)
 * do not check that the user is an administrator
 
-So call them only from server code that only administrators can reach. When a browser calls that code with its session cookie, [check the request's `Origin`](/docs/reference/security#csrf-protection) first. `adminUpdateOAuthClient` also requires the user to own the client, with one exception described in [Client CRUD privileges](#client-crud-privileges).
+So call them only from server code that only administrators can reach. When a browser calls that code with its session cookie, [check the request's `Origin`](/docs/reference/security#csrf-protection) first. `adminUpdateOAuthClient` also requires the user to own the client, with the exceptions described in [Client CRUD privileges](#client-crud-privileges).
 
 The admin update takes the changes under `update`:
 
@@ -114,7 +115,9 @@ A client cannot use the `client_credentials` grant until you allow it, and its `
 1. Define [`clientPrivileges`](#client-crud-privileges) so that it approves the `configure-client-credentials-scopes` action.
 2. Set a non-empty `client_credentials_scopes` with `adminCreateOAuthClient` or `adminUpdateOAuthClient`. The client must be confidential and list `client_credentials` in `grant_types`. Each scope must be in `scopes`, and cannot be `openid`, `profile`, `email`, or `offline_access`.
 
-A token request can ask for any of these scopes. When it omits `scope`, it gets all of them. Dynamic registration, CIMD, and `createOAuthClient` can declare the grant but cannot set this list.
+A token request can ask for any of these scopes. When it omits `scope`, it gets all of them.
+
+Besides the admin methods, the only way to set this list is protected dynamic registration: [`validateInitialAccessToken`](#dynamic-client-registration) can return it for the token it accepts. See [Enrolling agents and devices](#enrolling-agents-and-devices). Otherwise, dynamic registration, CIMD, and `createOAuthClient` can declare the grant but cannot set this list.
 
 ## Dynamic client registration
 
@@ -140,7 +143,17 @@ To register from the client app, call `authClient.oauth2.register({ client_name,
   For public clients that are not registered in advance, such as MCP clients, prefer [Client ID Metadata Documents](/docs/plugins/cimd). The client hosts its metadata at an HTTPS URL, and that URL is its `client_id`.
 </Callout>
 
-To let software register without a user session, define `validateInitialAccessToken`. It receives `initialAccessToken` (the token from `Authorization: Bearer <token>`), the request `headers`, and the requested `clientMetadata`. Return `false` to reject the request with 401 `invalid_token`, or an object to accept it. The object's optional `referenceId` sets the owner. Without it, the client is [unowned](#an-organization-owns-the-client). While the callback is undefined, a Bearer token sent to `/oauth2/register` is rejected.
+To let software register without a user session, define `validateInitialAccessToken`. It receives `initialAccessToken` (the token from `Authorization: Bearer <token>`), the request `headers`, and the requested `clientMetadata`. Return `false` to reject the request with 401 `invalid_token`, or an object to accept it. The object can hold:
+
+* `referenceId`: sets the owner, such as an organization ID. Without it, the client is [unowned](#an-organization-owns-the-client).
+* `clientCredentialsScopes`: lets the client use the `client_credentials` grant. The client registers with this list as its [client credentials scopes](#client-credentials-scopes), as if an administrator had assigned it. Return only scopes the token's issuer approved, because the token is the only record of that approval.
+
+Registration with `clientCredentialsScopes` fails unless:
+
+* the client registers the `client_credentials` grant with a confidential authentication method, and
+* every scope is one the provider offers and is not user-delegated (`openid`, `profile`, `email`, or `offline_access`).
+
+The registration request itself can never set these scopes. While the callback is undefined, a Bearer token sent to `/oauth2/register` is rejected.
 
 Keep in mind:
 
@@ -151,15 +164,17 @@ Keep in mind:
 
 The registration options:
 
-| Option                                     | Default  | Effect                                                                                                                                                                                                                                                                        |
-| ------------------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `clientRegistrationDefaultScopes`          | `scopes` | Scopes every registered client may request.                                                                                                                                                                                                                                   |
-| `clientRegistrationAllowedScopes`          | none     | Extra scopes added to the defaults.                                                                                                                                                                                                                                           |
-| `clientRegistrationClientSecretExpiration` | never    | The `client_secret_expires_at` value returned to dynamically registered clients that receive a secret. A string such as `"30d"` is a duration from registration. A number (Unix seconds) or a `Date` is a fixed time. Better Auth does not reject the secret after that time. |
-| `clientRegistrationRequirePKCE`            | `true`   | Set `false` to let registered confidential clients skip PKCE, which removes the protection against intercepted and injected codes. Public clients **always** need PKCE.                                                                                                       |
-| `clientRegistrationDefaultApplicationType` | `"web"`  | `application_type` for a registration that omits it: `"web"`, `"native"`, or `"infer"` (native when any redirect URI is a custom scheme or `http` loopback).                                                                                                                  |
+| Option                                     | Default  | Effect                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `clientRegistrationDefaultScopes`          | `scopes` | Scopes every registered client may request. Also narrows the scopes an authorization request that omits `scope` gets to those that are in this list.                                                                                                                                                                                                                               |
+| `clientRegistrationAllowedScopes`          | none     | Extra scopes added to the defaults.                                                                                                                                                                                                                                                                                                                                                |
+| `clientRegistrationClientSecretExpiration` | never    | The `client_secret_expires_at` value returned to dynamically registered clients that receive a secret. A string such as `"30d"` is a duration from registration. A number (Unix seconds) or a `Date` is a fixed time. After that time, the secret is rejected with `invalid_client`, so the client must register again unless you extend the expiry with `adminUpdateOAuthClient`. |
+| `clientRegistrationRequirePKCE`            | `true`   | Set `false` to let registered confidential clients skip PKCE, which removes the protection against intercepted and injected codes. Public clients **always** need PKCE.                                                                                                                                                                                                            |
+| `clientRegistrationDefaultApplicationType` | `"web"`  | `application_type` for a registration that omits it: `"web"`, `"native"`, or `"infer"` (native when any redirect URI is a custom scheme or `http` loopback).                                                                                                                                                                                                                       |
 
 Dynamic and CIMD registrations store the whole set of default and allowed scopes on every client. A `scope` in the registration request is only checked against that set, not stored. The default is `scopes`, which is every scope your server defines. When you enable open registration, set `clientRegistrationDefaultScopes` to the smallest set those clients need.
+
+With `requireOpenId: true`, an authorization request that omits `scope` fails with `invalid_scope`. Otherwise, a client that omits `scope` gets only its scopes that are also in `clientRegistrationDefaultScopes`, not the whole stored set. Without the option, it gets the whole stored set. See [Requests that omit `scope`](/docs/plugins/oauth-provider/tokens#requests-that-omit-scope).
 
 Registration keeps only the requested `grant_types` the server supports and returns what it registered ([RFC 7591 §3.2.1](https://datatracker.ietf.org/doc/html/rfc7591#section-3.2.1)). `createOAuthClient` and `adminCreateOAuthClient` reject an unsupported grant instead. A registration with no supported grant fails with `invalid_client_metadata`. To fix it, the registrant requests a grant listed in the provider's `grant_types_supported` metadata, or you add the grant to `grantTypes`. `sector_identifier_uri` is not supported.
 
@@ -179,6 +194,80 @@ oauthProvider({
   clientRegistrationAllowedResources: ["https://api.example.com/optional"], // [!code highlight]
 })
 ```
+
+### Enrolling agents and devices
+
+Use this when software of yours runs outside your service and must call your API for an organization on its own. Examples are a sync or monitoring agent on a customer's server, a plugin on a self-hosted platform, or a signage screen. Each install gets its own client, owned by the organization, and nobody copies a secret:
+
+1. The install starts a [device authorization](/docs/plugins/oauth-provider/tokens#device-code-grant) and shows the user code.
+2. An organization administrator approves it on your consent page, after picking the organization on your [post-login page](/docs/plugins/oauth-provider/sign-in-flow#post-login-screen).
+3. The install receives a short-lived registration token and uses it as the initial access token to register its own client.
+4. The client uses `client_credentials` from then on, even if the administrator leaves the organization.
+
+Approval creates a credential that acts for the whole organization and outlives the approver. A phished approval or a stolen key therefore costs more than a stolen user token. Don't use this flow for:
+
+* A tool each person runs for themselves. Use the device code grant directly.
+* An app that serves several organizations. Register one client.
+* AI agents acting for users. Give them each user's own tokens.
+* Machines that run untrusted code, such as CI runners, or devices in public places, such as payment terminals.
+* High-value scopes, such as admin or payment access. Have an administrator issue the initial access token from your app instead.
+
+Add `oauthDeviceAuthorization({ expiresIn: "5min" })` and a [post-login page](/docs/plugins/oauth-provider/sign-in-flow#post-login-screen) whose `consentReferenceId` returns the chosen organization. Then configure the provider:
+
+```ts title="auth.ts"
+const registrationResource = "https://auth.example.com/connector-registration";
+
+oauthProvider({
+  allowDynamicClientRegistration: true,
+  scopes: ["openid", "connector:register", "invoices:write"],
+  // Registration tokens only work here and expire after 5 minutes
+  resources: [{
+    identifier: registrationResource,
+    allowedScopes: ["connector:register", "invoices:write"],
+    accessTokenTtl: 300,
+  }],
+  // Deleting a client does not invalidate tokens it already holds
+  m2mAccessTokenExpiresIn: 600,
+  validateInitialAccessToken: async ({ initialAccessToken }) => {
+    // Your own helpers: verify the token, use it once, recheck the admin
+    const token = await verifyRegistrationToken(initialAccessToken);
+    if (!token || !(await markRegistrationTokenUsed(token.jti))) return false;
+    if (!(await isOrganizationAdmin(token.sub, token.reference_id))) return false;
+    return {
+      referenceId: token.reference_id, // [!code highlight]
+      // Only machine scopes the administrator approved
+      clientCredentialsScopes: token.scopes.filter((scope) => scope === "invoices:write"), // [!code highlight]
+    };
+  },
+})
+```
+
+`verifyRegistrationToken` verifies the access token as a JWT against `auth.api.getJwks()`, with your JWT plugin's `issuer` and `registrationResource` as audience. It also checks that `azp` is the installer client and that `scope` includes `connector:register`.
+
+Create one public installer client with [`adminCreateOAuthClient`](#restricted-fields) and share its `client_id` with every install. Give it:
+
+* `token_endpoint_auth_method: "none"`
+* the `urn:ietf:params:oauth:grant-type:device_code` grant
+* `scope: "connector:register invoices:write"`
+* `resources: [registrationResource]`. Without the resource link, device requests fail with `invalid_target`.
+
+The install requests a device code with that `client_id`, `scope: "connector:register invoices:write"`, and `resource: registrationResource`. Requesting the machine scopes here lets the administrator see them. The install shows the code and polls the token endpoint. It then registers with:
+
+* the token as `Authorization: Bearer`
+* `token_endpoint_auth_method: "private_key_jwt"`, with its public key in `jwks`
+* `grant_types: ["client_credentials"]`
+
+Keep the private key in the platform's key store.
+
+Keep these protections:
+
+* **Say what approval does.** Your consent page must state that approving creates a credential that acts for the organization with the listed scopes and keeps working after the approver leaves.
+* **Approved scopes only.** Take machine scopes from the token's `scope`, never from the registration request.
+* **Single use.** Reject a registration token whose `jti` was already used.
+* **Recheck the administrator.** Their role can change between approval and registration.
+* **Tell the organization.** Notify its administrators of each new enrollment, and record who approved it (the token's `sub`).
+* **Device code phishing.** Every install shares the installer client, so anyone can start a flow and send an administrator its code ([RFC 8628 §5.4](https://datatracker.ietf.org/doc/html/rfc8628#section-5.4)). Show the user code on your consent page, and tell administrators to approve only a code their own install displays.
+* **Copied installs.** A copy, such as a staging clone of the install's database, carries the original client's key. Make the copy discard it and enroll again.
 
 ### Redirect URI forms
 
@@ -226,7 +315,7 @@ Before the callback runs, Better Auth rejects only malformed URIs, credentials, 
   Accepting extra URIs relaxes the exact matching of [RFC 9700 §2.1](https://datatracker.ietf.org/doc/html/rfc9700#section-2.1). Accept only hosts you control that untrusted people cannot deploy to, and pin the scheme, host suffix, port, path, and query. If untrusted clients can register arbitrary URIs, a match in `registeredUris` does not prove which client it is.
 </Callout>
 
-With [pairwise subject identifiers](/docs/plugins/oauth-provider/openid-connect#pairwise-subject-identifiers), every accepted host shares the sector of the client's first registered URI, and so the same `sub`.
+With [pairwise subject identifiers](/docs/plugins/oauth-provider/openid-connect#pairwise-subject-identifiers), a URI the callback accepts does not change the client's sector, which comes from its registered redirect URIs. The client receives the same `sub` for a user whichever accepted URI it uses.
 
 ## HTTP redirect URIs
 
@@ -249,7 +338,7 @@ oauthProvider({
 })
 ```
 
-The callback applies at client registration and updates (`redirect_uris` and `post_logout_redirect_uris`), at the authorize endpoint, and at the end-session endpoint. Removing or narrowing it stops redirects to `http` URIs registered under it. It does not change matching: a `web` client on a loopback host must use the registered port, and native clients keep the exact loopback host rule. Credentials, fragments, and dangerous schemes are always rejected, and `backchannel_logout_uri` is not affected.
+The callback applies at client registration and updates (`redirect_uris` and `post_logout_redirect_uris`), at the authorize endpoint, and at the end-session endpoint. Removing or narrowing it stops redirects to `http` URIs registered under it. It does not change matching: a `web` client on a loopback host must use the registered port, and native clients keep the exact loopback host rule. Credentials, fragments, and dangerous schemes are always rejected. `backchannel_logout_uri` and `frontchannel_logout_uri` are not affected, so an `http` logout URI must still be on a loopback host.
 
 When the authorize endpoint rejects an `http` redirect URI, it shows the server error page with `invalid_request` instead of sending the error to that URI.
 
@@ -278,9 +367,11 @@ Prefer inline `jwks` for clients whose host you do not control.
 * `jwks_uri` must be an HTTPS URL on a public host. Its origin must be in [`trustedOrigins`](/docs/reference/options#trustedorigins), unless it matches the origin of a URL `client_id` registered through a client discovery, or the discovery explicitly allows the key origin as described below. `trustedOrigins` applies to the whole app. That origin is then also trusted for redirects and requests.
 * A CIMD client whose keys are on another origin can be allowed with the CIMD plugin's [`isCrossOriginJwksUriAllowed`](/docs/plugins/cimd#key-set-origin) instead. Better Auth calls it only for a `jwks_uri` that the rule above rejects, and only a resolved `true` allows it. Keep it narrow: match the client origin and the key origin together. A CIMD document is written by the client, and Better Auth fetches its `jwks_uri` without the metadata document's fetch limits. Custom client discoveries can implement the same hook. Clients registered without a discovery, including those created through Dynamic Client Registration, still need `trustedOrigins`.
 
-Better Auth caches a `jwks_uri` key set for 5 minutes in each server process. When refetching it fails, the cached keys keep verifying assertions, including those without a `kid`, for up to 10 minutes after the last successful fetch, unless the response was not a valid key set. A client discovery can extend this window for transient failures with `jwksStaleIfError`. Values below ten minutes leave the existing window in place. The CIMD plugin sets it from [`metadataStaleIfError`](/docs/plugins/cimd#transient-refresh-failures).
+Each provider instance caches a `jwks_uri` key set for 5 minutes. If a refresh fails, the default fallback can use the cached set if it is less than 10 minutes old when the refresh fails. A response containing an invalid key set fails verification. An assertion without a `kid` can still verify if exactly one cached key is eligible for its signing algorithm.
 
-When an assertion names a key the cached set lacks, such as a `kid` the client published after the set was cached, Better Auth fetches the `jwks_uri` again before it rejects the assertion ([OIDC Core §10.1.1](https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys)). Concurrent assertions for the same `jwks_uri` share one fetch, but that refetch never uses a fetch that started before the assertion arrived, so a key published before the client signed is always seen. If that refetch fails, the assertion is rejected, even while older keys are served stale.
+A client discovery can extend the fallback for eligible transient failures with `jwksStaleIfError`. Values below 600 seconds keep the default 10-minute window. CIMD takes this setting from [`metadataStaleIfError`](/docs/plugins/cimd#transient-refresh-failures).
+
+Concurrent assertions can share a key-set fetch that started after they arrived. An assertion that names a missing key can trigger one extra fetch, subject to the [unknown-key cooldown](#rotating-jwks_uri-keys). If the refetch fails and the key is still missing, verification fails even when older keys can still verify other assertions.
 
 The client sends `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer` and the signed `client_assertion` instead of a secret. The assertion is signed with `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, or `EdDSA`, and must contain:
 
@@ -288,13 +379,17 @@ The client sends `client_assertion_type=urn:ietf:params:oauth:client-assertion-t
 | ----- | ------------------------------------------------------------------------------------------------------------------ |
 | `iss` | The `client_id`                                                                                                    |
 | `sub` | The `client_id`                                                                                                    |
-| `aud` | The URL of the endpoint that receives the assertion, or the provider's issuer                                      |
+| `aud` | The provider's issuer, and no other value                                                                          |
 | `exp` | Required. At most `assertionMaxLifetime` (default 300 seconds) from now. Allows `assertionClockTolerance` of skew. |
 | `nbf` | Optional. When present, not in the future. Allows `assertionClockTolerance` of skew.                               |
 | `jti` | Required. A unique value for each assertion                                                                        |
 | `iat` | Optional. When present, not older than `assertionMaxLifetime`. Allows `assertionClockTolerance` of skew.           |
 
 A client whose clock runs ahead of the provider's can send an `nbf` that is still in the future when the provider checks it, and one whose clock runs behind can send an `exp` that has already passed. Both fail with `401 invalid_client` and "client assertion signature verification failed". To accept a small skew, set `assertionClockTolerance` to the number of seconds to allow. It defaults to `0` and is capped at `60`. The provider keeps each `jti` until the assertion's `exp` plus the tolerance, so a replayed assertion is still rejected.
+
+The same assertion audience applies at the token, introspection, revocation, and PAR endpoints. The issuer is the only accepted audience because [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) requires it. A client that signs for an endpoint URL can be tricked into signing an assertion that a malicious server replays here. Clients should also set the JOSE header `typ` to `client-authentication+jwt`. The provider also accepts an assertion without it or with `typ: "JWT"`.
+
+To keep accepting clients that sign for the URL of the endpoint they call while you move them to the issuer, set `assertionAudience: "issuer-or-endpoint"`. See [`assertionAudience`](/docs/plugins/oauth-provider/reference) for what it accepts and the protection it removes.
 
 ### Rotating client keys
 
@@ -305,6 +400,21 @@ Any key left out of the new set stops working at once. To roll a key without dow
 <Callout type="info">
   The provider refuses to start with this option on the memory adapter or with `advanced.database.generateId: "serial"`, because neither enforces single-use assertions.
 </Callout>
+
+### Rotating `jwks_uri` keys
+
+Better Auth caches a client's `jwks_uri` key set for 5 minutes. When an assertion names a key the cached set lacks, such as a `kid` the client published after the set was cached, Better Auth fetches the `jwks_uri` again and verifies against the new set ([OIDC Core §10.1.1](https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys)). It does this at most once every 60 seconds per cache entry, whether or not the fetch succeeds, so assertions that name keys the client never published add at most one fetch a minute on top of the regular cache refresh. Each provider instance has a cache of up to 500 key sets. Its entries are separate for managed clients and for each discovery. Evicting an entry also drops its cooldown.
+
+An assertion signed with a key missing from the cached key set, such as a newly published key, fails with `401 invalid_client` when another unknown-key fetch of the same `jwks_uri` started in the last 60 seconds, even if that fetch failed, unless a request has already cached a set that holds the key. The client can retry after the 60 seconds.
+
+To rotate without failed authentications, keep the `jwks_uri` reachable throughout, give every key a unique `kid`, and follow this order:
+
+1. Publish the new key at the `jwks_uri`, next to the old key.
+2. Wait 5 minutes for older cache entries to expire, then start signing with the new key.
+3. Keep the old key published until the assertions signed with it have expired, which takes `assertionMaxLifetime` (5 minutes by default).
+4. Remove the old key. A server may still accept it from a cache entry less than 5 minutes old. If the endpoint is unreachable, the default fallback accepts a cached set less than 10 minutes old when the refresh fails. For eligible transient failures, a discovery can allow cached keys up to 24 hours old with `jwksStaleIfError`. CIMD takes that window from [`metadataStaleIfError`](/docs/plugins/cimd#transient-refresh-failures). These windows measure the age of the key set from the start of its last successful fetch.
+
+A client with inline `jwks` has no refetch. To rotate its keys, see [Rotating client keys](#rotating-client-keys).
 
 ## Trusted clients
 
@@ -334,7 +444,10 @@ To limit which client actions a signed-in user may take, define `clientPrivilege
 
 It receives `action` (`create`, `read`, `update`, `delete`, `list`, `rotate`, or `configure-client-credentials-scopes`), `user`, `session`, `headers`, and, for an existing client, `clientId`. `clientId` comes from the request. It does not prove that the client exists or who owns it.
 
-Ownership is checked after this callback, so returning `true` does not grant access to another owner's client. There is one exception. An `adminUpdateOAuthClient` call that changes only `client_credentials_scopes` can change another owner's client when the callback approves both `update` and `configure-client-credentials-scopes`.
+Ownership is checked after this callback, so returning `true` does not grant access to another owner's client. `adminUpdateOAuthClient` has two exceptions, which also cover clients with no owner, such as anonymous registrations and metadata document clients:
+
+* A call that changes only `enable_end_session` needs the callback to approve `update`.
+* A call that changes `client_credentials_scopes`, with or without `enable_end_session`, needs it to approve both `update` and `configure-client-credentials-scopes`.
 
 ```ts title="auth.ts"
 oauthProvider({
@@ -375,7 +488,9 @@ oauthProvider({
 })
 ```
 
-Deleting a consent removes only that organization's consent and does not revoke issued tokens. To add organization claims per client, see [Client-specific access token claims](/docs/plugins/oauth-provider/tokens#client-specific-access-token-claims).
+The provider also puts the organization in the access token as the [`reference_id` claim](/docs/plugins/oauth-provider/tokens#consent-reference-claim). A client can also name the organization in its authorization request, or your consent page can ask for it. See [Organization from the request or the consent page](/docs/plugins/oauth-provider/sign-in-flow#organization-from-the-request-or-the-consent-page).
+
+Deleting a consent removes only that organization's consent, and revokes only the tokens issued under it. See [Revoke tokens with a consent](/docs/plugins/oauth-provider/tokens#revoke-tokens-with-a-consent). To add organization claims per client, see [Client-specific access token claims](/docs/plugins/oauth-provider/tokens#client-specific-access-token-claims).
 
 ### An organization owns the client
 
@@ -405,4 +520,4 @@ The client endpoints treat such a client as nobody's:
 
 Manage it in the database instead.
 
-Software that each organization runs as its own client should register with an initial access token instead.
+Software that each organization runs as its own client should register with an initial access token instead, as in [Enrolling agents and devices](#enrolling-agents-and-devices).

@@ -398,6 +398,10 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 				const sendVerificationEmail =
 					ctx.context.options.emailVerification?.sendVerificationEmail;
 				if (shouldSendVerificationEmail && sendVerificationEmail) {
+					// The transaction can roll back or, on MongoDB, run again, so the
+					// email waits for the commit. The token is minted then, so the wait
+					// doesn't use up its expiry. A throw after the commit is logged.
+					const user = createdUser;
 					const callbackURL = body.callbackURL
 						? encodeURIComponent(body.callbackURL)
 						: encodeURIComponent("/");
@@ -406,17 +410,14 @@ export const signUpEmail = <O extends BetterAuthOptions>() =>
 						async () => {
 							const token = await createEmailVerificationToken(
 								ctx.context.secret,
-								createdUser.email,
+								user.email,
 								undefined,
 								ctx.context.options.emailVerification?.expiresIn,
-								{ userId: createdUser.id },
+								{ userId: user.id },
 							);
 							const url = `${ctx.context.baseURL}/verify-email?token=${token}&callbackURL=${callbackURL}`;
 							await ctx.context.runInBackgroundOrAwait(
-								sendVerificationEmail(
-									{ user: createdUser, url, token },
-									request,
-								),
+								sendVerificationEmail({ user, url, token }, request),
 							);
 						},
 						{

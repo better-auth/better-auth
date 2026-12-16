@@ -14,9 +14,11 @@ import {
 } from "jose";
 import { logger } from "../env";
 import { isAPIError } from "../utils/is-api-error";
-import type { DpopReplayStore } from "./dpop";
+import type { DpopNonceOptions, DpopReplayStore } from "./dpop";
 import {
+	createDpopNonce,
 	createInMemoryDpopReplayStore,
+	DPOP_NONCE_HEADER,
 	enforceDpopBinding,
 	getDpopJktFromPayload,
 	isDpopBindingError,
@@ -332,6 +334,16 @@ export interface VerifyAccessTokenOptions {
 	jwksCacheKey?: object;
 	/** If provided, can verify a token remotely */
 	remoteVerify?: VerifyAccessTokenRemote;
+	/**
+	 * In-process introspection used instead of `jwksUrl` and `remoteVerify`,
+	 * for a verifier running in the same process as the authorization server.
+	 * Resolves to the token's RFC 7662 introspection response.
+	 *
+	 * @internal
+	 */
+	introspect?: (
+		token: string,
+	) => Promise<JWTPayload & { active?: boolean | undefined }>;
 }
 
 export interface VerifyAccessTokenRequestOptions
@@ -350,6 +362,31 @@ export interface VerifyAccessTokenRequestOptions
 		 */
 		replayStore?: DpopReplayStore;
 		signingAlgorithms?: readonly string[];
+		/**
+		 * Require server-provided nonces in DPoP proofs (RFC 9449 §9).
+		 *
+		 * A DPoP request whose proof has no nonce, or an expired one, or one
+		 * minted under another secret, fails with a `401` `use_dpop_nonce` error.
+		 * The error carries a fresh nonce in its `DPoP-Nonce` header, with
+		 * `Cache-Control: no-store`. Pass the error to
+		 * `createResourceServerChallenge` to answer with the matching
+		 * `WWW-Authenticate: DPoP` challenge. Bearer requests are unaffected.
+		 *
+		 * Send the next nonce on successful DPoP responses with
+		 * `createDpopNonce({ secret })`. An API that should accept the
+		 * authorization server's nonces, such as one on the same origin, uses the
+		 * authorization server's secret.
+		 */
+		nonce?: DpopNonceOptions & {
+			/**
+			 * Whether DPoP proofs must carry a nonce. `false`, like omitting
+			 * `nonce`, turns nonces off: the API neither checks nor issues them.
+			 * There is no mode that issues nonces without requiring them, because
+			 * a server that has handed out a nonce must not accept proofs without
+			 * one (RFC 9449 §11.3).
+			 */
+			required: boolean;
+		};
 	};
 }
 
@@ -565,6 +602,44 @@ async function getJwksForVerification(
 	}
 }
 
+/**
+ * Checks an RFC 7662 introspection response against the verifier's claim
+ * options. A response is a claim set with no JOSE header, so `typ` (RFC 9068
+ * §4) can only be enforced by local verification.
+ */
+function verifyIntrospectionResponse(
+	introspect: JWTPayload & { active?: boolean | undefined },
+	verifyOptions: VerifyAccessTokenOptions["verifyOptions"],
+	allowMissingAudience: boolean,
+): JWTPayload {
+	if (!introspect.active) throw invalidTokenError("token inactive");
+	// Audience is enforced by default: when `verifyOptions.audience` is set but
+	// the response omits `aud` (or it mismatches), `UnsecuredJWT.decode` throws
+	// and the token is rejected. Otherwise a token issued for a different
+	// resource or client on the same issuer would also pass. Only a caller that
+	// opted in with `remoteVerify.allowMissingAudience` skips that check.
+	try {
+		const unsecuredJwt = new UnsecuredJWT(introspect).encode();
+		const { typ: _typ, audience, ...claimOptions } = verifyOptions;
+		const skipAudience = !introspect.aud && allowMissingAudience;
+		return UnsecuredJWT.decode(
+			unsecuredJwt,
+			skipAudience ? claimOptions : { ...claimOptions, audience },
+		).payload;
+	} catch (error) {
+		if (error instanceof joseErrors.JWTExpired) {
+			throw invalidTokenError("token expired");
+		}
+		if (
+			error instanceof joseErrors.JOSEError &&
+			!isJoseInfrastructureError(error)
+		) {
+			throw invalidTokenError("invalid access token");
+		}
+		throw new Error(error as unknown as string);
+	}
+}
+
 async function verifyAccessTokenPayload(
 	token: string,
 	opts: VerifyAccessTokenOptions,
@@ -572,7 +647,13 @@ async function verifyAccessTokenPayload(
 	let payload: JWTPayload | undefined;
 	// Locally verify
 	const jwksFetch = opts.jwksFetch ?? opts.jwksUrl;
-	if (jwksFetch && !opts?.remoteVerify?.force) {
+	if (opts.introspect) {
+		payload = verifyIntrospectionResponse(
+			await opts.introspect(token),
+			opts.verifyOptions,
+			false,
+		);
+	} else if (jwksFetch && !opts?.remoteVerify?.force) {
 		try {
 			payload = await verifyJwsAccessToken(token, {
 				jwksFetch,
@@ -600,7 +681,7 @@ async function verifyAccessTokenPayload(
 	}
 
 	// Remote verify
-	if (opts?.remoteVerify) {
+	if (opts?.remoteVerify && !opts.introspect) {
 		const { data: introspect, error: introspectError } =
 			await fetchRefusingRedirects<
 				JWTPayload & {
@@ -627,38 +708,11 @@ async function verifyAccessTokenPayload(
 			throw new APIError("INTERNAL_SERVER_ERROR", {
 				message: "introspection failed",
 			});
-		if (!introspect.active) throw invalidTokenError("token inactive");
-		// Verifies payload using verify options (token valid through introspect).
-		// Audience is enforced by default: when `verifyOptions.audience` is set
-		// but the introspection response omits `aud` (or it mismatches),
-		// `UnsecuredJWT.decode` throws and the token is rejected. Otherwise a
-		// token issued for a different resource/client on the same issuer would
-		// also pass. Only drop the audience check when the caller has explicitly
-		// opted in via `remoteVerify.allowMissingAudience`.
-		// `typ` checks the JWT header (RFC 9068 §4). An introspection response is
-		// a claim set with no header, so only the local check can enforce it.
-		try {
-			const unsecuredJwt = new UnsecuredJWT(introspect).encode();
-			const { typ: _typ, audience, ...claimOptions } = opts.verifyOptions;
-			const skipAudience =
-				!introspect.aud && opts.remoteVerify.allowMissingAudience === true;
-			const verify = UnsecuredJWT.decode(
-				unsecuredJwt,
-				skipAudience ? claimOptions : { ...claimOptions, audience },
-			);
-			payload = verify.payload;
-		} catch (error) {
-			if (error instanceof joseErrors.JWTExpired) {
-				throw invalidTokenError("token expired");
-			}
-			if (
-				error instanceof joseErrors.JOSEError &&
-				!isJoseInfrastructureError(error)
-			) {
-				throw invalidTokenError("invalid access token");
-			}
-			throw new Error(error as unknown as string);
-		}
+		payload = verifyIntrospectionResponse(
+			introspect,
+			opts.verifyOptions,
+			opts.remoteVerify.allowMissingAudience === true,
+		);
 	}
 
 	if (!payload) throw invalidTokenError("no token payload");
@@ -777,7 +831,8 @@ export function isInsufficientScopeError(error: unknown): error is APIError {
 
 function throwDpopUnauthorized(
 	message: string,
-	error?: "invalid_dpop_proof" | "invalid_token",
+	error?: "invalid_dpop_proof" | "invalid_token" | "use_dpop_nonce",
+	headers?: Record<string, string>,
 ): never {
 	throw new APIError(
 		"UNAUTHORIZED",
@@ -788,6 +843,7 @@ function throwDpopUnauthorized(
 					error_description: message,
 				}
 			: { message },
+		headers,
 	);
 }
 
@@ -838,15 +894,14 @@ export async function verifyAccessTokenRequest(
 	}
 	// RFC 6750 §2.1 / RFC 9449 §7.1: an access token is presented with the
 	// `Bearer` or `DPoP` scheme. Reject a scheme-less or unknown-scheme value
-	// rather than accept a bare token.
+	// rather than accept a bare token. RFC 6750 §3.1 counts an unsupported
+	// scheme as no credentials, so the error carries no error code.
 	if (authorization.scheme === "Unknown") {
-		throwDpopUnauthorized(
-			"authorization scheme must be Bearer or DPoP",
-			"invalid_token",
-		);
+		throwDpopUnauthorized("authorization scheme must be Bearer or DPoP");
 	}
 
 	const payload = await verifyAccessTokenPayload(authorization.token, opts);
+	const nonce = opts.dpop?.nonce?.required ? opts.dpop.nonce : undefined;
 
 	try {
 		await enforceDpopBinding({
@@ -858,10 +913,25 @@ export async function verifyAccessTokenRequest(
 			replayStore: opts.dpop?.replayStore ?? defaultDpopReplayStore,
 			proofMaxAgeSeconds: opts.dpop?.proofMaxAgeSeconds,
 			signingAlgorithms: opts.dpop?.signingAlgorithms,
+			nonce,
 		});
 	} catch (error) {
 		if (isDpopBindingError(error)) {
-			throwDpopUnauthorized(error.message, error.code);
+			throwDpopUnauthorized(
+				error.message,
+				error.code,
+				error.code === "use_dpop_nonce" && nonce
+					? {
+							// RFC 9449 §8.2: a response that carries a nonce must not be
+							// cached, or a cache could hand out the nonce after it expires.
+							"Cache-Control": "no-store",
+							[DPOP_NONCE_HEADER]: await createDpopNonce({
+								secret: nonce.secret,
+							}),
+							"Access-Control-Expose-Headers": DPOP_NONCE_HEADER,
+						}
+					: undefined,
+			);
 		}
 		throw error;
 	}

@@ -1,28 +1,26 @@
+import { createHash } from "node:crypto";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { clientCredentialsTokenRequest } from "@better-auth/core/oauth2";
 import { memoryAdapter } from "@better-auth/memory-adapter";
-import { createAuthEndpoint } from "better-auth/api";
+import { APIError, createAuthEndpoint } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import type { ProviderOptions } from "better-auth/oauth2";
 import {
 	authorizationCodeRequest,
 	createAuthorizationURL,
-	deriveDpopAth,
-	deriveDpopJkt,
 	refreshAccessTokenRequest,
 } from "better-auth/oauth2";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { BetterAuthPlugin } from "better-auth/types";
-import type { JWK } from "jose";
 import {
 	base64url,
 	createLocalJWKSet,
 	decodeJwt,
-	exportJWK,
+	decodeProtectedHeader,
 	generateKeyPair,
 	jwtVerify,
 	SignJWT,
@@ -30,6 +28,7 @@ import {
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
+import { createDpopKey, createDpopProof } from "./test-utils/dpop";
 import { confirmationTokenType, getOAuthProviderApi } from "./token";
 import type {
 	Confirmation,
@@ -54,6 +53,40 @@ type OAuthTokenResponse = {
 	refresh_call?: string;
 	[key: string]: unknown;
 };
+
+/** Pauses the next insert into `model` until `release` is called. */
+async function holdNextInsert(
+	auth: {
+		$context: Promise<{
+			adapter: { create(data: { model: string }): Promise<unknown> };
+		}>;
+	},
+	model: "oauthAccessToken" | "oauthRefreshToken",
+) {
+	const { adapter } = await auth.$context;
+	const create = adapter.create.bind(adapter);
+	const reached = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const spy = vi.spyOn(adapter, "create");
+	spy.mockImplementation(async (...args) => {
+		if (args[0].model === model) {
+			spy.mockRestore();
+			reached.resolve();
+			await released.promise;
+		}
+		return create(...args);
+	});
+	return {
+		reached: reached.promise,
+		release: released.resolve,
+		// Release too, so a test that fails early does not leave the held
+		// request pending.
+		restore: () => {
+			released.resolve();
+			spy.mockRestore();
+		},
+	};
+}
 
 describe("oauth token - authorization_code", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
@@ -431,10 +464,12 @@ describe("oauth token - authorization_code", async () => {
 	});
 
 	/**
-	 * Concurrent redemption of the same authorization code must mint
-	 * tokens for exactly one caller. Before the atomic-consume primitive,
-	 * two requests could both pass the find step before either delete
-	 * completed and both proceeded to issue token pairs.
+	 * Concurrent redemption of the same authorization code must not mint
+	 * tokens for two callers. Before the atomic-consume primitive, two
+	 * requests could both pass the find step before either delete completed
+	 * and both proceeded to issue token pairs. The request that loses the
+	 * consume is a reuse by the issuing client, so it revokes the grant the
+	 * winner is still issuing (RFC 6749 §4.1.2), and both fail.
 	 *
 	 * The interleaving relies on the in-memory adapter yielding control at
 	 * each `await` boundary; reverting `consumeVerificationValue` to the old
@@ -443,7 +478,7 @@ describe("oauth token - authorization_code", async () => {
 	 *
 	 * @see https://github.com/better-auth/better-auth/security/advisories/GHSA-7w99-5wm4-3g79
 	 */
-	it("rejects concurrent redemption of the same authorization code", async () => {
+	it("issues no tokens for concurrent redemption of the same authorization code", async () => {
 		if (!oauthClient?.client_id || !oauthClient?.client_secret) {
 			throw Error("beforeAll not run properly");
 		}
@@ -466,15 +501,8 @@ describe("oauth token - authorization_code", async () => {
 			validateAuthCode({ code: code!, codeVerifier }),
 		]);
 
-		const successes = [first, second].filter((r) => r.error === null);
-		const failures = [first, second].filter((r) => r.error !== null);
-		expect(successes).toHaveLength(1);
-		expect(failures).toHaveLength(1);
-		expect(successes[0]?.data?.access_token).toBeDefined();
-		expect(successes[0]?.data?.id_token).toBeDefined();
-		expect((failures[0]?.error as { error?: string } | undefined)?.error).toBe(
-			"invalid_grant",
-		);
+		expect(first.error).toMatchObject({ error: "invalid_grant" });
+		expect(second.error).toMatchObject({ error: "invalid_grant" });
 	});
 
 	/**
@@ -751,6 +779,372 @@ describe("oauth token - authorization_code", async () => {
 		expect((response.error as { error?: string })?.error).toBe(
 			"invalid_client",
 		);
+	});
+
+	/**
+	 * A reused code revokes the tokens issued from it only when the request
+	 * proves it comes from the client the code was issued to: the same
+	 * authenticated client and, when the code was issued with PKCE, the
+	 * matching `code_verifier`. Otherwise anyone holding a leaked code could
+	 * revoke the real client's tokens.
+	 *
+	 * @see https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1#section-7.5.3
+	 */
+	describe("authorization code reuse", () => {
+		async function issueCode(
+			clientId: string,
+			codeVerifier: string | undefined,
+			scopes = ["openid", "offline_access"],
+		) {
+			const { url } = await createAuthUrl({
+				options: { clientId, redirectURI: redirectUri },
+				scopes,
+				codeVerifier,
+			});
+			let location = "";
+			await client.$fetch(url.toString(), {
+				onError(context) {
+					location = context.response.headers.get("Location") || "";
+				},
+			});
+			const code = new URL(location).searchParams.get("code");
+			if (!code) throw new Error(`no code in redirect: ${location}`);
+			return code;
+		}
+
+		function redeem(params: Record<string, string>) {
+			return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "authorization_code",
+					redirect_uri: redirectUri,
+					...params,
+				}),
+			});
+		}
+
+		async function accessTokenWorks(accessToken: string) {
+			const userinfo = await client.$fetch("/oauth2/userinfo", {
+				headers: { Authorization: `Bearer ${accessToken}` },
+			});
+			return userinfo.error === null;
+		}
+
+		async function createPublicClient() {
+			const registered = await auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					token_endpoint_auth_method: "none",
+					grant_types: ["authorization_code", "refresh_token"],
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					skip_consent: true,
+				},
+			});
+			return registered.client_id;
+		}
+
+		async function countTokens(clientId: string) {
+			const { adapter } = await auth.$context;
+			const where = [{ field: "clientId", value: clientId }];
+			return {
+				access: await adapter.count({ model: "oauthAccessToken", where }),
+				refresh: await adapter.count({ model: "oauthRefreshToken", where }),
+			};
+		}
+
+		/**
+		 * The replay can run after the first redemption consumed the code but
+		 * before it stored any token, so the replay's delete finds nothing.
+		 *
+		 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2
+		 */
+		it.each([
+			{ scopes: ["openid", "offline_access"], held: "oauthRefreshToken" },
+			{ scopes: ["openid"], held: "oauthAccessToken" },
+		] as const)(
+			"revokes the tokens a racing redemption stores after the replay ($held)",
+			async ({ scopes, held }) => {
+				const clientId = await createPublicClient();
+				const codeVerifier = generateRandomString(43);
+				const code = await issueCode(clientId, codeVerifier, [...scopes]);
+				const insert = await holdNextInsert(auth, held);
+				try {
+					const redeeming = redeem({
+						client_id: clientId,
+						code,
+						code_verifier: codeVerifier,
+					});
+					await insert.reached;
+					const replay = await redeem({
+						client_id: clientId,
+						code,
+						code_verifier: codeVerifier,
+					});
+					insert.release();
+					const redeemed = await redeeming;
+
+					expect(replay.error).toMatchObject({ error: "invalid_grant" });
+					expect(redeemed.error).toMatchObject({ error: "invalid_grant" });
+					expect(await countTokens(clientId)).toEqual({
+						access: 0,
+						refresh: 0,
+					});
+				} finally {
+					insert.restore();
+				}
+			},
+		);
+
+		it("keeps a public client's tokens when the reused code carries a wrong code_verifier", async () => {
+			const clientId = await createPublicClient();
+			const codeVerifier = generateRandomString(43);
+			const code = await issueCode(clientId, codeVerifier);
+			const tokens = await redeem({
+				client_id: clientId,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(tokens.error).toBeNull();
+
+			const replay = await redeem({
+				client_id: clientId,
+				code,
+				code_verifier: generateRandomString(43),
+			});
+			expect(replay.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+			});
+
+			expect(await accessTokenWorks(tokens.data!.access_token!)).toBe(true);
+			const refreshed = await client.$fetch<OAuthTokenResponse>(
+				"/oauth2/token",
+				{
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({
+						grant_type: "refresh_token",
+						client_id: clientId,
+						refresh_token: tokens.data!.refresh_token!,
+					}),
+				},
+			);
+			expect(refreshed.error).toBeNull();
+		});
+
+		it("revokes a public client's tokens when the reused code carries the matching code_verifier", async () => {
+			const clientId = await createPublicClient();
+			const codeVerifier = generateRandomString(43);
+			const code = await issueCode(clientId, codeVerifier);
+			const tokens = await redeem({
+				client_id: clientId,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(tokens.error).toBeNull();
+
+			const replay = await redeem({
+				client_id: clientId,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(replay.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+			});
+			expect(await accessTokenWorks(tokens.data!.access_token!)).toBe(false);
+		});
+
+		function refresh(clientId: string, refreshToken: string) {
+			return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "refresh_token",
+					client_id: clientId,
+					refresh_token: refreshToken,
+				}),
+			});
+		}
+
+		it("revokes the refresh token when the issuing client reuses the code after the code expired", async () => {
+			const clientId = await createPublicClient();
+			const codeVerifier = generateRandomString(43);
+			const code = await issueCode(clientId, codeVerifier);
+			const tokens = await redeem({
+				client_id: clientId,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(tokens.error).toBeNull();
+
+			const hour = 60 * 60 * 1000;
+			vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2 * hour });
+			try {
+				const replay = await redeem({
+					client_id: clientId,
+					code,
+					code_verifier: codeVerifier,
+				});
+				expect(replay.error).toMatchObject({
+					status: 400,
+					error: "invalid_grant",
+				});
+				const refreshed = await refresh(clientId, tokens.data!.refresh_token!);
+				expect(refreshed.error).toMatchObject({
+					status: 400,
+					error: "invalid_grant",
+				});
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("records the code before consuming it, so a concurrent duplicate can revoke", async () => {
+			const clientId = await createPublicClient();
+			const codeVerifier = generateRandomString(43);
+			const code = await issueCode(clientId, codeVerifier);
+			const { internalAdapter } = await auth.$context;
+			const consume = internalAdapter.consumeVerificationValue;
+			let recordedBeforeConsume: boolean | undefined;
+			const spy = vi
+				.spyOn(internalAdapter, "consumeVerificationValue")
+				.mockImplementation(async (identifier) => {
+					if (recordedBeforeConsume === undefined) {
+						recordedBeforeConsume =
+							(await internalAdapter.findVerificationValue(
+								`oauth_consumed_code:${identifier}`,
+							)) !== null;
+					}
+					return consume(identifier);
+				});
+			try {
+				const tokens = await redeem({
+					client_id: clientId,
+					code,
+					code_verifier: codeVerifier,
+				});
+				expect(tokens.error).toBeNull();
+			} finally {
+				spy.mockRestore();
+			}
+			expect(recordedBeforeConsume).toBe(true);
+		});
+
+		it("keeps the reuse record alive across refresh-token rotations", async () => {
+			const clientId = await createPublicClient();
+			const codeVerifier = generateRandomString(43);
+			const code = await issueCode(clientId, codeVerifier);
+			const tokens = await redeem({
+				client_id: clientId,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(tokens.error).toBeNull();
+
+			const day = 24 * 60 * 60 * 1000;
+			const start = Date.now();
+			vi.useFakeTimers({ toFake: ["Date"], now: start + 20 * day });
+			try {
+				const rotated = await refresh(clientId, tokens.data!.refresh_token!);
+				expect(rotated.error).toBeNull();
+
+				// Past the 30-day refresh lifetime of the original redemption.
+				vi.setSystemTime(start + 40 * day);
+				const replay = await redeem({
+					client_id: clientId,
+					code,
+					code_verifier: codeVerifier,
+				});
+				expect(replay.error).toMatchObject({
+					status: 400,
+					error: "invalid_grant",
+				});
+				const refreshed = await refresh(clientId, rotated.data!.refresh_token!);
+				expect(refreshed.error).toMatchObject({
+					status: 400,
+					error: "invalid_grant",
+				});
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("keeps the tokens when another client reuses the code with the matching code_verifier", async () => {
+			const clientId = await createPublicClient();
+			const codeVerifier = generateRandomString(43);
+			const code = await issueCode(clientId, codeVerifier);
+			const tokens = await redeem({
+				client_id: clientId,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(tokens.error).toBeNull();
+
+			const replay = await redeem({
+				client_id: oauthClient!.client_id,
+				client_secret: oauthClient!.client_secret!,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(replay.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+			});
+			expect(await accessTokenWorks(tokens.data!.access_token!)).toBe(true);
+		});
+
+		it("keeps a confidential client's tokens when the reused PKCE code omits the code_verifier", async () => {
+			const codeVerifier = generateRandomString(43);
+			const code = await issueCode(oauthClient!.client_id, codeVerifier);
+			const credentials = {
+				client_id: oauthClient!.client_id,
+				client_secret: oauthClient!.client_secret!,
+			};
+			const tokens = await redeem({
+				...credentials,
+				code,
+				code_verifier: codeVerifier,
+			});
+			expect(tokens.error).toBeNull();
+
+			const replay = await redeem({ ...credentials, code });
+			expect(replay.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+			});
+			expect(await accessTokenWorks(tokens.data!.access_token!)).toBe(true);
+		});
+
+		it("revokes the tokens when the authenticated client reuses a code issued without PKCE", async () => {
+			const registered = await auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					token_endpoint_auth_method: "client_secret_post",
+					grant_types: ["authorization_code"],
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					skip_consent: true,
+					require_pkce: false,
+				},
+			});
+			const credentials = {
+				client_id: registered.client_id,
+				client_secret: registered.client_secret!,
+			};
+			const code = await issueCode(registered.client_id, undefined, ["openid"]);
+			const tokens = await redeem({ ...credentials, code });
+			expect(tokens.error).toBeNull();
+
+			const replay = await redeem({ ...credentials, code });
+			expect(replay.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+			});
+			expect(await accessTokenWorks(tokens.data!.access_token!)).toBe(false);
+		});
 	});
 
 	/**
@@ -1766,32 +2160,8 @@ describe("oauth token - refresh_token", async () => {
 			return {
 				reached: reached.promise,
 				release: released.resolve,
-				// Also release, so a failed test never leaves the held request paused.
-				restore: () => {
-					spy.mockRestore();
-					released.resolve();
-				},
-			};
-		}
-
-		/** Pauses the next access-token insert until `release` is called. */
-		async function holdNextAccessTokenInsert() {
-			const context = await authorizationServer.$context;
-			const create = context.adapter.create.bind(context.adapter);
-			const reached = Promise.withResolvers<void>();
-			const released = Promise.withResolvers<void>();
-			const spy = vi.spyOn(context.adapter, "create");
-			spy.mockImplementation(async (...args) => {
-				if (args[0].model === "oauthAccessToken") {
-					spy.mockRestore();
-					reached.resolve();
-					await released.promise;
-				}
-				return create(...args);
-			});
-			return {
-				reached: reached.promise,
-				release: released.resolve,
+				// Release too, so a test that fails early does not leave the held
+				// request pending.
 				restore: () => {
 					released.resolve();
 					spy.mockRestore();
@@ -1807,6 +2177,81 @@ describe("oauth token - refresh_token", async () => {
 			]);
 			expect(tokens?.refresh_token).toBeDefined();
 			return tokens!.refresh_token!;
+		}
+
+		/**
+		 * At the default interval no duplicate waits for a replay, so a rotation
+		 * that fails must not leave replay state on the rotated parent.
+		 *
+		 * @see https://github.com/better-auth/better-auth/issues/12087
+		 */
+		it("stores no replay state when a rotation fails at the default interval", async () => {
+			const context = await authorizationServer.$context;
+			const findRows = () =>
+				context.adapter.findMany<{
+					id: string;
+					revoked?: Date | null;
+					rotationReplayResponse?: string | null;
+				}>({
+					model: "oauthRefreshToken",
+					where: [{ field: "clientId", value: oauthClient!.client_id }],
+					limit: 1000,
+				});
+			const existingIds = new Set((await findRows()).map((row) => row.id));
+			const parentToken = await issueParentRefreshToken();
+			const parentId = (await findRows()).find(
+				(row) => !existingIds.has(row.id),
+			)?.id;
+			expect(parentId).toBeDefined();
+			const create = context.adapter.create.bind(context.adapter);
+			const spy = vi.spyOn(context.adapter, "create");
+			spy.mockImplementation(async (...args) => {
+				if (args[0].model === "oauthAccessToken") {
+					spy.mockRestore();
+					throw new Error("access token store unavailable");
+				}
+				return create(...args);
+			});
+			try {
+				expect((await refresh(parentToken)).error).not.toBeNull();
+			} finally {
+				spy.mockRestore();
+			}
+
+			const parent = (await findRows()).find((row) => row.id === parentId);
+			expect(parent?.revoked).toBeTruthy();
+			expect(parent?.rotationReplayResponse ?? null).toBeNull();
+		});
+
+		async function readRefreshTokenRows() {
+			const context = await authorizationServer.$context;
+			return context.adapter.findMany<{ id: string; grantId?: string | null }>({
+				model: "oauthRefreshToken",
+				where: [{ field: "clientId", value: oauthClient!.client_id }],
+				limit: 1000,
+			});
+		}
+
+		/** Issues a parent refresh token and returns the ID of the grant it starts. */
+		async function issueParentGrant() {
+			const before = new Set((await readRefreshTokenRows()).map((r) => r.id));
+			const refreshToken = await issueParentRefreshToken();
+			const issued = (await readRefreshTokenRows()).find(
+				(row) => !before.has(row.id),
+			);
+			expect(issued?.grantId).toBeTruthy();
+			return { refreshToken, grantId: issued!.grantId! };
+		}
+
+		async function countGrantRefreshTokens(grantId: string) {
+			const context = await authorizationServer.$context;
+			return context.adapter.count({
+				model: "oauthRefreshToken",
+				where: [
+					{ field: "clientId", value: oauthClient!.client_id },
+					{ field: "grantId", value: grantId },
+				],
+			});
 		}
 
 		it("rotates once and fails the other rotation with invalid_grant", async () => {
@@ -1844,7 +2289,10 @@ describe("oauth token - refresh_token", async () => {
 		 */
 		it("fails an in-flight rotation with invalid_grant when reuse revokes its family", async () => {
 			const parentToken = await issueParentRefreshToken();
-			const insert = await holdNextAccessTokenInsert();
+			const insert = await holdNextInsert(
+				authorizationServer,
+				"oauthAccessToken",
+			);
 			try {
 				const rotating = refresh(parentToken);
 				await insert.reached;
@@ -1859,8 +2307,85 @@ describe("oauth token - refresh_token", async () => {
 			}
 		});
 
-		it("fails the revoke closed when the rotation wins", async () => {
-			const parentToken = await issueParentRefreshToken();
+		/**
+		 * The teardown can run after the rotation's swap but before the rotation
+		 * stores its new refresh token, so the delete misses that row.
+		 *
+		 * @see https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2
+		 */
+		it("revokes the refresh token a rotation stores after reuse tore down its family", async () => {
+			const { refreshToken: parentToken, grantId } = await issueParentGrant();
+			const insert = await holdNextInsert(
+				authorizationServer,
+				"oauthRefreshToken",
+			);
+			try {
+				const rotating = refresh(parentToken);
+				await insert.reached;
+				const reused = await refresh(parentToken);
+				insert.release();
+				const rotated = await rotating;
+
+				expect(reused.error).toMatchObject({ error: "invalid_grant" });
+				expect(rotated.error).toMatchObject({ error: "invalid_grant" });
+				// The teardown covers every refresh token of the grant.
+				expect(await countGrantRefreshTokens(grantId)).toBe(0);
+			} finally {
+				insert.restore();
+			}
+		});
+
+		/**
+		 * The mark expires after `accessTokenExpiresIn`, so a rotation stalled
+		 * past that cannot rely on finding it.
+		 *
+		 * @see https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2
+		 */
+		it("fails a rotation that stores its refresh token after the grant's revocation mark expired", async () => {
+			const { refreshToken: parentToken, grantId } = await issueParentGrant();
+			const insert = await holdNextInsert(
+				authorizationServer,
+				"oauthRefreshToken",
+			);
+			try {
+				const rotating = refresh(parentToken);
+				await insert.reached;
+				const reused = await refresh(parentToken);
+				expect(reused.error).toMatchObject({ error: "invalid_grant" });
+
+				// The mark lasts `accessTokenExpiresIn` (3600 s) plus one second.
+				// Secondary storage drops it then, and so does verification cleanup.
+				vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3602_000 });
+				const context = await authorizationServer.$context;
+				await context.adapter.deleteMany({
+					model: "verification",
+					where: [{ field: "expiresAt", operator: "lt", value: new Date() }],
+				});
+				expect(
+					await context.adapter.count({
+						model: "verification",
+						where: [
+							{
+								field: "identifier",
+								operator: "starts_with",
+								value: "oauth-revoked-grant:",
+							},
+						],
+					}),
+				).toBe(0);
+				insert.release();
+				const rotated = await rotating;
+
+				expect(rotated.error).toMatchObject({ error: "invalid_grant" });
+				expect(await countGrantRefreshTokens(grantId)).toBe(0);
+			} finally {
+				vi.useRealTimers();
+				insert.restore();
+			}
+		});
+
+		it("fails the rotation and the revoke closed when the rotation wins the swap", async () => {
+			const { refreshToken: parentToken, grantId } = await issueParentGrant();
 			const cas = await holdNextRefreshTokenCas();
 			try {
 				const revoking = revoke(parentToken);
@@ -1869,19 +2394,12 @@ describe("oauth token - refresh_token", async () => {
 				cas.release();
 				const revoked = await revoking;
 
-				expect(rotated.error).toBeNull();
-				expect(rotated.data?.refresh_token).toBeDefined();
-				// Known bug: RFC 7009 §2.2 expects 200 for an already-invalid token,
-				// but the endpoint's invalid-token catch never matches. Flip this
-				// to 200 when that is fixed; the family teardown below must stay.
-				expect(revoked.error).toMatchObject({
-					status: 400,
-					error: "invalid_request",
-				});
-				// The losing revoke tears down the family, including the new token.
-				expect(
-					(await refresh(rotated.data!.refresh_token!)).error,
-				).toMatchObject({ error: "invalid_grant" });
+				// The revoke marked the grant before its swap, so the rotation that
+				// won the swap still fails. RFC 7009 §2.2: the losing revoke returns
+				// 200 and tears down the family.
+				expect(rotated.error).toMatchObject({ error: "invalid_grant" });
+				expect(revoked.error).toBeNull();
+				expect(await countGrantRefreshTokens(grantId)).toBe(0);
 				expect((await refresh(parentToken)).error).toMatchObject({
 					error: "invalid_grant",
 				});
@@ -1907,6 +2425,42 @@ describe("oauth token - refresh_token", async () => {
 				});
 			} finally {
 				cas.restore();
+			}
+		});
+
+		/**
+		 * Reuse tears down the grant of the replayed token. A rotation of the
+		 * user's other grant with the same client has nothing to do with it, so
+		 * it keeps the tokens it is still issuing.
+		 *
+		 * @see https://github.com/better-auth/better-auth/issues/12154
+		 * @see https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2
+		 */
+		it("keeps the tokens an in-flight rotation of another grant stores while reuse tears down a grant", async () => {
+			const replayedParent = await issueParentRefreshToken();
+			const rotated = await refresh(replayedParent);
+			expect(rotated.error).toBeNull();
+			const otherParent = await issueParentRefreshToken();
+			const insert = await holdNextInsert(
+				authorizationServer,
+				"oauthAccessToken",
+			);
+			try {
+				const rotatingOther = refresh(otherParent);
+				await insert.reached;
+				const reused = await refresh(replayedParent);
+				insert.release();
+				const other = await rotatingOther;
+
+				expect(reused.error).toMatchObject({ error: "invalid_grant" });
+				expect(other.error).toBeNull();
+				expect(other.data?.refresh_token).toBeDefined();
+				expect((await refresh(other.data!.refresh_token!)).error).toBeNull();
+				expect(
+					(await refresh(rotated.data!.refresh_token!)).error,
+				).toMatchObject({ error: "invalid_grant" });
+			} finally {
+				insert.restore();
 			}
 		});
 	});
@@ -2260,6 +2814,8 @@ describe("oauth token - refresh_token reuse interval", async () => {
 	const validAudience = "https://reuse-api.example.com";
 	const otherAudience = "https://other-reuse-api.example.com";
 	let refreshTokenResponseCalls = 0;
+	let refreshTokenResponseFieldsHook: (() => Promise<void> | void) | null =
+		null;
 	const {
 		auth: authorizationServer,
 		signInWithTestUser,
@@ -2278,11 +2834,12 @@ describe("oauth token - refresh_token reuse interval", async () => {
 				resources: [validAudience, otherAudience],
 				enforcePerClientResources: false,
 				refreshTokenReuseInterval: 30,
-				customTokenResponseFields({ grantType }) {
+				async customTokenResponseFields({ grantType }) {
 					if (grantType !== "refresh_token") {
 						return {};
 					}
 					refreshTokenResponseCalls += 1;
+					await refreshTokenResponseFieldsHook?.();
 					return {
 						refresh_call: `${refreshTokenResponseCalls}`,
 					};
@@ -2439,6 +2996,369 @@ describe("oauth token - refresh_token reuse interval", async () => {
 	});
 
 	/**
+	 * Two overlapping `refresh_token` grants with the same parent must both
+	 * receive the rotated response inside the reuse interval. The CAS loser
+	 * used to return `invalid_grant` before the winner stored the replay.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	it("replays the same response for concurrent refresh_token grants inside the reuse interval", async () => {
+		oauthClient = await createOAuthClient();
+		refreshTokenResponseCalls = 0;
+		const tokens = await authorizeForRefreshToken([
+			"openid",
+			"profile",
+			"offline_access",
+		]);
+
+		const [first, second] = await Promise.all([
+			refresh(tokens.refresh_token!),
+			refresh(tokens.refresh_token!),
+		]);
+
+		expect(first.error).toBeNull();
+		expect(second.error).toBeNull();
+		expect(second.data).toMatchObject({
+			access_token: first.data?.access_token,
+			expires_at: first.data?.expires_at,
+			token_type: first.data?.token_type,
+			refresh_token: first.data?.refresh_token,
+			scope: first.data?.scope,
+			id_token: first.data?.id_token,
+			refresh_call: first.data?.refresh_call,
+		});
+		// Both requests can enter `createUserTokens` and run
+		// `customTokenResponseFields` before the CAS; only one rotation
+		// is stored, and the loser replays that response.
+		expect(refreshTokenResponseCalls).toBeGreaterThanOrEqual(1);
+		expect(refreshTokenResponseCalls).toBeLessThanOrEqual(2);
+
+		const next = await refresh(first.data!.refresh_token!);
+		expect(next.error).toBeNull();
+		expect(next.data?.refresh_token).toBeDefined();
+		expect(next.data?.refresh_token).not.toEqual(first.data?.refresh_token);
+	});
+
+	/**
+	 * The second request can also arrive after the parent is already revoked
+	 * but before `storeRefreshTokenRotationReplay` writes. That used to miss
+	 * the replay cache and return `invalid_grant` inside the reuse interval.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	it("waits for the stored replay when a concurrent refresh arrives mid-rotation", async () => {
+		oauthClient = await createOAuthClient();
+		refreshTokenResponseCalls = 0;
+		const tokens = await authorizeForRefreshToken([
+			"openid",
+			"profile",
+			"offline_access",
+		]);
+		const context = await authorizationServer.$context;
+		const originalUpdate = context.adapter.update.bind(context.adapter);
+		const originalFindOne = context.adapter.findOne.bind(context.adapter);
+		const reached = Promise.withResolvers<void>();
+		const overlappingRead = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let holdReplayStore = false;
+		const update = vi.spyOn(context.adapter, "update");
+		const findOne = vi.spyOn(context.adapter, "findOne");
+		update.mockImplementation(async (...args) => {
+			const [params] = args;
+			if (
+				params.model === "oauthRefreshToken" &&
+				Object.prototype.hasOwnProperty.call(
+					params.update,
+					"rotationReplayResponse",
+				)
+			) {
+				holdReplayStore = true;
+				reached.resolve();
+				await released.promise;
+			}
+			return originalUpdate(...args);
+		});
+		findOne.mockImplementation(async (...args) => {
+			const result = await originalFindOne(...args);
+			if (
+				holdReplayStore &&
+				args[0].model === "oauthRefreshToken" &&
+				result &&
+				typeof result === "object" &&
+				"revoked" in result &&
+				result.revoked &&
+				!("rotationReplayResponse" in result && result.rotationReplayResponse)
+			) {
+				overlappingRead.resolve();
+			}
+			return result;
+		});
+
+		try {
+			const rotating = refresh(tokens.refresh_token!);
+			await reached.promise;
+			const overlapping = refresh(tokens.refresh_token!);
+			await overlappingRead.promise;
+			released.resolve();
+			const [first, second] = await Promise.all([rotating, overlapping]);
+
+			expect(first.error).toBeNull();
+			expect(second.error).toBeNull();
+			expect(second.data).toMatchObject({
+				access_token: first.data?.access_token,
+				expires_at: first.data?.expires_at,
+				token_type: first.data?.token_type,
+				refresh_token: first.data?.refresh_token,
+				scope: first.data?.scope,
+				id_token: first.data?.id_token,
+				refresh_call: "1",
+			});
+			expect(refreshTokenResponseCalls).toBe(1);
+		} finally {
+			update.mockRestore();
+			findOne.mockRestore();
+			released.resolve();
+		}
+	});
+
+	/**
+	 * A slow winner still storing its replay is not rejected after a fixed two
+	 * seconds. The wait is capped at five seconds, whatever the reuse interval.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	it("waits for the stored replay past two seconds while the reuse interval is active", async () => {
+		oauthClient = await createOAuthClient();
+		refreshTokenResponseCalls = 0;
+		const tokens = await authorizeForRefreshToken([
+			"openid",
+			"profile",
+			"offline_access",
+		]);
+		const context = await authorizationServer.$context;
+		const originalUpdate = context.adapter.update.bind(context.adapter);
+		const originalFindOne = context.adapter.findOne.bind(context.adapter);
+		const reached = Promise.withResolvers<void>();
+		const overlappingRead = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let holdReplayStore = false;
+		const update = vi.spyOn(context.adapter, "update");
+		const findOne = vi.spyOn(context.adapter, "findOne");
+		update.mockImplementation(async (...args) => {
+			const [params] = args;
+			if (
+				params.model === "oauthRefreshToken" &&
+				Object.prototype.hasOwnProperty.call(
+					params.update,
+					"rotationReplayResponse",
+				)
+			) {
+				holdReplayStore = true;
+				reached.resolve();
+				await released.promise;
+			}
+			return originalUpdate(...args);
+		});
+		findOne.mockImplementation(async (...args) => {
+			const result = await originalFindOne(...args);
+			if (
+				holdReplayStore &&
+				args[0].model === "oauthRefreshToken" &&
+				result &&
+				typeof result === "object" &&
+				"revoked" in result &&
+				result.revoked &&
+				!("rotationReplayResponse" in result && result.rotationReplayResponse)
+			) {
+				overlappingRead.resolve();
+			}
+			return result;
+		});
+
+		try {
+			const rotating = refresh(tokens.refresh_token!);
+			await reached.promise;
+			const overlapping = refresh(tokens.refresh_token!);
+			await overlappingRead.promise;
+			await new Promise<void>((resolve) => {
+				setTimeout(resolve, 2_100);
+			});
+			released.resolve();
+			const [first, second] = await Promise.all([rotating, overlapping]);
+
+			expect(first.error).toBeNull();
+			expect(second.error).toBeNull();
+			expect(second.data).toMatchObject({
+				access_token: first.data?.access_token,
+				refresh_token: first.data?.refresh_token,
+				refresh_call: "1",
+			});
+		} finally {
+			update.mockRestore();
+			findOne.mockRestore();
+			released.resolve();
+		}
+	});
+
+	/**
+	 * `mcp()` sets the reuse interval to 30 seconds. A duplicate must not hold
+	 * its request open that long for a winner that stalls while storing its
+	 * replay.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	it("stops waiting for a stalled rotation after five seconds, whatever the reuse interval", async () => {
+		oauthClient = await createOAuthClient();
+		const tokens = await authorizeForRefreshToken([
+			"openid",
+			"profile",
+			"offline_access",
+		]);
+		const context = await authorizationServer.$context;
+		const originalUpdate = context.adapter.update.bind(context.adapter);
+		const originalFindOne = context.adapter.findOne.bind(context.adapter);
+		const reached = Promise.withResolvers<void>();
+		const overlappingRead = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let holdReplayStore = false;
+		const update = vi.spyOn(context.adapter, "update");
+		const findOne = vi.spyOn(context.adapter, "findOne");
+		update.mockImplementation(async (...args) => {
+			const [params] = args;
+			if (
+				params.model === "oauthRefreshToken" &&
+				Object.prototype.hasOwnProperty.call(
+					params.update,
+					"rotationReplayResponse",
+				)
+			) {
+				holdReplayStore = true;
+				reached.resolve();
+				await released.promise;
+			}
+			return originalUpdate(...args);
+		});
+		findOne.mockImplementation(async (...args) => {
+			const result = await originalFindOne(...args);
+			if (
+				holdReplayStore &&
+				args[0].model === "oauthRefreshToken" &&
+				result &&
+				typeof result === "object" &&
+				"revoked" in result &&
+				result.revoked &&
+				!("rotationReplayResponse" in result && result.rotationReplayResponse)
+			) {
+				overlappingRead.resolve();
+			}
+			return result;
+		});
+
+		try {
+			const rotating = refresh(tokens.refresh_token!);
+			await reached.promise;
+			vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+			const overlapping = refresh(tokens.refresh_token!);
+			await overlappingRead.promise;
+			await vi.advanceTimersByTimeAsync(4_900);
+			let settled = false;
+			void overlapping.finally(() => {
+				settled = true;
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			expect(settled).toBe(false);
+
+			// The last poll delay must stop at the cap, not run past it.
+			await vi.advanceTimersByTimeAsync(100);
+			for (let turn = 0; turn < 100 && !settled; turn++) {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+			}
+			expect(settled).toBe(true);
+			const second = await overlapping;
+
+			expect(second.error?.status).toBe(400);
+			expect(second.error).toMatchObject({ error: "invalid_grant" });
+
+			// The slow rotation still completes for the request that won it.
+			vi.useRealTimers();
+			released.resolve();
+			expect((await rotating).error).toBeNull();
+		} finally {
+			vi.useRealTimers();
+			update.mockRestore();
+			findOne.mockRestore();
+			released.resolve();
+		}
+	});
+
+	/**
+	 * Recovering every `invalid_grant` from token issuance would replay the
+	 * winner's tokens over a callback/extension failure.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	it("does not recover a non-CAS invalid_grant as a rotation replay", async () => {
+		oauthClient = await createOAuthClient();
+		refreshTokenResponseCalls = 0;
+		const tokens = await authorizeForRefreshToken([
+			"openid",
+			"profile",
+			"offline_access",
+		]);
+		const context = await authorizationServer.$context;
+		const casWon = Promise.withResolvers<void>();
+		const incrementOne = context.adapter.incrementOne.bind(context.adapter);
+		const spy = vi.spyOn(context.adapter, "incrementOne");
+		spy.mockImplementation(async (...args) => {
+			const result = await incrementOne(...args);
+			if (args[0].model === "oauthRefreshToken" && result) {
+				casWon.resolve();
+			}
+			return result;
+		});
+
+		// The first request waits for the second to read the parent, so neither
+		// rotates before both have read it.
+		const secondReadParent = Promise.withResolvers<void>();
+		let fieldCalls = 0;
+		refreshTokenResponseFieldsHook = async () => {
+			fieldCalls += 1;
+			if (fieldCalls === 1) {
+				await secondReadParent.promise;
+			} else {
+				secondReadParent.resolve();
+				await casWon.promise;
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_grant",
+					error_description: "callback failed",
+				});
+			}
+		};
+
+		try {
+			const [first, second] = await Promise.all([
+				refresh(tokens.refresh_token!),
+				refresh(tokens.refresh_token!),
+			]);
+			const failed = [first, second].find((result) => result.error !== null);
+			const succeeded = [first, second].find((result) => result.error === null);
+
+			expect(succeeded?.data?.refresh_token).toBeDefined();
+			expect((failed?.error as { error?: string } | undefined)?.error).toBe(
+				"invalid_grant",
+			);
+			expect(
+				(failed?.error as { error_description?: string } | undefined)
+					?.error_description,
+			).toBe("callback failed");
+			expect(failed?.data).toBeNull();
+		} finally {
+			refreshTokenResponseFieldsHook = null;
+			spy.mockRestore();
+		}
+	});
+
+	/**
 	 * @see https://github.com/better-auth/better-auth/issues/8512
 	 */
 	it("replays equivalent requests when scope and resource order differ", async () => {
@@ -2523,6 +3443,105 @@ describe("oauth token - refresh_token reuse interval", async () => {
 		} finally {
 			update.mockRestore();
 			loggerError.mockRestore();
+		}
+	});
+
+	/**
+	 * A failed replay store must not look like an in-flight write. Concurrent
+	 * retries would otherwise poll until the reuse window expires.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	it("does not wait out the reuse interval when storing the replay cache fails", async () => {
+		oauthClient = await createOAuthClient();
+		refreshTokenResponseCalls = 0;
+		const tokens = await authorizeForRefreshToken([
+			"openid",
+			"profile",
+			"offline_access",
+		]);
+		const context = await authorizationServer.$context;
+		const originalUpdate = context.adapter.update.bind(context.adapter);
+		const originalFindOne = context.adapter.findOne.bind(context.adapter);
+		const reached = Promise.withResolvers<void>();
+		const overlappingRead = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let holdReplayStore = false;
+		let replayStoreWrites = 0;
+		let pendingParentReads = 0;
+		const update = vi.spyOn(context.adapter, "update");
+		const findOne = vi.spyOn(context.adapter, "findOne");
+		const loggerError = vi
+			.spyOn(context.logger, "error")
+			.mockImplementation(() => undefined);
+		update.mockImplementation(async (...args) => {
+			const [params] = args;
+			if (
+				params.model === "oauthRefreshToken" &&
+				Object.prototype.hasOwnProperty.call(
+					params.update,
+					"rotationReplayResponse",
+				)
+			) {
+				replayStoreWrites += 1;
+				if (replayStoreWrites === 1) {
+					holdReplayStore = true;
+					reached.resolve();
+					await released.promise;
+					throw new Error("replay cache unavailable");
+				}
+			}
+			return originalUpdate(...args);
+		});
+		findOne.mockImplementation(async (...args) => {
+			const result = await originalFindOne(...args);
+			if (
+				holdReplayStore &&
+				args[0].model === "oauthRefreshToken" &&
+				result &&
+				typeof result === "object" &&
+				"revoked" in result &&
+				result.revoked &&
+				!("rotationReplayResponse" in result && result.rotationReplayResponse)
+			) {
+				pendingParentReads += 1;
+				overlappingRead.resolve();
+			}
+			return result;
+		});
+
+		try {
+			const rotating = refresh(tokens.refresh_token!);
+			await reached.promise;
+			const overlapping = refresh(tokens.refresh_token!);
+			await overlappingRead.promise;
+			released.resolve();
+			const settled = await Promise.race([
+				Promise.all([rotating, overlapping]),
+				new Promise<"timeout">((resolve) => {
+					setTimeout(() => resolve("timeout"), 1_000);
+				}),
+			]);
+			expect(settled).not.toBe("timeout");
+			if (settled === "timeout") {
+				return;
+			}
+			const [first, second] = settled;
+			expect(first.error).toBeNull();
+			expect(first.data?.refresh_token).toBeDefined();
+			expect((second.error as { error?: string } | null)?.error).toBe(
+				"invalid_grant",
+			);
+			expect(pendingParentReads).toBeLessThan(20);
+			expect(loggerError).toHaveBeenCalledWith(
+				"failed to store refresh token rotation replay",
+				expect.any(Error),
+			);
+		} finally {
+			update.mockRestore();
+			findOne.mockRestore();
+			loggerError.mockRestore();
+			released.resolve();
 		}
 	});
 
@@ -3549,6 +4568,52 @@ describe("oauth token - config", async () => {
 		},
 	);
 
+	// A zero lifetime would also trip the issuance deadline for revoked
+	// grants on every redemption, so the born-expired check must stop it first.
+	it("rejects a code redemption as born expired when accessTokenExpiresIn is 0", async () => {
+		const { client, oauthClient } = await createTestInstance({
+			oauthProviderConfig: { accessTokenExpiresIn: 0 },
+		});
+		const { url: authUrl, codeVerifier } = await createAuthUrl(
+			{
+				clientId: oauthClient?.client_id!,
+				clientSecret: oauthClient?.client_secret,
+			},
+			{ scopes: ["profile", "offline_access"] },
+		);
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			onError(context) {
+				callbackRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		const code = new URL(callbackRedirectUrl).searchParams.get("code");
+		expect(code).toBeTruthy();
+
+		const tokens = await client.oauth2.token(
+			{
+				code: code!,
+				code_verifier: codeVerifier,
+				grant_type: "authorization_code",
+				resource: validResource,
+				client_id: oauthClient?.client_id,
+				client_secret: oauthClient?.client_secret,
+				redirect_uri: redirectUri,
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+		expect(tokens.data).toBeNull();
+		expect(tokens.error).toMatchObject({
+			error: "invalid_request",
+			error_description: "the token this grant derives from has expired",
+		});
+	});
+
 	it("opaqueAccessTokenPrefix - client_credentials", async () => {
 		const prefix = "hello_";
 		const testScopes = ["read:profile"];
@@ -3830,6 +4895,146 @@ describe("oauth token - config", async () => {
 		});
 		expect(post.status).toBe(400);
 		expect(post.headers.has("WWW-Authenticate")).toBe(false);
+	});
+
+	/**
+	 * Run one authorization_code grant and return the issued tokens.
+	 */
+	async function authorizationCodeTokens(
+		oauthProviderConfig?: Omit<
+			OAuthOptions<Scope[]>,
+			"loginPage" | "consentPage"
+		>,
+	) {
+		const { client, oauthClient } = await createTestInstance({
+			oauthProviderConfig,
+		});
+		const { url: authUrl, codeVerifier } = await createAuthUrl({
+			clientId: oauthClient?.client_id!,
+			clientSecret: oauthClient?.client_secret,
+		});
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			onError(context) {
+				callbackRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		const url = new URL(callbackRedirectUrl);
+		const tokens = await client.oauth2.token(
+			{
+				code: url.searchParams.get("code")!,
+				code_verifier: codeVerifier,
+				grant_type: "authorization_code",
+				// Requesting the audience yields a JWT access token, so the tests below
+				// can read `exp`/`iat` back off the token itself and not only trust
+				// `expires_in` in the response body.
+				resource: validResource,
+				client_id: oauthClient?.client_id,
+				client_secret: oauthClient?.client_secret,
+				redirect_uri: redirectUri,
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+		return { client, oauthClient, tokens };
+	}
+
+	it("accessTokenExpiresIn - a number keeps its existing behaviour", async () => {
+		const { tokens } = await authorizationCodeTokens({
+			accessTokenExpiresIn: 7200,
+		});
+		expect(tokens.data?.expires_in).toBe(7200);
+		const accessToken = decodeJwt(tokens.data?.access_token ?? "");
+		expect((accessToken.exp ?? 0) - (accessToken.iat ?? 0)).toBe(7200);
+	});
+
+	it("accessTokenExpiresIn - a function decides the lifetime per grant", async () => {
+		const { tokens } = await authorizationCodeTokens({
+			accessTokenExpiresIn: () => 1800,
+		});
+		expect(tokens.data?.expires_in).toBe(1800);
+		const accessToken = decodeJwt(tokens.data?.access_token ?? "");
+		expect((accessToken.exp ?? 0) - (accessToken.iat ?? 0)).toBe(1800);
+	});
+
+	it("accessTokenExpiresIn - an async function is awaited", async () => {
+		const { tokens } = await authorizationCodeTokens({
+			accessTokenExpiresIn: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 1));
+				return 900;
+			},
+		});
+		expect(tokens.data?.expires_in).toBe(900);
+	});
+
+	it("accessTokenExpiresIn - the resolver receives the validated grant", async () => {
+		let seen: {
+			userId?: string;
+			clientId?: string;
+			scopes?: string[];
+			grantType?: string;
+		} = {};
+		const { oauthClient } = await authorizationCodeTokens({
+			accessTokenExpiresIn: ({ user, client, scopes, grantType }) => {
+				seen = {
+					userId: user?.id,
+					clientId: client?.clientId,
+					scopes,
+					grantType,
+				};
+				return 1200;
+			},
+		});
+		expect(seen.userId).toBeDefined();
+		expect(seen.clientId).toBe(oauthClient?.client_id);
+		expect(seen.scopes).toContain("openid");
+		expect(seen.grantType).toBe("authorization_code");
+	});
+
+	// A resolver is trusted to throw, but never trusted to return a sane number:
+	// anything that is not finite and positive falls back to the 1 hour default
+	// rather than to a longer lifetime.
+	it.for([
+		{ label: "zero", value: 0 },
+		{ label: "negative", value: -60 },
+		{ label: "NaN", value: Number.NaN },
+		{ label: "Infinity", value: Number.POSITIVE_INFINITY },
+	])(
+		"accessTokenExpiresIn - $label result falls back to the default",
+		async ({ value }) => {
+			const { tokens } = await authorizationCodeTokens({
+				accessTokenExpiresIn: () => value,
+			});
+			expect(tokens.data?.expires_in).toBe(3600);
+		},
+	);
+
+	it("accessTokenExpiresIn - a function does not affect client_credentials", async () => {
+		const { client, oauthClient } = await createTestInstance({
+			oauthProviderConfig: {
+				accessTokenExpiresIn: () => 60,
+				m2mAccessTokenExpiresIn: 7200,
+			},
+		});
+		const tokens = await client.oauth2.token(
+			{
+				grant_type: "client_credentials",
+				client_id: oauthClient?.client_id,
+				client_secret: oauthClient?.client_secret,
+				scope: "read:profile",
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+		expect(tokens.data?.expires_in).toBe(7200);
 	});
 });
 
@@ -4403,6 +5608,714 @@ describe("scope preservation through authorization code flow", async () => {
 			headers: reqHeaders,
 		});
 		expect(tokens.data?.scope).toBe(requestedScopes.join(" "));
+	});
+});
+
+/**
+ * @see https://datatracker.ietf.org/doc/html/rfc6749#section-3.3
+ */
+describe("authorization code without scopes", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const rpBaseUrl = "http://localhost:5000";
+	const redirectUri = `${rpBaseUrl}/callback`;
+	const { auth, client, signInWithTestUser } = await getTestInstance(
+		{
+			baseURL: authServerBaseUrl,
+			plugins: [
+				jwt({ jwt: { issuer: authServerBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					scopes: ["openid", "profile", "members:write"],
+				}),
+			],
+		},
+		{ clientOptions: { plugins: [oauthProviderClient()] } },
+	);
+
+	const { headers } = await signInWithTestUser();
+	async function createClient(
+		options: { skipConsent: boolean; scope?: string } = { skipConsent: true },
+	) {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				token_endpoint_auth_method: "client_secret_post",
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: options.skipConsent,
+				scope: options.scope ?? "openid profile",
+			},
+		});
+		return oauthClient as typeof oauthClient & {
+			client_id: string;
+			client_secret: string;
+		};
+	}
+
+	async function authorize(clientId: string, scope?: string) {
+		const codeVerifier = generateRandomString(32);
+		const url = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		const codeChallenge = base64url.encode(
+			new Uint8Array(
+				await crypto.subtle.digest(
+					"SHA-256",
+					new TextEncoder().encode(codeVerifier),
+				),
+			),
+		);
+		url.search = new URLSearchParams({
+			response_type: "code",
+			client_id: clientId,
+			redirect_uri: redirectUri,
+			state: "123",
+			code_challenge: codeChallenge,
+			code_challenge_method: "S256",
+			...(scope === undefined ? {} : { scope }),
+		}).toString();
+		let location = "";
+		await client.$fetch(url.toString(), {
+			headers,
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		return { location, codeVerifier };
+	}
+
+	async function exchange(
+		oauthClient: { client_id: string; client_secret: string },
+		code: string,
+		codeVerifier: string,
+	) {
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			code,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+			method: "POST",
+			body,
+			headers: tokenHeaders,
+		});
+	}
+
+	it("exchanges a code issued for an empty scope parameter", async () => {
+		const oauthClient = await createClient();
+		const { location, codeVerifier } = await authorize(
+			oauthClient.client_id,
+			"",
+		);
+		expect(location).toContain("code=");
+		const code = new URL(location).searchParams.get("code")!;
+
+		const tokens = await exchange(oauthClient, code, codeVerifier);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.id_token).toBeUndefined();
+		expect(tokens.data?.refresh_token).toBeUndefined();
+		expect(tokens.data?.scope).toBeFalsy();
+	});
+
+	it("exchanges a code issued for an empty scope parameter after consent", async () => {
+		const oauthClient = await createClient({ skipConsent: false });
+		const { location, codeVerifier } = await authorize(
+			oauthClient.client_id,
+			"",
+		);
+		expect(location).toContain("/consent");
+		const consentHeaders = new Headers(headers);
+		consentHeaders.set("accept", "application/json");
+		const consent = await client.$fetch<{ url: string }>("/oauth2/consent", {
+			method: "POST",
+			headers: consentHeaders,
+			body: {
+				accept: true,
+				oauth_query: new URL(location, authServerBaseUrl).search.slice(1),
+			},
+		});
+		expect(consent.error).toBeNull();
+		const code = new URL(consent.data!.url).searchParams.get("code")!;
+
+		const tokens = await exchange(oauthClient, code, codeVerifier);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.scope).toBeFalsy();
+	});
+
+	it("still rejects a code scope the client no longer allows", async () => {
+		const oauthClient = await createClient({
+			skipConsent: true,
+			scope: "openid members:write",
+		});
+		const { location, codeVerifier } = await authorize(
+			oauthClient.client_id,
+			"openid members:write",
+		);
+		expect(location).toContain("code=");
+		const code = new URL(location).searchParams.get("code")!;
+		await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: oauthClient.client_id,
+				update: { scope: "openid profile" },
+			},
+		});
+
+		const tokens = await exchange(oauthClient, code, codeVerifier);
+		expect(tokens.data).toBeNull();
+		expect(tokens.error?.status).toBe(400);
+		expect(tokens.error).toMatchObject({
+			error: "invalid_scope",
+			error_description: "client does not allow scope members:write",
+		});
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12194
+ */
+describe("oauth token - omitted scope with registration defaults", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const rpBaseUrl = "http://localhost:5000";
+	const redirectUri = `${rpBaseUrl}/callback`;
+	// RFC 7636 appendix B verifier/challenge pair
+	const codeVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+	const codeChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+	const { auth, signInWithTestUser, client } = await getTestInstance(
+		{
+			baseURL: authServerBaseUrl,
+			plugins: [
+				jwt({
+					jwt: {
+						issuer: authServerBaseUrl,
+					},
+				}),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					allowDynamicClientRegistration: true,
+					scopes: ["openid", "profile", "members:write"],
+					clientRegistrationDefaultScopes: ["openid", "profile"],
+					clientRegistrationAllowedScopes: [
+						"openid",
+						"profile",
+						"members:write",
+					],
+				}),
+			],
+		},
+		{ clientOptions: { plugins: [oauthProviderClient()] } },
+	);
+
+	const { headers } = await signInWithTestUser();
+	async function registerClient() {
+		const response = await client.oauth2.register(
+			{
+				redirect_uris: [redirectUri],
+				token_endpoint_auth_method: "client_secret_post",
+				application_type: "native",
+			},
+			{ headers },
+		);
+		expect(response.error).toBeNull();
+		const registered = response.data!;
+		await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: registered.client_id,
+				update: { skip_consent: true },
+			},
+		});
+		return registered;
+	}
+
+	async function authorizeWithoutScope(clientId: string) {
+		const authUrl = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		authUrl.search = new URLSearchParams({
+			response_type: "code",
+			client_id: clientId,
+			redirect_uri: redirectUri,
+			state: "123",
+			code_challenge: codeChallenge,
+			code_challenge_method: "S256",
+		}).toString();
+
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			headers,
+			onError(context) {
+				callbackRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		expect(callbackRedirectUrl).toContain(redirectUri);
+		expect(callbackRedirectUrl).toContain("code=");
+		return new URL(callbackRedirectUrl).searchParams.get("code")!;
+	}
+
+	async function exchangeCode(
+		clientId: string,
+		clientSecret: string,
+		code: string,
+	) {
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			code,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId,
+				clientSecret,
+				redirectURI: redirectUri,
+			},
+		});
+		return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+			method: "POST",
+			body,
+			headers: tokenHeaders,
+		});
+	}
+
+	it("exchanges an omitted-scope code for the registration default scopes", async () => {
+		const registered = await registerClient();
+		const code = await authorizeWithoutScope(registered.client_id);
+		const tokens = await exchangeCode(
+			registered.client_id,
+			registered.client_secret!,
+			code,
+		);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.id_token).toBeDefined();
+		expect(tokens.data?.scope).toBe("openid profile");
+	});
+
+	it("intersects the defaults with the client's current persisted scopes", async () => {
+		const registered = await registerClient();
+		await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: registered.client_id,
+				update: { scope: "openid members:write" },
+			},
+		});
+		const code = await authorizeWithoutScope(registered.client_id);
+		const tokens = await exchangeCode(
+			registered.client_id,
+			registered.client_secret!,
+			code,
+		);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.id_token).toBeDefined();
+		expect(tokens.data?.scope).toBe("openid");
+	});
+
+	it("exchanges an empty-scope code when persisted scopes no longer cover the defaults", async () => {
+		const registered = await registerClient();
+		await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: registered.client_id,
+				update: { scope: "members:write" },
+			},
+		});
+		const code = await authorizeWithoutScope(registered.client_id);
+		const tokens = await exchangeCode(
+			registered.client_id,
+			registered.client_secret!,
+			code,
+		);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.id_token).toBeUndefined();
+		expect(tokens.data?.scope).toBeFalsy();
+	});
+
+	it("still honors an explicit scope parameter", async () => {
+		const registered = await registerClient();
+		const authUrl = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		authUrl.search = new URLSearchParams({
+			response_type: "code",
+			client_id: registered.client_id,
+			redirect_uri: redirectUri,
+			state: "123",
+			scope: "openid members:write",
+			code_challenge: codeChallenge,
+			code_challenge_method: "S256",
+		}).toString();
+
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			headers,
+			onError(context) {
+				callbackRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		expect(callbackRedirectUrl).toContain("code=");
+		const code = new URL(callbackRedirectUrl).searchParams.get("code")!;
+		const tokens = await exchangeCode(
+			registered.client_id,
+			registered.client_secret!,
+			code,
+		);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.scope).toBe("openid members:write");
+	});
+});
+
+/**
+ * @see https://github.com/better-auth/better-auth/issues/12194
+ */
+describe("oauth token - omitted scope with empty registration defaults", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const rpBaseUrl = "http://localhost:5000";
+	const redirectUri = `${rpBaseUrl}/callback`;
+	// RFC 7636 appendix B verifier/challenge pair
+	const codeVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+	const codeChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+	const { auth, signInWithTestUser, client } = await getTestInstance(
+		{
+			baseURL: authServerBaseUrl,
+			plugins: [
+				jwt({
+					jwt: {
+						issuer: authServerBaseUrl,
+					},
+				}),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					allowDynamicClientRegistration: true,
+					scopes: ["openid"],
+					clientRegistrationDefaultScopes: [],
+					clientRegistrationAllowedScopes: ["openid"],
+				}),
+			],
+		},
+		{ clientOptions: { plugins: [oauthProviderClient()] } },
+	);
+
+	const { headers } = await signInWithTestUser();
+	it("exchanges an empty-scope code instead of rejecting it with invalid_scope", async () => {
+		const response = await client.oauth2.register(
+			{
+				redirect_uris: [redirectUri],
+				token_endpoint_auth_method: "client_secret_post",
+				application_type: "native",
+			},
+			{ headers },
+		);
+		expect(response.error).toBeNull();
+		const registered = response.data!;
+		await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: registered.client_id,
+				update: { skip_consent: true },
+			},
+		});
+
+		const authUrl = new URL(`${authServerBaseUrl}/api/auth/oauth2/authorize`);
+		authUrl.search = new URLSearchParams({
+			response_type: "code",
+			client_id: registered.client_id,
+			redirect_uri: redirectUri,
+			state: "123",
+			code_challenge: codeChallenge,
+			code_challenge_method: "S256",
+		}).toString();
+
+		let callbackRedirectUrl = "";
+		await client.$fetch(authUrl.toString(), {
+			headers,
+			onError(context) {
+				callbackRedirectUrl = context.response.headers.get("Location") || "";
+			},
+		});
+		expect(callbackRedirectUrl).toContain(redirectUri);
+		expect(callbackRedirectUrl).toContain("code=");
+		const code = new URL(callbackRedirectUrl).searchParams.get("code")!;
+
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			code,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: registered.client_id,
+				clientSecret: registered.client_secret!,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+			method: "POST",
+			body,
+			headers: tokenHeaders,
+		});
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.access_token).toBeDefined();
+		expect(tokens.data?.id_token).toBeUndefined();
+		expect(tokens.data?.scope).toBeFalsy();
+	});
+});
+
+/**
+ * @see https://openid.net/specs/openid-connect-registration-1_0.html#ClientMetadata
+ */
+describe("id_token_signed_response_alg", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: { keyPairConfigs: [{ alg: "ES256" }] },
+				jwt: { issuer: authServerBaseUrl },
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	async function issueTokens(idTokenSigningAlg?: "ES256") {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+				id_token_signed_response_alg: idTokenSigningAlg,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		const tokens = await client.$fetch<{
+			access_token: string;
+			id_token: string;
+		}>("/oauth2/token", { method: "POST", body, headers: tokenHeaders });
+		return { oauthClient, tokens: tokens.data! };
+	}
+
+	it("signs the client's ID tokens with its registered algorithm", async () => {
+		const { oauthClient, tokens } = await issueTokens("ES256");
+		expect(oauthClient.id_token_signed_response_alg).toBe("ES256");
+
+		const header = decodeProtectedHeader(tokens.id_token);
+		expect(header.alg).toBe("ES256");
+		const jwks = await auth.api.getJwks();
+		expect(jwks.keys.find((key) => key.kid === header.kid)?.alg).toBe("ES256");
+		const digest = createHash("sha256")
+			.update(tokens.access_token, "ascii")
+			.digest();
+		expect(decodeJwt(tokens.id_token).at_hash).toBe(
+			base64url.encode(digest.subarray(0, 16)),
+		);
+	});
+
+	it("uses the primary key for clients that omit it", async () => {
+		const { tokens } = await issueTokens();
+		expect(decodeProtectedHeader(tokens.id_token).alg).toBe("EdDSA");
+	});
+
+	it("applies an algorithm set by a client update", async () => {
+		const { oauthClient } = await issueTokens();
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: oauthClient.client_id,
+				update: { id_token_signed_response_alg: "ES256" },
+			},
+		});
+		expect(updated.id_token_signed_response_alg).toBe("ES256");
+		await expect(
+			auth.api.adminUpdateOAuthClient({
+				headers,
+				body: {
+					client_id: oauthClient.client_id,
+					update: { id_token_signed_response_alg: "RS256" },
+				},
+			}),
+		).rejects.toMatchObject({
+			body: { error: "invalid_client_metadata" },
+		});
+	});
+
+	it("keeps unrelated edits working after an algorithm is withdrawn", async () => {
+		const { oauthClient } = await issueTokens("ES256");
+		const ctx = await auth.$context;
+		// Simulates an operator removing the algorithm from keyPairConfigs.
+		await ctx.adapter.update({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: oauthClient.client_id }],
+			update: { idTokenSignedResponseAlg: "RS256" },
+		});
+		const updated = await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: {
+				client_id: oauthClient.client_id,
+				update: { client_name: "Renamed" },
+			},
+		});
+		expect(updated.client_name).toBe("Renamed");
+		expect(updated.id_token_signed_response_alg).toBe("RS256");
+	});
+
+	it("rejects an algorithm the provider does not advertise", async () => {
+		await expect(
+			auth.api.adminCreateOAuthClient({
+				headers,
+				body: {
+					redirect_uris: [redirectUri],
+					application_type: "native",
+					id_token_signed_response_alg: "RS256",
+				},
+			}),
+		).rejects.toMatchObject({
+			body: {
+				error: "invalid_client_metadata",
+				error_description:
+					"id_token_signed_response_alg must be one of EdDSA, ES256",
+			},
+		});
+	});
+});
+
+describe("id_token_signed_response_alg with a custom signer", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const redirectUri = "http://localhost:5000/api/auth/oauth2/callback/test";
+	const { privateKey, publicKey } = await generateKeyPair("EdDSA", {
+		extractable: true,
+	});
+	const signingConfigs: unknown[] = [];
+	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
+		baseURL: authServerBaseUrl,
+		plugins: [
+			jwt({
+				jwks: {
+					remoteUrl: "https://example.com/.well-known/jwks.json",
+					keyPairConfig: { alg: "EdDSA" },
+				},
+				jwt: {
+					issuer: authServerBaseUrl,
+					sign: async (payload, header, signingConfig) => {
+						signingConfigs.push(signingConfig);
+						return new SignJWT(payload)
+							.setProtectedHeader({ ...header, alg: "EdDSA" })
+							.sign(privateKey);
+					},
+				},
+			}),
+			oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+		],
+	});
+	const { headers } = await signInWithTestUser();
+	const client = createAuthClient({
+		plugins: [oauthProviderClient()],
+		baseURL: authServerBaseUrl,
+		fetchOptions: { customFetchImpl, headers },
+	});
+
+	it("passes no algorithm for clients that omit it", async () => {
+		const oauthClient = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "123",
+			scopes: ["openid"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			onError(context) {
+				location = context.response.headers.get("Location") || "";
+			},
+		});
+		const { body, headers: tokenHeaders } = await authorizationCodeRequest({
+			authentication: "basic",
+			code: new URL(location).searchParams.get("code")!,
+			codeVerifier,
+			redirectURI: redirectUri,
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret,
+				redirectURI: redirectUri,
+			},
+		});
+		signingConfigs.length = 0;
+		const tokens = await client.$fetch<{ id_token: string }>("/oauth2/token", {
+			method: "POST",
+			body,
+			headers: tokenHeaders,
+		});
+		const { payload } = await jwtVerify(tokens.data!.id_token, publicKey, {
+			audience: oauthClient.client_id,
+		});
+		expect(payload.aud).toBe(oauthClient.client_id);
+		expect(signingConfigs).toContainEqual({
+			signingKeyId: undefined,
+			signingAlgorithm: undefined,
+		});
+		expect(
+			signingConfigs.some(
+				(config) =>
+					(config as { signingAlgorithm?: unknown }).signingAlgorithm === null,
+			),
+		).toBe(false);
 	});
 });
 
@@ -5431,6 +7344,7 @@ describe("oauth token - DPoP", async () => {
 		},
 	} satisfies BetterAuthPlugin;
 
+	const onTokenRevoked = vi.fn();
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
 		baseURL: `${authServerBaseUrl}/api/auth/`,
 		advanced: { skipTrailingSlashes: true },
@@ -5450,6 +7364,7 @@ describe("oauth token - DPoP", async () => {
 					},
 				],
 				enforcePerClientResources: false,
+				onTokenRevoked,
 			}),
 		],
 	});
@@ -5464,40 +7379,6 @@ describe("oauth token - DPoP", async () => {
 	let oauthClient: OAuthClient | null;
 	const providerId = "test";
 	const redirectUri = `${rpBaseUrl}/api/auth/callback/${providerId}`;
-
-	async function createDpopKey() {
-		const { privateKey, publicKey } = await generateKeyPair("ES256", {
-			extractable: true,
-		});
-		const publicJwk = await exportJWK(publicKey);
-		const jkt = await deriveDpopJkt(publicJwk);
-		return { privateKey, publicJwk, jkt };
-	}
-
-	async function createDpopProof(params: {
-		privateKey: CryptoKey;
-		publicJwk: JWK;
-		method: string;
-		url: string;
-		jti: string;
-		accessToken?: string;
-	}) {
-		return new SignJWT({
-			jti: params.jti,
-			htm: params.method,
-			htu: params.url,
-			iat: Math.floor(Date.now() / 1000),
-			...(params.accessToken
-				? { ath: await deriveDpopAth(params.accessToken) }
-				: {}),
-		})
-			.setProtectedHeader({
-				typ: "dpop+jwt",
-				alg: "ES256",
-				jwk: params.publicJwk,
-			})
-			.sign(params.privateKey);
-	}
 
 	async function createAuthUrl(
 		overrides?: Partial<Parameters<typeof createAuthorizationURL>[0]>,
@@ -5587,9 +7468,7 @@ describe("oauth token - DPoP", async () => {
 			dpopKey.jkt,
 			jwtResource,
 		);
-		const proof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const proof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "issue-proof",
@@ -5611,9 +7490,7 @@ describe("oauth token - DPoP", async () => {
 			},
 		});
 		const dpopKey = await createDpopKey();
-		const proof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const proof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: pluginIssueEndpoint,
 			jti: "plugin-endpoint-proof",
@@ -5645,9 +7522,7 @@ describe("oauth token - DPoP", async () => {
 				},
 			});
 			const dpopKey = await createDpopKey();
-			const proof = await createDpopProof({
-				privateKey: dpopKey.privateKey,
-				publicJwk: dpopKey.publicJwk,
+			const proof = await createDpopProof(dpopKey, {
 				method: "POST",
 				url: pluginTenantIssueEndpoint,
 				jti: "plugin-tenant-proof",
@@ -5687,9 +7562,7 @@ describe("oauth token - DPoP", async () => {
 			const tokenHeaders = new Headers(requestHeaders);
 			tokenHeaders.set(
 				"DPoP",
-				await createDpopProof({
-					privateKey: dpopKey.privateKey,
-					publicJwk: dpopKey.publicJwk,
+				await createDpopProof(dpopKey, {
 					method: "POST",
 					url: trailingSlashTokenEndpoint,
 					jti: "trailing-slash-proof",
@@ -5715,9 +7588,7 @@ describe("oauth token - DPoP", async () => {
 				dpopKey.jkt,
 				jwtResource,
 			);
-			const proof = await createDpopProof({
-				privateKey: dpopKey.privateKey,
-				publicJwk: dpopKey.publicJwk,
+			const proof = await createDpopProof(dpopKey, {
 				method: "POST",
 				url: proofUrl,
 				jti,
@@ -5784,9 +7655,7 @@ describe("oauth token - DPoP", async () => {
 			jwtResource,
 		);
 
-		const wrongKeyProof = await createDpopProof({
-			privateKey: otherKey.privateKey,
-			publicJwk: otherKey.publicJwk,
+		const wrongKeyProof = await createDpopProof(otherKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "retry-wrong-key-proof",
@@ -5801,9 +7670,7 @@ describe("oauth token - DPoP", async () => {
 			"invalid_dpop_proof",
 		);
 
-		const proof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const proof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "retry-valid-proof",
@@ -5835,9 +7702,7 @@ describe("oauth token - DPoP", async () => {
 			"invalid_dpop_proof",
 		);
 
-		const proof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const proof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "retry-required-proof",
@@ -5853,11 +7718,57 @@ describe("oauth token - DPoP", async () => {
 	});
 
 	/**
-	 * The proof's `jti` is recorded only after the code is consumed, so the
-	 * request that loses the race is told the code is gone, not that the proof
-	 * was replayed.
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-11.1
+	 */
+	it("keeps the authorization code when the DPoP proof was already used", async () => {
+		const dpopKey = await createDpopKey();
+		const usedProof = await createDpopProof(dpopKey, {
+			url: tokenEndpoint,
+			jti: "already-used-proof",
+		});
+		const first = await authorizeForCode(dpopKey.jkt, jwtResource);
+		const issued = await exchangeCode(
+			first.code,
+			first.codeVerifier,
+			jwtResource,
+			usedProof,
+		);
+		expect(issued.error).toBeNull();
+
+		const { code, codeVerifier } = await authorizeForCode(
+			dpopKey.jkt,
+			jwtResource,
+		);
+		const replayed = await exchangeCode(
+			code,
+			codeVerifier,
+			jwtResource,
+			usedProof,
+		);
+		expect((replayed.error as { error?: string } | null)?.error).toBe(
+			"invalid_dpop_proof",
+		);
+
+		const freshProof = await createDpopProof(dpopKey, {
+			url: tokenEndpoint,
+			jti: "fresh-proof-after-replay",
+		});
+		const tokens = await exchangeCode(
+			code,
+			codeVerifier,
+			jwtResource,
+			freshProof,
+		);
+		expect(tokens.error).toBeNull();
+		expect(tokens.data?.token_type).toBe("DPoP");
+	});
+
+	/**
+	 * The proof's `jti` is recorded before the code is consumed, so the request
+	 * that loses the race fails on the replayed proof and leaves the code to the
+	 * winner.
 	 *
-	 * @see https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2
+	 * @see https://datatracker.ietf.org/doc/html/rfc9449#section-11.1
 	 */
 	it("issues once when two exchanges with one DPoP proof arrive together", async () => {
 		const dpopKey = await createDpopKey();
@@ -5865,9 +7776,7 @@ describe("oauth token - DPoP", async () => {
 			dpopKey.jkt,
 			jwtResource,
 		);
-		const proof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const proof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "concurrent-shared-proof",
@@ -5883,7 +7792,7 @@ describe("oauth token - DPoP", async () => {
 		expect(successes[0]?.data?.token_type).toBe("DPoP");
 		expect(failures).toHaveLength(1);
 		expect((failures[0]?.error as { error?: string } | null)?.error).toBe(
-			"invalid_grant",
+			"invalid_dpop_proof",
 		);
 	});
 
@@ -5893,9 +7802,7 @@ describe("oauth token - DPoP", async () => {
 			dpopKey.jkt,
 			jwtResource,
 		);
-		const issueProof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const issueProof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "rotate-issue-proof",
@@ -5935,9 +7842,7 @@ describe("oauth token - DPoP", async () => {
 			"invalid_dpop_proof",
 		);
 
-		const refreshProof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const refreshProof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "rotate-refresh-proof",
@@ -5955,9 +7860,7 @@ describe("oauth token - DPoP", async () => {
 			dpopKey.jkt,
 			jwtResource,
 		);
-		const issueProof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const issueProof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "reuse-issue-proof",
@@ -5988,9 +7891,7 @@ describe("oauth token - DPoP", async () => {
 			});
 		}
 
-		const firstProof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const firstProof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "reuse-refresh-proof-1",
@@ -6005,9 +7906,7 @@ describe("oauth token - DPoP", async () => {
 			"invalid_dpop_proof",
 		);
 
-		const replayProof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const replayProof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "reuse-refresh-proof-2",
@@ -6025,6 +7924,261 @@ describe("oauth token - DPoP", async () => {
 		expect(replay.data?.expires_in).toBeLessThanOrEqual(
 			firstRefresh.data!.expires_in!,
 		);
+	});
+
+	/**
+	 * Concurrent DPoP refresh grants present distinct proofs (different `jti`).
+	 * The CAS loser already consumed its proof during issuance; recovery must
+	 * not verify that consumed proof a second time.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	it("replays concurrent DPoP-bound refresh grants with distinct proofs", async () => {
+		const dpopKey = await createDpopKey();
+		const { code, codeVerifier } = await authorizeForCode(
+			dpopKey.jkt,
+			jwtResource,
+		);
+		const issueProof = await createDpopProof(dpopKey, {
+			method: "POST",
+			url: tokenEndpoint,
+			jti: "concurrent-dpop-issue-proof",
+		});
+		const tokens = await exchangeCode(
+			code,
+			codeVerifier,
+			jwtResource,
+			issueProof,
+		);
+		expect(tokens.data?.refresh_token).toBeDefined();
+
+		async function refresh(dpopProof: string) {
+			const { body, headers: reqHeaders } = await refreshAccessTokenRequest({
+				refreshToken: tokens.data!.refresh_token!,
+				options: {
+					clientId: oauthClient!.client_id,
+					clientSecret: oauthClient!.client_secret!,
+					redirectURI: redirectUri,
+				},
+			});
+			const refreshHeaders = new Headers(reqHeaders);
+			refreshHeaders.set("DPoP", dpopProof);
+			return client.$fetch<OAuthTokenResponse>("/oauth2/token", {
+				method: "POST",
+				body,
+				headers: refreshHeaders,
+			});
+		}
+
+		const [firstProof, secondProof] = await Promise.all([
+			createDpopProof(dpopKey, {
+				method: "POST",
+				url: tokenEndpoint,
+				jti: "concurrent-dpop-refresh-proof-1",
+			}),
+			createDpopProof(dpopKey, {
+				method: "POST",
+				url: tokenEndpoint,
+				jti: "concurrent-dpop-refresh-proof-2",
+			}),
+		]);
+		const [first, second] = await Promise.all([
+			refresh(firstProof),
+			refresh(secondProof),
+		]);
+
+		expect(first.error).toBeNull();
+		expect(second.error).toBeNull();
+		expect(first.data?.token_type).toBe("DPoP");
+		expect(second.data).toMatchObject({
+			access_token: first.data?.access_token,
+			expires_at: first.data?.expires_at,
+			token_type: "DPoP",
+			refresh_token: first.data?.refresh_token,
+			scope: first.data?.scope,
+			id_token: first.data?.id_token,
+		});
+	});
+
+	/**
+	 * The CAS loser already verified its DPoP proof during issuance. Recovery
+	 * must reuse that binding; re-checking iat can exceed proofMaxAgeSeconds
+	 * while the winner is still storing the replay.
+	 *
+	 * Isolated from the suite default so other DPoP tests keep the 300s
+	 * proof window. A 1s limit on the shared instance would expire proofs
+	 * minted before slower authorization flows.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12087
+	 */
+	describe("concurrent DPoP refresh after proof max age", async () => {
+		const {
+			auth: agedAuth,
+			client: agedClient,
+			signInWithTestUser: agedSignIn,
+		} = await getTestInstance(
+			{
+				baseURL: `${authServerBaseUrl}/api/auth/`,
+				advanced: { skipTrailingSlashes: true },
+				plugins: [
+					jwt({ jwt: { issuer: authServerBaseUrl } }),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						allowDynamicClientRegistration: true,
+						refreshTokenReuseInterval: 30,
+						dpop: {
+							proofMaxAgeSeconds: 1,
+						},
+						resources: [
+							jwtResource,
+							{
+								identifier: dpopRequiredResource,
+								dpopBoundAccessTokensRequired: true,
+							},
+						],
+						enforcePerClientResources: false,
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [oauthProviderClient()] } },
+		);
+		const { headers: agedHeaders } = await agedSignIn();
+		const agedOauthClient = await agedAuth.api.adminCreateOAuthClient({
+			headers: agedHeaders,
+			body: {
+				token_endpoint_auth_method: "client_secret_post",
+				grant_types: ["authorization_code", "refresh_token"],
+				redirect_uris: [redirectUri],
+				application_type: "native",
+				skip_consent: true,
+			},
+		});
+
+		it("recovers a concurrent DPoP refresh after the proof max age elapses", async () => {
+			const dpopKey = await createDpopKey();
+			const codeVerifier = generateRandomString(32);
+			const authUrl = await createAuthorizationURL({
+				id: providerId,
+				options: {
+					clientId: agedOauthClient!.client_id,
+					clientSecret: agedOauthClient!.client_secret!,
+					redirectURI: redirectUri,
+				},
+				redirectURI: "",
+				authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+				state: "123",
+				scopes: ["openid", "offline_access"],
+				codeVerifier,
+				additionalParams: { dpop_jkt: dpopKey.jkt },
+			});
+			authUrl.searchParams.set("resource", jwtResource);
+			let callbackRedirectUrl = "";
+			await agedClient.$fetch(authUrl.toString(), {
+				headers: agedHeaders,
+				onError(context) {
+					callbackRedirectUrl = context.response.headers.get("Location") || "";
+				},
+			});
+			const code = new URL(callbackRedirectUrl).searchParams.get("code")!;
+			const issueProof = await createDpopProof(dpopKey, {
+				method: "POST",
+				url: tokenEndpoint,
+				jti: "stale-dpop-issue-proof",
+			});
+			const { body: issueBody, headers: issueHeaders } =
+				await authorizationCodeRequest({
+					code,
+					codeVerifier,
+					redirectURI: redirectUri,
+					resource: jwtResource,
+					options: {
+						clientId: agedOauthClient!.client_id,
+						clientSecret: agedOauthClient!.client_secret!,
+						redirectURI: redirectUri,
+					},
+				});
+			const issueTokenHeaders = new Headers(issueHeaders);
+			issueTokenHeaders.set("DPoP", issueProof);
+			const tokens = await agedClient.$fetch<OAuthTokenResponse>(
+				"/oauth2/token",
+				{
+					method: "POST",
+					body: issueBody,
+					headers: issueTokenHeaders,
+				},
+			);
+			expect(tokens.data?.refresh_token).toBeDefined();
+
+			async function refresh(dpopProof: string) {
+				const { body, headers: reqHeaders } = await refreshAccessTokenRequest({
+					refreshToken: tokens.data!.refresh_token!,
+					options: {
+						clientId: agedOauthClient!.client_id,
+						clientSecret: agedOauthClient!.client_secret!,
+						redirectURI: redirectUri,
+					},
+				});
+				const refreshHeaders = new Headers(reqHeaders);
+				refreshHeaders.set("DPoP", dpopProof);
+				return agedClient.$fetch<OAuthTokenResponse>("/oauth2/token", {
+					method: "POST",
+					body,
+					headers: refreshHeaders,
+				});
+			}
+
+			const context = await agedAuth.$context;
+			const incrementOne = context.adapter.incrementOne.bind(context.adapter);
+			const bothCas = Promise.withResolvers<void>();
+			const releaseCas = Promise.withResolvers<void>();
+			let casCalls = 0;
+			const spy = vi.spyOn(context.adapter, "incrementOne");
+			spy.mockImplementation(async (...args) => {
+				if (args[0].model === "oauthRefreshToken") {
+					casCalls += 1;
+					if (casCalls === 2) {
+						bothCas.resolve();
+					}
+					await releaseCas.promise;
+				}
+				return incrementOne(...args);
+			});
+
+			try {
+				const [firstProof, secondProof] = await Promise.all([
+					createDpopProof(dpopKey, {
+						method: "POST",
+						url: tokenEndpoint,
+						jti: "stale-dpop-refresh-proof-1",
+					}),
+					createDpopProof(dpopKey, {
+						method: "POST",
+						url: tokenEndpoint,
+						jti: "stale-dpop-refresh-proof-2",
+					}),
+				]);
+				const rotating = refresh(firstProof);
+				const overlapping = refresh(secondProof);
+				await bothCas.promise;
+				await new Promise<void>((resolve) => {
+					setTimeout(resolve, 2_100);
+				});
+				releaseCas.resolve();
+				const [first, second] = await Promise.all([rotating, overlapping]);
+
+				expect(first.error).toBeNull();
+				expect(second.error).toBeNull();
+				expect(second.data).toMatchObject({
+					access_token: first.data?.access_token,
+					token_type: "DPoP",
+					refresh_token: first.data?.refresh_token,
+				});
+			} finally {
+				spy.mockRestore();
+				releaseCas.resolve();
+			}
+		});
 	});
 
 	/**
@@ -6052,9 +8206,7 @@ describe("oauth token - DPoP", async () => {
 		async function createProof(
 			dpopKey: Awaited<ReturnType<typeof createDpopKey>>,
 		) {
-			return createDpopProof({
-				privateKey: dpopKey.privateKey,
-				publicJwk: dpopKey.publicJwk,
+			return createDpopProof(dpopKey, {
 				method: "POST",
 				url: tokenEndpoint,
 				jti: generateRandomString(16),
@@ -6090,10 +8242,22 @@ describe("oauth token - DPoP", async () => {
 				],
 				update: { rotationReplayExpiresAt: new Date(0) },
 			});
+			const stored = await context.adapter.findOne<{ grantId?: string }>({
+				model: "oauthRefreshToken",
+				where: [
+					{
+						field: "token",
+						value: await storeToken("hashed", rotated, "refresh_token"),
+					},
+				],
+			});
+			expect(stored?.grantId).toBeDefined();
+			onTokenRevoked.mockClear();
 			return {
 				dpopKey,
 				rotated,
 				current: firstRefresh.data!.refresh_token!,
+				grantId: stored!.grantId,
 			};
 		}
 
@@ -6112,6 +8276,7 @@ describe("oauth token - DPoP", async () => {
 				expect((reuse.error as { error?: string } | null)?.error).toBe(
 					"invalid_dpop_proof",
 				);
+				expect(onTokenRevoked).not.toHaveBeenCalled();
 
 				const next = await refreshWithDpop(current, await createProof(dpopKey));
 				expect(next.error).toBeNull();
@@ -6122,11 +8287,19 @@ describe("oauth token - DPoP", async () => {
 		);
 
 		it("revokes the family when the token arrives with a proof from its key", async () => {
-			const { dpopKey, rotated, current } = await rotateOnce();
+			const { dpopKey, rotated, current, grantId } = await rotateOnce();
 
 			const reuse = await refreshWithDpop(rotated, await createProof(dpopKey));
 			expect((reuse.error as { error?: string } | null)?.error).toBe(
 				"invalid_grant",
+			);
+			expect(onTokenRevoked).toHaveBeenCalledTimes(1);
+			expect(onTokenRevoked).toHaveBeenCalledWith(
+				expect.objectContaining({
+					type: "refresh_token",
+					reason: "reuse_detected",
+					grantId,
+				}),
 			);
 
 			const next = await refreshWithDpop(current, await createProof(dpopKey));
@@ -6140,9 +8313,7 @@ describe("oauth token - DPoP", async () => {
 		const dpopKey = await createDpopKey();
 		// One proof (a single jti) reused across two authorization codes. The
 		// database-backed replay store must reject the second presentation.
-		const proof = await createDpopProof({
-			privateKey: dpopKey.privateKey,
-			publicJwk: dpopKey.publicJwk,
+		const proof = await createDpopProof(dpopKey, {
 			method: "POST",
 			url: tokenEndpoint,
 			jti: "replayed-proof",
@@ -6439,48 +8610,174 @@ describe("oauth token - in-flight issuance without foreign keys", async () => {
 		}
 	});
 
-	it("revokes every access token in a family larger than the findMany limit", async () => {
-		const { code, codeVerifier } = await authorize();
-		const issued = await redeem(code, codeVerifier);
-		const parentToken = issued.data!.refresh_token!;
-		const context = await auth.$context;
-		const [family] = database.oauthRefreshToken as {
-			clientId: string;
-			userId: string;
-		}[];
-		for (let i = 0; i < 101; i++) {
-			const sibling = await context.adapter.create<{ id: string }>({
-				model: "oauthRefreshToken",
-				data: {
-					token: `sibling-refresh-${i}`,
-					clientId: family!.clientId,
-					userId: family!.userId,
-					scopes: ["openid", "offline_access"],
-					createdAt: new Date(),
-					expiresAt: new Date(Date.now() + 60_000),
-				},
-			});
-			await context.adapter.create({
-				model: "oauthAccessToken",
-				data: {
-					token: `sibling-access-${i}`,
-					clientId: family!.clientId,
-					userId: family!.userId,
-					refreshId: sibling.id,
-					scopes: ["openid"],
-					createdAt: new Date(),
-					expiresAt: new Date(Date.now() + 60_000),
-				},
-			});
+	it.each([
+		{ title: "with a grant ID", legacy: false },
+		{ title: "without a grant ID", legacy: true },
+	])(
+		"revokes every access token in a family larger than the findMany limit $title",
+		async ({ legacy }) => {
+			const { code, codeVerifier } = await authorize();
+			const issued = await redeem(code, codeVerifier);
+			const parentToken = issued.data!.refresh_token!;
+			const context = await auth.$context;
+			const [family] = database.oauthRefreshToken as {
+				clientId: string;
+				userId: string;
+				grantId: string;
+			}[];
+			for (let i = 0; i < 101; i++) {
+				const sibling = await context.adapter.create<{ id: string }>({
+					model: "oauthRefreshToken",
+					data: {
+						token: `sibling-refresh-${i}`,
+						clientId: family!.clientId,
+						userId: family!.userId,
+						grantId: family!.grantId,
+						scopes: ["openid", "offline_access"],
+						createdAt: new Date(),
+						expiresAt: new Date(Date.now() + 60_000),
+					},
+				});
+				await context.adapter.create({
+					model: "oauthAccessToken",
+					data: {
+						token: `sibling-access-${i}`,
+						clientId: family!.clientId,
+						userId: family!.userId,
+						grantId: family!.grantId,
+						refreshId: sibling.id,
+						scopes: ["openid"],
+						createdAt: new Date(),
+						expiresAt: new Date(Date.now() + 60_000),
+					},
+				});
+			}
+
+			const rotated = await refresh(parentToken);
+			expect(rotated.error).toBeNull();
+			if (legacy) {
+				for (const model of ["oauthRefreshToken", "oauthAccessToken"]) {
+					await context.adapter.updateMany({
+						model,
+						where: [{ field: "clientId", value: family!.clientId }],
+						update: { grantId: null },
+					});
+				}
+			}
+			const reused = await refresh(parentToken);
+
+			expect(reused.error).toMatchObject({ error: "invalid_grant" });
+			expect(database.oauthRefreshToken).toHaveLength(0);
+			expect(database.oauthAccessToken).toHaveLength(0);
+		},
+	);
+
+	/**
+	 * A refresh gives the rotated legacy token the grant ID, but not the access
+	 * tokens issued before it. Without foreign keys, deleting the refresh rows
+	 * does not remove them.
+	 */
+	describe("an access token issued before grant IDs", () => {
+		async function dropGrantIds() {
+			const context = await auth.$context;
+			for (const model of ["oauthRefreshToken", "oauthAccessToken"]) {
+				await context.adapter.updateMany({
+					model,
+					where: [{ field: "clientId", value: oauthClient.client_id }],
+					update: { grantId: null },
+				});
+			}
+			return context;
 		}
 
-		const rotated = await refresh(parentToken);
-		expect(rotated.error).toBeNull();
-		const reused = await refresh(parentToken);
+		it("is deleted when a replay revokes the grant its refresh token joined", async () => {
+			const { code, codeVerifier } = await authorize();
+			const issued = await redeem(code, codeVerifier);
+			const legacyToken = issued.data!.refresh_token!;
+			await dropGrantIds();
+			expect((await refresh(legacyToken)).error).toBeNull();
 
-		expect(reused.error).toMatchObject({ error: "invalid_grant" });
-		expect(database.oauthRefreshToken).toHaveLength(0);
-		expect(database.oauthAccessToken).toHaveLength(0);
+			const replay = await refresh(legacyToken);
+
+			expect(replay.error).toMatchObject({ error: "invalid_grant" });
+			expect(database.oauthRefreshToken).toHaveLength(0);
+			expect(database.oauthAccessToken).toHaveLength(0);
+		});
+
+		it("is deleted when its refresh row is past the findMany limit", async () => {
+			const { code, codeVerifier } = await authorize();
+			const issued = await redeem(code, codeVerifier);
+			const legacyToken = issued.data!.refresh_token!;
+			const context = await dropGrantIds();
+			expect((await refresh(legacyToken)).error).toBeNull();
+			const [family] = database.oauthRefreshToken as {
+				id: string;
+				clientId: string;
+				userId: string;
+				grantId: string;
+			}[];
+			for (let i = 0; i < 101; i++) {
+				// Zero-led IDs sort before the legacy row's ID, which pushes that row
+				// onto the second page of the teardown's ID-ordered read.
+				const sibling = await context.adapter.create<{ id: string }>({
+					model: "oauthRefreshToken",
+					forceAllowId: true,
+					data: {
+						id: `${"0".repeat(24)}${String(i).padStart(3, "0")}`,
+						token: `sibling-refresh-${i}`,
+						clientId: family!.clientId,
+						userId: family!.userId,
+						grantId: family!.grantId,
+						scopes: ["openid", "offline_access"],
+						createdAt: new Date(),
+						expiresAt: new Date(Date.now() + 60_000),
+					},
+				});
+				await context.adapter.create({
+					model: "oauthAccessToken",
+					data: {
+						token: `sibling-access-${i}`,
+						clientId: family!.clientId,
+						userId: family!.userId,
+						refreshId: sibling.id,
+						scopes: ["openid"],
+						createdAt: new Date(),
+						expiresAt: new Date(Date.now() + 60_000),
+					},
+				});
+			}
+			const ordered = await context.adapter.findMany<{ id: string }>({
+				model: "oauthRefreshToken",
+				sortBy: { field: "id", direction: "asc" },
+				limit: 1000,
+			});
+			expect(
+				ordered.findIndex((row) => row.id === family!.id),
+			).toBeGreaterThanOrEqual(100);
+
+			const replay = await refresh(legacyToken);
+
+			expect(replay.error).toMatchObject({ error: "invalid_grant" });
+			expect(database.oauthRefreshToken).toHaveLength(0);
+			expect(database.oauthAccessToken).toHaveLength(0);
+		});
+
+		it("leaves the access tokens of the user's other grant", async () => {
+			const first = await authorize();
+			const legacyToken = (await redeem(first.code, first.codeVerifier)).data!
+				.refresh_token!;
+			await dropGrantIds();
+			expect((await refresh(legacyToken)).error).toBeNull();
+			const second = await authorize();
+			const other = await redeem(second.code, second.codeVerifier);
+
+			const replay = await refresh(legacyToken);
+
+			expect(replay.error).toMatchObject({ error: "invalid_grant" });
+			expect(database.oauthRefreshToken).toHaveLength(1);
+			expect(database.oauthAccessToken).toHaveLength(1);
+			expect((await refresh(other.data!.refresh_token!)).error).toBeNull();
+		});
 	});
 
 	it("removes an access token stored between the revocation's deletes", async () => {
@@ -6504,7 +8801,7 @@ describe("oauth token - in-flight issuance without foreign keys", async () => {
 			familyDelete.release();
 			const reused = await reusing;
 
-			expect(rotated.error).toBeNull();
+			expect(rotated.error).toMatchObject({ error: "invalid_grant" });
 			expect(reused.error).toMatchObject({ error: "invalid_grant" });
 			expect(database.oauthAccessToken).toHaveLength(0);
 			expect(database.oauthRefreshToken).toHaveLength(0);
@@ -6665,21 +8962,9 @@ describe("DPoP with secondary storage and no database-backed verification", asyn
 				client_credentials_scopes: ["read"],
 			},
 		});
-		const { privateKey, publicKey } = await generateKeyPair("ES256", {
-			extractable: true,
+		const proof = await createDpopProof(await createDpopKey(), {
+			url: tokenEndpoint,
 		});
-		const proof = await new SignJWT({
-			jti: generateRandomString(16),
-			htm: "POST",
-			htu: tokenEndpoint,
-			iat: Math.floor(Date.now() / 1000),
-		})
-			.setProtectedHeader({
-				typ: "dpop+jwt",
-				alg: "ES256",
-				jwk: (await exportJWK(publicKey)) as JWK,
-			})
-			.sign(privateKey);
 		const requestToken = () =>
 			customFetchImpl(tokenEndpoint, {
 				method: "POST",

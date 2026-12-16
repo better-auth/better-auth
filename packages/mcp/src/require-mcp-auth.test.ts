@@ -94,7 +94,7 @@ describe("requireMcpAuth", () => {
 
 		expect(response.status).toBe(401);
 		expect(response.headers.get("WWW-Authenticate")).toBe(
-			`Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth"`,
+			`Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", DPoP resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", algs="EdDSA ES256 ES512 PS256 RS256"`,
 		);
 	});
 
@@ -168,6 +168,48 @@ describe("requireMcpAuth", () => {
 		);
 	});
 
+	it("takes the nonce secret and lifetime from the auth instance", async () => {
+		verifyAccessTokenRequest.mockResolvedValue({
+			sub: "user-2",
+		} satisfies JWTPayload);
+		const secret = "auth-secret-that-is-long-enough-for-nonces";
+		await requireMcpAuth(
+			{
+				options: {
+					baseURL: "https://app.example.com",
+					plugins: [
+						{
+							id: "oauth-provider",
+							options: { dpop: { nonce: { required: true, expiresIn: 60 } } },
+						},
+					],
+				},
+				$context: Promise.resolve({
+					baseURL: "https://app.example.com/api/auth",
+					internalAdapter: internalAdapterStub,
+					options: {},
+					getPlugin: () => null,
+					secret,
+				}),
+			},
+			async () => Response.json({ ok: true }),
+			{ dpop: { nonce: { required: true } } },
+		)(
+			new Request("https://app.example.com/mcp", {
+				headers: { Authorization: "Bearer access-token" },
+			}),
+		);
+
+		expect(verifyAccessTokenRequest).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({
+				dpop: expect.objectContaining({
+					nonce: { required: true, expiresIn: 60, secret },
+				}),
+			}),
+		);
+	});
+
 	it("advertises a scope hint in the challenge when configured", async () => {
 		verifyAccessTokenRequest.mockRejectedValue(
 			new APIError("UNAUTHORIZED", {
@@ -182,7 +224,7 @@ describe("requireMcpAuth", () => {
 
 		expect(response.status).toBe(401);
 		expect(response.headers.get("WWW-Authenticate")).toBe(
-			`Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", scope="openid profile"`,
+			`Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", scope="openid profile", DPoP resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", scope="openid profile", algs="EdDSA ES256 ES512 PS256 RS256"`,
 		);
 	});
 
@@ -362,7 +404,7 @@ describe("requireMcpAuth", () => {
 
 		expect(response.status).toBe(401);
 		expect(response.headers.get("WWW-Authenticate")).toBe(
-			`Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", scope="mcp:read mcp:write"`,
+			`Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", scope="mcp:read mcp:write", DPoP resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/api/auth", scope="mcp:read mcp:write", algs="EdDSA ES256 ES512 PS256 RS256"`,
 		);
 	});
 

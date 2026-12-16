@@ -46,6 +46,8 @@ export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 					.optional(),
 				backchannel_logout_uri: SafeUrlSchema.optional(),
 				backchannel_logout_session_required: z.boolean().optional(),
+				frontchannel_logout_uri: SafeUrlSchema.optional(),
+				frontchannel_logout_session_required: z.boolean().optional(),
 				token_endpoint_auth_method: tokenEndpointAuthMethodSchema.optional(),
 				application_type: z.enum(["web", "native"]).optional(),
 				jwks: clientJwksSchema.optional(),
@@ -64,7 +66,10 @@ export const adminCreateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 				require_pkce: z.boolean().optional(),
 				// RFC 9449 §5.2: client asks for DPoP-bound access tokens.
 				dpop_bound_access_tokens: z.boolean().optional(),
+				// RFC 9126 §6: client accepts authorization requests only through PAR.
+				require_pushed_authorization_requests: z.boolean().optional(),
 				subject_type: z.enum(["public", "pairwise"]).optional(),
+				id_token_signed_response_alg: z.string().trim().min(1).optional(),
 				metadata: z.record(z.string(), z.unknown()).optional(),
 			}),
 			metadata: {
@@ -255,6 +260,8 @@ export const createOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 					.optional(),
 				backchannel_logout_uri: SafeUrlSchema.optional(),
 				backchannel_logout_session_required: z.boolean().optional(),
+				frontchannel_logout_uri: SafeUrlSchema.optional(),
+				frontchannel_logout_session_required: z.boolean().optional(),
 				token_endpoint_auth_method: tokenEndpointAuthMethodSchema.optional(),
 				application_type: z.enum(["web", "native"]).optional(),
 				jwks: clientJwksSchema.optional(),
@@ -263,6 +270,8 @@ export const createOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 				response_types: z.array(z.enum(["code"])).optional(),
 				// RFC 9449 §5.2: client asks for DPoP-bound access tokens.
 				dpop_bound_access_tokens: z.boolean().optional(),
+				// RFC 9126 §6: client accepts authorization requests only through PAR.
+				require_pushed_authorization_requests: z.boolean().optional(),
 			}),
 			metadata: {
 				noStore: true,
@@ -520,8 +529,12 @@ export const adminUpdateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 						.array(RedirectUriSyntaxSchema)
 						.min(1)
 						.optional(),
-					backchannel_logout_uri: SafeUrlSchema.optional(),
+					// `null` removes the URI and its session_required flag.
+					backchannel_logout_uri: SafeUrlSchema.nullable().optional(),
 					backchannel_logout_session_required: z.boolean().optional(),
+					frontchannel_logout_uri: SafeUrlSchema.nullable().optional(),
+					frontchannel_logout_session_required: z.boolean().optional(),
+					id_token_signed_response_alg: z.string().trim().min(1).optional(),
 					// token_endpoint_auth_method is immutable because changing the
 					// registered authentication method also changes credential handling.
 					application_type: z.enum(["web", "native"]).optional(),
@@ -539,6 +552,8 @@ export const adminUpdateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 					disabled: z.boolean().optional(),
 					// RFC 9449 §5.2: client asks for DPoP-bound access tokens.
 					dpop_bound_access_tokens: z.boolean().optional(),
+					// RFC 9126 §6: client accepts authorization requests only through PAR.
+					require_pushed_authorization_requests: z.boolean().optional(),
 					metadata: z.record(z.string(), z.unknown()).optional(),
 				}),
 			}),
@@ -578,8 +593,12 @@ export const updateOAuthClient = (opts: OAuthOptions<Scope[]>) =>
 						.array(RedirectUriSyntaxSchema)
 						.min(1)
 						.optional(),
-					backchannel_logout_uri: SafeUrlSchema.optional(),
+					// `null` removes the URI and its session_required flag.
+					backchannel_logout_uri: SafeUrlSchema.nullable().optional(),
 					backchannel_logout_session_required: z.boolean().optional(),
+					frontchannel_logout_uri: SafeUrlSchema.nullable().optional(),
+					frontchannel_logout_session_required: z.boolean().optional(),
+					id_token_signed_response_alg: z.string().trim().min(1).optional(),
 					// token_endpoint_auth_method is immutable because changing the
 					// registered authentication method also changes credential handling.
 					application_type: z.enum(["web", "native"]).optional(),

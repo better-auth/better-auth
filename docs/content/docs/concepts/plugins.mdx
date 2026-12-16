@@ -63,6 +63,7 @@ Server plugins are the backbone of all plugins, and client plugins are there to 
 * Use a `middleware` to target a group of routes using its route matcher, and run only when those routes are called through a request.
 * Use `hooks` to target a specific route or request. And if you want to run the hook even if the endpoint is called directly.
 * Use `onRequest` or `onResponse` if you want to do something that affects all requests or responses.
+* Use `onPasswordReset` if you want to act when a user's password is reset, even for a user with no live session.
 * Create a custom `rate-limit` rule.
 
 ## Create a Server plugin
@@ -402,6 +403,25 @@ const myPlugin = () => {
 }
 ```
 
+### On Password Reset
+
+The `onPasswordReset` function runs after a user's credential password is reset through `/reset-password`, or through a plugin's reset endpoint such as [email OTP](/docs/plugins/email-otp) or [phone number](/docs/plugins/phone-number). It takes the `userId` and the endpoint `context`. It runs once the new password is saved and, when [`revokeSessionsOnPasswordReset`](/docs/authentication/email-password#revoking-sessions-on-password-reset) is on, the user's sessions are revoked. It also runs when the user had no live session, which a session hook cannot see.
+
+If it throws, the hooks of the other plugins still run, and the request then returns the first error. The reset has already taken effect. A reset that fails before the password is saved does not call it.
+
+```ts title="plugin.ts"
+import type { BetterAuthPlugin } from "better-auth";
+
+const myPlugin = () => {
+    return {
+        id: "my-plugin",
+        onPasswordReset: async ({ userId }, context) => {
+            // revoke the credentials your plugin issued to this user
+        },
+    } satisfies BetterAuthPlugin
+}
+```
+
 ### Rate Limit
 
 You can define custom rate limit rules for your plugin by passing a `rateLimit` array. The rate limit array should contain an array of rate limit objects.
@@ -603,6 +623,64 @@ const myPlugin = () => {
 ```
 
 If `allowedRoles` is omitted, any organization member is accepted. Members with multiple roles are authorized when any one of their roles matches.
+
+#### `deriveEncryptionKey`
+
+Derives an encryption key for one purpose from the Better Auth secret. Use it when your plugin encrypts a value that leaves the server, such as a cookie or a token claim, so that a ciphertext made for one purpose cannot be decrypted as another. Pass a label unique to your plugin and the value it encrypts.
+
+```ts title="plugin.ts"
+import type { BetterAuthPlugin } from "better-auth";
+import * as z from "zod";
+import { createAuthEndpoint } from "better-auth/api";
+import {
+    deriveEncryptionKey,
+    symmetricDecrypt,
+    symmetricEncrypt,
+} from "better-auth/crypto";
+
+const PURPOSE = "my-plugin:session-hint";
+
+const myPlugin = () => {
+    return {
+        id: "my-plugin",
+        endpoints: {
+            setHint: createAuthEndpoint("/my-plugin/hint", {
+                method: "POST",
+                body: z.object({
+                    hint: z.string(),
+                }),
+            }, async (ctx) => {
+                const key = deriveEncryptionKey(ctx.context.secretConfig, PURPOSE);
+                const encrypted = await symmetricEncrypt({ key, data: ctx.body.hint });
+                ctx.setCookie("my-plugin.hint", encrypted, {
+                    httpOnly: true,
+                    secure: true,
+                    sameSite: "lax",
+                });
+                return ctx.json({ success: true });
+            }),
+            getHint: createAuthEndpoint("/my-plugin/hint", {
+                method: "GET",
+            }, async (ctx) => {
+                const encrypted = ctx.getCookie("my-plugin.hint");
+                if (!encrypted) {
+                    return ctx.json({ hint: null });
+                }
+                const key = deriveEncryptionKey(ctx.context.secretConfig, PURPOSE);
+                try {
+                    const hint = await symmetricDecrypt({ key, data: encrypted });
+                    return ctx.json({ hint });
+                } catch {
+                    // A tampered value, or one encrypted under a retired secret
+                    return ctx.json({ hint: null });
+                }
+            }),
+        }
+    } satisfies BetterAuthPlugin
+}
+```
+
+Decrypt with `symmetricDecrypt` and a key derived with the same label. When you rotate the Better Auth secret and keep the old version, values encrypted before the rotation still decrypt.
 
 ## Creating a client plugin
 

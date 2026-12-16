@@ -416,7 +416,7 @@ The table below summarises, for each affected provider, when `email` may be abse
 
 | Provider           | When `email` may be absent                                                                                                                                               | Stable fallback ID                          | `email_verified` trust                                                                                                                                              |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Apple              | Every sign-in after the first (Apple only emits `email` on the initial consent)                                                                                          | `profile.sub` (stable per Apple Team)       | Reliable; relay addresses are also flagged verified                                                                                                                 |
+| Apple              | Email may be empty for Work & School accounts. It is included in subsequent identity tokens                                                                              | `profile.sub` (stable per Apple Team)       | Can be false for Work & School accounts                                                                                                                             |
 | Discord            | Phone-only accounts; `email` scope not granted                                                                                                                           | `profile.id` (snowflake)                    | Reliable (dedicated `verified` field)                                                                                                                               |
 | Facebook           | No valid email on file, even with the `email` permission granted                                                                                                         | `profile.id` (app-scoped)                   | Unknown: Graph API exposes no per-email verification flag                                                                                                           |
 | GitHub             | User has set email to private; GitHub App lacks the "Email addresses" permission                                                                                         | `profile.id` (numeric)                      | Reliable                                                                                                                                                            |
@@ -465,7 +465,7 @@ export const auth = betterAuth({
 
 ### Provider-specific notes
 
-* **Apple**: persist the email the first time you see it. Apple provides no user-info endpoint, so if you don't store it on first sign-in you cannot retrieve it later. Both `email_verified` and `is_private_email` are serialized as **strings** (`"true"` / `"false"`), not booleans.
+* **Apple**: returns the user’s name only on first authorization. Email is included in subsequent identity tokens, although Work & School accounts may have an empty email. `email_verified` and `is_private_email` can be booleans or the strings `"true"` and `"false"`. Supply a fallback email through `mapProfileToUser` when needed.
 * **GitHub**: the `user:email` scope is requested by default. Private emails still return `null` on `/user`; the primary verified address is available at [`/user/emails`](https://docs.github.com/en/rest/users/emails).
 * **Microsoft Entra ID**: because `email` is tenant-mutable and never verified, use `profile.oid` (immutable, stable within the tenant) as the identity anchor; treat `email` as a profile attribute only. Microsoft's [claims validation guidance](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation) explicitly warns never to use `email`, `preferred_username`, or `unique_name` for authorization decisions.
 * **Facebook**: without a per-email verification flag, treat every Facebook email as unverified unless you run your own verification challenge.
@@ -538,6 +538,75 @@ export const auth = betterAuth({
 });
 ```
 
+### authorizationEndpoint, tokenEndpoint, userInfoEndpoint, jwksEndpoint
+
+Point a built-in provider at a different server, such as a local OAuth emulator, a mock server, or a sandbox environment. Without these options, each provider uses its own production endpoints.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+
+export const auth = betterAuth({
+  // Other configurations...
+  socialProviders: {
+    google: {
+      clientId: "YOUR_GOOGLE_CLIENT_ID",
+      clientSecret: "YOUR_GOOGLE_CLIENT_SECRET",
+      authorizationEndpoint: "http://localhost:3000/o/oauth2/v2/auth",
+      tokenEndpoint: "http://localhost:3000/oauth2/token",
+      userInfoEndpoint: "http://localhost:3000/oauth2/v2/userinfo",
+      jwksEndpoint: "http://localhost:3000/oauth2/v3/certs",
+    },
+  },
+});
+```
+
+All four options are optional:
+
+* `authorizationEndpoint`: The URL that starts sign-in.
+* `tokenEndpoint`: The URL for the authorization code exchange and for refresh requests. When the provider signs a client assertion (`private_key_jwt`), its audience is this URL.
+* `userInfoEndpoint`: The URL that returns the user's profile.
+* `jwksEndpoint`: The URL of the key set that verifies ID tokens.
+
+<Callout type="warn">
+  Better Auth sends your client secret and the authorization code to `tokenEndpoint`, and the user's access token to `userInfoEndpoint`. Facebook's `debug_token` check receives the access token too. Point them only at servers you run or trust, and never build them from user input.
+</Callout>
+
+A provider ignores an option when it has no matching step. Google, Apple, and Microsoft Entra ID read the profile from the ID token, so they ignore `userInfoEndpoint`. Only Apple, Cognito, Facebook, Google, Kakao, and Microsoft Entra ID verify ID tokens with a key set, so only they read `jwksEndpoint`.
+
+If an endpoint URL already has a query string, Better Auth keeps it and adds its own parameters after it.
+
+#### ID token issuer
+
+`jwksEndpoint` changes where the signing keys come from. It does not change who may be the issuer. Better Auth still requires the provider's own issuer and your client ID in the ID token. An emulator must therefore mint ID tokens with the provider's issuer, for example `https://accounts.google.com` for Google.
+
+Microsoft Entra ID builds its issuer from `authority` and `tenantId`. To accept ID tokens from an emulator that uses its own issuer, set `authority` to the emulator instead of using `jwksEndpoint` alone.
+
+#### Provider-specific behavior
+
+* **GitHub:** When the profile has no email, Better Auth requests the email list from the `/emails` path next to the user endpoint. The lookup runs only when your `userInfoEndpoint` path ends with `/user`, such as `https://ghe.example.com/api/v3/user`. For other paths, the email comes from the profile response only.
+* **Facebook:** Before it reads the profile, Better Auth checks the access token with the `debug_token` endpoint. When you set `userInfoEndpoint`, this check uses the `debug_token` path next to it, for example `https://emulator.example.com/graph/debug_token` for `https://emulator.example.com/graph/me`.
+* **Microsoft Entra ID:** The profile photo comes from Microsoft Graph and does not follow `userInfoEndpoint`. Set `disableProfilePhoto: true` when you test without Microsoft Graph.
+* **Cloudflare:** `userInfoEndpoint` must return Cloudflare's `/user` response shape, an object with `success`, `errors`, and `result`, not a flat OpenID Connect profile.
+* **LINE:** LINE verifies ID tokens with its own verify endpoint, not a key set, so `jwksEndpoint` has no effect.
+* **WeChat:** WeChat refreshes tokens at a different URL than the code exchange. Set `refreshTokenEndpoint` for the refresh request, and `tokenEndpoint` for the code exchange.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth";
+
+export const auth = betterAuth({
+  // Other configurations...
+  socialProviders: {
+    wechat: {
+      clientId: "YOUR_WECHAT_APP_ID",
+      clientSecret: "YOUR_WECHAT_APP_SECRET",
+      tokenEndpoint: "http://localhost:3000/sns/oauth2/access_token",
+      refreshTokenEndpoint: "http://localhost:3000/sns/oauth2/refresh_token",
+      userInfoEndpoint: "http://localhost:3000/sns/userinfo",
+    },
+  },
+});
+```
+
 ### disableSignUp
 
 Disables sign-up for new users.
@@ -592,6 +661,42 @@ export const auth = betterAuth({
   },
 });
 ```
+
+### requireIssuedIdTokenNonce
+
+Binds each ID token a client submits to one request. When enabled, `signIn.social` and `linkSocial` with an `idToken` require a nonce from `POST /id-token/nonce`. Each nonce works once and expires after five minutes. The token's `nonce` claim must match it. Without it, the server has no record of the nonces a client uses, so it cannot tell a fresh token from a reused one.
+
+Enable it only when every client that submits ID tokens for this provider can pass a nonce to the provider's SDK. Clients that send no nonce, or one the server did not issue, get `400 INVALID_ID_TOKEN_NONCE`.
+
+```ts title="auth.ts"
+export const auth = betterAuth({
+  socialProviders: {
+    google: {
+      clientId: process.env.GOOGLE_CLIENT_ID!,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
+      requireIssuedIdTokenNonce: true,
+    },
+  },
+});
+```
+
+Fetch a nonce before you start the provider's sign-in, pass it to the provider's SDK, then send it with the ID token:
+
+```ts title="client.ts"
+const { data } = await authClient.idToken.nonce({ provider: "google" });
+
+// Pass data.nonce to the provider's SDK, e.g. Google's `nonce` option,
+// then submit the ID token it returns.
+await authClient.signIn.social({
+  provider: "google",
+  idToken: { token: idTokenFromProvider, nonce: data.nonce },
+});
+```
+
+* **Apple:** Apple recommends passing the SHA-256 hex digest of the nonce to Apple, and sending the raw nonce to Better Auth. Built-in verification accepts either the raw value or its digest in the claim. A custom `verifyIdToken` for Apple must do the same comparison itself.
+* **Google One Tap:** always requires a nonce and does not read this option. See [Nonce](/docs/plugins/one-tap#nonce).
+* **Facebook:** only Limited Login ID tokens carry a nonce. Opaque Graph access tokens are rejected when a nonce is expected.
+* **Custom `verifyIdToken`:** Better Auth consumes the issued nonce and passes it to your function, so your function must still compare it to the token's `nonce` claim and reject tokens that cannot carry one.
 
 ### overrideUserInfoOnSignIn
 

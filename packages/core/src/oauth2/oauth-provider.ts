@@ -337,6 +337,24 @@ export type ProviderOptions<Profile extends object = object> = {
 	 */
 	authorizationEndpoint?: string | undefined;
 	/**
+	 * Custom token endpoint URL.
+	 * Use this to override the default token endpoint of the provider.
+	 * Useful for testing with local OAuth servers or using sandbox environments.
+	 */
+	tokenEndpoint?: string | undefined;
+	/**
+	 * Custom user info endpoint URL.
+	 * Use this to override the default user info endpoint of the provider.
+	 * Useful for testing with local OAuth servers or using sandbox environments.
+	 */
+	userInfoEndpoint?: string | undefined;
+	/**
+	 * Custom JWKS endpoint URL.
+	 * Use this to override the default JWKS endpoint of the provider.
+	 * Useful for testing with local OAuth servers or using sandbox environments.
+	 */
+	jwksEndpoint?: string | undefined;
+	/**
 	 * The client key of your application
 	 * Tiktok Social Provider uses this field instead of clientId
 	 */
@@ -347,6 +365,22 @@ export type ProviderOptions<Profile extends object = object> = {
 	 * client.
 	 */
 	disableIdTokenSignIn?: boolean | undefined;
+	/**
+	 * Require a nonce issued by `POST /id-token/nonce` when a client signs in or
+	 * links an account with an ID token from this provider. The nonce is single
+	 * use, expires after five minutes, and must equal the token's `nonce` claim
+	 * (or its SHA-256 hex digest for Apple). Requests without an issued nonce are
+	 * rejected with `INVALID_ID_TOKEN_NONCE`.
+	 *
+	 * A custom `verifyIdToken` (or a provider's remote `verify`) receives the
+	 * issued nonce and must compare it to the token's `nonce` claim itself.
+	 *
+	 * Enable it only when every client that submits ID tokens for this provider
+	 * can pass a nonce to the provider's SDK.
+	 *
+	 * @default false
+	 */
+	requireIssuedIdTokenNonce?: boolean | undefined;
 	/**
 	 * verifyIdToken function to verify the id token.
 	 *

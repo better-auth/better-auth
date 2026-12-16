@@ -6,10 +6,17 @@ import type {
 } from "@better-auth/core";
 import { runWithEndpointContext } from "@better-auth/core/context";
 import { APIError } from "@better-auth/core/error";
+import { createPrivateKeyJwtClientAssertionGetter } from "@better-auth/core/oauth2";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { betterFetch } from "@better-fetch/fetch";
 import type { JWK } from "jose";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import {
+	decodeJwt,
+	decodeProtectedHeader,
+	exportJWK,
+	generateKeyPair,
+	SignJWT,
+} from "jose";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import type {
@@ -3109,6 +3116,37 @@ describe("oauth2", async () => {
 			expect(oktaConfig.getUserInfo).toBeUndefined();
 		});
 
+		it("signs private_key_jwt assertions for the token endpoint, not the discovered issuer", async () => {
+			const { privateKey } = await generateKeyPair("RS256", {
+				extractable: true,
+			});
+			const issuer = "https://dev-12345.okta.com/oauth2/default";
+			const tokenEndpoint = `${issuer}/v1/token`;
+			const oktaConfig = okta({
+				clientId: "okta-client-id",
+				issuer,
+				tokenEndpointAuth: {
+					method: "private_key_jwt",
+					getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+						privateKeyJwk: await exportJWK(privateKey),
+					}),
+				},
+			});
+			if (oktaConfig.tokenEndpointAuth?.method !== "private_key_jwt") {
+				throw new Error("expected private_key_jwt");
+			}
+
+			const assertion = await oktaConfig.tokenEndpointAuth.getClientAssertion({
+				clientId: "okta-client-id",
+				tokenEndpoint,
+				grantType: "authorization_code",
+				issuer,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
+		});
+
 		it("should handle issuer with trailing slash", () => {
 			const oktaConfig = okta({
 				clientId: "okta-client-id",
@@ -3234,6 +3272,36 @@ describe("oauth2", async () => {
 			expect(msConfig.getUserInfo).toBeDefined();
 			expect(typeof msConfig.getUserInfo).toBe("function");
 			expect(msConfig.requireIdTokenVerification).toBe(true);
+		});
+
+		it("signs private_key_jwt assertions for the token endpoint, not the discovered issuer", async () => {
+			const { privateKey } = await generateKeyPair("RS256", {
+				extractable: true,
+			});
+			const tokenEndpoint = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
+			const msConfig = microsoftEntraId({
+				clientId: "ms-client-id",
+				tenantId,
+				tokenEndpointAuth: {
+					method: "private_key_jwt",
+					getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+						privateKeyJwk: await exportJWK(privateKey),
+					}),
+				},
+			});
+			if (msConfig.tokenEndpointAuth?.method !== "private_key_jwt") {
+				throw new Error("expected private_key_jwt");
+			}
+
+			const assertion = await msConfig.tokenEndpointAuth.getClientAssertion({
+				clientId: "ms-client-id",
+				tokenEndpoint,
+				grantType: "authorization_code",
+				issuer: `https://login.microsoftonline.com/${tenantId}/v2.0`,
+			});
+
+			expect(decodeJwt(assertion).aud).toBe(tokenEndpoint);
+			expect(decodeProtectedHeader(assertion).typ).toBe("JWT");
 		});
 
 		it("should handle tenant ID as GUID", () => {
@@ -4525,6 +4593,136 @@ describe("oauth2", async () => {
 		expect(provider?.issuer).toBe(`http://localhost:${port}`);
 	});
 
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc8414#section-3.3
+	 * @see https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationValidation
+	 */
+	describe("discovered issuer", () => {
+		function serveDiscovery(discoveryUrl: string, issuer?: string) {
+			mswServer.use(
+				http.get(discoveryUrl, () =>
+					HttpResponse.json({
+						...(issuer === undefined ? {} : { issuer }),
+						authorization_endpoint: "https://idp.test/authorize",
+						token_endpoint: "https://idp.test/token",
+					}),
+				),
+			);
+		}
+
+		async function registeredIssuer(config: {
+			discoveryUrl: string;
+			issuer?: string;
+		}) {
+			const { auth } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "issuer-check",
+								clientId,
+								clientSecret,
+								...config,
+							},
+						],
+					}),
+				],
+			});
+			const ctx = await auth.$context;
+			const provider = ctx.socialProviders.find((p) => p.id === "issuer-check");
+			return provider ? (provider.issuer ?? null) : undefined;
+		}
+
+		it("skips a provider whose discovery document names another issuer", async () => {
+			const discoveryUrl =
+				"https://idp.test/tenant-a/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://idp.test/tenant-b");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("accepts an issuer with a trailing slash", async () => {
+			const discoveryUrl = "https://idp.test/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://idp.test/");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBe(
+				"https://idp.test/",
+			);
+		});
+
+		it("accepts an RFC 8414 well-known URL for an issuer with a path", async () => {
+			const discoveryUrl =
+				"https://idp.test/.well-known/oauth-authorization-server/tenant-a";
+			serveDiscovery(discoveryUrl, "https://idp.test/tenant-a");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBe(
+				"https://idp.test/tenant-a",
+			);
+		});
+
+		it("accepts the configured issuer when the discovery URL names the tenant differently", async () => {
+			const discoveryUrl =
+				"https://idp.test/contoso.example/v2.0/.well-known/openid-configuration";
+			const issuer = "https://idp.test/7f0c2d4e/v2.0";
+			serveDiscovery(discoveryUrl, issuer);
+
+			expect(await registeredIssuer({ discoveryUrl, issuer })).toBe(issuer);
+		});
+
+		it("skips a provider with a non-well-known discovery URL unless issuer is set", async () => {
+			const discoveryUrl = "https://idp.test/oauth/metadata";
+			const issuer = "https://idp.test";
+			serveDiscovery(discoveryUrl, issuer);
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+			expect(await registeredIssuer({ discoveryUrl, issuer })).toBe(issuer);
+		});
+
+		it("skips a provider with a non-well-known discovery URL whose document has no issuer", async () => {
+			const discoveryUrl = "https://idp.test/oauth/metadata";
+			serveDiscovery(discoveryUrl);
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("skips a provider whose well-known discovery document has no issuer", async () => {
+			const discoveryUrl = "https://idp.test/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl);
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("accepts an RFC 8414 well-known URL with a trailing slash", async () => {
+			const discoveryUrl =
+				"https://idp.test/.well-known/oauth-authorization-server/tenant-a/";
+			serveDiscovery(discoveryUrl, "https://idp.test/tenant-a");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBe(
+				"https://idp.test/tenant-a",
+			);
+		});
+
+		it("skips a provider whose discovered issuer differs from the discovery URL outside its origin", async () => {
+			const discoveryUrl = "https://idp.test/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://attacker@idp.test");
+
+			expect(await registeredIssuer({ discoveryUrl })).toBeUndefined();
+		});
+
+		it("skips a provider whose discovery document does not match the configured issuer", async () => {
+			const discoveryUrl =
+				"https://idp.test/contoso.example/v2.0/.well-known/openid-configuration";
+			serveDiscovery(discoveryUrl, "https://idp.test/other/v2.0");
+
+			expect(
+				await registeredIssuer({
+					discoveryUrl,
+					issuer: "https://idp.test/7f0c2d4e/v2.0",
+				}),
+			).toBeUndefined();
+		});
+	});
+
 	describe("tokenEndpointAuth", () => {
 		it("should send client_assertion instead of client_secret at the token endpoint", async () => {
 			issueIdTokenFor("oauth2");
@@ -4584,6 +4782,7 @@ describe("oauth2", async () => {
 				clientId,
 				tokenEndpoint: expect.stringContaining(`localhost:${port}`),
 				grantType: "authorization_code",
+				issuer: `http://localhost:${port}`,
 			});
 			expect(capturedBody).not.toBeNull();
 			const body = capturedBody!;
@@ -4594,6 +4793,181 @@ describe("oauth2", async () => {
 				"urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
 			);
 			expect(body.client_assertion).toBe(assertion);
+		});
+
+		it("should sign private_key_jwt assertions for the discovered issuer when audience is issuer", async () => {
+			issueIdTokenFor("oauth2");
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			let capturedAssertion: unknown;
+			server.service.once("beforeTokenSigning", (_token, req) => {
+				if (
+					"body" in req &&
+					typeof req.body === "object" &&
+					req.body !== null &&
+					"client_assertion" in req.body
+				) {
+					capturedAssertion = req.body.client_assertion;
+				}
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-assertion-issuer",
+								discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "private_key_jwt",
+									getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+										privateKeyJwk: await exportJWK(privateKey),
+										algorithm: "ES256",
+										audience: "issuer",
+									}),
+								},
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-assertion-issuer",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: {
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+
+			expect(callbackURL).toBe("http://localhost:3000/dashboard");
+			expect(typeof capturedAssertion).toBe("string");
+			expect(decodeJwt(capturedAssertion as string).aud).toBe(
+				`http://localhost:${port}`,
+			);
+			expect(decodeProtectedHeader(capturedAssertion as string).typ).toBe(
+				"client-authentication+jwt",
+			);
+		});
+
+		it("should sign private_key_jwt assertions as JWT for the token endpoint when no issuer is discovered", async () => {
+			issueIdTokenFor("oauth2");
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			let capturedAssertion: unknown;
+			server.service.once("beforeTokenSigning", (_token, req) => {
+				if (
+					"body" in req &&
+					typeof req.body === "object" &&
+					req.body !== null &&
+					"client_assertion" in req.body
+				) {
+					capturedAssertion = req.body.client_assertion;
+				}
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-assertion-token-endpoint",
+								authorizationUrl: `http://localhost:${port}/authorize`,
+								tokenUrl: `http://localhost:${port}/token`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "private_key_jwt",
+									getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+										privateKeyJwk: await exportJWK(privateKey),
+										algorithm: "ES256",
+									}),
+								},
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-assertion-token-endpoint",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: {
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			await simulateOAuthFlow(res.data?.url || "", headers, customFetchImpl);
+
+			expect(typeof capturedAssertion).toBe("string");
+			expect(decodeJwt(capturedAssertion as string).aud).toBe(
+				`http://localhost:${port}/token`,
+			);
+			expect(decodeProtectedHeader(capturedAssertion as string).typ).toBe(
+				"JWT",
+			);
+		});
+
+		it("should fail sign-in without a token request when audience is issuer and no issuer is discovered", async () => {
+			const { privateKey } = await generateKeyPair("ES256", {
+				extractable: true,
+			});
+			const tokenRequest = vi.fn();
+			server.service.once("beforeTokenSigning", tokenRequest);
+			onTestFinished(() => {
+				server.service.off("beforeTokenSigning", tokenRequest);
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-assertion-no-issuer",
+								authorizationUrl: `http://localhost:${port}/authorize`,
+								tokenUrl: `http://localhost:${port}/token`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "private_key_jwt",
+									getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
+										privateKeyJwk: await exportJWK(privateKey),
+										algorithm: "ES256",
+										audience: "issuer",
+									}),
+								},
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-assertion-no-issuer",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: {
+					onSuccess: cookieSetter(headers),
+				},
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+
+			expect(callbackURL).toContain("error=");
+			expect(tokenRequest).not.toHaveBeenCalled();
 		});
 
 		it("should reject secretless token endpoint auth combined with clientSecret", async () => {
@@ -4622,6 +4996,78 @@ describe("oauth2", async () => {
 			).rejects.toThrow(
 				'Provider "test-assertion-with-secret": tokenEndpointAuth.method "private_key_jwt" cannot be combined with clientSecret',
 			);
+		});
+
+		it.each(["Authorization", "authorization", "AUTHORIZATION"])(
+			"should reject a %s header in authorizationHeaders",
+			async (name) => {
+				await expect(
+					getTestInstance({
+						plugins: [
+							genericOAuth({
+								config: [
+									{
+										providerId: "test-authorization-header",
+										discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+										clientId,
+										clientSecret,
+										authorizationHeaders: { [name]: "Bearer provider-token" },
+									},
+								],
+							}),
+						],
+					}),
+				).rejects.toThrow(
+					'Provider "test-authorization-header": authorizationHeaders cannot set "Authorization"',
+				);
+			},
+		);
+
+		it("should send the authorization header a custom method sets", async () => {
+			issueIdTokenFor("oauth2");
+			let capturedHeaders: Record<string, unknown> = {};
+			server.service.once("beforeTokenSigning", (_token, req) => {
+				capturedHeaders = { ...req.headers };
+			});
+
+			const { client, customFetchImpl, cookieSetter } = await getTestInstance({
+				plugins: [
+					genericOAuth({
+						config: [
+							{
+								providerId: "test-custom-authorization",
+								discoveryUrl: `http://localhost:${port}/.well-known/openid-configuration`,
+								clientId,
+								tokenEndpointAuth: {
+									method: "custom",
+									customizeRequest: ({ body, headers }) => {
+										body.set("client_id", clientId);
+										headers.authorization = "Provider custom-credential";
+									},
+								},
+								authorizationHeaders: { "X-Custom-Header": "test-value" },
+								pkce: true,
+							},
+						],
+					}),
+				],
+			});
+
+			const headers = new Headers();
+			const res = await client.signIn.social({
+				provider: "test-custom-authorization",
+				callbackURL: "http://localhost:3000/dashboard",
+				fetchOptions: { onSuccess: cookieSetter(headers) },
+			});
+			const { callbackURL } = await simulateOAuthFlow(
+				res.data?.url || "",
+				headers,
+				customFetchImpl,
+			);
+
+			expect(callbackURL).toBe("http://localhost:3000/dashboard");
+			expect(capturedHeaders.authorization).toBe("Provider custom-credential");
+			expect(capturedHeaders["x-custom-header"]).toBe("test-value");
 		});
 
 		it.each(["client_secret_basic", "client_secret_post"] as const)(
@@ -5873,6 +6319,7 @@ describe("oauth2", async () => {
 								{
 									providerId: "gated",
 									discoveryUrl: `${gated.url}${discoveryPath}`,
+									issuer,
 									discoveryHeaders: gate,
 									clientId: "gated-client",
 									clientSecret: "gated-secret",

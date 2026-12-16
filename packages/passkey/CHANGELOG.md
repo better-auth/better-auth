@@ -1,5 +1,53 @@
 # @better-auth/passkey
 
+## 1.8.0-beta.13
+
+### Minor Changes
+
+- [#13125](https://github.com/better-auth/better-auth/pull/13125) [`a6f5fd7`](https://github.com/better-auth/better-auth/commit/a6f5fd72f14530f1d31cf9f7ef37e9423d0c3c57) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The passkey plugin now uses SimpleWebAuthn 14, which requires Node.js 22 or newer (Deno 2.4 or newer) and offers ML-DSA-44 first when the runtime supports it. Configuring an ML-DSA algorithm on an unsupported runtime throws when you create the plugin.
+
+  New registrations using ES384, ES512, PS256, PS384, PS512, RS384, RS512, or RS1 now require an explicit `registration.supportedAlgorithmIDs` list that includes the credential's algorithm. Existing passkeys can still sign in.
+
+  For credential transports, replace `AuthenticatorTransportFuture` imports from `@better-auth/passkey/client` with `AuthenticatorTransport` or use `string[]` for transport lists.
+
+## 1.8.0-beta.12
+
+## 1.8.0-beta.11
+
+## 1.8.0-beta.10
+
+## 1.8.0-beta.9
+
+## 1.8.0-beta.8
+
+## 1.8.0-beta.7
+
+## 1.8.0-beta.6
+
+## 1.8.0-beta.5
+
+### Minor Changes
+
+- [#12202](https://github.com/better-auth/better-auth/pull/12202) [`de9fb2b`](https://github.com/better-auth/better-auth/commit/de9fb2b91d3248f844729477b050f9bd8e8dbfda) Thanks [@bytaesu](https://github.com/bytaesu)! - The passkey plugin now applies `authenticatorSelection.userVerification` to both ceremonies. The configured policy is requested during authentication as well as registration, and when it is `required`, responses without the user verification flag are rejected.
+
+- [#12202](https://github.com/better-auth/better-auth/pull/12202) [`de9fb2b`](https://github.com/better-auth/better-auth/commit/de9fb2b91d3248f844729477b050f9bd8e8dbfda) Thanks [@bytaesu](https://github.com/bytaesu)! - With a server-side session store, passkey registration, device-code approval, two-factor enrollment, phone number changes, social account linking, and organization invitations now require a session that is still active in the store, even with cookie caching, so sessions created from API keys with `enableSessionForAPIKeys` are refused there. Social link callbacks also require the session that started the link, so direct `linkOAuthAccount` callers must pass it in OAuth state.
+
+## 1.8.0-beta.4
+
+## 1.8.0-beta.3
+
+## 1.8.0-beta.2
+
+## 1.8.0-beta.1
+
+## 1.8.0-beta.0
+
+### Patch Changes
+
+- Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1)]:
+  - better-auth@1.8.0-beta.0
+  - @better-auth/core@1.8.0-beta.0
+
 ## 1.7.30
 
 ### Patch Changes

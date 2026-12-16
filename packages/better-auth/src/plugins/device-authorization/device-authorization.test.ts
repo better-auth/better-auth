@@ -1,4 +1,7 @@
-import type { BetterAuthOptions } from "@better-auth/core";
+import type {
+	BetterAuthOptions,
+	GenericEndpointContext,
+} from "@better-auth/core";
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { APIError } from "@better-auth/core/error";
@@ -9,7 +12,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as z from "zod";
 import { getTestInstance } from "../../test-utils/test-instance";
 import type { DeviceAuthorizationGrant } from ".";
-import { deviceAuthorization, deviceAuthorizationOptionsSchema } from ".";
+import {
+	deviceAuthorization,
+	deviceAuthorizationOptionsSchema,
+	prepareDeviceCodeRedemption,
+} from ".";
 import { deviceAuthorizationClient } from "./client";
 import type { DeviceCode } from "./schema";
 
@@ -333,8 +340,7 @@ describe("grant request validation", () => {
 			},
 			deviceCodeSchemaFields: {},
 			authorizeRequest: () => undefined,
-			assertSessionRedemption: () => {},
-			getVerificationContext: () => undefined,
+			assertStandaloneUse: () => {},
 		} satisfies DeviceAuthorizationGrant;
 		const { auth } = await getTestInstance({
 			plugins: [deviceAuthorization({ grant })],
@@ -362,8 +368,7 @@ describe("grant request validation", () => {
 			requestSchemaFields: {},
 			deviceCodeSchemaFields: {},
 			authorizeRequest,
-			assertSessionRedemption: () => {},
-			getVerificationContext: () => undefined,
+			assertStandaloneUse: () => {},
 		} satisfies DeviceAuthorizationGrant;
 		const { auth } = await getTestInstance({
 			plugins: [deviceAuthorization({ grant, onDeviceAuthRequest })],
@@ -374,52 +379,6 @@ describe("grant request validation", () => {
 		).rejects.toThrow("rejected");
 		expect(authorizeRequest).toHaveBeenCalledOnce();
 		expect(onDeviceAuthRequest).not.toHaveBeenCalled();
-	});
-});
-
-describe("grant verification context", () => {
-	/**
-	 * @see https://github.com/better-auth/better-auth/pull/10746#discussion_r3760240763
-	 */
-	it("does not let grant context overwrite host-owned response fields", async () => {
-		const grant = {
-			requestSchemaFields: {},
-			deviceCodeSchemaFields: {},
-			authorizeRequest: () => undefined,
-			assertSessionRedemption: () => {},
-			getVerificationContext: () => ({
-				user_code: "grant-user-code",
-				status: "grant-status",
-				client_id: "grant-client",
-				scope: "grant-scope",
-				grant_field: "grant-value",
-			}),
-		} satisfies DeviceAuthorizationGrant;
-		const { auth, signInWithTestUser } = await getTestInstance({
-			plugins: [
-				deviceAuthorization({ grant, validateClient: async () => true }),
-			],
-		});
-		const { headers } = await signInWithTestUser();
-		const { user_code } = await auth.api.deviceCode({
-			body: {
-				client_id: "client",
-				scope: "read",
-			},
-		});
-
-		const response = await auth.api.deviceVerify({
-			query: { user_code },
-			headers,
-		});
-
-		expect(response).toMatchObject({
-			user_code,
-			status: "pending",
-			client_id: "client",
-			scope: "read",
-			grant_field: "grant-value",
-		});
 	});
 });
 
@@ -480,6 +439,15 @@ describe("device authorization flow", async () => {
 			vi.useRealTimers();
 		});
 
+		const pollDeviceToken = (deviceCode: string) =>
+			auth.api.deviceToken({
+				body: {
+					grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+					device_code: deviceCode,
+					client_id: "test-client",
+				},
+			});
+
 		it("should return authorization_pending when not approved", async () => {
 			const { device_code } = await auth.api.deviceCode({
 				body: {
@@ -530,6 +498,43 @@ describe("device authorization flow", async () => {
 			});
 
 			vi.useRealTimers();
+		});
+
+		it("returns expired_token, not slow_down, for an expired code polled too soon", async () => {
+			vi.useFakeTimers();
+			const { device_code } = await auth.api.deviceCode({
+				body: { client_id: "test-client" },
+			});
+			await vi.advanceTimersByTimeAsync(299_500);
+			await expect(pollDeviceToken(device_code)).rejects.toMatchObject({
+				body: { error: "authorization_pending" },
+			});
+
+			await vi.advanceTimersByTimeAsync(1000);
+			await expect(pollDeviceToken(device_code)).rejects.toMatchObject({
+				body: { error: "expired_token" },
+			});
+		});
+
+		it("keeps the original interval after slow_down", async () => {
+			vi.useFakeTimers();
+			const { device_code } = await auth.api.deviceCode({
+				body: { client_id: "test-client" },
+			});
+			await expect(pollDeviceToken(device_code)).rejects.toMatchObject({
+				body: { error: "authorization_pending" },
+			});
+
+			await vi.advanceTimersByTimeAsync(1000);
+			await expect(pollDeviceToken(device_code)).rejects.toMatchObject({
+				body: { error: "slow_down" },
+			});
+
+			// The rejected poll neither restarts the wait nor lengthens it.
+			await vi.advanceTimersByTimeAsync(1000);
+			await expect(pollDeviceToken(device_code)).rejects.toMatchObject({
+				body: { error: "authorization_pending" },
+			});
 		});
 
 		it("should return error for invalid device code", async () => {
@@ -1065,6 +1070,74 @@ describe("device authorization flow", async () => {
 		});
 	});
 
+	describe("concurrent approval decisions", () => {
+		it("keeps a denial that lands between the approval's read and write", async () => {
+			const { headers } = await signInWithTestUser();
+			const { device_code, user_code } = await auth.api.deviceCode({
+				body: { client_id: "test-client" },
+			});
+			await auth.api.deviceVerify({ query: { user_code }, headers });
+
+			const { adapter } = await auth.$context;
+			const findOne = adapter.findOne.bind(adapter);
+			let denied = false;
+			const spy = vi.spyOn(adapter, "findOne").mockImplementation((async (
+				input: Parameters<typeof findOne>[0],
+			) => {
+				const row = await findOne(input);
+				if (!denied && input.model === "deviceCode") {
+					denied = true;
+					await auth.api.deviceDeny({ body: { userCode: user_code }, headers });
+				}
+				return row;
+			}) as typeof adapter.findOne);
+			try {
+				await expect(
+					auth.api.deviceApprove({ body: { userCode: user_code }, headers }),
+				).rejects.toMatchObject({
+					body: { error_description: "Device code already processed" },
+				});
+			} finally {
+				spy.mockRestore();
+			}
+
+			const stored = await db.findOne<DeviceCode>({
+				model: "deviceCode",
+				where: [{ field: "deviceCode", value: device_code }],
+			});
+			expect(stored?.status).toBe("denied");
+		});
+
+		it("rejects a decision on a code that expires before the write", async () => {
+			const { headers } = await signInWithTestUser();
+			const { device_code, user_code } = await auth.api.deviceCode({
+				body: { client_id: "test-client" },
+			});
+			await auth.api.deviceVerify({ query: { user_code }, headers });
+			const deviceCodeRecord = await db.findOne<DeviceCode>({
+				model: "deviceCode",
+				where: [{ field: "deviceCode", value: device_code }],
+			});
+
+			// At `expiresAt` the pending check still passes but the write does not.
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date(deviceCodeRecord!.expiresAt));
+			try {
+				await expect(
+					auth.api.deviceApprove({ body: { userCode: user_code }, headers }),
+				).rejects.toMatchObject({ body: { error: "expired_token" } });
+			} finally {
+				vi.useRealTimers();
+			}
+
+			const stored = await db.findOne<DeviceCode>({
+				model: "deviceCode",
+				where: [{ field: "deviceCode", value: device_code }],
+			});
+			expect(stored?.status).toBe("pending");
+		});
+	});
+
 	describe("concurrent token redemption", () => {
 		// Invariant: an approved device code is single-use. Two polls racing to
 		// redeem the same approved code must yield exactly one token; the loser
@@ -1122,6 +1195,49 @@ describe("device authorization flow", async () => {
 					},
 				}),
 			).rejects.toMatchObject({
+				body: { error: "invalid_grant" },
+			});
+		});
+
+		it("should leave a prepared device code approved until the issuer claims it", async () => {
+			const { headers } = await signInWithTestUser();
+			const { device_code, user_code } = await auth.api.deviceCode({
+				body: { client_id: "test-client" },
+			});
+			await auth.api.deviceVerify({ query: { user_code }, headers });
+			await auth.api.deviceApprove({
+				body: { userCode: user_code },
+				headers,
+			});
+			const where = [{ field: "deviceCode", value: device_code }];
+
+			const prepared = await prepareDeviceCodeRedemption({
+				ctx: {
+					context: await auth.$context,
+				} as unknown as GenericEndpointContext,
+				deviceCode: device_code,
+				authorizeRedemption: () => ({
+					ownershipWhere: { field: "clientId", value: "test-client" },
+					context: undefined,
+				}),
+				prepareRedemption: () => undefined,
+			});
+
+			expect(prepared.deviceCode).toMatchObject({
+				deviceCode: device_code,
+				status: "approved",
+			});
+			expect(
+				await db.findOne<DeviceCode>({ model: "deviceCode", where }),
+			).not.toBeNull();
+
+			await expect(prepared.claim()).resolves.toMatchObject({
+				deviceCode: device_code,
+			});
+			expect(
+				await db.findOne<DeviceCode>({ model: "deviceCode", where }),
+			).toBeNull();
+			await expect(prepared.claim()).rejects.toMatchObject({
 				body: { error: "invalid_grant" },
 			});
 		});

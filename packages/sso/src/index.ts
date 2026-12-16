@@ -23,6 +23,7 @@ import {
 	sloEndpoint,
 	spMetadata,
 } from "./routes/sso";
+import { resolveSAMLClockSkew } from "./saml/timestamp";
 import { saml } from "./samlify";
 
 export {
@@ -55,14 +56,18 @@ import type {
 	SAMLConfig,
 	SAMLIdentityProviderMetadata,
 	SAMLSessionRecord,
+	SSOMappedUser,
+	SSOOIDCProfileMappingInput,
 	SSOOIDCUserResolutionInput,
 	SSOOptions,
+	SSOProfileMappingInput,
 	SSOProvider,
 	SSOProviderMutationGuardContext,
 	SSOProviderMutationGuardInput,
 	SSOProviderReference,
 	SSOProviderSchema,
 	SSOProviderUserProfile,
+	SSOSAMLProfileMappingInput,
 	SSOSAMLUserResolutionInput,
 	SSOUserResolution,
 	SSOUserResolutionContext,
@@ -75,13 +80,17 @@ export type {
 	OIDCConfig,
 	SAMLConfig,
 	SAMLIdentityProviderMetadata,
+	SSOMappedUser,
+	SSOOIDCProfileMappingInput,
 	SSOOIDCUserResolutionInput,
 	SSOOptions,
+	SSOProfileMappingInput,
 	SSOProvider,
 	SSOProviderMutationGuardContext,
 	SSOProviderMutationGuardInput,
 	SSOProviderReference,
 	SSOProviderUserProfile,
+	SSOSAMLProfileMappingInput,
 	SSOSAMLUserResolutionInput,
 	SSOUserResolution,
 	SSOUserResolutionContext,
@@ -342,6 +351,7 @@ export function sso<O extends SSOOptions>(
 	options?: O | undefined,
 ): BetterAuthPlugin {
 	assertNoAdditionalFieldCollisions(options);
+	resolveSAMLClockSkew(options?.saml?.clockSkew);
 	const optionsWithStore = options as O;
 
 	let endpoints = {

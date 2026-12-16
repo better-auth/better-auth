@@ -12,7 +12,7 @@ import {
 	it,
 	vi,
 } from "vitest";
-import type { Passkey, PasskeyOptions } from ".";
+import type { Passkey } from ".";
 import { passkey } from ".";
 import { passkeyClient } from "./client";
 
@@ -162,7 +162,7 @@ describe("passkey registration session authority", () => {
 			onResponse: cookieSetter(headers),
 		});
 		const ctx = await auth.$context;
-		const rows = await ctx.adapter.findMany<Verification>({
+		const rows = await ctx.adapter.findMany<{ value: string }>({
 			model: "verification",
 		});
 		const challenge = rows.find((row) =>
@@ -170,6 +170,7 @@ describe("passkey registration session authority", () => {
 		);
 		expect(challenge).toBeDefined();
 		expect(challenge!.value).not.toContain(current.data!.session.token);
+		expect(challenge!.value).toContain('"tokenHash"');
 
 		serverMocks.verifyRegistrationResponse.mockResolvedValue(
 			mockRegistrationVerification,
@@ -1877,28 +1878,39 @@ describe("passkey expirationTime per-request", () => {
 });
 
 /**
- * The required policy must check the signed user verification flag.
+ * `authenticatorSelection.userVerification` is documented as controlling
+ * biometric/PIN verification during authentication, with `required` meaning
+ * the user MUST verify. The configured policy has to be both requested from
+ * the client in each ceremony and enforced against the UV flag in the signed
+ * authenticator data, otherwise a possession-only assertion is accepted.
  *
- * @see https://www.w3.org/TR/webauthn-2/#sctn-registering-a-new-credential
+ * @see https://www.w3.org/TR/webauthn-2/#sctn-verifying-assertion
  */
-describe("passkey user verification policy at registration", () => {
+describe("passkey user verification policy", () => {
 	afterEach(() => {
 		serverMocks.verifyRegistrationResponse.mockReset();
+		serverMocks.verifyAuthenticationResponse.mockReset();
 	});
 
-	async function runRegistration(
-		authenticatorSelection?: PasskeyOptions["authenticatorSelection"],
+	async function setup(
+		userVerification?: "required" | "preferred" | "discouraged",
 	) {
-		const { auth, client, cookieSetter, signInWithTestUser } =
-			await getTestInstance({
-				plugins: [
-					passkey({
-						authenticatorSelection,
-					}),
-				],
-			});
-		const { headers } = await signInWithTestUser();
+		const instance = await getTestInstance({
+			plugins: [
+				passkey({
+					...(userVerification
+						? { authenticatorSelection: { userVerification } }
+						: {}),
+				}),
+			],
+		});
+		const { headers, user } = await instance.signInWithTestUser();
 		headers.set("origin", "http://localhost:3000");
+		return { ...instance, headers, user };
+	}
+
+	async function runRegistration(instance: Awaited<ReturnType<typeof setup>>) {
+		const { auth, client, cookieSetter, headers } = instance;
 		await client.$fetch("/passkey/generate-register-options", {
 			method: "GET",
 			headers,
@@ -1909,39 +1921,209 @@ describe("passkey user verification policy at registration", () => {
 		);
 		await auth.api.verifyPasskeyRegistration({
 			headers,
+			body: { response: mockRegistrationResponse },
+		});
+	}
+
+	async function runAuthentication(
+		instance: Awaited<ReturnType<typeof setup>>,
+	) {
+		const { auth, client, cookieSetter, headers, user } = instance;
+		const context = await auth.$context;
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "mockPublicKey",
+				name: "uv-policy-passkey",
+				counter: 0,
+				deviceType: "singleDevice",
+				credentialID: "uv-policy-credential-id",
+				createdAt: new Date(),
+				backedUp: false,
+				transports: "internal",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockResolvedValue({
+			verified: true,
+			authenticationInfo: { newCounter: 1 },
+		});
+		await auth.api.verifyPasskeyAuthentication({
+			headers,
 			body: {
-				response: mockRegistrationResponse,
+				response: {
+					id: "uv-policy-credential-id",
+					rawId: "uv-policy-credential-id",
+					response: {
+						clientDataJSON: "mockClientDataJSON",
+						authenticatorData: "mockAuthenticatorData",
+						signature: "mockSignature",
+						userHandle: "mockUserHandle",
+					},
+					type: "public-key" as const,
+					clientExtensionResults: {},
+				},
 			},
 		});
 	}
 
-	it("enforces user verification when required", async () => {
-		await runRegistration({
-			userVerification: "required",
-		});
+	it("requests the configured user verification in authentication options", async () => {
+		const { auth } = await setup("required");
+		const options = await auth.api.generatePasskeyAuthenticationOptions({});
+		expect(options.userVerification).toBe("required");
+	});
+
+	it("enforces user verification during registration when required", async () => {
+		const instance = await setup("required");
+		await runRegistration(instance);
 		expect(serverMocks.verifyRegistrationResponse).toHaveBeenCalledWith(
-			expect.objectContaining({
-				requireUserVerification: true,
-			}),
+			expect.objectContaining({ requireUserVerification: true }),
+		);
+	});
+
+	it("enforces user verification during authentication when required", async () => {
+		const instance = await setup("required");
+		await runAuthentication(instance);
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ requireUserVerification: true }),
 		);
 	});
 
 	it("keeps user verification optional by default", async () => {
-		await runRegistration();
+		const instance = await setup();
+		const options =
+			await instance.auth.api.generatePasskeyAuthenticationOptions({});
+		expect(options.userVerification).toBe("preferred");
+
+		await runRegistration(instance);
 		expect(serverMocks.verifyRegistrationResponse).toHaveBeenCalledWith(
-			expect.objectContaining({
-				requireUserVerification: false,
-			}),
+			expect.objectContaining({ requireUserVerification: false }),
+		);
+
+		await runAuthentication(instance);
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ requireUserVerification: false }),
 		);
 	});
 
 	it("does not enforce user verification when discouraged", async () => {
-		await runRegistration({
-			userVerification: "discouraged",
+		const instance = await setup("discouraged");
+		const options =
+			await instance.auth.api.generatePasskeyAuthenticationOptions({});
+		expect(options.userVerification).toBe("discouraged");
+
+		await runAuthentication(instance);
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
+			expect.objectContaining({ requireUserVerification: false }),
+		);
+	});
+});
+
+describe("passkey stored transports", () => {
+	afterEach(() => {
+		serverMocks.verifyAuthenticationResponse.mockReset();
+	});
+
+	async function setupWithStoredPasskey() {
+		const instance = await getTestInstance({
+			plugins: [passkey()],
 		});
-		expect(serverMocks.verifyRegistrationResponse).toHaveBeenCalledWith(
+		const { headers, user } = await instance.signInWithTestUser();
+		headers.set("origin", "http://localhost:3000");
+		const context = await instance.auth.$context;
+		await context.adapter.create<Omit<Passkey, "id">, Passkey>({
+			model: "passkey",
+			data: {
+				userId: user.id,
+				publicKey: "mockPublicKey",
+				name: "transports-passkey",
+				counter: 0,
+				deviceType: "multiDevice",
+				credentialID: "transports-credential-id",
+				createdAt: new Date(),
+				backedUp: true,
+				transports: "internal,hybrid",
+				aaguid: "mockAAGUID",
+			} satisfies Omit<Passkey, "id">,
+		});
+		return { ...instance, headers };
+	}
+
+	it("excludes stored passkeys with their transports when registering another", async () => {
+		const { auth, headers } = await setupWithStoredPasskey();
+		const options = await auth.api.generatePasskeyRegistrationOptions({
+			headers,
+		});
+
+		expect(options.excludeCredentials).toEqual([
+			{
+				id: "transports-credential-id",
+				type: "public-key",
+				transports: ["internal", "hybrid"],
+			},
+		]);
+		const algorithms = options.pubKeyCredParams.map((param) => param.alg);
+		expect(algorithms).toEqual(expect.arrayContaining([-7, -257]));
+	});
+
+	it("offers stored passkeys with their transports when signing in", async () => {
+		const { auth, headers } = await setupWithStoredPasskey();
+		const options = await auth.api.generatePasskeyAuthenticationOptions({
+			headers,
+		});
+
+		expect(options.allowCredentials).toEqual([
+			{
+				id: "transports-credential-id",
+				type: "public-key",
+				transports: ["internal", "hybrid"],
+			},
+		]);
+	});
+
+	it("verifies the assertion against the stored transports", async () => {
+		const { auth, client, cookieSetter, headers } =
+			await setupWithStoredPasskey();
+		await client.$fetch("/passkey/generate-authenticate-options", {
+			method: "GET",
+			headers,
+			onResponse: cookieSetter(headers),
+		});
+		serverMocks.verifyAuthenticationResponse.mockResolvedValue({
+			verified: true,
+			authenticationInfo: { newCounter: 1 },
+		});
+
+		await auth.api.verifyPasskeyAuthentication({
+			headers,
+			body: {
+				response: {
+					id: "transports-credential-id",
+					rawId: "transports-credential-id",
+					response: {
+						clientDataJSON: "mockClientDataJSON",
+						authenticatorData: "mockAuthenticatorData",
+						signature: "mockSignature",
+						userHandle: "mockUserHandle",
+					},
+					type: "public-key" as const,
+					clientExtensionResults: {},
+				},
+			},
+		});
+
+		expect(serverMocks.verifyAuthenticationResponse).toHaveBeenCalledWith(
 			expect.objectContaining({
-				requireUserVerification: false,
+				credential: expect.objectContaining({
+					id: "transports-credential-id",
+					transports: ["internal", "hybrid"],
+				}),
 			}),
 		);
 	});

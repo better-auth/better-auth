@@ -1,5 +1,68 @@
 # @better-auth/cimd
 
+## 1.8.0-beta.13
+
+### Patch Changes
+
+- [#13128](https://github.com/better-auth/better-auth/pull/13128) [`bb6468d`](https://github.com/better-auth/better-auth/commit/bb6468dfca2df2c459afa80be2f9fba0be9d7c01) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - OpenID Connect clients can choose the algorithm that signs their ID tokens and back-channel logout tokens with `id_token_signed_response_alg`. The value must be one of the algorithms in `id_token_signing_alg_values_supported`: the JWT plugin's primary algorithm or one listed in `jwks.keyPairConfigs`. Clients that omit it keep the primary signing key. Run `npx auth@latest migrate`, or `npx auth@latest generate` for an ORM, to add the optional `idTokenSignedResponseAlg` column to `oauthClient`.
+
+## 1.8.0-beta.12
+
+## 1.8.0-beta.11
+
+### Minor Changes
+
+- [#12744](https://github.com/better-auth/better-auth/pull/12744) [`b4d43de`](https://github.com/better-auth/better-auth/commit/b4d43deaf9379ec402913aac0d4cdaf1413c589d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - A flood of refused `client_id` URLs can no longer use up the metadata fetch budget and make allowed clients fail with `temporarily_unavailable`. A URL that URL validation or `isMetadataDocumentUrlAllowed` refuses is now refused before the budget applies, so it always answers `invalid_client` with status 400, where it could previously answer 429 once the budget was spent. `isMetadataDocumentUrlAllowed` now runs once for each request that needs a fetch, including requests that join a fetch already in flight, and still does not run on a fresh cache hit.
+
+- [#12745](https://github.com/better-auth/better-auth/pull/12745) [`eb4d642`](https://github.com/better-auth/better-auth/commit/eb4d64208ab6c4418659dc68f75f510019fd2ed1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `createCimdMetadataResolver` lets a runtime that builds its auth instance for each request share one metadata cache, one set of fetch limits, and in-flight fetches between those instances. Create the resolver once with the transport and the fetch and validation options, then pass it to `cimd({ metadataResolver })`: each request still saves the client with its own context, and a request waits at most 10 seconds for each fetch that another request started. Setting `fetchClientMetadataResource` or another resolver option next to `metadataResolver` is a type error and throws when the plugin is created.
+
+## 1.8.0-beta.10
+
+### Patch Changes
+
+- [#12646](https://github.com/better-auth/better-auth/pull/12646) [`e1aa7a4`](https://github.com/better-auth/better-auth/commit/e1aa7a40c36e09f4188b9b1bdfa4f8347474bb56) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `cimd()` no longer fails when its `init()` runs more than once for the same `oauthProvider()` instance, such as when two `betterAuth()` instances share the same plugin objects. Before, the second run stopped startup with a duplicate client discovery error.
+
+- [#12646](https://github.com/better-auth/better-auth/pull/12646) [`e1aa7a4`](https://github.com/better-auth/better-auth/commit/e1aa7a40c36e09f4188b9b1bdfa4f8347474bb56) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Setup errors and warnings about conflicting OAuth provider extensions now say which extensions are involved. For example, a duplicate grant type fails with `OAuth Provider extension "ext-a" and extension "ext-b" both register grant type "…"`. Before, the message named only the grant type.
+
+  Extensions accept an optional `name` for these messages. Plugin authors can pass their plugin's id to `extendOAuthProvider()`:
+
+  ```ts
+  extendOAuthProvider(ctx, { name: "my-plugin", grants: {/* ... */} });
+  ```
+
+  An extension without a `name` is described by its position in registration order and, when it registers one, a grant type or similar, such as `unnamed extension [#2](https://github.com/better-auth/better-auth/issues/2) (grant type "…")`. The CIBA, CIMD, device authorization, and token exchange extensions are named after their plugins.
+
+## 1.8.0-beta.9
+
+## 1.8.0-beta.8
+
+## 1.8.0-beta.7
+
+## 1.8.0-beta.6
+
+## 1.8.0-beta.5
+
+## 1.8.0-beta.4
+
+## 1.8.0-beta.3
+
+## 1.8.0-beta.2
+
+## 1.8.0-beta.1
+
+## 1.8.0-beta.0
+
+### Minor Changes
+
+- [#11767](https://github.com/better-auth/better-auth/pull/11767) [`2417879`](https://github.com/better-auth/better-auth/commit/2417879cf6b2cb5c97ab679b83df0038760e045d) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - Metadata documents can now carry registration fields that an OAuth provider extension declares, such as CIBA's `backchannel_token_delivery_mode`. They are stored in the client's `metadata` and validated by the extension. A refresh replaces them, so a field removed from the document is removed from the client. Other unknown members are still ignored. Setups without such an extension are unaffected.
+
+### Patch Changes
+
+- Updated dependencies [[`5fd850f`](https://github.com/better-auth/better-auth/commit/5fd850f926a9500219d14d13adc5cbd2436d105e), [`94907fd`](https://github.com/better-auth/better-auth/commit/94907fd5ffc10ad8263b77b49dd7539f5fa72651), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`ec0afde`](https://github.com/better-auth/better-auth/commit/ec0afdef5aa6d0dfb93b14357ae470977e28ecdf), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`296133c`](https://github.com/better-auth/better-auth/commit/296133cc414ac24283ed8e33501e2e4e501ab5e0), [`cd404a0`](https://github.com/better-auth/better-auth/commit/cd404a0b46abb929ccaea0129ecdff23fb074a8f), [`ed71a21`](https://github.com/better-auth/better-auth/commit/ed71a211e803f9f336ebfa83c4ef96610e621fd1), [`c750fc5`](https://github.com/better-auth/better-auth/commit/c750fc5ad2cccf42d3bc6de9820c510a8cdb2cd4), [`2417879`](https://github.com/better-auth/better-auth/commit/2417879cf6b2cb5c97ab679b83df0038760e045d), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`c750fc5`](https://github.com/better-auth/better-auth/commit/c750fc5ad2cccf42d3bc6de9820c510a8cdb2cd4), [`034da07`](https://github.com/better-auth/better-auth/commit/034da07dbe92a0ce0ef735f2f31baff756cc25d1), [`9f53222`](https://github.com/better-auth/better-auth/commit/9f532221bee7cd99a5c4e6593313dead87bf8f0d), [`c7c8331`](https://github.com/better-auth/better-auth/commit/c7c83314009540df912fb608b746fad3c02214ee), [`0d4609f`](https://github.com/better-auth/better-auth/commit/0d4609f4a904d919353acae7ef04d2e68ff1be15), [`6e5a88e`](https://github.com/better-auth/better-auth/commit/6e5a88e57b0b5253bc49797cede415ff27a82931)]:
+  - better-auth@1.8.0-beta.0
+  - @better-auth/oauth-provider@1.8.0-beta.0
+  - @better-auth/core@1.8.0-beta.0
+
 ## 1.7.30
 
 ### Patch Changes
@@ -28,7 +91,7 @@
 
 - [#12818](https://github.com/better-auth/better-auth/pull/12818) [`3f95c55`](https://github.com/better-auth/better-auth/commit/3f95c557568f897a292fc764b386f28a2b65ee1b) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - The Node transport from `@better-auth/cimd/node` now stops waiting for DNS as soon as the request's abort signal fires, so a resolver that never answers no longer holds a client metadata or JWKS fetch past the plugin's five-second timeout. A lookup the resolver has already started keeps running after the abort; at most 16 can be outstanding per process, and while 16 are, fetches to hostnames fail immediately instead of starting more. The plugin answers a metadata fetch refused this way with HTTP 429 `temporarily_unavailable`, as it does for its other fetch limits, and the client's next request fetches again without waiting out the failed-fetch backoff.
 
-- [#12824](https://github.com/better-auth/better-auth/pull/12824) [`32b8b6e`](https://github.com/better-auth/better-auth/commit/32b8b6e7448a5715a3588e23c3c62fc5eadeade1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - A new opt-in `metadataStaleIfError` option keeps a known client working while its metadata host is briefly down. When refreshing its document times out after its host name resolved, fails to connect, or gets HTTP 500, 502, 503, or 504, the stored client is served with a warning for up to the configured time (at most 24 hours) since it was last validated, including when a fetch policy limit or the Node DNS lookup limit prevents a retry within five minutes of the last transient failure. Outside that five-minute window, a refusal at either limit rejects the request. For cached `jwks_uri` keys, the option can extend the existing ten-minute fallback, and a shorter value leaves that fallback in place.
+- [#12824](https://github.com/better-auth/better-auth/pull/12824) [`32b8b6e`](https://github.com/better-auth/better-auth/commit/32b8b6e7448a5715a3588e23c3c62fc5eadeade1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - A new opt-in `metadataStaleIfError` option keeps a known client working while its metadata host is briefly down. When refreshing its document times out after its host name resolved, fails to connect, or gets HTTP 500, 502, 503, or 504, the stored client is served with a warning for up to the configured time (at most 24 hours) since it was last validated, and its cached `jwks_uri` keys keep working the same way. Other failures still reject the request.
 
 - [#12819](https://github.com/better-auth/better-auth/pull/12819) [`89e01c8`](https://github.com/better-auth/better-auth/commit/89e01c84249dcb920464b51d4aaff6a8386c8ef1) Thanks [@gustavovalverde](https://github.com/gustavovalverde)! - `@better-auth/cimd/node` now closes the connection after a response without a body, such as `304 Not Modified` to a metadata revalidation. Previously the connection stayed open for as long as the metadata server kept it open.
 

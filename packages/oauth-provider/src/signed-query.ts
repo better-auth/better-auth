@@ -1,4 +1,16 @@
+import type { OAuthOptions, Scope } from "./types";
+
 export const signedQueryIssuedAtParam = "ba_iat";
+
+/** Default `codeExpiresIn`, in seconds. */
+export const DEFAULT_CODE_EXPIRES_IN = 600;
+
+/** Seconds a signed authorization query stays valid. */
+export function getSignedQueryExpiresIn(
+	opts: Pick<OAuthOptions<Scope[]>, "codeExpiresIn">,
+): number {
+	return opts.codeExpiresIn ?? DEFAULT_CODE_EXPIRES_IN;
+}
 export const postLoginClearedParam = "ba_pl";
 const signedQueryParameterNameParam = "ba_param";
 
@@ -76,10 +88,34 @@ export function buildSignedOAuthQuery(search: string) {
 	return signedParams.toString();
 }
 
-export function getSignedQueryIssuedAt(oauthQuery: string): Date | null {
+function getSignedQueryIssuedAt(oauthQuery: string): Date | null {
 	const raw = new URLSearchParams(oauthQuery).get(signedQueryIssuedAtParam);
 	if (!raw) return null;
 	const issuedAt = Number(raw);
 	if (!Number.isFinite(issuedAt) || issuedAt <= 0) return null;
 	return new Date(issuedAt);
+}
+
+/**
+ * Reads a verified signed query: the authorization request without the
+ * parameters added to sign it, and the flags it carried.
+ */
+export function readSignedOAuthQuery(signedQuery: string) {
+	const params = new URLSearchParams(signedQuery);
+	const postLoginClearedForSession =
+		params.get(postLoginClearedParam) ?? undefined;
+	for (const name of [
+		"sig",
+		"exp",
+		signedQueryIssuedAtParam,
+		signedQueryParameterNameParam,
+		postLoginClearedParam,
+	]) {
+		params.delete(name);
+	}
+	return {
+		query: params.toString(),
+		signedQueryIssuedAt: getSignedQueryIssuedAt(signedQuery) ?? undefined,
+		postLoginClearedForSession,
+	};
 }

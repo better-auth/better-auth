@@ -7,6 +7,7 @@ import type {
 	OAuthRefreshContext,
 	TokenEndpointAuth,
 } from "@better-auth/core/oauth2";
+import type { DpopKeyPair } from "@better-auth/core/oauth2/dpop-client";
 
 /** Raw profile returned by a Generic OAuth provider. */
 export type GenericOAuthUserInfo = Omit<OAuth2UserInfo, "id"> & {
@@ -54,6 +55,18 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 */
 	discoveryUrl?: string | undefined;
 	/**
+	 * The provider's issuer identifier. The discovery document's `issuer` must
+	 * equal it exactly, or the provider is skipped.
+	 *
+	 * Without it, `discoveryUrl` must be a well-known URL, and the discovered
+	 * issuer must be the one it is built from (RFC 8414 §3.3). Set it when
+	 * `discoveryUrl` is not a well-known URL, or when the provider publishes
+	 * discovery under a different name for the same issuer, such as a tenant
+	 * domain instead of the tenant ID. Used only with
+	 * `discoveryUrl`.
+	 */
+	issuer?: string | undefined;
+	/**
 	 * Require discovery to provide the issuer and JWKS metadata needed to verify
 	 * ID tokens before this provider is registered.
 	 *
@@ -69,6 +82,31 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 * Optional if using discoveryUrl.
 	 */
 	authorizationUrl?: string | undefined;
+	/**
+	 * Send the authorization request to the provider's pushed authorization
+	 * request endpoint (RFC 9126) instead of the browser redirect.
+	 *
+	 * - `"auto"`: push when discovery reports
+	 *   `require_pushed_authorization_requests: true`. Without a discovery
+	 *   document, for example while discovery is unavailable and explicit
+	 *   endpoints are used instead, it does not push.
+	 * - `true`: always push. Requires a pushed authorization request endpoint
+	 *   from discovery or `pushedAuthorizationRequestUrl`. Use it for servers
+	 *   that require PAR for this client without advertising it in discovery.
+	 * - `false`: never push.
+	 *
+	 * The pushed request authenticates the client the same way as the token
+	 * endpoint request, using `clientSecret`, `authentication`, or
+	 * `tokenEndpointAuth`.
+	 *
+	 * @default "auto"
+	 */
+	pushedAuthorizationRequest?: (boolean | "auto") | undefined;
+	/**
+	 * URL for the pushed authorization request endpoint.
+	 * Optional if using discoveryUrl.
+	 */
+	pushedAuthorizationRequestUrl?: string | undefined;
 	/**
 	 * URL for the token endpoint.
 	 * Optional if using discoveryUrl.
@@ -95,6 +133,24 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	 * When set, sign out only clears the Better Auth session.
 	 */
 	disableProviderLogout?: boolean | undefined;
+	/**
+	 * Request sender-constrained tokens with DPoP (RFC 9449).
+	 *
+	 * Better Auth signs a DPoP proof with `keyPair` for the code exchange, token
+	 * refresh, pushed authorization requests, and the userinfo request, and
+	 * sends `dpop_jkt` with the authorization request to bind the code to the
+	 * key. It retries once when the provider asks for a DPoP nonce.
+	 *
+	 * A protected resource accepts a token the provider binds to the key only
+	 * with a proof from the same key, so keep the pair for as long as stored
+	 * tokens live. A custom `getToken` or `getUserInfo` must send its own proofs.
+	 */
+	dpop?:
+		| {
+				/** The key pair that signs DPoP proofs. See `generateDpopKeyPair`. */
+				keyPair: DpopKeyPair;
+		  }
+		| undefined;
 	/** OAuth client ID */
 	clientId: string;
 	/** OAuth client secret */
@@ -255,8 +311,14 @@ export interface GenericOAuthConfig<ID extends string = string> {
 	discoveryHeaders?: Record<string, string> | undefined;
 	/**
 	 * Custom headers to include in token endpoint requests: the authorization
-	 * code exchange and token refresh.
+	 * code exchange, token refresh, and pushed authorization requests. A custom
+	 * `getToken` replaces the default code exchange, so it must add these
+	 * headers itself.
 	 * Useful for providers like Qonto that require specific headers (e.g., X-Qonto-Staging-Token for local development).
+	 *
+	 * `Authorization` is not allowed in any letter case, and initialization fails
+	 * if it is present. Set it from `tokenEndpointAuth` with `method: "custom"`
+	 * and `customizeRequest` instead.
 	 */
 	authorizationHeaders?: Record<string, string> | undefined;
 	/**

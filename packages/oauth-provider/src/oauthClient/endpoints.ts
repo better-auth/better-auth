@@ -5,7 +5,14 @@ import type { ClientJwks } from "../client-jwks";
 import { assertValidClientJwks } from "../client-jwks";
 import { getEndpointUrl } from "../dpop";
 import type { OAuthClientRegistrationMetadata } from "../register";
-import { checkOAuthClient, oauthToSchema, schemaToOAuth } from "../register";
+import {
+	assertClientRegistrationJwksUri,
+	assertEndSessionClientOrigins,
+	assertPostLogoutRedirectOrigins,
+	checkOAuthClient,
+	oauthToSchema,
+	schemaToOAuth,
+} from "../register";
 import type {
 	OAuthClientAdministrativeResponse,
 	OAuthClientRegistrationResponse,
@@ -14,7 +21,14 @@ import type {
 	Scope,
 } from "../types";
 import type { GrantType } from "../types/oauth";
-import { assertNotTrustedClient, getClient, storeClientSecret } from "../utils";
+import {
+	assertNotTrustedClient,
+	deriveSectorIdentifier,
+	getClient,
+	isPublicClient,
+	parseClientMetadata,
+	storeClientSecret,
+} from "../utils";
 import { verifyClientAssertion } from "../utils/client-assertion";
 import {
 	normalizeClientCredentialsScopes,
@@ -24,10 +38,18 @@ import { assertClientPrivileges } from "./privileges";
 
 type OAuthClientUpdate = Omit<
 	OAuthClientRegistrationMetadata,
-	"application_type" | "client_id" | "resources"
+	| "application_type"
+	| "client_id"
+	| "resources"
+	| "backchannel_logout_uri"
+	| "frontchannel_logout_uri"
 > & {
 	application_type?: "web" | "native";
 	client_credentials_scopes?: string[];
+	/** `null` removes the URI and `backchannel_logout_session_required`. */
+	backchannel_logout_uri?: string | null;
+	/** `null` removes the URI and `frontchannel_logout_session_required`. */
+	frontchannel_logout_uri?: string | null;
 };
 
 export async function getClientEndpoint(
@@ -240,22 +262,58 @@ export async function updateClientEndpoint(
 		});
 	}
 
-	const { client_credentials_scopes: rawClientCredentialsScopes, ...updates } =
-		ctx.body.update;
+	const {
+		client_credentials_scopes: rawClientCredentialsScopes,
+		backchannel_logout_uri: backchannelLogoutUri,
+		frontchannel_logout_uri: frontchannelLogoutUri,
+		...otherUpdates
+	} = ctx.body.update;
+	const clearsBackchannelLogout = backchannelLogoutUri === null;
+	const clearsFrontchannelLogout = frontchannelLogoutUri === null;
+	const updates = {
+		...otherUpdates,
+		...(backchannelLogoutUri != null
+			? { backchannel_logout_uri: backchannelLogoutUri }
+			: {}),
+		...(frontchannelLogoutUri != null
+			? { frontchannel_logout_uri: frontchannelLogoutUri }
+			: {}),
+	};
+	const hasUpdates =
+		Object.keys(updates).length > 0 ||
+		clearsBackchannelLogout ||
+		clearsFrontchannelLogout;
 	const ownsClient = client.userId
 		? client.userId === session.user.id
 		: client.referenceId && opts.clientReference
 			? client.referenceId === (await opts.clientReference(session))
 			: false;
-	const isCrossOwnerScopeConfiguration =
+	// An admin may change these server-owned settings on any client, including
+	// metadata document and anonymous clients, which have no owner.
+	const { enable_end_session: enableEndSession, ...clientUpdates } = updates;
+	const isCrossOwnerServerConfiguration =
 		!ownsClient &&
 		settings?.admin &&
-		rawClientCredentialsScopes !== undefined &&
-		Object.keys(updates).length === 0;
-	if (!ownsClient && !isCrossOwnerScopeConfiguration) {
-		throw new APIError("UNAUTHORIZED");
+		(rawClientCredentialsScopes !== undefined ||
+			enableEndSession !== undefined) &&
+		Object.keys(clientUpdates).length === 0 &&
+		!clearsBackchannelLogout &&
+		!clearsFrontchannelLogout;
+	if (!ownsClient && !isCrossOwnerServerConfiguration) {
+		throw new APIError(
+			"UNAUTHORIZED",
+			settings?.admin
+				? {
+						error_description:
+							"only the client's owner can update it; on other clients, send only enable_end_session or client_credentials_scopes",
+					}
+				: undefined,
+		);
 	}
-	if (isCrossOwnerScopeConfiguration) {
+	if (
+		isCrossOwnerServerConfiguration &&
+		rawClientCredentialsScopes !== undefined
+	) {
 		await assertClientPrivileges(
 			ctx,
 			session,
@@ -265,10 +323,7 @@ export async function updateClientEndpoint(
 		);
 	}
 
-	if (
-		Object.keys(updates).length === 0 &&
-		rawClientCredentialsScopes === undefined
-	) {
+	if (!hasUpdates && rawClientCredentialsScopes === undefined) {
 		// Never return @internal client_secret
 		const res = schemaToOAuth(client);
 		res.client_secret = undefined;
@@ -297,7 +352,10 @@ export async function updateClientEndpoint(
 			finalTokenEndpointAuthMethod,
 			opts,
 		);
-		if (clientCredentialsScopes.length > 0 && !isCrossOwnerScopeConfiguration) {
+		if (
+			clientCredentialsScopes.length > 0 &&
+			!isCrossOwnerServerConfiguration
+		) {
 			await assertClientPrivileges(
 				ctx,
 				session,
@@ -308,27 +366,105 @@ export async function updateClientEndpoint(
 		}
 	}
 
-	// A discovered client is checked against the rules it registered under, so
-	// its jwks_uri may stay on its client_id origin or one its discovery allows.
-	await checkOAuthClient(
-		{
-			...schemaToOAuth(client),
-			...updates,
-		},
-		opts,
-		{
+	const updatedMetadata = {
+		// Converted without its metadata, which schemaToOAuth would spread onto
+		// the client; the effective metadata is passed explicitly below.
+		...schemaToOAuth({ ...client, metadata: undefined }),
+		...updates,
+		// An update's `metadata` replaces the stored object.
+		metadata: updates.metadata ?? parseClientMetadata(client.metadata),
+	};
+	if (clearsBackchannelLogout) {
+		updatedMetadata.backchannel_logout_uri = undefined;
+		updatedMetadata.backchannel_logout_session_required = undefined;
+	}
+	if (clearsFrontchannelLogout) {
+		updatedMetadata.frontchannel_logout_uri = undefined;
+		updatedMetadata.frontchannel_logout_session_required = undefined;
+	}
+	// A cross-owner update leaves the client's metadata as stored. Metadata
+	// document and dynamic clients were validated under their own rules, which
+	// a re-check under the managed rules here could reject.
+	if (!isCrossOwnerServerConfiguration) {
+		// A stored ID token algorithm was checked when it was set, so one the
+		// operator later withdraws does not block unrelated edits.
+		const checkedMetadata =
+			updates.id_token_signed_response_alg === undefined
+				? { ...updatedMetadata, id_token_signed_response_alg: undefined }
+				: updatedMetadata;
+		await checkOAuthClient(checkedMetadata, opts, {
 			ctx,
 			registrationSource: client.clientDiscoveryId
 				? "clientMetadataDocument"
 				: undefined,
 			clientDiscoveryId: client.clientDiscoveryId ?? undefined,
-		},
-	);
+		});
+	} else if (rawClientCredentialsScopes !== undefined && client.jwksUri) {
+		await assertClientRegistrationJwksUri(client.jwksUri, opts, {
+			ctx,
+			clientId: client.clientId,
+			isClientMetadataDocument: !!client.clientDiscoveryId,
+			clientDiscoveryId: client.clientDiscoveryId ?? undefined,
+		});
+	}
+	if (
+		isCrossOwnerServerConfiguration &&
+		enableEndSession &&
+		!client.enableEndSession
+	) {
+		// Granting logout to a client the caller does not own holds its stored
+		// post-logout URIs to the origin rule registration applies on a grant.
+		assertEndSessionClientOrigins({
+			clientId: client.clientId,
+			redirectUris: client.redirectUris ?? undefined,
+			postLogoutRedirectUris: client.postLogoutRedirectUris ?? undefined,
+			isMetadataDocument: !!client.clientDiscoveryId,
+		});
+	}
+	// An owner cannot add a logout target that authorization would not
+	// redirect to; entries already stored, such as an admin's, are kept.
+	if (
+		!settings?.admin &&
+		client.enableEndSession &&
+		updates.post_logout_redirect_uris
+	) {
+		const stored = client.postLogoutRedirectUris ?? [];
+		assertPostLogoutRedirectOrigins(
+			updates.post_logout_redirect_uris.filter(
+				(uri: string) => !stored.includes(uri),
+			),
+			updatedMetadata.redirect_uris ?? [],
+			"its redirect_uris",
+		);
+	}
 
 	// Clear obsolete auth material when switching auth methods
 	const schemaUpdates: Record<string, unknown> = {
 		...oauthToSchema(updates),
 	};
+	// 0 means the secret never expires, so clear any stored expiry
+	if (updates.client_secret_expires_at === 0) schemaUpdates.expiresAt = null;
+	// A client created before sectors were stored keeps deriving its sector
+	// from its redirect URI host, so only recompute a stored sector.
+	if (updates.redirect_uris && client.sectorIdentifier) {
+		schemaUpdates.sectorIdentifier = deriveSectorIdentifier(
+			client.clientId,
+			updates.redirect_uris,
+		);
+	}
+	if (clearsBackchannelLogout) {
+		schemaUpdates.backchannelLogoutUri = null;
+		schemaUpdates.backchannelLogoutSessionRequired = null;
+	}
+	if (clearsFrontchannelLogout) {
+		schemaUpdates.frontchannelLogoutUri = null;
+		schemaUpdates.frontchannelLogoutSessionRequired = null;
+	}
+	// oauthToSchema drops a replacement that is empty after stripping reserved
+	// keys; clear the column so storage matches what was validated.
+	if (updates.metadata !== undefined && schemaUpdates.metadata === undefined) {
+		schemaUpdates.metadata = null;
+	}
 	if (
 		!finalGrantTypes.includes("client_credentials") ||
 		finalTokenEndpointAuthMethod === "none"
@@ -431,7 +567,7 @@ export async function rotateClientSecretEndpoint(
 		throw new APIError("UNAUTHORIZED");
 	}
 
-	if (client.tokenEndpointAuthMethod === "none" || !client.clientSecret) {
+	if (isPublicClient(client) || !client.clientSecret) {
 		throw new APIError("BAD_REQUEST", {
 			error_description:
 				"secret rotation is only available for clients using client_secret authentication",

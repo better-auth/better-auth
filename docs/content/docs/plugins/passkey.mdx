@@ -127,7 +127,7 @@ await authClient.passkey.addPasskey({
 
 When `createSession` is `true`, successful verification sets the session cookie and returns the `session` and `user` with the registered passkey. If you want to avoid creating a user before the WebAuthn ceremony succeeds, create or load the user in `registration.afterVerification` and return its `userId`.
 
-With `registration.requireSession: false`, a registration started with a session must be verified with that same active session. A registration started without a session uses `resolveUser`.
+With `registration.requireSession: false`, a registration started with a session must be verified with that same live session. One started without a session uses `resolveUser`.
 
 ## Usage
 
@@ -503,7 +503,9 @@ passkey({
 });
 ```
 
-By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`) and uses the SimpleWebAuthn registration allowlist. To register an ES384 credential, include `-35` in `registration.supportedAlgorithmIDs`. Post-quantum ML-DSA (`-48`, `-49`, `-50`) is unavailable on this release line. The plugin throws at startup for an empty list, a repeated entry, or an unsupported algorithm.
+By default, registration offers and accepts EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`). On runtimes that support ML-DSA-44 (`-48`), registration also accepts it and offers it first. The example above opts out of ML-DSA-44.
+
+The plugin throws when you configure an empty list, a repeated entry, or an algorithm the verifier does not implement, such as ES256K (`-47`). It also throws if you configure an ML-DSA algorithm on a runtime that lacks ML-DSA support.
 
 **authenticatorSelection**: Allows customization of WebAuthn authenticator selection criteria. Leave unspecified for default settings.
 
@@ -516,8 +518,8 @@ By default, registration offers EdDSA (`-8`), ES256 (`-7`), and RS256 (`-257`) a
   * `preferred`: Encourages credential storage but not mandatory
   * `discouraged`: No credential storage required (fastest experience)
   * Default: `preferred`
-* `userVerification`: Controls biometric/PIN verification during registration and authentication. With `required`, responses without user verification are rejected.
-  * `required`: User MUST verify identity (highest security)
+* `userVerification`: Controls biometric/PIN verification during registration and authentication:
+  * `required`: User MUST verify identity (highest security). Responses without user verification are rejected.
   * `preferred`: Verification encouraged but not mandatory
   * `discouraged`: No verification required (fastest experience)
   * Default: `preferred`

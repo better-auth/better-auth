@@ -97,7 +97,7 @@ describe("ClientDiscovery.isCrossOriginJwksUriAllowed", async () => {
 			.setProtectedHeader({ alg: "ES256", kid: "key-1" })
 			.setIssuer(clientId)
 			.setSubject(clientId)
-			.setAudience(tokenEndpoint)
+			.setAudience(context.baseURL)
 			.setIssuedAt(now)
 			.setExpirationTime(now + 60)
 			.setJti(crypto.randomUUID())

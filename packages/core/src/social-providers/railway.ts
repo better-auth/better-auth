@@ -13,12 +13,18 @@ const userinfoEndpoint = "https://backboard.railway.com/oauth/me";
 export interface RailwayProfile {
 	/** The user's unique ID (OAuth `sub` claim). */
 	sub: string;
-	/** The user's email address. */
-	email: string;
-	/** The user's display name. */
-	name: string;
-	/** URL of the user's profile picture. */
-	picture: string;
+	/**
+	 * The user's email address, returned with the `email` scope.
+	 */
+	email?: string;
+	/**
+	 * The user's display name, returned with the `profile` scope.
+	 */
+	name?: string;
+	/**
+	 * URL of the user's profile picture, returned with the `profile` scope.
+	 */
+	picture?: string;
 }
 
 export interface RailwayOptions extends ProviderOptions<RailwayProfile> {
@@ -59,7 +65,7 @@ export const railway = (options: RailwayOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 				authentication: "basic",
 			});
 		},
@@ -73,7 +79,7 @@ export const railway = (options: RailwayOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 						authentication: "basic",
 					});
 				},
@@ -82,7 +88,7 @@ export const railway = (options: RailwayOptions) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error } = await betterFetch<RailwayProfile>(
-				userinfoEndpoint,
+				options.userInfoEndpoint ?? userinfoEndpoint,
 				{ headers: { authorization: `Bearer ${token.accessToken}` } },
 			);
 			if (error || !profile) {

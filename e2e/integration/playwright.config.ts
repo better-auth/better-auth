@@ -1,5 +1,12 @@
 import { defineConfig, devices } from "@playwright/test";
 
+// Firefox refuses to start as root when $HOME belongs to another user, which
+// is how the CI runners run jobs.
+const firefoxLaunchOptions =
+	process.getuid?.() === 0
+		? { launchOptions: { env: { ...process.env, HOME: "/root" } } }
+		: {};
+
 export default defineConfig({
 	testMatch: "**/e2e/**/*.spec.ts",
 	fullyParallel: true,
@@ -16,5 +23,21 @@ export default defineConfig({
 			name: "chromium",
 			use: { ...devices["Desktop Chrome"] },
 		},
+		// Front-channel logout depends on each browser's third-party cookie
+		// rules. CI sets PLAYWRIGHT_CROSS_BROWSER only when that code changes.
+		...(process.env.PLAYWRIGHT_CROSS_BROWSER
+			? [
+					{
+						name: "firefox",
+						use: { ...devices["Desktop Firefox"], ...firefoxLaunchOptions },
+						testMatch: "**/e2e/frontchannel-logout.spec.ts",
+					},
+					{
+						name: "webkit",
+						use: { ...devices["Desktop Safari"] },
+						testMatch: "**/e2e/frontchannel-logout.spec.ts",
+					},
+				]
+			: []),
 	],
 });

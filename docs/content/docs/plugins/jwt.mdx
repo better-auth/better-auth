@@ -146,7 +146,7 @@ In case a JWT with a different `kid` is received, it is recommended to fetch the
 
 When the OAuth provider signs tokens with the JWT plugin, verifiers in the same process as the auth server read the keys directly instead of requesting `/jwks`, unless `jwks.remoteUrl` is set. These include the provider's introspection, revocation, and end-session endpoints, `oauthProviderResourceClient(auth)`, and `requireMcpAuth`. The read skips the router, so hooks and rate limits on `/jwks` do not apply to it. Passing an explicit `jwksUrl` to `oauthProviderResourceClient(auth)` or `requireMcpAuth` fetches the keys over HTTP instead.
 
-Access tokens are JWTs only when the client requests a `resource` and `disableJwtPlugin` is off. Otherwise they are opaque, and have no signing keys to read. Verify opaque tokens by introspection with `remoteVerify` in `oauthProviderResourceClient` or `createMcpProtectedRequestHandler`; `requireMcpAuth` verifies JWT access tokens only.
+Access tokens are JWTs only when the client requests a `resource` and `disableJwtPlugin` is off. Otherwise they are opaque, and have no signing keys to read. When the OAuth provider runs in the same process, `requireMcpAuth` checks access tokens, opaque ones included, against its records. Given a `jwksUrl`, or without that provider, it verifies JWT signatures only. A separate resource server verifies opaque tokens by introspection with `remoteVerify` in `oauthProviderResourceClient` or `createMcpProtectedRequestHandler`.
 
 ```json
   {
@@ -243,7 +243,7 @@ betterAuth({
 })
 ```
 
-In 1.7, the provider's own endpoints recognize a JWT access token by its `azp` claim, not by its `typ` header. Introspection, UserInfo, and `requireMcpAuth` from the [MCP](/docs/plugins/mcp) plugin accept a JWT signed with these keys that carries `azp` and an accepted `aud`; UserInfo also requires the `openid` scope and a `sub` that names an existing user. A JWT that your code signs with `auth.api.signJWT` and that carries `azp` can therefore work as an access token for that client, with the `scope` its payload names. Never sign a payload that carries `azp`, and remove `azp` from any payload built from input you did not write. The gap is closed in 1.8: introspection and UserInfo require `typ: "at+jwt"`, and so does `requireMcpAuth` unless you set `jwksUrl`. With `jwksUrl` set, `requireMcpAuth` still verifies the token locally and requires only `azp`.
+The OAuth provider requires both `typ: "at+jwt"` and the `azp` claim on JWT access tokens. This also applies when `requireMcpAuth` checks tokens against the provider in the same process. For signature verification on a resource server, pass `typ: "at+jwt"` in its verification options. See [JWT or opaque tokens](/docs/plugins/oauth-provider/resource-server#jwt-or-opaque-tokens).
 
 ### Remote JWKS Url
 
@@ -325,7 +325,7 @@ Implementers:
 * `remoteUrl` must be defined if using the `sign` function. This shall store all active keys, not just the current one.
 * If using localized approach, ensure server uses the latest private key when rotated. Depending on deployment, the server may need to be restarted.
 * When using remote approach, verify the payload is unchanged after transit. Use integrity validation like CRC32 or SHA256 checks if available.
-* Apply the optional `header` argument to the signed header. The OAuth provider passes `typ: "at+jwt"` for access tokens, and resource servers that check `typ`, as [RFC 9068 §4](https://datatracker.ietf.org/doc/html/rfc9068#section-4) requires, reject an access token without it. In 1.8, the provider's own endpoints reject it too, and so does `requireMcpAuth` unless you set `jwksUrl`.
+* Apply the optional `header` argument to the signed header. It carries the `typ` a token profile requires, such as `at+jwt` for [OAuth provider](/docs/plugins/oauth-provider) access tokens and `logout+jwt` for back-channel logout tokens. The OAuth provider rejects an access token without `typ: at+jwt`, and it logs a warning at startup when `sign` is set as a reminder.
 
 #### Localized Signing
 
@@ -342,10 +342,10 @@ jwt({
       // this is pseudocode
       return await new SignJWT(jwtPayload)
         .setProtectedHeader({
+          typ: "JWT",
+          ...header,
           alg: "EdDSA",
           kid: process.env.currentKid,
-          typ: "JWT",
-          ...header, // carries typ: "at+jwt" for OAuth access tokens
         })
         .sign(process.env.clientPrivateKey);
     },
@@ -368,8 +368,7 @@ jwt({
   jwt: {
     sign: async (jwtPayload: JWTPayload, header) => {
       // this is pseudocode
-      // `header` carries typ: "at+jwt" for OAuth access tokens
-      const headers = JSON.stringify({ kid: '123', alg: 'ES256', typ: 'JWT', ...header })
+      const headers = JSON.stringify({ typ: 'JWT', ...header, kid: '123', alg: 'ES256' })
       const payload = JSON.stringify(jwtPayload)
       const encodedHeaders = Buffer.from(headers).toString('base64url')
       const encodedPayload = Buffer.from(payload).toString('base64url')
@@ -555,9 +554,11 @@ jwt({
 
 ### Modify Issuer, Audience, Subject or Expiration time
 
-If none is given, the `BASE_URL` is used as the issuer and the audience is set to the `BASE_URL`. The expiration time is set to 15 minutes.
+The default expiration time is 15 minutes.
 
-Without a configured `baseURL`, direct `auth.api` calls have no issuer or audience to use, and the plugin logs a warning. Set `baseURL`, or set `issuer` and `audience` here.
+The issuer and audience each default to the base URL resolved for the call. If you have no base URL, set both `issuer` and `audience` in the JWT plugin. If either expected value is missing, `auth.api.verifyJWT` logs a warning and returns `{ payload: null }` before loading keys. `signJWT` still signs the token and warns if either claim is missing.
+
+With a dynamic `baseURL`, pass `headers: request.headers` or `request` to direct `auth.api` calls, or configure `baseURL.fallback`. Without a request source or fallback, Better Auth throws before the JWT plugin runs.
 
 ```ts title="auth.ts"
 jwt({

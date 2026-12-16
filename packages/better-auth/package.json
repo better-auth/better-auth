@@ -1,6 +1,6 @@
 {
   "name": "better-auth",
-  "version": "1.7.30",
+  "version": "1.8.0-beta.13",
   "description": "The most comprehensive authentication framework for TypeScript.",
   "type": "module",
   "license": "MIT",
@@ -90,6 +90,11 @@
       "dev-source": "./src/oauth2/index.ts",
       "types": "./dist/oauth2/index.d.mts",
       "default": "./dist/oauth2/index.mjs"
+    },
+    "./oauth2/dpop-client": {
+      "dev-source": "./src/oauth2/dpop-client.ts",
+      "types": "./dist/oauth2/dpop-client.d.mts",
+      "default": "./dist/oauth2/dpop-client.mjs"
     },
     "./react": {
       "dev-source": "./src/client/react/index.ts",
@@ -370,6 +375,9 @@
       ],
       "oauth2": [
         "./dist/oauth2/index.d.mts"
+      ],
+      "oauth2/dpop-client": [
+        "./dist/oauth2/dpop-client.d.mts"
       ],
       "solid": [
         "./dist/client/solid/index.d.mts"

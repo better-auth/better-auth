@@ -78,6 +78,7 @@ import {
 	assertSSOUserResolutionNativeTransactionSupport,
 	assertSSOUserResolutionSessionStorage,
 	getFailedSSOAuthenticationResult,
+	mapSSOProfile,
 	requireSuccessfulSSOAuthentication,
 	resolveSSOUser,
 } from "../user-resolution";
@@ -579,6 +580,7 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 							"client_secret_basic",
 						privateKeyId: body.oidcConfig.privateKeyId,
 						privateKeyAlgorithm: body.oidcConfig.privateKeyAlgorithm,
+						clientAssertionAudience: body.oidcConfig.clientAssertionAudience,
 						jwksEndpoint: body.oidcConfig.jwksEndpoint,
 						pkce: body.oidcConfig.pkce,
 						discoveryEndpoint:
@@ -607,6 +609,7 @@ export const registerSSOProvider = <O extends SSOOptions>(options: O) => {
 						hydratedOIDCConfig.tokenEndpointAuthentication,
 					privateKeyId: body.oidcConfig.privateKeyId,
 					privateKeyAlgorithm: body.oidcConfig.privateKeyAlgorithm,
+					clientAssertionAudience: body.oidcConfig.clientAssertionAudience,
 					jwksEndpoint: hydratedOIDCConfig.jwksEndpoint,
 					pkce: body.oidcConfig.pkce,
 					discoveryEndpoint: hydratedOIDCConfig.discoveryEndpoint,
@@ -1495,14 +1498,22 @@ async function handleOIDCCallback(
 				? (rawAlg as PrivateKeyJwtSigningAlgorithm)
 				: undefined;
 
+		const getClientAssertion = createPrivateKeyJwtClientAssertionGetter({
+			privateKeyJwk: resolved.privateKeyJwk,
+			privateKeyPem: resolved.privateKeyPem,
+			kid: config.privateKeyId ?? resolved.kid,
+			algorithm,
+			// Enterprise identity providers commonly accept only their token
+			// endpoint URL, so signing for the issuer is opt-in.
+			audience: config.clientAssertionAudience ?? "token_endpoint",
+		});
 		tokenEndpointAuth = {
 			method: "private_key_jwt",
-			getClientAssertion: createPrivateKeyJwtClientAssertionGetter({
-				privateKeyJwk: resolved.privateKeyJwk,
-				privateKeyPem: resolved.privateKeyPem,
-				kid: config.privateKeyId ?? resolved.kid,
-				algorithm,
-			}),
+			// Discovery and ID tokens are checked against the provider's issuer, so
+			// an assertion signed for it can name it as its only audience
+			// (RFC 10070 §4).
+			getClientAssertion: (context) =>
+				getClientAssertion({ ...context, issuer: provider.issuer }),
 		};
 	}
 
@@ -1708,29 +1719,56 @@ async function handleOIDCCallback(
 		);
 	}
 
-	if (!userInfo.email || !userInfo.id) {
+	if (!userInfo.id) {
 		return redirectOIDCError("invalid_provider", "missing_user_info");
 	}
-	const userInfoEmail = userInfo.email;
-	const userInfoId = userInfo.id;
+	const accountKey = {
+		issuer:
+			(verifiedIdToken && readStringClaim(verifiedIdToken.payload, "iss")) ||
+			provider.issuer,
+		accountId: userInfo.id,
+	};
+	const mappedUser = await mapSSOProfile(
+		options,
+		{
+			protocol: "oidc",
+			providerId,
+			accountKey,
+			providerUser: {
+				email: userInfo.email,
+				emailVerified: userInfo.emailVerified === true,
+				name: userInfo.name,
+				image: userInfo.image,
+			},
+			providerClaims: rawProfile ?? {},
+			verifiedIdTokenClaims: verifiedIdToken?.payload ?? {},
+		},
+		ctx.context.logger,
+	).catch((e) => {
+		if (isAPIError(e) && e.body?.code) {
+			redirectOIDCError(e.body.code, e.body.message);
+		}
+		throw e;
+	});
+	if (!mappedUser.email) {
+		ctx.context.logger.error(
+			"OIDC provider returned no email. Map an email claim, or create a placeholder with `mapProfileToUser`.",
+			{ providerId },
+		);
+		return redirectOIDCError("invalid_provider", "missing_user_info");
+	}
+	const userInfoEmail = mappedUser.email;
 	const providerUserAttributes = Object.fromEntries(
 		Object.entries(userInfo).filter(([key]) => key !== "id"),
 	);
 	const providerUser = {
 		...providerUserAttributes,
 		email: userInfoEmail,
-		name: typeof userInfo.name === "string" ? userInfo.name : "",
-		image: typeof userInfo.image === "string" ? userInfo.image : undefined,
-		emailVerified: options?.trustEmailVerified
-			? userInfo.emailVerified === true
-			: false,
+		name: mappedUser.name ?? "",
+		image: mappedUser.image,
+		emailVerified: mappedUser.emailVerified,
 	};
-	const accountKey = {
-		issuer:
-			(verifiedIdToken && readStringClaim(verifiedIdToken.payload, "iss")) ||
-			provider.issuer,
-		accountId: userInfoId,
-	};
+	const mappedUserInfo = { ...providerUser, id: accountKey.accountId };
 	const isTrustedProvider =
 		"domainVerified" in provider &&
 		(provider as { domainVerified?: boolean }).domainVerified === true &&
@@ -1791,19 +1829,12 @@ async function handleOIDCCallback(
 					});
 				}
 				const authentication = await handleOAuthUserInfo(ctx, {
-					userInfo: {
-						...providerUser,
-						email: providerUser.email,
-						name: providerUser.name,
-						id: userInfoId,
-						image: providerUser.image,
-						emailVerified: providerUser.emailVerified,
-					},
+					userInfo: mappedUserInfo,
 					account: {
 						idToken: tokenResponse.idToken,
 						accessToken: tokenResponse.accessToken,
 						refreshToken: tokenResponse.refreshToken,
-						accountId: userInfoId,
+						accountId: accountKey.accountId,
 						providerId: provider.providerId,
 						accessTokenExpiresAt: tokenResponse.accessTokenExpiresAt,
 						refreshTokenExpiresAt: tokenResponse.refreshTokenExpiresAt,
@@ -1866,7 +1897,7 @@ async function handleOIDCCallback(
 	) {
 		await options.provisionUser({
 			user,
-			userInfo,
+			userInfo: mappedUserInfo,
 			token: tokenResponse,
 			provider,
 		});
@@ -1877,10 +1908,10 @@ async function handleOIDCCallback(
 		profile: {
 			providerType: "oidc",
 			providerId: provider.providerId,
-			accountId: userInfoId,
+			accountId: accountKey.accountId,
 			email: userInfoEmail,
-			emailVerified: Boolean(userInfo.emailVerified),
-			rawAttributes: userInfo,
+			emailVerified: providerUser.emailVerified,
+			rawAttributes: mappedUserInfo,
 		},
 		provider,
 		token: tokenResponse,

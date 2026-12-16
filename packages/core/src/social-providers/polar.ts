@@ -6,28 +6,14 @@ import {
 	validateAuthorizationCode,
 } from "../oauth2";
 
+/**
+ * Claims returned by Polar's OAuth userinfo endpoint for a user or organization.
+ */
 export interface PolarProfile {
-	id: string;
-	email: string;
-	username: string;
-	avatar_url: string;
-	github_username?: string | undefined;
-	account_id?: string | undefined;
-	public_name?: string | undefined;
-	email_verified?: boolean | undefined;
-	profile_settings?:
-		| {
-				profile_settings_enabled?: boolean;
-				profile_settings_public_name?: string;
-				profile_settings_public_avatar?: string;
-				profile_settings_public_bio?: string;
-				profile_settings_public_location?: string;
-				profile_settings_public_website?: string;
-				profile_settings_public_twitter?: string;
-				profile_settings_public_github?: string;
-				profile_settings_public_email?: string;
-		  }
-		| undefined;
+	sub: string;
+	name?: string | null | undefined;
+	email?: string | null | undefined;
+	email_verified?: boolean | null | undefined;
 }
 
 export interface PolarOptions extends ProviderOptions<PolarProfile> {}
@@ -37,7 +23,7 @@ export const polar = (options: PolarOptions) => {
 	return {
 		id: "polar",
 		name: "Polar",
-		accountSubject: ({ profile }) => profile.id,
+		accountSubject: ({ profile }) => profile.sub,
 		createAuthorizationURL({
 			state,
 			scopes,
@@ -68,7 +54,7 @@ export const polar = (options: PolarOptions) => {
 				codeVerifier,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 		refreshAccessToken: options.refreshAccessToken
@@ -81,7 +67,7 @@ export const polar = (options: PolarOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -89,7 +75,7 @@ export const polar = (options: PolarOptions) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error } = await betterFetch<PolarProfile>(
-				"https://api.polar.sh/v1/oauth2/userinfo",
+				options.userInfoEndpoint ?? "https://api.polar.sh/v1/oauth2/userinfo",
 				{
 					headers: {
 						Authorization: `Bearer ${token.accessToken}`,
@@ -104,9 +90,8 @@ export const polar = (options: PolarOptions) => {
 			// We check for it first, then default to false for security consistency.
 			return {
 				user: {
-					name: profile.public_name || profile.username || "",
+					name: profile.name ?? "",
 					email: profile.email,
-					image: profile.avatar_url,
 					emailVerified: profile.email_verified ?? false,
 					...userMap,
 				},

@@ -2,8 +2,9 @@ import type {
 	PublicKeyCredentialCreationOptionsJSON,
 	PublicKeyCredentialRequestOptionsJSON,
 } from "@simplewebauthn/server";
+import { SettingsService } from "@simplewebauthn/server";
 import { getTestInstance } from "better-auth/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createAuthenticator } from "../test/webauthn";
 import { passkey } from ".";
 
@@ -43,10 +44,17 @@ async function registerPasskey(
 }
 
 describe("passkey registration algorithms", () => {
-	it("offers the default algorithms and still accepts ES512 by default", async () => {
+	it("prefers ML-DSA-44 when supported and rejects unoffered ES512 by default", async () => {
 		const { offered, registration } = await registerPasskey("ES512");
-		expect(offered).toEqual([-8, -7, -257]);
-		expect(registration.error).toBeNull();
+		expect(offered).toEqual(
+			SettingsService.runtimeSupportsPQC()
+				? [-48, -8, -7, -257]
+				: [-8, -7, -257],
+		);
+		expect(registration.error).toMatchObject({
+			status: 400,
+			code: "FAILED_TO_VERIFY_REGISTRATION",
+		});
 	});
 
 	it("offers the configured algorithms in preference order", async () => {
@@ -58,8 +66,39 @@ describe("passkey registration algorithms", () => {
 		expect(registration.error).toBeNull();
 	});
 
+	it("offers explicitly configured ML-DSA algorithms on a supported runtime", async () => {
+		vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(true);
+		const { offered, registration } = await registerPasskey(
+			"ES512",
+			[-50, -49, -48, -36],
+		);
+		expect(offered).toEqual([-50, -49, -48, -36]);
+		expect(registration.error).toBeNull();
+	});
+
+	/**
+	 * @see https://github.com/MasterKale/SimpleWebAuthn/blob/01d1a640d5ded4fced0b45a9d806fd0ff44ad244/packages/server/src/services/settingsService.ts
+	 */
+	it.each([-48, -49, -50])(
+		"refuses ML-DSA (%i) when the runtime cannot verify it",
+		(id) => {
+			vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(false);
+			expect(() =>
+				passkey({ registration: { supportedAlgorithmIDs: [-7, id] } }),
+			).toThrow(
+				`registration.supportedAlgorithmIDs includes ML-DSA algorithms (${id}) that this runtime cannot verify`,
+			);
+		},
+	);
+
 	/** @see https://www.rfc-editor.org/rfc/rfc9053.html#section-2.1 */
 	it.each([
+		{
+			algorithm: "ES512",
+			policy: "the default algorithm policy",
+			registrationAlgorithms: [-8, -7, -257, -36],
+			supportedAlgorithmIDs: undefined,
+		},
 		{
 			algorithm: "ES512",
 			policy: "a narrowed allowlist",
@@ -114,8 +153,7 @@ describe("passkey registration algorithms", () => {
 
 	it.each([
 		["an empty list", []],
-		["an algorithm SimpleWebAuthn cannot verify", [-48, -7]],
-		["ES256K", [-47]],
+		["an algorithm SimpleWebAuthn does not recognize", [-999, -7]],
 		["a repeated algorithm", [-7, -7]],
 	])("refuses %s when the plugin is created", (_, ids) => {
 		expect(() =>
@@ -123,8 +161,22 @@ describe("passkey registration algorithms", () => {
 		).toThrow("registration.supportedAlgorithmIDs");
 	});
 
-	it("rejects a credential whose algorithm is excluded", async () => {
-		const { registration } = await registerPasskey("ES512", [-8, -7, -257]);
+	/**
+	 * @see https://github.com/MasterKale/SimpleWebAuthn/blob/01d1a640d5ded4fced0b45a9d806fd0ff44ad244/packages/server/src/helpers/iso/isoCrypto/verifyEC2.ts#L49-L55
+	 */
+	it("refuses ES256K when the plugin is created", () => {
+		expect(() =>
+			passkey({ registration: { supportedAlgorithmIDs: [-47] } }),
+		).toThrow(/registration\.supportedAlgorithmIDs.*unsupported: -47/);
+	});
+
+	it("offers only the configured classical algorithms and rejects excluded credentials", async () => {
+		vi.spyOn(SettingsService, "runtimeSupportsPQC").mockReturnValue(false);
+		const { offered, registration } = await registerPasskey(
+			"ES512",
+			[-8, -7, -257],
+		);
+		expect(offered).toEqual([-8, -7, -257]);
 		expect(registration.error).toMatchObject({
 			status: 400,
 			code: "FAILED_TO_VERIFY_REGISTRATION",

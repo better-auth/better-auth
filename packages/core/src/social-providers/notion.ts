@@ -9,12 +9,13 @@ import {
 export interface NotionProfile {
 	object: "user";
 	id: string;
-	type: "person" | "bot";
-	name?: string | undefined;
-	avatar_url?: string | undefined;
+	type?: "person" | "bot" | undefined;
+	name?: string | null | undefined;
+	avatar_url?: string | null | undefined;
 	person?:
 		| {
 				email?: string;
+				email_verified?: boolean;
 		  }
 		| undefined;
 }
@@ -58,7 +59,7 @@ export const notion = (options: NotionOptions) => {
 				code,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 				authentication: "basic",
 			});
 		},
@@ -72,7 +73,7 @@ export const notion = (options: NotionOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -85,7 +86,7 @@ export const notion = (options: NotionOptions) => {
 						user: NotionProfile;
 					};
 				};
-			}>("https://api.notion.com/v1/users/me", {
+			}>(options.userInfoEndpoint ?? "https://api.notion.com/v1/users/me", {
 				headers: {
 					Authorization: `Bearer ${token.accessToken}`,
 					"Notion-Version": "2022-06-28",
@@ -103,7 +104,7 @@ export const notion = (options: NotionOptions) => {
 				user: {
 					name: userProfile.name || "",
 					email: userProfile.person?.email || null,
-					image: userProfile.avatar_url,
+					image: userProfile.avatar_url ?? undefined,
 					emailVerified: false,
 					...userMap,
 				},

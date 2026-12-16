@@ -12,6 +12,7 @@ import { cimd } from "./index";
 
 const baseURL = "http://localhost:3000";
 const tokenEndpoint = `${baseURL}/api/auth/oauth2/token`;
+const PKCE_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 interface SigningKey {
 	kid: string;
@@ -67,6 +68,7 @@ describe("CIMD - refresh stores what the current document lists", async () => {
 				consentPage: "/consent",
 				scopes: ["openid", "profile", "email", "service:read"],
 				pairwiseSecret: "metadata-refresh-pairwise-secret-0123456789",
+				pushedAuthorizationRequests: { enabled: true },
 			}),
 			cimd({
 				metadataRevalidationInterval: 0,
@@ -144,6 +146,7 @@ describe("CIMD - refresh stores what the current document lists", async () => {
 		const assertion = await signPrivateKeyJwtClientAssertion({
 			clientId,
 			tokenEndpoint,
+			audience: `${baseURL}/api/auth`,
 			privateKeyJwk: key.privateKeyJwk,
 			kid: key.kid,
 			algorithm: "ES256",
@@ -182,6 +185,17 @@ describe("CIMD - refresh stores what the current document lists", async () => {
 			dpop_bound_access_tokens: true,
 			subject_type: "pairwise",
 		};
+	}
+
+	async function authorizeClient(clientId: string, redirectUri: string) {
+		const authorizeUrl = new URL(`${baseURL}/api/auth/oauth2/authorize`);
+		authorizeUrl.searchParams.set("client_id", clientId);
+		authorizeUrl.searchParams.set("response_type", "code");
+		authorizeUrl.searchParams.set("redirect_uri", redirectUri);
+		authorizeUrl.searchParams.set("scope", "openid");
+		authorizeUrl.searchParams.set("code_challenge", PKCE_CHALLENGE);
+		authorizeUrl.searchParams.set("code_challenge_method", "S256");
+		return auth.handler(new Request(authorizeUrl, { headers }));
 	}
 
 	it("refuses a post-logout redirect URI the refreshed document removed", async () => {
@@ -304,10 +318,10 @@ describe("CIMD - refresh stores what the current document lists", async () => {
 
 	it("writes the same values when the refreshed document still lists every field", async () => {
 		const clientId = "https://full-client.example.com/client-metadata.json";
-		documents.set(
-			clientId,
-			fullDocument(clientId, await generateSigningKey("full-client-key")),
-		);
+		documents.set(clientId, {
+			...fullDocument(clientId, await generateSigningKey("full-client-key")),
+			require_pushed_authorization_requests: false,
+		});
 		await resolveClient(clientId);
 		const before = await readClient(clientId);
 		const fetchesBefore = documentFetchCount(clientId);
@@ -337,15 +351,41 @@ describe("CIMD - refresh stores what the current document lists", async () => {
 
 	it("clears every document-owned field a refreshed document omits", async () => {
 		const clientId = "https://bare-client.example.com/client-metadata.json";
-		documents.set(
-			clientId,
-			fullDocument(clientId, await generateSigningKey("bare-client-key")),
-		);
+		const redirectUri = "https://bare-client.example.com/callback";
+		const full = {
+			...fullDocument(clientId, await generateSigningKey("bare-client-key")),
+			grant_types: ["authorization_code"],
+			response_types: ["code"],
+			frontchannel_logout_uri:
+				"https://bare-client.example.com/frontchannel-logout",
+			frontchannel_logout_session_required: true,
+			require_pushed_authorization_requests: true,
+		};
+		documents.set(clientId, full);
 		await resolveClient(clientId);
+		const fullClient = await readClient(clientId);
+		expect(fullClient).toMatchObject({
+			frontchannelLogoutUri:
+				"https://bare-client.example.com/frontchannel-logout",
+			frontchannelLogoutSessionRequired: true,
+			requirePushedAuthorizationRequests: true,
+		});
+		const requiredPar = await authorizeClient(clientId, redirectUri);
+		const requiredParLocation = new URL(
+			requiredPar.headers.get("location") ?? "",
+			baseURL,
+		);
+		expect(requiredParLocation.searchParams.get("error")).toBe(
+			"invalid_request",
+		);
+		expect(requiredParLocation.searchParams.get("error_description")).toBe(
+			"pushed authorization request is required",
+		);
 
 		documents.set(clientId, {
 			client_id: clientId,
-			redirect_uris: ["https://bare-client.example.com/callback"],
+			redirect_uris: [redirectUri],
+			grant_types: ["authorization_code"],
 			token_endpoint_auth_method: "none",
 		});
 		await resolveClient(clientId);
@@ -362,11 +402,21 @@ describe("CIMD - refresh stores what the current document lists", async () => {
 			"jwks",
 			"jwksUri",
 			"dpopBoundAccessTokens",
+			"frontchannelLogoutUri",
+			"frontchannelLogoutSessionRequired",
+			"requirePushedAuthorizationRequests",
 		] as const) {
 			expect(refreshed?.[field] ?? null, field).toBeNull();
 		}
 		expect(refreshed?.contacts).toEqual([]);
 		expect(refreshed?.postLogoutRedirectUris).toEqual([]);
 		expect(refreshed?.subjectType).toBe("pairwise");
+		const noLongerRequiresPar = await authorizeClient(clientId, redirectUri);
+		const noLongerRequiresParLocation = new URL(
+			noLongerRequiresPar.headers.get("location") ?? "",
+			baseURL,
+		);
+		expect(noLongerRequiresParLocation.searchParams.get("error")).toBeNull();
+		expect(noLongerRequiresParLocation.pathname).toBe("/consent");
 	});
 });

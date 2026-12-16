@@ -7,25 +7,31 @@ import type {
 	SchemaClient,
 	Scope,
 } from "@better-auth/oauth-provider";
+import { getExtensionClientMetadataFields } from "@better-auth/oauth-provider/internal";
 import { toExpJWT } from "better-auth/plugins";
 import { APIError } from "better-call";
 import type { MetadataDocumentResponseCacheHeaders } from "./client-store";
 import {
+	assertClientIdUrlFetchable,
 	FETCH_TIMEOUT_MS,
 	fetchClientMetadataDocument,
+	isClientCurrentWithMetadata,
 	isMetadataFetchCapacityRefusal,
 	isMetadataTransportError,
 	isTransientMetadataFetchFailure,
 	persistMetadataDocumentClient,
 } from "./client-store";
-import type { CimdOptions } from "./types";
+import type {
+	CimdMetadataResolution,
+	CimdMetadataResolver,
+	CimdMetadataResolverOptions,
+	CimdOptions,
+} from "./types";
 import { isCimdClientIdUrlCandidate } from "./validate-metadata-document";
 
 const FETCH_BUDGET_WINDOW_MS = 60_000;
 // A request that joins a fetch stops waiting for it after twice the fetch
-// timeout. The request that started the fetch enforces that timeout on the
-// network fetch only, so a URL policy callback that runs longer than the wait
-// counts as a stuck fetch.
+// timeout, even if the transport never settles.
 const JOINED_FETCH_WAIT_MS = FETCH_TIMEOUT_MS * 2;
 // A fetch holds its concurrency permit on a lease of the same length. Only the
 // fetch's own request or a request for the same client can otherwise return
@@ -54,7 +60,7 @@ type CimdResolver = (
 ) => Promise<SchemaClient<Scope[]> | null>;
 
 interface CimdMetadataCacheEntry {
-	fetchMark: number;
+	savedBy?: WeakSet<object>;
 	metadata: OAuthClientMetadata;
 	expiresAt: number;
 	etag?: string;
@@ -69,7 +75,7 @@ interface CimdMetadataCacheEntry {
 }
 
 interface FetchedMetadata {
-	fetchMark: number;
+	savedBy?: WeakSet<object>;
 	metadata: OAuthClientMetadata;
 	nextEntry: CimdMetadataCacheEntry | null;
 }
@@ -139,7 +145,7 @@ function describeFetchFailure(error: unknown): string {
  * Validate `metadataStaleIfError` and return it in milliseconds, or `null`
  * when it is unset.
  */
-export function resolveMetadataStaleIfErrorMs(
+function resolveMetadataStaleIfErrorMs(
 	value: number | string | undefined,
 ): number | null {
 	if (value === undefined) return null;
@@ -199,7 +205,7 @@ function requirePositiveInteger(value: number, optionName: string): number {
 }
 
 function resolveMetadataFetchPolicy(
-	options: CimdOptions,
+	options: CimdMetadataResolverOptions,
 ): ResolvedMetadataFetchPolicy {
 	const policy = options.metadataFetchPolicy;
 	return {
@@ -374,7 +380,6 @@ function createCacheEntry(
 	cacheHeaders: MetadataDocumentResponseCacheHeaders,
 	metadataRevalidationInterval: number | string,
 	nowMs: number,
-	fetchMark: number,
 ): CimdMetadataCacheEntry | null {
 	const freshness = computeExpiresAt(
 		cacheHeaders,
@@ -383,7 +388,6 @@ function createCacheEntry(
 	);
 	if (!freshness.cacheable) return null;
 	return {
-		fetchMark,
 		metadata,
 		expiresAt: freshness.expiresAt,
 		etag: cacheHeaders.etag,
@@ -393,13 +397,25 @@ function createCacheEntry(
 	};
 }
 
-/**
- * Build the resolver for one plugin-owned CIMD metadata cache.
- *
- * The cache lives in this closure, so separate `cimd()` plugin instances never
- * share trust state or conditional validators.
- */
-export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
+interface DiscoveryRequest {
+	options: CimdOptions;
+	existingClient: SchemaClient<Scope[]> | null;
+}
+
+function getProviderOptions(ctx: GenericEndpointContext) {
+	const provider = ctx.context.getPlugin("oauth-provider");
+	if (!provider) {
+		throw new BetterAuthError(
+			"cimd discovery invoked without the oauth-provider plugin installed",
+		);
+	}
+	return provider.options as OAuthOptions<Scope[]>;
+}
+
+function createResolverState(
+	cimdOptions: CimdMetadataResolverOptions,
+	shared = false,
+) {
 	const metadataRevalidationInterval =
 		cimdOptions.metadataRevalidationInterval ?? "60m";
 	const maxCacheEntries = cimdOptions.maxCacheEntries ?? 1_000;
@@ -423,11 +439,7 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 	// stale serving.
 	const terminalFailures = new Map<
 		string,
-		{
-			failedAtMs: number;
-			/** Only another save of the same validation in the same store can clear a rejected save. */
-			rejectedSave?: { fetchMark: number; adapter: WeakSet<object> };
-		}
+		{ failedAtMs: number; savedBy?: WeakSet<object> }
 	>();
 	let terminalFailureEvictedAtMs = Number.NEGATIVE_INFINITY;
 	const inFlightMetadataByClientId = new Map<string, InFlightMetadataFetch>();
@@ -487,27 +499,18 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 		});
 	};
 
-	// Callers record only for a servable stored client, so unknown client IDs
-	// cannot fill the records.
+	// A shared resolver cannot see every database's stored row. A rejected
+	// document blocks every store. A rejected save permits fallback only in
+	// stores that successfully saved that same validation.
 	const recordTerminalFailure = (
 		clientId: string,
-		save?: { adapter: object; fetchMark: number },
+		savedBy?: WeakSet<object>,
 	) => {
 		if (staleIfErrorMs === null) return;
-		const previous = terminalFailures.get(clientId);
-		if (previous) {
-			// A later terminal response or an independent refusal still applies
-			// when a previously rejected save subsequently succeeds.
-			if (
-				!save ||
-				previous.rejectedSave?.fetchMark !== save.fetchMark ||
-				!previous.rejectedSave.adapter.has(save.adapter)
-			) {
-				previous.rejectedSave = undefined;
-			}
-			return;
-		}
 		const nowMs = Date.now();
+		const previous = terminalFailures.get(clientId);
+		if (previous && previous.savedBy !== savedBy) savedBy = undefined;
+		terminalFailures.delete(clientId);
 		if (terminalFailures.size >= maxCacheEntries) {
 			for (const [candidateClientId, { failedAtMs }] of terminalFailures) {
 				if (nowMs - failedAtMs <= staleIfErrorMs) break;
@@ -520,12 +523,7 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 			terminalFailures.delete(oldestClientId);
 			terminalFailureEvictedAtMs = nowMs;
 		}
-		terminalFailures.set(clientId, {
-			failedAtMs: nowMs,
-			rejectedSave: save
-				? { fetchMark: save.fetchMark, adapter: new WeakSet([save.adapter]) }
-				: undefined,
-		});
+		terminalFailures.set(clientId, { failedAtMs: nowMs, savedBy });
 	};
 
 	const ensureClientFetchStateCapacity = (clientId: string, nowMs: number) => {
@@ -750,6 +748,7 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 		ctx: GenericEndpointContext,
 		clientId: string,
 		cachedEntry: CimdMetadataCacheEntry | undefined,
+		extensionFields: ReadonlySet<string>,
 	): Promise<FetchedMetadata | undefined> => {
 		const startedAtMs = Date.now();
 		const previousFetchStartAtMs = lastFetchStartAtMsByClientId.get(clientId);
@@ -774,6 +773,7 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 							lastModified: cachedEntry.lastModified,
 						}
 					: undefined,
+				extensionFields,
 			);
 
 			if (fetched.status === "not-modified" && !cachedEntry) {
@@ -798,8 +798,10 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 				cacheHeaders,
 				metadataRevalidationInterval,
 				Date.now(),
-				startMark,
 			);
+			const savedBy =
+				staleIfErrorMs !== null ? new WeakSet<object>() : undefined;
+			if (nextEntry && savedBy) nextEntry.savedBy = savedBy;
 			// A retired fetch leaves the cache and pacing to the fetch that replaced
 			// it. When the lease retired it and no fetch for the client started
 			// since, its document is the newest there is, so it is used instead of
@@ -825,7 +827,7 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 				lastFetchStartAtMsByClientId.delete(clientId);
 				recordFetchSuccess(clientId);
 			}
-			return { metadata, nextEntry, fetchMark: startMark };
+			return { metadata, nextEntry, savedBy };
 		})();
 		const inFlight: InFlightMetadataFetch = {
 			fetched: metadataFetch,
@@ -873,18 +875,26 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 		}
 	};
 
-	return async (ctx, clientId, existingClient) => {
+	function resolve(
+		ctx: GenericEndpointContext,
+		clientId: string,
+	): Promise<CimdMetadataResolution | null>;
+	function resolve(
+		ctx: GenericEndpointContext,
+		clientId: string,
+		request: DiscoveryRequest,
+	): Promise<SchemaClient<Scope[]> | null>;
+	async function resolve(
+		ctx: GenericEndpointContext,
+		clientId: string,
+		request?: DiscoveryRequest,
+	) {
 		if (!isCimdClientIdUrlCandidate(clientId)) {
 			return null;
 		}
 
-		const provider = ctx.context.getPlugin("oauth-provider");
-		if (!provider) {
-			throw new BetterAuthError(
-				"cimd discovery invoked without the oauth-provider plugin installed",
-			);
-		}
-		const oauthOptions = provider.options as OAuthOptions<Scope[]>;
+		const oauthOptions = getProviderOptions(ctx);
+		const existingClient = request?.existingClient;
 
 		// Each request saves the fetched document with its own context, and no
 		// request waits for another request's save. A request that ends mid-save
@@ -896,45 +906,55 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 		const markSaved = (entry: CimdMetadataCacheEntry | null) => {
 			if (entry) entry.saved = true;
 			const current = metadataCache.get(clientId);
-			if (current && current !== entry) current.saved = false;
+			if (current && current !== entry) {
+				current.saved = false;
+				current.savedBy?.delete(ctx.context.adapter);
+			}
 		};
 
-		const persistFetchedMetadata = async ({
-			metadata,
-			nextEntry,
-			fetchMark,
-		}: FetchedMetadata) => {
-			const adapter = ctx.context.adapter;
+		const resolveDocument = async (
+			{ metadata, nextEntry, savedBy }: FetchedMetadata,
+			fromCache: boolean,
+		) => {
+			if (!request) return { metadata: structuredClone(metadata), fromCache };
+			if (
+				fromCache &&
+				existingClient &&
+				(shared
+					? isClientCurrentWithMetadata(existingClient, metadata, oauthOptions)
+					: nextEntry?.saved)
+			)
+				return existingClient;
 			try {
 				const storedClient = await persistMetadataDocumentClient(
 					ctx,
 					clientId,
-					metadata,
-					cimdOptions,
+					shared ? structuredClone(metadata) : metadata,
+					request.options,
 					oauthOptions,
 					existingClient ?? undefined,
 				);
 				markSaved(nextEntry);
-				const rejectedSave = terminalFailures.get(clientId)?.rejectedSave;
-				if (
-					rejectedSave?.fetchMark === fetchMark &&
-					rejectedSave.adapter.has(adapter)
-				) {
-					terminalFailures.delete(clientId);
-				}
+				const accepted = terminalFailures.get(clientId)?.savedBy;
+				if (accepted !== savedBy) accepted?.delete(ctx.context.adapter);
+				savedBy?.add(ctx.context.adapter);
 				return storedClient;
 			} catch (error) {
-				if (nextEntry && metadataCache.get(clientId) === nextEntry) {
-					metadataCache.delete(clientId);
+				if (!shared) {
+					if (nextEntry && metadataCache.get(clientId) === nextEntry)
+						metadataCache.delete(clientId);
+					recordFailedFetch(clientId);
 				}
-				recordFailedFetch(clientId);
 				// A storage failure says nothing about the document.
 				if (
 					isAPIError(error) &&
 					error.status === "BAD_REQUEST" &&
-					(terminalFailures.has(clientId) || storedClientWithinStaleBound())
+					(shared ||
+						terminalFailures.has(clientId) ||
+						storedClientWithinStaleBound())
 				) {
-					recordTerminalFailure(clientId, { adapter, fetchMark });
+					savedBy?.delete(ctx.context.adapter);
+					recordTerminalFailure(clientId, savedBy);
 				}
 				throw error;
 			}
@@ -942,10 +962,11 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 
 		// Only the stored row stands in, never an instance's cached document.
 		const storedClientWithinStaleBound = () => {
+			const terminal = terminalFailures.get(clientId);
 			if (
 				!existingClient?.updatedAt ||
 				staleIfErrorMs === null ||
-				terminalFailures.has(clientId)
+				(terminal && !terminal.savedBy?.has(ctx.context.adapter))
 			) {
 				return null;
 			}
@@ -965,24 +986,39 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 			return storedClient;
 		};
 
-		// A request resolves again only after a fetch it waited on was retired. A
-		// fresh cache entry found then came from a later fetch, so the stored
-		// client the request started with can be older than it.
-		let resolvingAgain = false;
+		// A document cached while the policy ran or a retired fetch was pending
+		// can be newer than the stored client this request started with.
+		let checkedUrl = false;
 		while (true) {
 			const cachedEntry = readCacheEntry(clientId);
 			if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
-				if (existingClient && cachedEntry.saved && !resolvingAgain) {
-					return existingClient;
+				return resolveDocument(
+					{
+						metadata: cachedEntry.metadata,
+						nextEntry: cachedEntry,
+						savedBy: cachedEntry.savedBy,
+					},
+					!checkedUrl,
+				);
+			}
+
+			if (!checkedUrl) {
+				// Policy may depend on this request. Check it before joining another
+				// fetch, spending a permit, or serving a stored client during an outage.
+				try {
+					await assertClientIdUrlFetchable(ctx, clientId, cimdOptions);
+				} catch (error) {
+					recordFetchFailure(clientId, error);
+					if (
+						shared ||
+						terminalFailures.has(clientId) ||
+						storedClientWithinStaleBound()
+					)
+						recordTerminalFailure(clientId);
+					throw error;
 				}
-				// The stored client can be missing or older than this entry. Later
-				// cache hits return it once the entry is saved, so a failed save must
-				// not leave this entry behind.
-				return persistFetchedMetadata({
-					metadata: cachedEntry.metadata,
-					nextEntry: cachedEntry,
-					fetchMark: cachedEntry.fetchMark,
-				});
+				checkedUrl = true;
+				continue;
 			}
 
 			const transientFailure = transientFailureByClientId.get(clientId);
@@ -1002,7 +1038,12 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 			try {
 				fetched = sharedFetch
 					? await joinFetch(clientId, sharedFetch)
-					: await startFetch(ctx, clientId, cachedEntry);
+					: await startFetch(
+							ctx,
+							clientId,
+							cachedEntry,
+							getExtensionClientMetadataFields(oauthOptions),
+						);
 			} catch (error) {
 				const storedClient = storedClientWithinStaleBound();
 				if (storedClient && isTransientMetadataFetchFailure(error)) {
@@ -1010,7 +1051,7 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 					return serveStoredClient(storedClient, describeFetchFailure(error));
 				}
 				if (
-					(storedClient || terminalFailures.has(clientId)) &&
+					(shared || storedClient || terminalFailures.has(clientId)) &&
 					!isTransientMetadataFetchFailure(error) &&
 					!isMetadataFetchRefusal(error) &&
 					!isMetadataFetchCapacityRefusal(error) &&
@@ -1035,8 +1076,117 @@ export function createCimdResolver(cimdOptions: CimdOptions): CimdResolver {
 			// fetch's document can be older than its replacement's, and saving it
 			// would put the stored client behind a fresh cache entry that later
 			// requests trust, so this request resolves again instead.
-			if (fetched) return persistFetchedMetadata(fetched);
-			resolvingAgain = true;
+			if (fetched) return resolveDocument(fetched, false);
 		}
+	}
+	return {
+		resolve,
+		jwksStaleIfError:
+			staleIfErrorMs === null ? undefined : staleIfErrorMs / 1000,
+	};
+}
+
+const resolverState = Symbol.for("@better-auth/cimd/metadata-resolver-state");
+type SharedResolver = CimdMetadataResolver & {
+	[resolverState]?: ReturnType<typeof createResolverState>;
+};
+
+/**
+ * Build a resolver that fetches, validates, and caches Client ID Metadata
+ * Documents, and saves nothing.
+ *
+ * The cache, fetch budgets, and in-flight fetches live in this closure. Pass
+ * the result to `cimd({ metadataResolver })` to share them between discoveries
+ * that are created per request, as a runtime whose database handle belongs to
+ * one request needs. Without it, each plugin instance owns its own resolver, so
+ * separate `cimd()` instances never share trust state or conditional validators.
+ *
+ * Concurrent requests for one client share a single fetch. The document each
+ * request receives is its own copy, and the caller saves it with that
+ * request's context. A request waits at most 10 seconds for each fetch it
+ * joins and then fetches for itself, so a request that the runtime ended
+ * cannot stall the others.
+ *
+ * The resolver carries `fetchClientMetadataResource`, and a discovery that uses
+ * it fetches discovery-owned resources such as `jwks_uri` with that transport.
+ */
+export function createCimdMetadataResolver(
+	options: CimdMetadataResolverOptions,
+): CimdMetadataResolver {
+	const state = createResolverState(options, true);
+	return Object.assign(
+		(ctx: GenericEndpointContext, clientId: string) =>
+			state.resolve(ctx, clientId),
+		{
+			fetchClientMetadataResource: options.fetchClientMetadataResource,
+			[resolverState]: state,
+		},
+	);
+}
+
+const METADATA_RESOLVER_OPTION_NAMES = [
+	"fetchClientMetadataResource",
+	"isMetadataDocumentUrlAllowed",
+	"maxCacheEntries",
+	"metadataFetchPolicy",
+	"metadataProfile",
+	"metadataRevalidationInterval",
+	"metadataStaleIfError",
+	"originBoundFields",
+] as const satisfies readonly (keyof CimdMetadataResolverOptions)[];
+
+export function createCimdResolver(options: CimdOptions): {
+	resolve: CimdResolver;
+	jwksStaleIfError?: number;
+} {
+	const shared: SharedResolver | undefined = options.metadataResolver;
+	if (shared) {
+		const misplaced = METADATA_RESOLVER_OPTION_NAMES.filter(
+			(name) => options[name] !== undefined,
+		);
+		if (misplaced.length)
+			throw new BetterAuthError(
+				`cimd ${misplaced.join(", ")} cannot be set together with metadataResolver. Pass them to createCimdMetadataResolver instead.`,
+			);
+		if (typeof shared.fetchClientMetadataResource !== "function")
+			throw new BetterAuthError(
+				"cimd metadataResolver has no fetchClientMetadataResource. Create it with createCimdMetadataResolver.",
+			);
+	}
+	const state = options.metadataResolver
+		? shared?.[resolverState]
+		: createResolverState(options);
+	if (state) {
+		return {
+			resolve: (ctx, clientId, existingClient) =>
+				state.resolve(ctx, clientId, { options, existingClient }),
+			jwksStaleIfError: state.jwksStaleIfError,
+		};
+	}
+	const resolveMetadata = options.metadataResolver!;
+	return {
+		async resolve(ctx, clientId, existingClient) {
+			const result = await resolveMetadata(ctx, clientId);
+			if (!result) return null;
+			const oauthOptions = getProviderOptions(ctx);
+			if (
+				result.fromCache &&
+				existingClient &&
+				isClientCurrentWithMetadata(
+					existingClient,
+					result.metadata,
+					oauthOptions,
+				)
+			)
+				return existingClient;
+			return persistMetadataDocumentClient(
+				ctx,
+				clientId,
+				result.metadata,
+				options,
+				oauthOptions,
+				existingClient ?? undefined,
+			);
+		},
 	};
 }

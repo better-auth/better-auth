@@ -15,23 +15,23 @@ export interface NaverProfile {
 		/** Unique Naver user identifier */
 		id: string;
 		/** User nickname */
-		nickname: string;
+		nickname?: string;
 		/** User real name */
-		name: string;
+		name?: string;
 		/** User email address */
-		email: string;
+		email?: string;
 		/** Gender (F: female, M: male, U: unknown) */
-		gender: string;
+		gender?: string;
 		/** Age range */
-		age: string;
+		age?: string;
 		/** Birthday (MM-DD format) */
-		birthday: string;
+		birthday?: string;
 		/** Birth year */
-		birthyear: string;
+		birthyear?: string;
 		/** Profile image URL */
-		profile_image: string;
+		profile_image?: string;
 		/** Mobile phone number */
-		mobile: string;
+		mobile?: string;
 	};
 }
 
@@ -64,7 +64,7 @@ export const naver = (options: NaverOptions) => {
 				code,
 				redirectURI,
 				options,
-				tokenEndpoint,
+				tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 			});
 		},
 		refreshAccessToken: options.refreshAccessToken
@@ -77,7 +77,7 @@ export const naver = (options: NaverOptions) => {
 							clientKey: options.clientKey,
 							clientSecret: options.clientSecret,
 						},
-						tokenEndpoint,
+						tokenEndpoint: options.tokenEndpoint ?? tokenEndpoint,
 					});
 				},
 		async getUserInfo(token) {
@@ -85,7 +85,7 @@ export const naver = (options: NaverOptions) => {
 				return options.getUserInfo(token);
 			}
 			const { data: profile, error } = await betterFetch<NaverProfile>(
-				"https://openapi.naver.com/v1/nid/me",
+				options.userInfoEndpoint ?? "https://openapi.naver.com/v1/nid/me",
 				{
 					headers: {
 						Authorization: `Bearer ${token.accessToken}`,

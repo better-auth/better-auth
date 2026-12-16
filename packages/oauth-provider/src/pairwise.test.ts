@@ -1,5 +1,5 @@
 import { createAuthClient } from "better-auth/client";
-import { generateRandomString } from "better-auth/crypto";
+import { generateRandomString, symmetricEncrypt } from "better-auth/crypto";
 import {
 	authorizationCodeRequest,
 	createAuthorizationURL,
@@ -11,12 +11,16 @@ import { decodeJwt } from "jose";
 import { beforeAll, describe, expect, it } from "vitest";
 import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
+import { getOAuthProviderApi } from "./token";
+import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import type { OAuthClient } from "./types/oauth";
+import { resolveSubjectIdentifier } from "./utils";
 
 describe("pairwise subject identifiers", async () => {
 	const authServerBaseUrl = "http://localhost:3000";
-	const rpBaseUrl = "http://localhost:5000";
-	const rpBaseUrl2 = "http://localhost:6000";
+	// HTTPS hosts share a pairwise sector; loopback clients each get their own.
+	const rpBaseUrl = "https://rp-a.example.com";
+	const rpBaseUrl2 = "https://rp-b.example.com";
 	const validResource = "https://myapi.example.com";
 
 	const { auth, signInWithTestUser, customFetchImpl } = await getTestInstance({
@@ -222,7 +226,7 @@ describe("pairwise subject identifiers", async () => {
 		const idTokenA = decodeJwt(tokensA.data!.id_token!);
 		const idTokenSameHost = decodeJwt(tokensSameHost.data!.id_token!);
 
-		// Same host (localhost) → same sector → same pairwise sub
+		// Same HTTPS host → same sector → same pairwise sub
 		expect(idTokenA.sub).toBe(idTokenSameHost.sub);
 	});
 
@@ -487,6 +491,112 @@ describe("pairwise DCR validation", async () => {
 });
 
 /**
+ * @see https://github.com/better-auth/better-auth/issues/11649
+ */
+describe("stored pairwise sector", async () => {
+	const opts: OAuthOptions<Scope[]> = {
+		loginPage: "/login",
+		consentPage: "/consent",
+		pairwiseSecret: "test-pairwise-secret-key-32chars!!",
+	};
+	const { auth, signInWithTestUser } = await getTestInstance({
+		baseURL: "http://localhost:3000",
+		plugins: [jwt(), oauthProvider(opts)],
+	});
+	const { headers, user } = await signInWithTestUser();
+	const adapter = (await auth.$context).adapter;
+
+	const storedClient = async (clientId: string) => {
+		const client = await adapter.findOne<SchemaClient<Scope[]>>({
+			model: "oauthClient",
+			where: [{ field: "clientId", value: clientId }],
+		});
+		if (!client) throw new Error(`client ${clientId} not found`);
+		return client;
+	};
+	const sub = async (clientId: string) =>
+		resolveSubjectIdentifier("user-1", await storedClient(clientId), opts);
+	const createPairwise = async (
+		redirectUris: string[],
+		applicationType: "web" | "native" = "native",
+	) => {
+		const client = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: redirectUris,
+				application_type: applicationType,
+				subject_type: "pairwise",
+			},
+		});
+		return client.client_id;
+	};
+	const insertLegacyClient = async (clientId: string, redirectUri: string) => {
+		await adapter.create({
+			model: "oauthClient",
+			data: {
+				clientId,
+				redirectUris: [redirectUri],
+				subjectType: "pairwise",
+				userId: user.id,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+	};
+	const updateRedirectUris = (clientId: string, redirectUris: string[]) =>
+		auth.api.adminUpdateOAuthClient({
+			headers,
+			body: { client_id: clientId, update: { redirect_uris: redirectUris } },
+		});
+	const sectorOf = async (clientId: string) =>
+		(await storedClient(clientId)).sectorIdentifier ?? null;
+
+	it.each([
+		["authority-free", "com.example.app:/callback", "com.other.app:/callback"],
+		[
+			"same-port loopback",
+			"http://localhost:8787/callback",
+			"http://localhost:8787/callback",
+		],
+	])(
+		"gives new %s native clients a sector of their own",
+		async (_, uriA, uriB) => {
+			const a = await createPairwise([uriA]);
+			const b = await createPairwise([uriB]);
+			expect(await sub(a)).not.toBe(await sub(b));
+		},
+	);
+
+	it("keeps a shared sector for new HTTPS clients on the same host", async () => {
+		const a = await createPairwise(["https://rp.example.com/a"], "web");
+		const b = await createPairwise(["https://rp.example.com/b"], "web");
+		expect(await sectorOf(a)).toBe("rp.example.com");
+		expect(await sub(a)).toBe(await sub(b));
+	});
+
+	it("keeps the host-derived sector for clients stored without one", async () => {
+		await insertLegacyClient("legacy-a", "com.example.app:/callback");
+		await insertLegacyClient("legacy-b", "com.other.app:/callback");
+		expect(await sectorOf("legacy-a")).toBeNull();
+		expect(await sub("legacy-a")).toBe(await sub("legacy-b"));
+	});
+
+	it("recomputes the sector when redirect URIs move to another HTTPS host", async () => {
+		const clientId = await createPairwise(["https://rp.example.com/cb"], "web");
+		await updateRedirectUris(clientId, ["https://other.example.com/cb"]);
+		expect(await sectorOf(clientId)).toBe("other.example.com");
+	});
+
+	it("does not assign a sector to a client stored without one when it is updated", async () => {
+		await insertLegacyClient("legacy-update", "https://legacy.example.com/cb");
+		await updateRedirectUris("legacy-update", [
+			"https://legacy.example.com/other",
+		]);
+		expect(await sectorOf("legacy-update")).toBeNull();
+	});
+});
+
+/**
  * A custom URI scheme is not bound to the host in its authority, so that host
  * cannot identify a pairwise sector.
  *
@@ -623,6 +733,242 @@ describe("pairwise metadata", async () => {
 });
 
 /**
+ * @see https://github.com/better-auth/better-auth/issues/10892
+ */
+describe("pairwise sub in JWT access tokens", async () => {
+	const authServerBaseUrl = "http://localhost:3000";
+	const resource = "https://api.example.com";
+	const redirectUri = "https://rp-a.example.com/callback";
+	const userInfoAudience = `${authServerBaseUrl}/api/auth/oauth2/userinfo`;
+
+	const { auth, client, signInWithTestUser } = await getTestInstance(
+		{
+			baseURL: authServerBaseUrl,
+			plugins: [
+				jwt({ jwt: { issuer: authServerBaseUrl } }),
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+					pairwiseSecret: "test-pairwise-secret-key-32chars!!",
+					accessTokenSubject: "pairwise",
+					scopes: ["openid", "profile", "email", "offline_access", "read"],
+					// Lets the test admin grant a client_credentials scope.
+					clientPrivileges: () => true,
+					resources: [resource],
+					enforcePerClientResources: false,
+					// A plugin claim cannot replace the internal subject claim.
+					customAccessTokenClaims: () => ({ ba_sub: "forged" }),
+				}),
+			],
+		},
+		{ clientOptions: { plugins: [oauthProviderClient()] } },
+	);
+	const { headers, user } = await signInWithTestUser();
+
+	const createClient = (subjectType?: "pairwise") =>
+		auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: [redirectUri],
+				token_endpoint_auth_method: "client_secret_post",
+				grant_types: [
+					"authorization_code",
+					"refresh_token",
+					"client_credentials",
+				],
+				scope: "openid profile email offline_access read",
+				client_credentials_scopes: ["read"],
+				skip_consent: true,
+				...(subjectType ? { subject_type: subjectType } : {}),
+			},
+		});
+	let pairwiseClient: OAuthClient;
+	let publicClient: OAuthClient;
+	beforeAll(async () => {
+		pairwiseClient = await createClient("pairwise");
+		publicClient = await createClient();
+	});
+
+	const postForm = <T>(path: string, body: Record<string, string>) =>
+		client.$fetch<T>(path, {
+			method: "POST",
+			body: new URLSearchParams(body),
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+		});
+
+	async function getTokens(oauthClient: OAuthClient) {
+		const codeVerifier = generateRandomString(32);
+		const url = await createAuthorizationURL({
+			id: "test",
+			options: {
+				clientId: oauthClient.client_id,
+				clientSecret: oauthClient.client_secret!,
+				redirectURI: redirectUri,
+			},
+			redirectURI: "",
+			authorizationEndpoint: `${authServerBaseUrl}/api/auth/oauth2/authorize`,
+			state: "test-state",
+			scopes: ["openid", "profile", "email", "offline_access"],
+			codeVerifier,
+		});
+		let location = "";
+		await client.$fetch(url.toString(), {
+			headers,
+			onError(context) {
+				location = context.response.headers.get("Location") ?? "";
+			},
+		});
+		const { data } = await postForm<{
+			access_token: string;
+			id_token: string;
+			refresh_token: string;
+		}>("/oauth2/token", {
+			grant_type: "authorization_code",
+			code: new URL(location).searchParams.get("code")!,
+			code_verifier: codeVerifier,
+			redirect_uri: redirectUri,
+			client_id: oauthClient.client_id,
+			client_secret: oauthClient.client_secret!,
+			resource,
+		});
+		return data!;
+	}
+
+	const userInfo = (accessToken: string) =>
+		client.$fetch<{ sub?: string; email?: string }>("/oauth2/userinfo", {
+			headers: { authorization: `Bearer ${accessToken}` },
+		});
+
+	it("uses the ID token's pairwise sub and leaves the user ID out of the token", async () => {
+		const tokens = await getTokens(pairwiseClient);
+		const accessToken = decodeJwt(tokens.access_token);
+		expect(accessToken.aud).toEqual([resource, userInfoAudience]);
+		expect(accessToken.sub).toBe(decodeJwt(tokens.id_token).sub);
+		expect(accessToken.sub).not.toBe(user.id);
+		expect(JSON.stringify(accessToken)).not.toContain(user.id);
+		expect(accessToken.ba_sub).not.toBe("forged");
+	});
+
+	it("still resolves the user at UserInfo and introspection", async () => {
+		const tokens = await getTokens(pairwiseClient);
+		const pairwiseSub = decodeJwt(tokens.id_token).sub;
+
+		const info = await userInfo(tokens.access_token);
+		expect(info.error).toBeNull();
+		expect(info.data).toMatchObject({ sub: pairwiseSub, email: user.email });
+
+		const { data: introspection } = await postForm<Record<string, unknown>>(
+			"/oauth2/introspect",
+			{
+				token: tokens.access_token,
+				client_id: pairwiseClient.client_id,
+				client_secret: pairwiseClient.client_secret!,
+			},
+		);
+		expect(introspection).toMatchObject({ active: true, sub: pairwiseSub });
+		expect(introspection).not.toHaveProperty("ba_sub");
+	});
+
+	it("treats a token whose ba_sub does not decrypt as inactive", async () => {
+		const tokens = await getTokens(pairwiseClient);
+		// The claim has its own key, so the Better Auth secret cannot open it.
+		const ba_sub = await symmetricEncrypt({
+			key: (await auth.$context).secretConfig,
+			data: JSON.stringify({ sub: user.id }),
+		});
+		const { token } = await auth.api.signJWT({
+			body: { payload: { ...decodeJwt(tokens.access_token), ba_sub } },
+		});
+		expect((await userInfo(token)).error?.status).toBe(401);
+		const { data: introspection } = await postForm<Record<string, unknown>>(
+			"/oauth2/introspect",
+			{
+				token,
+				client_id: pairwiseClient.client_id,
+				client_secret: pairwiseClient.client_secret!,
+			},
+		);
+		expect(introspection).toEqual({ active: false });
+	});
+
+	it("keeps the pairwise sub on refreshed access tokens", async () => {
+		const tokens = await getTokens(pairwiseClient);
+		const { data: refreshed } = await postForm<{ access_token: string }>(
+			"/oauth2/token",
+			{
+				grant_type: "refresh_token",
+				refresh_token: tokens.refresh_token,
+				client_id: pairwiseClient.client_id,
+				client_secret: pairwiseClient.client_secret!,
+				resource,
+			},
+		);
+		const pairwiseSub = decodeJwt(tokens.id_token).sub;
+		expect(decodeJwt(refreshed!.access_token).sub).toBe(pairwiseSub);
+	});
+
+	it("keeps the user ID for public clients and the client ID without a user", async () => {
+		const tokens = await getTokens(publicClient);
+		expect(decodeJwt(tokens.access_token).sub).toBe(user.id);
+		expect(decodeJwt(tokens.access_token)).not.toHaveProperty("ba_sub");
+
+		const { data, error } = await postForm<{ access_token: string }>(
+			"/oauth2/token",
+			{
+				grant_type: "client_credentials",
+				scope: "read",
+				client_id: pairwiseClient.client_id,
+				client_secret: pairwiseClient.client_secret!,
+				resource,
+			},
+		);
+		expect(error).toBeNull();
+		expect(decodeJwt(data!.access_token).sub).toBe(pairwiseClient.client_id);
+	});
+
+	it("requires pairwiseSecret", () => {
+		expect(() =>
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				accessTokenSubject: "pairwise",
+			}),
+		).toThrow("accessTokenSubject");
+	});
+});
+
+describe("resolveSubject provider API", () => {
+	const opts = {
+		pairwiseSecret: "test-pairwise-secret-key-32chars!!",
+	} as OAuthOptions<Scope[]>;
+	const api = getOAuthProviderApi(
+		{} as Parameters<typeof getOAuthProviderApi>[0],
+		opts,
+	);
+	const client = (subjectType?: "pairwise") =>
+		({
+			clientId: "client",
+			redirectUris: ["https://rp.example.com/callback"],
+			sectorIdentifier: "rp.example.com",
+			subjectType,
+		}) as SchemaClient<Scope[]>;
+
+	it("returns the sub a client sees in ID tokens", async () => {
+		const pairwiseSub = await api.resolveSubject({
+			userId: "user-1",
+			client: client("pairwise"),
+		});
+		expect(pairwiseSub).not.toBe("user-1");
+		expect(pairwiseSub).toBe(
+			await resolveSubjectIdentifier("user-1", client("pairwise"), opts),
+		);
+		await expect(
+			api.resolveSubject({ userId: "user-1", client: client() }),
+		).resolves.toBe("user-1");
+	});
+});
+
+/**
  * @see https://www.rfc-editor.org/rfc/rfc9068#section-2.2
  * @see https://www.rfc-editor.org/rfc/rfc7662#section-2.2
  */
@@ -641,6 +987,7 @@ describe("pairwise client credentials introspection", async () => {
 				enforcePerClientResources: false,
 				scopes: ["read:posts"],
 				clientPrivileges: () => true,
+				customAccessTokenClaims: () => ({ may_act: { sub: "permitted-user" } }),
 			}),
 		],
 	});
@@ -680,6 +1027,10 @@ describe("pairwise client credentials introspection", async () => {
 			active: true,
 			sub: machine.client_id,
 			client_id: machine.client_id,
+			may_act: { sub: expect.any(String) },
+		});
+		expect(introspection).not.toMatchObject({
+			may_act: { sub: "permitted-user" },
 		});
 	});
 

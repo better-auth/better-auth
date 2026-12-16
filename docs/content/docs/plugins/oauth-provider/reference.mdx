@@ -43,7 +43,7 @@ Lets `/oauth2/public-client-prelogin` answer before sign-in when the request car
 
     `shouldRedirect` <span className="opacity-70">`(context) => Awaitable<boolean | string>`</span>
 
-    Adds registration steps for a signed-in user. Return `true` to redirect to `page`, a string to redirect to that page, or `false` to continue the flow.
+    Adds registration steps for a signed-in user. Return `true` to redirect to `page`, a string to redirect to that page, or `false` to continue the flow. The context includes `query`, a copy of the validated authorization request.
   </Accordion>
 
   <Accordion title="selectAccount options">
@@ -53,7 +53,7 @@ Lets `/oauth2/public-client-prelogin` answer before sign-in when the request car
 
     `shouldRedirect` <span className="opacity-70">`(context) => Awaitable<boolean>`</span>
 
-    Required. Return `true` when the user still has to pick an account.
+    Required. Return `true` when the user still has to pick an account. The context includes `query`, a copy of the validated authorization request.
   </Accordion>
 
   <Accordion title="postLogin options">
@@ -63,11 +63,11 @@ Lets `/oauth2/public-client-prelogin` answer before sign-in when the request car
 
     `shouldRedirect` <span className="opacity-70">`(context) => Awaitable<boolean>`</span>
 
-    Required. Return `true` while a selection is still needed. The context includes `isContinuation`, which is `true` when the user returns through `/oauth2/continue` with `postLogin: true`. The client chooses to send that request, so validate the session before returning `false`.
+    Required. Return `true` while a selection is still needed. The context includes `query`, a copy of the validated authorization request, and `isContinuation`, which is `true` when the user returns through `/oauth2/continue` with `postLogin: true`. The client chooses to send that request, so validate the session before returning `false`.
 
     `consentReferenceId` <span className="opacity-70">`(context) => Awaitable<string | undefined>`</span>
 
-    Required. The reference that consent is stored under. `undefined` or `""` uses consent given without a reference. Throw here when the requested scopes need a reference and none is set.
+    Required. The reference that consent is stored under. `undefined` or `""` uses consent given without a reference. Throw here when the requested scopes need a reference and none is set. The context includes `query`, a copy of the validated authorization request. Once the user accepts, it also includes `consent`, whose `referenceId` is the `reference_id` the user chose on the consent page. Check that the user may consent for it before returning it. See [Organization from the request or the consent page](/docs/plugins/oauth-provider/sign-in-flow#organization-from-the-request-or-the-consent-page).
   </Accordion>
 </Accordions>
 
@@ -79,7 +79,7 @@ Scopes clients may request. Without `openid`, the provider is OAuth only. Defaul
 
 `requireOpenId` <span className="opacity-70">`boolean`</span>
 
-Requires every request to `/oauth2/authorize` to include the `openid` scope, so the provider only serves OpenID Connect requests there. Once the client and `redirect_uri` have been validated, a request without `openid`, or with no `scope` at all, is redirected to the client's `redirect_uri` with `invalid_scope`. The option does not apply to a device authorization request at `/device/code`. Defaults to `false`, where a request without `openid` is served as plain OAuth and a request with no `scope` falls back to the client's registered `scopes`, or to the provider's `scopes` when the client has none. `openid` must be in `scopes`, or the plugin fails at startup.
+Requires authorization code requests to include the `openid` scope. Once the client and `redirect_uri` have been validated, a request without `openid`, or with no `scope` at all, is redirected to the client's `redirect_uri` with `invalid_scope`. Pushed authorization requests at `/oauth2/par` and calls to `issueAuthorizationCode` return `invalid_scope` directly. Device authorization and CIBA approvals are unaffected. Defaults to `false`, where a request without `openid` is served as plain OAuth and a request with no `scope` falls back to the client's registered `scopes`, or to the provider's `scopes` when the client has none. `openid` must be in `scopes`, or the plugin fails at startup.
 
 `advertisedMetadata` <span className="opacity-70">`{ scopes_supported?, claims_supported?, token_endpoint_auth_methods_supported? }`</span>
 
@@ -97,13 +97,25 @@ Adds ID token claims. Reserved names are stripped. See [ID token claims](/docs/p
 
 Adds UserInfo claims. See [UserInfo](/docs/plugins/oauth-provider/openid-connect#userinfo).
 
+`authenticationContext` <span className="opacity-70">`{ acrValuesSupported, resolve }`</span>
+
+Asserts the `acr` and `amr` ID token claims for each authorization request or interaction request, such as a device code or a [CIBA (Client-Initiated Backchannel Authentication)](/docs/plugins/ciba) request, that the user approves on the provider's pages. `acrValuesSupported` lists the `acr` values the provider may issue, advertised as `acr_values_supported`. It must not be empty or contain an empty string, or the plugin fails at startup. `resolve` returns the `acr` and `amr` the current session established. It is not called for requests without the `openid` scope. Without this option, ID tokens from an approval on the provider's pages carry `acr: "0"` and no `amr`. An ID token from `completeCibaRequest`, or from `issueTokens` in a grant extension, carries the `acr` and `amr` you pass. Without an `acr`, it carries `"0"`. See [Authentication context](/docs/plugins/oauth-provider/openid-connect#authentication-context).
+
+`beforeTokenIssuance` <span className="opacity-70">`(input: OAuthBeforeTokenIssuanceInput) => Awaitable<void>`</span>
+
+Runs once for each token issuance, for every grant, after the grant is validated and before any token is stored. A refresh retry that matches the original client, scopes, resources, and DPoP key within `refreshTokenReuseInterval` returns the earlier response without calling it. A differing retry gets `invalid_grant`. Throw an `APIError` with an OAuth error, usually `invalid_grant`, to refuse the issuance. See [Refuse token issuance](/docs/plugins/oauth-provider/tokens#refuse-token-issuance).
+
 `customTokenResponseFields` <span className="opacity-70">`(info) => Awaitable<Record<string, unknown>>`</span>
 
-Adds fields to the token response body. Standard fields cannot be overridden. See [Custom token response fields](/docs/plugins/oauth-provider/tokens#custom-token-response-fields).
+Adds fields to the token response body. Standard fields cannot be overridden. Runs after `beforeTokenIssuance`. See [Custom token response fields](/docs/plugins/oauth-provider/tokens#custom-token-response-fields).
 
 `pairwiseSecret` <span className="opacity-70">`string`</span>
 
 Enables pairwise `sub` values for clients with `subject_type: "pairwise"`. Must be at least 32 characters. See [Pairwise subject identifiers](/docs/plugins/oauth-provider/openid-connect#pairwise-subject-identifiers).
+
+`accessTokenSubject` <span className="opacity-70">`"user" | "pairwise"`</span>
+
+The `sub` of JWT access tokens issued to a user. It has no effect on opaque access tokens, which the provider issues when the client requests no `resource` or the JWT plugin is disabled. `"user"` uses the user ID for every client. `"pairwise"` uses a pairwise client's ID token `sub` and names users in `act` and `may_act` the same way. So the provider can still find the users, the token carries a `ba_sub` claim that encrypts the user ID and its real `act` and `may_act`. `"pairwise"` requires `pairwiseSecret`, or the plugin fails at startup. Defaults to `"user"`. See [Pairwise `sub` in JWT access tokens](/docs/plugins/oauth-provider/openid-connect#pairwise-sub-in-jwt-access-tokens).
 
 ### Clients and registration
 
@@ -139,13 +151,13 @@ Enables `POST /oauth2/register`. Defaults to `false`. See [Dynamic client regist
 
 Accepts registration requests without a session. Defaults to `false`. Anyone on the internet can then register a client; read [Dynamic client registration](/docs/plugins/oauth-provider/clients#dynamic-client-registration) before you enable it.
 
-`validateInitialAccessToken` <span className="opacity-70">`(context) => Awaitable<{ referenceId? } | false>`</span>
+`validateInitialAccessToken` <span className="opacity-70">`(context) => Awaitable<{ referenceId?, clientCredentialsScopes? } | false>`</span>
 
-Enables registration with an initial access token ([RFC 7591 §3](https://datatracker.ietf.org/doc/html/rfc7591#section-3)).
+Enables registration with an initial access token ([RFC 7591 §3](https://datatracker.ietf.org/doc/html/rfc7591#section-3)). `referenceId` sets the client's owner. `clientCredentialsScopes` sets the client's scope ceiling for `client_credentials` and defaults to `[]`. See [Dynamic client registration](/docs/plugins/oauth-provider/clients#dynamic-client-registration).
 
 `clientRegistrationDefaultScopes` <span className="opacity-70">`string[]`</span>
 
-Scopes stored on every dynamically registered client. Defaults to `scopes`, so registered clients get every scope your server defines. Narrow it when you enable open registration.
+Scopes stored on every dynamically registered client. Defaults to `scopes`, so registered clients get every scope your server defines. Narrow it when you enable open registration. With `requireOpenId: true`, an authorization request that omits `scope` fails with `invalid_scope`. Otherwise, the request gets only the client's scopes that are also in this list. When you leave the option unset, such a request gets every scope the client may request. See [Requests that omit `scope`](/docs/plugins/oauth-provider/tokens#requests-that-omit-scope).
 
 `clientRegistrationAllowedScopes` <span className="opacity-70">`string[]`</span>
 
@@ -155,13 +167,17 @@ Extra scopes a registration may ask for. Every value must be in `scopes`. Defaul
 
 Whether dynamically registered confidential clients require PKCE. Defaults to `true`. `false` removes the protection against intercepted and injected codes for every such client, including anonymous ones. See [PKCE](/docs/plugins/oauth-provider/tokens#pkce).
 
+`clientRegistrationEnableEndSession` <span className="opacity-70">`boolean | (input) => boolean | Promise<boolean>`</span>
+
+Whether clients created through dynamic registration, a Client ID Metadata Document, or `createOAuthClient` may use RP-initiated logout. The function form receives `{ client, registrationSource }`. Defaults to `false`. When such a client is registered, when its owner adds an entry with `updateOAuthClient`, and when `adminUpdateOAuthClient` grants logout to a client the caller does not own, each `post_logout_redirect_uris` entry must share a scheme, host, and port with one of its `redirect_uris`, or with the `client_id` URL of a metadata document client. Loopback hosts match on any port, and private-use URIs match on scheme and authority. The [CIMD plugin](/docs/plugins/cimd) also binds a metadata document's entries to the origin of its `client_id` URL, unless you change `originBoundFields`, so a metadata document client cannot use a web origin that only its `redirect_uris` have. HTTP(S) loopback redirects and hostless reverse-domain private-use logout URIs such as `com.example.app:/logout` are exempt from the CIMD origin check. See [Registered clients](/docs/plugins/oauth-provider/openid-connect#registered-clients).
+
 `clientRegistrationDefaultApplicationType` <span className="opacity-70">`"web" | "native" | "infer"`</span>
 
 `application_type` used when a registration omits it. Defaults to `"web"`.
 
 `clientRegistrationClientSecretExpiration` <span className="opacity-70">`number | string | Date`</span>
 
-The `client_secret_expires_at` value returned to dynamically registered clients that receive a secret. A string such as `"30d"` is a duration from registration. A number (Unix seconds) or a `Date` is a fixed time. Better Auth does not reject the secret after that time. Defaults to no expiry.
+The `client_secret_expires_at` value returned to dynamically registered clients that receive a secret. A string such as `"30d"` is a duration from registration. A number (Unix seconds) or a `Date` is a fixed time. After that time, the secret is rejected with `invalid_client`. Defaults to no expiry.
 
 `clientRegistrationDefaultResources` <span className="opacity-70">`string[]`</span>
 
@@ -174,6 +190,19 @@ Resources a registration may request. Each must be in `resources`. When both res
 `assertionMaxLifetime` <span className="opacity-70">`number`</span>
 
 Maximum lifetime in seconds of a `private_key_jwt` assertion. Defaults to `300`. See [Private key JWT](/docs/plugins/oauth-provider/clients#private-key-jwt).
+
+`assertionAudience` <span className="opacity-70">`"issuer" | "issuer-or-endpoint"`</span>
+
+The `aud` values accepted in client assertions, such as `private_key_jwt` assertions, at every endpoint that authenticates a client except `POST /oauth2/client/rotate-keys`. Defaults to `"issuer"`.
+
+* `"issuer"`: the assertion's `aud` must be the provider's issuer and nothing else, as [RFC 10070 §4](https://www.rfc-editor.org/rfc/rfc10070#section-4) and [§5](https://www.rfc-editor.org/rfc/rfc10070#section-5) require. An `aud` list that also names another value is rejected.
+* `"issuer-or-endpoint"`: the behavior before 1.8. The assertion's `aud` must include the URL of the endpoint called, the issuer, or, at `/oauth2/par`, the token endpoint URL.
+
+At `/oauth2/bc-authorize`, which the [CIBA plugin](/docs/plugins/ciba) serves, `"issuer"` accepts the issuer, and `"issuer-or-endpoint"` accepts the issuer or the `/oauth2/bc-authorize` URL. Neither accepts the token endpoint URL there. The `"issuer"` default follows RFC 10070 and deliberately departs from CIBA Core §7.1, which says a provider must also accept its token endpoint URL and its backchannel authentication endpoint URL as audiences.
+
+`"issuer-or-endpoint"` is a transitional setting for clients that still sign for an endpoint URL. It is weaker: a client that signs for an endpoint URL can be tricked into signing an assertion that a malicious server replays here. Move your clients to the issuer, then remove the setting.
+
+`POST /oauth2/client/rotate-keys` is the exception. In either mode, the assertion's `aud` must include that endpoint's own URL, and may also name other values.
 
 `assertionClockTolerance` <span className="opacity-70">`number`</span>
 
@@ -197,6 +226,10 @@ How seeding treats existing rows: skip them, update only the configured fields, 
 
 How long a finished seed is remembered. `"adapter"` (default) remembers it per database adapter. `"process"` remembers each seeded entry for the life of the process, for apps that build Better Auth per request, such as on Cloudflare Workers. Use `"process"` only when every instance in the process uses the same database.
 
+`resourceDefaults` <span className="opacity-70">`{ accessTokenFormat? }`</span>
+
+Access token format for every resource that does not set its own. `accessTokenFormat` is `"jwt"` or `"opaque"` and defaults to `"jwt"`. A JWT is issued only when the request names a resource and the JWT plugin is enabled. See [Access token format](/docs/plugins/oauth-provider/tokens#access-token-format).
+
 `enforcePerClientResources` <span className="opacity-70">`boolean`</span>
 
 Requires a client to be linked to every `resource` it requests ([RFC 8707 §2](https://datatracker.ietf.org/doc/html/rfc8707#section-2)). Defaults to `true`. `false` lets any client, including self-registered ones, get tokens for every enabled resource.
@@ -219,9 +252,13 @@ Authorizes resource actions: `create`, `read`, `update`, `delete`, `list`, `link
 
 ### Tokens
 
-`accessTokenExpiresIn` <span className="opacity-70">`number`</span>
+`accessTokenExpiresIn` <span className="opacity-70">`number | ({ user, client, scopes, grantType }) => Awaitable<number>`</span>
 
-Access token lifetime in seconds. Defaults to `3600`. See [Lifetimes](/docs/plugins/oauth-provider/tokens#lifetimes).
+Access token lifetime in seconds. Defaults to `3600`. A function decides it for each grant. See [Lifetimes](/docs/plugins/oauth-provider/tokens#lifetimes) and [Per-grant access token lifetime](/docs/plugins/oauth-provider/tokens#per-grant-access-token-lifetime).
+
+`accessTokenMaxExpiresIn` <span className="opacity-70">`number`</span>
+
+The longest lifetime in seconds that an `accessTokenExpiresIn` function may return. A longer result is lowered to it. The grant revocation entry lasts this long plus one second, and the record of a redeemed code lasts the longer of this and `refreshTokenExpiresIn`. Defaults to `3600`. Ignored when `accessTokenExpiresIn` is a number. It must be a positive whole number of at most ten years in seconds.
 
 `m2mAccessTokenExpiresIn` <span className="opacity-70">`number`</span>
 
@@ -255,13 +292,33 @@ Custom refresh token encoding sent to clients.
 
 Issues opaque access tokens and HS256 ID tokens. Defaults to `false`. See [Without the JWT plugin](/docs/plugins/oauth-provider/tokens#without-the-jwt-plugin).
 
-`dpop` <span className="opacity-70">`{ proofMaxAgeSeconds?, signingAlgorithms? }`</span>
+`revocableJwtAccessTokens` <span className="opacity-70">`boolean`</span>
+
+Lets `/oauth2/revoke` revoke JWT access tokens by `jti`, and makes revoking a refresh token also revoke the JWT access tokens of its grant. The same happens when a rotated refresh token or an authorization code is replayed. Introspection, UserInfo, and `validateAccessToken` then look up each JWT access token in the verification store. Defaults to `false`. See [Revoke JWT access tokens](/docs/plugins/oauth-provider/tokens#revoke-jwt-access-tokens).
+
+`revokeGrantsOnPasswordReset` <span className="opacity-70">`boolean`</span>
+
+Revokes the access and refresh tokens stored for a user when their password is reset, including `offline_access` grants that no session holds. It applies when `emailAndPassword.revokeSessionsOnPasswordReset` is on. JWT access tokens are revoked only with `revocableJwtAccessTokens`, and only when their grant has a stored refresh token or opaque access token. Defaults to `true`. Set it to `false` to keep a user's tokens across a password reset. The reset still ends the user's sessions, and so a JWT access token that carries their `sid`. See [Password reset](/docs/plugins/oauth-provider/openid-connect#password-reset).
+
+`onTokenRevoked` <span className="opacity-70">`(event) => void | Promise<void>`</span>
+
+Called after the provider revokes a grant or a single access token: when a client revokes a token at `/oauth2/revoke`, and when a client presents a used authorization code or refresh token again. The event has `type`, `reason`, `clientId`, `expiresAt`, and `ctx`, and `jti`, `grantId`, or `userId` depending on the token. It isn't called when a session ends, a client is disabled or deleted, a resource or consent is deleted, or a password reset revokes stored grants. Delivery is best effort: the response waits for the callback, and an error it throws is logged and does not change the response. See [Observe revocations](/docs/plugins/oauth-provider/tokens#observe-revocations).
+
+`dpop` <span className="opacity-70">`{ proofMaxAgeSeconds?, signingAlgorithms?, nonce? }`</span>
 
 DPoP proof validation. `proofMaxAgeSeconds` defaults to `300`, and `signingAlgorithms` to `["EdDSA", "ES256", "ES512", "PS256", "RS256"]`. See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
 
+`nonce` takes `{ required, expiresIn? }`. With `required: true`, DPoP proofs at the token and UserInfo endpoints, and at plugin endpoints that call `verifyDpopProof`, must carry a nonce the server issued. `expiresIn` is in seconds and defaults to `300`. See [Server-provided nonces](/docs/plugins/oauth-provider/tokens#server-provided-nonces).
+
+`pushedAuthorizationRequests` <span className="opacity-70">`{ enabled, required?, expiresIn? }`</span>
+
+Pushed authorization requests ([RFC 9126](https://datatracker.ietf.org/doc/html/rfc9126)). `enabled: true` serves `/oauth2/par` and advertises `pushed_authorization_request_endpoint`, when `grantTypes` includes `authorization_code`. `required: true` rejects authorization requests without a `request_uri` with `invalid_request`, and advertises `require_pushed_authorization_requests: true`. It needs `enabled: true`, or the plugin fails at startup. `expiresIn` is how many seconds the client has to send the user to the authorize endpoint with the `request_uri`. It defaults to `60` and must be a positive whole number below `600`. After the first visit, the `request_uri` stays valid for `codeExpiresIn` and issues one authorization code. See [Pushed authorization requests](/docs/plugins/oauth-provider/sign-in-flow#pushed-authorization-requests).
+
 `requestUriResolver` <span className="opacity-70">`(input) => Promise<Record<string, string> | null>`</span>
 
-Resolves a `request_uri` at the authorize endpoint for pushed authorization requests ([RFC 9126 §4](https://datatracker.ietf.org/doc/html/rfc9126#section-4)). Return `null` for an unknown or expired URI.
+Resolves a `request_uri` at the authorize endpoint for pushed authorization requests ([RFC 9126 §4](https://datatracker.ietf.org/doc/html/rfc9126#section-4)). Return `null` for an unknown or expired URI. With `pushedAuthorizationRequests.enabled`, the authorize endpoint first looks up values that `/oauth2/par` issued. It calls the resolver for any value it does not hold, including one that expired or already issued its code, so return `null` for values you did not issue.
+
+Discovery keeps `request_uri_parameter_supported: false` when you set a resolver. That field covers request objects that the server fetches from a URL the client hosts ([OpenID Connect Core §6.2](https://openid.net/specs/openid-connect-core-1_0.html#RequestUriParameter)), which the authorize endpoint does not support. A pushed `request_uri` does not depend on it ([RFC 9126 §5](https://datatracker.ietf.org/doc/html/rfc9126#section-5)).
 
 ### Storage and generation
 
@@ -309,46 +366,156 @@ Custom model and field names for the plugin tables.
 
 ## Endpoints
 
-Paths are relative to your auth base path. "Server-only" endpoints are callable through `auth.api` only.
+Paths are relative to your auth base path. Each entry lists the HTTP methods, the server method on `auth.api`, and how the endpoint authenticates. A server-only endpoint is callable through `auth.api` only. Every other endpoint is also reachable over HTTP.
 
-| Method       | Path                                                     | Server method                  | Auth                                                   | Server-only |
-| ------------ | -------------------------------------------------------- | ------------------------------ | ------------------------------------------------------ | ----------- |
-| `GET`        | `/.well-known/oauth-authorization-server`                | `getOAuthServerConfig`         | None                                                   | Yes         |
-| `GET`        | `/.well-known/openid-configuration`                      | `getOpenIdConfig`              | None                                                   | Yes         |
-| `GET` `POST` | `/oauth2/authorize`                                      | `oauth2Authorize`              | Session, or redirect to `loginPage`                    | No          |
-| `POST`       | `/oauth2/consent`                                        | `oauth2Consent`                | Session and signed `oauth_query`                       | No          |
-| `POST`       | `/oauth2/continue`                                       | `oauth2Continue`               | Session and signed `oauth_query`                       | No          |
-| `POST`       | `/oauth2/token`                                          | `oauth2Token`                  | Client authentication                                  | No          |
-| `POST`       | `/oauth2/introspect`                                     | `oauth2Introspect`             | Client authentication                                  | No          |
-| `POST`       | `/oauth2/revoke`                                         | `oauth2Revoke`                 | Client authentication                                  | No          |
-| `GET` `POST` | `/oauth2/userinfo`                                       | `oauth2UserInfo`               | Access token with `openid`                             | No          |
-| `GET` `POST` | `/oauth2/end-session`                                    | `oauth2EndSession`             | `id_token_hint`, or user confirmation                  | No          |
-| `POST`       | `/oauth2/end-session/confirm`                            | —                              | Signed confirmation cookie                             | HTTP only   |
-| `POST`       | `/oauth2/register`                                       | `registerOAuthClient`          | Session, initial access token, or none                 | No          |
-| `POST`       | `/admin/oauth2/create-client`                            | `adminCreateOAuthClient`       | Server, with a session                                 | Yes         |
-| `PATCH`      | `/admin/oauth2/update-client`                            | `adminUpdateOAuthClient`       | Server, with a session                                 | Yes         |
-| `POST`       | `/oauth2/create-client`                                  | `createOAuthClient`            | Session                                                | No          |
-| `GET`        | `/oauth2/get-client`                                     | `getOAuthClient`               | Session                                                | No          |
-| `GET`        | `/oauth2/public-client`                                  | `getOAuthClientPublic`         | Session                                                | No          |
-| `POST`       | `/oauth2/public-client-prelogin`                         | `getOAuthClientPublicPrelogin` | Signed `oauth_query`, with `allowPublicClientPrelogin` | No          |
-| `GET`        | `/oauth2/get-clients`                                    | `getOAuthClients`              | Session                                                | No          |
-| `POST`       | `/oauth2/update-client`                                  | `updateOAuthClient`            | Session                                                | No          |
-| `POST`       | `/oauth2/client/rotate-secret`                           | `rotateClientSecret`           | Session                                                | No          |
-| `POST`       | `/oauth2/client/rotate-keys`                             | `rotateClientKeys`             | Client assertion                                       | No          |
-| `POST`       | `/oauth2/delete-client`                                  | `deleteOAuthClient`            | Session                                                | No          |
-| `GET`        | `/oauth2/get-consent`                                    | `getOAuthConsent`              | Session                                                | No          |
-| `GET`        | `/oauth2/get-consents`                                   | `getOAuthConsents`             | Session                                                | No          |
-| `POST`       | `/oauth2/update-consent`                                 | `updateOAuthConsent`           | Session                                                | No          |
-| `POST`       | `/oauth2/delete-consent`                                 | `deleteOAuthConsent`           | Session                                                | No          |
-| `POST`       | `/admin/oauth2/resources`                                | `adminCreateOAuthResource`     | Session and `resourcePrivileges`                       | Yes         |
-| `GET`        | `/admin/oauth2/resources`                                | `adminListOAuthResources`      | Session and `resourcePrivileges`                       | Yes         |
-| `GET`        | `/admin/oauth2/resources/:identifier`                    | `adminGetOAuthResource`        | Session and `resourcePrivileges`                       | Yes         |
-| `PATCH`      | `/admin/oauth2/resources/:identifier`                    | `adminUpdateOAuthResource`     | Session and `resourcePrivileges`                       | Yes         |
-| `DELETE`     | `/admin/oauth2/resources/:identifier`                    | `adminDeleteOAuthResource`     | Session and `resourcePrivileges`                       | Yes         |
-| `POST`       | `/admin/oauth2/resources/:identifier/clients/:client_id` | `adminLinkClientResource`      | Session and `resourcePrivileges`                       | Yes         |
-| `DELETE`     | `/admin/oauth2/resources/:identifier/clients/:client_id` | `adminUnlinkClientResource`    | Session and `resourcePrivileges`                       | Yes         |
+`/.well-known/oauth-authorization-server` <span className="opacity-70">GET</span>
 
-The provider also serves both well-known documents at their issuer-relative paths ([RFC 8414 §3](https://datatracker.ietf.org/doc/html/rfc8414#section-3)). Their `auth.api` methods are server-only. In the browser, `oauthProviderClient()` adds the signed `oauth_query` from the page URL to POST requests. `/oauth2/register` rejects requests unless `allowDynamicClientRegistration` is on, and `/oauth2/client/rotate-keys` unless `allowClientKeyRotation` is on.
+Server method: `getOAuthServerConfig`, which is server-only. Auth: none. The auth handler also serves the document over HTTP at its issuer-relative path ([RFC 8414 §3](https://datatracker.ietf.org/doc/html/rfc8414#section-3)). See [Expose the well-known metadata](/docs/plugins/oauth-provider#expose-the-well-known-metadata).
+
+`/.well-known/openid-configuration` <span className="opacity-70">GET</span>
+
+Server method: `getOpenIdConfig`, which is server-only. Auth: none. When `scopes` includes `openid`, the auth handler also serves the document over HTTP at its issuer-relative path.
+
+`/oauth2/authorize` <span className="opacity-70">GET, POST</span>
+
+Server method: `oauth2Authorize`. Auth: session, or a redirect to `loginPage`.
+
+`/oauth2/consent` <span className="opacity-70">POST</span>
+
+Server method: `oauth2Consent`. Auth: session and signed `oauth_query`.
+
+`/oauth2/continue` <span className="opacity-70">POST</span>
+
+Server method: `oauth2Continue`. Auth: session and signed `oauth_query`.
+
+`/oauth2/token` <span className="opacity-70">POST</span>
+
+Server method: `oauth2Token`. Auth: client authentication.
+
+`/oauth2/par` <span className="opacity-70">POST</span>
+
+Server method: `oauth2PushedAuthorizationRequest`. Auth: client authentication, or `client_id` for a public client. Returns `404` unless `pushedAuthorizationRequests.enabled` is `true` and `grantTypes` includes `authorization_code`. See [Pushed authorization requests](/docs/plugins/oauth-provider/sign-in-flow#pushed-authorization-requests).
+
+`/oauth2/introspect` <span className="opacity-70">POST</span>
+
+Server method: `oauth2Introspect`. Auth: client authentication.
+
+`/oauth2/revoke` <span className="opacity-70">POST</span>
+
+Server method: `oauth2Revoke`. Auth: client authentication.
+
+`/oauth2/userinfo` <span className="opacity-70">GET, POST</span>
+
+Server method: `oauth2UserInfo`. Auth: access token with the `openid` scope.
+
+`/oauth2/end-session` <span className="opacity-70">GET, POST</span>
+
+Server method: `oauth2EndSession`. Auth: `id_token_hint`, or user confirmation.
+
+`/oauth2/end-session/confirm` <span className="opacity-70">POST</span>
+
+No server method. Auth: signed confirmation cookie. HTTP only.
+
+`/oauth2/register` <span className="opacity-70">POST</span>
+
+Server method: `registerOAuthClient`. Auth: session, initial access token, or none.
+
+`/admin/oauth2/create-client` <span className="opacity-70">POST</span>
+
+Server method: `adminCreateOAuthClient`. Auth: server call with a session. Server-only.
+
+`/admin/oauth2/update-client` <span className="opacity-70">PATCH</span>
+
+Server method: `adminUpdateOAuthClient`. Auth: server call with a session. Server-only.
+
+`/oauth2/create-client` <span className="opacity-70">POST</span>
+
+Server method: `createOAuthClient`. Auth: session.
+
+`/oauth2/get-client` <span className="opacity-70">GET</span>
+
+Server method: `getOAuthClient`. Auth: session.
+
+`/oauth2/public-client` <span className="opacity-70">GET</span>
+
+Server method: `getOAuthClientPublic`. Auth: session.
+
+`/oauth2/public-client-prelogin` <span className="opacity-70">POST</span>
+
+Server method: `getOAuthClientPublicPrelogin`. Auth: signed `oauth_query`. The endpoint requires `allowPublicClientPrelogin`.
+
+`/oauth2/get-clients` <span className="opacity-70">GET</span>
+
+Server method: `getOAuthClients`. Auth: session.
+
+`/oauth2/update-client` <span className="opacity-70">POST</span>
+
+Server method: `updateOAuthClient`. Auth: session.
+
+`/oauth2/client/rotate-secret` <span className="opacity-70">POST</span>
+
+Server method: `rotateClientSecret`. Auth: session.
+
+`/oauth2/client/rotate-keys` <span className="opacity-70">POST</span>
+
+Server method: `rotateClientKeys`. Auth: client assertion.
+
+`/oauth2/delete-client` <span className="opacity-70">POST</span>
+
+Server method: `deleteOAuthClient`. Auth: session.
+
+`/oauth2/get-consent` <span className="opacity-70">GET</span>
+
+Server method: `getOAuthConsent`. Auth: session.
+
+`/oauth2/get-consents` <span className="opacity-70">GET</span>
+
+Server method: `getOAuthConsents`. Auth: session.
+
+`/oauth2/update-consent` <span className="opacity-70">POST</span>
+
+Server method: `updateOAuthConsent`. Auth: session. Replaces the consent's scopes and leaves the tokens issued under it valid. See [Manage consents](/docs/plugins/oauth-provider/sign-in-flow#manage-consents).
+
+`/oauth2/delete-consent` <span className="opacity-70">POST</span>
+
+Server method: `deleteOAuthConsent`. Auth: session. Also revokes the tokens issued under the consent. See [Revoke tokens with a consent](/docs/plugins/oauth-provider/tokens#revoke-tokens-with-a-consent).
+
+`/admin/oauth2/resources` <span className="opacity-70">POST</span>
+
+Server method: `adminCreateOAuthResource`. Auth: session and `resourcePrivileges`. Server-only.
+
+`/admin/oauth2/resources` <span className="opacity-70">GET</span>
+
+Server method: `adminListOAuthResources`. Auth: session and `resourcePrivileges`. Server-only.
+
+`/admin/oauth2/resources/:identifier` <span className="opacity-70">GET</span>
+
+Server method: `adminGetOAuthResource`. Auth: session and `resourcePrivileges`. Server-only.
+
+`/admin/oauth2/resources/:identifier` <span className="opacity-70">PATCH</span>
+
+Server method: `adminUpdateOAuthResource`. Auth: session and `resourcePrivileges`. Server-only.
+
+`/admin/oauth2/resources/:identifier` <span className="opacity-70">DELETE</span>
+
+Server method: `adminDeleteOAuthResource`. Auth: session and `resourcePrivileges`. Server-only.
+
+`/admin/oauth2/resources/:identifier/clients/:client_id` <span className="opacity-70">POST</span>
+
+Server method: `adminLinkClientResource`. Auth: session and `resourcePrivileges`. Server-only.
+
+`/admin/oauth2/resources/:identifier/clients/:client_id` <span className="opacity-70">DELETE</span>
+
+Server method: `adminUnlinkClientResource`. Auth: session and `resourcePrivileges`. Server-only.
+
+In the browser, `oauthProviderClient()` forwards the signed `oauth_query` from the page URL in JSON object and form-encoded bodies for methods other than GET and DELETE. See [Sign-in flow](/docs/plugins/oauth-provider/sign-in-flow). `/oauth2/register` rejects requests unless `allowDynamicClientRegistration` is on, and `/oauth2/client/rotate-keys` unless `allowClientKeyRotation` is on.
+
+Some endpoints behave differently with other plugins or requests:
+
+* With `oauthDeviceAuthorization()`, `/oauth2/authorize` also accepts `user_code` instead of an authorization request. The user approves the device code on the same pages. See [Device code grant](/docs/plugins/oauth-provider/tokens#device-code-grant).
+* With [`ciba()`](/docs/plugins/ciba), `/oauth2/authorize` also accepts `ciba_request_id`. The user approves the backchannel request on the same pages. See [What the user sees](/docs/plugins/ciba#what-the-user-sees). When you set `approvalPage`, `/oauth2/authorize` skips the CIBA interaction for `ciba_request_id`. Your server records the decision with `completeCibaRequest`. See [Approve only in your own app](/docs/plugins/ciba#approve-only-in-your-own-app).
+* During a browser navigation, `/oauth2/end-session` can return the [front-channel logout](/docs/plugins/oauth-provider/openid-connect#front-channel-logout) page.
+* `/oauth2/token`, `/oauth2/introspect`, and `/oauth2/revoke` return 400 `invalid_request` for a parameter sent more than once. At the token endpoint, only `resource` and `audience` may repeat.
 
 ## Token errors
 
@@ -370,22 +537,72 @@ The token endpoint answers a request with missing client credentials by grant:
 
 [RFC 6749 §5.2](https://datatracker.ietf.org/doc/html/rfc6749#section-5.2) lists "no client authentication included" under `invalid_client`. The `invalid_request` answers depart from that text.
 
-| Error                    | Status | Returned when                                                                                                                                                    |
-| ------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `invalid_request`        | 400    | A required request field is missing or malformed.                                                                                                                |
-| `invalid_client`         | 400    | Client authentication failed, or the client used a method other than its registered `token_endpoint_auth_method`.                                                |
-| `invalid_client`         | 401    | `client_secret_basic` authentication failed, or a `private_key_jwt` assertion failed verification. The response carries `WWW-Authenticate: Basic realm="oauth"`. |
-| `invalid_grant`          | 400    | The code, refresh token, or PKCE verifier is invalid, expired, or issued to another client.                                                                      |
-| `invalid_user`           | 400    | The user who approved an authorization code was deleted before the code was exchanged.                                                                           |
-| `unauthorized_client`    | 400    | The client is not registered for the grant, a public client used `client_credentials`, or the client has no `client_credentials` scopes.                         |
-| `unsupported_grant_type` | 400    | The grant is not in `grantTypes` and no extension handles it.                                                                                                    |
-| `invalid_scope`          | 400    | A requested scope is not allowed for the client, or none are allowed for a requested resource.                                                                   |
-| `invalid_target`         | 400    | A `resource` is unknown, disabled, or not linked to the client while `enforcePerClientResources` is on.                                                          |
-| `invalid_dpop_proof`     | 400    | The DPoP proof is missing or invalid for a DPoP-bound client or resource.                                                                                        |
+`invalid_request` <span className="opacity-70">400</span>
 
-Authorization codes and device codes are single-use, and the token endpoint consumes one only after the request passes validation. A request rejected for its `code_verifier`, `redirect_uri`, `resource`, client, or an invalid DPoP proof leaves the code redeemable until it expires, so the client can retry with a corrected request. The one exception is a DPoP proof whose `jti` was already used: the server records proof `jti` values after it consumes the code, so that request uses up the code and returns `invalid_dpop_proof`.
+Returned when a required request field is missing or malformed, or a parameter is sent more than once. Only `resource` and `audience` may repeat.
 
-Presenting an authorization code that was already redeemed returns `invalid_grant` and revokes the tokens issued from it. Two requests that redeem the same authorization code at once are handled the same way: one receives tokens, the other gets `invalid_grant`, and the losing request can revoke the tokens the first one just received.
+`invalid_client` <span className="opacity-70">400</span>
+
+Returned in any of these cases:
+
+* Client authentication fails.
+* The client uses a method other than its registered `token_endpoint_auth_method`.
+
+`invalid_client` <span className="opacity-70">401</span>
+
+Returned when `client_secret_basic` authentication fails or a `private_key_jwt` assertion fails verification. The response carries `WWW-Authenticate: Basic realm="oauth"`.
+
+`invalid_grant` <span className="opacity-70">400</span>
+
+Returned when the code, refresh token, or PKCE verifier is invalid, expired, or issued to another client.
+
+`invalid_user` <span className="opacity-70">400</span>
+
+Returned when the user who approved an authorization code was deleted before the code was exchanged.
+
+`unauthorized_client` <span className="opacity-70">400</span>
+
+Returned in any of these cases:
+
+* The client is not registered for the grant.
+* A public client uses `client_credentials`.
+* The client has no `client_credentials` scopes.
+
+`unsupported_grant_type` <span className="opacity-70">400</span>
+
+Returned when the grant is not in `grantTypes` and no extension handles it.
+
+`invalid_scope` <span className="opacity-70">400</span>
+
+Returned in any of these cases:
+
+* A requested scope is not allowed for the client.
+* No scope is allowed for a requested resource.
+
+`invalid_target` <span className="opacity-70">400</span>
+
+Returned in any of these cases:
+
+* A `resource` is malformed, unknown, or disabled.
+* A `resource` is not linked to the client while `enforcePerClientResources` is on.
+* The requested resources use different access token formats.
+
+`invalid_dpop_proof` <span className="opacity-70">400</span>
+
+Returned when the DPoP proof is missing or invalid for a DPoP-bound client or resource.
+
+`use_dpop_nonce` <span className="opacity-70">400</span>
+
+Returned when `dpop.nonce.required` is on and the DPoP proof has no nonce, or one that expired or that this server did not issue. The `DPoP-Nonce` response header carries the nonce to retry with. The UserInfo endpoint returns the same error with a 401 and a `WWW-Authenticate: DPoP` challenge.
+
+Token exchange has its own conditions for these errors. See [Token exchange errors](/docs/plugins/oauth-provider/tokens#token-exchange-errors).
+
+Authorization codes and device codes are single-use, and the token endpoint consumes one only after the request passes validation. A request rejected for its `code_verifier`, `redirect_uri`, `resource`, client, or DPoP proof or nonce leaves the code redeemable until it expires, so the client can retry with a corrected request. When the token endpoint checks the request's DPoP proof, this includes a proof whose `jti` was already used, because the server records the `jti` before it consumes the code. A device code request whose `clientAuthentication` strategy returns a `confirmation` is bound to that confirmation, and its DPoP proof is not checked.
+
+Presenting an authorization code that was already redeemed returns `invalid_grant`. When the client the code was issued to presents it, the provider also revokes the code's grant, as described in [Authorization code reuse](/docs/plugins/oauth-provider/tokens#authorization-code-reuse). When that client sends two requests that redeem the same code at once:
+
+* If both carry the same DPoP proof, one can receive tokens. A request that finds the proof's `jti` already recorded fails with `invalid_dpop_proof` before it reaches the code, so it is not a reuse and revokes nothing.
+* Otherwise, the second is a reuse: it fails and revokes the grant. The first request also fails with `invalid_grant`, unless it finished issuing its tokens before the revocation started. In that case, the revocation revokes the tokens it returned, as for any reuse.
 
 When `adminCreateOAuthClient` links resources, an invalid identifier fails validation with `VALIDATION_ERROR`, an unknown or disabled resource returns `invalid_target`, and a `resourcePrivileges` denial returns `401`. The call creates nothing in each case.
 
@@ -402,6 +619,9 @@ Limits apply per IP and per endpoint, and only when Better Auth [rate limiting](
 | `register`         | `/oauth2/register`           | 60s    | 5   |
 | `rotateClientKeys` | `/oauth2/client/rotate-keys` | 60s    | 5   |
 | `userinfo`         | `/oauth2/userinfo`           | 60s    | 60  |
+| `par`              | `/oauth2/par`                | 60s    | 20  |
+
+The `par` limit applies only when `pushedAuthorizationRequests.enabled` is `true`.
 
 Override a limit with `{ window, max }`, or set it to `false` to fall back to the global limits:
 
@@ -416,7 +636,17 @@ oauthProvider({
 
 ## Provider extensions
 
-Companion plugins call `extendOAuthProvider()` from their `init()` hook to add token grants, assertion-based client authentication, discovery metadata, claims, and client-id discovery. The [CIMD plugin](/docs/plugins/cimd) uses this to add URL-based client discovery.
+Companion plugins call `extendOAuthProvider()` from their `init()` hook to add token grants, assertion-based client authentication, discovery metadata, claims, token response fields, issuance checks, client registration metadata, client-id discovery, and interaction requests. The [CIMD plugin](/docs/plugins/cimd) uses this to add URL-based client discovery.
+
+An interaction request is a request other than an authorization request that the user approves through the `/oauth2/authorize` sign-in, account selection, post-login, and consent pages. It is approved when the user accepts consent, instead of issuing an authorization code. `oauthDeviceAuthorization()` uses one keyed by `user_code`, and `ciba()` one keyed by `ciba_request_id`, unless you set its `approvalPage`.
+
+The provider confirms the session in the session store before it calls the handler's `approve` or `deny`. With `session.cookieCache`, a session revoked in the store can still be served from the cache, and such a session cannot approve or deny. Without a server-side session store, the signed cookie is the session record and is trusted. The handler does not repeat this check. The user is sent to the handler's `errorPage`, or to the provider error page, with `access_denied`.
+
+Add companion plugins such as `oauthDeviceAuthorization()` and `oauthTokenExchange()` to every `betterAuth()` instance that registers OAuth clients, including a separate admin or provisioning instance. An instance without the plugin does not support its extension grant:
+
+* `createOAuthClient`, `adminCreateOAuthClient`, and client updates reject the grant with `invalid_client_metadata`.
+* Dynamic registration drops the grant and registers the client with its other supported grants. It fails with `invalid_client_metadata` only when no supported grant remains.
+* A client metadata document keeps the grant, and the token endpoint refuses it with `unsupported_grant_type`. The document fails with `invalid_client_metadata` only when it lists no supported grant.
 
 ```ts title="custom-oauth-extension.ts"
 import type { BetterAuthPlugin } from "better-auth";
@@ -427,10 +657,14 @@ export const customOAuthExtension = () =>
     id: "custom-oauth-extension",
     init(ctx) {
       extendOAuthProvider(ctx, {
+        name: "custom-oauth-extension",
         grants: {
           "urn:example:params:oauth:grant-type:custom": async ({ provider }) => {
-            const { client } = await provider.authenticateClient();
-            return provider.issueTokens({ client, scopes: ["openid"] });
+            const scopes = ["openid"];
+            // Passing the scopes checks them against the client's registered
+            // scopes. Without them, the call only authenticates the client.
+            const { client } = await provider.authenticateClient({ scopes });
+            return provider.issueTokens({ client, scopes });
           },
         },
         metadata: () => ({ custom_grant_supported: true }),
@@ -439,30 +673,136 @@ export const customOAuthExtension = () =>
   }) satisfies BetterAuthPlugin;
 ```
 
-* `grants` and `clientAuthentication` must not overlap across extensions. A duplicate grant type, auth method, or assertion type fails at startup. Both are advertised in discovery.
-* `metadata` and `claims` only add keys. A key the provider owns is kept, and a key two extensions contribute resolves to the first one registered, with a logged warning. To advertise extension claims, set `advertisedMetadata.claims_supported`.
+* Give the extension a `name`, usually your plugin's id. Setup errors and warnings use it to say which extensions conflict. Without a `name`, they describe the extension by its position in registration order and, when it registers a client discovery, grant type, auth method, or interaction request, one of those, such as `unnamed extension #2 (grant type "urn:example:grant")`. An extension that registers none of these shows only its position, such as `unnamed extension #2`. Extensions from `oauthProvider({ extensions })` come first, followed by each plugin's extension in `plugins` order. The `name` is optional, is not stored, and does not have to be unique.
+* `grants`, `clientAuthentication`, and `interactionRequests` must not overlap across extensions. A duplicate grant type, auth method, assertion type, or interaction parameter fails at startup. Extension grants and auth methods are advertised in discovery.
+* `beforeTokenIssuance` refuses an issuance by throwing, like the [option of the same name](/docs/plugins/oauth-provider/tokens#refuse-token-issuance). Every extension's callback runs, in registration order, before the option's. A grant that redeems a stored request, such as a device code, can pass it to `issueTokens` as `grantRequest`, and every `beforeTokenIssuance` receives it.
+* `metadata` and `claims` only add keys. A key the provider owns is kept, even one it leaves unset because a feature is off, and so is a key a client discovery's `discoveryMetadata` sets. When two client discoveries set the same key, the later one wins. A metadata key two extensions both contribute as lists is combined in registration order, without duplicates. Any other key two extensions contribute resolves to the first one registered.
+* `tokenResponseFields` adds fields to the token endpoint's JSON response, such as a session handle your protocol returns with the tokens. It receives the same input as [`beforeTokenIssuance`](/docs/plugins/oauth-provider/tokens#refuse-token-issuance) and runs for every grant after it, before any token is stored. Check `grantType` or `verificationValue` to add fields only to responses for your own grant or codes. The nine fields the provider owns are left out with a warning. When two extensions add the same field, the first one registered keeps it, and the `customTokenResponseFields` option overrides both. See [Token response fields](#token-response-fields).
+* Discovery logs a warning for each contribution it ignores, once per server rather than on every request. To advertise extension claims, set `advertisedMetadata.claims_supported`.
 * A `clientDiscovery` entry has a stable `id` stored as client provenance. Changing it requires migrating the owned clients, and removing it makes them fail closed.
 
-A grant handler receives `provider` (`getClient`, `authenticateClient`, `issueTokens`, `hashToken`, `validateAccessToken`, `requireActiveAccessToken`). Other endpoints get the same object from `getOAuthProviderApi(ctx, opts, grantType?)`. Without `grantType`, `issueTokens` throws. `validateAccessToken` can return an inactive payload; protected endpoints should use `requireActiveAccessToken`, which rejects inactive tokens with a bearer challenge.
-
-`requireActiveAccessToken` checks the token, not the request. For a DPoP-bound token, it returns the payload with the key thumbprint in `cnf.jkt` and does not check a DPoP proof ([RFC 9449 §6.2](https://datatracker.ietf.org/doc/html/rfc9449#section-6.2)). An endpoint that stops there accepts the token from anyone who holds it, without the client's key. After `requireActiveAccessToken` returns, call `enforceDpopBinding` from `better-auth/oauth2` on every request, as the UserInfo endpoint does. For a DPoP-bound token, it requires the `DPoP` scheme and a valid proof signed by the bound key ([RFC 9449 §7.1](https://datatracker.ietf.org/doc/html/rfc9449#section-7.1)).
-
-Pass it the payload, the request's method and `DPoP` header, and:
-
-* `authorization`: the `Authorization` header parsed with `parseAccessTokenAuthorization`. When the header is missing or its `scheme` is neither `Bearer` nor `DPoP`, reject the request before you validate the token. Pass its `token` to `requireActiveAccessToken`, because the proof's `ath` is checked against it.
-* `url`: your `baseURL` plus the part of the request path below its base path. Do not take the host from `request.url` or from forwarded headers. See [DPoP](/docs/plugins/oauth-provider/tokens#dpop).
-* `replayStore`: `createDpopReplayStore(ctx.context)`, created on each request. It records each proof where your auth instance keeps verification values, as [Verify access tokens](/docs/plugins/oauth-provider/resource-server#verify-access-tokens) describes. Without a replay store, a captured proof can be sent again within its `proofMaxAgeSeconds`.
-* `proofMaxAgeSeconds` and `signingAlgorithms`: the values from your `dpop` options.
-
-An `auth.api` call has no HTTP request to check a proof against. When `ctx.request` is missing and `getDpopJktFromPayload(payload)` returns a value, reject the call with `invalid_token`.
-
-When `enforceDpopBinding` throws, check the error with `isDpopBindingError`, and rethrow any other error. Wrap a binding error as `new APIError("UNAUTHORIZED", { error: error.code, error_description: error.message })`, pass it to [`createResourceServerChallenge`](/docs/plugins/oauth-provider/resource-server#verify-access-tokens) with your resource identifier and `{ dpopSigningAlgorithms, request: { authorizationHeader: ctx.headers?.get("authorization") } }`, and throw the result. The header form also covers an `auth.api` call, which has no `ctx.request`. Pass errors from `requireActiveAccessToken` through it too, so a client that used the `DPoP` scheme gets a `DPoP` challenge.
+A grant handler receives `provider` (`getClient`, `authenticateClient`, `validateAuthorizationRequest`, `issueAuthorizationCode`, `resolveConfirmation`, `issueTokens`, `verifyDpopProof`, `issueDpopNonce`, `challengeDpopNonce`, `hashToken`, `validateAccessToken`, `requireActiveAccessToken`, `verifyResourceRequest`, `resolveSubject`). Other endpoints get the same object from `getOAuthProviderApi(ctx, opts, grantType?)`. Without `grantType`, `issueTokens` throws. `validateAccessToken` can return an inactive payload. `requireActiveAccessToken` rejects an inactive token, and a DPoP-bound token, which it has no proof to check against. A protected endpoint should call `verifyResourceRequest({ scopes?, audience? })`, which also enforces the DPoP binding, the audience, and the scopes. See [Endpoints on the auth server](/docs/plugins/oauth-provider/resource-server#endpoints-on-the-auth-server). For a token issued to a user, all three return the user ID in `sub`, even when the token's `sub` is pairwise. `resolveSubject({ userId, client })` returns the `sub` that client sees in ID tokens and UserInfo. `issueAuthorizationCode({ query, session, amr?, serverContext? })` returns an authorization code for a signed-in user without a redirect. See [Issue codes from your own endpoint](/docs/plugins/oauth-provider/sign-in-flow#issue-codes-from-your-own-endpoint). `validateAuthorizationRequest({ query })` checks a request before the user signs in. It issues no code, stores no pushed request, and records no DPoP proof. See [Validate the request before the user signs in](/docs/plugins/oauth-provider/sign-in-flow#validate-the-request-before-the-user-signs-in).
 
 <Callout type="warn">
   `issueTokens` applies the provider's resource policy. Each resource must be registered and enabled, and linked to the client while `enforcePerClientResources` is on (the default). Each resource's `allowedScopes` also applies. It does not re-check anything else it is given. Validate the user, the client's registered scopes, and any grant-specific policy in your handler before calling it. Pass `scopes` to `authenticateClient` so a client cannot obtain scopes it was never registered for.
 </Callout>
 
-To bind a token with `cnf` ([RFC 7800 §3](https://datatracker.ietf.org/doc/html/rfc7800#section-3)), pass `confirmation` to `issueTokens` or return it from a `clientAuthentication` strategy. Claim contributors cannot set `cnf`.
+When a companion endpoint accepts `application/x-www-form-urlencoded`, set `cloneRequest: true` in its endpoint options before calling `authenticateClient()`. Client authentication re-reads the raw form body to check that client credentials are not repeated or combined across authentication methods. The endpoint must therefore keep a readable request after parsing the form.
+
+Some companion endpoints take several requests to finish, such as a sign-in that returns a session handle the client sends back on its next request. The handle already names the client, so the later requests can leave out `client_id`. Pass the client your endpoint stored with the handle as `clientId`:
+
+```ts
+const { client } = await provider.authenticateClient({
+  clientId: pending.clientId,
+  requireCredentials: false,
+});
+```
+
+* A request that names no client is authenticated as `clientId`, by the rules of that client's registered authentication method. A confidential client must still send its credentials, even with `requireCredentials: false`.
+* A `client_id`, Basic credentials, or a client assertion for another client fails with `invalid_client`.
+
+Without `clientId`, a request that names no client fails with `invalid_request`.
+
+When `clientId` is `undefined`, the call behaves as if you had not passed it, and the request is authenticated as whichever client it names. Reject an unknown or expired handle before you call `authenticateClient()`, so a missing lookup cannot remove the binding.
+
+A public client sends no credentials, so for a public client the handle is the only thing that ties a request to the flow. Anyone who holds the handle can continue the flow as that client. To prevent this, bind the handle to the client's DPoP key with [`expectedJkt`](/docs/plugins/oauth-provider/tokens#bind-later-requests-to-a-dpop-key).
+
+On the request that issues the code, you can call `authenticateClient()` (after `challengeDpopNonce()` when `dpop.nonce.required` is on, so a proof without a nonce does not use up a one-time client assertion) before you check the user's credentials. [`issueAuthorizationCode`](/docs/plugins/oauth-provider/sign-in-flow#check-the-client-before-the-users-credentials) then reuses its result instead of authenticating again. Without that call, set `client_id` in the `issueAuthorizationCode` query to the stored client, and the method authenticates the request as that client by the same rules.
+
+To issue a delegated token, pass the actor chain as `act` to `issueTokens`:
+
+* Validate each actor before you pass it. `issueTokens` writes `act` as given, like `sub`.
+* Set `sub_profile: "service"` on each entry whose `sub` is a client ID. A pairwise client sees every other entry's `sub` as a user's pairwise value.
+* A delegated issuance includes no refresh token, even with `offline_access`, because refreshed tokens do not carry `act`. Passing `act` with `refreshToken` throws.
+
+`issueTokens` issues an ID token when `scopes` include `openid` and you pass a `user`. A grant that keeps `openid` so the client can call UserInfo, but has no sign-in for an ID token to describe, can pass `idToken: false`:
+
+* The response has no `id_token`, and no ID token claim callback runs.
+* Passing `idTokenClaims` or `refreshToken` with `idToken: false` throws.
+* The response has no refresh token either, even with `offline_access`. A refresh issues an ID token for `openid`, so a refresh token would bring back the ID token you left out. The client requests new tokens through the grant again.
+
+The built-in authorization code and CIBA grants issue an ID token for `openid`, as [OIDC Core §3.1.3.3](https://openid.net/specs/openid-connect-core-1_0.html#TokenResponse) and [CIBA Core §10.1.1](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html#rfc.section.10.1.1) require. Better Auth also issues one when a refresh retains `openid`, although [OIDC Core §12.2](https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse) makes it optional. With `disableJwtPlugin: true`, a public client receives no ID token because it has no secret to sign with.
+
+To bind a token with `cnf` ([RFC 7800 §3](https://datatracker.ietf.org/doc/html/rfc7800#section-3)), pass `confirmation` to `issueTokens`. A `clientAuthentication` strategy can also return the sender constraint it proved as `confirmation`, such as a DPoP key thumbprint (`jkt`) or a certificate thumbprint (`x5t#S256`):
+
+* The built-in `client_credentials` grant binds its token to that confirmation.
+* An extension grant receives it from `authenticateClient()` and passes it to `issueTokens`.
+* The built-in `authorization_code` and `refresh_token` grants do not use it.
+
+With a `jkt` confirmation, the token response has `token_type: DPoP`. The client must then send a DPoP proof signed by that key when it calls a protected resource.
+
+A confirmation that is not a DPoP key cannot replace a required DPoP binding. When the client is registered with `dpop_bound_access_tokens: true`, or a resource sets `dpopBoundAccessTokensRequired: true`, issuance with such a confirmation fails with `invalid_dpop_proof`. `provider.resolveConfirmation()` fails the same way, so a grant that calls it before consuming a one-time credential keeps that credential for a retry.
+
+A confirmation has exactly one member, and its value is a non-empty string: `jkt` for a DPoP key, or `x5t#S256` for an mTLS certificate. A confirmation with any other shape fails the request with `server_error`. This applies whether a `clientAuthentication` strategy returns it or you pass it to `issueTokens` or `resolveConfirmation`. No token is issued.
+
+Claim contributors cannot set `cnf`.
+
+A `clientAuthentication` strategy must return the same `confirmation` whenever the client proves the same key. [Token exchange](/docs/plugins/oauth-provider/tokens#exchange-dpop-bound-tokens) compares it with the `cnf` of the client's own subject token.
+
+A grant that consumes a one-time credential, such as a device code, should resolve the binding before it claims the credential. `provider.resolveConfirmation({ client, scopes, resources, confirmation })` returns the confirmation the client proved at authentication. Without one, it verifies the request's DPoP proof by the same rules `issueTokens` applies. Pass the result to `issueTokens` as `confirmation`. A rejected proof then fails before the credential is consumed, so the client can retry with a valid one.
+
+Let `issueTokens` consume the credential too, so that [`beforeTokenIssuance`](/docs/plugins/oauth-provider/tokens#refuse-token-issuance) can still refuse the request. Pass a `consumeCredential` function that claims the credential, and the credential's stored request as `grantRequest`. The provider calls `consumeCredential` once, after `beforeTokenIssuance` accepts and before it resolves `customTokenResponseFields`, extension ID token claims, and access token claims or stores a token. A `beforeTokenIssuance` refusal leaves the credential for another attempt, but an error thrown from those later callbacks spends it. Throw from it when a concurrent request consumed the credential first. Without `consumeCredential`, consume the credential before you call `issueTokens`, and a refusal spends it.
+
+```ts
+const request = await findApprovedRequest(authReqId);
+
+return provider.issueTokens({
+  client,
+  scopes,
+  user,
+  confirmation,
+  grantRequest: request,
+  consumeCredential: async () => {
+    if (!(await claimRequest(request.id))) {
+      throw new APIError("BAD_REQUEST", { error: "invalid_grant" });
+    }
+  },
+});
+```
+
+To stop a stolen DPoP-bound token from being reissued under another key, a grant that reissues an existing token can require that token's key. Verify the existing token first. When the caller is the client the token was issued to, pass the token's key thumbprint as `expectedJkt`, as the built-in refresh and token exchange grants do. Another party, such as a resource server, cannot hold that key.
+
+```ts
+import { getConfirmationJkt } from "better-auth/oauth2";
+
+const confirmation = await provider.resolveConfirmation({
+  client,
+  scopes,
+  resources,
+  confirmation: authenticated.confirmation,
+  expectedJkt: getConfirmationJkt(verifiedToken.cnf),
+});
+```
+
+The request must then carry a DPoP proof signed by that key, or client authentication must return a `confirmation` with the same `jkt`. A returned `confirmation` replaces the proof, so one with another key fails even when the proof uses the expected key. Anything else fails with `invalid_dpop_proof`, including an mTLS confirmation. With `dpop.nonce.required`, a proof without a current nonce gets `use_dpop_nonce` instead, so the client can retry. If the existing token is not DPoP-bound, `getConfirmationJkt` returns `undefined` and the usual rules apply.
+
+### Client registration metadata
+
+An extension that defines its own client registration fields, such as CIBA's `backchannel_token_delivery_mode`, declares them in `clientMetadata`. The provider stores the fields in the client's `metadata`. `validate` runs whenever a client is registered through `/oauth2/register` or a client metadata document, or an admin creates or updates it. A bad value is therefore rejected with `invalid_client_metadata` at registration, not when the client first uses it.
+
+```ts
+extendOAuthProvider(ctx, {
+  clientMetadata: {
+    fields: ["example_mode"],
+    validate: ({ metadata }) => {
+      if (metadata.example_mode !== undefined && metadata.example_mode !== "ok") {
+        throw new APIError("BAD_REQUEST", {
+          error: "invalid_client_metadata",
+          error_description: "example_mode must be ok",
+        });
+      }
+    },
+  },
+});
+```
+
+Dynamic registration ignores top-level fields it does not recognize ([RFC 7591 §2](https://datatracker.ietf.org/doc/html/rfc7591#section-2)). Fields an extension declares are the exception:
+
+* A registrant sends them as top-level fields, and the provider stores them in `metadata`. A registrant cannot set any other `metadata` key.
+* An admin sets the same fields inside `metadata`.
+* A [client metadata document](/docs/plugins/cimd) carries them as top-level members of the document. The document owns those fields: each refresh replaces them in `metadata`, removing any it no longer declares, and keeps other `metadata` keys, such as ones an admin set.
+
+An extension cannot declare a core client field such as `redirect_uris`, or a server-owned field such as `disabled`, `reference_id`, or `client_credentials_scopes`. The provider rejects these at setup. `validate` receives the core registration metadata after defaults as `client`, and the client's `metadata`. Read extension fields from `metadata`.
 
 ### Client authentication obligations
 
@@ -470,31 +810,54 @@ A `clientAuthentication` strategy proves which client sent the assertion and ret
 
 ```ts
 import { consumeClientAssertion } from "@better-auth/oauth-provider";
-import { APIError } from "better-auth/api";
 
-authenticate: async ({ ctx, opts, assertion, expectedAudience }) => {
-  if (!expectedAudience) throw new APIError("BAD_REQUEST", { error: "invalid_client" });
+authenticate: async ({ ctx, opts, assertion, acceptedAudiences }) => {
   const payload = await verifyAssertionSignature(assertion); // your key source
   await consumeClientAssertion(ctx, opts, {
     namespace: `urn:example:attestation:${payload.sub}`,
     payload,
-    expectedAudience,
+    acceptedAudiences,
   });
   return { clientId: payload.sub };
 };
 ```
 
+`acceptedAudiences` holds the `aud` values the provider accepts at the endpoint called, as set by the `assertionAudience` option:
+
+* `"issuer"` (default): only the issuer. `consumeClientAssertion` then requires every `aud` value to be the issuer.
+* `"issuer-or-endpoint"`: the URL of the endpoint called, the issuer, and at `/oauth2/par` also the token endpoint URL. `consumeClientAssertion` then requires one `aud` value to be in the list.
+
+The strategy input also has `expectedAudience`, the URL of the endpoint called. It is deprecated. A strategy that checks `aud` against it accepts different audiences than the built-in `private_key_jwt` method does. Pass `acceptedAudiences` to `consumeClientAssertion` instead. `consumeClientAssertion` still accepts `expectedAudience`. It maps that endpoint URL to the audiences `assertionAudience` accepts there, so by default an assertion signed for the endpoint URL is rejected and only the issuer is accepted.
+
 ### Claim precedence
 
 Extension claims only add claim names. Your own callbacks can override profile claims. The provider always owns identity, lifetime, binding, and authentication-context claims.
 
-| Token        | Order, lowest to highest authority                                                                                                                            | Owned by the provider                                                                                                            |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Access token | extension `claims.accessToken` \< per-issuance `accessTokenClaims` \< `customAccessTokenClaims` \< per-resource `customClaims`                                | `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `client_id`, `scope`, `auth_time`, `acr`, `amr`, `cnf`, stripped before signing        |
-| ID token     | subject and authentication claims \< `customIdTokenClaims`. Extension and per-issuance `idTokenClaims` only add names and cannot set profile or email claims. | `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `nonce`, `sid`, `at_hash`, `c_hash`, `s_hash`, `auth_time`, `acr`, `amr`, `azp` |
-| UserInfo     | scope and `claims.userinfo` claims \< extension `claims.userInfo` (add only) \< `customUserInfoClaims`                                                        | `sub`, applied last                                                                                                              |
+| Token        | Order, lowest to highest authority                                                                                                                            | Owned by the provider                                                                                                                                                                                                                                                              |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Access token | extension `claims.accessToken` \< per-issuance `accessTokenClaims` \< `customAccessTokenClaims` \< per-resource `customClaims`                                | `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `client_id`, `scope`, `auth_time`, `acr`, `amr`, `cnf`, `act`, `reference_id`, `ba_sub`, and `grant_id` when `revocableJwtAccessTokens` is on, stripped before signing. The provider also sets `azp` and `sid` after contributed claims. |
+| ID token     | subject and authentication claims \< `customIdTokenClaims`. Extension and per-issuance `idTokenClaims` only add names and cannot set profile or email claims. | `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `nonce`, `sid`, `at_hash`, `c_hash`, `s_hash`, `auth_time`, `acr`, `amr`, `azp`                                                                                                                                                   |
+| UserInfo     | scope and `claims.userinfo` claims \< extension `claims.userInfo` (add only) \< `customUserInfoClaims`                                                        | `sub`, applied last                                                                                                                                                                                                                                                                |
 
-Per-issuance `accessTokenClaims` exist only in JWT access tokens. A claim that introspection of an opaque token must return belongs in a `claims.accessToken` contributor that does not depend on the grant type.
+A claim set to `undefined` in any of these sources is left out, so a lower-priority claim with the same name keeps its value. To override a claim, set a value, such as `null`.
+
+When a grant issues RFC 9396 authorization details, such as the details a user approves for a CIBA request, the access token's `authorization_details` claim holds only the details for that token. No other source can replace them or add any.
+
+Introspection returns per-issuance `accessTokenClaims` for both token formats. The provider issues a JWT access token when the request names a `resource` and the JWT plugin is enabled, and an opaque access token otherwise ([Token endpoint](/docs/plugins/oauth-provider/tokens#token-endpoint)). A JWT access token carries the claims in its signed payload. An opaque access token stores them as JSON in the `accessTokenClaims` column of `oauthAccessToken`, after removing the provider-owned names, and introspection merges them back in the same order as the table above. Only clients allowed to introspect the token receive them.
+
+Stored claims stay in the database until the token row is deleted. Keep personal data out of them when the resource server can look it up instead. Values read back in their JSON form, as they would from a JWT, so pass JSON-serializable values.
+
+### Token response fields
+
+The provider owns nine token response fields: `access_token`, `token_type`, `expires_in`, `expires_at`, `refresh_token`, `scope`, `id_token`, `issued_token_type`, and `authorization_details`. The first seven are the standard fields. Three sources can add other fields to the response, and each treats the nine differently:
+
+| Source                           | The seven standard fields                                                                                              | `issued_token_type`                                | `authorization_details`                                               |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------- |
+| extension `tokenResponseFields`  | Left out, with a warning                                                                                               | Left out, with a warning                           | Left out, with a warning                                              |
+| `customTokenResponseFields`      | The provider's value replaces them. A value for `refresh_token` or `id_token` is dropped when the provider issues none | Reserved but not removed, so do not return it      | Reserved. Replaced when the issuance has details, so do not return it |
+| `issueTokens({ tokenResponse })` | The provider's value replaces them. A value for `refresh_token` or `id_token` is dropped when the provider issues none | Allowed. The grant owns it, as token exchange does | Replaced when the issuance has details                                |
+
+When two sources add the same field, `issueTokens({ tokenResponse })` overrides `customTokenResponseFields`, which overrides an extension. When two extensions add the same field, the first one registered keeps it.
 
 ## Schema
 
@@ -513,12 +876,15 @@ export const oauthClientTableFields = [
   { name: "skipConsent", type: "boolean", description: "Whether the consent screen is skipped", isOptional: true },
   { name: "enableEndSession", type: "boolean", description: "Whether the client can use `/oauth2/end-session`", isOptional: true },
   { name: "subjectType", type: "string", description: "`public` or `pairwise`", isOptional: true },
+  { name: "idTokenSignedResponseAlg", type: "string", description: "Algorithm for the client's ID tokens and logout tokens. Empty uses the primary signing key.", isOptional: true },
+  { name: "sectorIdentifier", type: "string", description: "Pairwise sector the server assigns when the client is created. Empty for clients created before sectors were stored, which use the host of their first redirect URI.", isOptional: true },
   { name: "scopes", type: "string[]", description: "Scopes the client may request for users", isOptional: true },
   { name: "clientCredentialsScopes", type: "string[]", description: "Scopes allowed for `client_credentials`. Empty denies the grant.", isOptional: true },
   { name: "userId", type: "string", description: "Owning user", isOptional: true, isForeignKey: true, references: { model: "user", field: "id" } },
   { name: "referenceId", type: "string", description: "Owning reference when the owner is not a user", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time", isOptional: true },
   { name: "updatedAt", type: "Date", description: "Last update time", isOptional: true },
+  { name: "expiresAt", type: "Date", description: "When the client secret expires. Empty means it never expires.", isOptional: true },
   { name: "name", type: "string", description: "Display name", isOptional: true },
   { name: "uri", type: "string", description: "Client website", isOptional: true },
   { name: "icon", type: "string", description: "Logo URI", isOptional: true },
@@ -532,6 +898,8 @@ export const oauthClientTableFields = [
   { name: "postLogoutRedirectUris", type: "string[]", description: "Registered post-logout redirect URIs", isOptional: true },
   { name: "backchannelLogoutUri", type: "string", description: "URI that receives logout tokens", isOptional: true },
   { name: "backchannelLogoutSessionRequired", type: "boolean", description: "Whether every logout token must carry `sid`", isOptional: true },
+  { name: "frontchannelLogoutUri", type: "string", description: "URI loaded in a hidden iframe on the logout page when the user's session ends", isOptional: true },
+  { name: "frontchannelLogoutSessionRequired", type: "boolean", description: "Whether the client requires `iss` and `sid` on its front-channel logout URI. Stored for registration round-trips, because Better Auth always sends both.", isOptional: true },
   { name: "tokenEndpointAuthMethod", type: "string", description: "`none`, `client_secret_basic`, `client_secret_post`, `private_key_jwt`, or an extension method", isOptional: true },
   { name: "applicationType", type: "string", description: "`web` or `native`", isOptional: true },
   { name: "jwks", type: "string", description: "Inline public JWK Set as JSON. Exclusive with `jwksUri`.", isOptional: true },
@@ -540,6 +908,7 @@ export const oauthClientTableFields = [
   { name: "responseTypes", type: "string[]", description: "Allowed response types. Only `code`.", isOptional: true },
   { name: "requirePKCE", type: "boolean", description: "Whether PKCE is required", isOptional: true },
   { name: "dpopBoundAccessTokens", type: "boolean", description: "Whether tokens must be DPoP-bound. Defaults to `false`.", isOptional: true },
+  { name: "requirePushedAuthorizationRequests", type: "boolean", description: "Whether authorization requests must use a pushed authorization request. Defaults to `false`.", isOptional: true },
   { name: "metadata", type: "json", description: "Additional client metadata", isOptional: true },
 ];
 
@@ -557,9 +926,10 @@ export const oauthResourceTableFields = [
   { name: "name", type: "string", description: "Display name" },
   { name: "accessTokenTtl", type: "number", description: "Access token lifetime in seconds", isOptional: true },
   { name: "refreshTokenTtl", type: "number", description: "Refresh token lifetime in seconds", isOptional: true },
+  { name: "accessTokenFormat", type: "string", description: "`jwt` or `opaque`", isOptional: true },
   { name: "signingAlgorithm", type: "string", description: "JWS algorithm for access tokens", isOptional: true },
   { name: "signingKeyId", type: "string", description: "Signing key ID for access tokens", isOptional: true },
-  { name: "allowedScopes", type: "string[]", description: "Scopes allowed for this resource. Requested scopes are narrowed to this set.", isOptional: true },
+  { name: "allowedScopes", type: "string[]", description: "Scopes allowed for this resource. Requested scopes are narrowed to this set. `null` or `[]` means no restriction.", isOptional: true },
   { name: "customClaims", type: "json", description: "Claims added to access tokens. Reserved names are stripped.", isOptional: true },
   { name: "dpopBoundAccessTokensRequired", type: "boolean", description: "Whether access tokens must be DPoP-bound. Defaults to `false`.", isOptional: true },
   { name: "disabled", type: "boolean", description: "Stops new issuance. Existing tokens verify until they expire. Defaults to `false`.", isOptional: true },
@@ -599,6 +969,7 @@ export const oauthRefreshTokenTableFields = [
   { name: "userId", type: "string", description: "User the token was issued for", isForeignKey: true, references: { model: "user", field: "id" } },
   { name: "referenceId", type: "string", description: "Consent reference", isOptional: true },
   { name: "authorizationCodeId", type: "string", description: "Authorization code that started this token family", isOptional: true },
+  { name: "grantId", type: "string", description: "Grant shared by every rotation, used to revoke the grant's access tokens. Empty on rows stored before the column existed; such a row gets one at its next rotation", isOptional: true },
   { name: "resources", type: "string[]", description: "Resources the token may request", isOptional: true },
   { name: "requestedUserInfoClaims", type: "string[]", description: "UserInfo claims requested with `claims`", isOptional: true },
   { name: "scopes", type: "string[]", description: "Granted scopes" },
@@ -607,6 +978,8 @@ export const oauthRefreshTokenTableFields = [
   { name: "rotationReplayResponse", type: "string", description: "Encrypted response replayed within `refreshTokenReuseInterval`", isOptional: true },
   { name: "rotationReplayExpiresAt", type: "Date", description: "When the replay window ends", isOptional: true },
   { name: "authTime", type: "Date", description: "Original authentication time, kept for `auth_time`", isOptional: true },
+  { name: "acr", type: "string", description: "Authentication context class asserted at authorization, kept across rotation for refreshed ID tokens", isOptional: true },
+  { name: "amr", type: "string[]", description: "Authentication methods asserted at authorization, kept across rotation for refreshed ID tokens", isOptional: true },
   { name: "confirmation", type: "json", description: "`cnf` binding, such as a DPoP key thumbprint", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time" },
   { name: "expiresAt", type: "Date", description: "Expiry time" },
@@ -629,11 +1002,14 @@ export const oauthAccessTokenTableFields = [
   { name: "referenceId", type: "string", description: "Consent reference", isOptional: true },
   { name: "authorizationCodeId", type: "string", description: "Authorization code that started this token family", isOptional: true },
   { name: "refreshId", type: "string", description: "Refresh token this access token belongs to", isOptional: true, isForeignKey: true, references: { model: "oauthRefreshToken", field: "id" } },
+  { name: "grantId", type: "string", description: "Grant of the refresh token issued with this token, used to revoke it with any refresh token of the grant. Empty when the token was issued without a refresh token. Also empty on rows stored before the column existed; such a token is revoked only with its own refresh token", isOptional: true },
   { name: "resources", type: "string[]", description: "Resources the token is valid for", isOptional: true },
   { name: "requestedUserInfoClaims", type: "string[]", description: "UserInfo claims requested with `claims`", isOptional: true },
   { name: "scopes", type: "string[]", description: "Granted scopes" },
   { name: "revoked", type: "Date", description: "When the token was revoked", isOptional: true },
   { name: "confirmation", type: "json", description: "`cnf` binding, returned by introspection", isOptional: true },
+  { name: "act", type: "json", description: "`act` actor chain of a delegated token exchange, returned by introspection", isOptional: true },
+  { name: "accessTokenClaims", type: "json", description: "Per-issuance `accessTokenClaims` from `issueTokens`, returned by introspection", isOptional: true },
   { name: "createdAt", type: "Date", description: "Creation time" },
   { name: "expiresAt", type: "Date", description: "Expiry time" },
 ];
@@ -643,6 +1019,8 @@ export const oauthAccessTokenTableFields = [
 ### OAuth Consent
 
 Table Name: `oauthConsent`
+
+Holds what a user approved for a client under one consent reference. See [Stored consent](/docs/plugins/oauth-provider/sign-in-flow#stored-consent).
 
 export const oauthConsentTableFields = [
   { name: "id", type: "string", description: "Database ID of the consent", isPrimaryKey: true },
@@ -692,5 +1070,9 @@ Database adapters may map `clientId` on `oauthClient` to `id` for faster lookups
 
   <Card href="/docs/plugins/cimd" title="Client ID Metadata Documents">
     Identify clients by a metadata document URL.
+  </Card>
+
+  <Card href="/docs/plugins/ciba" title="Client-Initiated Backchannel Authentication">
+    Let a client ask a known user to approve access on their own device.
   </Card>
 </Cards>

@@ -1,3 +1,4 @@
+import type { BetterFetchOption } from "@better-fetch/fetch";
 import type { JWTPayload } from "jose";
 import type { AwaitableFunction } from "../types";
 import type { ProviderOptions } from "./index";
@@ -7,7 +8,10 @@ import type {
 	TokenEndpointAuth,
 	TokenEndpointSecretAuthentication,
 } from "./token-endpoint-auth";
-import { applyTokenEndpointAuth } from "./token-endpoint-auth";
+import {
+	applyTokenEndpointAuth,
+	setCallerTokenRequestHeaders,
+} from "./token-endpoint-auth";
 import { verifyJwsToken } from "./verify";
 
 interface AuthorizationCodeRequestInput {
@@ -19,6 +23,11 @@ interface AuthorizationCodeRequestInput {
 	authentication?: TokenEndpointSecretAuthentication | undefined;
 	tokenEndpointAuth?: TokenEndpointAuth | undefined;
 	tokenEndpoint?: string | undefined;
+	/**
+	 * The authorization server's issuer identifier, passed to client assertion
+	 * getters and custom authentication hooks.
+	 */
+	issuer?: string | undefined;
 	headers?: Record<string, string> | undefined;
 	additionalParams?: Record<string, string> | undefined;
 	resource?: (string | string[]) | undefined;
@@ -37,6 +46,13 @@ interface AuthorizationCodeRequestBaseInput {
 
 interface ValidateAuthorizationCodeInput extends AuthorizationCodeRequestInput {
 	tokenEndpoint: string;
+	/**
+	 * The fetch implementation for the request, such as one from
+	 * `createDpopFetch` to send DPoP proofs (RFC 9449).
+	 *
+	 * @default globalThis.fetch
+	 */
+	fetch?: BetterFetchOption["customFetchImpl"];
 }
 
 export async function authorizationCodeRequest({
@@ -47,6 +63,7 @@ export async function authorizationCodeRequest({
 	authentication,
 	tokenEndpointAuth,
 	tokenEndpoint,
+	issuer,
 	deviceId,
 	headers,
 	additionalParams = {},
@@ -70,6 +87,7 @@ export async function authorizationCodeRequest({
 		options,
 		tokenEndpoint: tokenEndpoint ?? "",
 		grantType: "authorization_code",
+		issuer,
 		tokenEndpointAuth,
 		authentication,
 	});
@@ -92,10 +110,7 @@ function buildAuthorizationCodeRequest({
 		"content-type": "application/x-www-form-urlencoded",
 		accept: "application/json",
 	};
-	// Lowercase keys so client authentication, written lowercase, replaces any caller value.
-	for (const [key, value] of Object.entries(headers ?? {})) {
-		requestHeaders[key.toLowerCase()] = value;
-	}
+	setCallerTokenRequestHeaders(requestHeaders, headers);
 
 	body.set("grant_type", "authorization_code");
 	body.set("code", code);
@@ -130,11 +145,17 @@ export async function validateAuthorizationCode({
 	tokenEndpoint,
 	authentication,
 	tokenEndpointAuth,
+	issuer,
 	deviceId,
 	headers,
 	additionalParams = {},
 	resource,
+	fetch,
 }: ValidateAuthorizationCodeInput) {
+	options = typeof options === "function" ? await options() : options;
+	// A client assertion's audience must be the endpoint that receives it.
+	const requestEndpoint = options.tokenEndpoint ?? tokenEndpoint;
+
 	const { body, headers: requestHeaders } = await authorizationCodeRequest({
 		code,
 		codeVerifier,
@@ -142,18 +163,23 @@ export async function validateAuthorizationCode({
 		options,
 		authentication,
 		tokenEndpointAuth,
-		tokenEndpoint,
+		tokenEndpoint: requestEndpoint,
+		issuer,
 		deviceId,
 		headers,
 		additionalParams,
 		resource,
 	});
 
-	const { data, error } = await fetchRefusingRedirects<object>(tokenEndpoint, {
-		method: "POST",
-		body: body,
-		headers: requestHeaders,
-	});
+	const { data, error } = await fetchRefusingRedirects<object>(
+		requestEndpoint,
+		{
+			method: "POST",
+			body: body,
+			headers: requestHeaders,
+			customFetchImpl: fetch,
+		},
+	);
 	if (error) {
 		throw error;
 	}

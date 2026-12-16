@@ -2,10 +2,18 @@ import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import { logger } from "@better-auth/core/env";
 import { BetterAuthError } from "@better-auth/core/error";
 import { CLIENT_ASSERTION_TYPE } from "@better-auth/core/oauth2";
+import {
+	isReservedOAuthClientMetadataField,
+	stripReservedOAuthClientMetadataExtensions,
+} from "./client-metadata";
+import { RESERVED_TOKEN_RESPONSE_FIELDS } from "./token-response-fields";
 import type {
 	ClientDiscovery,
+	OAuthBeforeTokenIssuanceInput,
 	OAuthClaimExtensionInput,
 	OAuthClientAuthenticationStrategy,
+	OAuthClientMetadataExtensionInput,
+	OAuthClientRegistrationMetadata,
 	OAuthMetadataExtensionInput,
 	OAuthOptions,
 	OAuthProviderExtension,
@@ -87,6 +95,7 @@ interface ExtensionKeys {
 	authMethods: string[];
 	assertionTypes: string[];
 	clientDiscoveryIds: string[];
+	interactionRequestParameters: string[];
 }
 
 /**
@@ -120,33 +129,99 @@ function collectExtensionKeys(
 			assertionTypes.push(assertionType);
 		}
 	}
-	const clientDiscoveries = extension.clientDiscovery
-		? Array.isArray(extension.clientDiscovery)
-			? extension.clientDiscovery
-			: [extension.clientDiscovery]
-		: [];
-	const clientDiscoveryIds = clientDiscoveries.map((discovery) => discovery.id);
+	const clientDiscoveryIds = toArray(extension.clientDiscovery).map(
+		(discovery) => discovery.id,
+	);
 	for (const clientDiscoveryId of clientDiscoveryIds) {
 		assertNonEmptyExtensionValue("client discovery id", clientDiscoveryId);
 	}
-	return { grantTypes, authMethods, assertionTypes, clientDiscoveryIds };
-}
-
-function assertNoDuplicateAcrossExtensions(label: string, values: string[]) {
-	const seen = new Set<string>();
-	for (const value of values) {
-		if (seen.has(value)) {
+	for (const field of extension.clientMetadata?.fields ?? []) {
+		assertNonEmptyExtensionValue("client metadata field", field);
+		if (isReservedOAuthClientMetadataField(field)) {
 			throw new BetterAuthError(
-				`OAuth Provider extensions register ${label} "${value}" more than once. Extension contributions must be disjoint.`,
+				`OAuth Provider extension client metadata field is reserved: ${field}`,
 			);
 		}
-		seen.add(value);
 	}
+	return {
+		grantTypes,
+		authMethods,
+		assertionTypes,
+		clientDiscoveryIds,
+		interactionRequestParameters: Object.keys(
+			extension.interactionRequests ?? {},
+		),
+	};
 }
 
 /**
- * Validates every extension and rejects two extensions registering the same
- * grant type, auth method, assertion type, or client discovery identifier:
+ * Names an extension in a setup error or warning. An extension without a
+ * `name` is described by its position in registration order and one thing it
+ * registers, skipping `conflictingValue` so both sides of a duplicate stay
+ * distinct.
+ */
+function describeExtension(
+	extensions: OAuthProviderExtension[],
+	extension: OAuthProviderExtension,
+	conflictingValue?: string,
+): string {
+	const name: unknown = extension.name;
+	if (typeof name === "string" && name.trim().length > 0) {
+		return `extension "${name}"`;
+	}
+	const position = `unnamed extension #${extensions.indexOf(extension) + 1}`;
+	const registered: [label: string, values: string[]][] = [
+		[
+			"client discovery",
+			toArray(extension.clientDiscovery).map((discovery) => discovery.id),
+		],
+		["grant type", Object.keys(extension.grants ?? {})],
+		[
+			"token_endpoint_auth_method",
+			Object.keys(extension.clientAuthentication ?? {}),
+		],
+		[
+			"interaction request parameter",
+			Object.keys(extension.interactionRequests ?? {}),
+		],
+	];
+	for (const [label, values] of registered) {
+		const value = values.find((candidate) => candidate !== conflictingValue);
+		if (value !== undefined) return `${position} (${label} "${value}")`;
+	}
+	return position;
+}
+
+function assertNoDuplicateAcrossExtensions(
+	label: string,
+	extensions: OAuthProviderExtension[],
+	values: (keys: ExtensionKeys) => string[],
+	keys: ExtensionKeys[],
+) {
+	const owners = new Map<string, OAuthProviderExtension>();
+	keys.forEach((extensionKeys, index) => {
+		const extension = extensions[index]!;
+		for (const value of values(extensionKeys)) {
+			const owner = owners.get(value);
+			if (owner === extension) {
+				throw new BetterAuthError(
+					`OAuth Provider ${describeExtension(extensions, extension, value)} registers ${label} "${value}" more than once.`,
+				);
+			}
+			if (owner !== undefined) {
+				throw new BetterAuthError(
+					`OAuth Provider ${describeExtension(extensions, owner, value)} and ${describeExtension(extensions, extension, value)} both register ${label} "${value}". Extension contributions must be disjoint.`,
+				);
+			}
+			owners.set(value, extension);
+		}
+	});
+}
+
+/**
+ * Validates every extension and rejects a grant type, auth method, assertion
+ * type, client discovery identifier, or interaction request parameter that two
+ * extensions, or one extension twice, register:
  * otherwise the first would win and the second be silently unreachable. Runs at
  * setup over the whole list; extensions number in the single digits, so a full
  * re-scan per registration is cheaper than the bookkeeping to cache it.
@@ -154,23 +229,15 @@ function assertNoDuplicateAcrossExtensions(label: string, values: string[]) {
 export function validateOAuthProviderExtensions(
 	extensions: OAuthProviderExtension[] | undefined,
 ) {
-	const keys = (extensions ?? []).map(collectExtensionKeys);
-	assertNoDuplicateAcrossExtensions(
-		"grant type",
-		keys.flatMap((k) => k.grantTypes),
-	);
-	assertNoDuplicateAcrossExtensions(
-		"token_endpoint_auth_method",
-		keys.flatMap((k) => k.authMethods),
-	);
-	assertNoDuplicateAcrossExtensions(
-		"client_assertion_type",
-		keys.flatMap((k) => k.assertionTypes),
-	);
-	assertNoDuplicateAcrossExtensions(
-		"client discovery id",
-		keys.flatMap((k) => k.clientDiscoveryIds),
-	);
+	const list = extensions ?? [];
+	const keys = list.map(collectExtensionKeys);
+	const check = (label: string, values: (k: ExtensionKeys) => string[]) =>
+		assertNoDuplicateAcrossExtensions(label, list, values, keys);
+	check("grant type", (k) => k.grantTypes);
+	check("token_endpoint_auth_method", (k) => k.authMethods);
+	check("client_assertion_type", (k) => k.assertionTypes);
+	check("client discovery id", (k) => k.clientDiscoveryIds);
+	check("interaction request parameter", (k) => k.interactionRequestParameters);
 }
 
 /**
@@ -227,6 +294,19 @@ function getOAuthProviderExtensions(
 }
 
 /**
+ * The `beforeAuthorization` hooks in the order they run: extensions in
+ * registration order, then the provider's own option.
+ */
+export function getBeforeAuthorizationHooks(opts: OAuthOptions<Scope[]>) {
+	return [
+		...getOAuthProviderExtensions(opts).map(
+			(extension) => extension.beforeAuthorization,
+		),
+		opts.beforeAuthorization,
+	].filter((hook) => hook !== undefined);
+}
+
+/**
  * Flattens the client-id discovery sources contributed by every registered
  * extension into a single ordered list. `getClient()` consults them in order;
  * the metadata endpoints merge their `discoveryMetadata`.
@@ -234,11 +314,14 @@ function getOAuthProviderExtensions(
 export function getClientDiscoveries(
 	opts: OAuthOptions<Scope[]>,
 ): ClientDiscovery[] {
-	return getOAuthProviderExtensions(opts).flatMap((extension) => {
-		const discovery = extension.clientDiscovery;
-		if (!discovery) return [];
-		return Array.isArray(discovery) ? discovery : [discovery];
-	});
+	return getOAuthProviderExtensions(opts).flatMap((extension) =>
+		toArray(extension.clientDiscovery),
+	);
+}
+
+function toArray<T>(value: T | T[] | undefined): T[] {
+	if (value === undefined) return [];
+	return Array.isArray(value) ? value : [value];
 }
 
 /**
@@ -261,6 +344,7 @@ export function getClientDiscoveries(
  * ```ts
  * init(ctx) {
  *   extendOAuthProvider(ctx, {
+ *     name: "my-plugin",
  *     grants: { "urn:example:grant": async ({ provider }) => provider.issueTokens(...) },
  *   });
  * }
@@ -298,6 +382,35 @@ export function getSupportedGrantTypes(
 			...getExtensionGrantTypes(opts),
 		]),
 	);
+}
+
+/**
+ * Finds the interaction request a query identifies, such as a device approval
+ * keyed by `user_code`. Authorization requests, which carry `response_type` or
+ * a pushed `request_uri`, never match.
+ */
+export function getExtensionInteractionRequest(
+	opts: OAuthOptions<Scope[]>,
+	query: object,
+) {
+	const parameters = query as Record<string, unknown>;
+	if (
+		parameters.response_type !== undefined ||
+		parameters.request_uri !== undefined
+	) {
+		return undefined;
+	}
+	for (const extension of getOAuthProviderExtensions(opts)) {
+		for (const [parameter, handler] of Object.entries(
+			extension.interactionRequests ?? {},
+		)) {
+			const value = parameters[parameter];
+			if (typeof value === "string" && value) {
+				return { parameter, handler, value };
+			}
+		}
+	}
+	return undefined;
 }
 
 export function getExtensionGrantHandler(
@@ -369,12 +482,33 @@ export function getExtensionClientAuthenticationStrategy(
 	return undefined;
 }
 
+const warnedMetadataCollisions = new WeakMap<object, Set<string>>();
+
+// Discovery documents are rebuilt per request; log each warning once per provider.
+function warnMetadataCollisionOnce(
+	ctx: GenericEndpointContext,
+	opts: OAuthOptions<Scope[]>,
+	message: string,
+) {
+	let warned = warnedMetadataCollisions.get(opts);
+	if (!warned) {
+		warned = new Set();
+		warnedMetadataCollisions.set(opts, warned);
+	}
+	if (warned.has(message)) return;
+	warned.add(message);
+	ctx.context.logger.warn(message);
+}
+
 /**
- * Merges each registered extension's `metadata()` contribution into `document`,
- * first-wins: the provider owns every key it already wrote, so an extension can
- * add fields but never override core. A key two extensions contribute keeps the
- * first-registered value and logs a warning. Each contributor sees the base `document`,
- * not the running accumulation, so contributions stay order-independent.
+ * Builds the discovery document from the provider's `core` fields, each client
+ * discovery's `discoveryMetadata` (later discoveries override earlier ones),
+ * and each extension's `metadata()` result. Keys the provider owns are kept,
+ * and extensions only add keys no client discovery set. Two extension lists
+ * under one key combine without duplicates; any other shared extension key
+ * keeps the first value. Every ignored contribution logs a warning.
+ * `metadata()` sees the provider and client-discovery fields only, so
+ * contributions stay order-independent.
  */
 export function applyOAuthProviderMetadataExtensions<
 	T extends AuthServerMetadata | OIDCMetadata,
@@ -382,22 +516,65 @@ export function applyOAuthProviderMetadataExtensions<
 	ctx: GenericEndpointContext,
 	opts: OAuthOptions<Scope[]>,
 	type: OAuthMetadataExtensionInput["type"],
-	document: T,
+	core: T,
 ): T {
-	const next: Record<string, unknown> = { ...document };
-	for (const extension of getOAuthProviderExtensions(opts)) {
+	const extensions = getOAuthProviderExtensions(opts);
+	const warn = (message: string) =>
+		warnMetadataCollisionOnce(ctx, opts, message);
+	const describe = (extension: OAuthProviderExtension) =>
+		describeExtension(extensions, extension);
+	// Null-prototype targets keep own keys such as `__proto__` as plain data.
+	const discoveryMetadata: Record<string, unknown> = Object.create(null);
+	const discoveryOwners = new Map<string, OAuthProviderExtension>();
+	for (const extension of extensions) {
+		for (const discovery of toArray(extension.clientDiscovery)) {
+			for (const [key, value] of Object.entries(
+				discovery.discoveryMetadata ?? {},
+			)) {
+				if (Object.hasOwn(core, key)) {
+					warn(
+						`oauth-provider: ${describe(extension)} contributed the client discovery metadata key "${key}" to ${type}, which the provider owns; ignoring it.`,
+					);
+				}
+				discoveryMetadata[key] = value;
+				discoveryOwners.set(key, extension);
+			}
+		}
+	}
+	const document = { ...discoveryMetadata, ...core };
+	const owners = new Map<string, OAuthProviderExtension>();
+	const next: Record<string, unknown> = Object.assign(
+		Object.create(null),
+		document,
+	);
+	for (const extension of extensions) {
 		const contribution = extension.metadata?.({ ctx, opts, type, document });
 		for (const [key, value] of Object.entries(contribution ?? {})) {
-			if (!(key in next)) {
+			const existing = next[key];
+			const owner = owners.get(key);
+			const discoveryOwner = discoveryOwners.get(key);
+			if (Object.hasOwn(core, key)) {
+				warn(
+					`oauth-provider: ${describe(extension)} contributed the discovery metadata key "${key}" to ${type}, which the provider owns; ignoring it.`,
+				);
+			} else if (discoveryOwner !== undefined) {
+				warn(
+					`oauth-provider: ${describe(extension)} contributed the discovery metadata key "${key}" to ${type}, which the client discovery of ${describe(discoveryOwner)} sets; keeping the client discovery's value.`,
+				);
+			} else if (owner === undefined) {
 				next[key] = value;
-			} else if (!(key in document)) {
-				ctx.context.logger.warn(
-					`oauth-provider: two extensions contributed the discovery metadata key "${key}" to ${type}; keeping the first-registered value.`,
+				owners.set(key, extension);
+			} else if (Array.isArray(existing) && Array.isArray(value)) {
+				next[key] = [...new Set([...existing, ...value])];
+			} else {
+				warn(
+					`oauth-provider: ${describe(owner)} and ${describe(extension)} both contributed the discovery metadata key "${key}" to ${type}; keeping the value from ${describe(owner)}.`,
 				);
 			}
 		}
 	}
-	return next as T;
+	const published: Record<string, unknown> = { ...next };
+	return published as T;
 }
 
 async function collectClaims(
@@ -405,25 +582,72 @@ async function collectClaims(
 	run: (
 		extension: OAuthProviderExtension,
 	) => Awaitable<Record<string, unknown> | undefined>,
+	contributionLabel = "claim",
 ) {
+	const extensions = getOAuthProviderExtensions(opts);
 	const claims: Record<string, unknown> = {};
+	const owners = new Map<string, OAuthProviderExtension>();
 	// First contributor wins a key, matching metadata extensions. Extensions are
 	// expected to contribute disjoint claims, so a collision is a
 	// misconfiguration: keep the first value and warn rather than silently
-	// shadow the later contributor.
-	for (const extension of getOAuthProviderExtensions(opts)) {
+	// shadow the later contributor. An `undefined` value is not a contribution.
+	for (const extension of extensions) {
 		const contribution = (await run(extension)) ?? {};
 		for (const [key, value] of Object.entries(contribution)) {
-			if (key in claims) {
+			if (value === undefined) continue;
+			const owner = owners.get(key);
+			if (owner !== undefined) {
 				logger.warn(
-					`oauth-provider: two extensions contributed the claim "${key}"; keeping the first-registered value.`,
+					`oauth-provider: ${describeExtension(extensions, owner)} and ${describeExtension(extensions, extension)} both contributed the ${contributionLabel} "${key}"; keeping the value from ${describeExtension(extensions, owner)}.`,
 				);
 				continue;
 			}
 			claims[key] = value;
+			owners.set(key, extension);
 		}
 	}
 	return claims;
+}
+
+/**
+ * Runs each extension's `beforeTokenIssuance` in registration order, then the
+ * option's, each with its own input from `createInput`. The first throw
+ * refuses the issuance.
+ */
+export async function runBeforeTokenIssuance(
+	opts: OAuthOptions<Scope[]>,
+	createInput: () => OAuthBeforeTokenIssuanceInput,
+) {
+	for (const extension of getOAuthProviderExtensions(opts)) {
+		if (extension.beforeTokenIssuance) {
+			await extension.beforeTokenIssuance(createInput());
+		}
+	}
+	if (opts.beforeTokenIssuance) await opts.beforeTokenIssuance(createInput());
+}
+
+/**
+ * Collects every extension's `tokenResponseFields`, first contributor winning
+ * a field, without the fields the provider owns.
+ */
+export async function collectExtensionTokenResponseFields(
+	opts: OAuthOptions<Scope[]>,
+	createInput: () => OAuthBeforeTokenIssuanceInput,
+) {
+	const fields = await collectClaims(
+		opts,
+		(extension) => extension.tokenResponseFields?.(createInput()),
+		"token response field",
+	);
+	for (const key of Object.keys(fields)) {
+		if (RESERVED_TOKEN_RESPONSE_FIELDS.has(key)) {
+			logger.warn(
+				`oauth-provider: an extension contributed the token response field "${key}", which the provider owns; leaving it out.`,
+			);
+			delete fields[key];
+		}
+	}
+	return fields;
 }
 
 export function collectExtensionAccessTokenClaims(
@@ -449,6 +673,52 @@ export function collectExtensionUserInfoClaims(
 	return collectClaims(opts, (extension) =>
 		extension.claims?.userInfo?.(input),
 	);
+}
+
+/** Whether any extension declares client metadata fields or a validator. */
+export function hasExtensionClientMetadata(
+	opts: OAuthOptions<Scope[]>,
+): boolean {
+	return getOAuthProviderExtensions(opts).some(
+		(extension) => extension.clientMetadata,
+	);
+}
+
+/** Registration fields that extensions define, stored in the client's `metadata`. */
+export function getExtensionClientMetadataFields(
+	opts: OAuthOptions<Scope[]>,
+): Set<string> {
+	return new Set(
+		getOAuthProviderExtensions(opts).flatMap(
+			(extension) => extension.clientMetadata?.fields ?? [],
+		),
+	);
+}
+
+/**
+ * Runs every extension's client metadata validator, in registration order.
+ * Extensions read their fields from `metadata` only, so `metadata` and
+ * declared fields are removed from the client they receive; a metadata
+ * document carries declared fields at its top level.
+ */
+export async function validateExtensionClientMetadata(
+	opts: OAuthOptions<Scope[]>,
+	client: OAuthClientRegistrationMetadata,
+	metadata: Record<string, unknown> | undefined,
+): Promise<void> {
+	const { metadata: _metadata, ...coreClient } = client;
+	const extensionFields = getExtensionClientMetadataFields(opts);
+	const input: OAuthClientMetadataExtensionInput = {
+		client: Object.fromEntries(
+			Object.entries(coreClient).filter(
+				([field]) => !extensionFields.has(field),
+			),
+		) as Omit<OAuthClientRegistrationMetadata, "metadata">,
+		metadata: stripReservedOAuthClientMetadataExtensions(metadata) ?? {},
+	};
+	for (const extension of getOAuthProviderExtensions(opts)) {
+		await extension.clientMetadata?.validate?.(input);
+	}
 }
 
 /**

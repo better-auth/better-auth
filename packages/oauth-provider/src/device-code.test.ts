@@ -1,13 +1,14 @@
 import { getAuthTables } from "@better-auth/core/db";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { memoryAdapter } from "@better-auth/memory-adapter";
+import { APIError } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
 import { deviceAuthorizationClient } from "better-auth/client/plugins";
 import { openAPI } from "better-auth/plugins";
 import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { decodeJwt } from "jose";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { oauthDeviceAuthorizationClient, oauthProviderClient } from "./client";
 import {
@@ -15,6 +16,11 @@ import {
 	oauthDeviceAuthorization,
 } from "./device-code";
 import { oauthProvider } from "./oauth";
+import { createDpopKey, createDpopProof } from "./test-utils/dpop";
+import type {
+	OAuthAuthenticationContext,
+	OAuthBeforeTokenIssuanceInput,
+} from "./types";
 
 const FORM_HEADERS = { "content-type": "application/x-www-form-urlencoded" };
 
@@ -22,6 +28,63 @@ interface TokenErrorBody {
 	status?: number;
 	error?: string;
 	error_description?: string;
+}
+
+/** Accepts any instance's test client, whose types depend on its options. */
+interface TestClient {
+	$fetch: (path: never, options: never) => Promise<unknown>;
+}
+
+/** Sends a browser-style request and returns the URL the provider redirects to. */
+async function fetchRedirect(
+	client: TestClient,
+	path: string,
+	init: { headers: Headers; method?: "POST"; body?: Record<string, unknown> },
+) {
+	const fetchJSON = client.$fetch as (
+		path: string,
+		options: typeof init,
+	) => Promise<{
+		data: { url: string } | null;
+		error: TokenErrorBody | null;
+	}>;
+	const headers = new Headers(init.headers);
+	headers.set("accept", "application/json");
+	const { data, error } = await fetchJSON(path, { ...init, headers });
+	if (error || !data) throw error;
+	return data.url;
+}
+
+/**
+ * Opens `/oauth2/authorize?user_code=…` as a device verification page does and
+ * returns the signed query of the page it redirects to.
+ */
+async function openDeviceConsent(
+	client: TestClient,
+	userCode: string,
+	headers: Headers,
+) {
+	const url = await fetchRedirect(
+		client,
+		`/oauth2/authorize?user_code=${encodeURIComponent(userCode)}`,
+		{ headers },
+	);
+	return new URL(url, "http://localhost").searchParams;
+}
+
+/** Answers a device's consent page and returns where the user is sent. */
+async function answerDeviceConsent(
+	client: TestClient,
+	userCode: string,
+	headers: Headers,
+	answer: { accept: boolean; scope?: string } = { accept: true },
+) {
+	const consent = await openDeviceConsent(client, userCode, headers);
+	return fetchRedirect(client, "/oauth2/consent", {
+		method: "POST",
+		headers,
+		body: { ...answer, oauth_query: consent.toString() },
+	});
 }
 
 describe("oauth-provider device-code composition", () => {
@@ -232,6 +295,8 @@ describe("oauth-provider device-code grant", async () => {
 	const resource = "https://api.example.com";
 	const secondResource = "https://files.example.com";
 	const onDeviceAuthRequest = vi.fn();
+	const beforeTokenIssuance =
+		vi.fn<(input: OAuthBeforeTokenIssuanceInput) => void | Promise<void>>();
 
 	const { auth, client, db, signInWithTestUser } = await getTestInstance(
 		{
@@ -245,6 +310,7 @@ describe("oauth-provider device-code grant", async () => {
 					enforcePerClientResources: false,
 					allowDynamicClientRegistration: true,
 					scopes: ["openid", "profile", "email", "offline_access"],
+					beforeTokenIssuance: (input) => beforeTokenIssuance(input),
 				}),
 				oauthDeviceAuthorization({
 					expiresIn: "5min",
@@ -308,14 +374,11 @@ describe("oauth-provider device-code grant", async () => {
 		const { device_code, user_code } = await auth.api.deviceCode({
 			body: { client_id: clientId, scope, resource: requestedResource },
 		});
-		const verification = await auth.api.deviceVerify({
-			query: { user_code },
-			headers,
-		});
 		if (requestedResource !== undefined) {
-			expect(verification.resource).toEqual(requestedResource);
+			const consent = await openDeviceConsent(client, user_code, headers);
+			expect(consent.getAll("resource")).toEqual([requestedResource].flat());
 		}
-		await auth.api.deviceApprove({ body: { userCode: user_code }, headers });
+		await answerDeviceConsent(client, user_code, headers);
 		return device_code;
 	}
 
@@ -329,19 +392,9 @@ describe("oauth-provider device-code grant", async () => {
 
 	/** Polls an approved device code with a DPoP proof. */
 	async function createDpopPoller(clientId: string, deviceCode: string) {
-		const { privateKey, publicKey } = await generateKeyPair("ES256", {
-			extractable: true,
-		});
-		const publicJwk = await exportJWK(publicKey);
+		const key = await createDpopKey();
 		const proofFor = (htu = `${baseURL}/api/auth/oauth2/token`) =>
-			new SignJWT({
-				jti: crypto.randomUUID(),
-				htm: "POST",
-				htu,
-				iat: Math.floor(Date.now() / 1000),
-			})
-				.setProtectedHeader({ typ: "dpop+jwt", alg: "ES256", jwk: publicJwk })
-				.sign(privateKey);
+			createDpopProof(key, { url: htu });
 		const poll = (proof: string) =>
 			client.$fetch<Record<string, unknown>>("/oauth2/token", {
 				method: "POST",
@@ -376,6 +429,91 @@ describe("oauth-provider device-code grant", async () => {
 		expect(issued.data?.token_type).toBe("DPoP");
 	});
 
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/10407
+	 */
+	it("keeps an approved device code when beforeTokenIssuance refuses", async () => {
+		const clientId = await createDeviceClient();
+		const deviceCode = await approvedDeviceCode(clientId);
+		const where = [{ field: "deviceCode", value: deviceCode }];
+		let storedDuringHook: { status?: string } | null = null;
+		beforeTokenIssuance.mockImplementationOnce(async () => {
+			storedDuringHook = await db.findOne({ model: "deviceCode", where });
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_grant",
+				error_description: "device not attested",
+			});
+		});
+		const poll = () =>
+			pollToken({
+				grant_type: DEVICE_CODE_GRANT_TYPE,
+				device_code: deviceCode,
+				client_id: clientId,
+			});
+
+		const refused = await poll();
+
+		expect(refused.error).toMatchObject({
+			status: 400,
+			error: "invalid_grant",
+			error_description: "device not attested",
+		});
+		expect(storedDuringHook).toMatchObject({ status: "approved" });
+		expect(beforeTokenIssuance).toHaveBeenCalledTimes(1);
+		expect(beforeTokenIssuance.mock.calls[0]![0]).toMatchObject({
+			grantType: DEVICE_CODE_GRANT_TYPE,
+			user: { id: user.id },
+			grantRequest: { deviceCode, status: "approved" },
+		});
+		expect(await db.findOne({ model: "deviceCode", where })).toMatchObject({
+			status: "approved",
+		});
+
+		// The refused poll counted toward the polling interval.
+		await db.update({
+			model: "deviceCode",
+			where,
+			update: { lastPolledAt: new Date(0) },
+		});
+		const issued = await poll();
+		expect(issued.error).toBeNull();
+		expect(issued.data?.token_type).toBe("Bearer");
+		expect(beforeTokenIssuance).toHaveBeenCalledTimes(2);
+		expect(await db.findOne({ model: "deviceCode", where })).toBeNull();
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc8628#section-3.5
+	 */
+	it("refuses a device code that expires while beforeTokenIssuance runs", async () => {
+		const clientId = await createDeviceClient();
+		const deviceCode = await approvedDeviceCode(clientId);
+		const where = [{ field: "deviceCode", value: deviceCode }];
+		const expiresAt = new Date(Date.now() + 2_000);
+		await db.update({
+			model: "deviceCode",
+			where,
+			update: { expiresAt },
+		});
+		// The hook waits out the expiry, so it has run when the claim finds the
+		// code expired.
+		beforeTokenIssuance.mockImplementationOnce(async () => {
+			await new Promise((resolve) =>
+				setTimeout(resolve, Math.max(0, expiresAt.getTime() - Date.now()) + 20),
+			);
+		});
+
+		const result = await pollToken({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code: deviceCode,
+			client_id: clientId,
+		});
+
+		expect(result.data).toBeNull();
+		expect(result.error).toMatchObject({ error: "expired_token" });
+		expect(beforeTokenIssuance).toHaveBeenCalledTimes(1);
+	});
+
 	it("issues once when two polls with one DPoP proof arrive together", async () => {
 		const clientId = await createDeviceClient();
 		const { proofFor, poll } = await createDpopPoller(
@@ -388,11 +526,14 @@ describe("oauth-provider device-code grant", async () => {
 		const successes = results.filter((result) => result.error === null);
 		expect(successes).toHaveLength(1);
 		expect(successes[0]?.data?.token_type).toBe("DPoP");
-		// The loser either finds the code claimed or sees the winner's poll time.
+		// The loser finds the proof already used, finds the code claimed, or
+		// sees the winner's poll time.
 		const loser = results.find((result) => result.error !== null)?.error as
 			| { error?: string }
 			| undefined;
-		expect(["invalid_grant", "slow_down"]).toContain(loser?.error);
+		expect(["invalid_dpop_proof", "invalid_grant", "slow_down"]).toContain(
+			loser?.error,
+		);
 	});
 
 	it("accepts a confidential client authenticated with Basic without body client_id", async () => {
@@ -426,11 +567,12 @@ describe("oauth-provider device-code grant", async () => {
 		expect(response.error).toBeNull();
 		expect(response.data?.device_code).toEqual(expect.any(String));
 		expect(response.data?.user_code).toEqual(expect.any(String));
-		const verification = await auth.api.deviceVerify({
-			query: { user_code: response.data?.user_code as string },
+		const consent = await openDeviceConsent(
+			client,
+			response.data?.user_code as string,
 			headers,
-		});
-		expect(verification.client_id).toBe(created.client_id);
+		);
+		expect(consent.get("client_id")).toBe(created.client_id);
 	});
 
 	it("accepts a confidential client authenticated with client_secret_post", async () => {
@@ -465,11 +607,12 @@ describe("oauth-provider device-code grant", async () => {
 		expect(response.error).toBeNull();
 		expect(response.data?.device_code).toEqual(expect.any(String));
 		expect(response.data?.user_code).toEqual(expect.any(String));
-		const verification = await auth.api.deviceVerify({
-			query: { user_code: response.data?.user_code as string },
+		const consent = await openDeviceConsent(
+			client,
+			response.data?.user_code as string,
 			headers,
-		});
-		expect(verification.client_id).toBe(created.client_id);
+		);
+		expect(consent.get("client_id")).toBe(created.client_id);
 	});
 
 	it("accepts client_secret_post through the in-process API contract", async () => {
@@ -567,11 +710,12 @@ describe("oauth-provider device-code grant", async () => {
 		);
 
 		expect(response.error).toBeNull();
-		const verification = await assertionAuth.api.deviceVerify({
-			query: { user_code: response.data?.user_code as string },
+		const consent = await openDeviceConsent(
+			assertionClient,
+			response.data?.user_code as string,
 			headers,
-		});
-		expect(verification.client_id).toBe(assertionClientId);
+		);
+		expect(consent.get("client_id")).toBe(assertionClientId);
 	});
 
 	it("rejects multiple client authentication methods and repeated authentication parameters", async () => {
@@ -1068,70 +1212,85 @@ describe("oauth-provider device-code grant", async () => {
 		expect(idToken.aud).toBe(clientId);
 	});
 
-	it("does not redeem a device grant after approval from a revoked cached session", async () => {
-		const {
-			auth: guardedAuth,
-			client: guardedClient,
-			signInWithTestUser: signIn,
-			cookieSetter,
-		} = await getTestInstance(
-			{
-				baseURL,
-				session: { cookieCache: { enabled: true, maxAge: 60 } },
-				plugins: [
-					jwt({ jwt: { issuer: baseURL } }),
-					oauthProvider({
-						loginPage: "/login",
-						consentPage: "/consent",
-						allowDynamicClientRegistration: true,
-						scopes: ["openid", "profile", "email"],
-					}),
-					oauthDeviceAuthorization(),
-				],
-			},
-			{ clientOptions: { plugins: [oauthProviderClient()] } },
-		);
-		const { headers } = await signIn();
-		const registered = await guardedAuth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				token_endpoint_auth_method: "none",
-				grant_types: [DEVICE_CODE_GRANT_TYPE],
-				scope: "openid profile email",
-				application_type: "native",
-			},
-		});
-		const current = await guardedClient.getSession({
-			fetchOptions: { headers, onSuccess: cookieSetter(headers) },
-		});
-		const { device_code, user_code } = await guardedAuth.api.deviceCode({
-			body: { client_id: registered!.client_id },
-		});
-		await guardedAuth.api.deviceVerify({ query: { user_code }, headers });
-		const ctx = await guardedAuth.$context;
-		await ctx.internalAdapter.deleteSession(current.data!.session.token);
-
-		await expect(
-			guardedAuth.api.deviceApprove({
-				body: { userCode: user_code },
+	/**
+	 * @see https://github.com/better-auth/better-auth/pull/12198
+	 */
+	it.each([
+		["approval", true],
+		["denial", false],
+	])(
+		"does not record a device %s from a revoked cached session",
+		async (_, accept) => {
+			const {
+				auth: guardedAuth,
+				client: guardedClient,
+				signInWithTestUser: signIn,
+				cookieSetter,
+			} = await getTestInstance(
+				{
+					baseURL,
+					session: { cookieCache: { enabled: true, maxAge: 60 } },
+					plugins: [
+						jwt({ jwt: { issuer: baseURL } }),
+						oauthProvider({
+							loginPage: "/login",
+							consentPage: "/consent",
+							allowDynamicClientRegistration: true,
+							scopes: ["openid", "profile", "email"],
+						}),
+						oauthDeviceAuthorization(),
+					],
+				},
+				{ clientOptions: { plugins: [oauthProviderClient()] } },
+			);
+			const { headers } = await signIn();
+			const registered = await guardedAuth.api.adminCreateOAuthClient({
 				headers,
-			}),
-		).rejects.toMatchObject({ status: "UNAUTHORIZED" });
-		const polled = await guardedClient.$fetch<Record<string, unknown>>(
-			"/oauth2/token",
-			{
+				body: {
+					token_endpoint_auth_method: "none",
+					grant_types: [DEVICE_CODE_GRANT_TYPE],
+					scope: "openid profile email",
+					application_type: "native",
+				},
+			});
+			const current = await guardedClient.getSession({
+				fetchOptions: { headers, onSuccess: cookieSetter(headers) },
+			});
+			const { device_code, user_code } = await guardedAuth.api.deviceCode({
+				body: { client_id: registered!.client_id },
+			});
+			const consent = await openDeviceConsent(
+				guardedClient,
+				user_code,
+				headers,
+			);
+			const ctx = await guardedAuth.$context;
+			await ctx.internalAdapter.deleteSession(current.data!.session.token);
+
+			const answered = await fetchRedirect(guardedClient, "/oauth2/consent", {
 				method: "POST",
-				body: new URLSearchParams({
-					grant_type: DEVICE_CODE_GRANT_TYPE,
-					device_code,
-					client_id: registered!.client_id,
-				}),
-				headers: FORM_HEADERS,
-			},
-		);
-		expect(polled.data?.access_token).toBeUndefined();
-		expect(polled.error).not.toBeNull();
-	});
+				headers,
+				body: { accept, oauth_query: consent.toString() },
+			});
+			expect(new URL(answered, baseURL).searchParams.get("status")).toBeNull();
+			const polled = await guardedClient.$fetch<Record<string, unknown>>(
+				"/oauth2/token",
+				{
+					method: "POST",
+					body: new URLSearchParams({
+						grant_type: DEVICE_CODE_GRANT_TYPE,
+						device_code,
+						client_id: registered!.client_id,
+					}),
+					headers: FORM_HEADERS,
+				},
+			);
+			expect(polled.data?.access_token).toBeUndefined();
+			expect((polled.error as TokenErrorBody).error).toBe(
+				"authorization_pending",
+			);
+		},
+	);
 
 	it("returns invalid_request when device-code polling omits client_id", async () => {
 		const clientId = await createDeviceClient();
@@ -1267,15 +1426,10 @@ describe("oauth-provider device-code grant", async () => {
 
 		expect(response.error).toBeNull();
 		const { headers } = await signInWithTestUser();
-		const verification = await auth.api.deviceVerify({
-			query: { user_code: response.data!.user_code as string },
-			headers,
-		});
-		expect(verification.resource).toBeUndefined();
-		await auth.api.deviceApprove({
-			body: { userCode: response.data!.user_code as string },
-			headers,
-		});
+		const userCode = response.data!.user_code as string;
+		const consent = await openDeviceConsent(client, userCode, headers);
+		expect(consent.getAll("resource")).toEqual([]);
+		await answerDeviceConsent(client, userCode, headers);
 
 		const token = await pollToken({
 			grant_type: DEVICE_CODE_GRANT_TYPE,
@@ -1343,11 +1497,12 @@ describe("oauth-provider device-code grant", async () => {
 		expect(response.error).toBeNull();
 
 		const { headers } = await signInWithTestUser();
-		const verification = await auth.api.deviceVerify({
-			query: { user_code: response.data!.user_code as string },
+		const consent = await openDeviceConsent(
+			client,
+			response.data!.user_code as string,
 			headers,
-		});
-		expect(verification.resource).toEqual([resource, secondResource]);
+		);
+		expect(consent.getAll("resource")).toEqual([resource, secondResource]);
 	});
 
 	it("validates every repeated form-encoded resource", async () => {
@@ -1491,11 +1646,9 @@ describe("oauth-provider device-code grant", async () => {
 	it("preserves an approved code when user lookup fails before OAuth issuance", async () => {
 		const clientId = await createDeviceClient();
 		const deviceCode = await approvedDeviceCode(clientId);
-		await db.update({
-			model: "deviceCode",
-			where: [{ field: "deviceCode", value: deviceCode }],
-			update: { userId: "missing-user" },
-		});
+		// The user's consent still exists, so the user lookup is what fails.
+		const context = await auth.$context;
+		vi.spyOn(context.internalAdapter, "findUserById").mockResolvedValue(null);
 
 		const response = await pollToken({
 			grant_type: DEVICE_CODE_GRANT_TYPE,
@@ -1555,8 +1708,7 @@ describe("oauth-provider device-code grant", async () => {
 		const { device_code, user_code } = await auth.api.deviceCode({
 			body: { client_id: clientId, scope: "openid" },
 		});
-		await auth.api.deviceVerify({ query: { user_code }, headers });
-		await auth.api.deviceDeny({ body: { userCode: user_code }, headers });
+		await answerDeviceConsent(client, user_code, headers, { accept: false });
 
 		const res = await pollToken({
 			grant_type: DEVICE_CODE_GRANT_TYPE,
@@ -1984,14 +2136,8 @@ describe("oauth-provider device-code grant reuse", async () => {
 	});
 
 	it("keeps each auth instance bound to its own provider options", async () => {
-		const { headers } = await first.signInWithTestUser();
-		const { device_code, user_code } = await first.auth.api.deviceCode({
+		const { device_code } = await first.auth.api.deviceCode({
 			body: { client_id: discoveredClientId, scope: "openid" },
-		});
-		await first.auth.api.deviceVerify({ query: { user_code }, headers });
-		await first.auth.api.deviceApprove({
-			body: { userCode: user_code },
-			headers,
 		});
 
 		const res = await first.client.$fetch<Record<string, unknown>>(
@@ -2008,6 +2154,739 @@ describe("oauth-provider device-code grant reuse", async () => {
 
 		expect(res.error?.status).toBe(400);
 		expect((res.error as TokenErrorBody)?.error).toBe("invalid_grant");
+	});
+});
+
+describe("oauth-provider device approval through the consent flow", async () => {
+	const baseURL = "http://localhost:3000";
+	const resource = "https://api.example.com";
+	const referenceClaim = "https://example.com/reference";
+	const firstPartyClientId = "first-party-cli";
+	const requireReference = (): string => {
+		throw new APIError("BAD_REQUEST", { error: "reference_required" });
+	};
+	let resolveReference: () => string | undefined = requireReference;
+	let needsSelection = false;
+	const consentReferenceId = vi.fn(() => resolveReference());
+	const mfaAcr = "urn:example:acr:mfa";
+	const resolveAuthenticationContext =
+		vi.fn<() => OAuthAuthenticationContext | undefined>();
+	const { auth, client, db, signInWithTestUser, signInWithUser } =
+		await getTestInstance(
+			{
+				baseURL,
+				plugins: [
+					jwt({ jwt: { issuer: baseURL } }),
+					oauthProvider({
+						loginPage: "/login",
+						consentPage: "/consent",
+						resources: [resource],
+						enforcePerClientResources: false,
+						scopes: ["openid", "offline_access"],
+						postLogin: {
+							page: "/select-organization",
+							shouldRedirect: () => needsSelection,
+							consentReferenceId,
+						},
+						customAccessTokenClaims: ({ referenceId }) => ({
+							[referenceClaim]: referenceId,
+						}),
+						authenticationContext: {
+							acrValuesSupported: ["0", mfaAcr],
+							resolve: resolveAuthenticationContext,
+						},
+					}),
+					oauthDeviceAuthorization({
+						interval: "1s",
+						validateClient: (clientId) => clientId === firstPartyClientId,
+					}),
+				],
+			},
+			{ clientOptions: { plugins: [oauthProviderClient()] } },
+		);
+
+	async function startDevice(clientBody: Record<string, unknown> = {}) {
+		const { headers, user } = await signInWithTestUser();
+		const created = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				token_endpoint_auth_method: "none",
+				application_type: "native",
+				grant_types: [DEVICE_CODE_GRANT_TYPE, "refresh_token"],
+				scope: "openid offline_access",
+				...clientBody,
+			},
+		});
+		const clientId = created!.client_id;
+		const { device_code, user_code } = await auth.api.deviceCode({
+			body: { client_id: clientId, scope: "openid offline_access", resource },
+		});
+		consentReferenceId.mockClear();
+		const poll = (body: Record<string, string>) =>
+			client.$fetch<{
+				access_token: string;
+				refresh_token?: string;
+				id_token?: string;
+				scope: string;
+			}>("/oauth2/token", {
+				method: "POST",
+				body: new URLSearchParams({ client_id: clientId, resource, ...body }),
+				headers: FORM_HEADERS,
+			});
+		return { clientId, device_code, user_code, headers, user, poll };
+	}
+
+	it("binds device tokens and their refreshes to the selected reference", async () => {
+		resolveReference = () => "org_1";
+		const { clientId, device_code, user_code, headers, user, poll } =
+			await startDevice();
+
+		const landing = await answerDeviceConsent(client, user_code, headers);
+		expect(landing).toBe(
+			`${baseURL}/device?user_code=${user_code}&status=approved`,
+		);
+		expect(consentReferenceId).toHaveBeenCalledWith(
+			expect.objectContaining({
+				user: expect.objectContaining({ id: user.id }),
+				scopes: ["openid", "offline_access"],
+			}),
+		);
+		const consent = await db.findOne<{ referenceId?: string }>({
+			model: "oauthConsent",
+			where: [
+				{ field: "clientId", value: clientId },
+				{ field: "userId", value: user.id },
+			],
+		});
+		expect(consent?.referenceId).toBe("org_1");
+
+		const tokens = await poll({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code,
+		});
+		expect(tokens.error).toBeNull();
+		expect(decodeJwt(tokens.data!.access_token)).toMatchObject({
+			[referenceClaim]: "org_1",
+			reference_id: "org_1",
+		});
+		expect(decodeJwt(tokens.data!.id_token!).auth_time).toEqual(
+			expect.any(Number),
+		);
+
+		resolveReference = () => "org_2";
+		const refreshed = await poll({
+			grant_type: "refresh_token",
+			refresh_token: tokens.data!.refresh_token!,
+		});
+		expect(refreshed.error).toBeNull();
+		expect(decodeJwt(refreshed.data!.access_token)).toMatchObject({
+			[referenceClaim]: "org_1",
+			reference_id: "org_1",
+		});
+	});
+
+	it("carries the resolved acr and amr into device ID tokens and their refreshes", async () => {
+		resolveReference = () => "org_1";
+		resolveAuthenticationContext.mockReturnValueOnce({
+			acr: mfaAcr,
+			amr: ["pwd", "otp"],
+		});
+		const { device_code, user_code, headers, poll } = await startDevice();
+		await answerDeviceConsent(client, user_code, headers);
+
+		const tokens = await poll({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code,
+		});
+		expect(tokens.error).toBeNull();
+		const idToken = decodeJwt(tokens.data!.id_token!);
+		expect(idToken.acr).toBe(mfaAcr);
+		expect(idToken.amr).toEqual(["pwd", "otp"]);
+
+		const refreshed = await poll({
+			grant_type: "refresh_token",
+			refresh_token: tokens.data!.refresh_token!,
+		});
+		expect(refreshed.error).toBeNull();
+		const refreshedIdToken = decodeJwt(refreshed.data!.id_token!);
+		expect(refreshedIdToken.acr).toBe(mfaAcr);
+		expect(refreshedIdToken.amr).toEqual(["pwd", "otp"]);
+	});
+
+	/**
+	 * A device grant has no authorization code, so only its grant ID tells the
+	 * replay teardown which tokens belong to it.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/12154
+	 * @see https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2
+	 */
+	it("revokes only the device grant whose rotated refresh token is replayed", async () => {
+		resolveReference = () => "org_1";
+		const first = await startDevice();
+		await answerDeviceConsent(client, first.user_code, first.headers);
+		const replayed = await first.poll({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code: first.device_code,
+		});
+		expect(replayed.error).toBeNull();
+
+		const second = await auth.api.deviceCode({
+			body: {
+				client_id: first.clientId,
+				scope: "openid offline_access",
+				resource,
+			},
+		});
+		await answerDeviceConsent(client, second.user_code, first.headers);
+		const other = await first.poll({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code: second.device_code,
+		});
+		expect(other.error).toBeNull();
+
+		const rotated = await first.poll({
+			grant_type: "refresh_token",
+			refresh_token: replayed.data!.refresh_token!,
+		});
+		expect(rotated.error).toBeNull();
+		const replay = await first.poll({
+			grant_type: "refresh_token",
+			refresh_token: replayed.data!.refresh_token!,
+		});
+		expect((replay.error as TokenErrorBody | null)?.error).toBe(
+			"invalid_grant",
+		);
+
+		const successor = await first.poll({
+			grant_type: "refresh_token",
+			refresh_token: rotated.data!.refresh_token!,
+		});
+		expect((successor.error as TokenErrorBody | null)?.error).toBe(
+			"invalid_grant",
+		);
+		const survivor = await first.poll({
+			grant_type: "refresh_token",
+			refresh_token: other.data!.refresh_token!,
+		});
+		expect(survivor.error).toBeNull();
+		expect(survivor.data?.refresh_token).toBeDefined();
+	});
+
+	it("runs post-login selection before consent", async () => {
+		resolveReference = () => "org_1";
+		needsSelection = true;
+		try {
+			const { user_code, headers } = await startDevice();
+			const selection = await fetchRedirect(
+				client,
+				`/oauth2/authorize?user_code=${user_code}`,
+				{ headers },
+			);
+			expect(new URL(selection, baseURL).pathname).toBe("/select-organization");
+
+			needsSelection = false;
+			const consentPage = await fetchRedirect(client, "/oauth2/continue", {
+				method: "POST",
+				headers,
+				body: {
+					postLogin: true,
+					oauth_query: new URL(selection, baseURL).search.slice(1),
+				},
+			});
+			expect(new URL(consentPage, baseURL).pathname).toBe("/consent");
+		} finally {
+			needsSelection = false;
+		}
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc8628#section-5.4
+	 */
+	it("shows consent for a skip-consent client that already has consent", async () => {
+		resolveReference = () => "org_1";
+		const first = await startDevice({ skip_consent: true });
+		await answerDeviceConsent(client, first.user_code, first.headers);
+
+		const { device_code, user_code } = await auth.api.deviceCode({
+			body: {
+				client_id: first.clientId,
+				scope: "openid offline_access",
+				resource,
+			},
+		});
+		const consent = await fetchRedirect(
+			client,
+			`/oauth2/authorize?user_code=${user_code}`,
+			{ headers: first.headers },
+		);
+		expect(new URL(consent, baseURL).pathname).toBe("/consent");
+		expect(new URL(consent, baseURL).searchParams.get("user_code")).toBe(
+			user_code,
+		);
+		const pending = await first.poll({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code,
+		});
+		expect((pending.error as TokenErrorBody | null)?.error).toBe(
+			"authorization_pending",
+		);
+	});
+
+	it("records no empty scope for a device code requested without scopes", async () => {
+		resolveReference = () => "org_1";
+		const { headers, user } = await signInWithTestUser();
+		const created = await auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				token_endpoint_auth_method: "none",
+				application_type: "native",
+				grant_types: [DEVICE_CODE_GRANT_TYPE],
+				scope: "openid offline_access",
+			},
+		});
+		const { user_code } = await auth.api.deviceCode({
+			body: { client_id: created!.client_id, resource },
+		});
+
+		await answerDeviceConsent(client, user_code, headers);
+		const stored = await db.findOne<{ scopes: string[] }>({
+			model: "oauthConsent",
+			where: [
+				{ field: "clientId", value: created!.client_id },
+				{ field: "userId", value: user.id },
+			],
+		});
+		expect(stored?.scopes).toEqual([]);
+	});
+
+	/**
+	 * @see https://datatracker.ietf.org/doc/html/rfc8628#section-5.4
+	 */
+	it("does not let another user approve through a query signed after consent", async () => {
+		resolveReference = () => "org_1";
+		const attacker = await startDevice({ skip_consent: true });
+		const consent = await openDeviceConsent(
+			client,
+			attacker.user_code,
+			attacker.headers,
+		);
+
+		// Accepting from a second session whose post-login selection is pending
+		// yields a selection page signed without the consent prompt.
+		const { headers: secondSession } = await signInWithTestUser();
+		needsSelection = true;
+		let selection: URL;
+		try {
+			selection = new URL(
+				await fetchRedirect(client, "/oauth2/consent", {
+					method: "POST",
+					headers: secondSession,
+					body: { accept: true, oauth_query: consent.toString() },
+				}),
+				baseURL,
+			);
+		} finally {
+			needsSelection = false;
+		}
+		expect(selection.pathname).toBe("/select-organization");
+
+		await auth.api.signUpEmail({
+			body: {
+				email: "device-victim@example.com",
+				password: "device-victim-password",
+				name: "Victim",
+			},
+		});
+		const { headers: victim } = await signInWithUser(
+			"device-victim@example.com",
+			"device-victim-password",
+		);
+		const next = await fetchRedirect(client, "/oauth2/continue", {
+			method: "POST",
+			headers: victim,
+			body: { postLogin: true, oauth_query: selection.search.slice(1) },
+		});
+		expect(new URL(next, baseURL).pathname).toBe("/consent");
+		const pending = await attacker.poll({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code: attacker.device_code,
+		});
+		expect((pending.error as TokenErrorBody | null)?.error).toBe(
+			"authorization_pending",
+		);
+	});
+
+	it("signs a signed-out user in before revealing anything about the code", async () => {
+		resolveReference = () => "org_1";
+		const { user_code } = await startDevice();
+		for (const code of [user_code, "NOT-A-CODE"]) {
+			const login = new URL(
+				await fetchRedirect(
+					client,
+					`/oauth2/authorize?user_code=${encodeURIComponent(code)}`,
+					{ headers: new Headers() },
+				),
+				baseURL,
+			);
+			expect(login.pathname).toBe("/login");
+			expect(login.searchParams.get("user_code")).toBe(code);
+			expect(login.searchParams.has("client_id")).toBe(false);
+		}
+
+		// Signing in on that page resumes into the device's consent page.
+		const login = new URL(
+			await fetchRedirect(client, `/oauth2/authorize?user_code=${user_code}`, {
+				headers: new Headers(),
+			}),
+			baseURL,
+		);
+		const consent = new URL(
+			await fetchRedirect(client, "/sign-in/email", {
+				method: "POST",
+				headers: new Headers(),
+				body: {
+					email: "test@test.com",
+					password: "test123456",
+					oauth_query: login.search.slice(1),
+				},
+			}),
+			baseURL,
+		);
+		expect(consent.pathname).toBe("/consent");
+		expect(consent.searchParams.get("user_code")).toBe(user_code);
+	});
+
+	it("returns a deny on an already approved code to the device page", async () => {
+		resolveReference = () => "org_1";
+		const { user_code, headers } = await startDevice();
+		const consent = await openDeviceConsent(client, user_code, headers);
+		await fetchRedirect(client, "/oauth2/consent", {
+			method: "POST",
+			headers,
+			body: { accept: true, oauth_query: consent.toString() },
+		});
+
+		const denied = await fetchRedirect(client, "/oauth2/consent", {
+			method: "POST",
+			headers,
+			body: { accept: false, oauth_query: consent.toString() },
+		});
+		expect(new URL(denied).pathname).toBe("/device");
+		expect(new URL(denied).searchParams.get("user_code")).toBe(user_code);
+		expect(new URL(denied).searchParams.get("error")).toBe("invalid_request");
+	});
+
+	it("denies the device from the consent page", async () => {
+		const { device_code, user_code, headers, poll } = await startDevice();
+
+		const landing = await answerDeviceConsent(client, user_code, headers, {
+			accept: false,
+		});
+		expect(landing).toBe(
+			`${baseURL}/device?user_code=${user_code}&status=denied`,
+		);
+		const res = await poll({ grant_type: DEVICE_CODE_GRANT_TYPE, device_code });
+		expect((res.error as TokenErrorBody | null)?.error).toBe("access_denied");
+	});
+
+	it("sends a device approval for a client disabled mid-flow to the verification page", async () => {
+		resolveReference = () => "org_1";
+		const { clientId, device_code, user_code, headers } = await startDevice();
+		const consent = await openDeviceConsent(client, user_code, headers);
+		await auth.api.adminUpdateOAuthClient({
+			headers,
+			body: { client_id: clientId, update: { disabled: true } },
+		});
+
+		const landing = new URL(
+			await fetchRedirect(client, "/oauth2/consent", {
+				method: "POST",
+				headers,
+				body: { accept: true, oauth_query: consent.toString() },
+			}),
+		);
+		expect(landing.pathname).toBe("/device");
+		expect(landing.searchParams.get("user_code")).toBe(user_code);
+		expect(landing.searchParams.get("error")).toBe("client_disabled");
+		const stored = await db.findOne<{ status: string }>({
+			model: "deviceCode",
+			where: [{ field: "deviceCode", value: device_code }],
+		});
+		expect(stored?.status).toBe("pending");
+	});
+
+	it("applies scopes narrowed on the consent page", async () => {
+		resolveReference = () => "org_1";
+		const { device_code, user_code, headers, poll } = await startDevice();
+
+		await answerDeviceConsent(client, user_code, headers, {
+			accept: true,
+			scope: "openid",
+		});
+		const tokens = await poll({
+			grant_type: DEVICE_CODE_GRANT_TYPE,
+			device_code,
+		});
+		expect(tokens.data?.scope).toBe("openid");
+		expect(tokens.data?.refresh_token).toBeUndefined();
+	});
+
+	/**
+	 * An approved device code follows its consent, as a pending authorization
+	 * code does: redeeming it needs a stored consent that still covers what the
+	 * user approved.
+	 *
+	 * @see https://github.com/better-auth/better-auth/issues/11318
+	 */
+	describe("approved device codes follow their consent", () => {
+		type Device = Awaited<ReturnType<typeof startDevice>>;
+
+		async function approveDevice(
+			clientBody: Record<string, unknown> = {},
+		): Promise<Device> {
+			const device = await startDevice(clientBody);
+			await answerDeviceConsent(client, device.user_code, device.headers);
+			return device;
+		}
+
+		/**
+		 * Requests another device code of the same client for the same user,
+		 * approves it with `accepted` or every requested scope, and returns it.
+		 */
+		async function approveAgain(
+			device: Device,
+			requested = "openid offline_access",
+			accepted?: string,
+		) {
+			const { device_code, user_code } = await auth.api.deviceCode({
+				body: { client_id: device.clientId, scope: requested, resource },
+			});
+			await answerDeviceConsent(client, user_code, device.headers, {
+				accept: true,
+				scope: accepted,
+			});
+			return device_code;
+		}
+
+		function findStoredConsent(device: Device, referenceId: string) {
+			return db.findOne<{ id: string; scopes: string[] }>({
+				model: "oauthConsent",
+				where: [
+					{ field: "clientId", value: device.clientId },
+					{ field: "userId", value: device.user.id },
+					{ field: "referenceId", value: referenceId },
+				],
+			});
+		}
+
+		async function deleteStoredConsent(device: Device, referenceId: string) {
+			const consent = await findStoredConsent(device, referenceId);
+			expect(consent?.id).toBeTruthy();
+			const deleted = await client.oauth2.deleteConsent(
+				{ id: consent!.id },
+				{ headers: device.headers },
+			);
+			expect(deleted.error).toBeNull();
+		}
+
+		function redeem(device: Device, deviceCode = device.device_code) {
+			return device.poll({
+				grant_type: DEVICE_CODE_GRANT_TYPE,
+				device_code: deviceCode,
+			});
+		}
+
+		it("rejects a device code whose consent was deleted after approval", async () => {
+			resolveReference = () => "org_1";
+			const device = await approveDevice();
+			await deleteStoredConsent(device, "org_1");
+
+			const polled = await redeem(device);
+			expect(polled.data?.access_token).toBeUndefined();
+			expect(polled.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+				error_description: "consent revoked",
+			});
+			const where = [
+				{ field: "clientId", value: device.clientId },
+				{ field: "userId", value: device.user.id },
+			];
+			expect(await db.count({ model: "oauthAccessToken", where })).toBe(0);
+			expect(await db.count({ model: "oauthRefreshToken", where })).toBe(0);
+		});
+
+		it("rejects a device code after its consent is narrowed to drop a scope", async () => {
+			resolveReference = () => "org_1";
+			const device = await approveDevice();
+			const consent = await findStoredConsent(device, "org_1");
+			expect(consent?.scopes).toEqual(["openid", "offline_access"]);
+			await db.update({
+				model: "oauthConsent",
+				where: [{ field: "id", value: consent!.id }],
+				update: { scopes: ["openid"] },
+			});
+
+			const polled = await redeem(device);
+			expect(polled.data?.access_token).toBeUndefined();
+			expect(polled.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+				error_description: "consent no longer covers this authorization",
+			});
+		});
+
+		it("redeems both device codes after another device of the client is approved for fewer scopes", async () => {
+			resolveReference = () => "org_1";
+			const device = await approveDevice();
+			const narrower = await approveAgain(device, "openid");
+			// The later approval adds to the consent instead of replacing it.
+			expect((await findStoredConsent(device, "org_1"))?.scopes).toEqual([
+				"openid",
+				"offline_access",
+			]);
+
+			const tokens = await redeem(device);
+			expect(tokens.error).toBeNull();
+			expect(tokens.data?.refresh_token).toBeDefined();
+			const narrowerTokens = await redeem(device, narrower);
+			expect(narrowerTokens.error).toBeNull();
+			expect(narrowerTokens.data?.scope).toBe("openid");
+		});
+
+		it("rejects a device code after the user declines one of its scopes for another device", async () => {
+			resolveReference = () => "org_1";
+			const device = await approveDevice();
+			await approveAgain(device, "openid offline_access", "openid");
+			expect((await findStoredConsent(device, "org_1"))?.scopes).toEqual([
+				"openid",
+			]);
+
+			const polled = await redeem(device);
+			expect(polled.data?.access_token).toBeUndefined();
+			expect(polled.error).toMatchObject({
+				status: 400,
+				error: "invalid_grant",
+				error_description: "consent no longer covers this authorization",
+			});
+		});
+
+		it("redeems a device code after its consent was deleted and given again through another request", async () => {
+			resolveReference = () => "org_1";
+			const device = await approveDevice();
+			await deleteStoredConsent(device, "org_1");
+			const revoked = await redeem(device);
+			expect(revoked.error).toMatchObject({
+				error: "invalid_grant",
+				error_description: "consent revoked",
+			});
+
+			await approveAgain(device);
+			expect(await findStoredConsent(device, "org_1")).not.toBeNull();
+			// Wait out the polling interval the rejected poll started.
+			await new Promise((resolve) => setTimeout(resolve, 1_100));
+
+			const tokens = await redeem(device);
+			expect(tokens.error).toBeNull();
+			expect(tokens.data?.access_token).toBeDefined();
+			expect(tokens.data?.refresh_token).toBeDefined();
+		});
+
+		it("redeems a device code when the user deletes a consent under another reference", async () => {
+			resolveReference = () => "org_1";
+			const device = await approveDevice();
+			resolveReference = () => "org_2";
+			await approveAgain(device);
+			await deleteStoredConsent(device, "org_2");
+
+			const tokens = await redeem(device);
+			expect(tokens.error).toBeNull();
+			expect(decodeJwt(tokens.data!.access_token)).toMatchObject({
+				reference_id: "org_1",
+			});
+		});
+
+		it("does not check the consent of a client that skips consent", async () => {
+			resolveReference = () => "org_1";
+			const device = await approveDevice({ skip_consent: true });
+			await deleteStoredConsent(device, "org_1");
+
+			const tokens = await redeem(device);
+			expect(tokens.error).toBeNull();
+			expect(tokens.data?.access_token).toBeDefined();
+		});
+	});
+
+	it("leaves the code pending when the reference cannot be resolved", async () => {
+		resolveReference = requireReference;
+		const { device_code, user_code, headers, poll } = await startDevice();
+
+		await expect(
+			answerDeviceConsent(client, user_code, headers),
+		).rejects.toMatchObject({ error: "reference_required" });
+		const res = await poll({ grant_type: DEVICE_CODE_GRANT_TYPE, device_code });
+		expect((res.error as TokenErrorBody | null)?.error).toBe(
+			"authorization_pending",
+		);
+	});
+
+	it("rejects an approval when the code expires before the final step", async () => {
+		resolveReference = () => "org_1";
+		// The authentication context resolves just before the approval; expire
+		// the code then.
+		resolveAuthenticationContext.mockImplementationOnce(() => {
+			vi.setSystemTime(Date.now() + 31 * 60 * 1000);
+			return undefined;
+		});
+		const { user_code, headers } = await startDevice();
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			const landing = new URL(
+				await answerDeviceConsent(client, user_code, headers),
+			);
+			expect(landing.pathname).toBe("/device");
+			expect(landing.searchParams.get("error")).toBe("expired_token");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("refuses the standalone approval endpoints for OAuth device codes", async () => {
+		const { user_code, headers } = await startDevice();
+		const hint = expect.stringContaining(
+			`/oauth2/authorize?user_code=${user_code}`,
+		);
+
+		await expect(
+			auth.api.deviceVerify({ query: { user_code }, headers }),
+		).rejects.toMatchObject({ body: { error_description: hint } });
+		await expect(
+			auth.api.deviceApprove({ body: { userCode: user_code }, headers }),
+		).rejects.toMatchObject({ body: { error_description: hint } });
+		await expect(
+			auth.api.deviceDeny({ body: { userCode: user_code }, headers }),
+		).rejects.toMatchObject({ body: { error_description: hint } });
+	});
+
+	it("keeps first-party device codes on the standalone approval endpoints", async () => {
+		resolveReference = requireReference;
+		const { headers } = await signInWithTestUser();
+		const { device_code, user_code } = await auth.api.deviceCode({
+			body: { client_id: firstPartyClientId, scope: "openid" },
+		});
+		consentReferenceId.mockClear();
+		await auth.api.deviceVerify({ query: { user_code }, headers });
+		await auth.api.deviceApprove({ body: { userCode: user_code }, headers });
+		expect(consentReferenceId).not.toHaveBeenCalled();
+
+		const tokens = await auth.api.deviceToken({
+			body: {
+				grant_type: DEVICE_CODE_GRANT_TYPE,
+				device_code,
+				client_id: firstPartyClientId,
+			},
+		});
+		expect(tokens.access_token).toEqual(expect.any(String));
 	});
 });
 
@@ -2058,6 +2937,13 @@ describe("oauth-provider device-code grant on scalar list columns", async () => 
 					rejectNullLists(args.model, args.update);
 					return adapter.updateMany(args);
 				}) as DBAdapter["updateMany"],
+				incrementOne: (async (args) => {
+					rejectNullLists(args.model, args.set ?? {});
+					return readListsAsArrays(
+						args.model,
+						await adapter.incrementOne(args),
+					);
+				}) as DBAdapter["incrementOne"],
 				findOne: (async (args) =>
 					readListsAsArrays(
 						args.model,
@@ -2101,8 +2987,7 @@ describe("oauth-provider device-code grant on scalar list columns", async () => 
 		});
 		expect(codes.error).toBeNull();
 		const { device_code, user_code } = codes.data!;
-		await auth.api.deviceVerify({ query: { user_code }, headers });
-		await auth.api.deviceApprove({ body: { userCode: user_code }, headers });
+		await answerDeviceConsent(client, user_code, headers);
 		return device_code;
 	}
 
@@ -2129,6 +3014,7 @@ describe("oauth-provider device-code grant on scalar list columns", async () => 
 			token_type: "Bearer",
 			scope: "openid",
 		});
+		expect(decodeJwt(res.data!.id_token as string)).not.toHaveProperty("amr");
 	});
 
 	it("rejects a resource the user did not approve for a code requested without one", async () => {

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { UnsecuredJWT } from "jose";
+import { assertType, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@better-fetch/fetch", () => ({
 	betterFetch: vi.fn(),
@@ -7,6 +8,7 @@ vi.mock("@better-fetch/fetch", () => ({
 import { betterFetch } from "@better-fetch/fetch";
 
 import { verifyProviderIdToken } from "../oauth2/verify-id-token";
+import type { FacebookLimitedLoginProfile } from "./facebook";
 import { facebook } from "./facebook";
 
 const mockedBetterFetch = vi.mocked(betterFetch);
@@ -56,7 +58,7 @@ function mockGraphResponses(responses: {
 	if (responses.me) {
 		graphFetch
 			.calledWith(
-				"https://graph.facebook.com/me?fields=id,name,email,picture",
+				"https://graph.facebook.com/me?fields=id%2Cname%2Cemail%2Cpicture",
 				expect.anything(),
 			)
 			.thenResolve(responses.me, { times: 1 });
@@ -133,6 +135,66 @@ describe("facebook.getUserInfo (opaque access token)", () => {
 		const res = await provider.getUserInfo({} as any);
 		expect(res).toBeNull();
 		expect(mockedBetterFetch).not.toHaveBeenCalled();
+	});
+});
+
+describe("facebook userInfoEndpoint override", () => {
+	beforeEach(() => {
+		mockedBetterFetch.mockReset();
+	});
+
+	it("validates the token and reads the profile next to the override", async () => {
+		const graphFetch = vi.when(mockedBetterFetch, { onUnmatched: "throw" });
+		graphFetch
+			.calledWith(
+				"https://emulator.example.com/graph/debug_token",
+				expect.anything(),
+			)
+			.thenResolve(
+				debugTokenResponse({ is_valid: true, app_id: "fb-app", user_id: "u1" }),
+				{ times: 1 },
+			);
+		graphFetch
+			.calledWith(
+				"https://emulator.example.com/graph/me?tenant=a%20b&fields=id%2Cname%2Cemail%2Cpicture",
+				expect.anything(),
+			)
+			.thenResolve(profileResponse(fbProfile("u1")), { times: 1 });
+
+		const res = await facebook({
+			...options,
+			userInfoEndpoint: "https://emulator.example.com/graph/me?tenant=a%20b",
+		}).getUserInfo({ accessToken: "opaque-access-token" });
+
+		expect(res?.user.email).toBe("u1@example.com");
+		expect(graphFetch).toHaveBeenExhausted();
+	});
+
+	it("resolves debug_token as a sibling when the override ends in a slash", async () => {
+		const graphFetch = vi.when(mockedBetterFetch, { onUnmatched: "throw" });
+		graphFetch
+			.calledWith(
+				"https://emulator.example.com/graph/debug_token",
+				expect.anything(),
+			)
+			.thenResolve(
+				debugTokenResponse({ is_valid: true, app_id: "fb-app", user_id: "u1" }),
+				{ times: 1 },
+			);
+		graphFetch
+			.calledWith(
+				"https://emulator.example.com/graph/me/?fields=id%2Cname%2Cemail%2Cpicture",
+				expect.anything(),
+			)
+			.thenResolve(profileResponse(fbProfile("u1")), { times: 1 });
+
+		const res = await facebook({
+			...options,
+			userInfoEndpoint: "https://emulator.example.com/graph/me/",
+		}).getUserInfo({ accessToken: "opaque-access-token" });
+
+		expect(res?.user.email).toBe("u1@example.com");
+		expect(graphFetch).toHaveBeenExhausted();
 	});
 });
 
@@ -255,5 +317,24 @@ describe("facebook custom getUserInfo on client id_token sign-in", () => {
 
 		expectDebugTokenInput("opaque-access-token");
 		expect(getUserInfo).toHaveBeenCalledOnce();
+	});
+});
+
+/**
+ * @see https://github.com/facebook/facebook-ios-sdk/blob/9a682148e9d5be7930c8c90bb982b6b57bf228e1/FBSDKCoreKit/FBSDKCoreKit/AuthenticationTokenClaims.swift#L62-L85
+ */
+it("accepts Facebook Limited Login without optional profile claims", async () => {
+	const profile = { sub: "fb-user" };
+	assertType<FacebookLimitedLoginProfile>(profile);
+	const result = await facebook(options).getUserInfo({
+		idToken: new UnsecuredJWT(profile).encode(),
+	});
+
+	expect(result?.data).toMatchObject(profile);
+	expect(result?.user).toEqual({
+		name: undefined,
+		email: undefined,
+		image: undefined,
+		emailVerified: false,
 	});
 });
