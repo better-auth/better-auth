@@ -17,7 +17,7 @@ This reference describes the SCIM operations and configuration supported by `@be
 | `identity`           | `SCIMIdentity`                     | Optional. Links existing users and applies global lifecycle state.                                                                                  |
 | `projection`         | `SCIMProjection`                   | Optional. Maps Groups to roles and applies application access state.                                                                                |
 | `compatibility`      | `SCIMCompatibilityOptions`         | Optional. Enables narrow, provider-specific HTTP ingress shapes.                                                                                    |
-| `groups`             | `SCIMGroupsOptions`                | Optional. Caps Group membership. Defaults to 1,000 unique members.                                                                                  |
+| `groups`             | `SCIMGroupsOptions`                | Optional. Limits how many unique members a Group may contain. Defaults to 1,000.                                                                    |
 
 ### Connection options
 
@@ -31,13 +31,13 @@ A connection owns its Users, Groups, and memberships. Changing `provisioningDoma
 
 ### Group options
 
-| Option       | Type             | Description                                                                                                                                                        |
-| ------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `maxMembers` | `number \| null` | Maximum unique User members a Group may contain. Also the maximum `members` array size on create, replace, and PATCH. Defaults to `1000`. `null` disables the cap. |
+| Option       | Type             | Description                                                                              |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------- |
+| `maxMembers` | `number \| null` | Maximum unique User members in one Group. Defaults to `1000`. `null` disables the limit. |
 
-The default `1000` limit applies to stored membership, to `members` in a write body, and to a response that would embed more members than the cap. Exceeding it returns `413 Payload Too Large` and does not write a partial Group. Duplicate member references count once after they are collapsed.
+A Group may contain up to `groups.maxMembers` unique members. Exceeding the limit returns `413 Payload Too Large` and leaves the Group unchanged.
 
-Raise the integer when this deployment's directory Groups are larger and you accept the matching JSON size on GET, POST, PUT, PATCH, and collection responses. `null` removes the count cap. Bare Group reads still embed the complete `members` array unless the client sends `excludedAttributes=members` or a narrower `attributes` list. Directory assignment jobs that already omit `members` on reads can use `null` without changing those clients. A client that re-reads the full array, such as some Okta group-push PUT flows, will receive that payload.
+Raise the value when your directory Groups are larger. Group responses include the full `members` array unless the request omits it with `attributes` or `excludedAttributes`.
 
 ```ts title="auth.ts"
 scim({
@@ -49,7 +49,7 @@ scim({
 ```
 
 <Callout type="warn">
-  `maxMembers: null` trusts the SCIM client with unbounded Group membership in a single request and response. Prefer a finite ceiling that matches the largest Group you intend to store. Collection pages can still include up to 100 Groups, each with a full `members` array.
+  `maxMembers: null` lets the provisioning client send and receive Groups of any size in one request. Prefer a finite limit. A list page can include up to 100 Groups, each with its full `members` array.
 </Callout>
 
 ### Bearer credential options
@@ -329,7 +329,7 @@ PATCH accepts standard Enterprise paths such as `urn:ietf:params:scim:schemas:ex
 
 `displayName` is required and unique case-insensitively within the connection. `externalId` is optional and unique exactly as supplied.
 
-Each `members[].value` must contain a SCIM User ID from the same connection. Members may be direct Users only. When `type` is present, it must equal `User` case-insensitively. Duplicate references are collapsed. A Group may contain up to `groups.maxMembers` unique members, which defaults to 1,000. Writes and member-embedding reads that exceed the cap return `413`. See [Group options](/docs/plugins/scim/reference#group-options) to raise the ceiling.
+Each `members[].value` must contain a SCIM User ID from the same connection. Members may be direct Users only. When `type` is present, it must equal `User` case-insensitively. Duplicate references are collapsed. A Group may contain up to `groups.maxMembers` unique members, which defaults to 1,000. Exceeding the limit returns `413`. See [Group options](/docs/plugins/scim/reference#group-options).
 
 ## Discovery
 

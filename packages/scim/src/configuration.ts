@@ -403,10 +403,8 @@ export interface SCIMCompatibilityOptions {
 /** Group resource limits. */
 export interface SCIMGroupsOptions {
 	/**
-	 * Maximum unique User members a Group may contain. Also the maximum
-	 * `members` array size accepted on create, replace, and PATCH. Defaults
-	 * to `1000`. `null` disables the count cap; GET and list still embed the
-	 * complete `members` array unless the client omits it.
+	 * Maximum unique User members in one Group. Defaults to `1000`.
+	 * `null` disables the limit. Exceeding it returns `413`.
 	 */
 	maxMembers?: number | null;
 }
