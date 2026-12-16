@@ -649,4 +649,15 @@ export const communityPlugins: CommunityPlugin[] = [
 			avatar: "https://github.com/rolebook-authz.png",
 		},
 	},
+	{
+		name: "ip2location-better-auth",
+		url: "https://github.com/kim-ip2location/ip2location-better-auth",
+		description:
+			"Looks up the address behind each sign-up with the IP2Location.io API and refuses the ones your rules match (a country, a network, or a public proxy, web proxy or Tor address) with a 403 before the user is created. Works without a key, and fails open if the API is slow or down.",
+		author: {
+			name: "IP2Location",
+			github: "kim-ip2location",
+			avatar: "https://github.com/kim-ip2location.png",
+		},
+	},
 ];
