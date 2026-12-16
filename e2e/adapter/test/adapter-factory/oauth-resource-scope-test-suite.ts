@@ -32,7 +32,8 @@ const oauthOpts = {
 };
 
 const { oauthProvider } = await oauthModPromise;
-const { resolveResourcePolicy } = await resourcesModPromise;
+const { resolveResourcePolicy, RESOURCE_POLICY_VERSION } =
+	await resourcesModPromise;
 const { adminCreateOAuthResource, adminUpdateOAuthResource } =
 	await adminModPromise;
 
@@ -64,6 +65,7 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 
 					expect(row).not.toBeNull();
 					expect(row?.allowedScopes).toEqual([]);
+					expect(row?.policyVersion).toBe(RESOURCE_POLICY_VERSION);
 
 					const policy = await resolveResourcePolicy(
 						{
@@ -139,6 +141,7 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 							identifier: dynamicIdentifier,
 							name: "Dynamic Resource",
 							allowedScopes: [],
+							policyVersion: RESOURCE_POLICY_VERSION,
 						},
 					});
 
@@ -171,11 +174,14 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 					);
 					expect(restrictedPolicy.effectiveScopes).toEqual(["read"]);
 
-					// Clear back to []
+					// Clear back to [] at current policyVersion
 					await adapter.update({
 						model: "oauthResource",
 						where: [{ field: "identifier", value: dynamicIdentifier }],
-						update: { allowedScopes: [] },
+						update: {
+							allowedScopes: [],
+							policyVersion: RESOURCE_POLICY_VERSION,
+						},
 					});
 
 					const clearedRow = (await adapter.findOne<OAuthResourceRecord>({
@@ -281,6 +287,7 @@ export const oauthResourceScopeTestSuite = createTestSuite(
 					})) as OAuthResourceRecord | null;
 					expect(rowAfterClear).not.toBeNull();
 					expect(rowAfterClear?.allowedScopes).toEqual([]);
+					expect(rowAfterClear?.policyVersion).toBe(RESOURCE_POLICY_VERSION);
 
 					// 4. Verification that policy resolution resolves without restriction
 					const policy = await resolveResourcePolicy(
