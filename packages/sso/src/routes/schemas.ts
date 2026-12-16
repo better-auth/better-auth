@@ -187,6 +187,13 @@ const oidcConfigSchema = z.object({
 		.default(true)
 		.optional(),
 	overrideUserInfo: z.boolean().optional(),
+	preferIdToken: z
+		.boolean()
+		.meta({
+			description:
+				"Prefer the verified ID token over UserInfo when both are available. Recommended for Microsoft Entra. Defaults to false.",
+		})
+		.optional(),
 	mapping: oidcMappingSchema,
 });
 

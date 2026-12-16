@@ -529,6 +529,7 @@ function sanitizeProvider(
 					jwksEndpoint: oidcConfig.jwksEndpoint,
 					scopes: oidcConfig.scopes,
 					tokenEndpointAuthentication: oidcConfig.tokenEndpointAuthentication,
+					preferIdToken: oidcConfig.preferIdToken,
 					clientAssertionAudience: oidcConfig.clientAssertionAudience,
 				}
 			: undefined,
@@ -812,6 +813,7 @@ function mergeOIDCConfig(
 		tokenEndpointAuthentication:
 			updates.tokenEndpointAuthentication ??
 			current.tokenEndpointAuthentication,
+		preferIdToken: updates.preferIdToken ?? current.preferIdToken,
 		privateKeyId: updates.privateKeyId ?? current.privateKeyId,
 		privateKeyAlgorithm:
 			updates.privateKeyAlgorithm ?? current.privateKeyAlgorithm,
