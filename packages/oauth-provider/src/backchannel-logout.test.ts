@@ -1013,9 +1013,6 @@ describe("oauth back-channel logout", async () => {
 				expect(rp.received).toHaveLength(1);
 			});
 
-			/**
-			 * @see https://better-auth.com/docs/reference/options#wildcard-support
-			 */
 			describe("wildcard entries", () => {
 				it.each([
 					["a protocol wildcard", "https://rp-*.example.com"],

@@ -2,9 +2,6 @@ import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
 import { electron } from "../src/index";
 
-/**
- * @see https://better-auth.com/docs/concepts/database#database-hooks
- */
 describe("electron transfer vetoed by a verification hook", () => {
 	it("does not return an authorization code that was not stored", async () => {
 		const veto = { active: false };

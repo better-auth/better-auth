@@ -6,15 +6,13 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: auto-changeset-${{ github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
   # /changeset slash command — maintainers only.
   # Uses issue_comment which runs base-branch YAML with full secrets,
   # making it safe for both team and fork PRs.
   changeset:
+    # author_association only keeps unrelated comments from starting a runner.
+    # The first step authorizes.
     if: >
       github.event.action == 'created' &&
       github.event.issue.pull_request &&
@@ -23,15 +21,32 @@ jobs:
       contains(fromJSON('["MEMBER", "OWNER", "COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # One group with apply so cleanup and commit never interleave. queue: max
+    # keeps up to 100 pending requests instead of only the newest.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
-      issues: write
-      pull-requests: read
     steps:
+      - name: Require write permission
+        uses: $/.github/actions/require-write-permission
+        with:
+          users: ${{ github.event.sender.login }}
+
+      - name: Require the exact command
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          if [[ ! "$COMMENT_BODY" =~ ^/changeset[[:space:]]*$ ]]; then
+            echo "::error::The supported command is /changeset"
+            exit 1
+          fi
+
       - name: Generate App Token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        if: vars.RELEASE_APP_ID != ''
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -41,7 +56,7 @@ jobs:
 
       - name: React to comment
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           COMMENT_ID: ${{ github.event.comment.id }}
         run: |
           gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" \
@@ -54,11 +69,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
           cache: pnpm
@@ -69,37 +84,30 @@ jobs:
       - name: Analyze PR
         id: analyze
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
           PR_NUMBER: ${{ github.event.issue.number }}
           FORCE: 'true'
         run: pnpm --filter @better-auth/release-tooling auto-changeset
 
-      - name: Clean up previous bot comments
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          MARKER="<!-- auto-changeset -->"
-          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
-            --jq ".[] | select((.body | startswith(\"${MARKER}\")) and (.user.login == \"better-release[bot]\" or .user.login == \"github-actions[bot]\")) | .id" \
-            | xargs -r -I{} gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/{}" 2>/dev/null || true
-
       - name: Post skip explanation
+        id: post-skip
         if: steps.analyze.outputs.skip == 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
           SKIP_REASON: ${{ steps.analyze.outputs.skip_reason }}
         run: |
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+          COMMENT_ID=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
             -f body="<!-- auto-changeset -->
-          **No changeset generated:** ${SKIP_REASON}" >/dev/null
+          **No changeset generated:** ${SKIP_REASON}" --jq .id)
+          echo "comment_id=${COMMENT_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Post changeset comment
+        id: post-changeset
         if: steps.analyze.outputs.skip != 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
           FRONTMATTER: ${{ steps.analyze.outputs.frontmatter }}
           DESCRIPTION: ${{ steps.analyze.outputs.description }}
@@ -123,10 +131,24 @@ jobs:
             "---" "" \
             "- [ ] **Commit this changeset** to the PR" > "$TMPFILE"
 
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            -f body="$(cat "$TMPFILE")" >/dev/null
+          COMMENT_ID=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            -f body="$(cat "$TMPFILE")" --jq .id)
           rm -f "$TMPFILE"
+          echo "comment_id=${COMMENT_ID}" >> "$GITHUB_OUTPUT"
           echo "Posted changeset recommendation on PR #${PR_NUMBER}"
+
+      # Runs after posting so the PR always keeps one recommendation.
+      - name: Clean up previous bot comments
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          NEW_COMMENT_ID: ${{ steps.post-skip.outputs.comment_id || steps.post-changeset.outputs.comment_id }}
+        run: |
+          # A checked recommendation may still have an apply run queued behind this job.
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+            | jq -r --argjson keep "$NEW_COMMENT_ID" \
+              '.[] | select(.id != $keep and (.body | startswith("<!-- auto-changeset -->")) and (.body | contains("- [x] **Commit this changeset**") | not) and (.user.login == "better-release[bot]" or .user.login == "github-actions[bot]")) | .id' \
+            | xargs -r -I{} gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/{}" 2>/dev/null || true
 
   # Apply changeset — triggered when someone checks the commit checkbox
   # on a bot-posted changeset recommendation comment.
@@ -136,19 +158,26 @@ jobs:
       github.event.issue.pull_request &&
       contains(github.event.comment.body, '<!-- auto-changeset -->') &&
       contains(github.event.comment.body, '- [x] **Commit this changeset**') &&
-      (github.event.comment.user.login == 'better-release[bot]' || github.event.comment.user.login == 'github-actions[bot]') &&
+      github.event.comment.user.login == 'better-release[bot]' &&
       github.repository == 'better-auth/better-auth'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
-      contents: write
-      issues: write
-      pull-requests: read
+      contents: read
     steps:
+      # On an edit, the sender is whoever ticked the checkbox.
+      - name: Require write permission
+        uses: $/.github/actions/require-write-permission
+        with:
+          users: ${{ github.event.sender.login }}
+
       - name: Generate App Token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        if: vars.RELEASE_APP_ID != ''
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -156,36 +185,10 @@ jobs:
           permission-issues: write
           permission-pull-requests: read
 
-      - name: Verify sender authorization
-        id: auth
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          SENDER: ${{ github.event.sender.login }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          # Match the /changeset command's MEMBER/OWNER/COLLABORATOR gate.
-          # author_association is role-based (not permission-based), so we
-          # check repo collaborator status and org membership separately.
-          if gh api "repos/${GITHUB_REPOSITORY}/collaborators/${SENDER}" --silent 2>/dev/null; then
-            echo "authorized=true" >> "$GITHUB_OUTPUT"
-          elif gh api "orgs/${GITHUB_REPOSITORY_OWNER}/members/${SENDER}" --silent 2>/dev/null; then
-            echo "authorized=true" >> "$GITHUB_OUTPUT"
-          else
-            PR_AUTHOR=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-              --json author --jq '.author.login' 2>/dev/null || echo "")
-            if [[ -n "$PR_AUTHOR" && "$SENDER" == "$PR_AUTHOR" ]]; then
-              echo "authorized=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "::warning::${SENDER} is not authorized"
-              echo "authorized=false" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-
       - name: Get PR details
-        if: steps.auth.outputs.authorized == 'true'
         id: pr
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
           PR_JSON=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
@@ -214,9 +217,9 @@ jobs:
           fi
 
       - name: Abort if blocked
-        if: steps.auth.outputs.authorized == 'true' && steps.pr.outputs.blocked == 'true'
+        if: steps.pr.outputs.blocked == 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           COMMENT_ID: ${{ github.event.comment.id }}
           BLOCKED_REASON: ${{ steps.pr.outputs.blocked_reason }}
         run: |
@@ -233,9 +236,9 @@ jobs:
           echo "::warning::${BLOCKED_REASON}"
 
       - name: Commit changeset
-        if: steps.auth.outputs.authorized == 'true' && steps.pr.outputs.blocked != 'true'
+        if: steps.pr.outputs.blocked != 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
           COMMENT_ID: ${{ github.event.comment.id }}
           HEAD_REF: ${{ steps.pr.outputs.head_ref }}
@@ -287,9 +290,9 @@ jobs:
           # Only supersede changeset files that THIS PR introduced —
           # never touch files inherited from parent branches (stacked PRs).
           SUPERSEDED=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
-            --paginate --jq '.[] | select(.filename | startswith(".changeset/")) |
-              select(.filename | endswith(".md")) |
-              select(.filename | endswith("README.md") | not) |
+            --paginate --jq '.[] | select(.status == "added") |
+              select(.filename | test("^\\.changeset/[^/]+\\.md$")) |
+              select(.filename | ascii_downcase != ".changeset/readme.md") |
               .filename' 2>/dev/null \
             | grep -v "^${FILE_PATH}$" || true)
 
@@ -310,15 +313,21 @@ jobs:
             gh api "repos/${GITHUB_REPOSITORY}/git/trees" --input - --jq '.sha')
           rm -f "$TREE_FILE"
 
-          NEW_COMMIT_SHA=$(jq -n \
-            --arg message "chore: add changeset for PR #${PR_NUMBER}" \
-            --arg tree "$NEW_TREE_SHA" \
-            --arg parent "$COMMIT_SHA" \
-            '{message: $message, tree: $tree, parents: [$parent]}' | \
-            gh api "repos/${GITHUB_REPOSITORY}/git/commits" --input - --jq '.sha')
+          # An identical tree means an earlier attempt already committed this
+          # changeset and stopped before updating the comment.
+          if [ "$NEW_TREE_SHA" = "$TREE_SHA" ]; then
+            echo "${HEAD_REF} already has this changeset"
+          else
+            NEW_COMMIT_SHA=$(jq -n \
+              --arg message "chore: add changeset for PR #${PR_NUMBER}" \
+              --arg tree "$NEW_TREE_SHA" \
+              --arg parent "$COMMIT_SHA" \
+              '{message: $message, tree: $tree, parents: [$parent]}' | \
+              gh api "repos/${GITHUB_REPOSITORY}/git/commits" --input - --jq '.sha')
 
-          gh api "repos/${GITHUB_REPOSITORY}/git/refs/heads/${HEAD_REF}" \
-            -X PATCH -f sha="$NEW_COMMIT_SHA"
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs/heads/${HEAD_REF}" \
+              -X PATCH -f sha="$NEW_COMMIT_SHA"
+          fi
 
           # Update comment: replace checkbox with committed confirmation
           TMPFILE=$(mktemp)
