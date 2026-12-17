@@ -241,7 +241,7 @@ export function createRemoteJwksResolver(options?: {
 			}
 		}
 		const existing = pendingDiscover.get(issuer);
-		if (existing) {
+		if (existing !== undefined) {
 			return existing;
 		}
 		const task = (async (): Promise<string | null> => {
@@ -285,7 +285,7 @@ export function createRemoteJwksResolver(options?: {
 			}
 		}
 		const existing = pendingJwks.get(resolvedJwksUri);
-		if (existing) {
+		if (existing !== undefined) {
 			return existing;
 		}
 		const task = (async (): Promise<JSONWebKeySet | null> => {
