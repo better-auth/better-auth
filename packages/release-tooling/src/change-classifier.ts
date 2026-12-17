@@ -43,6 +43,7 @@ const SCOPE_TO_DOMAIN = new Map(
 		mcp: "identity",
 		"device-authorization": "identity",
 		cimd: "identity",
+		xaa: "identity",
 
 		// organization
 		organization: "organization",

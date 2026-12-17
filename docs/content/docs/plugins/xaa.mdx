@@ -1,0 +1,181 @@
+---
+sidebarTitle: "Cross-App Access (XAA)"
+title: Cross-App Access (XAA / ID-JAG)
+description: Broker cross-domain API access with Identity Assertion JWT Authorization Grants (ID-JAG).
+---
+
+`OAuth2` `Enterprise` `MCP`
+
+The [Identity Assertion JWT Authorization Grant (`draft-ietf-oauth-identity-assertion-authz-grant-06`)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-assertion-authz-grant-06) specification defines **Cross-App Access (XAA)**: a pattern where an application (or AI agent / MCP client) obtains an OAuth 2.0 access token for a downstream Resource Server by coordinating through an Identity Provider (IdP) that both applications already trust for SSO.
+
+`@better-auth/xaa` extends `@better-auth/oauth-provider` and supports both server roles — **IdP Authorization Server** and **Resource Authorization Server** — plus client helpers under `@better-auth/xaa/client`.
+
+## Installation
+
+<Steps>
+  <Step>
+    ### Install the plugin
+
+    ```package-install
+    @better-auth/xaa @better-auth/oauth-provider
+    ```
+  </Step>
+
+  <Step>
+    ### Configure the IdP Authorization Server
+
+    Register `xaa({ idp })` alongside `jwt()` and `oauthProvider()` to enable RFC 8693 Token Exchange (`urn:ietf:params:oauth:grant-type:token-exchange`) for issuing signed `oauth-id-jag+jwt` grants.
+
+    ```ts title="idp-auth.ts"
+    import { betterAuth } from "better-auth";
+    import { jwt } from "better-auth/plugins";
+    import { oauthProvider } from "@better-auth/oauth-provider";
+    import { xaa } from "@better-auth/xaa";
+
+    export const auth = betterAuth({
+      baseURL: "https://idp.example.com",
+      plugins: [
+        jwt({
+          jwks: {
+            keyPairConfig: { alg: "RS256" },
+          },
+        }),
+        oauthProvider({
+          loginPage: "/login",
+          consentPage: "/consent",
+          scopes: ["openid", "profile", "email", "offline_access"],
+        }),
+        xaa({
+          idp: {
+            signingAlgorithm: "RS256",
+            signingAlgorithmsSupported: ["RS256"],
+            audiences: [
+              {
+                audience: "https://chat.example.com",
+                resources: ["https://api.chat.example.com"],
+                allowedScopes: ["chat.read", "chat.write"],
+                clientIdMap: {
+                  "wiki-idp-client": "wiki-chat-client",
+                },
+              },
+            ],
+            authorize: async ({ subject, requestedScopes }) => {
+              return {
+                allow: true,
+                scopes: requestedScopes,
+                email: subject.email,
+              };
+            },
+          },
+        }),
+      ],
+    });
+    ```
+  </Step>
+
+  <Step>
+    ### Configure the Resource Authorization Server
+
+    Register `xaa({ resourceServer })` on the downstream Better Auth instance to accept `urn:ietf:params:oauth:grant-type:jwt-bearer` and `urn:ietf:params:oauth:grant-type:jwt-dpop` requests carrying an ID-JAG and mint audience-bound access tokens.
+
+    ```ts title="resource-auth.ts"
+    import { betterAuth } from "better-auth";
+    import { jwt } from "better-auth/plugins";
+    import { oauthProvider } from "@better-auth/oauth-provider";
+    import { xaa } from "@better-auth/xaa";
+
+    export const auth = betterAuth({
+      baseURL: "https://chat.example.com",
+      plugins: [
+        jwt(),
+        oauthProvider({
+          loginPage: "/login",
+          consentPage: "/consent",
+          resources: ["https://api.chat.example.com"],
+          scopes: ["openid", "email", "chat.read", "chat.write"],
+        }),
+        xaa({
+          resourceServer: {
+            trustedIssuers: [
+              {
+                issuer: "https://idp.example.com",
+                jwksUri: "https://idp.example.com/api/auth/jwks",
+                algorithms: ["RS256", "ES256"],
+                providerId: "enterprise-oidc",
+              },
+            ],
+            resolveSubject: async ({ claims, ctx }) => {
+              return ctx.context.adapter.findOne({
+                model: "user",
+                where: [{ field: "email", value: claims.email }],
+              });
+            },
+          },
+        }),
+      ],
+    });
+    ```
+  </Step>
+</Steps>
+
+## Client Helpers
+
+Use `@better-auth/xaa/client` from a backend application, AI agent, or MCP client to discover XAA capabilities and perform the two-step exchange:
+
+```ts
+import {
+  discoverXaaMetadata,
+  requestCrossAppAccess,
+} from "@better-auth/xaa/client";
+
+const idpMeta = await discoverXaaMetadata({
+  issuer: "https://idp.example.com",
+});
+const rsMeta = await discoverXaaMetadata({
+  issuer: "https://chat.example.com",
+});
+
+if (idpMeta.supportsIdJagIssuance && rsMeta.supportsIdJagConsumption) {
+  const { accessTokenResult } = await requestCrossAppAccess({
+    idpTokenEndpoint: idpMeta.tokenEndpoint,
+    resourceAsTokenEndpoint: rsMeta.tokenEndpoint,
+    audience: "https://chat.example.com",
+    resource: "https://api.chat.example.com",
+    scope: ["chat.read"],
+    subjectToken: idToken,
+    idpClientAuth: {
+      method: "client_secret_basic",
+      clientId: "wiki-idp-client",
+      clientSecret: process.env.IDP_CLIENT_SECRET!,
+    },
+    resourceAsClientAuth: {
+      method: "client_secret_basic",
+      clientId: "wiki-chat-client",
+      clientSecret: process.env.CHAT_CLIENT_SECRET!,
+    },
+  });
+}
+```
+
+## Discovery Metadata
+
+When installed, `@better-auth/xaa` automatically extends `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration`:
+
+| Role                           | Metadata Fields                                                                                                                                                                                                                            |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| IdP (`idp`)                    | `grant_types_supported` includes `urn:ietf:params:oauth:grant-type:token-exchange`; `identity_chaining_requested_token_types_supported: ["urn:ietf:params:oauth:token-type:id-jag"]`; optional `id_jag_signing_alg_values_supported`       |
+| Resource AS (`resourceServer`) | `grant_types_supported` includes `urn:ietf:params:oauth:grant-type:jwt-bearer` (and `urn:ietf:params:oauth:grant-type:jwt-dpop` unless disabled); `authorization_grant_profiles_supported: ["urn:ietf:params:oauth:grant-profile:id-jag"]` |
+
+Per §9.7, trusted issuer allowlists are never exposed in public discovery metadata.
+
+## Security Defaults
+
+* **Typed JWTs**: ID-JAGs are always signed and verified with `typ: "oauth-id-jag+jwt"`. The IdP rejects non-ID-Token typed JWTs (`at+jwt`, `oauth-id-jag+jwt`, `logout+jwt`, `dpop+jwt`) when `subject_token_type` is `id_token`.
+* **Strict single-audience binding**: The Resource AS rejects multi-audience or mismatched `aud` claims with `invalid_grant`.
+* **Self-issuance guard**: By default, a Resource AS rejects ID-JAGs whose `iss` equals its own issuer (`allowSelfIssuedIdJag: false`).
+* **Replay protection**: Single-use `jti` tracking is enabled by default (`replayProtection: true`).
+* **No refresh tokens**: ID-JAG exchanges at the Resource AS never issue refresh tokens (§4.4.4).
+* **Sender-constraining**: Supports both DPoP (`cnf.jkt`, RFC 9449) and mTLS (`cnf.x5t#S256`, RFC 8705) key binding across both hops.
+* **Multi-tenant & SAML NameID**: Supports `tenant` / `aud_tenant` validation (§6) and `sub_id` with `format: "saml-nameid"` while rejecting transient NameIDs (§3.2.2).
+* **Rich Authorization Requests (RAR)**: Supports `authorization_details` (RFC 9396) on both Token Exchange and ID-JAG redemption.
+* **Step-up authentication**: The IdP `authorize` callback can return `{ allow: false, error: "insufficient_user_authentication", maxAge, acrValues }` (§9.3).

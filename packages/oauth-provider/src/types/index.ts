@@ -248,6 +248,21 @@ export interface OAuthTokenResponse {
 	[key: string]: unknown;
 }
 
+/**
+ * RFC 8693 Token Exchange response shape returned by extension grant handlers
+ * that issue non-access tokens such as an Identity Assertion JWT Authorization
+ * Grant (`token_type: "N_A"`).
+ */
+export interface OAuthTokenExchangeResponse {
+	access_token: string;
+	issued_token_type: string;
+	token_type: TokenType | "N_A";
+	expires_in?: number;
+	scope?: string;
+	refresh_token?: string;
+	[key: string]: unknown;
+}
+
 export type ActiveAccessTokenPayload = JWTPayload & { active: true };
 
 /**
@@ -327,7 +342,7 @@ export interface OAuthExtensionGrantHandlerInput {
 
 export type OAuthExtensionGrantHandler = (
 	input: OAuthExtensionGrantHandlerInput,
-) => Awaitable<OAuthTokenResponse>;
+) => Awaitable<OAuthTokenResponse | OAuthTokenExchangeResponse>;
 
 export interface OAuthClientAuthenticationInput {
 	ctx: GenericEndpointContext;
