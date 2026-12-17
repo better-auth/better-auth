@@ -1,3 +1,4 @@
+import { APIError } from "better-auth/api";
 import { createAuthClient } from "better-auth/client";
 import { generateRandomString } from "better-auth/crypto";
 import {
@@ -22,6 +23,15 @@ import { oauthProviderClient } from "./client";
 import { oauthProvider } from "./oauth";
 import type { OAuthOptions, Scope } from "./types";
 import type { OAuthClient } from "./types/oauth";
+import { resolveSubjectIdentifier } from "./utils";
+
+vi.mock("./utils", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("./utils")>();
+	return {
+		...actual,
+		resolveSubjectIdentifier: vi.fn(actual.resolveSubjectIdentifier),
+	};
+});
 
 type MakeRequired<T, K extends keyof T> = Omit<T, K> & Required<Pick<T, K>>;
 
@@ -370,6 +380,39 @@ describe("oauth introspect", async () => {
 			iat: expect.any(Number),
 			sid: expect.any(String),
 		});
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13100
+	 */
+	it("catches subject resolution errors before trying the next token type without a hint", async () => {
+		const tokens = await getTokens(undefined, {
+			resource: validResource,
+		});
+		vi.mocked(resolveSubjectIdentifier).mockRejectedValueOnce(
+			new APIError("BAD_REQUEST", {
+				error_description: "forced subject resolution failure",
+			}),
+		);
+
+		const introspection = await client.oauth2.introspect(
+			{
+				client_id: oauthClient?.client_id,
+				client_secret: oauthClient?.client_secret,
+				token: tokens.data?.access_token!,
+			},
+			{
+				headers: {
+					accept: "application/json",
+					"content-type": "application/x-www-form-urlencoded",
+				},
+			},
+		);
+
+		expect(introspection.error?.status).toBe(400);
+		expect(introspection.error?.message ?? "").not.toContain(
+			"forced subject resolution failure",
+		);
 	});
 
 	it("should read the signing keys once across repeated jwt introspections", async () => {
