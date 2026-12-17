@@ -979,6 +979,13 @@ describe("matchType", () => {
 		expect(matchType("varchar", "string[]", "mssql")).toBe(true);
 		expect(matchType("json", "string[]", "mssql")).toBe(true);
 	});
+
+	/**
+	 * @see https://learn.microsoft.com/en-us/sql/t-sql/data-types/ntext-text-and-image-transact-sql
+	 */
+	it("should accept the mssql text column written for enum fields", () => {
+		expect(matchType("text", ["a", "b"], "mssql")).toBe(true);
+	});
 });
 
 /**

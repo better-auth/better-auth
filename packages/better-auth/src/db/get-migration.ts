@@ -83,7 +83,7 @@ const sqliteMap = {
 };
 
 const mssqlMap = {
-	string: ["varchar", "nvarchar", "uniqueidentifier"],
+	string: ["varchar", "nvarchar", "uniqueidentifier", "text"],
 	number: ["int", "bigint", "smallint", "decimal", "float", "double"],
 	boolean: ["bit", "smallint"],
 	date: ["datetime2", "date", "datetime"],
