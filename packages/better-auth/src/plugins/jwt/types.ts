@@ -213,7 +213,7 @@ export interface JwtOptions {
 		 * This will override the default createJwk from the database
 		 *
 		 * @param data - The key to create
-		 * @returns The created key
+		 * @returns The created key with `privateKey` in the same format as received
 		 */
 		createJwk?: (
 			data: Omit<Jwk, "id">,
