@@ -5,6 +5,7 @@ import type {
 	ClientFetchOption,
 	ClientStore,
 } from "@better-auth/core";
+import { createLogger } from "@better-auth/core/env";
 import { isSafeUrlScheme } from "@better-auth/core/utils/url";
 import type { BetterFetch } from "@better-fetch/fetch";
 import { PACKAGE_VERSION } from "../../version";
@@ -244,29 +245,30 @@ export const oneTapClient = (options: GoogleOneTapOptions) => {
 		getActions: (
 			$fetch: BetterFetch,
 			_$store: ClientStore,
-			_options: BetterAuthClientOptions | undefined,
+			clientOptions: BetterAuthClientOptions | undefined,
 		) => {
+			const logger = createLogger(clientOptions?.logger);
 			return {
 				oneTap: async (
 					opts?: GoogleOneTapActionOptions | undefined,
 					fetchOptions?: ClientFetchOption | undefined,
 				) => {
 					if (isRequestInProgress) {
-						console.warn(
+						logger.warn(
 							"A Google One Tap request is already in progress. Please wait.",
 						);
 						return;
 					}
 
 					if (typeof window === "undefined" || !window.document) {
-						console.warn(
+						logger.warn(
 							"Google One Tap is only available in browser environments",
 						);
 						return;
 					}
 
 					if (opts?.nonce !== undefined) {
-						console.warn(
+						logger.warn(
 							"Google One Tap: the `nonce` option is ignored; the nonce is issued by the server.",
 						);
 					}
@@ -370,7 +372,7 @@ export const oneTapClient = (options: GoogleOneTapOptions) => {
 								: opts.button.container;
 
 						if (!container) {
-							console.error(
+							logger.error(
 								"Google One Tap: Button container not found",
 								opts.button.container,
 							);
@@ -386,7 +388,7 @@ export const oneTapClient = (options: GoogleOneTapOptions) => {
 								try {
 									navigated = await callback(response.credential, nonce);
 								} catch (error) {
-									console.error("Error during button callback:", error);
+									logger.error("Error during button callback:", error);
 								}
 								if (!navigated) await refreshButton();
 							});
@@ -406,7 +408,7 @@ export const oneTapClient = (options: GoogleOneTapOptions) => {
 							try {
 								await renderButton();
 							} catch (error) {
-								console.error(
+								logger.error(
 									"Google One Tap: failed to refresh the button",
 									error,
 								);
@@ -439,7 +441,7 @@ export const oneTapClient = (options: GoogleOneTapOptions) => {
 									await callback(response.credential, nonce);
 									resolve();
 								} catch (error) {
-									console.error("Error during One Tap callback:", error);
+									logger.error("Error during One Tap callback:", error);
 									reject(error);
 								}
 							});
@@ -479,7 +481,7 @@ export const oneTapClient = (options: GoogleOneTapOptions) => {
 							handlePrompt(0);
 						});
 					} catch (error) {
-						console.error("Error during Google One Tap flow:", error);
+						logger.error("Error during Google One Tap flow:", error);
 						throw error;
 					} finally {
 						isRequestInProgress = false;
