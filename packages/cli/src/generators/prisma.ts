@@ -21,6 +21,7 @@ import {
 	produceSchema,
 } from "@mrleebo/prisma-ast";
 import { initGetFieldName, initGetModelName } from "better-auth/adapters";
+import type { PrismaConfig } from "better-auth/adapters/prisma";
 import type { DBFieldType } from "better-auth/db";
 import { getAuthTables } from "better-auth/db";
 import { getPrismaVersion } from "../utils/get-package-info";
@@ -176,8 +177,14 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	options,
 	file,
 }) => {
-	const provider: "sqlite" | "postgresql" | "mysql" | "mongodb" =
-		adapter.options?.provider || "postgresql";
+	const provider: PrismaConfig["provider"] =
+		adapter.options?.provider ?? "postgresql";
+	const isPostgresFamily =
+		provider === "postgresql" || provider === "cockroachdb";
+	const generateId = options.advanced?.database?.generateId;
+	const useNumberId = generateId === "serial";
+	const useUUIDs = generateId === "uuid";
+	const useNativeUUIDs = useUUIDs && isPostgresFamily;
 	const tables = getAuthTables(options);
 	const filePath = file || "./prisma/schema.prisma";
 	// `generate` may pass an absolute path resolved against `--cwd`. Do not
@@ -321,6 +328,12 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 	}
 
 	const schema = produceSchema(schemaPrisma, (builder) => {
+		const existingModels = new Map(
+			builder
+				.getSchema()
+				.list.filter((block) => block.type === "model")
+				.map((model) => [model.name, model]),
+		);
 		for (const table in tables) {
 			if (isMigrationDisabled(table)) {
 				continue;
@@ -404,16 +417,13 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 						.attribute("id")
 						.attribute(`map("_id")`);
 				} else {
-					const useNumberId =
-						options.advanced?.database?.generateId === "serial";
-					const useUUIDs = options.advanced?.database?.generateId === "uuid";
 					if (useNumberId) {
 						builder
 							.model(modelName)
 							.field("id", "Int")
 							.attribute("id")
 							.attribute("default(autoincrement())");
-					} else if (useUUIDs && provider === "postgresql") {
+					} else if (useNativeUUIDs) {
 						builder
 							.model(modelName)
 							.field("id", "String")
@@ -428,8 +438,6 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 
 			for (const [field, attr] of Object.entries(fields ?? {})) {
 				const fieldName = attr.fieldName || field;
-				const useUUIDs = options.advanced?.database?.generateId === "uuid";
-				const useNumberId = options.advanced?.database?.generateId === "serial";
 				const fieldType =
 					field === "id" && useNumberId
 						? getType({
@@ -614,17 +622,36 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 					) {
 						continue;
 					}
-					if (
-						useUUIDs &&
-						provider === "postgresql" &&
-						attr.references?.field === "id"
-					) {
-						builder.model(modelName).field(fieldName).attribute(`db.Uuid`);
-					}
-
 					const referencedCustomModelName =
 						tables[referencedOriginalModelName]?.modelName ||
 						referencedOriginalModelName;
+					const referencedModelName = capitalizeFirstLetter(
+						referencedCustomModelName,
+					);
+					const referencedFieldName = getFieldName({
+						model: attr.references.model,
+						field: attr.references.field,
+					});
+					if (useNativeUUIDs && attr.references.field === "id") {
+						const existingModel = existingModels.get(referencedModelName);
+						const existingId =
+							existingModel &&
+							builder.findByType("field", {
+								name: referencedFieldName,
+								within: existingModel.properties,
+							});
+						// Existing IDs keep their native type when generating new fields.
+						if (
+							!existingModel ||
+							existingId?.attributes?.some(
+								(attribute) =>
+									attribute.group === "db" && attribute.name === "Uuid",
+							)
+						) {
+							builder.model(modelName).field(fieldName).attribute("db.Uuid");
+						}
+					}
+
 					let action = "Cascade";
 					if (attr.references.onDelete === "no action") action = "NoAction";
 					else if (attr.references.onDelete === "set null") action = "SetNull";
@@ -632,14 +659,12 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 						action = "SetDefault";
 					else if (attr.references.onDelete === "restrict") action = "Restrict";
 
-					const relationField = `relation(fields: [${getFieldName({ model: originalTableName, field: fieldName })}], references: [${getFieldName({ model: attr.references.model, field: attr.references.field })}], onDelete: ${action})`;
+					const relationField = `relation(fields: [${getFieldName({ model: originalTableName, field: fieldName })}], references: [${referencedFieldName}], onDelete: ${action})`;
 					builder
 						.model(modelName)
 						.field(
 							referencedCustomModelName.toLowerCase(),
-							`${capitalizeFirstLetter(referencedCustomModelName)}${
-								attr.required === false ? "?" : ""
-							}`,
+							`${referencedModelName}${attr.required === false ? "?" : ""}`,
 						)
 						.attribute(relationField);
 				}
@@ -804,9 +829,6 @@ export const generatePrismaSchema: SchemaGenerator = async ({
 
 					let indexField = fieldName;
 					if (provider === "mysql" && field && field.type === "string") {
-						const useNumberId =
-							options.advanced?.database?.generateId === "serial";
-						const useUUIDs = options.advanced?.database?.generateId === "uuid";
 						if (field.references?.field === "id" && (useNumberId || useUUIDs)) {
 							indexField = `${fieldName}`;
 						} else {
