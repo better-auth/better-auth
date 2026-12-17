@@ -83,6 +83,7 @@ export const createKyselyAdapter = async (config: BetterAuthOptions) => {
 			introspectIndexes: undefined,
 			schemaName: undefined,
 			transaction: undefined,
+			incrementManyMaxParameters: undefined,
 		};
 	}
 
@@ -95,6 +96,7 @@ export const createKyselyAdapter = async (config: BetterAuthOptions) => {
 			introspectIndexes: undefined,
 			schemaName,
 			transaction: db.transaction,
+			incrementManyMaxParameters: undefined,
 		};
 	}
 
@@ -108,12 +110,14 @@ export const createKyselyAdapter = async (config: BetterAuthOptions) => {
 			introspectIndexes: undefined,
 			schemaName,
 			transaction: db.transaction,
+			incrementManyMaxParameters: undefined,
 		};
 	}
 
 	let dialect: Dialect | undefined = undefined;
 	let introspectIndexes: DatabaseIndexIntrospector | undefined = undefined;
 	let transaction: boolean | undefined = undefined;
+	let incrementManyMaxParameters: number | undefined = undefined;
 
 	const databaseType = getKyselyDatabaseType(db);
 
@@ -192,6 +196,8 @@ export const createKyselyAdapter = async (config: BetterAuthOptions) => {
 		introspectIndexes = createD1IndexIntrospector(db);
 		// D1 has no interactive transactions; only its batch() API.
 		transaction = false;
+		// D1 allows 100 bound parameters per statement.
+		incrementManyMaxParameters = 100;
 	}
 
 	return {
@@ -202,5 +208,6 @@ export const createKyselyAdapter = async (config: BetterAuthOptions) => {
 		// so a schema can only be declared through the object config forms.
 		schemaName: undefined,
 		transaction,
+		incrementManyMaxParameters,
 	};
 };

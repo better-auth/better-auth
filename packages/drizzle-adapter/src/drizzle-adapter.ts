@@ -6,7 +6,11 @@ import type {
 	DBAdapterDebugLogOption,
 	Where,
 } from "@better-auth/core/db/adapter";
-import { createAdapterFactory } from "@better-auth/core/db/adapter";
+import {
+	createAdapterFactory,
+	findSensitiveIdEq,
+	sortIncrementManyRows,
+} from "@better-auth/core/db/adapter";
 import {
 	checksSchema,
 	createSchemaCheck,
@@ -165,6 +169,15 @@ export interface DrizzleAdapterConfig {
 	 * @default false
 	 */
 	transaction?: boolean | undefined;
+	/**
+	 * Maximum number of bound parameters one native `incrementMany`
+	 * statement may use. Large batches are split so they stay at or
+	 * below this limit.
+	 *
+	 * Defaults to `999`. Must be a positive integer. Cloudflare D1
+	 * allows 100; set this to `100` when the Drizzle client targets D1.
+	 */
+	incrementManyMaxParameters?: number | undefined;
 	/**
 	 * Database schema namespace, used during the Better Auth CLI to generate the schema.
 	 *
@@ -1221,6 +1234,110 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 						.returning();
 					return (updated[0] as any) ?? null;
 				},
+				async incrementMany({ model, modelKey = model, increment, set, rows }) {
+					if (rows.length === 0) return [];
+					const table = getSchema(model);
+					const idField = getFieldName({ model: modelKey, field: "id" });
+					const idColumn = table[idField];
+					const assignments: Record<string, unknown> = {};
+					for (const [field, delta] of Object.entries(increment)) {
+						const columnName = getFieldName({ model: modelKey, field });
+						const column = table[columnName];
+						if (!column) {
+							throw new BetterAuthError(
+								`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
+							);
+						}
+						assignments[columnName] = sql`${column} + ${sql.param(delta)}`;
+					}
+					if (set) {
+						for (const [field, value] of Object.entries(set)) {
+							const columnName = getFieldName({ model: modelKey, field });
+							if (!table[columnName]) {
+								throw new BetterAuthError(
+									`The field "${field}" does not exist in the schema for the model "${model}". Please update your schema.`,
+								);
+							}
+							assignments[columnName] = value;
+						}
+					}
+					const sorted = sortIncrementManyRows(rows, idField);
+					if (config.provider === "mysql") {
+						const mutateInTransaction = async (tx: DB) => {
+							const updated: unknown[] = [];
+							for (const row of sorted) {
+								const expectedId = findSensitiveIdEq(row.where, idField).value;
+								const clause = convertWhereClause(row.where, model, modelKey);
+								const found = await tx
+									.select()
+									.from(table)
+									.where(...clause)
+									.for("update")
+									.limit(1);
+								const target = found[0];
+								if (!target) continue;
+								const targetId = target[idField] ?? (target as any).id;
+								// MySQL's default collation can match `id = 'ABC'` to
+								// stored `'abc'`. Skip that hit so the row is not
+								// incremented once per case variant.
+								if (
+									targetId === undefined ||
+									targetId === null ||
+									!idColumn ||
+									targetId !== expectedId
+								) {
+									continue;
+								}
+								await tx
+									.update(table)
+									.set(assignments)
+									.where(eq(idColumn, targetId))
+									.execute();
+								const next = await tx
+									.select()
+									.from(table)
+									.where(eq(idColumn, targetId))
+									.limit(1)
+									.execute();
+								if (next[0]) updated.push(next[0]);
+							}
+							return updated as any[];
+						};
+						return inTransaction
+							? mutateInTransaction(db)
+							: db.transaction(mutateInTransaction);
+					}
+					const predicates = sorted.map((row) => {
+						const clause = convertWhereClause(row.where, model, modelKey);
+						return and(...clause);
+					});
+					const whereClause = or(...predicates);
+					const executeUpdate = async (tx: DB) => {
+						const updated = await tx
+							.update(table)
+							.set(assignments)
+							.where(whereClause)
+							.returning();
+						return updated as any[];
+					};
+					if (config.provider === "pg") {
+						const incrementInTransaction = async (tx: DB) => {
+							if (idColumn) {
+								await tx
+									.select({ id: idColumn })
+									.from(table)
+									.where(whereClause)
+									.orderBy(asc(idColumn))
+									.for("update");
+							}
+							return executeUpdate(tx);
+						};
+						return inTransaction
+							? incrementInTransaction(db)
+							: db.transaction(incrementInTransaction);
+					}
+					return executeUpdate(db);
+				},
 				options: config,
 			};
 		};
@@ -1231,6 +1348,7 @@ export const drizzleAdapter = (db: DB, config: DrizzleAdapterConfig) => {
 			adapterName: "Drizzle Adapter",
 			usePlural: config.usePlural ?? false,
 			debugLogs: config.debugLogs ?? false,
+			incrementManyMaxParameters: config.incrementManyMaxParameters,
 			supportsUUIDs: config.provider === "pg" ? true : false,
 			supportsJSON:
 				config.provider === "pg" // even though mysql also supports it, mysql requires to pass stringified json anyway.

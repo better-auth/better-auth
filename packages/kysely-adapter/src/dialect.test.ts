@@ -69,21 +69,28 @@ function fakeD1Database() {
 describe("createKyselyAdapter transaction detection", () => {
 	it("reports native transaction support for a raw node:sqlite database", async () => {
 		const sqlite = new DatabaseSync(":memory:");
-		const { transaction, databaseType } = await createKyselyAdapter({
-			database: sqlite,
-		});
+		const { transaction, databaseType, incrementManyMaxParameters } =
+			await createKyselyAdapter({
+				database: sqlite,
+			});
 		expect(transaction).toBe(true);
 		expect(databaseType).toBe("sqlite");
+		expect(incrementManyMaxParameters).toBeUndefined();
 	});
 
 	it("does not report native transaction support for a Cloudflare D1 database", async () => {
-		const { transaction, databaseType, introspectIndexes } =
-			await createKyselyAdapter({
-				database: fakeD1Database(),
-			});
+		const {
+			transaction,
+			databaseType,
+			introspectIndexes,
+			incrementManyMaxParameters,
+		} = await createKyselyAdapter({
+			database: fakeD1Database(),
+		});
 		expect(transaction).toBe(false);
 		expect(databaseType).toBe("sqlite");
 		expect(introspectIndexes).toBeTypeOf("function");
+		expect(incrementManyMaxParameters).toBe(100);
 	});
 
 	it("leaves transaction support unspecified for a caller-supplied dialect of unknown capability", async () => {
