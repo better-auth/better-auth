@@ -150,6 +150,8 @@ export interface DBAdapterFactoryConfig<
 	 * of 999 plus one increment yields chunks of 499, not 500. An extra
 	 * `set` field yields 498.
 	 *
+	 * Must be a positive integer. Invalid values throw.
+	 *
 	 * @default 999
 	 */
 	incrementManyMaxParameters?: number | undefined;

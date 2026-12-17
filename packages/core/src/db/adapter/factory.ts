@@ -69,6 +69,16 @@ export const createAdapterFactory =
 			.toString(36)
 			.substring(2, 15);
 
+		if (
+			cfg.incrementManyMaxParameters !== undefined &&
+			(!Number.isInteger(cfg.incrementManyMaxParameters) ||
+				cfg.incrementManyMaxParameters < 1)
+		) {
+			throw new BetterAuthError(
+				"incrementManyMaxParameters must be a positive integer.",
+			);
+		}
+
 		const config = {
 			...cfg,
 			supportsBooleans: cfg.supportsBooleans ?? true,

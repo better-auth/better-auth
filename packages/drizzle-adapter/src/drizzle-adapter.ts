@@ -174,8 +174,8 @@ export interface DrizzleAdapterConfig {
 	 * statement may use. Large batches are split so they stay at or
 	 * below this limit.
 	 *
-	 * Defaults to `999`. Cloudflare D1 allows 100; set this to `100`
-	 * when the Drizzle client targets D1.
+	 * Defaults to `999`. Must be a positive integer. Cloudflare D1
+	 * allows 100; set this to `100` when the Drizzle client targets D1.
 	 */
 	incrementManyMaxParameters?: number | undefined;
 	/**

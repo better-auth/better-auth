@@ -1042,6 +1042,20 @@ describe("createAdapterFactory incrementMany", () => {
 		);
 	});
 
+	it("throws when incrementManyMaxParameters is not a positive integer", () => {
+		for (const incrementManyMaxParameters of [0, -1, 1.5, Number.NaN]) {
+			expect(() =>
+				createAdapterFactory<BetterAuthOptions>({
+					config: {
+						adapterId: "test-adapter",
+						incrementManyMaxParameters,
+					},
+					adapter: () => createCustomAdapter(),
+				})({}),
+			).toThrow("incrementManyMaxParameters must be a positive integer.");
+		}
+	});
+
 	it("delegates to native incrementMany with mapped fields and sorted ids", async () => {
 		const incrementMany = vi.fn(
 			async <T>({
