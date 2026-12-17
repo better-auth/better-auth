@@ -6,6 +6,7 @@ import { assertValidClientJwks } from "../client-jwks";
 import { getEndpointUrl } from "../dpop";
 import type { OAuthClientRegistrationMetadata } from "../register";
 import {
+	assertAllowedSelfServiceGrantTypes,
 	assertClientRegistrationJwksUri,
 	assertEndSessionClientOrigins,
 	assertPostLogoutRedirectOrigins,
@@ -339,6 +340,17 @@ export async function updateClientEndpoint(
 	const finalGrantTypes = (updates.grant_types ??
 		client.grantTypes ??
 		[]) as GrantType[];
+	// A non-admin owner cannot add restricted extension grants; grants already
+	// assigned to the client (such as by an administrator) are preserved.
+	if (!settings?.admin && updates.grant_types) {
+		const storedGrants = client.grantTypes ?? [];
+		assertAllowedSelfServiceGrantTypes(
+			opts,
+			updates.grant_types.filter(
+				(grant: GrantType) => !storedGrants.includes(grant),
+			),
+		);
+	}
 	const finalTokenEndpointAuthMethod =
 		updates.token_endpoint_auth_method ?? client.tokenEndpointAuthMethod;
 	const clientCredentialsScopes =

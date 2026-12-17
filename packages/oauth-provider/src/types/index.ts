@@ -890,6 +890,27 @@ export type OAuthExtensionGrantHandler = (
 	input: OAuthExtensionGrantHandlerInput,
 ) => Awaitable<OAuthTokenResponse>;
 
+/**
+ * Grant registration descriptor for {@link OAuthProviderExtension.grants}.
+ */
+export interface OAuthExtensionGrantRegistration {
+	/** Handles token requests carrying this `grant_type`. */
+	handler: OAuthExtensionGrantHandler;
+	/**
+	 * Whether dynamic client registration (`/oauth2/register`) and non-admin
+	 * client endpoints (`/oauth2/create-client`, `/oauth2/update-client`) may
+	 * register a client for this grant. When `false` or omitted, only
+	 * administrative client creation and update can assign it.
+	 *
+	 * @default false
+	 */
+	allowDynamicClientRegistration?: boolean;
+}
+
+export type OAuthExtensionGrant =
+	| OAuthExtensionGrantHandler
+	| OAuthExtensionGrantRegistration;
+
 export interface OAuthClientAuthenticationInput {
 	ctx: GenericEndpointContext;
 	opts: OAuthOptions<Scope[]>;
@@ -1168,8 +1189,12 @@ export interface OAuthProviderExtension {
 	 * Token grants keyed by absolute-URI `grant_type`. The token endpoint
 	 * dispatches a matching `grant_type` to the handler, which authenticates the
 	 * client and issues tokens through the shared `provider`.
+	 *
+	 * Pass a handler function or a `{ handler, allowDynamicClientRegistration }`
+	 * descriptor. Extension grants require administrative client registration
+	 * unless `allowDynamicClientRegistration: true` is explicitly set.
 	 */
-	grants?: Record<string, OAuthExtensionGrantHandler>;
+	grants?: Record<string, OAuthExtensionGrant>;
 	/**
 	 * Assertion-based client authentication, keyed by the advertised
 	 * `token_endpoint_auth_method`. Consumes the matching `client_assertion_type`
