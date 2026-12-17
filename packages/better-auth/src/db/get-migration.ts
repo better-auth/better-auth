@@ -949,7 +949,7 @@ export async function getMigrations(
 			return typeMap.foreignKeyId[provider];
 		}
 		if (Array.isArray(type)) {
-			return "text";
+			return typeMap.string[provider];
 		}
 		if (!(type in typeMap)) {
 			throw new Error(
