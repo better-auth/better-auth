@@ -714,7 +714,7 @@ export async function introspectEndpoint(
 					token,
 					client.clientId,
 				);
-				return resolveIntrospectionSub(ctx, opts, payload, client);
+				return await resolveIntrospectionSub(ctx, opts, payload, client);
 			} catch (error) {
 				if (isAPIError(error)) {
 					if (token_type_hint === "access_token") {
@@ -737,7 +737,7 @@ export async function introspectEndpoint(
 					refreshToken.token,
 					client.clientId,
 				);
-				return resolveIntrospectionSub(ctx, opts, payload, client);
+				return await resolveIntrospectionSub(ctx, opts, payload, client);
 			} catch (error) {
 				if (isAPIError(error)) {
 					if (token_type_hint === "refresh_token") {
