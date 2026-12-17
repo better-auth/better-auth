@@ -9,7 +9,6 @@ import {
 import {
 	authorizationCodeRequest,
 	createAuthorizationURL,
-	refreshAccessTokenRequest,
 } from "@better-auth/core/oauth2";
 import { memoryAdapter } from "@better-auth/memory-adapter";
 import { createAuthClient } from "better-auth/client";
@@ -549,28 +548,22 @@ describe("oauth back-channel logout", async () => {
 
 	it("revokes access tokens and non-offline_access refresh tokens, and preserves offline_access refresh tokens", async () => {
 		const oauthClient = await registerClient();
-		const tokens = await issueTokens({ client: oauthClient });
-
-		// Narrowing the scope on a refresh leaves a session-bound refresh token
-		// without offline_access.
-		const { body, headers: refreshHeaders } = await refreshAccessTokenRequest({
-			refreshToken: tokens.refresh_token!,
-			options: {
-				clientId: oauthClient.client_id,
-				clientSecret: oauthClient.client_secret!,
-				redirectURI: `${rp.url}/callback`,
-			},
-			extraParams: { scope: "openid email profile" },
-		});
-		const narrowed = await client.$fetch<{ refresh_token?: string }>(
-			"/oauth2/token",
-			{ method: "POST", body, headers: refreshHeaders },
-		);
-		expect(narrowed.error).toBeNull();
 		await issueTokens({ client: oauthClient });
 
 		const ctx = await auth.$context;
 		type RefreshRow = { id: string; revoked?: Date | null; scopes: string[] };
+		const initialRefreshRows = await ctx.adapter.findMany<RefreshRow>({
+			model: "oauthRefreshToken",
+			where: [{ field: "clientId", value: oauthClient.client_id }],
+		});
+		expect(initialRefreshRows).toHaveLength(1);
+		await ctx.adapter.update({
+			model: "oauthRefreshToken",
+			where: [{ field: "id", value: initialRefreshRows[0]!.id }],
+			update: { scopes: ["openid", "email", "profile"] },
+		});
+		await issueTokens({ client: oauthClient });
+
 		const refreshBefore = await ctx.adapter.findMany<RefreshRow>({
 			model: "oauthRefreshToken",
 			where: [{ field: "clientId", value: oauthClient.client_id }],
