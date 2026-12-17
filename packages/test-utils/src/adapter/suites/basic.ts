@@ -1681,6 +1681,69 @@ export const getNormalTestSuiteTests = (
 				expect(result3[0]!.email).toBe("john@example.com");
 				expect(result3[0]!.name).toBe("john doe");
 			},
+		/**
+		 * Mixing default/`AND` conditions with `OR` must apply as
+		 * `(AND group) AND (OR group)`. Dropping the OR group leaks AND-only
+		 * rows; a left-to-right fold leaks OR-only rows.
+		 *
+		 * @see https://github.com/better-auth/better-auth/issues/12536
+		 */
+		"findMany - mixed AND/OR where applies as (AND group) AND (OR group)":
+			async () => {
+				const keep = "keep.png";
+				const other = "other.png";
+				const aliceKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Alice",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const bobKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Bob",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const carolKeep = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Carol",
+						image: keep,
+					},
+					forceAllowId: true,
+				});
+				const aliceOther = await adapter.create<User>({
+					model: "user",
+					data: {
+						...(await generate("user")),
+						name: "Alice",
+						image: other,
+					},
+					forceAllowId: true,
+				});
+
+				const result = await adapter.findMany<User>({
+					model: "user",
+					where: [
+						{ field: "image", value: keep },
+						{ field: "name", value: "Alice", connector: "OR" },
+						{ field: "name", value: "Bob", connector: "OR" },
+					],
+				});
+
+				expect(sortModels(result).map((user) => user.id)).toEqual(
+					sortModels([aliceKeep, bobKeep]).map((user) => user.id),
+				);
+				expect(result.map((user) => user.id)).not.toContain(carolKeep.id);
+				expect(result.map((user) => user.id)).not.toContain(aliceOther.id);
+			},
 		"findMany - should find many models with contains operator (using symbol)":
 			async () => {
 				const users = (await insertRandom("user", 3)).map((x) => x[0]);
