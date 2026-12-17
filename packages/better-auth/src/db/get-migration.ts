@@ -79,7 +79,7 @@ const sqliteMap = {
 	number: ["INTEGER", "REAL", "BIGINT"],
 	boolean: ["INTEGER", "BOOLEAN"], // 0 or 1
 	date: ["DATE", "INTEGER"],
-	json: ["TEXT", "JSON", "JSONB"],
+	json: ["TEXT"],
 };
 
 const mssqlMap = {

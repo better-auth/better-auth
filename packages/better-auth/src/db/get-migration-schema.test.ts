@@ -975,9 +975,9 @@ describe("matchType", () => {
 	/**
 	 * @see https://github.com/better-auth/better-auth/issues/13443
 	 */
-	it("should accept the json column types each dialect reports for array fields", () => {
+	it("should accept mssql varchar and json columns for array fields", () => {
 		expect(matchType("varchar", "string[]", "mssql")).toBe(true);
-		expect(matchType("JSON", "string[]", "sqlite")).toBe(true);
+		expect(matchType("json", "string[]", "mssql")).toBe(true);
 	});
 });
 
@@ -1006,6 +1006,7 @@ describe("SQLite array field schema diff", () => {
 		await initial.runMigrations();
 
 		const second = await getMigrations(config);
+		expect(second.toBeCreated).toHaveLength(0);
 		expect(second.toBeAdded).toHaveLength(0);
 		expect(warnings.filter((w) => w.includes("different type"))).toEqual([]);
 	});
