@@ -162,6 +162,56 @@ describe("assignOrganizationByDomain", () => {
 		expect(members[0]?.role).toBe("member");
 	});
 
+	it("passes getRole the provider configs as objects without stored credentials", async () => {
+		const { data, createContext } = createTestContext();
+		const org = createOrg();
+		data.organization.push(org);
+		data.ssoProvider.push({
+			...createProvider({ domainVerified: true, organizationId: org.id }),
+			oidcConfig: JSON.stringify({
+				issuer: "https://idp.example.com",
+				clientId: "client-id",
+				clientSecret: "stored-client-secret",
+				pkce: true,
+				discoveryEndpoint:
+					"https://idp.example.com/.well-known/openid-configuration",
+			}),
+			samlConfig: JSON.stringify({
+				issuer: "https://idp.example.com",
+				entryPoint: "https://idp.example.com/sso",
+				cert: "certificate",
+				callbackUrl: "https://app.example.com/callback",
+				privateKey: "stored-saml-private-key",
+				spMetadata: { privateKey: "stored-sp-private-key" },
+			}),
+		} as (typeof data.ssoProvider)[number]);
+		const user = createUser();
+		data.user.push(user);
+
+		const getRole = vi.fn(
+			async (_input: { provider: unknown }) => "member" as const,
+		);
+		const ctx = (await createContext()) as GenericEndpointContext;
+		await assignOrganizationByDomain(ctx, {
+			user,
+			provisioningOptions: { getRole },
+			domainVerification: { enabled: true },
+		});
+
+		expect(getRole).toHaveBeenCalledTimes(1);
+		const { provider } = getRole.mock.calls[0]![0] as {
+			provider: Record<string, unknown>;
+		};
+		expect(provider.oidcConfig).toMatchObject({ clientId: "client-id" });
+		expect(provider.samlConfig).toMatchObject({
+			entryPoint: "https://idp.example.com/sso",
+		});
+		const serialized = JSON.stringify(provider);
+		expect(serialized).not.toContain("stored-client-secret");
+		expect(serialized).not.toContain("stored-saml-private-key");
+		expect(serialized).not.toContain("stored-sp-private-key");
+	});
+
 	it("should assign user when a verified provider's normalized domain set includes the email domain", async () => {
 		const { data, createContext } = createTestContext();
 

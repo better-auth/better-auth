@@ -55,7 +55,7 @@ function withoutOIDCSecret(
 	return result;
 }
 
-function withoutSAMLPrivateKeys(
+export function withoutSAMLPrivateKeys(
 	configuration: SAMLConfig | undefined,
 ): SAMLConfig | undefined {
 	if (!configuration) return undefined;
