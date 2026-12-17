@@ -42,6 +42,9 @@ import type {
 import { sql } from "kysely";
 import { buildSchema } from "./get-schema";
 
+/**
+ * @see https://www.postgresql.org/docs/current/datatype.html
+ */
 const postgresMap = {
 	string: ["character varying", "varchar", "text", "uuid"],
 	number: [
@@ -58,6 +61,9 @@ const postgresMap = {
 	date: ["timestamptz", "timestamp", "date"],
 	json: ["json", "jsonb"],
 };
+/**
+ * @see https://dev.mysql.com/doc/refman/8.0/en/data-types.html
+ */
 const mysqlMap = {
 	string: ["varchar", "text", "uuid"],
 	number: [
@@ -74,6 +80,9 @@ const mysqlMap = {
 	json: ["json"],
 };
 
+/**
+ * @see https://www.sqlite.org/datatype3.html
+ */
 const sqliteMap = {
 	string: ["TEXT"],
 	number: ["INTEGER", "REAL", "BIGINT"],
@@ -82,6 +91,9 @@ const sqliteMap = {
 	json: ["TEXT"],
 };
 
+/**
+ * @see https://learn.microsoft.com/en-us/sql/t-sql/data-types/data-types-transact-sql
+ */
 const mssqlMap = {
 	string: ["varchar", "nvarchar", "uniqueidentifier"],
 	number: ["int", "bigint", "smallint", "decimal", "float", "double"],
