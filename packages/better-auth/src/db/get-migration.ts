@@ -83,7 +83,7 @@ const sqliteMap = {
 };
 
 const mssqlMap = {
-	string: ["varchar", "nvarchar", "uniqueidentifier", "text"],
+	string: ["varchar", "nvarchar", "uniqueidentifier"],
 	number: ["int", "bigint", "smallint", "decimal", "float", "double"],
 	boolean: ["bit", "smallint"],
 	date: ["datetime2", "date", "datetime"],
@@ -949,7 +949,7 @@ export async function getMigrations(
 			return typeMap.foreignKeyId[provider];
 		}
 		if (Array.isArray(type)) {
-			return "text";
+			return typeMap.string[provider];
 		}
 		if (!(type in typeMap)) {
 			throw new Error(
